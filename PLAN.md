@@ -189,3 +189,30 @@ This stage converts the reviewed responsibility shell into a coherent reference 
 - 2026-08-27: The next repair assigns singular `RootRelease` transition ownership to Authority/policy under separated constitutional approval, custody, activation verification and one-use genesis; introduces a four-phase selection/derivation chain; adds AR-37/38; and hardens all `RA-` heading parsing with sixteen adversarial tests. Another exact-commit review remains mandatory.
 - 2026-08-27: The third cold review of exact clean commit `de06248…` reports `Ready for technology-selection planning with bounded nonblocking research/validation gates`, zero blockers, zero majors, two minors, and three notes. Its complete temporary Markdown is preserved verbatim with 231 lines and SHA-256-bound machine evidence.
 - 2026-08-27: Both bounded minors are repaired. The review checker now rejects alternative finding headings and contradictory verdict/count/unresolved declarations while distinguishing inline examples across twenty-three tests. Sessions now bind root issuance/revalidation epochs and an exact compatibility decision; activation revalidates, challenges, or revokes, while withdrawal/fence/expiry revoke affected families and genesis handoff preserves only one explicitly revalidated management session. G43/I5 are closed and technology-selection planning is open; implementation and every empirical, institutional, and production gate remain open.
+
+## Primary production language selection
+
+Depth: tree 5   Operating mode: NeuroArxiv greenfield
+
+### Contract
+
+- **Decision invariant:** choose one primary production language for the complete initial application/runtime scope; do not optimize one subsystem in isolation or assume a second language.
+- **Evidence invariant:** language-wide defect folklore has no decision weight. Mechanism papers, current official documentation, project-specific comparison, and later executable evidence retain distinct scope.
+- **Architecture invariant:** the language must preserve all existing identities, authorities, state machines, typed refusals, four derivation phases, deterministic rebuild, information-flow, disclosure, and restore contracts without redefining them.
+- **Topology invariant:** begin with a modular monolith. Logical modules, crates, services, repositories, teams, and languages are different boundaries.
+- **Safety invariant:** Rust is selected under stable-toolchain, safe-first-party, typed-domain, explicit-failure, pure-kernel, bounded-concurrency, audited-dependency rules; compilation is never called semantic or production proof.
+- **Stage invariant:** selection records a planning baseline and validation packet. It does not authorize implementation or select database, runtime, framework, queue, crypto, cloud, or graph engine.
+
+### Tree
+
+- 5 Select the primary production language ............................ G44–G47
+  - 5.1 Research Rust, Gleam, and Clojure with bounded evidence ....... `gates/technology-selection/leaf-primary-language.md` L1
+  - 5.2 Select one language and record rejected alternatives .......... `gates/technology-selection/leaf-primary-language.md` L2
+  - 5.3 Bound implementation, ecosystem, and polyglot admission ....... `gates/technology-selection/leaf-primary-language.md` L3
+  - 5.4 Integrate, mutation-test, and preserve prior suites ............ `gates/technology-selection/leaf-primary-language.md` L4
+
+### Status log
+
+- 2026-08-27: Three deterministic arXiv screens across `cs.PL`, `cs.SE`, and `cs.DC` plus direct verification produced 26 unique records. Four exact finalists were read abstract-only in isolated turns. Current official sources identify Rust 1.98.0, Clojure 1.12.5, Gleam 1.18.0, and `gleam_otp` 1.3.0.
+- 2026-08-27: Rust is selected over Gleam and Clojure as RataHQ's one primary production language. Gleam is the strongest runner-up but has an unverified pure-language ecosystem boundary; Clojure's optional/static-plus-runtime discipline is a weaker default for closed authoritative state machines.
+- 2026-08-27: The selection is conceptually complete for planning. Implementation remains unauthorized pending a disposable language-fit spike and exact domain-state, deterministic-rebuild, concurrency/failure, ecosystem, supply-chain, and maintainer/operations evidence.

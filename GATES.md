@@ -224,3 +224,25 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: python3 scripts/check_reference_architecture_review.py reference-architecture-review-evidence.json
   EXPECT: /REFERENCE ARCHITECTURE REVIEW: verified/ and /REVIEW BLOCKERS: 0/
   EVIDENCE: The independent third cold review of exact clean commit `de0624890078575a28219bfa054b4ccfa01780cd` reports `Ready for technology-selection planning with bounded nonblocking research/validation gates`, 0 blockers, 0 majors, 2 repaired minors, and 3 retained notes with no unresolved Major IDs. Its verbatim 231-line report has SHA-256 `a0099c8e38792d7f70c3f1148fc4bb0319d946d797bb5bd95eb9f3938bb72eb7`; the evidence checker binds the tracked report, exact baseline, digest, line count, one canonical verdict/count/unresolved declaration, and all five stable finding headings. RA-MIN-07 hardens that checker with 23 tests; RA-MIN-08 gives every root transition an exact bounded session disposition. The entry decision opens technology-selection planning only.
+
+## Primary production language selection
+
+- [x] G44: A bounded greenfield evidence packet compares Rust, Gleam, and Clojure using mechanism prior art, current official documentation, explicit read levels, limitations, and one recommendation.
+  CHECK: python3 scripts/check_primary_language_decision.py knowledge --check research
+  EXPECT: /PRIMARY LANGUAGE RESEARCH: complete/
+  EVIDENCE: The checker verifies the complete 26/26 identifier/title/disposition ledger, exact query commands and widening behavior, `cs.PL`/`cs.SE`/`cs.DC`, four exact arXiv finalists and abstract-only isolated reads, current Rust/Clojure/Gleam/OTP snapshots, one Rust recommendation, risk, and open thread.
+
+- [x] G45: Rust is selected as exactly one primary production language under a stable, safe-first-party, typed-domain profile with explicit Gleam and Clojure dispositions.
+  CHECK: python3 scripts/check_primary_language_decision.py knowledge --check decision
+  EXPECT: /PRIMARY LANGUAGE DECISION: Rust/
+  EVIDENCE: The decision checker verifies Rust, the modular-monolith Cargo workspace, Rust 1.98.0/2024 evaluation baseline, `unsafe_code = "forbid"`, typed domain and failures, deterministic kernel, both rejected alternatives, bounded Kani role, and reassessment/expiry.
+
+- [x] G46: The language decision does not authorize implementation, any unselected stack component, production readiness, or a second language without full admission evidence.
+  CHECK: python3 scripts/check_primary_language_decision.py knowledge --check boundary
+  EXPECT: /POLYGLOT BOUNDARY: one primary/ and /IMPLEMENTATION STATUS: not authorized/
+  EVIDENCE: Six validation rows and the existing nine-part polyglot packet keep domain fit, rebuild, failure, ecosystem, supply chain, maintainer capacity, runtime/framework/store, and second-language claims open until exact evidence exists.
+
+- [x] G47: The two cards and selection status are indexed, structurally conformant, mutation-tested, placeholder-free, and preserve the full reviewed reference-architecture suite.
+  CHECK: bash scripts/test_technology_selection.sh
+  EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
+  EVIDENCE: The aggregate runner passes seven negative mutations, OKF/index coverage, the complete prior reference-architecture aggregate, all four language-selection leaf gates, placeholder scan, and diff hygiene while printing planning-only status.
