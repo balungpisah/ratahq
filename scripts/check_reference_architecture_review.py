@@ -28,10 +28,16 @@ FINDING_HEADING = re.compile(
     r"(?m)^(#### (RA-(BLK|MAJ|MIN|NOTE)-[0-9]{2,}) — .+?)\s*$"
 )
 ANY_RA_HEADING = re.compile(
-    r"(?m)^[ \t]{0,3}(#{1,6})[ \t]+(RA-[^\r\n]*?)[ \t]*$"
+    r"(?m)^[ \t]{0,3}(#{1,})[ \t]+(RA-[^\r\n]*?)[ \t]*$"
 )
 CANONICAL_RA_HEADING_TEXT = re.compile(
     r"^RA-(BLK|MAJ|MIN|NOTE)-[0-9]{2,} — \S(?:.*\S)?$"
+)
+SETEXT_RA_HEADING = re.compile(
+    r"(?m)^[^\r\n]*RA-[^\r\n]*\r?\n[ \t]*(?:={3,}|-{3,})[ \t]*$"
+)
+HTML_RA_HEADING = re.compile(
+    r"(?im)^[ \t]*<h([1-6])\b[^>]*>[^<\r\n]*RA-[^<\r\n]*</h\1>[ \t]*$"
 )
 COUNT_DECLARATION = re.compile(
     r"(?im)^Finding counts:\s*\*{0,2}(\d+)\s+Blockers?,\s*"
@@ -139,6 +145,16 @@ def validate_review_semantics(
                 "report contains malformed RA finding heading; expected "
                 f"`#### RA-SEVERITY-NN — title`: {match.group(0).strip()}"
             )
+    for match in SETEXT_RA_HEADING.finditer(report_text):
+        errors.append(
+            "report contains Setext RA finding heading; only canonical level-four "
+            f"ATX headings are allowed: {match.group(0).splitlines()[0].strip()}"
+        )
+    for match in HTML_RA_HEADING.finditer(report_text):
+        errors.append(
+            "report contains HTML RA finding heading; only canonical level-four "
+            f"ATX headings are allowed: {match.group(0).strip()}"
+        )
 
     report_matches = list(FINDING_HEADING.finditer(report_text))
     report_headings = [match.group(1) for match in report_matches]
@@ -166,23 +182,32 @@ def validate_review_semantics(
                 errors.append(
                     f"report {field} total {declared} does not match evidence total {data.get(field)!r}"
                 )
+    raw_count_declarations = re.findall(
+        r"(?im)^[ \t]*Finding counts:[^\r\n]*$", report_text
+    )
+    expected_count_declaration = (
+        f"Finding counts: **{data.get('blockers')} Blocker, {data.get('majors')} Major, "
+        f"{data.get('minors')} Minor, {data.get('notes')} Note**."
+    )
+    if raw_count_declarations != [expected_count_declaration]:
+        errors.append("report must contain exactly one literal canonical Finding counts line")
 
-    if report_text and verdict.lower() not in report_text.lower():
-        errors.append("declared verdict does not appear in report")
+    final_verdict_declarations = re.findall(
+        r"(?im)^[ \t]*Final verdict:[^\r\n]*$", report_text
+    )
+    expected_final_verdict = f"Final verdict: **{verdict}**"
+    if final_verdict_declarations != [expected_final_verdict]:
+        errors.append("report must contain exactly one canonical Final verdict line equal to evidence")
     if report_text and baseline not in report_text:
         errors.append("review does not name the exact baseline")
 
-    unresolved_declarations = list(re.finditer(
-        r"(?im)^\s*(?:[-*]\s*)?unresolved majors?"
-        r"(?: findings?)?(?: IDs?)?\s*:\s*(.*?)\s*$",
+    unresolved_declarations = re.findall(
+        r"(?im)^[ \t]*(?:[-*][ \t]+)?Unresolved Majors?"
+        r"(?: findings?)?(?: IDs?)?[ \t]*:[^\r\n]*$",
         report_text,
-    ))
-    if len(unresolved_declarations) != 1:
-        errors.append("report must contain exactly one Unresolved Major IDs declaration")
-    for match in unresolved_declarations:
-        declaration = match.group(1).strip().strip("`*").strip()
-        if declaration.lower() not in {"", "none", "no", "[]", "n/a", "not applicable"}:
-            errors.append("report declares unresolved Major IDs despite a Ready verdict")
+    )
+    if unresolved_declarations != ["Unresolved Major IDs: none"]:
+        errors.append("report must contain exactly the literal line `Unresolved Major IDs: none`")
 
     return errors
 

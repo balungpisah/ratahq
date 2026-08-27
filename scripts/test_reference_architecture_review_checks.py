@@ -135,7 +135,7 @@ class ReviewSemanticChecks(unittest.TestCase):
         report = valid_report().replace(
             "Unresolved Major IDs: none", "Unresolved Major IDs: `RA-MAJ-01`"
         )
-        self.assert_rejected(valid_evidence(), report, "report declares unresolved Major IDs")
+        self.assert_rejected(valid_evidence(), report, "exactly the literal line")
 
     def test_ready_rejects_wrong_severity_for_stable_id(self) -> None:
         evidence = valid_evidence()
@@ -168,6 +168,45 @@ class ReviewSemanticChecks(unittest.TestCase):
     def test_ready_rejects_unledgered_canonical_finding_heading(self) -> None:
         report = valid_report() + "\n#### RA-NOTE-99 — Unledgered note\n"
         self.assert_rejected(valid_evidence(), report, "do not exactly match")
+
+    def test_ready_rejects_setext_finding_heading(self) -> None:
+        report = valid_report() + "\nRA-MAJ-99 — Hidden unresolved major\n---\n"
+        self.assert_rejected(valid_evidence(), report, "Setext RA finding heading")
+
+    def test_ready_rejects_html_finding_heading(self) -> None:
+        report = valid_report() + "\n<h4>RA-MAJ-99 — Hidden unresolved major</h4>\n"
+        self.assert_rejected(valid_evidence(), report, "HTML RA finding heading")
+
+    def test_inline_html_heading_example_is_not_a_heading(self) -> None:
+        report = valid_report().replace(
+            "Details.",
+            "An inline `<h4>RA-MAJ-99 — example only</h4>` is quoted prose.",
+            1,
+        )
+        self.assertEqual(
+            CHECKER.validate_review_semantics(valid_evidence(), report, BASELINE), []
+        )
+
+    def test_ready_rejects_seven_hash_finding_heading(self) -> None:
+        report = valid_report() + "\n####### RA-MAJ-99 — Hidden unresolved major\n"
+        self.assert_rejected(valid_evidence(), report, "malformed RA finding heading")
+
+    def test_ready_rejects_duplicate_contradictory_final_verdict(self) -> None:
+        report = valid_report() + "\nFinal verdict: **Not ready for technology-selection planning**\n"
+        self.assert_rejected(valid_evidence(), report, "exactly one canonical Final verdict")
+
+    def test_ready_rejects_nonliteral_unresolved_declaration(self) -> None:
+        report = valid_report().replace(
+            "Unresolved Major IDs: none", "Unresolved Major IDs: no"
+        )
+        self.assert_rejected(valid_evidence(), report, "exactly the literal line")
+
+    def test_ready_rejects_nonliteral_finding_count_declaration(self) -> None:
+        report = valid_report().replace(
+            "Finding counts: **0 Blocker, 0 Major, 2 Minor, 1 Note**.",
+            "Finding counts: 0 Blockers, 0 Majors, 2 Minors, 1 Note",
+        )
+        self.assert_rejected(valid_evidence(), report, "literal canonical Finding counts")
 
 
 if __name__ == "__main__":

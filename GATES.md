@@ -218,9 +218,9 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G42: All new cards are indexed, structurally conformant, linked to the reviewed foundation, mutation-tested, placeholder-free, and pass prior and new aggregate checks without claiming semantic proof.
   CHECK: bash scripts/test_reference_architecture.sh
   EXPECT: /ALL_REFERENCE_ARCHITECTURE_GATES_OK/
-  EVIDENCE: `bash scripts/test_reference_architecture.sh` reports `ALL_REFERENCE_ARCHITECTURE_GATES_OK` after the prior production suite, 14/14 inventory, OKF/index coverage, 26/26 authored leaf gates, root/selection/scenario mutations, sixteen review-checker adversarial tests, placeholder scan and diff hygiene. It still prints `SEMANTIC REVIEW: immutable human review required`.
+  EVIDENCE: `bash scripts/test_reference_architecture.sh` reports `ALL_REFERENCE_ARCHITECTURE_GATES_OK` after the prior production suite, 14/14 inventory, OKF/index coverage, 26/26 authored leaf gates, root/selection/scenario mutations, twenty-three review-checker positive/adversarial tests, placeholder scan and diff hygiene. It still prints `SEMANTIC REVIEW: immutable human review required`.
 
-- [ ] G43: A fresh independent immutable review finds no blocker or unresolved major in the integrated reference-architecture baseline.
+- [x] G43: A fresh independent immutable review finds no blocker or unresolved major in the integrated reference-architecture baseline.
   CHECK: python3 scripts/check_reference_architecture_review.py reference-architecture-review-evidence.json
   EXPECT: /REFERENCE ARCHITECTURE REVIEW: verified/ and /REVIEW BLOCKERS: 0/
-  EVIDENCE: pending
+  EVIDENCE: The independent third cold review of exact clean commit `de0624890078575a28219bfa054b4ccfa01780cd` reports `Ready for technology-selection planning with bounded nonblocking research/validation gates`, 0 blockers, 0 majors, 2 repaired minors, and 3 retained notes with no unresolved Major IDs. Its verbatim 231-line report has SHA-256 `a0099c8e38792d7f70c3f1148fc4bb0319d946d797bb5bd95eb9f3938bb72eb7`; the evidence checker binds the tracked report, exact baseline, digest, line count, one canonical verdict/count/unresolved declaration, and all five stable finding headings. RA-MIN-07 hardens that checker with 23 tests; RA-MIN-08 gives every root transition an exact bounded session disposition. The entry decision opens technology-selection planning only.
