@@ -14,12 +14,12 @@ Scope: Rebase normative identity semantics without pretending that technology ca
 
 - [x] H3: OAuth and direct signup create or bind application memberships many-to-one to a human; one external principal cannot have two active human bindings.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
-  EXPECT: /APPLICATION MEMBERSHIP MODEL: complete/
-  EVIDENCE: 2026-08-28 direct run returned `APPLICATION MEMBERSHIP MODEL: complete`; the shared create-or-bind ceremony, (`SubjectId`,`ApplicationId`) uniqueness, exact principal/account cardinality and login/session enforcement are documented.
+  EXPECT: /APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers/
+  EVIDENCE: 2026-08-28 direct run returned `APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers`; the shared create-or-bind ceremony, (`SubjectId`,`ApplicationId`) uniqueness, exact principal/account cardinality and login/session enforcement are inventoried.
 
 - [x] H4: Each `ApplicationId` has exactly one owning `TenantId`, and no competing installation aggregate or ambient cross-tenant authority remains.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
-  EXPECT: /APPLICATION MEMBERSHIP MODEL: complete/
+  EXPECT: /APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers/
   EVIDENCE: 2026-08-28 direct membership check passed; both registry and identity contracts say one `ApplicationId` has exactly one owning `TenantId`, reject authoritative `InstallationId`, and require a separate tenant-owned application registration for each tenant-facing integration.
 
 - [x] H5: Identity/signup/link/unlink/recovery/merge/split scenarios and negative mutations reject duplicate creation, silent merge, stale authority and cross-application correlation.

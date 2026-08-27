@@ -137,6 +137,8 @@ A parent cannot cancel, overwrite or manufacture a child's post-effect state. Re
 
 Cancellation is a command against the Operation revision, not a socket disconnect. It may produce `cancelled-before-effect` only while effect knowledge is `not-attempted` or positively `not-committed`. At or after `effect-commit-pending`, cancellation records `cancellation-requested`; the owner first resolves the commit. If committed, required post-effect obligations continue and the result cannot say cancelled. Supersession and expiry obey the same boundary.
 
+`cancellation-requested` is the sole canonical cancellation annotation. It records request identity, requested time, observed Operation revision, requester authority and disposition (`pending-resolution`, `stopped-optional-work`, `effect-already-committed`, or `refused`). It is never a phase, `effect_knowledge`, `final_outcome` or compact `status`; phrases such as “cancellation requested after effect” are prose descriptions of this annotation with committed effect knowledge, not additional writable values.
+
 The irreversible boundary for an authoritative command is the database commit that changes the target aggregate and Operation link together. An external handoff has its own effect identity and irreversibility evidence. Neither successful enqueue nor an HTTP response proves external observation; unknown external effect remains explicit.
 
 ## Retention, erasure and restore

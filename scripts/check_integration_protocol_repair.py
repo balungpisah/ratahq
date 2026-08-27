@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Textual/cross-card alarms for the human-identity and integration repair.
+"""Textual and cross-card alarms for the identity/integration repair.
 
-These checks prove that reviewed contracts and contradiction sentinels are
-present. They do not prove biological uniqueness, protocol correctness,
-security, interoperability, implementation, deployment, or production fitness.
+These checks prove only that a declared inventory of current normative consumers
+contains the reviewed contracts and no known contradiction sentinel. They do not
+prove biological uniqueness, semantic coherence, protocol correctness, security,
+interoperability, implementation, deployment, or production fitness. Independent
+exact-commit review remains the semantic-closure gate.
 """
 
 from __future__ import annotations
@@ -23,11 +25,56 @@ OAUTH = "architecture/oauth-delegation-and-grant-lifecycle.md"
 EVENT = "architecture/event-delivery-security-and-control-notices.md"
 EVOLUTION = "architecture/api-schema-evolution-and-retention.md"
 CONTRACT = "architecture/application-api-and-event-contract.md"
+AUTH_CRYPTO = "architecture/authentication-and-cryptographic-stack-decision.md"
+SESSION = "architecture/authentication-session-and-recovery.md"
+AUTHORITATIVE_STATE = "architecture/authoritative-state-and-lifecycle.md"
+SYSTEM_MAP = "architecture/system-context-and-module-map.md"
+MODULE_CATALOG = "architecture/module-interface-catalog.md"
+PERSISTENCE = "architecture/authoritative-persistence-and-transaction-decision.md"
+CONSISTENCY = "architecture/consistency-and-failure-model.md"
+SCENARIOS = "trust/architecture-stress-scenarios.md"
+VOCABULARY = "vision/vocabulary.md"
 RESEARCH = "prior-art/api-event-and-versioning-research.md"
 LEDGER = "references/integration-protocol-arxiv-search-ledger-2026-08-28.md"
-RECONCILIATION = "prior-art/integration-protocol-review-b9a542c-reconciliation.md"
-REVIEW = "references/ratahq-okf-0.2-integration-protocol-cold-review-b9a542c.md"
-REVIEW_SHA256 = "55d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103"
+
+OLD_RECONCILIATION = "prior-art/integration-protocol-review-b9a542c-reconciliation.md"
+OLD_REVIEW = "references/ratahq-okf-0.2-integration-protocol-cold-review-b9a542c.md"
+OLD_REVIEW_SHA256 = "55d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103"
+OLD_REVIEW_COMMIT = "b9a542c6e27ffdd468ac398b2468b723027e353f"
+OLD_FINDINGS = ("IP-B01", "IP-M01", "IP-M02", "IP-M03", "IP-M04", "IP-M05", "IP-M06", "IP-m01")
+OLD_NOTES = ("IP-N01", "IP-N02", "IP-N03", "IP-N04")
+
+FIP_RECONCILIATION = "prior-art/identity-integration-review-3a7db4e-reconciliation.md"
+FIP_REVIEW = "references/ratahq-okf-0.2-identity-integration-cold-review-3a7db4e.md"
+FIP_REVIEW_SHA256 = "102dfae0ba246db0523005905c6831d00a94f5fdf7cf10ea9f06a9ed3279525f"
+FIP_REVIEW_COMMIT = "3a7db4e8adccf1b8c579157e127cd1e3dbebe3f0"
+FIP_FINDINGS = ("FIP-B01", "FIP-M01", "FIP-M02", "FIP-M03", "FIP-M04", "FIP-m01", "FIP-m02", "FIP-m03")
+FIP_NOTES = ("FIP-N01", "FIP-N02", "FIP-N03", "FIP-N04", "FIP-N05")
+
+
+# FIP-M04's declared reviewable inventory. A card that starts making one of
+# these normative claims must be added here in the same change.
+NORMATIVE_CONSUMERS: dict[str, tuple[str, ...]] = {
+    "operation-state": (
+        OPERATION, DECISION, CONTRACT, SYSTEM_MAP, MODULE_CATALOG,
+        PERSISTENCE, CONSISTENCY, SCENARIOS,
+    ),
+    "oauth-principal-variants": (
+        OAUTH, AUTH_CRYPTO, DECISION, CONTRACT, SYSTEM_MAP, MODULE_CATALOG,
+        AUTHORITATIVE_STATE,
+    ),
+    "membership-and-application-owner": (
+        IDENTITY, SESSION, REGISTRY, DECISION, VOCABULARY,
+        AUTHORITATIVE_STATE, MODULE_CATALOG,
+    ),
+    "event-enrollment": (EVENT, EVOLUTION, CONTRACT, DECISION),
+    "event-gap-and-cursor": (EVENT, EVOLUTION, CONTRACT, DECISION, PERSISTENCE),
+}
+
+ACTIVE_ROOTS = (
+    "vision", "architecture", "passport", "trust", "evidence", "rating",
+    "ontology", "applications", "governance", "operations",
+)
 
 
 def normalized(text: str) -> str:
@@ -42,11 +89,37 @@ def read(bundle: Path, relative: str, errors: list[str]) -> str:
         return ""
 
 
+def read_repo(bundle: Path, relative: str, errors: list[str]) -> str:
+    try:
+        return (bundle.parent / relative).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        errors.append(f"missing or unreadable repository artifact {relative}: {exc}")
+        return ""
+
+
 def require(text: str, relative: str, phrases: dict[str, str], errors: list[str]) -> None:
     haystack = normalized(text)
     for phrase, label in phrases.items():
         if normalized(phrase) not in haystack:
             errors.append(f"{relative} lacks {label}: {phrase}")
+
+
+def forbid(text: str, relative: str, phrases: tuple[str, ...], label: str, errors: list[str]) -> None:
+    haystack = normalized(text)
+    for phrase in phrases:
+        if normalized(phrase) in haystack:
+            errors.append(f"{relative} contains {label}: {phrase}")
+
+
+def inventory_texts(bundle: Path, name: str, errors: list[str]) -> dict[str, str]:
+    return {relative: read(bundle, relative, errors) for relative in NORMATIVE_CONSUMERS[name]}
+
+
+def active_markdown(bundle: Path):
+    for root_name in ACTIVE_ROOTS:
+        root = bundle / root_name
+        if root.exists():
+            yield from root.rglob("*.md")
 
 
 def check_identity(bundle: Path, errors: list[str]) -> None:
@@ -63,55 +136,68 @@ def check_identity(bundle: Path, errors: list[str]) -> None:
         "presentation aliases": "pseudonym privacy",
         "does not authorize an ambient dossier": "anti-dossier boundary",
     }, errors)
-    current_roots = (
-        "vision", "architecture", "passport", "trust", "evidence", "rating",
-        "ontology", "applications", "governance", "operations",
-    )
     forbidden = (
         "identity context is not a claim of one biological human",
         "a person may retain multiple deliberately unlinked contexts",
         "one subjectid names one identity context, not necessarily one human",
         "multiple deliberately unlinked identity contexts remain legitimate",
     )
-    for root_name in current_roots:
-        root = bundle / root_name
-        if not root.exists():
-            continue
-        for path in root.rglob("*.md"):
-            body = normalized(path.read_text(encoding="utf-8"))
-            for phrase in forbidden:
-                if phrase in body:
-                    errors.append(
-                        f"{path.relative_to(bundle)} retains superseded identity doctrine: {phrase}"
-                    )
+    for path in active_markdown(bundle):
+        body = normalized(path.read_text(encoding="utf-8"))
+        for phrase in forbidden:
+            if phrase in body:
+                errors.append(f"{path.relative_to(bundle)} retains superseded identity doctrine: {phrase}")
 
 
 def check_membership(bundle: Path, errors: list[str]) -> None:
-    identity = read(bundle, IDENTITY, errors)
-    registry = read(bundle, REGISTRY, errors)
-    decision = read(bundle, DECISION, errors)
+    texts = inventory_texts(bundle, "membership-and-application-owner", errors)
+    identity, registry = texts[IDENTITY], texts[REGISTRY]
     require(identity, IDENTITY, {
         "one person may have memberships in many applications": "many memberships per human",
         "one active membership binds exactly one `SubjectId` to exactly one `ApplicationId`": "membership cardinality",
         "one (`SubjectId`, `ApplicationId`) pair has at most one active membership": "pair uniqueness",
         "one active exact `ExternalPrincipalRef` or `ApplicationAccountRef` resolves to at most one `SubjectId`": "principal uniqueness",
         "OAuth and direct signup both enter one explicit `create-or-bind-membership` ceremony": "shared signup/binding lifecycle",
-        "Create provisional person": "provisional signup branch",
-        "Quarantine possible duplicate": "duplicate quarantine branch",
+        "internal canonical `MembershipId`": "canonical internal membership name",
+        "Applications never receive `MembershipId`": "internal membership nondisclosure",
+        "`ApplicationMembershipHandle` scoped to that one `ApplicationId`": "public membership handle",
+        "that application's one immutable owning `TenantId`": "membership owner immutability",
+        "tenant-change successor application requires an expressly rebound membership": "successor membership rule",
         "There is no normative `InstallationId` aggregate": "installation rejection",
     }, errors)
-    require(registry, REGISTRY, {
-        "Every application record has": "registry record",
-        "exactly one owning `TenantId`": "application tenant cardinality",
-        "system-created singleton tenant": "standalone tenancy",
+    require(texts[VOCABULARY], VOCABULARY, {
+        "opaque internal `MembershipId`": "canonical membership vocabulary",
+        "`ApplicationMembershipHandle` exposed only when one application": "public handle vocabulary",
     }, errors)
-    require(decision, DECISION, {
+    require(registry, REGISTRY, {
+        "exactly one immutable owning tenant for the full lifetime of its `ApplicationId`": "identifier-lifetime owner immutability",
+        "An application identifier is never moved to a different tenant": "no owner mutation",
+        "registers a successor `ApplicationId` under the new tenant": "successor application transition",
+        "old identifiers, grants, tokens, handles, subscriptions and idempotency coordinates never become valid for the successor": "predecessor non-authority",
+        "tenant change always creates a successor `ApplicationId`; it never mutates `ApplicationId -> TenantId`": "tenant-change exact rule",
+    }, errors)
+    require(texts[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
+        "Every `ApplicationId` belongs immutably to exactly one canonical non-null `TenantId`": "state inventory immutability",
+        "A tenant change creates a new successor `ApplicationId`": "state inventory succession",
+    }, errors)
+    require(texts[DECISION], DECISION, {
         "Every `ApplicationId` resolves to exactly one owning `TenantId`": "integration tenant cardinality",
         "A product offered to several tenants registers a distinct tenant-owned `ApplicationId` per tenant": "multi-tenant product representation",
         "rejected independent `InstallationId` model": "integration installation rejection",
-        "OAuth binding and direct signup enter the same governed application-membership lifecycle": "integration membership lifecycle",
+        "`MembershipId`": "integration internal membership name",
+        "`ApplicationMembershipHandle`": "integration public membership handle",
     }, errors)
-    combined = normalized("\n".join((identity, registry, decision)))
+    for path in active_markdown(bundle):
+        if "ApplicationMembershipId" in path.read_text(encoding="utf-8"):
+            errors.append(f"{path.relative_to(bundle)} invents forbidden membership type ApplicationMembershipId")
+    for relative, text in texts.items():
+        forbid(text, relative, (
+            "`ApplicationId -> TenantId` may change",
+            "the same `ApplicationId` moves to the new tenant",
+            "transfer reuses the existing `ApplicationId`",
+            "predecessor credentials remain valid for the successor",
+        ), "mutable application-owner semantics", errors)
+    combined = normalized("\n".join(texts.values()))
     for phrase in (
         "one application may have many tenant installations",
         "application/tenant/installation/environment/client",
@@ -123,43 +209,169 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
 
 
 def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
-    operation = read(bundle, OPERATION, errors)
-    oauth = read(bundle, OAUTH, errors)
+    operations = inventory_texts(bundle, "operation-state", errors)
+    oauths = inventory_texts(bundle, "oauth-principal-variants", errors)
+    operation, oauth = operations[OPERATION], oauths[OAUTH]
     require(operation, OPERATION, {
         "exactly one canonical **`Operation` aggregate**": "singular operation",
         "sole owner": "operation owner",
         "One normative state model": "normative lifecycle",
-        "effect-commit-pending": "irreversible boundary phase",
-        "external-effect-unknown": "external uncertainty",
-        "There is no `cancelled-after-effect`": "post-effect cancellation prohibition",
-        "`accepted`, `blocked`, and `partially-complete` are not independent Operation states": "rival state rejection",
-        "minimum non-reconstructive Operation tombstone": "operation erasure/tombstone",
+        "`registered`": "registered phase",
+        "`evaluating`": "evaluating phase",
+        "`effect-commit-pending`": "irreversible-boundary phase",
+        "`effect-committed`": "committed phase",
+        "`post-effect`": "post-effect phase",
+        "`reconciling`": "reconciling phase",
+        "`terminal`": "terminal phase",
+        "`not-attempted`": "not-attempted knowledge",
+        "`not-committed`": "not-committed knowledge",
+        "`commit-in-flight`": "commit-in-flight knowledge",
+        "`external-effect-unknown(effect-id)`": "external-effect uncertainty",
+        "`indeterminate(recovery-reference)`": "indeterminate knowledge",
+        "`rejected-before-effect(reason)`": "rejected final outcome",
+        "`cancelled-before-effect`": "cancelled final outcome",
+        "`superseded-before-effect(successor-operation)`": "superseded final outcome",
+        "`expired-before-effect`": "expired final outcome",
+        "The canonical operation resource exposes `phase`, `effect_knowledge`, `final_outcome`": "canonical public fields",
+        "`accepted`, `blocked`, and `partially-complete` are not independent Operation states": "rival-state rejection",
+        "`cancellation-requested` is the sole canonical cancellation annotation": "canonical cancellation annotation",
+        "minimum non-reconstructive Operation tombstone": "operation tombstone",
         "target aggregate revision": "transaction/domain link",
     }, errors)
-    require(oauth, OAUTH, {
-        "owns the complete OAuth delegation lifecycle": "OAuth lifecycle owner",
-        "`OAuthClient`": "client aggregate",
-        "`AuthorizationTransaction` including PAR": "PAR aggregate",
-        "`ConsentDecision`": "consent aggregate",
-        "`AuthorizationGrant`": "grant aggregate",
-        "`AuthorizationCode`": "code aggregate",
-        "`AccessTokenRecord`": "token aggregate",
-        "`RefreshTokenFamily`": "refresh aggregate",
-        "PAR acceptance": "PAR revalidation cut",
-        "Rendering and approval": "approval revalidation cut",
-        "Authorization-code issuance and redemption": "code cut",
-        "Access-token issuance and refresh": "token/refresh cut",
-        "Introspection": "introspection cut",
-        "6. **Protected effect:** the resource/domain owner validates": "effect cut",
-        "OIDC relying-party and OAuth authorization-server separation": "role separation",
-        "Human duplicate/merge/split correction": "identity correction disposition",
+    require(operations[DECISION], DECISION, {
+        "does not restate an Operation enum or transition table": "no decision-local enum",
+        "sole authority for the exact `phase`, `effect_knowledge`, `final_outcome`": "operation authority link",
+        "partial completion is a derived parent-batch summary rather than a writable Operation state": "batch projection",
     }, errors)
+    require(operations[CONTRACT], CONTRACT, {
+        "authoritative `phase`, `effect_knowledge`, `final_outcome`": "API canonical fields",
+        "compact `status`, when needed, is only the total derived projection": "API projection rule",
+        "`partially-complete` is permitted only as the derived summary": "API batch-only partial",
+        "canonical `cancellation-requested` annotation": "API cancellation annotation",
+    }, errors)
+    require(operations[SYSTEM_MAP], SYSTEM_MAP, {
+        "one authoritative command `Operation` aggregate": "system-map singular operation",
+        "phase/effect/final result": "system-map canonical dimensions",
+        "rival status derived from HTTP/queue/worker state": "system-map rival rejection",
+    }, errors)
+    require(operations[MODULE_CATALOG], MODULE_CATALOG, {
+        "one authoritative `Operation` aggregate": "module-catalog singular operation",
+        "phase, effect knowledge, final outcome": "module-catalog canonical dimensions",
+        "neither keeps a rival operation status": "module-catalog rival rejection",
+    }, errors)
+    require(operations[PERSISTENCE], PERSISTENCE, {
+        "one authoritative [`Operation`]": "persistence singular operation",
+        "canonical phase, effect knowledge and final outcome": "persistence canonical dimensions",
+        "one writable operation/idempotency authority": "persistence singular writer",
+        "map into the canonical Operation fields rather than becoming a second state machine": "persistence observation mapping",
+    }, errors)
+    require(operations[CONSISTENCY], CONSISTENCY, {
+        "one canonical [`Operation`]": "consistency singular operation",
+        "sole owner of this aggregate": "consistency singular owner",
+        "does not persist a rival operation status": "consistency rival rejection",
+    }, errors)
+    require(operations[SCENARIOS], SCENARIOS, {
+        "canonical `cancellation-requested` annotation": "scenario canonical cancellation",
+        "not a phase, final outcome or compact status": "scenario annotation classification",
+    }, errors)
+    rival_operation = (
+        "`commit-unknown`",
+        "`post-commit-processing`",
+        "`awaiting-external-effect`",
+        "`cancellation-requested-after-effect`",
+        "authoritative Operation phases are `admission`",
+        "authoritative phases are `admission`, `reserved`, `committing`",
+        "`commit-unknown`, `committed`, `post-commit-processing`",
+        "`awaiting-external-effect`, `external-effect-unknown`, and `terminal`",
+        "Operation states are `accepted`, `running`, `blocked`, `partially-complete`",
+        "operation resource states are `accepted`, `running`, `blocked`",
+        "canonical status cancellation-requested-after-effect",
+    )
+    for relative, text in operations.items():
+        forbid(text, relative, rival_operation, "rival Operation vocabulary", errors)
+
+    require(oauth, OAUTH, {
+        "exactly two disjoint authorization families": "two principal families",
+        "human delegation": "human variant",
+        "subjectless workload authority": "workload variant",
+        "`WorkloadPrincipal`": "workload principal aggregate",
+        "`WorkloadMandateDecision`": "workload mandate aggregate",
+        "`WorkloadAuthorizationGrant`": "workload grant aggregate",
+        "`ClientCredentialsTransaction`": "client-credentials transaction aggregate",
+        "`WorkloadMandateDecision` | Authority, policy, and grants": "workload mandate owner row",
+        "`WorkloadAuthorizationGrant` | Authority, policy, and grants | The subjectless variant": "workload grant owner row",
+        "`ClientCredentialsTransaction` | Authority, policy, and grants": "client-credentials owner row",
+        "`AccessTokenRecord`": "tagged access-token aggregate",
+        "`human-delegation(AuthorizationGrantId, SubjectId)`": "human token tag",
+        "`workload-authority(WorkloadAuthorizationGrantId, WorkloadPrincipalId)`": "workload token tag",
+        "Authority, policy, and grants module** owns every authorization transaction": "OAuth aggregate owner",
+        "Tenant and application registry owns client and workload-principal registration": "registry boundary",
+        "Resource/domain owners alone own the authoritative API action": "effect owner",
+        "Workload authorization grant | `active`, `restricted`, `suspended`, `contested`, `incident-held`": "workload grant lifecycle",
+        "Subjectless-workload issuance and current-authority cuts": "workload cut section",
+        "Mandate and grant creation": "mandate/grant cut",
+        "Client-credentials token request and issuance": "issuance cut",
+        "Workload-token introspection and revocation": "introspection/revocation cut",
+        "Workload protected read/effect": "protected-effect cut",
+        "zero refresh families": "zero workload refresh cardinality",
+        "No refresh token is issued": "no workload refresh issuance",
+        "cannot convert, exchange, refresh or restore into each other": "variant non-conversion",
+        "no `SubjectId`, nullable subject field, synthetic human": "no fake or nullable human",
+    }, errors)
+    require(oauths[AUTH_CRYPTO], AUTH_CRYPTO, {
+        "separate subjectless workload variant": "authentication workload variant",
+        "`WorkloadMandateDecision` and `WorkloadAuthorizationGrant`": "authentication workload authority",
+        "no fake/null `SubjectId`": "authentication no fake subject",
+        "human consent or refresh family and cannot convert into human delegation": "authentication refresh/conversion refusal",
+    }, errors)
+    require(oauths[DECISION], DECISION, {
+        "non-human profile is Client Credentials for a registered confidential client acting only under a pre-existing subjectless workload mandate and grant": "decision workload variant",
+        "one explicit current subjectless workload grant": "decision explicit workload authority",
+        "Workload tokens are short-lived and never receive refresh tokens": "decision no workload refresh",
+        "Neither grant or token variant can convert or exchange into the other": "decision non-conversion",
+        "introspection and every protected read/effect": "decision workload effect cut",
+    }, errors)
+    require(oauths[CONTRACT], CONTRACT, {
+        "exactly one applicable principal variant": "request principal union",
+        "subjectless workload principal/grant": "request workload variant",
+        "Client authentication alone is never authorization": "client-auth non-authority",
+        "no fake/null `SubjectId` or membership": "contract no fake subject",
+        "disjoint principal variants cannot convert": "contract non-conversion",
+    }, errors)
+    require(oauths[MODULE_CATALOG], MODULE_CATALOG, {
+        "subjectless workload seam": "module workload seam",
+        "`WorkloadMandateDecision`, `WorkloadAuthorizationGrant`, `ClientCredentialsTransaction`": "module workload aggregates",
+        "zero workload refresh": "module no refresh",
+        "fake/null-human rejection": "module fake-human refusal",
+        "principal-variant conversion refusal": "module conversion refusal",
+    }, errors)
+    require(oauths[SYSTEM_MAP], SYSTEM_MAP, {
+        "subjectless workload principals": "system-map workload principal",
+        "subjectless workload mandates/grants/client-credentials transactions": "system-map workload authority",
+        "disjoint human/workload OAuth transitions": "system-map variant separation",
+    }, errors)
+    require(oauths[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
+        "workload scope binds a non-human `WorkloadPrincipal` and contains no subject or membership": "state workload subjectlessness",
+        "Workload tokens have no refresh family or conversion to human delegation": "state refresh/conversion refusal",
+    }, errors)
+    rival_oauth = (
+        "`WorkloadAccessTokenRecord`",
+        "workload grants use a nullable `SubjectId`",
+        "workload tokens bind a synthetic `SubjectId`",
+        "workload requests require `SubjectId = null`",
+        "client authentication alone creates a workload permit",
+        "workload access tokens may receive refresh tokens",
+        "workload grants may convert into human grants",
+        "human grants may convert into workload grants",
+    )
+    for relative, text in oauths.items():
+        forbid(text, relative, rival_oauth, "OAuth principal-role contradiction", errors)
 
 
 def check_event_evolution(bundle: Path, errors: list[str]) -> None:
-    event = read(bundle, EVENT, errors)
-    evolution = read(bundle, EVOLUTION, errors)
-    require(event, EVENT, {
+    enrollment = inventory_texts(bundle, "event-enrollment", errors)
+    gaps = inventory_texts(bundle, "event-gap-and-cursor", errors)
+    require(enrollment[EVENT], EVENT, {
         "The canonical `DomainEventId` is an internal audit and outbox coordinate": "internal event identity",
         "It is never placed in a public envelope": "internal ID nondisclosure",
         "CloudEvents uniqueness is the tuple **(`source`, `id`)**": "CloudEvents uniqueness scope",
@@ -168,45 +380,197 @@ def check_event_evolution(bundle: Path, errors: list[str]) -> None:
         "`delivery_id`": "delivery coordinate",
         "Exact HTTP message-signature profile": "signature profile",
         "Public target reconstruction": "target reconstruction",
-        "Signing metadata, rotation, revocation, and compromise": "key metadata lifecycle",
-        "Hostile destination and SSRF contract": "endpoint validation",
         "classified at connection time": "connection-time address check",
         "redirects are never followed": "redirect prohibition",
         "Independent lifecycle/control-notice channel": "separate notice channel",
-        "Ordinary event quota exhaustion": "protected notice capacity",
         "expired-unacknowledged": "notice expiry/remedy state",
     }, errors)
-    require(evolution, EVOLUTION, {
+    require(enrollment[EVOLUTION], EVOLUTION, {
         "Problem type or machine error code": "error compatibility",
         "Retry and backoff": "retry compatibility",
         "Event acknowledgement": "ack compatibility",
-        "Event subscription negotiation": "event opt-in",
         "Privacy or authority tightening": "security-tightening classification",
         "Deprecation and emergency retirement": "emergency retirement",
         "There is no indefinite per-operation, per-event, or per-person compatibility history": "finite record history",
         "A non-reconstructive tombstone contains no canonical `SubjectId`": "non-reconstruction contract",
     }, errors)
+    enrollment_requirements = {
+        EVENT: {
+            "resolves it once against a governed catalog version and freezes the resulting explicit set and digest": "frozen event set",
+            "A type defined later is never added automatically": "no future auto-enrollment",
+            "no future-category enrollment capability is selected": "categorical enrollment decision",
+        },
+        EVOLUTION: {
+            "wildcard resolves once to a versioned explicit approved set and never means future automatic enrollment": "evolution categorical rule",
+            "Wildcard never denotes a live category": "no live wildcard",
+            "No future-category enrollment capability is selected": "no future enrollment",
+        },
+        CONTRACT: {
+            "Wildcard syntax is resolved once to that versioned explicit set and then frozen": "contract frozen wildcard",
+            "a type defined later never joins automatically": "contract no future enrollment",
+            "neither wildcard nor version negotiation auto-enrolls them": "contract negotiation refusal",
+        },
+        DECISION: {
+            "Wildcard syntax resolves once against a governed catalog version and freezes that set and digest": "decision frozen wildcard",
+            "A later-defined type is never enrolled automatically": "decision no future enrollment",
+            "no future-category enrollment capability is selected": "decision categorical rule",
+        },
+    }
+    for relative, phrases in enrollment_requirements.items():
+        require(enrollment[relative], relative, phrases, errors)
+    for relative, text in enrollment.items():
+        forbid(text, relative, (
+            "unless the contract already declared a safe wildcard class",
+            "wildcard subscriptions automatically receive later event types",
+            "future event types may join the frozen set automatically",
+            "a wildcard denotes a live event category",
+            "version negotiation may auto-enroll new event types",
+        ), "future event auto-enrollment", errors)
+
+    gap_requirements = {
+        EVENT: {
+            "public resource revision | Optional positive integer emitted as `ratahqrevision`": "resource revision",
+            "Opaque random `ratahqstream` plus positive integer `ratahqsequence`, which must appear together": "stream and contiguous sequence",
+            "there is no global order": "no global order",
+            "Bound to application, subscription revision, approved event-set digest": "scoped cursor",
+            "per-stream `contiguous_watermark`": "contiguous watermark",
+            "must not advance over a missing, quarantined, or unresolved position": "no advance across gap",
+            "returns a bounded page": "bounded catch-up",
+            "`current-state` supplies": "current-state closure",
+            "`tombstone` closes": "tombstone closure",
+            "`unavailable` closes": "unavailable closure",
+            "exact current binding": "current cursor binding",
+            "under current authority": "current reconciliation authority",
+        },
+        CONTRACT: {
+            "subscription-scoped public resource `ratahqrevision`": "contract resource revision",
+            "`ratahqstream` and contiguous `ratahqsequence`": "contract stream/sequence",
+            "there is no global order": "contract no global order",
+            "opaque cursor plus per-stream contiguous watermarks and bounded typed items": "contract cursor/watermark",
+            "neither server nor receiver advances the affected watermark": "contract no gap advance",
+            "`current-state`, minimized `tombstone`, or non-enumerating `unavailable`": "contract terminal closure",
+            "currently authorized": "contract current authorization",
+        },
+        DECISION: {
+            "subscription-scoped public resource revision": "decision resource revision",
+            "random stream alias and contiguous sequence together": "decision stream/sequence",
+            "no global order exists": "decision no global order",
+            "opaque cursor bound to the application, subscription revision": "decision scoped cursor",
+            "per-stream contiguous watermarks": "decision watermarks",
+            "neither server nor receiver advances that watermark": "decision no gap advance",
+            "returns bounded pages": "decision bounded catch-up",
+            "`current-state`, minimized `tombstone`, or non-enumerating `unavailable`": "decision terminal closure",
+            "require current application/subscription/grant/purpose/resource/field/policy authority": "decision current authorization",
+        },
+        EVOLUTION: {
+            "public resource revision, declared stream/sequence, cursor binding, contiguous-watermark, gap": "evolution observable coordinates",
+            "There is no global order": "evolution no global order",
+            "a cursor never advances across an unresolved gap": "evolution no gap advance",
+            "retained catch-up is bounded and checked under current authorization": "evolution bounded authorized catch-up",
+            "current-state, tombstone, or unavailable result": "evolution closure",
+        },
+        PERSISTENCE: {
+            "a sequence gap blocks contiguous watermark advancement": "persistence no gap advance",
+            "periodic durable scan closes missed-notification gaps": "persistence recovery scan",
+        },
+    }
+    for relative, phrases in gap_requirements.items():
+        require(gaps[relative], relative, phrases, errors)
+    for relative, text in gaps.items():
+        forbid(text, relative, (
+            "event sequence provides a global order",
+            "webhook arrival order is authoritative",
+            "the cursor may advance across an unresolved gap",
+            "unbounded catch-up is permitted",
+            "historical authorization is sufficient for catch-up",
+            "erased payload may be reconstructed for catch-up",
+            "resource and stream coordinates are shared across subscriptions",
+        ), "gap/cursor reconciliation contradiction", errors)
+
+
+def verify_review_artifact(
+    review: str,
+    relative: str,
+    expected_sha: str,
+    expected_lines: int,
+    commit: str,
+    verdict: str,
+    count_phrases: tuple[str, ...],
+    ids: tuple[str, ...],
+    errors: list[str],
+) -> None:
+    if not review:
+        return
+    digest = hashlib.sha256(review.encode("utf-8")).hexdigest()
+    if digest != expected_sha:
+        errors.append(f"{relative} SHA-256 mismatch: {digest}")
+    if len(review.splitlines()) != expected_lines:
+        errors.append(f"{relative} must contain exactly {expected_lines} lines")
+    require(review, relative, {commit: "exact reviewed commit", verdict: "rejected verdict"}, errors)
+    for phrase in count_phrases:
+        if phrase not in review:
+            errors.append(f"{relative} lacks exact finding-count evidence: {phrase}")
+    for finding_id in ids:
+        count = len(re.findall(rf"^### {re.escape(finding_id)} —", review, flags=re.MULTILINE))
+        if count != 1:
+            errors.append(f"{relative} must contain exactly one heading for {finding_id}")
+
+
+def verify_reconciliation(
+    reconciliation: str,
+    relative: str,
+    ids: tuple[str, ...],
+    line_count: int,
+    digest: str,
+    verdict: str,
+    errors: list[str],
+) -> None:
+    require(reconciliation, relative, {
+        f"{line_count} lines": "report line count",
+        digest: "report SHA-256",
+        verdict: "rejected verdict",
+    }, errors)
+    for finding_id in ids:
+        if reconciliation.count(f"| {finding_id} |") != 1:
+            errors.append(f"{relative} must disposition {finding_id} in exactly one table row")
 
 
 def check_review(bundle: Path, errors: list[str]) -> None:
-    recon = read(bundle, RECONCILIATION, errors)
-    review = read(bundle, REVIEW, errors)
-    research = read(bundle, RESEARCH, errors)
-    ledger = read(bundle, LEDGER, errors)
-    if review:
-        digest = hashlib.sha256(review.encode("utf-8")).hexdigest()
-        if digest != REVIEW_SHA256:
-            errors.append(f"{REVIEW} SHA-256 mismatch: {digest}")
-        if len(review.splitlines()) != 329:
-            errors.append(f"{REVIEW} must contain exactly 329 lines")
-        if "b9a542c6e27ffdd468ac398b2468b723027e353f" not in review:
-            errors.append(f"{REVIEW} does not bind the exact reviewed commit")
-    for finding in ("IP-B01", "IP-M01", "IP-M02", "IP-M03", "IP-M04", "IP-M05", "IP-M06", "IP-m01"):
-        if recon.count(f"| {finding} |") != 1:
-            errors.append(f"{RECONCILIATION} must disposition {finding} exactly once")
-    for note in ("IP-N01", "IP-N02", "IP-N03", "IP-N04"):
-        if recon.count(f"| {note} |") != 1:
-            errors.append(f"{RECONCILIATION} must retain {note} exactly once")
+    old_recon = read(bundle, OLD_RECONCILIATION, errors)
+    old_review = read(bundle, OLD_REVIEW, errors)
+    fip_recon = read(bundle, FIP_RECONCILIATION, errors)
+    fip_review = read(bundle, FIP_REVIEW, errors)
+    verify_review_artifact(
+        old_review, OLD_REVIEW, OLD_REVIEW_SHA256, 329, OLD_REVIEW_COMMIT,
+        "not coherent enough to serve as the stable base",
+        ("| Blocker | 1 | IP-B01 |", "| Major | 6 | IP-M01 through IP-M06 |",
+         "| Minor | 1 | IP-m01 |", "| Note | 4 | IP-N01 through IP-N04 |"),
+        OLD_FINDINGS + OLD_NOTES, errors,
+    )
+    verify_reconciliation(
+        old_recon, OLD_RECONCILIATION, OLD_FINDINGS + OLD_NOTES, 329,
+        OLD_REVIEW_SHA256, "Not ready for further technology selection", errors,
+    )
+    verify_review_artifact(
+        fip_review, FIP_REVIEW, FIP_REVIEW_SHA256, 682, FIP_REVIEW_COMMIT,
+        "Not ready to proceed to the next architecture phase",
+        ("| Blocker | 1 | `FIP-B01` |", "| Major | 4 | `FIP-M01` through `FIP-M04` |",
+         "| Minor | 3 | `FIP-m01` through `FIP-m03` |",
+         "| Note / non-finding | 5 | `FIP-N01` through `FIP-N05` |"),
+        FIP_FINDINGS + FIP_NOTES, errors,
+    )
+    verify_reconciliation(
+        fip_recon, FIP_RECONCILIATION, FIP_FINDINGS + FIP_NOTES, 682,
+        FIP_REVIEW_SHA256, "Not ready to proceed to the next architecture phase", errors,
+    )
+    plan = read_repo(bundle, "PLAN.md", errors)
+    review_gate = read_repo(bundle, "gates/integration-protocol-repair/leaf-review-evidence.md", errors)
+    forbid(plan, "PLAN.md", ("application/tenant/install/client resolution",), "unmarked superseded installation wording", errors)
+    forbid(review_gate, "gates/integration-protocol-repair/leaf-review-evidence.md", ("each appear exactly once",), "overstated total-occurrence claim", errors)
+    require(review_gate, "gates/integration-protocol-repair/leaf-review-evidence.md", {
+        "one disposition table row per IP-N01 through IP-N04": "exact note-row claim",
+    }, errors)
+    research, ledger = read(bundle, RESEARCH, errors), read(bundle, LEDGER, errors)
     require(research, RESEARCH, {
         "agent-reported full-text reads with synthesis-only provenance": "honest reader evidence",
         "raw reader transcripts, PDF digests and page spans were not retained": "missing-artifact disclosure",
@@ -246,15 +610,15 @@ def main() -> int:
     if args.check in {"identity", "all"}:
         print("HUMAN IDENTITY MODEL: complete")
     if args.check in {"membership", "all"}:
-        print("APPLICATION MEMBERSHIP MODEL: complete")
+        print("APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers")
     if args.check in {"operation-oauth", "all"}:
-        print("OPERATION AND OAUTH LIFECYCLES: complete")
+        print("OPERATION AND OAUTH MODELS: structurally consistent across declared consumers")
     if args.check in {"event-evolution", "all"}:
-        print("EVENT AND EVOLUTION MODEL: complete")
+        print("EVENT AND EVOLUTION MODEL: structurally consistent across declared consumers")
     if args.check in {"review", "all"}:
-        print("INTEGRATION REPAIR REVIEW RECORD: reconciled")
+        print("REJECTED INTEGRATION REVIEWS: exact artifacts reconciled")
     if args.check == "all":
-        print("INTEGRATION PROTOCOL SEMANTIC REPAIR: complete")
+        print("INTEGRATION PROTOCOL TEXTUAL/STRUCTURAL ALARMS: pass (not semantic proof)")
     return 0
 
 

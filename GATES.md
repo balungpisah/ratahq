@@ -343,17 +343,17 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G65: Operations, OAuth lifecycles, queries, errors, events, webhook integrity, control notices, reconciliation, versioning, deprecation and SDKs have singular owners and exact failure/authority boundaries.
   CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check decision
   EXPECT: /COMMANDS: durable idempotent operation receipts/ and /EVENTS: signed at-least-once CloudEvents with catch-up/ and /EVOLUTION: explicit major and deprecation lifecycle/
-  EVIDENCE: One authoritative Operation resolves unknown commit/effect/cancellation/batches; OAuth objects have exact owners and six current-authority cuts. Subscription-scoped CloudEvents, attempt IDs, exact signing/endpoint validation, control notices, finite compatibility retention, RFC 9457 and thin SDK limits are explicit.
+  EVIDENCE: The decision checker passes after the second repair. Operation enum authority is singular; human/workload OAuth paths are disjoint and complete; frozen event enrollment and subscription-scoped revision/stream/sequence/cursor reconciliation are explicit; implementation remains unauthorized.
 
 - [x] G66: Current Rust serialization, schema validation/generation, event, problem, signing and OAuth candidates have exact dated versions and evidence-limited dispositions.
   CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check ecosystem
   EXPECT: /INTEGRATION ECOSYSTEM: dispositioned/
   EVIDENCE: Serde, JSON Schema, Utoipa/Schemars, Rust codegen, CloudEvents, AsyncAPI, HTTP problems, signatures/digests, JCS, OAuth and Axum are classified. No authorization-server framework, event generator, GraphQL or gRPC public stack is admitted.
 
-- [x] G67: The repaired integration selection is indexed, linked, mutation-tested, noncontradictory with prior decisions, placeholder-free and preserves all prior suites without authorizing implementation, deployment or production readiness.
+- [x] G67: The repaired integration selection is indexed, linked, mutation-tested, structurally consistent across declared consumers, placeholder-free and preserves all prior suites without authorizing implementation, deployment or production readiness; independent review remains the semantic gate.
   CHECK: bash scripts/test_technology_selection.sh
   EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
-  EVIDENCE: `bash scripts/test_technology_selection.sh` and the repair aggregate pass all prior suites, five technology leaves, repaired checks/mutations, OKF/index, placeholders and diff hygiene. OAuth-AS implementation, SDK languages, numeric limits, ingress/issuer topology, broker, dependencies, implementation, deployment and production validation remain open.
+  EVIDENCE: The declared-consumer checker and 45 mutations pass. Rebase, production-documentation, reference-architecture and technology-selection suites all pass; OKF/index and diff hygiene pass. Semantic closure and implementation/deployment/production authorization remain open.
 
 ## Human identity and integration-protocol semantic repair
 
@@ -364,23 +364,23 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 
 - [x] G69: OAuth and direct signup bind many application principals to one human through explicit lifecycle operations without treating authentication as proof of uniqueness, truth or authorization.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
-  EXPECT: /APPLICATION MEMBERSHIP MODEL: complete/
+  EXPECT: /APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers/
   EVIDENCE: The membership checker verifies create-or-bind branches, application membership/principal uniqueness, one owning tenant, no installation, provisional duplicate handling, app-scoped handles, merge/split and current authentication limits.
 
-- [x] G70: One authoritative operation model and one owned OAuth delegation lifecycle replace rival status vocabularies and unowned grant/token state.
+- [x] G70: One authoritative operation model and disjoint owned human/workload OAuth lifecycles replace rival status vocabularies and unowned grant/token state.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check operation-oauth
-  EXPECT: /OPERATION AND OAUTH LIFECYCLES: complete/
-  EVIDENCE: The lifecycle checker verifies singular Operation/Application ownership, target-domain atomic link, phase/effect/final state, transport/batch projection and tombstone; Registry owns clients and Authority owns PAR/consent/grant/code/token/refresh with six validation cuts.
+  EXPECT: /OPERATION AND OAUTH MODELS: structurally consistent across declared consumers/
+  EVIDENCE: The dedicated Operation card is the sole enum/transition authority across the declared consumer inventory. Registry-owned clients/workload principals and Authority-owned human/workload grant artifacts have disjoint lifecycles/cuts; 45 mutations reject rival enums and role confusion.
 
-- [x] G71: Event identifiers, signatures, endpoint validation, control notices and compatibility/retention rules close every delivery and evolution finding.
+- [x] G71: Event identifiers, signatures, endpoint validation, frozen enrollment, observable reconciliation, control notices and compatibility/retention rules close every delivery and evolution finding.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check event-evolution
-  EXPECT: /EVENT AND EVOLUTION MODEL: complete/
-  EVIDENCE: The event/evolution checker verifies internal-ID nondisclosure, (`source`,`id`) scope, two-recipient fixtures, signed subscription/attempt/target, metadata/compromise, connection-time DNS pinning, separate notice authority/capacity/remedy, semantic compatibility and finite non-reconstructive retention.
+  EXPECT: /EVENT AND EVOLUTION MODEL: structurally consistent across declared consumers/
+  EVIDENCE: Subscription-scoped event/resource/stream/revision/sequence/cursor coordinates, frozen approved sets, contiguous watermarks, no gap skipping, bounded catch-up, terminal reconciliation and independent control notices are consistent across four owner/consumer cards and mutation-tested.
 
-- [x] G72: The exact rejected review is preserved and all eight actionable findings plus retained notes have explicit dispositions backed by current cards and tests.
+- [x] G72: Both exact rejected reviews are preserved and every actionable finding plus retained note has an explicit disposition backed by current cards and cross-card tests.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check review
-  EXPECT: /INTEGRATION REPAIR REVIEW RECORD: reconciled/
-  EVIDENCE: The review checker binds exact `b9a542c…`, 329 lines and SHA-256 `55d249…`; IP-B01, IP-M01–M06, IP-m01 and IP-N01–N04 each have one explicit disposition. Seventeen destructive mutations pass.
+  EXPECT: /REJECTED INTEGRATION REVIEWS: exact artifacts reconciled/
+  EVIDENCE: The 329-line `b9a542c…` and 682-line `3a7db4e…` rejected reviews are SHA-256/commit/count bound. Both reconciliation tables disposition every finding/note, and the expanded checker/mutations pass without treating either rejection as readiness evidence.
 
 - [ ] G73: All leaf gates, negative mutations, OKF/index checks and historical suites pass, then a fresh independent exact-commit review reports no blocker or unresolved major.
   CHECK: bash scripts/test_integration_protocol_repair.sh && python3 scripts/check_integration_protocol_repair_review.py integration-protocol-repair-review-evidence.json

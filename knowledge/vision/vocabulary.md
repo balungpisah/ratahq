@@ -18,6 +18,8 @@ evidence_level: reasoned
 | --- | --- |
 | **Subject ID** | The opaque, never-reassigned canonical RataHQ identifier for one actual human. One human is intended to have at most one active canonical `SubjectId`; provisional or suspected duplicates are governed uncertainty/repair states, not legitimate personas. |
 | **Application membership** | The authoritative relationship between exactly one `SubjectId` and one `ApplicationId`. A human may have memberships in many applications through OAuth, direct signup, invitation, or migration; each membership remains application-scoped. |
+| **Membership ID** | The opaque internal `MembershipId` of one application-membership aggregate. It is never disclosed to an application or reused after termination. |
+| **Application membership handle** | An unpredictable, non-reassigned `ApplicationMembershipHandle` exposed only when one application must address its own membership relation. It resolves only inside that `ApplicationId` and is not a cross-application join key. |
 | **Presentation alias** | A name, pseudonym, role, or profile subordinate to one `SubjectId` and scoped to an application, community, recipient, or purpose. Alias linkage is protected and does not make the canonical ID public. |
 | **External principal** | A provider- and namespace-scoped account-control identifier that may authenticate or bind an application membership. It is not a human identifier, and one exact active principal may resolve to at most one active person/membership. |
 | **Trust ledger** | The durable history of scoped claims, trust assertions, evidence references, authority, provenance, consent, and lifecycle events. It is not a balance of trust or a stored reputation score. |
