@@ -1,0 +1,106 @@
+# Notes from Grid's first real consumer — for the rebuild
+
+Source: raya's integration (2026-08), written by the build verifier that drove
+Grid's write path end-to-end against the local sandbox (contract 0.4.0). Every
+item below comes from a real collision during integration, not from review.
+
+## Keep these — verified good under real use
+
+1. **The two-round-trip write ceremony.** `POST /record/challenges` returns the
+   canonical statement bytes, a nonce, and an expiry; the client signs exactly
+   those bytes; `POST /record` carries the origin presentation. "Sign exactly
+   what Grid will store" was provable from the outside. Keep it.
+
+2. **The byte-identical ambiguous-retry law.** When a commit's outcome is
+   unknown, the client resends the byte-identical record and presentation, and
+   Grid does an exact durable lookup and returns the original receipt. A fresh
+   nonce would turn convergence into conflict. This made a consumer-side
+   transactional outbox easy to prove correct. Keep it, word for word.
+
+3. **Typed refusals on an append-only ledger.** Every "no" was a stable code,
+   never a 500. Consumers can build honest state machines on top of that.
+
+4. **Deterministic dev fixtures.** Same seed, same keys, every run
+   (`ensure_dev_fixtures.sh`). Keep the determinism.
+
+5. **The domain laws.** Self-signals (actor == subject) refused. Capture-only
+   posture: the consumer captures human facts, Grid remembers and computes,
+   standing derived at read time. The closed rung ladder where only the top
+   rung ripples into standing. These carried real product weight downstream.
+
+## Fix these — each one cost real integration time
+
+1. **`statement_rejected` collapses too much.** A consumer fixing a record gets
+   one refusal at a time: missing_actor_person_id, then missing_claim, then
+   invalid_relationship, then subject_unavailable, then a terminal
+   `statement_rejected` that hides its reason from the wire, from gridctl, and
+   even from Grid's own server log (the log's `cause` field repeats the
+   collapsed code). Split the space:
+   - Shape errors (missing/invalid fields) are safe to disclose: name the
+     field, and return ALL of them in one response, not serially.
+   - Policy outcomes (capacity, admission state, grant policy) may stay
+     collapsed on the wire — by written policy, listed in the docs.
+   - The server log must always carry the true internal variant, even when
+     the wire collapses it. An operator reading their own logs should never
+     be as blind as the caller.
+
+2. **The served contract flattens the union and therefore lies.** The record
+   schema is one flat object where nearly every field is nullable, because it
+   is the union of all record kinds. So the contract says `claim: nullable`
+   while a participation requires it, and the only truth is the Rust source
+   (`SignalInput`, with `deny_unknown_fields`). Use a discriminated union
+   (OpenAPI `oneOf` per record kind) so the served contract alone tells a
+   stranger exactly what each kind requires.
+
+3. **One vocabulary, two spellings.** The HTTP wire wants `community_member`;
+   gridctl's typed JSON wants the Rust variant `CommunityMember`. The serde
+   representation leaked into the public interface. Pick one spelling, pin it
+   in the contract, use it in every layer including the CLI.
+
+4. **Every record kind × authority kind ships a runnable example, in CI.**
+   The consumer demo covers exactly one pair: human-key expert_voucher. There
+   is no working app-key participation example anywhere in the repo — and it
+   turned out an app-key participation could not be staged at all (identical
+   refusal through Grid's own gridctl), which nobody had noticed. Rule: if a
+   kind × authority pair has no passing executable example, either the docs
+   say "forbidden, here is why" or the build is red.
+
+5. **Credentials must not die silently.** The fixture bearer expired; the
+   remedy was re-minting fixtures AND restarting the service, because tokens
+   load at boot. For the rebuild: credential rotation without restart, an
+   `expires_at` printed beside every minted token (in the env file itself, so
+   a stale fixture is self-diagnosing), and the expired-token refusal already
+   names itself (`expired_bearer_token` — that part was good; keep it).
+
+6. **Seeding a sandbox must be one command.** Getting one admitted person
+   required building the CLI from source (`cargo build -p grid-cli`), wiring
+   an external signer program, and running a ~700-line demo script. Provide:
+   "seed me N admitted persons of both authority kinds", API-only, no
+   compilation step, documented next to the fixture script.
+
+7. **Small honesty gaps.**
+   - `request_id: null` on auth errors. Every response deserves a request id;
+     correlation is exactly what you need when auth fails.
+   - `GET /openapi.json` requires a bearer. The contract endpoint should be
+     readable without credentials so consumers can fetch, pin, and hash-verify
+     the contract before they have working auth.
+   - Any required header or binding that exists only in code (e.g. app-user
+     bindings) must appear in the served contract.
+
+8. **Build the hinges in from day one.** The two proposals raya filed against
+   0.4.0 were both "this was welded shut and an adopter needed a hinge":
+   - No correction lifecycle for a resolved verification, and no per-domain
+     verification projection (only person-wide aggregates).
+   - Sealed origin-inventory mode chosen implicitly (sealed is forever), no
+     authority-root rotation ceremony, batch activation needs a restart.
+   Corrections, rotations, and projections are cheap at birth and expensive
+   as retrofits. Decide each "is this append-only surface ever correctable,
+   and by what ceremony?" explicitly, in the design doc, before genesis.
+
+## The acceptance test for the rebuild
+
+A stranger holding only (a) the served contract, (b) one token, and (c) one
+seeding command can land every record kind in an afternoon — and every "no"
+they meet either names its field or is opaque by a policy the docs state out
+loud. Grid 0.4.0's laws were right; its surfaces assumed the consumer was its
+own author. Build the new surfaces for the stranger.

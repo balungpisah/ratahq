@@ -1,0 +1,47 @@
+---
+type: Principle
+title: Person-controlled disclosure
+description: A person authorizes passport information for a defined purpose, audience, and scope instead of making their history generally available.
+tags:
+  - person-control
+  - disclosure
+  - authorization
+  - privacy
+status: stable
+---
+
+# Person-controlled disclosure
+
+Control belongs to the person represented by the [living passport](living-passport.md). Holding information or evidence does not give RataHQ, a community, a recipient, or an edge application an open-ended right to disclose, reuse, or redistribute it.
+
+## Purpose-bound authorization
+
+Disclosure requires the person's purpose-bound authorization. The authorization connects a defined purpose with a defined audience and scope. It answers, in human terms:
+
+- what reliance purpose or relationship the disclosure serves;
+- who is intended to receive it;
+- which claims, context, and evidence are in scope;
+- the period during which the authorization applies; and
+- whether the person has changed or withdrawn it.
+
+These dimensions are product commitments, not a selected technical mechanism. How authorization is represented, transported, or enforced remains an implementation question.
+
+Before authorization, the person sees the proposed trust projection, its public [purpose profile](purpose-profile-and-materiality.md), the named recipient, the interpreting authority, the requested evidence classes and derived outputs, the coverage result, and the recipient's duties. Authorization obtained without that intelligible preview is invalid.
+
+## Selection, not exposure
+
+The person can construct a trust projection appropriate to the purpose rather than expose the entire passport or ledger-associated history. A concise claim may be sufficient; supporting context or evidence can be shared progressively when useful. Omitting information outside the authorized view is normal and must not be treated as suspicious. RataHQ must never reveal, count, characterize, or hint at hidden claims, including by labeling a view “adverse evidence excluded.” An interpreting authority may conclude only that authorized evidence is sufficient or not sufficient for its public purpose profile; it may not use inaccessible ledger knowledge to send an adverse omission signal.
+
+The [three clocks](three-clocks.md) do not override this boundary. Foundational information can remain private even when it is stable, accumulated achievements can be selectively presented, and living community activity can remain contextual. Stability, recency, and evidence strength do not independently authorize disclosure.
+
+Person control applies to the person's private material; it does not let the person rewrite an independent claimant's assertion. Independent authority likewise does not grant unlimited use. The [visibility and derivation policy](../trust/visibility-and-derivation-authority.md) separates admission, computation, disclosure, and explanation so neither side becomes absolute.
+
+## Intent and availability
+
+Current intent and availability require explicit treatment because they can change faster than the passport's historical information. A past willingness to collaborate, join, travel, provide help, or hear about requests is not continuing authorization. Applications should rely on the person's current state and the authorization attached to the present purpose.
+
+## Anti-dossier boundary
+
+RataHQ must not offer a public background-check database, a people-search surface, or unrestricted browsing of passport or ledger-associated histories. Person control is not satisfied merely by allowing corrections after broad publication. The default relationship is a person deliberately presenting an authorized projection to a particular recipient context.
+
+Control after delivery is necessarily limited but not abandoned. [Recipient duties](recipient-duties.md) bind use, retention, onward disclosure, lifecycle notices, and remedy; [retention, erasure, and exit](retention-erasure-and-exit.md) define what later withdrawal can and cannot change.

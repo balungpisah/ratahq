@@ -1,0 +1,87 @@
+---
+okf_version: "0.2"
+---
+
+# Start here
+
+* [North star](vision/north-star.md) - Trust earned somewhere should help a person begin somewhere new without becoming a universal judgment.
+* [The trust cold-start problem](vision/problem.md) - Community-earned trust becomes inaccessible or misleading when a person crosses a social boundary.
+* [Product boundary](vision/product-boundary.md) - RataHQ is trust-ledger and projection infrastructure for edge applications, not a universal reputation authority.
+* [Founding laws](vision/founding-laws.md) - Eighteen laws govern portable trust, global computation, contextual meaning, person control, and accountable reliance.
+* [Canonical product vocabulary](vision/vocabulary.md) - Canonical terms separate durable assertions, graph structure, trust outputs, presentation, and use.
+* [Economic alignment](vision/economic-alignment.md) - Revenue cannot purchase disclosure, favorable derivation, anchor power, or authority over a person.
+
+# Trust spine
+
+* [Trust model](trust/trust-model.md) - Five layers separate ledger, typed graph, network standing, recipient-relative trust, and evidence sufficiency.
+* [Trust ledger](trust/trust-ledger.md) - Durable scoped assertions and lifecycle events support reproducible derivation without storing a reputation balance.
+* [Typed trust graph](trust/typed-trust-graph.md) - A global multilayer derivation retains edge meaning so relationships cannot be treated as interchangeable.
+* [Trust outputs](trust/trust-outputs.md) - Network standing, recipient-relative trust, and evidence sufficiency answer different questions.
+* [Network standing](trust/network-standing.md) - A system-wide domain prior supports discovery across the shared graph without becoming universal rank.
+* [Recipient-relative trust](trust/recipient-relative-trust.md) - A recipient-rooted projection explains what prior this recipient may use for one purpose.
+* [Evidence sufficiency](trust/evidence-sufficiency.md) - Sufficiency decides whether authorized evidence can answer a bounded question independently of standing.
+* [Visibility and derivation authority](trust/visibility-and-derivation-authority.md) - Admission, retention, computation, disclosure, and explanation remain separate permissions.
+* [Trust anchors and governance](trust/trust-anchors-and-governance.md) - Pretrust allocation requires explicit scope, stewardship, transparency, contest, and capture resistance.
+* [Markov propagation hypothesis](trust/markov-propagation-hypothesis.md) - A typed restartable walk is a testable candidate, not a selected production formula.
+* [Transition from borrowed trust to direct experience](trust/direct-experience-transition.md) - Portable trust helps a relationship begin, then yields to sufficient relevant direct experience.
+* [Edge application contract](trust/edge-application-contract.md) - Applications declare reliance purpose, authorities, requested outputs, recipient duties, and update behavior.
+* [Technology affordances and limits](trust/technology-affordances-and-limits.md) - Current technology enables a testable global substrate but not truth, universal semantics, or attack-proof identity.
+* [Trust stress scenarios](trust/stress-scenarios.md) - Fifteen scenarios cover honest cold-start, semantic leakage, adversaries, governance, privacy, and lifecycle.
+
+# Semantic containment
+
+* [Semantic routing](ontology/semantic-routing.md) - Vocabulary relations constrain which trust paths are eligible before propagation determines reach.
+* [ESCO occupational vocabulary pack](ontology/esco-vocabulary-pack.md) - ESCO supports occupational containment but is not a universal ontology of people or trust.
+* [Cross-vocabulary mappings](ontology/cross-vocabulary-mappings.md) - Mappings are versioned consequential claims with evidence, authority, limits, and contest.
+
+# Person interface and control
+
+* [Living passport](passport/living-passport.md) - A person-controlled interface assembles authorized ledger material and contextual projections.
+* [Three clocks of passport information](passport/three-clocks.md) - Foundational, accumulating, and living cadences guide lifecycle without implying weight.
+* [Person-controlled disclosure](passport/person-controlled-disclosure.md) - A person authorizes information for a defined purpose, audience, and scope.
+* [Passport admission and minimization](passport/passport-admission.md) - Information enters only for a legitimate purpose in the least sensitive sufficient form.
+* [Purpose profiles and materiality](passport/purpose-profile-and-materiality.md) - Public reliance profiles define scope and sufficiency without leaking hidden facts.
+* [Recipient duties and downstream accountability](passport/recipient-duties.md) - Receipt carries presentation, use, retention, update, audit, and remedy duties.
+* [Coverage, absence, and unobserved contribution](passport/coverage-and-unobserved-contribution.md) - Observation gaps stay distinct from inactivity and distrust.
+* [Identity plurality and linkage](passport/identity-plurality.md) - Legitimate pseudonyms are supported and linkage remains sensitive evidence.
+* [Retention, erasure, and exit](passport/retention-erasure-and-exit.md) - Accountable history remains bounded by purpose, safety, law, source survival, and exit rights.
+
+# Activity and evidence
+
+* [Activity spectrum](evidence/activity-spectrum.md) - Ordinary discussion and app-tracked real activity support different limited inferences.
+* [Evidence kinds](evidence/evidence-kinds.md) - A provisional facet model preserves evidence origin and interpretation without freezing the taxonomy.
+* [Authority and claims](evidence/authority-and-claims.md) - A common claim envelope preserves provenance, consent, context, purpose, and contestability.
+* [Claim lifecycle](evidence/claim-lifecycle.md) - Evidence kinds declare withdrawal, correction, supersession, dispute, revocation, expiry, and finality.
+* [Collective contribution](evidence/collective-contribution.md) - Group outcomes and individual roles stay distinct so shared work is not falsely individualized.
+* [Attribution, authorship, and assistance](evidence/attribution-and-assistance.md) - Execution, authorship, judgment, responsibility, tools, and collaboration retain separate meanings.
+* [Community authority](evidence/community-authority.md) - Community claims and trust assertions require a declared mandate, process, operator, and contest path.
+* [Semantic portability](evidence/semantic-portability.md) - Claims carry source meaning while trust eligibility remains a separate routing decision.
+* [Dispute due process](evidence/dispute-due-process.md) - Disputes require standing, proportional interim treatment, a resolver, bounded process, and abuse resistance.
+
+# Rating and attack resistance
+
+* [Admissible rating questions](rating/admissible-rating-questions.md) - Questions remain narrower than people and refuse universal character or trust judgments.
+* [Rating principles](rating/rating-principles.md) - A rating compresses one named trust output without becoming a universal judgment.
+* [Rating vocabulary](rating/rating-vocabulary.md) - Coverage, strength, sufficiency, confidence, uncertainty, completeness, and recency remain distinct.
+* [Progressive disclosure for ratings](rating/progressive-disclosure.md) - A compact result opens to explanation, graph and method lineage, and permitted proof.
+* [Trust and rating attack model](rating/attack-model.md) - Identity, evidence, graph, anchors, semantics, interpretation, and disclosure all have attack surfaces.
+* [Rating form open question](rating/rating-form-open-question.md) - Percentiles, bands, categories, profiles, evidence indicators, narratives, and refusal remain under evaluation.
+
+# Edge applications
+
+* [Job-market passport](applications/job-market.md) - Community contribution and contextual trust can inform outside workflows without making RataHQ a marketplace or decision-maker.
+
+# Lineage and research
+
+* [Grid lineage](prior-art/grid-lineage.md) - Grid is consumer-tested prior art and an early iteration, not RataHQ's specification.
+* [ESCO and domain-routing lineage from Grid](prior-art/esco-grid-lineage.md) - Grid's ESCO-first packs and ISCO-08 hierarchy are retained as containment prior art.
+* [Raya lineage](prior-art/raya-lineage.md) - Raya connected community contribution to an early living-passport use while remaining distinct from integration testimony.
+* [First-consumer lessons](prior-art/first-consumer-lessons.md) - Successful properties and integration collisions remain available without freezing proposed remedies.
+* [Inheritance register](prior-art/inheritance-register.md) - Grid and Raya ideas are inherited, reopened, deferred, or rejected explicitly.
+* [Cold-review reconciliation](prior-art/cold-review-reconciliation.md) - Earlier passport-first reviews remain historically accurate and are not misrepresented as trust-model review.
+* [Trust propagation research](prior-art/trust-propagation-research.md) - Four verified papers constrain transitivity, credentials, formal attacks, pretrust, and bounded influence.
+* [Trust-ledger rebase register](prior-art/trust-rebase-register.md) - Every one of the 36 pre-rebase concepts has an explicit disposition.
+
+# Source material
+
+* [Grid first-consumer report](references/grid-first-consumer.txt) - Verbatim testimony from Raya's end-to-end integration with Grid 0.4.0.
