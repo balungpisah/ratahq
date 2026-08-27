@@ -34,7 +34,7 @@ okf_version: "0.2"
 * [Disclosure selection](trust/disclosure-selection.md) - Subject-curated, frame-complete, rule-bound, and illustrative regimes constrain what a supplied set may claim.
 * [Identity and influence plurality](trust/identity-and-influence-plurality.md) - Identity non-linkage and common-control influence limits coexist without promising one-human-one-node.
 * [Nonparticipant and post-exit behavior](trust/nonparticipant-and-post-exit.md) - Claim survival, identity resolution, graph eligibility, output eligibility, and discoverability change independently after exit.
-* [Re-entry after exit](trust/re-entry-after-exit.md) - Same-context return, new-context return, scoped linkage, recovery, claim eligibility, standing, and whitewashing have explicit new-epoch branches.
+* [Re-entry after exit](trust/re-entry-after-exit.md) - Same-context return, system-unlinked ordinary admission, privately authenticated continuity, scoped linkage, recovery, claim eligibility, standing, and whitewashing have observable new-epoch branches.
 * [Trust anchors and governance](trust/trust-anchors-and-governance.md) - Pretrust allocation requires explicit scope, stewardship, transparency, contest, and capture resistance.
 * [Markov propagation hypothesis](trust/markov-propagation-hypothesis.md) - A typed restartable walk is a testable candidate, not a selected production formula.
 * [Propagation falsification protocol](trust/propagation-falsification-protocol.md) - Candidate propagation must beat declared baselines under graph, attacker, fairness, leakage, and no-propagation tests or be rejected.
@@ -43,7 +43,7 @@ okf_version: "0.2"
 * [Recipient assurance and remedy](trust/recipient-assurance-and-remedy.md) - Technical, contractual, audit, and legal controls scale with consequence and bind downstream use, sanction, and remedy.
 * [Projection lifecycle delivery](trust/projection-lifecycle-delivery.md) - Delivery modes, acknowledgement, failed notice, refresh, suspension, and stale-use liability govern already released projections.
 * [Technology affordances and limits](trust/technology-affordances-and-limits.md) - Current technology enables a testable global substrate but not truth, universal semantics, or attack-proof identity.
-* [Trust stress scenarios](trust/stress-scenarios.md) - Thirty-three structured journeys cover honest failures, semantic leakage, adversaries, governance, privacy, lifecycle, re-entry, and compound attacks.
+* [Trust stress scenarios](trust/stress-scenarios.md) - Thirty-five structured journeys cover honest failures, semantic leakage, Common access and reconstruction, adversaries, governance, privacy, lifecycle, re-entry, and compound attacks.
 
 # Semantic containment
 
@@ -102,6 +102,7 @@ okf_version: "0.2"
 * [OKF 0.2 cold adversarial review reconciliation](prior-art/cold-adversarial-review-reconciliation.md) - All 27 findings have explicit repairs, residual risks, and validation obligations.
 * [Fresh cold-review reconciliation](prior-art/fresh-cold-review-reconciliation.md) - The first post-rectification review's six findings and two notes are repaired, regression-guarded, and bound to a new immutable-review obligation.
 * [Immutable cold-review reconciliation](prior-art/immutable-cold-review-reconciliation.md) - The exact-commit review's Common-standing, residual-Sybil, and re-entry findings are repaired and guarded for the next baseline.
+* [Final cold review a9919e5 reconciliation](prior-art/final-cold-review-a9919e5-reconciliation.md) - The latest rejection narrows Common access, blocks semantic reconstruction, defines residual influence in like units, fixes observable re-entry, and limits what textual checks prove.
 
 # Source material
 
@@ -109,3 +110,4 @@ okf_version: "0.2"
 * [OKF 0.2 cold adversarial review](references/ratahq-okf-0.2-cold-adversarial-review.md) - Verbatim 1,098-line independent review that triggered this rectification.
 * [First fresh cold adversarial review](references/ratahq-okf-0.2-final-cold-adversarial-review.md) - Verbatim 432-line review that rejected the dirty rectification workspace with two blockers and exposed six follow-on findings.
 * [Immutable cold adversarial review](references/ratahq-okf-0.2-immutable-cold-review.md) - Verbatim 465-line review of commit `924b99b…` that rejected Common-standing assurance bypass, an impossible Sybil promise, and missing re-entry policy.
+* [Final cold adversarial review of a9919e5](references/ratahq-okf-0.2-final-cold-review-a9919e5.md) - Verbatim 385-line review that found Common reconstruction, Common access, residual-influence, re-entry observability, and semantic-gate gaps.

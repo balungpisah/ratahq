@@ -43,10 +43,11 @@ grep -Fq 'REBASE COVERAGE: complete (36/36)' "$TEST_ROOT/rebase.out"
 grep -Fq 'CORE JOB-MARKET LEAKS: 0' "$TEST_ROOT/rebase.out"
 
 python3 scripts/check_scenarios.py "$BUNDLE/trust/stress-scenarios.md" >"$TEST_ROOT/scenarios.out"
-grep -Fq 'SCENARIOS: 33/33 present' "$TEST_ROOT/scenarios.out"
+grep -Fq 'SCENARIOS: 35/35 present' "$TEST_ROOT/scenarios.out"
 grep -Fq 'STRUCTURED FIELDS: complete' "$TEST_ROOT/scenarios.out"
 grep -Fq 'REQUIRED THREATS: complete' "$TEST_ROOT/scenarios.out"
-grep -Fq 'SEMANTIC CONTRACTS: 10/10 guarded' "$TEST_ROOT/scenarios.out"
+grep -Fq 'TEXTUAL OUTCOME ANCHORS: 12/12 present' "$TEST_ROOT/scenarios.out"
+grep -Fq 'SEMANTIC REVIEW: human immutable review required' "$TEST_ROOT/scenarios.out"
 
 python3 scripts/check_review_rectification.py "$BUNDLE" --check all >"$TEST_ROOT/rectification.out"
 grep -Fq 'REVIEW RECTIFICATION SHAPES: present' "$TEST_ROOT/rectification.out"

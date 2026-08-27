@@ -24,7 +24,7 @@ This is the **Purpose-relative projection** mode defined by [network standing](n
 
 The projection visibly separates:
 
-- optional [Common standing](network-standing.md) as a separately labeled prior only when this proposition is also `limited-reversible`; material-controlled and high-consequence projections derive anew from independently eligible objects and anchors rather than importing its emitted value;
+- optional [Common standing](network-standing.md) as a separately labeled prior only when this proposition is also `limited-reversible`; material-controlled and high-consequence projections must remain Common-independent, may reconsider public source objects and general governance/vocabulary rules, but cannot depend on or reconstruct the Common class, cohort/order, anchor distribution, tuned method, thresholds, cached paths, result, band, or rank;
 - paths from recipient-selected trust roots;
 - portable assertions from source communities;
 - the recipient's relevant direct experience;
@@ -32,6 +32,8 @@ The projection visibly separates:
 - visible limitations caused by semantics, lifecycle, authority, or the authorized input universe.
 
 An output must not call system standing “personalized” merely because the recipient requested it. Personalization requires actual recipient-rooted evidence or an explicit statement that none exists.
+
+For a material-controlled or high-consequence proposition, the dependency manifest includes a Common-removal counterfactual: deleting every Common result and Common-class derived artifact must leave evidence eligibility, cohort construction, anchors/seeds, method configuration, thresholds, and output unchanged. Accidental equality does not establish dependence, but choosing an equivalent configuration to recreate a Common ordering does. Failure of that counterfactual makes the projection ineligible.
 
 ## Recipient root discipline
 

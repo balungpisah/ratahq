@@ -20,7 +20,7 @@ People repeatedly cross boundaries where direct experience disappears: a new com
 
 RataHQ exists to bridge that trust cold-start. It provides a **global substrate** within one shared system: a durable ledger of scoped assertions and evidence, a derived typed trust graph, and inspectable contextual projections. “Global” means that commonly authorized evidence and relationships can participate in system-wide graph computation. It does not mean one universally meaningful score, one public identity, one privacy view, or one judgment valid for every purpose.
 
-Trust is never requested in the abstract. Before evidence or graph paths are selected, a [bounded reliance proposition](../trust/reliance-proposition.md) states who would entrust which act or discretion to whom, what behavior is expected, who benefits or is exposed, under which conditions, for how long, with what reversibility and consequence, and which exact decision the projection may inform.
+Trust is never requested in the abstract. Before evidence or graph paths are selected, a [bounded reliance proposition](../trust/reliance-proposition.md) states who would entrust which act or discretion to whom, what behavior is expected, who benefits or is exposed, under which conditions, for how long, with what reversibility, residual-influence tolerance, and consequence, and which exact decision the projection may inform.
 
 The north star is achieved only when these properties hold together:
 

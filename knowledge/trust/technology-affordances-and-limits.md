@@ -38,7 +38,7 @@ No available mechanism automatically guarantees:
 
 - that an authenticated claim is true, fair, relevant, or independently observed;
 - that one account equals one human, or that one human has only one legitimate identity;
-- Sybil-proof or collusion-proof Common standing under arbitrary anchors and topology;
+- Sybil-proof or collusion-proof Common standing under arbitrary anchors and topology; a residual-influence envelope only describes one tested capability, matched baseline, named effect measure, graph/population/time scope, and confidence ceiling;
 - objective mappings across cultures, communities, occupations, and purposes;
 - a universal transitivity law for trust;
 - perfect detection of copied evidence, coordinated actors, compromised issuers, or patient capture;
@@ -46,7 +46,7 @@ No available mechanism automatically guarantees:
 - explanation that reveals every path without exposing protected third parties; or
 - unbiased consequential use merely because a model is transparent.
 
-Current technology also cannot simultaneously promise invisible cross-pseudonym linkage, perfect duplicate-influence control, and resistance to output probing. The [identity and influence policy](identity-and-influence-plurality.md) therefore requires a declared assurance state, uniform non-linkage behavior, an accepted residual Sybil risk, and `unavailable` when the required independence cannot be established without prohibited linkage. For unresolved control, “bounded” means a preregistered graph-family evaluation supplies a finite supported maximum amplification at attacker budgets including 1, 10, 100, and 1,000 controlled identities; it does not mean zero gain or an unbounded-attacker guarantee. A threat beyond the largest tested capabilities/budget has no supported bound. If no finite bound is demonstrated, the evidence is stale, observed behavior exceeds it, or a proposition tolerates less amplification, the output class is unavailable. The concrete identity and privacy mechanism and numeric bound remain open.
+Current technology also cannot simultaneously promise invisible cross-pseudonym linkage, perfect duplicate-influence control, and resistance to output probing. The [identity and influence policy](identity-and-influence-plurality.md) therefore requires a declared assurance state, uniform non-linkage behavior, an accepted residual Sybil risk, and `unavailable` when the required independence cannot be established without prohibited linkage. For unresolved control, “bounded” means a preregistered evaluation at attacker budgets including 1, 10, 100, and 1,000 controlled identities states a matched baseline, named output-harm/influence measure and unit, graph/population/time scope, estimate, uncertainty method, upper confidence ceiling, and unbounded effects. It does not mean zero gain or an unbounded-attacker guarantee. A threat beyond the tested envelope has no supported claim. Missing/stale evaluation, incomparable proposition tolerance, a breached ceiling, or a material unbounded effect makes the class unavailable. The concrete identity and privacy mechanism, measure choice, and numeric tolerance remain open.
 
 ## Heuristic contract
 

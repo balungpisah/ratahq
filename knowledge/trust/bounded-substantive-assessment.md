@@ -36,7 +36,7 @@ The assessment manifest also identifies its input dependency versions, relevant 
 
 Evidence sufficiency gates the question before an interpreter may author a substantive conclusion. A `not answerable` result prohibits a favorable or unfavorable assessment. A narrower sufficiency result permits only the named narrower Question. Sufficient evidence permits assessment but does not determine its Conclusion: strong evidence may support an unfavorable answer, and high standing cannot substitute for question-specific evidence.
 
-Common standing and recipient-relative trust may appear as clearly labeled priors only where the assessment method, purpose profile, and consequence contract authorize them. Common standing cannot enter a `material-controlled` or `high-consequence` assessment; an appropriate recipient-relative derivation must be computed under that proposition instead. Priors cannot be silently fused with direct evidence, and their absence or unavailability cannot become adverse evidence about the subject.
+Common standing and recipient-relative trust may appear as clearly labeled priors only where the assessment method, purpose profile, and consequence contract authorize them. Common standing cannot enter a `material-controlled` or `high-consequence` assessment, whether serialized, relabeled, or semantically reconstructed. An appropriate Common-independent recipient-relative derivation must be computed under that proposition; its dependency manifest must pass the Common-removal counterfactual. Priors cannot be silently fused with direct evidence, and their absence or unavailability cannot become adverse evidence about the subject.
 
 ## Assessment is not Rating
 

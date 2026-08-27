@@ -50,7 +50,7 @@ Depth: conceptual repair tree 4   Mode: orchestrated
   - 1.8 Preserve the job use as a complete edge application ..... G16
   - 1.9 Preserve verified propagation research .................. G17
   - 1.10 Validate structure, links, index, and regression checks  G18
-  - 1.11 Complete four-pass expert audit ........................ G19
+  - 1.11 Obtain a passing independent immutable cold review ...... G19
 
 - 2 Rectify the cold adversarial review ........................ G20–G28
   - 2.1 Constitute reliance and governance ...................... `gates/review-rectification/leaf-governance-reliance.md`
@@ -63,7 +63,7 @@ Depth: conceptual repair tree 4   Mode: orchestrated
 1. Run OKF structural and link validation with complete index coverage.
 2. Run isolated linter regression tests.
 3. Verify all 36 pre-rebase cards have an explicit disposition and no legacy job-first phrasing remains in core cards.
-4. Verify all thirty-three structured stress scenarios, required fields, required threats, and reviewed semantic contracts are present.
+4. Verify all thirty-five structured stress scenarios, required fields, required threats, selected textual outcome anchors, and the mandatory human-review disclaimer are present.
 5. Run the trust-rebase mutation tests.
 6. Perform implementation, conceptual-domain, contradiction, and final-polish passes.
 
@@ -83,4 +83,7 @@ Depth: conceptual repair tree 4   Mode: orchestrated
 - 2026-08-27: Current readiness remains open pending a cold review bound to an immutable repaired commit; the dirty-workspace review is discovery evidence, not G19 evidence.
 - 2026-08-27: The cold review of immutable commit `924b99b…` returned `Not ready` with IR-B1, IR-B2, and IR-M1. Their Common-standing, residual-Sybil, and re-entry seams were reopened before repair; that report remains discovery evidence rather than G19 evidence.
 - 2026-08-27: The immutable-review repair limits Common standing to named Advisory access on a complete limited/reversible surface, replaces the impossible unresolved-Sybil zero-gain promise with preregistered per-budget residual bounds and class-wide refusal, and makes every return after exit a newly authorized participation epoch.
-- 2026-08-27: The renewed four-pass audit and deterministic suite pass across 74 concept cards, 36/36 rebase dispositions, 33/33 structured scenarios, ten semantic contracts, three preserved rejection reports, and all 28 current leaf gates. Root readiness remains open only for a new cold review of the next clean immutable baseline.
+- 2026-08-27: The renewed pre-a9919e5 audit and deterministic suite passed across the then-current 74 concept cards, 36/36 rebase dispositions, 33/33 structured scenarios, ten then-labeled textual contracts, three preserved rejection reports, and all 28 current leaf gates. The later a9919e5 review rejected semantic conclusions drawn beyond those checks.
+- 2026-08-27: The cold review of exact clean commit `a9919e5…` returned `Not ready` with FR-B1–B3, FR-M1–M2, FR-m1, and two non-findings. The report is preserved verbatim; all implicated gates were reopened before repair.
+- 2026-08-27: Repair direction narrows Common standing to subject-presented non-enumerable access, requires Common-independent material derivations, defines a like-unit residual-influence envelope, separates system-unlinked admission from continuity-aware re-entry, and labels automation as textual regression evidence rather than semantic proof.
+- 2026-08-27: The post-a9919e5 four-pass audit corrected publication-to-every-viewer wording and the non-recall/reversibility classification, then closed all 28 current leaf gates. Deterministic checks pass across 75 concept cards, 35 scenarios, 12 selected textual anchors, four preserved rejection reports, and expanded additive/replacement mutants. Only a new independent immutable review remains before architecture entry.
