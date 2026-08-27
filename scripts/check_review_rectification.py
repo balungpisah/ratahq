@@ -9,6 +9,7 @@ Those remain manual and independent-review gates.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ from pathlib import Path
 FINDINGS = [*(f"B{i}" for i in range(1, 5)), *(f"M{i}" for i in range(1, 17)),
             *(f"MIN{i}" for i in range(1, 6)), *(f"N{i}" for i in range(1, 3))]
 FRESH_FINDINGS = [*(f"F{i}" for i in range(1, 7)), *(f"N-F{i}" for i in range(1, 3))]
+IMMUTABLE_FINDINGS = ["IR-B1", "IR-B2", "IR-M1"]
 AXES = {
     "normative_stability": {"proposed", "mixed", "agreed", "historical", "superseded"},
     "mechanism_maturity": {"not_applicable", "unspecified", "candidate", "conceptually_selected", "architecture_ready"},
@@ -46,6 +48,8 @@ def check_reliance(bundle: Path, errors: list[str]) -> None:
         "field-to-policy", "limited-reversible", "material-controlled",
         "high-consequence", "advisory", "controlled", "consequential",
         "strictest triggered factor", "assurance-insufficient", "categorically prohibited",
+        "common-view proposition class", "complete surface", "names and authenticates its relying party",
+        "splitting a consequential workflow", "no exception from consequence classification",
     ), errors)
 
 
@@ -64,7 +68,8 @@ def check_standing(bundle: Path, errors: list[str]) -> None:
     require(bundle, "trust/network-standing.md", (
         "common standing", "purpose-relative projection", "internal experiment",
         "input universe", "visibility", "comparability", "exit", "withhold",
-        "noninterchangeable",
+        "noninterchangeable", "common-view access and consequence boundary",
+        "no anonymous publication", "rank or shortlist",
     ), errors)
 
 
@@ -108,10 +113,18 @@ def check_lifecycle(bundle: Path, errors: list[str]) -> None:
     require(bundle, "trust/identity-and-influence-plurality.md", (
         "common control", "probing", "residual sybil", "unavailable",
         "deliberately enters", "uniform structural limits", "before any hidden-link query",
+        "does not promise zero multiplicative gain", "1, 10, 100, and 1,000",
+        "supported amplification bound",
     ), errors)
     require(bundle, "trust/nonparticipant-and-post-exit.md", (
         "identity resolution", "graph eligibility", "output eligibility",
-        "discoverability", "public claim",
+        "discoverability", "public claim", "return requires a new epoch",
+    ), errors)
+    require(bundle, "trust/re-entry-after-exit.md", (
+        "new participation epoch", "same-context return", "new-context return without linkage",
+        "voluntary private linkage", "disputed or externally asserted linkage",
+        "recovery is not graph authority", "no automatic standing carry-over",
+        "whitewashing", "notice", "remedy",
     ), errors)
     require(bundle, "trust/direct-experience-transition.md", (
         "independent validation", "exposure", "observation opportunity",
@@ -150,13 +163,27 @@ def check_findings(bundle: Path, errors: list[str]) -> None:
     fresh_missing = [identifier for identifier in FRESH_FINDINGS if identifier not in fresh_ids]
     if fresh_missing:
         errors.append(f"fresh-review findings lack disposition: {', '.join(fresh_missing)}")
+    immutable_register = read_card(bundle, "prior-art/immutable-cold-review-reconciliation.md", errors)
+    immutable_ids = set(re.findall(r"^\| (IR-[BM]\d+) \|", immutable_register, flags=re.MULTILINE))
+    immutable_missing = [identifier for identifier in IMMUTABLE_FINDINGS if identifier not in immutable_ids]
+    if immutable_missing:
+        errors.append(f"immutable-review findings lack disposition: {', '.join(immutable_missing)}")
     require(bundle, "prior-art/trust-rebase-register.md", ("asserts", "does not prove"), errors)
-    review = bundle / "references/ratahq-okf-0.2-cold-adversarial-review.md"
-    if not review.is_file() or len(review.read_text(encoding="utf-8").splitlines()) != 1098:
-        errors.append("preserved cold review is missing or not 1,098 lines")
-    fresh_review = bundle / "references/ratahq-okf-0.2-final-cold-adversarial-review.md"
-    if not fresh_review.is_file() or len(fresh_review.read_text(encoding="utf-8").splitlines()) != 432:
-        errors.append("preserved fresh cold review is missing or not 432 lines")
+    preserved_reviews = (
+        ("references/ratahq-okf-0.2-cold-adversarial-review.md", 1098, "f994eb98cee487a778266fc0df5b64c677f934200315e6812c5da44a28b98d19"),
+        ("references/ratahq-okf-0.2-final-cold-adversarial-review.md", 432, "454fa34d75afc7d1b070c38a023d25d6b206710b37ea2d5dd189f8e1c8dda504"),
+        ("references/ratahq-okf-0.2-immutable-cold-review.md", 465, "480deb4609592917af738dc2704d1f3c97f37d9ac789952ffc9723b5354fa4d4"),
+    )
+    for relative, expected_lines, expected_sha in preserved_reviews:
+        review = bundle / relative
+        if not review.is_file():
+            errors.append(f"preserved review is missing: {relative}")
+            continue
+        payload = review.read_bytes()
+        if len(payload.decode("utf-8").splitlines()) != expected_lines:
+            errors.append(f"preserved review line count changed: {relative}")
+        if hashlib.sha256(payload).hexdigest() != expected_sha:
+            errors.append(f"preserved review SHA-256 changed: {relative}")
 
 
 def frontmatter(content: str) -> dict[str, str]:
@@ -214,7 +241,7 @@ OUTPUTS = {
     "mappings": ("SEMANTIC PATH ALGEBRA SHAPE: present",),
     "lifecycle": ("IDENTITY INFLUENCE SHAPE: present", "NONPARTICIPANT STATE SHAPE: present", "DIRECT EXPERIENCE SHAPE: present", "RECIPIENT ASSURANCE SHAPE: present", "DELIVERY FAILURE SHAPE: present"),
     "research": ("RESEARCH CLAIM LABELS: present", "FALSIFICATION CONTRACT SHAPE: present"),
-    "findings": ("REVIEW FINDINGS: 27/27 disposed", "FRESH REVIEW FINDINGS: 8/8 disposed", "HISTORICAL CLAIMS: qualified"),
+    "findings": ("REVIEW FINDINGS: 27/27 disposed", "FRESH REVIEW FINDINGS: 8/8 disposed", "IMMUTABLE REVIEW FINDINGS: 3/3 disposed", "HISTORICAL CLAIMS: qualified"),
     "status": ("STATUS AXES: present", "COVERAGE VOCABULARY: present"),
 }
 

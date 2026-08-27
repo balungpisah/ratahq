@@ -47,4 +47,6 @@ An application may choose a simpler contract: contribute signed evidence without
 
 RataHQ rejects integrations that require universal ranking, undisclosed background search, complete-person certification, unexplained automated exclusion, semantic laundering, compelled identity linkage, purchased influence, insufficient assurance for the declared consequence class, or removal of an affected party's contest path. The [job-market card](../applications/job-market.md) specializes this contract without changing it.
 
+An application cannot use Common standing to decide which people receive a recipient-specific proposition. If a discovery surface can systematically shortlist, suppress, or allocate a material or essential opportunity, the application declares that complete effect up front and Common standing is unavailable. Every person-level filter then belongs to the appropriately classified recipient proposition, including the decision not to inspect someone. Authenticated common-view access is permitted only for a genuinely `limited-reversible` surface under the [common-view assurance contract](recipient-assurance-and-remedy.md#common-view-access-is-not-an-assurance-exemption).
+
 This contract defines conceptual responsibilities. It selects no implementation language, formula, protocol, storage system, enforcement technology, or application design.

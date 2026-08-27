@@ -24,7 +24,7 @@ This is the **Purpose-relative projection** mode defined by [network standing](n
 
 The projection visibly separates:
 
-- optional [Common standing](network-standing.md) as a separately labeled public prior;
+- optional [Common standing](network-standing.md) as a separately labeled prior only when this proposition is also `limited-reversible`; material-controlled and high-consequence projections derive anew from independently eligible objects and anchors rather than importing its emitted value;
 - paths from recipient-selected trust roots;
 - portable assertions from source communities;
 - the recipient's relevant direct experience;

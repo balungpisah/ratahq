@@ -46,7 +46,7 @@ No available mechanism automatically guarantees:
 - explanation that reveals every path without exposing protected third parties; or
 - unbiased consequential use merely because a model is transparent.
 
-Current technology also cannot simultaneously promise invisible cross-pseudonym linkage, perfect duplicate-influence control, and resistance to output probing. The [identity and influence policy](identity-and-influence-plurality.md) therefore requires a declared assurance state, uniform non-linkage behavior, an accepted residual Sybil risk, and `unavailable` when the required independence cannot be established without prohibited linkage. The concrete identity and privacy mechanism remains open.
+Current technology also cannot simultaneously promise invisible cross-pseudonym linkage, perfect duplicate-influence control, and resistance to output probing. The [identity and influence policy](identity-and-influence-plurality.md) therefore requires a declared assurance state, uniform non-linkage behavior, an accepted residual Sybil risk, and `unavailable` when the required independence cannot be established without prohibited linkage. For unresolved control, “bounded” means a preregistered graph-family evaluation supplies a finite supported maximum amplification at attacker budgets including 1, 10, 100, and 1,000 controlled identities; it does not mean zero gain or an unbounded-attacker guarantee. A threat beyond the largest tested capabilities/budget has no supported bound. If no finite bound is demonstrated, the evidence is stale, observed behavior exceeds it, or a proposition tolerates less amplification, the output class is unavailable. The concrete identity and privacy mechanism and numeric bound remain open.
 
 ## Heuristic contract
 

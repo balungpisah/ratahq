@@ -15,7 +15,7 @@ evidence_level: reasoned
 
 # Bounded substantive assessment
 
-A **Bounded substantive assessment** is the fourth derived output in the trust model. It answers a substantive question from authorized evidence; Common standing may supply a public discovery prior, recipient-relative trust supplies a recipient prior, and evidence sufficiency decides whether an answer is supportable at all. None of those three outputs is itself the favorable, unfavorable, mixed, or categorical answer to a historical or evaluative question.
+A **Bounded substantive assessment** is the fourth derived output in the trust model. It answers a substantive question from authorized evidence; eligible Common standing may supply a discovery prior only for a `limited-reversible` proposition, recipient-relative trust supplies a proposition-specific prior, and evidence sufficiency decides whether an answer is supportable at all. None of those three outputs is itself the favorable, unfavorable, mixed, or categorical answer to a historical or evaluative question.
 
 ## Required contract
 
@@ -36,7 +36,7 @@ The assessment manifest also identifies its input dependency versions, relevant 
 
 Evidence sufficiency gates the question before an interpreter may author a substantive conclusion. A `not answerable` result prohibits a favorable or unfavorable assessment. A narrower sufficiency result permits only the named narrower Question. Sufficient evidence permits assessment but does not determine its Conclusion: strong evidence may support an unfavorable answer, and high standing cannot substitute for question-specific evidence.
 
-Common standing and recipient-relative trust may appear as clearly labeled priors only where the assessment method and purpose profile authorize them. They cannot be silently fused with direct evidence, and their absence or unavailability cannot become adverse evidence about the subject.
+Common standing and recipient-relative trust may appear as clearly labeled priors only where the assessment method, purpose profile, and consequence contract authorize them. Common standing cannot enter a `material-controlled` or `high-consequence` assessment; an appropriate recipient-relative derivation must be computed under that proposition instead. Priors cannot be silently fused with direct evidence, and their absence or unavailability cannot become adverse evidence about the subject.
 
 ## Assessment is not Rating
 

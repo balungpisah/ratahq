@@ -43,6 +43,12 @@ The governed table in the bounded [reliance proposition](reliance-proposition.md
 
 The strictest risk factor and any stricter domain policy set the floor. Strong controls may satisfy that floor but never lower the underlying consequence class. An application cannot obtain a weaker package by renaming, splitting, or calling a decision advisory.
 
+## Common-view access is not an assurance exemption
+
+A system-common value may be computed once, but every access is delivered to a named authenticated viewer that accepts the Advisory package. Viewer identity and local history do not affect the computed value; they establish accountability, permitted use, complaint routing, suspension, and remedy. The common-view operator separately owns the proposition-class definition, cohort and inclusion rules, system-scale impact monitoring, use-drift detection, correction, and affected-person remedy.
+
+RataHQ does not anonymously publish person-level Common standing. If the complete discovery surface triggers `material-controlled` or `high-consequence`—including through systematic shortlisting, essential-opportunity allocation, scale, or power imbalance—the Common-standing mode is unavailable. A recipient-specific workflow cannot weaken the class by using Common standing before it names the people it will consider. It must establish the appropriate proposition and assurance before filtering or receive no RataHQ person-level ordering for that stage.
+
 ## Downstream privity and transformation
 
 A downstream processor or secondary recipient receives no usable projection until it is named, accepts equivalent duties, and obtains its own scoped delivery identity. Transformation—including extracting a band, embedding a feature, generating a narrative, or joining another score—creates a dependent object whose lineage and restrictions remain attached. If equivalent privity cannot be established, onward disclosure is prohibited.

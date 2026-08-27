@@ -34,7 +34,7 @@ Trust has a source, subject, relationship, domain, direction, time, and authorit
 
 ## 5. Global substrate does not imply universal meaning
 
-The Typed trust graph and some computations may span the same system. Every output still declares its bounded reliance proposition, domain, anchors, graph snapshot, and method. Common standing is a system-wide contextual discovery prior; network standing as a family also includes private purpose-relative and internal experimental modes. None is a universal rank.
+The Typed trust graph and some computations may span the same system. Every output still declares its bounded reliance proposition, domain, anchors, graph snapshot, and method. Common standing is a system-common contextual discovery prior available only through named Advisory access for a genuinely limited and reversible surface; it cannot perform material shortlisting. Network standing as a family also includes private purpose-relative and internal experimental modes. None is a universal rank.
 
 ## 6. Ontology determines where trust may travel
 
