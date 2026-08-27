@@ -17,6 +17,159 @@ ALLOWED_VERDICTS = {
     "Ready for technology-selection planning with bounded nonblocking research/validation gates",
 }
 
+SEVERITY_FIELDS = {
+    "Blocker": "blockers",
+    "Major": "majors",
+    "Minor": "minors",
+    "Note": "notes",
+}
+FINDING_ID = re.compile(r"^RA-(BLK|MAJ|MIN|NOTE)-[0-9]{2,}$")
+FINDING_HEADING = re.compile(
+    r"(?m)^(#### (RA-(BLK|MAJ|MIN|NOTE)-[0-9]{2,}) — .+?)\s*$"
+)
+COUNT_DECLARATION = re.compile(
+    r"(?im)^Finding counts:\s*\*{0,2}(\d+)\s+Blockers?,\s*"
+    r"(\d+)\s+Majors?,\s*(\d+)\s+Minors?,\s*(\d+)\s+Notes?\*{0,2}\.?\s*$"
+)
+ID_SEVERITY = {
+    "BLK": "Blocker",
+    "MAJ": "Major",
+    "MIN": "Minor",
+    "NOTE": "Note",
+}
+
+
+def validate_review_semantics(
+    data: dict[str, object], report_text: str, baseline: str
+) -> list[str]:
+    """Validate the review claims that do not require filesystem or Git access."""
+    errors: list[str] = []
+    verdict = str(data.get("verdict", ""))
+    if verdict not in ALLOWED_VERDICTS:
+        errors.append("verdict is not technology-selection-planning ready")
+
+    for severity in SEVERITY_FIELDS.values():
+        value = data.get(severity)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            errors.append(f"{severity} must be a nonnegative integer")
+    if data.get("blockers") != 0:
+        errors.append("blockers must equal 0")
+    if data.get("majors") != 0:
+        errors.append("majors must equal 0 for technology-selection planning entry")
+
+    unresolved = data.get("unresolved_majors")
+    if not isinstance(unresolved, list) or any(
+        not isinstance(item, str) or not item.strip() for item in unresolved
+    ):
+        errors.append("unresolved_majors must be a list of nonempty strings")
+    elif unresolved:
+        errors.append("unresolved_majors must be empty for technology-selection planning entry")
+    if isinstance(unresolved, list):
+        normalized_unresolved = [item.strip() for item in unresolved if isinstance(item, str)]
+        if len(normalized_unresolved) != len(set(normalized_unresolved)):
+            errors.append("unresolved_majors contains duplicate finding IDs")
+        for finding_id in normalized_unresolved:
+            if not re.fullmatch(r"RA-MAJ-[0-9]{2,}", finding_id):
+                errors.append(f"unresolved major has invalid stable ID: {finding_id}")
+
+    findings = data.get("findings")
+    evidence_headings: list[str] = []
+    evidence_ids: list[str] = []
+    derived_counts = {field: 0 for field in SEVERITY_FIELDS.values()}
+    if not isinstance(findings, list):
+        errors.append("findings must be a list of stable-ID evidence objects")
+    else:
+        for index, finding in enumerate(findings):
+            if not isinstance(finding, dict):
+                errors.append(f"findings[{index}] must be an object")
+                continue
+            if set(finding) != {"id", "severity", "heading"}:
+                errors.append(
+                    f"findings[{index}] must contain exactly id, severity, and heading"
+                )
+                continue
+            finding_id = finding.get("id")
+            severity = finding.get("severity")
+            heading = finding.get("heading")
+            if not isinstance(finding_id, str) or not FINDING_ID.fullmatch(finding_id):
+                errors.append(f"findings[{index}].id is not a stable RA finding ID")
+                continue
+            expected_severity = ID_SEVERITY[finding_id.split("-")[1]]
+            if severity != expected_severity:
+                errors.append(
+                    f"finding {finding_id} severity must be {expected_severity}, got {severity!r}"
+                )
+            if not isinstance(heading, str) or not heading.startswith(f"#### {finding_id} — "):
+                errors.append(f"finding {finding_id} does not preserve its exact report heading")
+            else:
+                evidence_headings.append(heading)
+            evidence_ids.append(finding_id)
+            derived_counts[SEVERITY_FIELDS[expected_severity]] += 1
+
+        duplicate_ids = sorted(
+            finding_id for finding_id in set(evidence_ids) if evidence_ids.count(finding_id) > 1
+        )
+        if duplicate_ids:
+            errors.append(f"duplicate finding IDs in evidence: {', '.join(duplicate_ids)}")
+        duplicate_headings = sorted(
+            heading for heading in set(evidence_headings) if evidence_headings.count(heading) > 1
+        )
+        if duplicate_headings:
+            errors.append("duplicate finding headings in evidence")
+
+    for field, derived in derived_counts.items():
+        if isinstance(data.get(field), int) and not isinstance(data.get(field), bool):
+            if data[field] != derived:
+                errors.append(
+                    f"{field} total {data[field]} does not match {derived} stable finding IDs"
+                )
+
+    report_matches = list(FINDING_HEADING.finditer(report_text))
+    report_headings = [match.group(1) for match in report_matches]
+    report_ids = [match.group(2) for match in report_matches]
+    duplicate_report_ids = sorted(
+        finding_id for finding_id in set(report_ids) if report_ids.count(finding_id) > 1
+    )
+    if duplicate_report_ids:
+        errors.append(f"duplicate finding headings in report: {', '.join(duplicate_report_ids)}")
+    if sorted(report_headings) != sorted(evidence_headings):
+        errors.append("evidence finding headings do not exactly match preserved report headings")
+
+    count_declarations = list(COUNT_DECLARATION.finditer(report_text))
+    if len(count_declarations) != 1:
+        errors.append("report must contain exactly one canonical Finding counts declaration")
+    else:
+        declared_counts = {
+            "blockers": int(count_declarations[0].group(1)),
+            "majors": int(count_declarations[0].group(2)),
+            "minors": int(count_declarations[0].group(3)),
+            "notes": int(count_declarations[0].group(4)),
+        }
+        for field, declared in declared_counts.items():
+            if data.get(field) != declared:
+                errors.append(
+                    f"report {field} total {declared} does not match evidence total {data.get(field)!r}"
+                )
+
+    if report_text and verdict.lower() not in report_text.lower():
+        errors.append("declared verdict does not appear in report")
+    if report_text and baseline not in report_text:
+        errors.append("review does not name the exact baseline")
+
+    unresolved_declarations = list(re.finditer(
+        r"(?im)^\s*(?:[-*]\s*)?unresolved majors?"
+        r"(?: findings?)?(?: IDs?)?\s*:\s*(.*?)\s*$",
+        report_text,
+    ))
+    if len(unresolved_declarations) != 1:
+        errors.append("report must contain exactly one Unresolved Major IDs declaration")
+    for match in unresolved_declarations:
+        declaration = match.group(1).strip().strip("`*").strip()
+        if declaration.lower() not in {"", "none", "no", "[]", "n/a", "not applicable"}:
+            errors.append("report declares unresolved Major IDs despite a Ready verdict")
+
+    return errors
+
 
 def main() -> int:
     parser = argparse.ArgumentParser()
@@ -33,7 +186,7 @@ def main() -> int:
     required = {
         "baseline_commit", "report_path", "report_sha256", "report_line_count",
         "verdict", "blockers", "majors", "minors", "notes",
-        "unresolved_majors", "reviewed_at", "reviewer",
+        "unresolved_majors", "findings", "reviewed_at", "reviewer",
     }
     missing = sorted(required - data.keys())
     if missing:
@@ -80,39 +233,7 @@ def main() -> int:
         ).returncode:
             errors.append("review report is not tracked")
 
-    verdict = str(data.get("verdict", ""))
-    if verdict not in ALLOWED_VERDICTS:
-        errors.append("verdict is not technology-selection-planning ready")
-    for severity in ("blockers", "majors", "minors", "notes"):
-        value = data.get(severity)
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            errors.append(f"{severity} must be a nonnegative integer")
-    if data.get("blockers") != 0:
-        errors.append("blockers must equal 0")
-    if data.get("majors") != 0:
-        errors.append("majors must equal 0 for technology-selection planning entry")
-    majors = data.get("unresolved_majors")
-    if not isinstance(majors, list) or any(not isinstance(item, str) or not item.strip() for item in majors):
-        errors.append("unresolved_majors must be a list of nonempty strings")
-    if report_text and verdict.lower() not in report_text.lower():
-        errors.append("declared verdict does not appear in report")
-    if report_text and baseline not in report_text:
-        errors.append("review does not name the exact baseline")
-    if report_text and not re.search(r"(?im)^.*blocker.*\b0\b|\bno (?:unresolved )?blockers\b", report_text):
-        errors.append("review does not explicitly state zero/no blockers")
-    if report_text and not re.search(r"(?im)^.*major.*\b0\b|\bno (?:unresolved )?majors\b", report_text):
-        errors.append("review does not explicitly state zero/no majors")
-    if report_text:
-        for field, label in (("minors", "minor"), ("notes", "note")):
-            value = data.get(field)
-            if isinstance(value, int) and not re.search(
-                rf"(?im)^.*{label}.*\b{value}\b|\b{value}\s+{label}s?\b", report_text
-            ):
-                errors.append(f"review does not state declared {field} count: {value}")
-    if isinstance(majors, list):
-        for major in majors:
-            if isinstance(major, str) and major.strip() and major.lower() not in report_text.lower():
-                errors.append(f"unresolved major absent from report: {major}")
+    errors.extend(validate_review_semantics(data, report_text, baseline))
     if not isinstance(data.get("reviewer"), str) or not data.get("reviewer", "").strip():
         errors.append("reviewer must be nonempty")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T[^\s]+)?", str(data.get("reviewed_at", ""))):
@@ -124,7 +245,7 @@ def main() -> int:
         return 1
     print("REFERENCE ARCHITECTURE REVIEW: verified")
     print(f"REVIEWED BASELINE: {baseline}")
-    print(f"REVIEW VERDICT: {verdict}")
+    print(f"REVIEW VERDICT: {data.get('verdict', '')}")
     print("REVIEW BLOCKERS: 0")
     return 0
 

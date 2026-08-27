@@ -19,11 +19,13 @@ FOUNDATIONS = (
     "architecture/architecture-principles.md",
     "architecture/authority-state-and-computation-planes.md",
     "architecture/module-interface-catalog.md",
+    "architecture/control-metadata-bootstrap-and-recovery.md",
 )
 STATE = (
     "architecture/authoritative-state-and-lifecycle.md",
     "architecture/derivation-view-and-rebuild.md",
     "architecture/consistency-and-failure-model.md",
+    "architecture/recipient-assurance-evidence-and-lifecycle.md",
 )
 PRIVACY = (
     "architecture/information-flow-and-disclosure-enforcement.md",
@@ -78,6 +80,7 @@ def check_modules(bundle: Path, errors: list[str]) -> None:
     principles = read(bundle, FOUNDATIONS[0], errors)
     planes = read(bundle, FOUNDATIONS[1], errors)
     catalog = read(bundle, FOUNDATIONS[2], errors)
+    bootstrap = read(bundle, FOUNDATIONS[3], errors)
     require(principles, {
         "provenance-first": "selected architecture path",
         "deterministic full rebuild": "rebuild principle",
@@ -95,6 +98,8 @@ def check_modules(bundle: Path, errors: list[str]) -> None:
         "accountability plane": "accountability plane",
         "forbidden reverse": "forbidden reverse flows",
         "ingest-to-reaction": "complete flow journey",
+        "rootcontrolbundle": "bootstrap root",
+        "owner-assigned base labels": "owner-assigned bootstrap labels",
     }, FOUNDATIONS[1], errors)
     require(catalog, {
         "small interface": "deep-module interface field",
@@ -106,9 +111,9 @@ def check_modules(bundle: Path, errors: list[str]) -> None:
         "interface test surface": "test seam field",
     }, FOUNDATIONS[2], errors)
     module_sections = re.split(r"(?m)^## \d+\. .+ module\s*$", catalog)[1:]
-    if len(module_sections) != 12:
+    if len(module_sections) != 13:
         errors.append(
-            f"{FOUNDATIONS[2]} has {len(module_sections)} numbered module contracts; expected 12"
+            f"{FOUNDATIONS[2]} has {len(module_sections)} numbered module contracts; expected 13"
         )
     for number, section in enumerate(module_sections, start=1):
         for field in (
@@ -118,12 +123,25 @@ def check_modules(bundle: Path, errors: list[str]) -> None:
         ):
             if field.lower() not in section.lower():
                 errors.append(f"module contract {number} lacks field: {field}")
+    require(bootstrap, {
+        "rootcontrolbundle": "independently verified bootstrap root",
+        "basecontrollabel": "owner-assigned base label",
+        "controlaccesscontext": "bounded control context",
+        "fixed purposes": "exhaustive system purposes",
+        "observable budgets": "non-enumerating observables",
+        "acyclic evaluation sequence": "acyclic bootstrap sequence",
+        "bootstrap audit": "bootstrap audit",
+        "enforcementsnapshot": "recovery enforcement snapshot",
+        "quarantine": "quarantined recovery",
+        "cannot authorize": "control permit non-substitution",
+    }, FOUNDATIONS[3], errors)
 
 
 def check_state(bundle: Path, errors: list[str]) -> None:
     authority = read(bundle, STATE[0], errors)
     derivation = read(bundle, STATE[1], errors)
     consistency = read(bundle, STATE[2], errors)
+    assurance = read(bundle, STATE[3], errors)
     require(authority, {
         "authoritative aggregate inventory": "aggregate inventory",
         "command contract": "command contract",
@@ -141,7 +159,10 @@ def check_state(bundle: Path, errors: list[str]) -> None:
         "must not be immortal": "non-immortal payload rule",
     }, STATE[0], errors)
     require(derivation, {
-        "derivation manifest": "derivation manifest",
+        "derivation specification": "immutable pre-run specification",
+        "run authorization": "pre-run authorization",
+        "derivation run record": "immutable post-run record",
+        "result manifest": "post-run result manifest",
         "eligibility snapshot": "eligibility snapshot",
         "typed graph view": "typed graph view",
         "dependency index": "dependency index",
@@ -162,6 +183,17 @@ def check_state(bundle: Path, errors: list[str]) -> None:
         "backpressure": "backpressure behavior",
         "restore": "restore validation",
     }, STATE[2], errors)
+    require(assurance, {
+        "assurance requirement": "policy-owned requirement",
+        "recipient assurance record": "authoritative evidence record",
+        "recipient assurance decision": "proposition-specific decision",
+        "projection and delivery receipt": "observational receipt",
+        "submittedunassessed": "unassessed lifecycle state",
+        "assurance watermark": "assurance watermark",
+        "invalidation watermark": "assurance invalidation watermark",
+        "self-approval": "material self-approval prohibition",
+        "independent": "independent assessment",
+    }, STATE[3], errors)
 
 
 def check_privacy(bundle: Path, errors: list[str]) -> None:
@@ -178,6 +210,8 @@ def check_privacy(bundle: Path, errors: list[str]) -> None:
         "conflict": "conflict separation",
         "enforcement limit": "enforcement limits",
         "human memory": "post-delivery limit",
+        "control metadata bootstrap": "non-circular bootstrap",
+        "basecontrollabel": "bootstrap label root",
     }, PRIVACY[0], errors)
     require(projection, {
         "authoritative claim": "authoritative claim distinction",
@@ -215,7 +249,9 @@ def check_research(bundle: Path, errors: list[str]) -> None:
         "greenfield": "operating mode",
         "decision packet": "decision packet",
         "twelve-year": "search window",
-        "46": "screened-source count",
+        "46 unique candidates": "historical screened-source accounting",
+        "not independently reproducible": "search provenance limitation",
+        "six exact finalist": "inspectable evidence boundary",
         "two-wave": "isolated-read mode",
         "source-supported": "source evidence label",
         "ratahq synthesis": "synthesis evidence label",
@@ -247,8 +283,15 @@ def check_scenarios(bundle: Path, errors: list[str]) -> None:
     relative = RESEARCH[2]
     text = read(bundle, relative, errors)
     ids = re.findall(r"(?m)^## (AR-\d{2}):", text)
-    if len(ids) < 20:
-        errors.append(f"architecture stress suite has {len(ids)} scenarios; expected at least 20")
+    expected_ids = {f"AR-{number:02d}" for number in range(1, 37)}
+    found_ids = set(ids)
+    if found_ids != expected_ids:
+        missing = sorted(expected_ids - found_ids)
+        extra = sorted(found_ids - expected_ids)
+        if missing:
+            errors.append(f"architecture stress suite lacks stable IDs: {', '.join(missing)}")
+        if extra:
+            errors.append(f"architecture stress suite has unexpected IDs: {', '.join(extra)}")
     duplicates = sorted({scenario for scenario in ids if ids.count(scenario) > 1})
     if duplicates:
         errors.append(f"architecture stress suite duplicates IDs: {', '.join(duplicates)}")
@@ -265,6 +308,9 @@ def check_scenarios(bundle: Path, errors: list[str]) -> None:
         "authority bypass", "cross-tenant", "hidden-link", "declassification",
         "stale", "partial", "rebuild", "restore", "selective disclosure",
         "correlation", "explanation", "malicious method", "unknown commit",
+        "control-metadata bootstrap", "recipient-assurance evidence",
+        "critical audit sink", "protected-capacity starvation",
+        "adapter exfiltrates", "mixed-version schema",
     ):
         if threat not in lower:
             errors.append(f"architecture stress suite lacks threat family: {threat}")

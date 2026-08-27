@@ -2,10 +2,10 @@
 
 Scope: Define purpose-bound flow enforcement and minimal, contextual, accountable disclosure without confusing cryptographic validity, provenance, access, or explanation with truth.
 
-- [x] P1: `information-flow-and-disclosure-enforcement.md` composes authorization with secrecy/integrity labels, explicit declassification/endorsement, delegation, conflict separation, audit and enforcement limits.
+- [x] P1: `information-flow-and-disclosure-enforcement.md` composes ordinary authorization with secrecy/integrity labels, explicit declassification/endorsement, delegation, conflict separation, audit and enforcement limits while using a separate fixed-purpose control-metadata bootstrap.
   CHECK: test -f knowledge/architecture/information-flow-and-disclosure-enforcement.md && rg -n 'Authorization and flow control|Secrecy|Integrity|Declassification|Endorsement|Delegation|Conflict|Enforcement limit' knowledge/architecture/information-flow-and-disclosure-enforcement.md
   EXPECT: Matching flow-control anchors.
-  EVIDENCE: Exact anchors and composed decision rules are present at information-flow-and-disclosure-enforcement.md:20-69 and audit/limit rules at :85-97; the CHECK exited 0.
+  EVIDENCE: Exact anchors and the privacy checker pass. The card now links owner-assigned base labels and the non-circular bootstrap, limits it to preliminary exact control reads, and still requires matching ordinary authority/flow decisions before substantive access or effect.
 
 - [x] P2: Flow policy covers stores, processes, queues, caches, logs, metrics, exports, support, backups and timing while explicitly ending technical enforcement at uncontrolled human receipt.
   CHECK: rg -n 'stores|processes|queues|caches|logs|metrics|exports|support|backups|timing|human memory' knowledge/architecture/information-flow-and-disclosure-enforcement.md
@@ -27,7 +27,7 @@ Scope: Define purpose-bound flow enforcement and minimal, contextual, accountabl
   EXPECT: Matching explanation anchors.
   EVIDENCE: The required explanation criteria and failure rules are present at contextual-explanation-contract.md:20-87; the CHECK exited 0.
 
-- [x] P6: The three cards pass OKF validation and four-pass reread finds no claim that provenance, a signature, credential validity, authorization, selective disclosure or explanation establishes truth.
+- [x] P6: The three cards pass OKF validation and integrated reread finds no claim that provenance, a signature, credential validity, authorization, selective disclosure or explanation establishes truth.
   CHECK: python3 scripts/okf_lint.py knowledge && if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this|signature proves truth|credential validity proves truth|authorization proves truth|provenance proves truth' knowledge/architecture/information-flow-and-disclosure-enforcement.md knowledge/architecture/projection-and-selective-disclosure.md knowledge/architecture/contextual-explanation-contract.md; then exit 1; else echo PRIVACY_PROJECTION_CLEAN; fi
   EXPECT: /OKF 0\.2 VALID/ and /PRIVACY_PROJECTION_CLEAN/
-  EVIDENCE: Four passes completed; the exact CHECK exited 0 with `OKF 0.2 VALID` and `PRIVACY_PROJECTION_CLEAN` and no forbidden or placeholder match.
+  EVIDENCE: OKF/index validation, privacy checker, credential-truth mutation, and exact forbidden-language scan pass. Integrated reread confirms that bootstrap is not product authority, assurance decisions/receipts are not evidence, and human receipt remains the technical enforcement boundary.
