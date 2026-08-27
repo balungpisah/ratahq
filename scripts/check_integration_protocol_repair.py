@@ -88,6 +88,13 @@ R635_REVIEW_COMMIT = "635630f331de07b38fe492926183dacef6ed3715"
 R635_FINDINGS = ("635-M1", "635-m1", "635-m2", "635-m3")
 R635_NOTES = ("635-N1", "635-N2", "635-N3", "635-N4", "635-N5")
 
+E79_RECONCILIATION = "prior-art/cold-review-e79bd4d-reconciliation.md"
+E79_REVIEW = "references/ratahq-okf-0.2-cold-adversarial-review-e79bd4d.md"
+E79_REVIEW_SHA256 = "384c616d696e0ae74e5529089d6fbb79285b996e39ead9c89d6febff904e7762"
+E79_REVIEW_COMMIT = "e79bd4da65a3dfb950bf1e779e2a253b11296cae"
+E79_FINDINGS = ("E79-m1", "E79-m2")
+E79_NOTES = ("E79-N1", "E79-N2", "E79-N3", "E79-N4", "E79-N5")
+
 
 # FIP-M04's declared reviewable inventory. A card that starts making one of
 # these normative claims must be added here in the same change.
@@ -610,6 +617,19 @@ def check_participation_claims(bundle: Path, errors: list[str]) -> None:
             "membership authority automatically resume",
         ), "claim-object/authority conflation", errors)
 
+    retention = claims[RETENTION_EXIT]
+    require(retention, RETENTION_EXIT, {
+        "application-facing or person-level product identity resolution": "post-exit public/product resolution boundary",
+        "Purpose-bounded internal canonical continuity, non-reassignment, duplicate prevention, rights/remedy routing, and authorized-return resolution may remain": "protected internal continuity remainder",
+        "not discoverability, an ambient dossier, continuing membership authority, or authority to reconstruct erased data": "continuity remainder non-authority",
+    }, errors)
+    forbid(retention, RETENTION_EXIT, (
+        "and identity resolution by RataHQ",
+        "exit ends all identity resolution",
+        "internal continuity permits passport discoverability",
+        "continuity records may reconstruct erased data",
+    ), "post-exit identity-resolution conflation", errors)
+
     vocabulary = read(bundle, VOCABULARY, errors)
     decision = read(bundle, DECISION, errors)
     contract = read(bundle, CONTRACT, errors)
@@ -637,10 +657,16 @@ def check_participation_claims(bundle: Path, errors: list[str]) -> None:
         "knowledge foundation, conceptual model, conceptual architecture, reference-architecture principles, and technology-selection decisions": "current phase inventory",
         "All remain pre-implementation": "pre-implementation boundary",
         "unresolved Blocker or Major": "semantic review blocker",
+        E79_REVIEW_COMMIT: "current exact semantic review",
+        "Ready with bounded nonblocking corrections": "current semantic verdict",
+        "zero Blockers, and zero Majors": "passing severity counts",
+        "two wording/chronology Minors are repaired": "bounded correction status",
+        "does not authorize implementation or production use": "conceptual-only passing boundary",
     }, errors)
     forbid(status, STATUS_READINESS, (
         "This repository currently contains a **knowledge foundation** and **conceptual model**. Conceptual architecture is the next phase",
         "implementation technology selection remains a later phase",
+        "specifically, the 37b8017 review requires authoritative participation-epoch",
     ), "stale readiness phase", errors)
 
 
@@ -1161,6 +1187,28 @@ def verify_r635_review(review: str, errors: list[str]) -> None:
             errors.append(f"{R635_REVIEW} must contain exactly one heading for {note_id}")
 
 
+def verify_e79_review(review: str, errors: list[str]) -> None:
+    if not review:
+        return
+    digest = hashlib.sha256(review.encode("utf-8")).hexdigest()
+    if digest != E79_REVIEW_SHA256:
+        errors.append(f"{E79_REVIEW} SHA-256 mismatch: {digest}")
+    if len(review.splitlines()) != 448:
+        errors.append(f"{E79_REVIEW} must contain exactly 448 lines")
+    require(review, E79_REVIEW, {
+        E79_REVIEW_COMMIT: "exact reviewed commit",
+        "Exact verdict: **Ready with bounded nonblocking corrections**": "passing verdict",
+        "| Blocker | 0 |": "blocker count",
+        "| Major | 0 |": "major count",
+        "| Minor | 2 |": "minor count",
+        "| Note / explicit non-finding | 5 |": "note count",
+    }, errors)
+    for finding_id in E79_FINDINGS + E79_NOTES:
+        count = len(re.findall(rf"^### {re.escape(finding_id)} —", review, flags=re.MULTILINE))
+        if count != 1:
+            errors.append(f"{E79_REVIEW} must contain exactly one heading for {finding_id}")
+
+
 def check_review(bundle: Path, errors: list[str]) -> None:
     old_recon = read(bundle, OLD_RECONCILIATION, errors)
     old_review = read(bundle, OLD_REVIEW, errors)
@@ -1172,6 +1220,8 @@ def check_review(bundle: Path, errors: list[str]) -> None:
     cr37_review = read(bundle, CR37_REVIEW, errors)
     r635_recon = read(bundle, R635_RECONCILIATION, errors)
     r635_review = read(bundle, R635_REVIEW, errors)
+    e79_recon = read(bundle, E79_RECONCILIATION, errors)
+    e79_review = read(bundle, E79_REVIEW, errors)
     verify_review_artifact(
         old_review, OLD_REVIEW, OLD_REVIEW_SHA256, 329, OLD_REVIEW_COMMIT,
         "not coherent enough to serve as the stable base",
@@ -1217,6 +1267,11 @@ def check_review(bundle: Path, errors: list[str]) -> None:
         r635_recon, R635_RECONCILIATION, R635_FINDINGS + R635_NOTES, 306,
         R635_REVIEW_SHA256, "`Not ready`", errors,
     )
+    verify_e79_review(e79_review, errors)
+    verify_reconciliation(
+        e79_recon, E79_RECONCILIATION, E79_FINDINGS + E79_NOTES, 448,
+        E79_REVIEW_SHA256, "Ready with bounded nonblocking corrections", errors,
+    )
     plan = read_repo(bundle, "PLAN.md", errors)
     review_gate = read_repo(bundle, "gates/integration-protocol-repair/leaf-review-evidence.md", errors)
     forbid(plan, "PLAN.md", ("application/tenant/install/client resolution",), "unmarked superseded installation wording", errors)
@@ -1242,6 +1297,15 @@ def check_review(bundle: Path, errors: list[str]) -> None:
         "exhaustive semantic proof",
         "checker proves semantic closure",
     ), "consumer-coverage or semantic-proof overclaim", errors)
+    forbid(e79_recon, E79_RECONCILIATION, (
+        "inventories cover every current consumer",
+        "checker covers every current consumer",
+        "all semantic consumers are textually discoverable",
+        "exhaustive semantic proof",
+        "checker proves semantic closure",
+        "This review authorizes implementation",
+        "This review proves production readiness",
+    ), "consumer-coverage, semantic-proof or readiness overclaim", errors)
     research, ledger = read(bundle, RESEARCH, errors), read(bundle, LEDGER, errors)
     require(research, RESEARCH, {
         "agent-reported full-text reads with synthesis-only provenance": "honest reader evidence",
@@ -1291,6 +1355,7 @@ def main() -> int:
         print("EVENT AND EVOLUTION MODEL: structurally consistent across declared consumers")
     if args.check in {"review", "all"}:
         print("REJECTED INTEGRATION REVIEWS: exact artifacts reconciled")
+        print("PASSING INTEGRATION REVIEW: exact artifact reconciled")
     if args.check == "all":
         print("INTEGRATION PROTOCOL TEXTUAL/STRUCTURAL ALARMS: pass (not semantic proof)")
     return 0

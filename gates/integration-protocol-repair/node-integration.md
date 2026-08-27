@@ -15,7 +15,7 @@ Scope: Reconcile all repair leaves, preserve earlier suites and require a fresh 
 - [x] N3: Destructive mutations reject every old contradiction and each cold-review failure mode.
   CHECK: bash scripts/test_integration_protocol_repair_checks.sh
   EXPECT: /INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK/
-  EVIDENCE: `INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK mutations=116` verifies the five exact rejected artifacts/reconciliations and rejects removals or additive contradictions for canonical-person fact separation/current-effect combinations, participation-epoch ownership/cardinality/atomicity, membership/binding lifecycle, unbound PAR and exact human OAuth origin, claim provenance/survival, handle singularity, readiness phase, notice identity/lifecycle, scoped shell and the earlier Operation/workload/event findings.
+  EVIDENCE: `INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK mutations=118` verifies the five exact rejected artifacts/reconciliations plus the passing review/reconciliation and rejects removals or additive contradictions for canonical-person fact separation/current-effect combinations, participation-epoch ownership/cardinality/atomicity, membership/binding lifecycle, unbound PAR and exact human OAuth origin, claim provenance/survival, post-exit protected continuity, handle singularity, readiness chronology, notice identity/lifecycle, scoped shell and the earlier Operation/workload/event findings.
 
 - [x] N4: OKF/index, production-documentation, reference-architecture and technology-selection suites all pass after the repair.
   CHECK: bash scripts/test_integration_protocol_repair.sh
