@@ -81,7 +81,7 @@ On failure, stop new signing, token issuance, protected writes, or disclosures u
 
 ## Technology-selection boundary
 
-This contract chooses no algorithm, key length, signature or credential format, PKI, HSM, cloud KMS, vault, certificate authority, secrets operator, or implementation library. Architecture must select current, interoperable mechanisms against the actual threat and jurisdiction, record authoritative guidance and migration triggers, and prove portability and failure behavior. The selected programming language affects secret lifetime, memory exposure, library quality, constant-time support, and misuse resistance but does not change the semantic limits of cryptographic proof.
+The later [authentication and cryptographic stack decision](../architecture/authentication-and-cryptographic-stack-decision.md) selects rustls/AWS-LC as the transport spike baseline, intent-level `CryptoCustody`, envelope encryption, explicit secret wrappers, and separate rotation/algorithm/provider migration ceremonies. It deliberately does not choose the KMS/HSM/vault, certificate authority, trust-ledger signature or credential format, final data-at-rest algorithm profile, or production dependency set. Architecture must select those remaining mechanisms against the actual threat and jurisdiction, record authoritative guidance and migration triggers, and prove portability and failure behavior. The selected programming language affects secret lifetime, memory exposure, library quality, constant-time support, and misuse resistance but does not change the semantic limits of cryptographic proof.
 
 ## Primary references and limitations
 

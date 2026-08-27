@@ -261,7 +261,7 @@ Depth: tree 7   Operating mode: NeuroArxiv greenfield
 - **Capacity invariant:** work-class and per-tenant admission occurs before task creation, defaults to early refusal rather than hidden buffering, preserves bounded critical capacity, and declares starvation limits.
 - **Blocking invariant:** runtime workers never perform uncontrolled blocking or CPU-heavy work. Started blocking work is treated as unabortable and must be bounded or process-isolated.
 - **Shutdown invariant:** fence, ingress quiescence, cancellation request, transaction resolution, worker sealing, child joining, telemetry, and exit form one tested protocol; forced termination remains an expected recovery fault.
-- **Stage invariant:** Tokio/Axum/Tower are conceptually selected with dated evaluation baselines. Implementation, dependency admission, process placement, TLS/ingress, serialization, cloud, cryptographic/identity stack, graph compute, and production readiness remain open.
+- **Stage invariant:** Tokio/Axum/Tower are conceptually selected with dated evaluation baselines. At this stage implementation, dependency admission, process placement, TLS/ingress, serialization, cloud, cryptographic/identity stack, graph compute, and production readiness remained open; the later authentication/cryptography stage selects bounded protocol and transport/custody profiles without authorizing implementation or deployment.
 
 ### Tree
 
@@ -278,3 +278,34 @@ Depth: tree 7   Operating mode: NeuroArxiv greenfield
 - 2026-08-28: Tokio 1.x is selected as the one async runtime and Axum over Tower as the initial HTTP adapter. RataHQ owns supervision, task lifecycle, work-class admission, cancellation meaning, shutdown, and durable-effect recovery.
 - 2026-08-28: Actix Web remains the strongest HTTP counter-candidate; Smol is the viable alternate runtime. Neither solves a measured hard gap, while async-std is discontinued and Glommio targets an unmeasured Linux thread-per-core workload.
 - 2026-08-28: The documentation stage is complete with eleven executable acceptance gates and eleven destructive mutations. Implementation and production dependency admission remain unauthorized.
+
+## Authentication and cryptographic stack selection
+
+Depth: tree 8   Operating mode: NeuroArxiv greenfield
+
+### Contract
+
+- **Authority invariant:** OIDC, passkeys, sessions, access tokens, client assertions, certificates and keys establish only exact bounded control facts. They never establish personhood, global identity, account linkage, evidence truth, graph eligibility, standing or disclosure authority.
+- **Federation invariant:** OIDC code flow uses PKCE `S256` and one-time server-side state bound to tenant, application, route, issuer, client, redirect, browser, nonce and intended provider; RFC 9700 is normative while OAuth 2.1 remains monitored draft guidance.
+- **Passkey invariant:** WebAuthn Level 3 with user verification is the first-party profile; multiple credentials, random non-global user handles, synced/device-bound distinctions and explicit lifecycle/recovery keep passkeys from becoming sole availability or identity authority.
+- **Session invariant:** browser sessions and RataHQ access tokens are opaque, high-entropy, PostgreSQL-backed keyed-verifier records whose current credential/policy/root epochs, scope, audience, tenant/application and revocation state are checked at use.
+- **Recovery invariant:** recovery is a separate high-risk quarantined ceremony. Multiple passkeys plus offline single-use recovery codes are preferred; email, SMS, security questions, biography, activity and community graph are never sole proof.
+- **Workload invariant:** confidential applications/workloads use separately registered mTLS or `private_key_jwt` credentials with exact environment, audience, tenant/application, purpose and scope. Client credentials cannot impersonate a person or inherit broad tenant authority.
+- **Transport/custody invariant:** rustls/AWS-LC is the TLS spike baseline; one explicit provider prefers TLS 1.3 and permits TLS 1.2 only for bounded compatibility. Purpose-level `CryptoCustody`, envelope encryption, stable logical plus immutable exact key versions, CBOM and distinct rotation/algorithm/provider transitions prohibit generic crypto authority.
+- **Stage invariant:** the profiles and spike candidates are conceptually selected. Provider/vendor, public authorization-server role, KMS/HSM/CA, ingress/termination, exact at-rest algorithms, dependency admission, implementation, deployment and production readiness remain open.
+
+### Tree
+
+- 8 Select authentication and cryptographic stack .................... G58–G62
+  - 8.1 Research protocol and crypto prior art with full reads ....... `gates/technology-selection/leaf-authentication-crypto.md` A1
+  - 8.2 Select human, session, token and recovery profiles ........... `gates/technology-selection/leaf-authentication-crypto.md` A2
+  - 8.3 Select workload, TLS and custody boundaries .................. `gates/technology-selection/leaf-authentication-crypto.md` A3
+  - 8.4 Classify Rust ecosystem candidates and limits ............... `gates/technology-selection/leaf-authentication-crypto.md` A4
+  - 8.5 Integrate, mutation-test, and preserve prior suites .......... `gates/technology-selection/leaf-authentication-crypto.md` A5
+
+### Status log
+
+- 2026-08-28: Fixed searches produced 0 exact-phrase OAuth results, 11 direct-follow-up OAuth/OIDC results, 7 passkey/recovery results and 9 crypto-lifecycle results: 27 unique candidates. Six finalists were read full-text in three isolated lanes.
+- 2026-08-28: OIDC code + PKCE and WebAuthn passkeys are selected for bounded human authentication. Opaque PostgreSQL-backed browser sessions/access tokens and quarantined recovery preserve current authority and lifecycle rather than embedding it in bearer JWTs.
+- 2026-08-28: Confidential workloads use mTLS or `private_key_jwt`; rustls 0.23.x/AWS-LC is the TLS spike baseline; `CryptoCustody` owns purpose, policy, key lineage, envelope context and separate migration ceremonies.
+- 2026-08-28: Ten executable acceptance rows and destructive documentation mutations keep protocol conformance, binding, recovery, session, workload, TLS, custody, secret exposure and dependency admission open. No implementation, deployment or production dependency is authorized.
