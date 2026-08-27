@@ -12,10 +12,10 @@ Scope: Rebase normative identity semantics without pretending that technology ca
   EXPECT: /HUMAN IDENTITY MODEL: complete/
   EVIDENCE: 2026-08-28 direct identity check passed; the human-identity card names the Identity owner, identity-policy authority, adjudicator, independent reviewer and appeal body; its state machine and merge/split sections require quarantine, session/token revocation, exhaustive dependency invalidation, rebuild, notice, appeal and remedy.
 
-- [x] H3: OAuth and direct signup create or bind application memberships many-to-one to a human; one external principal cannot have two active human bindings.
+- [x] H3: OAuth and direct signup create, bind, suspend, reactivate, terminate or succeed application memberships many-to-one to a human through one Identity-owned state machine; one external principal cannot have two active human bindings.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
   EXPECT: /APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers/
-  EVIDENCE: 2026-08-28 direct run returned `APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers`; the shared create-or-bind ceremony, (`SubjectId`,`ApplicationId`) uniqueness, exact principal/account cardinality and login/session enforcement are inventoried.
+  EVIDENCE: Identity is now the singular owner across the reviewed consumer inventory. The canonical card defines all eight states, the pair reservation, legal transitions, membership/binding epochs, disjoint create versus suspended-only reactivate, terminal non-reuse, fresh post-terminal successor IDs/handles, provider/tenant/application/merge/split/exit/restore dispositions, and preservation of surviving person-attached claims without inherited membership authority. The checker and 69-mutation suite reject rival Registry ownership, missing lifecycle, terminal resurrection, stale handle and restore weakening.
 
 - [x] H4: Each `ApplicationId` has exactly one owning `TenantId`, and no competing installation aggregate or ambient cross-tenant authority remains.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership

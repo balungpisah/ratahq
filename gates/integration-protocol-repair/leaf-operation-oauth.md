@@ -15,14 +15,14 @@ Scope: Give command effects and OAuth delegation one normative state model and s
 - [x] O3: Human authorization-code and subjectless workload grant variants, with their clients, transactions, consent where applicable, grants, codes where applicable, access tokens and refresh policy, have owners, cardinalities, states and expiry/revocation/contest/recovery rules.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check operation-oauth
   EXPECT: /OPERATION AND OAUTH MODELS: structurally consistent across declared consumers/
-  EVIDENCE: Registry owns `OAuthClient` and `WorkloadPrincipal`; Authority owns `WorkloadMandateDecision`, `WorkloadAuthorizationGrant`, `ClientCredentialsTransaction` and tagged access tokens. The workload variant is subjectless, has no refresh family, and has explicit suspension, revocation, incident, successor, retention and restore behavior.
+  EVIDENCE: Human OAuth is explicitly consent-only and `ConsentDecision` is its sole selected authority; successful code redemption atomically consumes the one code, records terminal `completed`, and records one initial issuance result with no second code/result or restore resurrection. Denial, contest, expiry, supersession and tombstone behavior are explicit. The separate subjectless workload mandate/grant/transaction/token family remains complete and cannot synthesize a human or refresh family. Reviewed-consumer checks pass.
 
 - [x] O4: Current authority is revalidated at every applicable human and workload grant cut, including token issue, introspection and protected effect; OIDC relying-party and OAuth authorization-server roles stay distinct.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check operation-oauth
   EXPECT: /OPERATION AND OAUTH MODELS: structurally consistent across declared consumers/
-  EVIDENCE: Human delegation retains six current-authority cuts; workload authority has separate mandate/grant creation, client-credentials issuance, introspection/revocation and protected-effect cuts. Fake/null humans, workload refresh, variant conversion and client-authentication-as-authorization are release-blocking and mutation-tested.
+  EVIDENCE: OAuth, authentication-stack, system-context and integration cards align the current human consent/membership/application cuts and subjectless workload mandate/grant cuts at issuance, introspection and protected effect. They keep login/binding as an OIDC relying-party concern and RataHQ API delegation as a narrow OAuth authorization-server concern. Undefined mandate and missing-success-terminal mutations fail.
 
-- [x] O5: Lifecycle scenarios and destructive mutations reject rival status authorities, fake-human workloads, stale grants, replay, client/tenant ambiguity and cancellation manufactured after effect.
+- [x] O5: Lifecycle scenarios and destructive mutations reject rival status authorities, incomplete human transactions, fake-human workloads, stale grants, replay, client/tenant ambiguity and cancellation manufactured after effect.
   CHECK: bash scripts/test_integration_protocol_repair_checks.sh
   EXPECT: /INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK/
-  EVIDENCE: The expanded suite passes 45 destructive mutations, including additive rival enums in four consumers, cancellation pseudo-state, missing workload owners/cuts, self-authorizing clients, fake/null subjects, workload refresh and principal conversion.
+  EVIDENCE: The 2026-08-28 destructive run returned `INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK mutations=69`, retaining the earlier Operation/workload mutations and adding human consent-only, completed-transaction, one-code/one-result, replay and restore alarms.

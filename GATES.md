@@ -362,25 +362,25 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /HUMAN IDENTITY MODEL: complete/
   EVIDENCE: The identity checker, old-doctrine repository scan and destructive mutations pass across vision, architecture, passport, trust, evidence, rating, governance and operations; historical text is explicitly marked superseded.
 
-- [x] G69: OAuth and direct signup bind many application principals to one human through explicit lifecycle operations without treating authentication as proof of uniqueness, truth or authorization.
+- [x] G69: OAuth and direct signup bind many application principals to one human through an explicit owned membership lifecycle without treating authentication as proof of uniqueness, truth or authorization.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
   EXPECT: /APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers/
-  EVIDENCE: The membership checker verifies create-or-bind branches, application membership/principal uniqueness, one owning tenant, no installation, provisional duplicate handling, app-scoped handles, merge/split and current authentication limits.
+  EVIDENCE: Identity now singularly owns the complete eight-state membership/binding lifecycle across the reviewed inventory. Create/reactivate, terminal successor/non-reuse, epoch fencing, application/provider/merge/split/exit/restore cases and surviving person-attached claim continuity are explicit; structural checks and the 69-mutation suite pass without claiming perfect human uniqueness.
 
-- [x] G70: One authoritative operation model and disjoint owned human/workload OAuth lifecycles replace rival status vocabularies and unowned grant/token state.
+- [x] G70: One authoritative operation model and disjoint complete human/workload OAuth lifecycles replace rival status vocabularies and unowned grant/token state.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check operation-oauth
   EXPECT: /OPERATION AND OAUTH MODELS: structurally consistent across declared consumers/
-  EVIDENCE: The dedicated Operation card is the sole enum/transition authority across the declared consumer inventory. Registry-owned clients/workload principals and Authority-owned human/workload grant artifacts have disjoint lifecycles/cuts; 45 mutations reject rival enums and role confusion.
+  EVIDENCE: Operation remains the sole command status authority. Human OAuth is consent-only and successful code redemption atomically reaches terminal `completed` with one issuance result; subjectless workload OAuth remains disjoint and cannot synthesize human authority. Reviewed-consumer checks and destructive mutations pass.
 
 - [x] G71: Event identifiers, signatures, endpoint validation, frozen enrollment, observable reconciliation, control notices and compatibility/retention rules close every delivery and evolution finding.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check event-evolution
   EXPECT: /EVENT AND EVOLUTION MODEL: structurally consistent across declared consumers/
-  EVIDENCE: Subscription-scoped event/resource/stream/revision/sequence/cursor coordinates, frozen approved sets, contiguous watermarks, no gap skipping, bounded catch-up, terminal reconciliation and independent control notices are consistent across four owner/consumer cards and mutation-tested.
+  EVIDENCE: Ordinary events retain scoped identity/signatures/enrollment/reconciliation. The independent control-notice channel now has exact channel/notice/attempt identities, signature components, inbox keys, controller/key lifecycle, receipt/remedy semantics and bounded post-decommission behavior without renewed data authority. Checks and mutations pass.
 
-- [x] G72: Both exact rejected reviews are preserved and every actionable finding plus retained note has an explicit disposition backed by current cards and cross-card tests.
+- [x] G72: Every exact rejected review is preserved and every actionable finding plus retained note has an explicit disposition backed by current cards and cross-card tests.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check review
   EXPECT: /REJECTED INTEGRATION REVIEWS: exact artifacts reconciled/
-  EVIDENCE: The 329-line `b9a542c…` and 682-line `3a7db4e…` rejected reviews are SHA-256/commit/count bound. Both reconciliation tables disposition every finding/note, and the expanded checker/mutations pass without treating either rejection as readiness evidence.
+  EVIDENCE: The exact 329-line, 682-line and 708-line rejected reviews are commit/SHA-bound and reconciled row-by-row, including all retained notes. The all-category checker passes and the destructive suite reports 69 mutations; independent semantic closure remains G73/N6.
 
 - [ ] G73: All leaf gates, negative mutations, OKF/index checks and historical suites pass, then a fresh independent exact-commit review reports no blocker or unresolved major.
   CHECK: bash scripts/test_integration_protocol_repair.sh && python3 scripts/check_integration_protocol_repair_review.py integration-protocol-repair-review-evidence.json

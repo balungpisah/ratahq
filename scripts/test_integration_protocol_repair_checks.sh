@@ -206,11 +206,105 @@ expect_failure "FIP-m03 historical installation wording restored" \
   '## Human identity and integration-protocol semantic repair\n\nHistorical application/tenant/install/client resolution remains current.' \
   'repo:PLAN.md'
 expect_failure "FIP-m03 note count overclaimed" \
-  'one disposition table row per IP-N01 through IP-N04' \
-  'IP-N01 through IP-N04 each appear exactly once' \
+  'including one disposition table row per IP-N01 through IP-N04 and all FIP/RIR notes.' \
+  'IP-N01 through IP-N04 and all FIP/RIR notes each appear exactly once.' \
   'repo:gates/integration-protocol-repair/leaf-review-evidence.md'
 
-# Both rejected artifacts, their exact counts/SHA/commits, and every reconciliation row.
+# RIR-M01: one singular ApplicationMembership owner across the expanded inventory.
+expect_failure "RIR-M01 rival Registry membership owner added" \
+  'it owns no human `ApplicationMembership` or membership mutation' \
+  'it owns no human `ApplicationMembership` or membership mutation. Registry is a second writer for `ApplicationMembership`' \
+  'architecture/authority-state-and-computation-planes.md'
+expect_failure "RIR-M01 Identity membership owner removed" \
+  'identity owns `SubjectId`, the `ApplicationMembership` aggregate keyed by `MembershipId`' \
+  'identity owns `SubjectId` and consumes a Registry-owned membership record' \
+  'architecture/authority-state-and-computation-planes.md'
+
+# RIR-M02: complete membership lifecycle, disjoint create/reactivate and terminal fencing.
+expect_failure "RIR-M02 normative lifecycle removed" \
+  '## Normative ApplicationMembership lifecycle' \
+  '## Membership implementation suggestions' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "RIR-M02 create and reactivate conflated" \
+  '**Create** is disjoint' \
+  '**Create and reactivate are the same operation**' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "RIR-M02 terminal handle reuse added" \
+  'A `leaving`, `terminated`, `superseded`, or `tombstoned` membership cannot reactivate' \
+  'A terminal membership handle may be reused. A `leaving`, `terminated`, `superseded`, or `tombstoned` membership cannot reactivate' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "RIR-M02 restore resurrection added" \
+  'cannot lower an epoch, turn a terminal state pair-reserving' \
+  'cannot lower an epoch, except restore may resurrect a terminated membership and turn a terminal state pair-reserving' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "RIR-M02 membership epoch rule removed" \
+  'Every accepted material transition advances `membership_epoch`' \
+  'Some accepted material transitions may retain `membership_epoch`' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "RIR-M02 pair-reserving state inventory removed" \
+  'The complete membership state set is:' \
+  'An illustrative membership state set is:' \
+  'architecture/identity-context-and-external-account-binding.md'
+
+# RIR-M03: consent-only human authority and completed/no-second-code terminal semantics.
+expect_failure "RIR-M03 undefined human mandate added" \
+  "that human's explicit \`ConsentDecision\`" \
+  'human delegation uses consent/mandate' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "RIR-M03 completed terminal removed" \
+  '`completed` means the one authorization code was redeemed' \
+  '`approved` means the authorization code might later be redeemed' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "RIR-M03 lifetime one-code invariant removed" \
+  'A transaction can produce at most one code over its whole retained lifetime' \
+  'A transaction may produce another code after restore' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "RIR-M03 system completion consumer removed" \
+  'terminates the human authorization transaction as `completed`' \
+  'leaves the human authorization transaction in `code-issued`' \
+  'architecture/system-context-and-module-map.md'
+
+# RIR-M04: independent, signed and recipient-bound control-notice delivery.
+expect_failure "RIR-M04 notice routed through subscription" \
+  'A control notice never uses the ordinary `ratahq-subscription-id` header' \
+  'A control notice is routed through the ordinary subscription and uses the ordinary `ratahq-subscription-id` header' \
+  'architecture/event-delivery-security-and-control-notices.md'
+expect_failure "RIR-M04 unsigned notice added" \
+  'The signature label is exactly `ratahq-control-notice`' \
+  'Control notices may be unsigned. The signature label is exactly `ratahq-control-notice`' \
+  'architecture/event-delivery-security-and-control-notices.md'
+expect_failure "RIR-M04 notice inbox identity removed" \
+  'Notice-level durable inbox deduplication is (`source`, `notice_channel_id`, `notice_id`)' \
+  'Notice-level durable inbox deduplication uses a receiver-local timestamp' \
+  'architecture/event-delivery-security-and-control-notices.md'
+expect_failure "RIR-M04 immutable channel binding removed" \
+  'binds it immutably to exactly one `ApplicationId`, one environment, and one internal `FormerRecipientBindingId`' \
+  'binds it to a mutable endpoint selected on every attempt' \
+  'architecture/event-delivery-security-and-control-notices.md'
+expect_failure "RIR-M04 restore revives retired channel" \
+  'never revives a retired channel or ordinary authority' \
+  'restore may revive a retired notice channel or ordinary data authority' \
+  'architecture/event-delivery-security-and-control-notices.md'
+
+# RIR minor findings and reviewed-consumer discovery limits.
+expect_failure "RIR-m01 universal application shell restored" \
+  'Every application-mediated durable record carries the immutable application/tenant/environment coordinates' \
+  'Every request and durable record carries application, tenant, environment, client and grant. Every application-mediated durable record carries the immutable application/tenant/environment coordinates' \
+  'architecture/multi-application-integration-protocol-decision.md'
+expect_failure "RIR-m02 stale restore plurality restored" \
+  'one-human canonical intent with explicit provisional/suspected-duplicate/merge/split dispositions' \
+  'SubjectId plurality/non-correlation' \
+  'architecture/consistency-and-failure-model.md'
+expect_failure "RIR-m03 membership consumer omitted from inventory" \
+  'The RataHQ passport is a person-centered interface over authorized material' \
+  'ApplicationMembership is authoritative here. The RataHQ passport is a person-centered interface over authorized material' \
+  'passport/living-passport.md'
+expect_failure "RIR-m03 consumer coverage overclaimed" \
+  'Inventories cover the reviewed current consumers for each topic' \
+  'Inventories cover every current consumer for each topic' \
+  'prior-art/final-identity-integration-review-7f2351b-reconciliation.md'
+
+# All three rejected artifacts, their exact counts/SHA/commits, and every reconciliation row.
 expect_failure "old rejected report altered" \
   'The packet is not coherent enough to serve as the stable base' \
   'The packet is coherent enough to serve as the stable base' \
@@ -219,6 +313,10 @@ expect_failure "FIP rejected report altered" \
   '**Not ready to proceed to the next architecture phase.**' \
   '**Ready to proceed to the next architecture phase.**' \
   'references/ratahq-okf-0.2-identity-integration-cold-review-3a7db4e.md'
+expect_failure "RIR rejected report altered" \
+  '**Not ready for the next conceptual-architecture phase.**' \
+  '**Ready for the next conceptual-architecture phase.**' \
+  'references/ratahq-okf-0.2-final-identity-integration-cold-review-7f2351b.md'
 expect_failure "old reconciliation finding row removed" \
   '| IP-M04 |' \
   '| IP-MXX |' \
@@ -227,6 +325,10 @@ expect_failure "FIP reconciliation finding row removed" \
   '| FIP-M04 |' \
   '| FIP-MXX |' \
   'prior-art/identity-integration-review-3a7db4e-reconciliation.md'
+expect_failure "RIR reconciliation finding row removed" \
+  '| RIR-M04 |' \
+  '| RIR-MXX |' \
+  'prior-art/final-identity-integration-review-7f2351b-reconciliation.md'
 expect_failure "old reconciliation SHA altered" \
   '55d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103' \
   '05d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103' \
@@ -235,6 +337,10 @@ expect_failure "FIP reconciliation SHA altered" \
   '102dfae0ba246db0523005905c6831d00a94f5fdf7cf10ea9f06a9ed3279525f' \
   '002dfae0ba246db0523005905c6831d00a94f5fdf7cf10ea9f06a9ed3279525f' \
   'prior-art/identity-integration-review-3a7db4e-reconciliation.md'
+expect_failure "RIR reconciliation SHA altered" \
+  '3d3fdb40d9b62db6357a92632f7f6507d0815c202d5faad663ea724b0b3c4a04' \
+  '0d3fdb40d9b62db6357a92632f7f6507d0815c202d5faad663ea724b0b3c4a04' \
+  'prior-art/final-identity-integration-review-7f2351b-reconciliation.md'
 expect_failure "reader provenance overclaimed" \
   'agent-reported full-text reads with synthesis-only provenance' \
   'independently reproducible full-text reads with complete page provenance' \

@@ -28,12 +28,15 @@ CONTRACT = "architecture/application-api-and-event-contract.md"
 AUTH_CRYPTO = "architecture/authentication-and-cryptographic-stack-decision.md"
 SESSION = "architecture/authentication-session-and-recovery.md"
 AUTHORITATIVE_STATE = "architecture/authoritative-state-and-lifecycle.md"
+AUTHORITY_PLANES = "architecture/authority-state-and-computation-planes.md"
 SYSTEM_MAP = "architecture/system-context-and-module-map.md"
 MODULE_CATALOG = "architecture/module-interface-catalog.md"
 PERSISTENCE = "architecture/authoritative-persistence-and-transaction-decision.md"
 CONSISTENCY = "architecture/consistency-and-failure-model.md"
 SCENARIOS = "trust/architecture-stress-scenarios.md"
+REENTRY = "trust/re-entry-after-exit.md"
 VOCABULARY = "vision/vocabulary.md"
+DATA_GOVERNANCE = "operations/data-governance-residency-and-lifecycle.md"
 RESEARCH = "prior-art/api-event-and-versioning-research.md"
 LEDGER = "references/integration-protocol-arxiv-search-ledger-2026-08-28.md"
 
@@ -51,13 +54,20 @@ FIP_REVIEW_COMMIT = "3a7db4e8adccf1b8c579157e127cd1e3dbebe3f0"
 FIP_FINDINGS = ("FIP-B01", "FIP-M01", "FIP-M02", "FIP-M03", "FIP-M04", "FIP-m01", "FIP-m02", "FIP-m03")
 FIP_NOTES = ("FIP-N01", "FIP-N02", "FIP-N03", "FIP-N04", "FIP-N05")
 
+RIR_RECONCILIATION = "prior-art/final-identity-integration-review-7f2351b-reconciliation.md"
+RIR_REVIEW = "references/ratahq-okf-0.2-final-identity-integration-cold-review-7f2351b.md"
+RIR_REVIEW_SHA256 = "3d3fdb40d9b62db6357a92632f7f6507d0815c202d5faad663ea724b0b3c4a04"
+RIR_REVIEW_COMMIT = "7f2351bbbef5028b0c7a2d5f62111573f28aa3e1"
+RIR_FINDINGS = ("RIR-M01", "RIR-M02", "RIR-M03", "RIR-M04", "RIR-m01", "RIR-m02", "RIR-m03")
+RIR_NOTES = ("RIR-N01", "RIR-N02", "RIR-N03", "RIR-N04", "RIR-N05")
+
 
 # FIP-M04's declared reviewable inventory. A card that starts making one of
 # these normative claims must be added here in the same change.
 NORMATIVE_CONSUMERS: dict[str, tuple[str, ...]] = {
     "operation-state": (
         OPERATION, DECISION, CONTRACT, SYSTEM_MAP, MODULE_CATALOG,
-        PERSISTENCE, CONSISTENCY, SCENARIOS,
+        PERSISTENCE, CONSISTENCY, SCENARIOS, AUTHORITATIVE_STATE,
     ),
     "oauth-principal-variants": (
         OAUTH, AUTH_CRYPTO, DECISION, CONTRACT, SYSTEM_MAP, MODULE_CATALOG,
@@ -65,10 +75,11 @@ NORMATIVE_CONSUMERS: dict[str, tuple[str, ...]] = {
     ),
     "membership-and-application-owner": (
         IDENTITY, SESSION, REGISTRY, DECISION, VOCABULARY,
-        AUTHORITATIVE_STATE, MODULE_CATALOG,
+        AUTHORITATIVE_STATE, MODULE_CATALOG, AUTHORITY_PLANES, REENTRY,
     ),
     "event-enrollment": (EVENT, EVOLUTION, CONTRACT, DECISION),
     "event-gap-and-cursor": (EVENT, EVOLUTION, CONTRACT, DECISION, PERSISTENCE),
+    "control-notice-profile": (EVENT, CONTRACT, EVOLUTION, DATA_GOVERNANCE, DECISION),
 }
 
 ACTIVE_ROOTS = (
@@ -122,6 +133,30 @@ def active_markdown(bundle: Path):
             yield from root.rglob("*.md")
 
 
+def discover_token_consumers(
+    bundle: Path,
+    tokens: tuple[str, ...],
+    inventory_name: str,
+    label: str,
+    errors: list[str],
+) -> None:
+    """Alarm when a high-signal normative token appears outside its reviewed inventory.
+
+    This is deliberately an occurrence alarm, not a claim that every semantic
+    consumer can be found textually. Independent review remains required.
+    """
+    declared = set(NORMATIVE_CONSUMERS[inventory_name])
+    for path in active_markdown(bundle):
+        text = path.read_text(encoding="utf-8")
+        if any(token in text for token in tokens):
+            relative = str(path.relative_to(bundle))
+            if relative not in declared:
+                errors.append(
+                    f"{relative} contains {label} marker but is absent from "
+                    f"the reviewed {inventory_name} inventory"
+                )
+
+
 def check_identity(bundle: Path, errors: list[str]) -> None:
     identity = read(bundle, IDENTITY, errors)
     require(identity, IDENTITY, {
@@ -164,6 +199,20 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "that application's one immutable owning `TenantId`": "membership owner immutability",
         "tenant-change successor application requires an expressly rebound membership": "successor membership rule",
         "There is no normative `InstallationId` aggregate": "installation rejection",
+        "## Normative ApplicationMembership lifecycle": "normative membership lifecycle",
+        "Identity is the sole lifecycle owner": "singular lifecycle owner",
+        "The complete membership state set is": "closed state inventory",
+        "pair-reserving states": "pair-reserving state class",
+        "The only legal state transitions are": "legal transition inventory",
+        "reactivate** is only `suspended -> active|restricted`": "reactivation boundary",
+        "Create** is disjoint": "create/reactivate separation",
+        "always creates a successor with fresh ID, handle, epochs, proofs, grants, subscriptions, and projections": "terminal successor rule",
+        "cannot reactivate; the old membership contributes no authority": "terminal non-reactivation",
+        "Every accepted material transition advances `membership_epoch`": "membership epoch advance",
+        "also advances `binding_epoch`": "binding epoch advance",
+        "dependency manifest must exhaustively": "dependent-authority fencing",
+        "Restore reconciles the highest authoritative person/membership/binding/application epochs and all tombstones before serving": "restore reconciliation",
+        "cannot lower an epoch, turn a terminal state pair-reserving": "restore terminal non-resurrection",
     }, errors)
     require(texts[VOCABULARY], VOCABULARY, {
         "opaque internal `MembershipId`": "canonical membership vocabulary",
@@ -186,7 +235,53 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "rejected independent `InstallationId` model": "integration installation rejection",
         "`MembershipId`": "integration internal membership name",
         "`ApplicationMembershipHandle`": "integration public membership handle",
+        "Identity—not Registry—is the singular owner of the `ApplicationMembership` aggregate": "decision singular membership owner",
+        "exact pair-reserving states are `provisional`, `active`, `restricted`, `suspended`, and `leaving`": "decision pair-reserving states",
+        "Only `suspended` may reactivate": "decision reactivation boundary",
+        "A terminal ID/handle never becomes current": "decision terminal non-reuse",
+        "post-terminal rejoin creates a fresh successor membership and handle": "decision successor rule",
     }, errors)
+    require(texts[AUTHORITY_PLANES], AUTHORITY_PLANES, {
+        "registry owns tenant and application registration": "planes registry scope",
+        "it owns no human `ApplicationMembership` or membership mutation": "planes Registry non-ownership",
+        "identity owns `SubjectId`, the `ApplicationMembership` aggregate keyed by `MembershipId`": "planes Identity ownership",
+        "every person, membership, and binding lifecycle transition": "planes lifecycle ownership",
+    }, errors)
+    require(texts[MODULE_CATALOG], MODULE_CATALOG, {
+        "It owns no human `ApplicationMembership`": "catalog Registry non-ownership",
+        "complete `ApplicationMembership` aggregate keyed by internal `MembershipId`": "catalog Identity ownership",
+        "monotonic membership/binding epochs": "catalog epochs",
+        "disjoint suspend/reactivate versus terminal successor creation": "catalog create/reactivate separation",
+        "Only a nonterminal `suspended` membership may reactivate": "catalog reactivation boundary",
+        "Terminal membership IDs/handles never become current": "catalog terminal non-reuse",
+    }, errors)
+    require(texts[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
+        "Identity is the only writer": "state singular membership writer",
+        "One pair-reserving `ApplicationMembership` binds one `SubjectId` to one `ApplicationId`": "state pair reservation",
+        "Registry owns no human membership": "state Registry non-ownership",
+        "terminated`, `superseded`, and `tombstoned` are terminal": "state terminal states",
+        "A post-terminal rejoin creates a fresh successor": "state successor rule",
+        "terminal membership cannot return to a pair-reserving state": "state restore non-resurrection",
+    }, errors)
+    require(texts[SESSION], SESSION, {
+        "consumes, but never mutates, Identity's normative membership state and epochs": "session consumes Identity state",
+        "A `suspended -> active|restricted` reactivation is an Identity command": "session reactivation boundary",
+        "terminal states cannot reactivate": "session terminal non-reactivation",
+        "Every membership or binding epoch change rejects an old authentication fact": "session epoch invalidation",
+        "A successor membership": "session successor boundary",
+        "no session is rebound": "session no-rebind rule",
+    }, errors)
+    require(texts[REENTRY], REENTRY, {
+        "always a new successor `ApplicationMembership` with a fresh `MembershipId` and `ApplicationMembershipHandle`": "re-entry successor identity",
+        "it is never membership reactivation": "re-entry non-reactivation",
+        "Exit-terminal memberships never reactivate": "re-entry terminal non-resurrection",
+        "Membership **reactivation** is reserved for the reversible `suspended -> active|restricted` transition": "re-entry reactivation boundary",
+        "Old identifiers remain protected historical coordinates": "re-entry predecessor fencing",
+    }, errors)
+    discover_token_consumers(
+        bundle, ("ApplicationMembership",),
+        "membership-and-application-owner", "ApplicationMembership", errors,
+    )
     for path in active_markdown(bundle):
         if "ApplicationMembershipId" in path.read_text(encoding="utf-8"):
             errors.append(f"{path.relative_to(bundle)} invents forbidden membership type ApplicationMembershipId")
@@ -196,6 +291,14 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
             "the same `ApplicationId` moves to the new tenant",
             "transfer reuses the existing `ApplicationId`",
             "predecessor credentials remain valid for the successor",
+            "registry owns human `applicationmembership`",
+            "registry and identity co-own `applicationmembership`",
+            "registry is a second writer for `applicationmembership`",
+            "create and reactivate are the same operation",
+            "terminated membership may reactivate",
+            "terminal membership handle may be reused",
+            "restore may reactivate a terminal membership",
+            "restore may resurrect a terminated membership",
         ), "mutable application-owner semantics", errors)
     combined = normalized("\n".join(texts.values()))
     for phrase in (
@@ -206,6 +309,28 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
     ):
         if phrase in combined:
             errors.append(f"membership/application model contains prohibited shortcut: {phrase}")
+
+    require(texts[DECISION], DECISION, {
+        "every external application-API request resolves one exact registered application": "scoped external request shell",
+        "Every application-mediated durable record carries the immutable application/tenant/environment coordinates": "scoped mediated-record shell",
+        "only the client, principal, membership, grant or recipient coordinates applicable to its owner and operation": "applicable optional coordinates",
+        "Canonical person, source, constitutional, root/genesis and continuing control-obligation records retain their own authority shape": "non-application authority shapes",
+    }, errors)
+    consistency = read(bundle, CONSISTENCY, errors)
+    require(consistency, CONSISTENCY, {
+        "one-human canonical intent with explicit provisional/suspected-duplicate/merge/split dispositions": "restore one-human dispositions",
+        "exact external-principal and membership uniqueness": "restore membership uniqueness",
+        "cross-application handle/alias non-correlation": "restore scoped-handle privacy",
+    }, errors)
+    forbid(texts[DECISION], DECISION, (
+        "every request and durable record carries application, tenant, environment, client and grant",
+        "every durable record requires a clientid and grant",
+    ), "universal application-shell slogan", errors)
+    forbid(consistency, CONSISTENCY, (
+        "subjectid plurality/non-correlation",
+        "subjectid plurality and non-correlation",
+        "restore verifies subjectid plurality",
+    ), "superseded restore doctrine", errors)
 
 
 def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
@@ -274,6 +399,13 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "canonical `cancellation-requested` annotation": "scenario canonical cancellation",
         "not a phase, final outcome or compact status": "scenario annotation classification",
     }, errors)
+    require(operations[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
+        "Application command `Operation` | Application command, query, and event": "state Operation owner row",
+        "One aggregate owns idempotency, phase, effect knowledge and final outcome": "state singular Operation",
+        "HTTP, polling, worker and batch labels are projections only": "state rival-state rejection",
+        "Operation's `phase`, `effect_knowledge`, and optional terminal `final_outcome`": "state canonical dimensions",
+        "not a separate `accepted/running/failed` protocol state": "state no second lifecycle",
+    }, errors)
     rival_operation = (
         "`commit-unknown`",
         "`post-commit-processing`",
@@ -317,12 +449,24 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "No refresh token is issued": "no workload refresh issuance",
         "cannot convert, exchange, refresh or restore into each other": "variant non-conversion",
         "no `SubjectId`, nullable subject field, synthetic human": "no fake or nullable human",
+        "that human's explicit `ConsentDecision`": "human consent-only authority",
+        "ordinary human OAuth profile has no guardian, institutional or other substituted-consent mandate": "undefined human mandate refusal",
+        "Human authorization transaction | `par-accepted`": "human transaction lifecycle row",
+        "`completed` means the one authorization code was redeemed": "successful terminal disposition",
+        "no terminal transaction can issue a code": "terminal no-code rule",
+        "compare-and-set its `AuthorizationTransaction` from `code-issued` to terminal `completed`": "atomic parent completion",
+        "A transaction can produce at most one code over its whole retained lifetime": "lifetime one-code invariant",
+        "A restored `completed` transaction remains completed": "restore completed invariant",
+        "every consumed code slot remain unusable": "restore code-slot invariant",
     }, errors)
     require(oauths[AUTH_CRYPTO], AUTH_CRYPTO, {
         "separate subjectless workload variant": "authentication workload variant",
         "`WorkloadMandateDecision` and `WorkloadAuthorizationGrant`": "authentication workload authority",
         "no fake/null `SubjectId`": "authentication no fake subject",
         "human consent or refresh family and cannot convert into human delegation": "authentication refresh/conversion refusal",
+        "human OAuth authorization-server profile is consent-only": "authentication human consent-only",
+        "terminates its parent `AuthorizationTransaction` as `completed`": "authentication successful completion",
+        "terminal no-resurrection/no-second-code rules": "authentication no-second-code",
     }, errors)
     require(oauths[DECISION], DECISION, {
         "non-human profile is Client Credentials for a registered confidential client acting only under a pre-existing subjectless workload mandate and grant": "decision workload variant",
@@ -330,6 +474,10 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "Workload tokens are short-lived and never receive refresh tokens": "decision no workload refresh",
         "Neither grant or token variant can convert or exchange into the other": "decision non-conversion",
         "introspection and every protected read/effect": "decision workload effect cut",
+        "selected human-delegation profile is consent-only": "decision human consent-only",
+        "`ConsentDecision` is the only selected human authority source": "decision exact human authority source",
+        "makes its parent transaction terminal `completed`": "decision successful completion",
+        "one code slot is permanently consumed and restore cannot issue a second code": "decision no-second-code",
     }, errors)
     require(oauths[CONTRACT], CONTRACT, {
         "exactly one applicable principal variant": "request principal union",
@@ -344,11 +492,17 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "zero workload refresh": "module no refresh",
         "fake/null-human rejection": "module fake-human refusal",
         "principal-variant conversion refusal": "module conversion refusal",
+        "complete consent-only human OAuth-AS": "module human consent-only",
+        "atomic successful `completed`/`redeemed` disposition": "module successful completion",
+        "non-reusable one-code-slot history": "module no-second-code",
     }, errors)
     require(oauths[SYSTEM_MAP], SYSTEM_MAP, {
         "subjectless workload principals": "system-map workload principal",
         "subjectless workload mandates/grants/client-credentials transactions": "system-map workload authority",
         "disjoint human/workload OAuth transitions": "system-map variant separation",
+        "canonical human's exact `ConsentDecision`": "system-map exact human consent",
+        "issues one-use codes": "system-map one-code ceremony",
+        "terminates the human authorization transaction as `completed`": "system-map successful completion",
     }, errors)
     require(oauths[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
         "workload scope binds a non-human `WorkloadPrincipal` and contains no subject or membership": "state workload subjectlessness",
@@ -363,14 +517,25 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "workload access tokens may receive refresh tokens",
         "workload grants may convert into human grants",
         "human grants may convert into workload grants",
+        "human delegation uses consent/mandate",
+        "human consent or mandate supports its authorizationgrant",
+        "human mandate is an unnamed authority source",
+        "a completed transaction may issue another code",
+        "restore may return a completed transaction to code-issued",
     )
     for relative, text in oauths.items():
         forbid(text, relative, rival_oauth, "OAuth principal-role contradiction", errors)
+    discover_token_consumers(
+        bundle,
+        ("ConsentDecision", "no-second-code", "one-code-slot"),
+        "oauth-principal-variants", "human OAuth authority/lifecycle", errors,
+    )
 
 
 def check_event_evolution(bundle: Path, errors: list[str]) -> None:
     enrollment = inventory_texts(bundle, "event-enrollment", errors)
     gaps = inventory_texts(bundle, "event-gap-and-cursor", errors)
+    notices = inventory_texts(bundle, "control-notice-profile", errors)
     require(enrollment[EVENT], EVENT, {
         "The canonical `DomainEventId` is an internal audit and outbox coordinate": "internal event identity",
         "It is never placed in a public envelope": "internal ID nondisclosure",
@@ -487,6 +652,77 @@ def check_event_evolution(bundle: Path, errors: list[str]) -> None:
             "resource and stream coordinates are shared across subscriptions",
         ), "gap/cursor reconciliation contradiction", errors)
 
+    notice_requirements = {
+        EVENT: {
+            "application delivery module is the sole owner and writer of a `ControlNoticeChannel`": "notice-channel singular owner",
+            "generated independently of every `subscription_id`": "notice identity independence",
+            "binds it immutably to exactly one `ApplicationId`, one environment, and one internal `FormerRecipientBindingId`": "immutable notice-channel binding",
+            "registered independently of every ordinary application OAuth grant or client credential": "independent controller binding",
+            "A retired channel and its `notice_channel_id` never reactivate or get reassigned": "terminal channel rule",
+            "one stable, independently random, recipient-scoped `notice_id`": "stable notice identity",
+            "Every HTTP attempt gets a fresh independently random `delivery_id`": "fresh notice attempt identity",
+            "A control notice never uses the ordinary `ratahq-subscription-id` header": "ordinary-subscription routing rejection",
+            "The signature label is exactly `ratahq-control-notice`": "notice signature label",
+            "Notice-level durable inbox deduplication is (`source`, `notice_channel_id`, `notice_id`)": "notice inbox identity",
+            "Attempt-level replay evidence is (`source`, `notice_channel_id`, `delivery_id`)": "notice attempt replay identity",
+            "restore first reapplies channel and obligation expiry": "notice restore reconciliation",
+            "never revives a retired channel or ordinary authority": "notice restore non-resurrection",
+        },
+        CONTRACT: {
+            "independently owned `notice_channel_id`, stable `notice_id`, and fresh `delivery_id`": "contract notice identities",
+            "distinct `ratahq-control-notice` profile": "contract distinct signature profile",
+            "must omit `ratahq-subscription-id`": "contract subscription-header rejection",
+            "control notices by (`source`, `notice_channel_id`, `notice_id`)": "contract notice inbox",
+            "presence of exactly one of `ratahq-subscription-id` and `ratahq-notice-channel-id`": "contract shared-endpoint routing",
+            "bound immutably to one application, environment, and former recipient": "contract channel binding",
+            "restore without data-authority resurrection": "contract restore non-resurrection",
+        },
+        EVOLUTION: {
+            "Control-notice channel or acknowledgement": "evolution notice compatibility row",
+            "can never silently fall back to `subscription_id` or an ordinary data grant": "evolution routing/authority rejection",
+            "immutable application/environment/former-recipient binding": "evolution channel binding",
+            "exact signed-component order and tag": "evolution exact signature profile",
+            "shared-endpoint discrimination": "evolution inbox routing",
+            "restore behavior": "evolution restore contract",
+        },
+        DATA_GOVERNANCE: {
+            "application delivery module owns that `ControlNoticeChannel`": "governance channel owner",
+            "binds immutably to one application, environment, and former-recipient relation": "governance immutable binding",
+            "independently of every `subscription_id`, grant, client, event, and disclosure receipt": "governance independent identity",
+            "stable notice identity, fresh-attempt evidence": "governance notice/attempt identity",
+            "Restore reapplies channel/obligation expiry": "governance restore reconciliation",
+            "cannot revive a retired channel or ordinary data authority": "governance restore non-resurrection",
+        },
+        DECISION: {
+            "application-delivery-owned `ControlNoticeChannel`": "decision channel owner",
+            "bound immutably to application, environment and one internal former-recipient binding": "decision immutable binding",
+            "unpredictable `notice_channel_id`, stable `notice_id`, fresh attempt `delivery_id`": "decision notice identities",
+            "dedicated signed `ratahq-control-notice` profile": "decision signature profile",
+            "`ratahq-subscription-id` is forbidden": "decision ordinary-subscription rejection",
+            "Receiver inbox identity is (`source`, `notice_channel_id`, `notice_id`)": "decision inbox identity",
+            "without making delivery unsigned": "decision signed fallback",
+            "reviving ordinary authority": "decision restore non-resurrection",
+        },
+    }
+    for relative, phrases in notice_requirements.items():
+        require(notices[relative], relative, phrases, errors)
+    for relative, text in notices.items():
+        forbid(text, relative, (
+            "control notices may be unsigned",
+            "control notice uses `ratahq-subscription-id`",
+            "control notice is routed through the ordinary subscription",
+            "control notice is routed through `subscription_id`",
+            "notice inbox is keyed only by `notice_id`",
+            "notice channel may be rebound to another recipient",
+            "restore may revive a retired notice channel",
+            "restore may revive ordinary data authority",
+        ), "control-notice identity/profile contradiction", errors)
+    discover_token_consumers(
+        bundle,
+        ("ControlNoticeChannel", "notice_channel_id", "ratahq-notice-channel-id"),
+        "control-notice-profile", "control-notice identity/profile", errors,
+    )
+
 
 def verify_review_artifact(
     review: str,
@@ -540,6 +776,8 @@ def check_review(bundle: Path, errors: list[str]) -> None:
     old_review = read(bundle, OLD_REVIEW, errors)
     fip_recon = read(bundle, FIP_RECONCILIATION, errors)
     fip_review = read(bundle, FIP_REVIEW, errors)
+    rir_recon = read(bundle, RIR_RECONCILIATION, errors)
+    rir_review = read(bundle, RIR_REVIEW, errors)
     verify_review_artifact(
         old_review, OLD_REVIEW, OLD_REVIEW_SHA256, 329, OLD_REVIEW_COMMIT,
         "not coherent enough to serve as the stable base",
@@ -563,13 +801,29 @@ def check_review(bundle: Path, errors: list[str]) -> None:
         fip_recon, FIP_RECONCILIATION, FIP_FINDINGS + FIP_NOTES, 682,
         FIP_REVIEW_SHA256, "Not ready to proceed to the next architecture phase", errors,
     )
+    verify_review_artifact(
+        rir_review, RIR_REVIEW, RIR_REVIEW_SHA256, 708, RIR_REVIEW_COMMIT,
+        "Not ready for the next conceptual-architecture phase",
+        ("| Blocker | 0 | none |", "| Major | 4 | `RIR-M01` through `RIR-M04` |",
+         "| Minor | 3 | `RIR-m01` through `RIR-m03` |",
+         "| Note / non-finding | 5 | `RIR-N01` through `RIR-N05` |"),
+        RIR_FINDINGS + RIR_NOTES, errors,
+    )
+    verify_reconciliation(
+        rir_recon, RIR_RECONCILIATION, RIR_FINDINGS + RIR_NOTES, 708,
+        RIR_REVIEW_SHA256, "Not ready for the next conceptual-architecture phase", errors,
+    )
     plan = read_repo(bundle, "PLAN.md", errors)
     review_gate = read_repo(bundle, "gates/integration-protocol-repair/leaf-review-evidence.md", errors)
     forbid(plan, "PLAN.md", ("application/tenant/install/client resolution",), "unmarked superseded installation wording", errors)
     forbid(review_gate, "gates/integration-protocol-repair/leaf-review-evidence.md", ("each appear exactly once",), "overstated total-occurrence claim", errors)
-    require(review_gate, "gates/integration-protocol-repair/leaf-review-evidence.md", {
-        "one disposition table row per IP-N01 through IP-N04": "exact note-row claim",
-    }, errors)
+    forbid(rir_recon, RIR_RECONCILIATION, (
+        "inventories cover every current consumer",
+        "checker covers every current consumer",
+        "all semantic consumers are textually discoverable",
+        "exhaustive semantic proof",
+        "checker proves semantic closure",
+    ), "consumer-coverage or semantic-proof overclaim", errors)
     research, ledger = read(bundle, RESEARCH, errors), read(bundle, LEDGER, errors)
     require(research, RESEARCH, {
         "agent-reported full-text reads with synthesis-only provenance": "honest reader evidence",

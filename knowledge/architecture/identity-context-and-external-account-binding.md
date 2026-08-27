@@ -54,13 +54,72 @@ Direct signup binds this account reference; OAuth/OIDC signup may bind both it a
 
 - one active canonical `SubjectId` denotes one actual human, and one human is intended to have at most one such active ID;
 - one person may have memberships in many applications;
-- one active membership binds exactly one `SubjectId` to exactly one `ApplicationId`;
-- one (`SubjectId`, `ApplicationId`) pair has at most one active membership, although that membership may have many authenticators, external-principal bindings, roles, or presentation aliases;
-- one active exact `ExternalPrincipalRef` or `ApplicationAccountRef` resolves to at most one `SubjectId` and one active membership in its exact namespace;
+- every pair-reserving membership binds exactly one `SubjectId` to exactly one `ApplicationId`;
+- one (`SubjectId`, `ApplicationId`) pair has at most one pair-reserving membership, although that membership may have many authenticators, external-principal bindings, roles, or presentation aliases;
+- one active exact `ExternalPrincipalRef` or `ApplicationAccountRef` is reserved to at most one `SubjectId` and one pair-reserving membership in its exact namespace, and resolves only to the capability allowed by their current states;
 - one application has exactly one owning `TenantId`, including a system-created singleton tenant for a standalone application; and
 - no application or tenant may enumerate the person's other memberships, bindings, aliases, claims, or participation merely because they share the RataHQ person.
 
+As direct corollaries, one active membership binds exactly one `SubjectId` to exactly one `ApplicationId`; one (`SubjectId`, `ApplicationId`) pair has at most one active membership; and one active exact `ExternalPrincipalRef` or `ApplicationAccountRef` resolves to at most one `SubjectId`. The pair-reserving and binding-reservation rules below are intentionally stronger because they also prevent a second creation while the first relation is provisional, restricted, suspended, leaving, or quarantined.
+
 Every membership records the internal canonical `MembershipId`, `SubjectId`, `ApplicationId`, the registry-resolved owning `TenantId`, application-local account reference where present, external principals/authenticators, roles or member state asserted by the application, creation route (`oauth`, `direct-signup`, `invitation`, or governed migration), controller confirmation, authority/purpose, lifecycle state, proof and policy versions, effective/expiry time, and transition provenance. The tenant is revalidated from the registry at every authoritative transition; it is not a caller-supplied second owner. Applications never receive `MembershipId`; where an API must address the relation it receives an unpredictable, non-reassigned `ApplicationMembershipHandle` scoped to that one `ApplicationId`. That handle cannot be compared or resolved across applications and changes when a tenant-change successor application requires an expressly rebound membership.
+
+## Normative ApplicationMembership lifecycle
+
+Identity is the sole lifecycle owner. Every membership has a monotonic `membership_epoch`, a monotonic `binding_epoch`, one current state, one non-reassigned handle, and protected predecessor/successor references where applicable. State changes use expected revision plus a pair reservation; no Registry, application, authentication, OAuth, event, projection, import, administrator, or restore path may patch this state.
+
+The complete membership state set is:
+
+| State | Meaning | Reserves (`SubjectId`, `ApplicationId`) as the current membership? |
+| --- | --- | --- |
+| `provisional` | The relation was created through an authorized create-or-bind branch, but person activation, proof, invitation, collision review, or application admission is incomplete. Only explicitly bounded local effects are available. | yes |
+| `active` | The membership may be used, subject to current binding, person, application, policy, grant, and assurance checks. | yes |
+| `restricted` | The relation remains current, but a declared subset of effects is denied pending a policy, review, or remedy condition. | yes |
+| `suspended` | No new membership-authorized effect is permitted until a named reversible condition is resolved and the membership is expressly reactivated. | yes |
+| `leaving` | An authorized terminal departure has committed. New effects are fenced while bindings and dependencies are closed. This state cannot return to a live state. | yes, until terminal closure |
+| `terminated` | Ordinary terminal end of this relation. The ID and handle remain historical and can never become current again. | no |
+| `superseded` | Terminal replacement caused by an authorized identity repair or successor application/membership. The predecessor ID and handle can never become current again. | no |
+| `tombstoned` | Terminal minimized record after authorized erasure/retention expiry. Only protected non-reassignment, collision, disposition, and repair lineage remain. | no |
+
+`provisional`, `active`, `restricted`, `suspended`, and `leaving` are the **pair-reserving states**. At most one membership for a (`SubjectId`, `ApplicationId`) pair may occupy any pair-reserving state; this is stronger and less ambiguous than merely counting `active`. Historical terminal memberships may coexist only through explicit predecessor/successor lineage. A membership whose person is `suspected-duplicate`, `contested`, `exiting`, or otherwise ineligible is restricted or suspended as policy requires; person state is not copied into the membership state vocabulary.
+
+The only legal state transitions are:
+
+```text
+create -> provisional | active
+provisional -> active | restricted | suspended | leaving
+active -> restricted | suspended | leaving
+restricted -> active | suspended | leaving
+suspended -> active | restricted | leaving
+leaving -> terminated
+provisional | active | restricted | suspended -> superseded
+terminated | superseded -> tombstoned
+```
+
+An expiry or failed admission cannot silently activate: it uses an applicable transition to `restricted`, `suspended`, `leaving`, or `superseded`. `activate` is only `provisional -> active`; `unrestrict` is only `restricted -> active`; and **reactivate** is only `suspended -> active|restricted` after fresh control, registry, application, person, policy, incident, and remedy checks. **Create** is disjoint: it allocates a new `MembershipId` and new handle only when no pair-reserving membership exists. If one exists, create returns that membership's safe status or conflicts; it never calls reactivate implicitly. If terminal history exists, create records the latest applicable predecessor and always creates a successor with fresh ID, handle, epochs, proofs, grants, subscriptions, and projections. A `leaving`, `terminated`, `superseded`, or `tombstoned` membership cannot reactivate; the old membership contributes no authority.
+
+Every accepted material transition advances `membership_epoch`; adding, unlinking, transferring, quarantining, revoking, or replacing a binding also advances `binding_epoch`. Before any newly permitted effect, enforcement must observe the current person epoch, membership state/epoch, binding state/epoch, application lifecycle/credential epoch, policy/incident cuts, and required authority. The transition's dependency manifest must exhaustively:
+
+- revoke or challenge all affected login/recovery transactions, authentication facts, sessions, cookies, refresh/session families, cached resolutions, and authorization decisions;
+- deny, revoke, expire, or supersede affected OAuth PAR/authorization transactions, consents or delegation authority, grants, codes, access tokens, refresh families, introspection caches, and queued protected effects according to their owner's lifecycle;
+- close membership-authorized ordinary data subscriptions; reject their cursors and replay/checkpoint authority; cancel or quarantine pending deliveries whose disclosure authority is no longer current while retaining already committed events as governed history; emit the required lifecycle/control notice through the independent control channel; and never reassign an old subscription, event, or delivery identifier;
+- invalidate or make unavailable affected graph eligibility, derivation snapshots/runs, search/index/cache entries, projection packages, disclosure grants, recipient deliveries, exports, ratings, explanations, and comparison populations, followed only by fresh authorized rebuild; and
+- record completion, measured propagation, gaps, failed notices, and remedy. Incomplete dependency coverage makes the affected protected effect `unavailable`; it never preserves the old epoch optimistically.
+
+Already committed authoritative claims or already delivered artifacts are not fictionally erased by membership transition. A skill, achievement, witnessed contribution, or other surviving claim remains attached to the canonical `SubjectId` with its original source, application membership, alias, role, activity, time, authority, and lifecycle provenance. Ending or replacing the membership ends that relationship's current authority; it does not rewrite the human's history. The claim's independent retention, restriction, correction, revocation, contest, erasure, notice, and recipient-duty contracts still apply. A successor membership inherits no access or presentation right from the predecessor: any surviving claim enters a new passport projection or derivation only through fresh current eligibility, purpose, disclosure, and explanation decisions.
+
+### Binding lifecycle and disposition
+
+Each `ExternalPrincipalRef` or `ApplicationAccountRef` binding is subordinate to exactly one pair-reserving membership and has one state:
+
+```text
+create -> active | quarantined
+active -> quarantined | revoked | transferred
+quarantined -> active | revoked | transferred
+revoked | transferred -> tombstoned
+```
+
+`active` resolves only under current membership/person/application state. `quarantined` resolves no ordinary login but retains the exact uniqueness reservation while conflict, compromise, provider loss, namespace change, or recycling risk is reviewed. `revoked`, `transferred`, and `tombstoned` are terminal and resolve no login; the old exact key cannot be silently rebound. A transfer atomically terminalizes the source binding and creates or activates an independently proven target binding without moving claims, roles, grants, or sessions. Provider deletion/loss records `provider-lost` as the reason and uses `quarantined` when continuity may still be repaired or `revoked` when authority is gone. Suspected provider-subject recycling keeps the old binding quarantined or tombstoned as policy permits and requires a new namespace version plus fresh create-or-bind proof; the new controller inherits nothing. Binding erasure retains only the minimum protected collision/non-reassignment marker. Every transition advances `binding_epoch` and invokes the same exhaustive dependency fence; terminal binding state is not undone by restore.
 
 ## Person and membership creation
 
@@ -68,9 +127,9 @@ OAuth and direct signup both enter one explicit `create-or-bind-membership` cere
 
 The ceremony then chooses exactly one recorded branch:
 
-1. **Bind existing person.** A currently authenticated controller proves control of an existing `SubjectId`; the Identity owner atomically creates or returns the one membership for (`SubjectId`, `ApplicationId`) and binds the new account/principal if no conflict exists.
+1. **Bind existing person.** A currently authenticated controller proves control of an existing `SubjectId`. If no pair-reserving membership exists, the Identity owner atomically creates a new membership and binds the new account/principal if no conflict exists. If a pair-reserving membership exists, the ceremony may link the new binding but returns its current status; it does not create or implicitly reactivate. A separately authorized `reactivate-membership` command is available only for `suspended` as defined above.
 2. **Create provisional person.** If the participant represents that they have no RataHQ person and policy permits creation, the Identity owner creates a `provisional` `SubjectId`, one controller grant, and the first membership atomically. It records the proof class, duplicate checks actually performed, residual uncertainty, review/expiry bound, and which portable effects remain unavailable until activation.
-3. **Quarantine possible duplicate.** If current evidence conflicts or indicates a possible existing person, the proposed membership and candidate person enter `suspected-duplicate` or `contested`. The system neither silently creates an unrestricted second person nor reveals the possible existing record. Local access that does not multiply portable influence may continue only under an explicit risk decision.
+3. **Quarantine possible duplicate.** If current evidence conflicts or indicates a possible existing person, the candidate person enters `suspected-duplicate` or `contested`; any already created membership is `provisional`, `restricted`, or `suspended` under the exact risk decision, and its bindings are quarantined where control or uniqueness is unresolved. The system neither silently creates an unrestricted second person nor reveals the possible existing record. Local access that does not multiply portable influence may continue only under an explicit risk decision.
 4. **Reject or defer.** Missing authority, stale proof, provider uncertainty, uniqueness reservation failure, or unavailable review yields a typed, non-enumerating refusal or `unavailable`; it is never permission to guess.
 
 No branch uses name, email, device, activity, social graph, graph neighbors, or similarity as automatic identity truth. Such signals may only open a privacy-governed duplicate review and cannot by themselves merge people or produce an adverse output. A direct-signup implementation may ask for an existing-account sign-in or recovery challenge before new-person creation, but it cannot force disclosure of unrelated aliases or application memberships.
@@ -110,23 +169,29 @@ A split repairs a merge that joined two or more actual humans or mixed their mem
 
 Split advances all affected identity, membership, credential, policy, graph, projection, disclosure, and event epochs. It revokes or challenges sessions; invalidates and rebuilds derivatives from authoritative assignments; issues correction or lifecycle notices to authorized recipients; preserves a protected lineage between the erroneous merge and repair; and provides remedy for harms caused by prior coalescing. Until repair completes, affected consequential output is `unavailable`, not guessed from the old merge.
 
-## Membership and binding transitions
+## Membership and binding dispositions
 
 All transitions are idempotent, causally linked, and effect-time reauthorized.
 
 | Transition | Preconditions and result |
 | --- | --- |
 | **Link** | A current person controller and fresh exact account/principal proof authorize adding a binding to the existing application membership. Atomic uniqueness prevents another subject or membership from owning it. |
-| **Join application** | Creates the sole active (`SubjectId`, `ApplicationId`) membership after current account control, person control or new-person ceremony, application policy, notice, and registry tenant revalidation. It does not import the application's roles as RataHQ authority. |
+| **Join application** | `create-membership` allocates the sole pair-reserving membership after current account control, person control or new-person ceremony, application policy, notice, and registry tenant revalidation. It enters `provisional` or `active`; it does not import the application's roles as RataHQ authority and never substitutes for `reactivate-membership`. |
 | **Reject** | Records cancellation, insufficient proof, prohibited purpose, stale ceremony, or policy refusal without a membership/binding. Rejection is not fraud evidence. |
 | **Conflict** | Quarantines an account/principal already bound elsewhere, contradictory controller proof, namespace change, or uncertain uniqueness. It reveals no other person and never auto-merges. |
 | **Unlink principal** | Revokes resolution and dependent sessions through one principal after step-up and consequence-aware confirmation. The application membership and person remain unless separately transitioned. |
-| **Leave application** | Ends the membership, revokes its account bindings, sessions, roles, subscriptions, and future application access, and applies claim/retention duties independently. It does not delete the person or memberships in other applications. |
+| **Leave application** | Commits `active|restricted|suspended|provisional -> leaving`, immediately fences new effects, revokes or quarantines every binding, performs the exhaustive epoch/dependency protocol, then closes as `terminated`. It does not delete the person or memberships in other applications. A later join creates a successor membership and handle. |
 | **Transfer binding** | Moves one account/principal only after source and target control or governed adjudication, using atomic revoke-then-reserve. It transfers no claims, standing, consent, or other membership. |
-| **Recovery** | Restores bounded control through a new authenticator/session epoch. Recovery cannot create another person, establish duplicate identity, transfer a membership, merge/split, admit evidence, or disclose data. |
-| **Provider deletion/reassignment** | Revokes or quarantines the binding, advances namespace version where continuity is uncertain, and requires fresh reviewed proof. A recycled account inherits nothing. |
-| **Compromise/suspension** | Revokes affected authenticators and sessions; freezes risky linkage, merge/split, export, graph use, and disclosure at the narrowest scope; gives notice, review, appeal, and reinstatement rules. |
-| **Tombstone** | Removes prohibited content while retaining only purpose-bounded collision/non-reassignment markers, disposition, authority, and repair lineage. Tombstones are not searchable profiles. |
+| **Recovery** | Restores bounded control through new authenticator and binding epochs. It may support a separately authorized `suspended -> active|restricted` reactivation, but cannot create another person, establish duplicate identity, transfer or revive a terminal membership, merge/split, admit evidence, or disclose data. |
+| **Provider deletion/reassignment** | Revokes or quarantines only the affected binding, advances `binding_epoch` and namespace version where continuity is uncertain, and requires fresh reviewed proof. If no safe control path remains or recycling risk affects the relation, the membership becomes `suspended`; a recycled account inherits no membership, handle, session, OAuth artifact, event cursor, projection, or claim authority. |
+| **Compromise/suspension** | Advances membership/binding/credential epochs, enters `suspended` when membership-wide authority is unsafe, revokes affected authenticators and sessions, and performs the exhaustive dependency protocol. Fresh reviewed remediation may reactivate this nonterminal membership; terminal state is never restored. |
+| **Tenant-change successor application** | Registry leaves old ownership immutable and creates a successor `ApplicationId`. Every pair-reserving old-app membership is fenced: `leaving` completes as `terminated`, while another nonterminal state becomes `superseded` when the reviewed successor path applies or closes through `leaving -> terminated`. A membership in the successor application requires fresh create-or-bind, a new `MembershipId` and handle, and explicit proof for every rebound account/principal. No credential, role, grant, token, subscription, cursor, projection, or idempotency coordinate crosses automatically. |
+| **Application suspension/deletion** | Reversible registry suspension drives affected memberships to `suspended` after epoch fencing; reinstatement requires explicit membership reactivation. Decommission or deletion drives them through `leaving -> terminated`, or `superseded` when an expressly registered successor and reviewed rebind exists. Application restore cannot resurrect them. |
+| **Person merge** | For each application, if the continuing `SubjectId` already has a `provisional`, `active`, `restricted`, or `suspended` membership, that membership remains current with advanced epochs and an eligible duplicate membership becomes `superseded`; each binding is individually rebound or quarantined. If the continuing pair reservation is `leaving`, it must finish as `terminated` before any successor create. Otherwise an eligible old membership becomes `superseded` and a fresh successor membership/handle is created for the continuing person. A `leaving` source finishes termination, and terminal sources remain historical. No role, grant, claim, token, subscription, or projection transfers implicitly. |
+| **Erroneous-merge split** | Every membership and binding is individually assigned. A `provisional`, `active`, `restricted`, or `suspended` membership proven to remain with its current human may stay current only with advanced epochs and exhaustive invalidation; a relation assigned to another human uses an eligible superseded predecessor plus new successor membership/handle. `leaving` completes termination, terminal records remain historical, and ambiguous relations remain suspended or quarantined. |
+| **Exit and re-entry** | Exit moves every selected or participation-dependent live membership through `leaving -> terminated`; independent retained claims follow their own authority. Re-entry never reactivates these terminal memberships: each approved application relation is a fresh successor create-or-bind with new ID, handle, grants, event coordinates, and projections. |
+| **Restore** | Restore reconciles the highest authoritative person/membership/binding/application epochs and all tombstones before serving. It cannot lower an epoch, turn a terminal state pair-reserving, restore a revoked binding, reuse an ID/handle, or make a dependent session/OAuth/event/projection current. Missing reconciliation is `unavailable`. |
+| **Erasure/tombstone** | A pair-reserving membership first closes through `leaving -> terminated` (or becomes `superseded` under an identity repair). Authorized erasure then permits `terminated|superseded -> tombstoned`, removing prohibited content while retaining only purpose-bounded collision/non-reassignment markers, terminal disposition, epochs, authority, and repair lineage. Tombstones are not searchable profiles. |
 
 ## Presentation aliases and privacy
 
@@ -136,7 +201,7 @@ Canonical human continuity may be used internally only for the exact constituted
 
 ## Resolution contract
 
-Resolution accepts a verified adapter result plus `ApplicationId`; obtains its current non-null owning `TenantId` from the registry; constructs the exact versioned principal/account key; and returns one of `resolved-membership`, `unbound`, `provisional`, `suspected-duplicate`, `contested`, `suspended`, `provider-unavailable`, or `namespace-unsupported`. Success returns only the application-scoped subject handle, membership state, and authority authorized for that caller. `unbound` starts no implicit person or membership. Conflict states disclose neither another `SubjectId` nor whether a second application account exists.
+Resolution accepts a verified adapter result plus `ApplicationId`; obtains its current non-null owning `TenantId` from the registry; constructs the exact versioned principal/account key; and returns one of `resolved-membership`, `unbound`, `provisional`, `restricted`, `suspended`, `leaving`, `terminated`, `superseded`, `tombstoned`, `suspected-duplicate`, `contested`, `provider-unavailable`, or `namespace-unsupported`. Success returns only the application-scoped subject handle, membership state/epoch, binding epoch, and authority authorized for that caller. A terminal result never returns the old handle as current and can only route an authorized successor/rejoin ceremony. `unbound` starts no implicit person or membership. Conflict states disclose neither another `SubjectId` nor whether a second application account exists.
 
 Provider outage, stale issuer metadata/keys, ambiguous issuer, missing registry ownership, unsupported scope, suspected account recycling, failed reservation, or cache disagreement fails closed. Positive and negative caches are keyed by exact application, tenant, issuer, scope tag/value, namespace version, person epoch, membership epoch, and binding state. Every authoritative identity transition invalidates them and all dependent authorization material within a declared measured bound.
 
@@ -146,7 +211,7 @@ Audit records actor, application and registry-resolved tenant, protected person 
 
 Before implementation can be called production-ready, evidence must include:
 
-- model and concurrency tests for direct signup, OAuth create-or-bind, invitation, login, join, link, conflict, unlink, leave, transfer, recovery, provisional expiry, suspected duplicate, contest, merge, split, provider deletion/reassignment, compromise, exit, retry, crash, restore, and race;
+- model and concurrency tests for every listed legal and illegal membership transition, direct signup, OAuth create-or-bind, invitation, login, duplicate join, link, conflict, unlink, leave/rejoin, suspend/reactivate, transfer, recovery, provisional expiry, suspected duplicate, contest, merge, split, tenant-change successor, application suspension/deletion, provider deletion/reassignment, compromise, exit/re-entry, erasure, old-handle replay, retry, crash, restore resurrection, and race;
 - uniqueness tests across primary storage, replicas, failover, backup/restore, migration, cache, and delayed events for both exact principals and (`SubjectId`, `ApplicationId`) membership;
 - paired privacy tests proving two applications cannot correlate a person through handles, delivery IDs, errors, timing, support, logs, or exports and cannot enumerate other memberships or duplicate cases;
 - hostile signup tests for email/username reuse, provider subject recycling, session swapping, account takeover, stolen invitation, link CSRF/replay/mix-up, malicious issuer metadata, scope confusion, application/tenant confusion, and duplicate creation under retry;
@@ -155,7 +220,7 @@ Before implementation can be called production-ready, evidence must include:
 
 ## Release-blocking failures
 
-Release is blocked by any route that treats a `SubjectId` as a persona rather than one human; knowingly permits one human to operate multiple unrestricted canonical IDs; treats a name/email/device/graph match as identity truth; silently creates, merges, splits, or reassigns a person; allows an OAuth/direct-signup account to bind two active people; creates multiple active memberships for one person/application pair; exposes canonical or cross-application identifiers; omits application or registry-owned tenant from uniqueness and authorization; introduces `InstallationId` as a competing authority; lets application credentials create or link a human without subject ceremony; lets recovery bypass duplicate/merge/split safeguards; moves claims or grants implicitly; or leaves derived state valid after a material identity repair.
+Release is blocked by any route that treats a `SubjectId` as a persona rather than one human; knowingly permits one human to operate multiple unrestricted canonical IDs; treats a name/email/device/graph match as identity truth; silently creates, merges, splits, or reassigns a person; lets Registry or any non-Identity owner mutate `ApplicationMembership`; allows an OAuth/direct-signup account to bind two active people; creates multiple pair-reserving memberships for one person/application pair; conflates create with reactivate; reactivates a terminal membership or reuses its ID/handle; exposes canonical or cross-application identifiers; omits application or registry-owned tenant from uniqueness and authorization; introduces `InstallationId` as a competing authority; lets application credentials create or link a human without subject ceremony; lets recovery bypass duplicate/merge/split safeguards; incompletely fences sessions, OAuth artifacts, event state, or projections after an epoch change; moves claims or grants implicitly; or leaves derived state valid after a material identity repair.
 
 ## Technology-selection boundary
 

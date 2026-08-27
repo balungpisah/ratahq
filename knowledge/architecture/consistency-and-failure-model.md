@@ -150,7 +150,7 @@ Compensation is domain-specific: revoke a mistakenly granted capability, issue a
 Before protected traffic resumes, validation proves:
 
 - independent root-bundle verification, one continuous Authority-owned root transition chain, no epoch rollback or uncertain withdrawal, committed and handed-off genesis with a non-reusable tombstone, no live genesis capability, exact fixed-purpose access, bootstrap-audit acceptance, owner-assigned base labels, control-cache invalidation, and one current immutable enforcement snapshot covering the reopened scope;
-- application-to-canonical-tenant cardinality, cross-tenant isolation, opaque ID non-reassignment, exact external-principal uniqueness, `SubjectId` plurality/non-correlation, and controller/binding epochs;
+- application-to-canonical-tenant cardinality, cross-tenant isolation, opaque ID non-reassignment, one-human canonical intent with explicit provisional/suspected-duplicate/merge/split dispositions, exact external-principal and membership uniqueness, cross-application handle/alias non-correlation, and controller/membership/binding epochs;
 - current policy/grant/delegation/consent precedence, credential/session revocations, application/recipient states, incident restrictions, and Common-independence lineage;
 - claim/lifecycle ordering, correction/dispute/revocation/source-loss states, exit and new participation epochs, erasure/restriction dispositions, minimal tombstones, and absence of forbidden payload resurrection;
 - idempotency horizons and committed results, aggregate revisions, causal gaps, outbox/inbox records, unknown commits, invalidations, and external delivery/notice status;
