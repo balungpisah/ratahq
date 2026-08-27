@@ -32,6 +32,22 @@ if python3 "$SCRIPT_DIR/check_production_readiness.py" "$identity" --check ident
 fi
 grep -Fq 'active-key uniqueness' "$TEST_ROOT/identity.err"
 
+namespace=$(make_bundle identity-namespace-scope)
+SOURCE_TEXT='Callers cannot choose it' REPLACEMENT_TEXT='Callers may choose it' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "namespace mutation source not found\n"' "$namespace/architecture/identity-context-and-external-account-binding.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$namespace" --check identity >"$TEST_ROOT/namespace.out" 2>"$TEST_ROOT/namespace.err"; then
+    echo 'caller-selected external namespace scope was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'provider-controlled scope selection' "$TEST_ROOT/namespace.err"
+
+tenant=$(make_bundle singleton-tenant)
+SOURCE_TEXT='mandatory administrative and isolation namespace' REPLACEMENT_TEXT='optional administrative and isolation container' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "tenant mutation source not found\n"' "$tenant/architecture/tenant-and-application-registry.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$tenant" --check identity >"$TEST_ROOT/tenant.out" 2>"$TEST_ROOT/tenant.err"; then
+    echo 'optional tenant representation was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'tenant registry lacks canonical tenant rule' "$TEST_ROOT/tenant.err"
+
 authority=$(make_bundle oauth-authority)
 printf '\nOAuth grants disclosure authority.\n' >>"$authority/architecture/authentication-session-and-recovery.md"
 if python3 "$SCRIPT_DIR/check_production_readiness.py" "$authority" --check identity >"$TEST_ROOT/authority.out" 2>"$TEST_ROOT/authority.err"; then
@@ -46,15 +62,65 @@ if python3 "$SCRIPT_DIR/check_production_readiness.py" "$rows" --check checklist
     echo 'missing readiness row was incorrectly accepted' >&2
     exit 1
 fi
-grep -Fq 'readiness checklist has only 39 populated rows; expected at least 40' "$TEST_ROOT/rows.err"
+grep -Fq 'readiness checklist has 39 populated rows; expected exactly 40' "$TEST_ROOT/rows.err"
+grep -Fq 'readiness checklist lacks expected capability: Retirement / capability and system exit' "$TEST_ROOT/rows.err"
 
-states=$(make_bundle missing-state)
-SOURCE_TEXT='production-validated' REPLACEMENT_TEXT='field-checked' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/g or die "state mutation source not found\n"' "$states/operations/production-readiness-checklist.md"
-if python3 "$SCRIPT_DIR/check_production_readiness.py" "$states" --check checklist >"$TEST_ROOT/state.out" 2>"$TEST_ROOT/state.err"; then
-    echo 'missing readiness state was incorrectly accepted' >&2
+blank_owner=$(make_bundle blank-owner)
+SOURCE_TEXT='| Identity owner |' REPLACEMENT_TEXT='|  |' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "owner mutation source not found\n"' "$blank_owner/operations/production-readiness-checklist.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$blank_owner" --check checklist >"$TEST_ROOT/blank-owner.out" 2>"$TEST_ROOT/blank-owner.err"; then
+    echo 'blank readiness owner was incorrectly accepted' >&2
     exit 1
 fi
-grep -Fq 'readiness checklist lacks state: production-validated' "$TEST_ROOT/state.err"
+grep -Fq 'blank Accountable owner' "$TEST_ROOT/blank-owner.err"
+
+blank_gate=$(make_bundle blank-gate)
+SOURCE_TEXT='| Exact artifact passes each progressive stage and guardrail |' REPLACEMENT_TEXT='|  |' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "gate mutation source not found\n"' "$blank_gate/operations/production-readiness-checklist.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$blank_gate" --check checklist >"$TEST_ROOT/blank-gate.out" 2>"$TEST_ROOT/blank-gate.err"; then
+    echo 'blank readiness gate was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'blank Gate' "$TEST_ROOT/blank-gate.err"
+
+blank_failure=$(make_bundle blank-failure)
+SOURCE_TEXT='| Deny login/session; revoke affected credentials |' REPLACEMENT_TEXT='|  |' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "failure mutation source not found\n"' "$blank_failure/operations/production-readiness-checklist.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$blank_failure" --check checklist >"$TEST_ROOT/blank-failure.out" 2>"$TEST_ROOT/blank-failure.err"; then
+    echo 'blank readiness failure behavior was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'blank Release-blocking failure / rollback' "$TEST_ROOT/blank-failure.err"
+
+blank_expiry=$(make_bundle blank-expiry)
+SOURCE_TEXT='| Threat-model version |' REPLACEMENT_TEXT='|  |' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "expiry mutation source not found\n"' "$blank_expiry/operations/production-readiness-checklist.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$blank_expiry" --check checklist >"$TEST_ROOT/blank-expiry.out" 2>"$TEST_ROOT/blank-expiry.err"; then
+    echo 'blank readiness expiry was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'blank Expiry' "$TEST_ROOT/blank-expiry.err"
+
+blank_review=$(make_bundle blank-review)
+SOURCE_TEXT='| Every release and charter change |' REPLACEMENT_TEXT='|  |' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "review mutation source not found\n"' "$blank_review/operations/production-readiness-checklist.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$blank_review" --check checklist >"$TEST_ROOT/blank-review.out" 2>"$TEST_ROOT/blank-review.err"; then
+    echo 'blank readiness re-review trigger was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'blank Re-review' "$TEST_ROOT/blank-review.err"
+
+duplicate=$(make_bundle duplicate-capability)
+SOURCE_TEXT='Reliability / cost guardrails' REPLACEMENT_TEXT='Reliability / quota, rate-limit, and overload' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "duplicate mutation source not found\n"' "$duplicate/operations/production-readiness-checklist.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$duplicate" --check checklist >"$TEST_ROOT/duplicate.out" 2>"$TEST_ROOT/duplicate.err"; then
+    echo 'duplicate readiness capability was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'readiness checklist duplicates capability' "$TEST_ROOT/duplicate.err"
+grep -Fq 'readiness checklist lacks expected capability: Reliability / cost guardrails' "$TEST_ROOT/duplicate.err"
+
+states=$(make_bundle unknown-row-state)
+SOURCE_TEXT='| `documented` | None | On material change |' REPLACEMENT_TEXT='| `field-checked` | None | On material change |' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "state mutation source not found\n"' "$states/operations/production-readiness-checklist.md"
+if python3 "$SCRIPT_DIR/check_production_readiness.py" "$states" --check checklist >"$TEST_ROOT/state.out" 2>"$TEST_ROOT/state.err"; then
+    echo 'unknown readiness row state was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'has unknown state' "$TEST_ROOT/state.err"
 
 anchor=$(make_bundle missing-evidence-anchor)
 SOURCE_TEXT='Required production evidence' REPLACEMENT_TEXT='Useful notes' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/g or die "anchor mutation source not found\n"' "$anchor/operations/reliability-observability-and-capacity.md"

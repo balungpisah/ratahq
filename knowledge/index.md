@@ -134,6 +134,7 @@ okf_version: "0.2"
 * [Final cold review a9919e5 reconciliation](prior-art/final-cold-review-a9919e5-reconciliation.md) - The latest rejection narrows Common access, blocks semantic reconstruction, defines residual influence in like units, fixes observable re-entry, and limits what textual checks prove.
 * [Cold review d97594f reconciliation](prior-art/cold-review-d97594f-reconciliation.md) - The latest exact-commit rejection adds development causal provenance and complete multi-measure residual-influence coverage.
 * [Final review afed716 architecture-entry decision](prior-art/final-review-afed716-entry-decision.md) - The passing exact-commit review admits conceptual architecture while retaining empirical and operational gates.
+* [Production review 419b97e implementation-planning entry decision](prior-art/production-review-419b97e-entry-decision.md) - The passing production-documentation review admits implementation planning after three bounded repairs while leaving runtime production gates open.
 
 # Source material
 
@@ -144,3 +145,4 @@ okf_version: "0.2"
 * [Final cold adversarial review of a9919e5](references/ratahq-okf-0.2-final-cold-review-a9919e5.md) - Verbatim 385-line review that found Common reconstruction, Common access, residual-influence, re-entry observability, and semantic-gate gaps.
 * [Cold adversarial review of d97594f](references/ratahq-okf-0.2-cold-review-d97594f.md) - Verbatim 444-line review that found Common-informed method-selection and single-measure residual-risk gaps.
 * [Passing cold adversarial review of afed716](references/ratahq-okf-0.2-cold-review-afed716.md) - Verbatim 456-line review with zero blockers and zero majors that opens conceptual-architecture entry under bounded nonblocking gates.
+* [Passing production-documentation cold review of 419b97e](references/ratahq-okf-0.2-production-cold-review-419b97e.md) - Verbatim 385-line review with zero blockers, zero majors, three repaired minors, and four retained implementation/validation notes.

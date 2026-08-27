@@ -29,7 +29,7 @@ These are logical roles and may share a deployable while preserving independent 
 
 Every request names:
 
-- authenticated actor, actor kind, application, tenant, session/credential epoch, assurance, and freshness;
+- authenticated actor, actor kind, `ApplicationId`, its canonical non-null `TenantId` (including a registry-created singleton tenant for a standalone application), session/credential epoch, assurance, and freshness;
 - subject identity context or explicitly subjectless resource, without exposing unrelated identity links;
 - action, canonical resource type and instance/version, requested fields, query scope, and quantity;
 - declared purpose, relying party/recipient, reliance proposition and consequence class where applicable;
@@ -45,7 +45,7 @@ Omitted required context is not a wildcard. The result is one of:
 - `challenge`, with the additional authentication or confirmation required before a new decision; or
 - `unavailable`, when policy, facts, revocation, assurance, lineage, or enforcement cannot be established within its bound.
 
-Permit is not transferable to a different operation, subject, resource version, recipient, purpose, application, tenant, session, or batch item. A decision does not establish claim truth or model usefulness.
+Permit is not transferable to a different operation, subject, resource version, recipient, purpose, application, tenant, session, or batch item. Policy inputs, cache keys, audits, events, and migrations use the registry's same tenant identity; no enforcement point invents a separate absent-tenant convention. A decision does not establish claim truth or model usefulness.
 
 ## Policy composition and precedence
 
