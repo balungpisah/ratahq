@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+BUNDLE="$REPO/knowledge"
+GATE_CHECK=~/.codex/skills/unlazy/scripts/gate-check.mjs
+TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-all-gates.XXXXXX")
+trap 'rm -rf -- "$TEST_ROOT"' EXIT HUP INT TERM
+
+cd "$REPO"
+
+for gate in gates/*.md; do
+    grep -Fq 'Historical gate record:' "$gate"
+    grep -Fxq 'historical: true' "$gate"
+done
+
+python3 scripts/check_gate_wiring.py --wiring-only >"$TEST_ROOT/wiring.out"
+grep -Fq 'GATE WIRING: noncircular' "$TEST_ROOT/wiring.out"
+
+python3 scripts/check_final_review.py review-evidence.json >"$TEST_ROOT/review.out"
+grep -Fq 'FINAL REVIEW ARTIFACT: verified' "$TEST_ROOT/review.out"
+
+python3 scripts/check_gate_wiring.py --current-status >"$TEST_ROOT/root-gates.out"
+grep -Fq 'SUBSTANTIVE ROOT GATES: all marked' "$TEST_ROOT/root-gates.out"
+
+node "$GATE_CHECK" --status \
+    gates/review-rectification/leaf-governance-reliance.md \
+    gates/review-rectification/leaf-standing-disclosure.md \
+    gates/review-rectification/leaf-semantics-propagation.md \
+    gates/review-rectification/leaf-integration.md >"$TEST_ROOT/gates.out"
+grep -Fq 'ALL MET (' "$TEST_ROOT/gates.out"
+
+python3 scripts/okf_lint.py "$BUNDLE" --check-index-coverage >"$TEST_ROOT/lint.out"
+grep -Fq 'OKF 0.2 VALID' "$TEST_ROOT/lint.out"
+grep -Fq 'INDEX COVERAGE: complete' "$TEST_ROOT/lint.out"
+
+bash scripts/test_okf_lint.sh >"$TEST_ROOT/lint-tests.out"
+grep -Fq 'OKF_LINTER_TESTS_OK' "$TEST_ROOT/lint-tests.out"
+
+python3 scripts/check_rebase.py "$BUNDLE" >"$TEST_ROOT/rebase.out"
+grep -Fq 'REBASE COVERAGE: complete (36/36)' "$TEST_ROOT/rebase.out"
+grep -Fq 'CORE JOB-MARKET LEAKS: 0' "$TEST_ROOT/rebase.out"
+
+python3 scripts/check_scenarios.py "$BUNDLE/trust/stress-scenarios.md" >"$TEST_ROOT/scenarios.out"
+grep -Fq 'SCENARIOS: 30/30 present' "$TEST_ROOT/scenarios.out"
+grep -Fq 'STRUCTURED FIELDS: complete' "$TEST_ROOT/scenarios.out"
+grep -Fq 'REQUIRED THREATS: complete' "$TEST_ROOT/scenarios.out"
+grep -Fq 'SEMANTIC CONTRACTS: 7/7 guarded' "$TEST_ROOT/scenarios.out"
+
+python3 scripts/check_review_rectification.py "$BUNDLE" --check all >"$TEST_ROOT/rectification.out"
+grep -Fq 'REVIEW RECTIFICATION SHAPES: present' "$TEST_ROOT/rectification.out"
+
+bash scripts/test_rebase_checks.sh >"$TEST_ROOT/rebase-tests.out"
+grep -Fq 'REBASE_CHECK_TESTS_OK' "$TEST_ROOT/rebase-tests.out"
+
+if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' "$BUNDLE" >"$TEST_ROOT/placeholders.out"; then
+    echo 'unfinished placeholder language found' >&2
+    cat "$TEST_ROOT/placeholders.out" >&2
+    exit 1
+fi
+
+git diff --check
+printf '%s\n' 'ALL_CURRENT_GATES_OK'

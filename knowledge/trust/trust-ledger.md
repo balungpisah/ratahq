@@ -1,21 +1,24 @@
 ---
 type: Model
 title: Trust ledger
-description: The ledger is a durable history of scoped assertions and lifecycle events, not a blockchain requirement or a balance of reputation.
+description: The ledger is a durable history of distinct semantic objects, dependencies, and lifecycle events, not a reputation balance or technology choice.
 tags:
   - trust
   - ledger
   - provenance
-status: stable
+status: draft
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Trust ledger
 
-The **Trust ledger** records what authorized actors asserted, observed, issued, challenged, corrected, withdrew, or revoked. Its job is accountable memory and reproducible derivation. It does not decide the truth of a claim and does not store a person's standing as an authoritative balance.
+The **Trust ledger** records distinct semantic objects and what authorized actors asserted, observed, issued, assessed, mapped, governed, challenged, corrected, withdrew, or revoked. Its job is accountable memory and reproducible derivation. It does not decide the truth of a claim and does not store a person's standing as an authoritative balance.
 
 ## Ledger material
 
-Material may include evidence claims, trust assertions, credentials, community decisions, identity-linkage attestations, consent and disclosure receipts, disputes, responses, corrections, supersession, revocation, expiry, vocabulary mappings, anchor-policy changes, and derivation manifests. Each entry uses the [claim envelope](../evidence/authority-and-claims.md#claim-envelope) or an equally explicit policy-event envelope.
+Material may include Events, Observations, Claims, Artifacts, Credentials, Assessments, Trust assertions, Policy events, Mappings, Derivations, community decisions, identity-linkage attestations, consent and disclosure receipts, disputes, responses, and lifecycle events. The [semantic object and dependency model](semantic-object-and-dependency-model.md) defines their distinct identities and effects. Claims use the [claim envelope](../evidence/authority-and-claims.md#claim-envelope); other objects use an envelope that declares the corresponding actor, authority, scope, dependency, time, authorization, lifecycle, and contest fields rather than pretending every object is a Claim.
 
 A trust assertion minimally names:
 
@@ -32,14 +35,16 @@ A trust assertion minimally names:
 
 Negative or cautionary assertions require the same scoped authority and due process as favorable ones. Silence is not a negative edge. “Trust” cannot be granted without saying trust for what.
 
+Every dependency names the canonical upstream semantic identity and controlling source when known. Several signatures, credentials, exports, summaries, or graph edges that repeat one upstream Observation remain dependent copies. They may improve availability or packaging, never independence. Unknown lineage is visible uncertainty rather than permission to count each wrapper separately.
+
 ## Durable does not mean immortal or append-only at any cost
 
 The conceptual requirement is reproducible, accountable history. It does not select blockchain, event sourcing, immutable storage, or public visibility. Privacy, safety, lawful erasure, key compromise, and source withdrawal can require deletion, tombstoning, access restriction, or cryptographic erasure. A derivation manifest can retain that an input became ineligible without retaining unnecessary personal content.
 
-Historical entries do not remain derivation-effective forever. Active graph views apply lifecycle, authorization, purpose, and retention rules. A corrected or revoked assertion may remain visible to an authorized auditor while contributing no current trust weight.
+Historical entries do not remain derivation-effective forever. Active graph views apply object-specific lifecycle, authorization, purpose, dependency, and retention rules. A corrected or revoked assertion may remain visible to an authorized auditor while contributing no current effect. Revoking a Credential changes its issuer warrant without erasing a separately witnessed Event; correcting an Observation makes material dependent Assessments stale or review-required without rewriting their authors' conclusions.
 
 ## Admission
 
 Syntactic validity and authenticated origin are insufficient for admission. The assertion also needs a legitimate purpose, scoped authority, minimal content, known vocabulary status, contest path, and an honest evidence class. RataHQ may quarantine unsupported or dangerous material without converting quarantine into a judgment about the subject.
 
-The [typed trust graph](typed-trust-graph.md) is derived from eligible ledger material. This separation makes recalculation possible when evidence, mappings, anchors, or policy change.
+The [typed trust graph](typed-trust-graph.md) is derived from eligible ledger material. This separation makes re-derivation possible when evidence, dependencies, mappings, anchors, identity policy, or other policy changes, without requiring any particular ledger technology.

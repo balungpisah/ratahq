@@ -7,6 +7,9 @@ tags:
   - incentives
   - governance
 status: draft
+normative_stability: mixed
+mechanism_maturity: candidate
+evidence_level: reasoned
 ---
 
 # Economic alignment

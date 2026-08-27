@@ -7,11 +7,14 @@ tags:
   - policy
   - boundaries
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Admissible rating questions
 
-A question is admissible only when it is narrower than the person, tied to a legitimate declared purpose, answerable from authorized evidence, time-bounded where change matters, and capable of a fair contest process. Naming a broad “domain” does not make an otherwise prohibited judgment valid.
+A question is admissible only when it is narrower than the person, instantiated as a complete [bounded reliance proposition](../trust/reliance-proposition.md), answerable from authorized evidence, time-bounded where change matters, and capable of a fair contest process. Naming a broad “domain” does not make an otherwise prohibited judgment valid.
 
 RataHQ will not author or transmit as its rating:
 
@@ -24,4 +27,4 @@ RataHQ will not author or transmit as its rating:
 
 A narrow question about a directly relevant behavior may be admissible where the whole-person label is not. “Were the submitted reports delivered by the agreed dates during this project?” can be evidenced; “Is this person reliable?” overgeneralizes across time and context. A reviewed claim about the correctness of a named artifact is not a rating of intelligence.
 
-The named [interpreting authority](../passport/purpose-profile-and-materiality.md) must justify admissibility before selecting evidence, graph paths, or a presentation form. RataHQ refuses to compute or rate when the question is prohibited, the purpose is illegitimate, the evidence is insufficient, or the likely interpretation cannot be kept within scope. Rewording a forbidden question, composing several allowed ratings, or using a recipient's private formula does not cure the violation.
+The named [interpreting authority](../passport/purpose-profile-and-materiality.md) must justify admissibility before selecting evidence, graph paths, or a presentation form. A rating may present exactly one named derived output; it cannot fuse standing, recipient-relative trust, sufficiency, and substantive assessment into one impression. RataHQ refuses to compute or rate when the question is prohibited, the purpose is illegitimate, the evidence is insufficient, or the likely interpretation cannot be kept within scope. Rewording a forbidden question, composing several allowed ratings, or using a recipient's private formula does not cure the violation.

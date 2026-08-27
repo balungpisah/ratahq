@@ -1,5 +1,8 @@
 # Gates: OKF 0.2 tooling
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: Deterministic validator and optional Penna zettelkasten manifest for the `knowledge/` bundle.
 
 - [x] G1: The validator checks required type, reserved files, version authority, lifecycle values, legacy timestamp absence, links, and optional index coverage.

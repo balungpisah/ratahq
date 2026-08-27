@@ -1,5 +1,8 @@
 # Gates: Activity and evidence ontology
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: Activity from ordinary text discussion through app-tracked work, distinct evidence kinds, claim authority, and explicit lifecycles.
 
 - [x] G1: Four evidence concepts exist with conformant frontmatter.

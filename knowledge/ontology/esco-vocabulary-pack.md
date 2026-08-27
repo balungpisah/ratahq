@@ -7,11 +7,14 @@ tags:
   - ESCO
   - occupations
 status: draft
+normative_stability: mixed
+mechanism_maturity: candidate
+evidence_level: prior_art_supported
 ---
 
 # ESCO occupational vocabulary pack
 
-Grid's surgeon-to-software-engineer safeguard was not merely “use a domain string.” Grid adopted an ESCO-first direction, later embedding an ISCO-08 occupation hierarchy that ESCO uses for occupational grouping, plus Grid-specific trust contexts. This is valuable prior art: a standard vocabulary can keep standing in one occupation from automatically leaking into another.
+Grid's surgeon-to-software-engineer safeguard was not merely “use a domain string.” Grid adopted an ESCO-first direction, later embedding an ISCO-08 occupation hierarchy that ESCO uses for occupational grouping, plus Grid-specific trust contexts. This is valuable prior art: a standard vocabulary can keep standing in one occupation from automatically leaking into another, while RataHQ's [path-composition policy](semantic-path-composition.md) supplies the complementary useful-transfer case.
 
 For RataHQ, **ESCO is a versioned occupational vocabulary pack**. It can provide stable identifiers, labels, occupation and skill concepts, hierarchy, multilingual portability, and relations useful for occupational semantic containment. RataHQ may curate an initial subset while retaining source identifiers, source version, selection criteria, licensing/provenance, and a migration path.
 
@@ -30,6 +33,6 @@ An ESCO-derived pack declares:
 - compatibility and migration across versions; and
 - how prior derivations remain explainable after a pack change.
 
-“ESCO-aligned” is not enough for an output contract. The exact pack and mapping version must travel with the derivation. RataHQ should validate the vocabulary against real cross-community cases, not assume occupational comprehensiveness makes it socially complete.
+“ESCO-aligned” is not enough for an output contract. The exact pack and mapping version must travel with the derivation. RataHQ should validate the vocabulary against paired cross-community cases that require both refusal and bounded discovery, not assume occupational comprehensiveness makes it socially complete. The surgeon example permits separately reviewed incident-documentation evidence to travel for discovery while refusing any inference of software competence.
 
 The [Grid lineage](../prior-art/grid-lineage.md) records what was actually implemented; [cross-vocabulary mappings](cross-vocabulary-mappings.md) handle concepts outside ESCO.

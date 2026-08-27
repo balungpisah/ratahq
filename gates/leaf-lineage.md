@@ -1,5 +1,8 @@
 # Gates: Grid, Raya, and consumer lineage
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: Preserve the first-consumer report and classify prior decisions as evidence, hypotheses, mechanisms, or reopened questions.
 
 - [x] G1: Four lineage concepts and the verbatim source report exist.

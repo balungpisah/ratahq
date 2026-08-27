@@ -1,6 +1,6 @@
 # Plan: RataHQ OKF 0.2 trust-ledger foundation
 
-Depth: conceptual rebase   Mode: gated solo execution
+Depth: conceptual repair tree 4   Mode: orchestrated
 
 ## Contract
 
@@ -8,7 +8,7 @@ Depth: conceptual rebase   Mode: gated solo execution
 - Version authority: only `knowledge/index.md` declares `okf_version: "0.2"`.
 - North star: trust earned somewhere should help a person begin somewhere new.
 - Scope: one global substrate within the same system, with contextual rather than universal meaning.
-- Core layers: durable trust ledger, derived typed trust graph, domain-specific network standing, recipient-relative trust, and independent evidence sufficiency.
+- Core layers: durable trust ledger and derived typed graph followed by four separate outputs: Common standing, recipient-relative trust, evidence sufficiency, and bounded substantive assessment.
 - Semantic law: ontology determines where trust may travel; a propagation method may determine how far.
 - Governance law: anchors, pretrust, mappings, and method changes are public constitutional choices.
 - Transition law: portable trust is a cold-start prior and should yield to sufficient relevant direct experience.
@@ -16,6 +16,26 @@ Depth: conceptual rebase   Mode: gated solo execution
 - Rating law: compact forms are allowed for human attention, but each compresses one named output and opens back to explanation and proof.
 - Status discipline: stable cards hold agreed invariants; draft cards expose genuine mechanism or validation questions.
 - Architecture discipline: “ledger” selects no blockchain, “graph” selects no database, ESCO is not universal, and the Markov formula is not selected for production.
+
+## Cold-review rectification contract
+
+- Review authority: the preserved 2026-08-27 cold review is evidence of findings, not a new product constitution; every B1–B4, M1–M16, MIN1–MIN5, and N1–N2 receives an explicit disposition.
+- Phase naming: the current artifact is the **knowledge foundation** and **conceptual model**. “Conceptual architecture” is the next phase and begins only after the repaired entry gates pass.
+- Reliance seam: evidence, graph eligibility, output, recipient duties, and validation are all parameterized by one canonical bounded reliance proposition.
+- Standing seam: system-common standing and purpose/private projections are noninterchangeable modes; private hidden material never changes a common published result.
+- Governance seam: declaration is not legitimacy. Constitutional authority, delegation, common control, separation of powers, appeal, and amendment must terminate in an explicit constituency and charter.
+- Disclosure seam: subject-curated, frame-complete, rule-sampled, and illustrative selections make different claims; no “complete” label implies representativeness without a selection rule.
+- Semantic seam: events, observations, claims, artifacts, credentials, assessments, trust assertions, policies, mappings, and derivations have distinct dependency and lifecycle roles.
+- Safety seam: protected inputs obey noninterference unless a narrowly constituted restricted process applies; an exception never becomes a covert standing penalty.
+- Status seam: `status` remains OKF lifecycle metadata; `normative_stability`, `mechanism_maturity`, and `evidence_level` express conceptual readiness independently.
+- Verification seam: phrase checks prove document shape only. Conceptual gates cite scenario outcomes, decision tables, contradiction resolution, and independent review.
+
+### File ownership
+
+- Governance/reliance leaf owns `knowledge/governance/`, `knowledge/trust/reliance-proposition.md`, `knowledge/trust/trust-anchors-and-governance.md`, `knowledge/trust/edge-application-contract.md`, `knowledge/passport/purpose-profile-and-materiality.md`, `knowledge/evidence/community-authority.md`, and `knowledge/evidence/dispute-due-process.md`.
+- Standing/disclosure leaf owns `knowledge/trust/network-standing.md`, `recipient-relative-trust.md`, `evidence-sufficiency.md`, `visibility-and-derivation-authority.md`, `knowledge/passport/living-passport.md`, `person-controlled-disclosure.md`, `coverage-and-unobserved-contribution.md`, `identity-plurality.md`, `retention-erasure-and-exit.md`, plus new trust cards for selection, identity influence, and nonparticipation.
+- Semantics/propagation leaf owns `knowledge/trust/trust-model.md`, `trust-ledger.md`, `trust-outputs.md`, `typed-trust-graph.md`, `markov-propagation-hypothesis.md`, `direct-experience-transition.md`, `technology-affordances-and-limits.md`, all `knowledge/ontology/` cards, `knowledge/prior-art/trust-propagation-research.md`, and new cards for semantic objects, assessment, negative signals, path algebra, and falsification.
+- Driver owns all other files, especially vision, vocabulary, index, log, status metadata normalization, recipient/lifecycle/rating integration, scenarios, applications, prior-art disposition, scripts, PLAN, and gates. Agents request driver cross-links rather than editing driver-owned files.
 
 ## Completion tree
 
@@ -32,12 +52,18 @@ Depth: conceptual rebase   Mode: gated solo execution
   - 1.10 Validate structure, links, index, and regression checks  G18
   - 1.11 Complete four-pass expert audit ........................ G19
 
+- 2 Rectify the cold adversarial review ........................ G20–G28
+  - 2.1 Constitute reliance and governance ...................... `gates/review-rectification/leaf-governance-reliance.md`
+  - 2.2 Resolve standing, disclosure, identity, and exit ......... `gates/review-rectification/leaf-standing-disclosure.md`
+  - 2.3 Normalize semantics, routing, and falsification .......... `gates/review-rectification/leaf-semantics-propagation.md`
+  - 2.4 Integrate status, recipients, scenarios, gates, and review `gates/review-rectification/leaf-integration.md`
+
 ## Validation sequence
 
 1. Run OKF structural and link validation with complete index coverage.
 2. Run isolated linter regression tests.
 3. Verify all 36 pre-rebase cards have an explicit disposition and no legacy job-first phrasing remains in core cards.
-4. Verify all fifteen stress scenarios and required threats are present.
+4. Verify all thirty structured stress scenarios, required fields, and required threats are present.
 5. Run the trust-rebase mutation tests.
 6. Perform implementation, conceptual-domain, contradiction, and final-polish passes.
 
@@ -48,6 +74,10 @@ Depth: conceptual rebase   Mode: gated solo execution
 - 2026-08-27: Researched trust propagation prior art and adopted a global typed substrate with contextual outputs as the evidence-grounded direction.
 - 2026-08-27: Confirmed Grid's ESCO-first/ISCO-08 lineage as the earlier surgeon-to-software-engineer containment mechanism.
 - 2026-08-27: Added rebase gates G9–G19 before conceptual edits and classified all earlier cards.
-- 2026-08-27: Domain audit split the three trust outputs into independent zettels and added a technology-affordance boundary.
+- 2026-08-27: The initial domain audit split the then-known three trust outputs; the later cold review exposed and the rectification added bounded substantive assessment as the fourth.
 - 2026-08-27: Contradiction audit repaired the hidden-adverse derivation leak by separating admission, retention, derivation, disclosure, and explanation authority.
-- 2026-08-27: Final polish normalized interpreting-authority vocabulary and clarified exit versus independently governed claims; the complete tree passed 53/53 gates.
+- 2026-08-27: The initial tree passed 53/53 historical structural gates; the later independent review overturned the readiness inference drawn from that result.
+- 2026-08-27: Independent cold review overturned the architecture-readiness claim with 4 blockers, 16 majors, 5 minors, and 2 notes; overstated gates were reset before rectification.
+- 2026-08-27: Rectification defined reliance, constituted governance, three standing modes, selection regimes, noninterference, four outputs, semantic objects and path composition, identity/exit behavior, recipient assurance, lifecycle delivery, falsification, thirty journeys, and three readiness axes; structural entry checks pass pending fresh independent review.
+- 2026-08-27: The first fresh review correctly returned `Not ready` with two blockers, three majors, one minor, and two notes; all were accepted, their conceptual repairs were applied, and the demonstrated semantic counterexamples became negative mutation tests.
+- 2026-08-27: Current readiness remains open pending a cold review bound to an immutable repaired commit; the dirty-workspace review is discovery evidence, not G19 evidence.

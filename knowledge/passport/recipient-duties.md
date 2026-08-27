@@ -8,11 +8,14 @@ tags:
   - accountability
   - authorization
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Recipient duties and downstream accountability
 
-Portability does not end person control at delivery. A recipient is the accountable party receiving a [trust projection](../vision/vocabulary.md), not merely its software. RataHQ delivers a projection only after the recipient accepts duties that travel with it.
+Portability does not end person control at delivery. A recipient is the accountable party receiving a [trust projection](../vision/vocabulary.md), not merely its software. RataHQ delivers a projection only for a complete [bounded reliance proposition](../trust/reliance-proposition.md) and after the recipient accepts duties that travel with it.
 
 ## Conditions of receipt
 
@@ -30,10 +33,14 @@ The recipient must:
 
 These are conceptual conditions even before an enforcement mechanism is selected. Later architecture must distinguish contractual, technical, audit, and legal controls and state their limits. Technical prevention of copying is not promised; durable recipient accountability is required.
 
+The required control strength is not uniform. The [recipient assurance model](../trust/recipient-assurance-and-remedy.md) maps `limited-reversible`, `material-controlled`, and `high-consequence` propositions to Advisory, Controlled, and Consequential control packages. `Assurance-insufficient` and `categorically prohibited` cause refusal; they are not packages. A recipient cannot satisfy a Consequential package through acceptance text alone. Every downstream processor or secondary recipient must be named, scoped, and bound before receiving a usable projection; otherwise onward disclosure is prohibited.
+
 ## RataHQ's duty on misuse
 
 RataHQ must let the person report suspected misuse, preserve relevant delivery and authorization evidence, investigate within a declared process, notify affected parties when safe and lawful, suspend or refuse further delivery to a recipient whose breach creates unacceptable risk, and state what remedy it can and cannot provide. A recipient's payment or market power does not weaken these duties.
 
-Past receipt cannot always be physically recalled. Withdrawal or erasure stops future authorized access and triggers downstream notice; it does not pretend every prior human observation can be undone. Each projection must say whether it is live, update-subscribed, expiring, or a fixed historical snapshot so portability is not falsely sold as permanent remote control.
+Past receipt cannot always be physically recalled. Withdrawal or erasure stops future authorized access and triggers downstream notice; it does not pretend every prior human observation can be undone. Each projection follows the explicit modes and failed-notice states in [projection lifecycle delivery](../trust/projection-lifecycle-delivery.md). Sent, delivered, acknowledged, refreshed, and complied are different states. Consequential use fails closed when required freshness cannot be established.
 
 RataHQ refuses integrations whose normal workflow requires the entire passport, hides semantic depths, strips use restrictions, or penalizes a person for exercising disclosure choice. The recipient retains its substantive decision and accountability, but accepting RataHQ data is conditional on this contract.
+
+Under the [evidence-sufficiency contract](../trust/evidence-sufficiency.md), unknown or not-answerable evidence has no adverse epistemic meaning: it does not prove distrust, incapability, or deception. A recipient may nevertheless choose proportionate nonreliance where the bounded proposition exposes serious harm, provided it does not disguise discrimination or a negative factual inference, explains the uncertainty, offers a less restrictive alternative where feasible, and supplies the review and remedy required by its assurance package.

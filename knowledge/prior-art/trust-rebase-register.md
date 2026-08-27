@@ -1,17 +1,20 @@
 ---
 type: Decision Register
 title: Trust-ledger rebase register
-description: Every concept in the pre-rebase 36-card bundle is classified as generalized, retained, moved to an edge, or preserved as lineage.
+description: A contemporaneous register asserts how every concept in the pre-rebase 36-card bundle was classified; it is useful lineage evidence but not proof of repository history.
 tags:
   - prior-art
   - rebase
   - completeness
 status: stable
+normative_stability: historical
+mechanism_maturity: not_applicable
+evidence_level: reasoned
 ---
 
 # Trust-ledger rebase register
 
-This register proves that the trust-ledger north star did not erase the earlier passport and evidence work. Paths name the pre-rebase cards; a moved path records its successor.
+This register **asserts** that the trust-ledger north star did not erase the earlier passport and evidence work. It was written before the repository had independently verifiable commit history. It therefore **does not prove** the exact earlier contents, timing, or completeness of the rebase. Paths name the cards as remembered at rebase time; a moved path records its intended successor. Preserved source reports and later Git history are stronger evidence for claims they actually cover.
 
 | Pre-rebase concept | Disposition | Trust-ledger treatment |
 | --- | --- | --- |
@@ -19,7 +22,7 @@ This register proves that the trust-ledger north star did not erase the earlier 
 | `vision/problem.md` | **Generalized** | Contribution-portability became the broader problem of carrying relevant community trust without importing universal reputation. |
 | `vision/product-boundary.md` | **Generalized** | Passport/evidence infrastructure became ledger, typed-graph, and projection infrastructure for applications. |
 | `vision/founding-laws.md` | **Generalized** | Original person, provenance, context, compression, uncertainty, adversarial, purpose, contest, recipient, and stranger laws remain; global/contextual, semantic-routing, anchor, and direct-experience laws were added. |
-| `vision/vocabulary.md` | **Generalized** | Ledger, trust assertion, graph, anchors, three outputs, projection, and edge application now lead; passport and rating remain subordinate interface terms. |
+| `vision/vocabulary.md` | **Generalized** | Ledger, trust assertion, graph, anchors, four outputs, projection, and edge application now lead; passport and rating remain subordinate interface terms. |
 | `vision/economic-alignment.md` | **Generalized** | Payers also cannot buy anchor power, propagation weight, mapping influence, or favorable derivation. |
 | `passport/living-passport.md` | **Generalized** | Passport is now a person-centered interface over authorized ledger material, not the substrate itself. |
 | `passport/three-clocks.md` | **Retained** | Foundational, accumulating, and living cadence still guide review and presentation without implying weight. |

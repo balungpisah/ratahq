@@ -3,16 +3,25 @@
 ## 2026-08-27
 
 * **North-star rebase**: Reframed RataHQ around the [trust cold-start problem](vision/problem.md): trust earned somewhere should help a person begin somewhere new.
-* **Trust spine**: Separated the [trust ledger](trust/trust-ledger.md), [typed trust graph](trust/typed-trust-graph.md), and three [trust outputs](trust/trust-outputs.md).
-* **Output deepening**: Gave [network standing](trust/network-standing.md), [recipient-relative trust](trust/recipient-relative-trust.md), and [evidence sufficiency](trust/evidence-sufficiency.md) independent contracts rather than leaving them as one composite idea.
+* **Cold-review rectification**: Preserved the 1,098-line review, disposed all 27 findings in the [reconciliation register](prior-art/cold-adversarial-review-reconciliation.md), and kept unresolved implementation and evidence risks explicit.
+* **First fresh-review result**: Preserved the 432-line follow-up review whose `Not ready` verdict found two semantic/privacy blockers, three majors, one minor, and two provenance notes; accepted all eight items in the [fresh reconciliation](prior-art/fresh-cold-review-reconciliation.md).
+* **Follow-up repair**: Made related semantic paths discovery-only, made hidden-link influence deliberately authorized or uniformly class-wide, constituted frame-completeness authority, mapped consequence classes to assurance packages, removed gate-runner circularity, and prohibited post-exit person rediscovery.
+* **Regression hardening**: Added field-local scenario contracts and negative mutations for attenuated related-edge priors, hidden-link effects, completeness leakage, protected-input penalties, and post-exit person discovery.
+* **Reliance and authority**: Added the [bounded reliance proposition](trust/reliance-proposition.md), [constitutional governance](governance/constitutional-governance.md), and [decision rights](governance/decision-rights.md) so architecture cannot invent policy at these seams.
+* **Disclosure and standing repair**: Split Common standing, purpose-relative projection, and internal experiment; added selection regimes, protected-input noninterference, influence plurality, and post-exit states.
+* **Semantic repair**: Added typed semantic objects and dependencies, a fourth [bounded substantive assessment](trust/bounded-substantive-assessment.md), determinate negative-signal roles, and conservative path composition.
+* **Assurance and falsification**: Added recipient assurance, downstream remedy, projection-delivery failures, research evidence labels, and a propagation rejection protocol that allows no propagation to win.
+* **Scenario and status repair**: Expanded to thirty structured [stress scenarios](trust/stress-scenarios.md) and placed normative stability, mechanism maturity, and evidence level on every concept.
+* **Trust spine**: Separated the [trust ledger](trust/trust-ledger.md), [typed trust graph](trust/typed-trust-graph.md), and four [trust outputs](trust/trust-outputs.md).
+* **Output deepening**: Gave Common standing, [recipient-relative trust](trust/recipient-relative-trust.md), [evidence sufficiency](trust/evidence-sufficiency.md), and bounded substantive assessment independent contracts rather than leaving them as one composite idea.
 * **Feasibility boundary**: Distinguished what current systems can enable from what they cannot guarantee in [technology affordances and limits](trust/technology-affordances-and-limits.md).
 * **Contradiction repair**: Separated admission, retention, derivation, disclosure, and explanation authority so a global computation cannot turn hidden material into an adverse omission signal.
-* **Final audit**: Completed implementation, conceptual-domain, contradiction, and polish passes; all 53 root and inherited gates passed without promoting open mechanisms to stable decisions.
+* **Superseded readiness claim**: An earlier audit reported 53/53 historical gates; the later preserved cold review demonstrated that those structural gates had not established conceptual completeness.
 * **Propagation discipline**: Added an explicitly unselected [Markov hypothesis](trust/markov-propagation-hypothesis.md), governed [trust anchors](trust/trust-anchors-and-governance.md), and a transition from borrowed trust to direct experience.
 * **Semantic containment**: Preserved Grid's ESCO insight as an [occupational vocabulary pack](ontology/esco-vocabulary-pack.md) inside a plural [semantic-routing model](ontology/semantic-routing.md).
 * **Application boundary**: Moved the complete employment use into the [job-market edge application](applications/job-market.md) and generalized passport protections to every reliance purpose.
 * **Research**: Recorded four verified papers and source-specific limits in the [trust-propagation synthesis](prior-art/trust-propagation-research.md).
-* **Completeness**: Classified all 36 earlier concepts in the [trust-ledger rebase register](prior-art/trust-rebase-register.md) and added fifteen deterministic [stress scenarios](trust/stress-scenarios.md).
+* **Historical rebase inventory**: Classified all 36 earlier concepts in the [trust-ledger rebase register](prior-art/trust-rebase-register.md); the register asserts lineage but does not prove the pre-Git history.
 * **Initialization**: Created the OKF 0.2 conceptual foundation around the [north star](vision/north-star.md).
 * **Definition**: Separated the [living passport](passport/living-passport.md), [evidence kinds](evidence/evidence-kinds.md), and [rating principles](rating/rating-principles.md).
 * **Lineage**: Preserved Grid and Raya prior art in the [inheritance register](prior-art/inheritance-register.md) and the first-consumer source report.

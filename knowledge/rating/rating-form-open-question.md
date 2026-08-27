@@ -7,6 +7,9 @@ tags:
   - open-question
   - evaluation
 status: draft
+normative_stability: mixed
+mechanism_maturity: candidate
+evidence_level: reasoned
 ---
 
 # Rating form open question
@@ -51,5 +54,7 @@ Candidate forms must be compared against the same criteria:
 A decision should be supported by representative examples across reliance and contribution domains, graph positions, evidence richness, activity contexts, and disclosure constraints; comprehension studies at all three disclosure depths; calibration or consistency analysis appropriate to each candidate; adversarial exercises based on the [attack model](./attack-model.md); disparate-impact and accessibility review; and tests of how recipients use or misuse the result in realistic consequential decisions.
 
 Evaluation must include sparse and contradictory records, legitimate pseudonymous work, ordinary text discussion, AI-assisted work, app-tracked real activity, compromised-source scenarios, and people with unconventional evidence histories. It must also compare the candidate rating against simpler alternatives, including no rating and a concise evidence summary.
+
+Before any study, the evaluation must preregister the proposition, output being presented, target readers, realistic task, candidate forms, no-rating baseline, sample and exclusions, comprehension questions, misuse probes, decision-usefulness measure, subgroup and accessibility analysis, stopping rule, and rejection thresholds. A candidate fails if readers systematically confuse the rating with another output, infer whole-person or cross-purpose meaning, treat insufficient or protected evidence as adverse, cannot recover scope and uncertainty, misuse it more than the no-rating baseline, or creates material subgroup harm without a justified and less harmful alternative. Passing a laboratory comprehension test is not field validation; consequential release still requires bounded piloting, monitoring, contest, and rollback.
 
 No formula, weights, thresholds, architecture, implementation language, comparison cohort, or visualization is chosen here. Selection remains open until evidence shows that a candidate is understandable, useful, contestable, context-preserving, and safer than its alternatives for the stated purpose.

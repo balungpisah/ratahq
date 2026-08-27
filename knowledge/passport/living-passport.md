@@ -7,6 +7,9 @@ tags:
   - person-control
   - portability
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Living passport
@@ -27,10 +30,14 @@ A passport supports progressive disclosure:
 2. contextual explanation of claims and derived trust outputs; and
 3. permitted evidence and derivation lineage.
 
-The projection contains only material the person is authorized and chooses to release under a public purpose profile. It distinguishes network standing, recipient-relative trust, evidence sufficiency, and any optional rating. It never uses undisclosed ledger knowledge to hint that adverse content exists.
+The projection contains only material the person is authorized and chooses to release under a public purpose profile. It names the [disclosure-selection regime](../trust/disclosure-selection.md) for each evidence set: subject-curated examples, a frame-complete set, a rule-bound sample, or illustrative evidence. These selections make different claims; meeting a profile minimum does not imply representative completeness.
+
+The projection distinguishes the four outputs: Common standing; recipient-relative trust delivered in Purpose-relative projection mode; evidence sufficiency; and bounded substantive assessment. An optional rating may present exactly one of them but is not another output. The projection never uses undisclosed ledger knowledge to hint that adverse content exists. Common standing has one public input universe and cannot change with private passport contents; purpose-relative material is a separate, recipient-bound mode.
 
 ## Boundary
 
 The passport is one application pattern over the global substrate. It can support community entry, collaboration, stewardship, access to shared resources, and other bounded reliance contexts. The [job-market passport](../applications/job-market.md) specializes the pattern as an edge application.
 
 The passport must not become a public background-check database or unrestricted people-search surface. Being recorded, stable, connected, or evidence-backed does not make information public, relevant, or appropriate to disclose.
+
+Closing the passport ends future subject-authorized projections and person-level standing under the [nonparticipant and post-exit policy](../trust/nonparticipant-and-post-exit.md). Independently retained public claims remain claims of their sources, not a surviving passport or permission to assemble an ambient dossier.

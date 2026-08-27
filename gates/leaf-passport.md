@@ -1,5 +1,8 @@
 # Gates: Living passport and job-market interface
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: The passport's three clocks, ownership, purpose-bound disclosure, intent, and external application role.
 
 - [x] G1: Four passport concepts exist with conformant frontmatter.

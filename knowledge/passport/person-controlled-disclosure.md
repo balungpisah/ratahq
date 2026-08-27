@@ -8,6 +8,9 @@ tags:
   - authorization
   - privacy
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Person-controlled disclosure
@@ -26,11 +29,15 @@ Disclosure requires the person's purpose-bound authorization. The authorization 
 
 These dimensions are product commitments, not a selected technical mechanism. How authorization is represented, transported, or enforced remains an implementation question.
 
-Before authorization, the person sees the proposed trust projection, its public [purpose profile](purpose-profile-and-materiality.md), the named recipient, the interpreting authority, the requested evidence classes and derived outputs, the coverage result, and the recipient's duties. Authorization obtained without that intelligible preview is invalid.
+Before authorization, the person sees the proposed trust projection, its public [purpose profile](purpose-profile-and-materiality.md), the named recipient, the interpreting authority, the requested evidence classes and derived outputs, the graph coverage, observation coverage, source integration status, disclosure scope, profile satisfaction, and the recipient's duties. Authorization obtained without that intelligible preview is invalid.
 
 ## Selection, not exposure
 
 The person can construct a trust projection appropriate to the purpose rather than expose the entire passport or ledger-associated history. A concise claim may be sufficient; supporting context or evidence can be shared progressively when useful. Omitting information outside the authorized view is normal and must not be treated as suspicious. RataHQ must never reveal, count, characterize, or hint at hidden claims, including by labeling a view “adverse evidence excluded.” An interpreting authority may conclude only that authorized evidence is sufficient or not sufficient for its public purpose profile; it may not use inaccessible ledger knowledge to send an adverse omission signal.
+
+Person control over disclosure does not make a chosen subset representative. Before authorization, the projection names the governing [disclosure-selection regime](../trust/disclosure-selection.md), permitted conclusion, declared frame and selection authority if any. Subject-curated examples may support claims about those examples but not typicality or absence. A **Frame-complete set** or **Rule-bound sample** supports broader conclusions only under its declared, verifiable selection rule. Illustrative evidence adds explanation, not coverage. No complete label is permitted merely because the supplied set meets a minimum.
+
+RataHQ does not inspect hidden private material to test whether a curated set is favorable. Instead, it prevents outcome-conditioned selection from masquerading as representative by narrowing the permitted conclusion. Thus hidden material remains noninterfering while the recipient receives an honest selection claim.
 
 The [three clocks](three-clocks.md) do not override this boundary. Foundational information can remain private even when it is stable, accumulated achievements can be selectively presented, and living community activity can remain contextual. Stability, recency, and evidence strength do not independently authorize disclosure.
 

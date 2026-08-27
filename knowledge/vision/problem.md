@@ -7,6 +7,9 @@ tags:
   - problem
   - trust
 status: stable
+normative_stability: agreed
+mechanism_maturity: unspecified
+evidence_level: reasoned
 ---
 
 # The trust cold-start problem
@@ -22,7 +25,7 @@ Existing substitutes each discard something important:
 - using a single reputation score launders local judgments into a universal ranking; and
 - keeping trust local prevents legitimate portability and makes every boundary repeat the same costly discovery.
 
-The difficult problem is not merely collecting more signal. It is deciding **which trust may travel, how far, for whom, through what semantics, with what uncertainty, and under whose governance**. A global substrate is useful because it can see connected evidence and trust relationships across the same system. That substrate remains safe only if every derived result is contextual and explainable.
+The difficult problem is not merely collecting more signal. It is deciding **which trust may travel, how far, for which entrusted act, for whose benefit and risk, through what semantics, with what uncertainty, and under whose governance**. A global substrate is useful because it can see connected evidence and trust relationships across the same system. That substrate remains safe only if every delivered result is authorized for a bounded proposition, contextual, and explainable.
 
 RataHQ must therefore support two truths at once:
 

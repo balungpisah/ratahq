@@ -1,5 +1,8 @@
 # Gates: Rating, progressive disclosure, and attack resistance
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: The need for compression, bounded rating laws, uncertainty, threat model, defenses, and unresolved rating form.
 
 - [x] G1: Four rating concepts exist with conformant frontmatter.

@@ -8,6 +8,9 @@ tags:
   - consent
   - contestability
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Authority and claims

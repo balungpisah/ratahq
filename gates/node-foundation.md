@@ -1,5 +1,8 @@
 # Gates: Foundation integration
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: Vision and passport form one coherent product definition.
 
 - [x] G1: Vision and passport leaf gates are fully met.

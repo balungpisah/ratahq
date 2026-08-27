@@ -7,11 +7,14 @@ tags:
   - boundary
   - trust
 status: stable
+normative_stability: agreed
+mechanism_maturity: unspecified
+evidence_level: reasoned
 ---
 
 # Product boundary
 
-RataHQ is person-centered **trust-ledger, typed-graph, and contextual-projection infrastructure**. It lets participating communities and applications contribute scoped evidence and trust assertions to a global substrate, then obtain inspectable results for a declared reliance purpose.
+RataHQ is person-centered **trust-ledger, typed-graph, and contextual-projection infrastructure**. It lets participating communities and applications contribute scoped evidence and trust assertions to a global substrate, then obtain inspectable results for a declared bounded reliance proposition.
 
 ## Inside the boundary
 
@@ -19,9 +22,9 @@ RataHQ may:
 
 - preserve claims, evidence, provenance, authority, context, and lifecycle events in a durable trust ledger;
 - derive a system-wide typed trust graph without presenting the graph as truth;
-- compute domain-specific network standing and recipient-relative trust as contextual, versioned interpretations;
+- compute common, purpose-relative, or internal experimental standing only under their noninterchangeable authorization and publication contracts;
 - use governed vocabulary packs and explicit mappings to constrain semantic travel;
-- support person-controlled identity linkage and purpose-bound disclosure;
+- support person-controlled identity linkage, purpose-bound disclosure, and explicit [nonparticipant and post-exit states](../trust/nonparticipant-and-post-exit.md);
 - present concise projections that open back to permitted explanation and proof;
 - condition delivery on recipient duties, audit consequential use, and provide contest and remedy paths; and
 - expose a stable application contract so multiple edge applications can use the substrate without redefining its laws.
@@ -39,6 +42,6 @@ RataHQ does not:
 - let a payer, anchor operator, community, vocabulary steward, or edge application secretly control the model; or
 - promise that propagation, cryptography, identity assurance, or anomaly detection makes the system attack-proof.
 
-The boundary is **better justified initial trust, not authority over the relationship**. Edge applications define a bounded reliance purpose, choose an admissible projection, preserve scope and uncertainty, and remain accountable for use. The person controls participation and authorized disclosure within the constraints of independent claim provenance. RataHQ governs admission, derivation, explanation, lifecycle, and refusal of incompatible integrations.
+The boundary is **better justified initial trust, not authority over the relationship**. Edge applications define a [bounded reliance proposition](../trust/reliance-proposition.md), choose an admissible output and disclosure-selection regime, preserve scope and uncertainty, and remain accountable for use. The person controls participation and authorized disclosure within the constraints of independent claim provenance. RataHQ exercises only the decision rights constituted in [governance](../governance/constitutional-governance.md); admission, derivation, explanation, lifecycle, and refusal are not self-granted powers.
 
 A job-market passport is documented as an [edge application](../applications/job-market.md). It is important, but it neither owns nor limits the core. The [founding laws](founding-laws.md) apply equally to every application.

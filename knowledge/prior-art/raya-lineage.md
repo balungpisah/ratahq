@@ -8,6 +8,9 @@ tags:
   - living-cv
   - community-contribution
 status: stable
+normative_stability: historical
+mechanism_maturity: not_applicable
+evidence_level: consumer_testimony
 ---
 
 # Raya lineage

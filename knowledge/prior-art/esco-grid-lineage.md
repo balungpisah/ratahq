@@ -7,6 +7,9 @@ tags:
   - grid
   - ESCO
 status: stable
+normative_stability: historical
+mechanism_maturity: not_applicable
+evidence_level: consumer_testimony
 ---
 
 # ESCO and domain-routing lineage from Grid
