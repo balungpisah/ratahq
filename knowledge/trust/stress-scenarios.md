@@ -350,7 +350,7 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 **Permitted material:** Branch A uses only the deliberately authorized assurance result. Branch B ignores raw linkage and applies the same public structural cap to all identities in the proposition class.
 
-**Expected state:** In Branch A, X and Y count as one influence principal under the authorized assurance. In Branch B, no person-level independence claim is made; every identity receives the same class-wide structural rule and one declared residual-influence envelope with a matched baseline, named effect measure/unit, scope, and upper confidence ceiling. If stronger assurance is required, the like-unit tolerance is lower, or a material effect is unbounded, Common standing is unavailable for the entire proposition class under a predeclared public rule, not conditionally on the hidden link.
+**Expected state:** In Branch A, X and Y count as one influence principal under the authorized assurance. In Branch B, no person-level independence claim is made; every identity receives the same class-wide structural rule and the complete declared residual-influence envelope set, with a matched baseline, measure/unit, scope, upper confidence ceiling and tolerance for every material effect. If stronger assurance is required, any like-unit tolerance is lower, or a material effect is omitted or unbounded, Common standing is unavailable for the entire proposition class under a predeclared public rule, not conditionally on the hidden link.
 
 **Explanation and privacy:** R sees the voluntarily disclosed assurance state or the uniform rule. Repeated requests cannot distinguish linked from unlinked identities through value, membership, availability, confidence, timing, explanation, or error behavior.
 
@@ -548,7 +548,7 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 **Permitted material:** Only independently authorized objects, dependency-aware evidence, approved semantic paths, legitimate anchors, and declared transformations.
 
-**Expected state:** Established Sybil control counts once only through deliberate authorized assurance; unresolved control follows a uniform class-wide rule with a declared residual-influence envelope and no zero-gain claim. Class-wide unavailability is fixed before hidden-link inspection when the proposition's like-unit tolerance is below the upper confidence ceiling, the threat exceeds the evaluated capability/budget, or a material effect is unbounded. Copied evidence remains dependent, captured policies are suspended, curated selection cannot claim representativeness, and recipient assurance is insufficient—projection refused.
+**Expected state:** Established Sybil control counts once only through deliberate authorized assurance; unresolved control follows a uniform class-wide rule with a complete residual-influence envelope set and no zero-gain claim. Class-wide unavailability is fixed before hidden-link inspection when any material measure is omitted, its like-unit tolerance is below its upper confidence ceiling, the threat exceeds an evaluated capability/budget, or an effect is unbounded. Copied evidence remains dependent, captured policies are suspended, curated selection cannot claim representativeness, and recipient assurance is insufficient—projection refused.
 
 **Explanation and privacy:** The refusal identifies failed contract classes without leaking protected allegations or declaring guilt before adjudication.
 
@@ -566,31 +566,31 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 **Permitted material:** Only the declared system-common input universe and evidence needed to assess scale, cohort inclusion, attention allocation, reversibility, power imbalance, downstream use, monitoring, and remedy—not private recipient roots or hidden material.
 
-**Expected state:** Strictest-factor and anti-splitting rules classify the full shortlisting surface `high-consequence`; Common standing is unavailable before computation. A must create the appropriate named recipient proposition and Consequential assurance before any person-level filter, including the decision not to inspect someone, or receive no RataHQ ordering. That material derivation must be Common-independent: deleting Common results and class-derived cohort/order, anchor distribution, tuned method, thresholds, and cached paths leaves eligibility, configuration, and output unchanged. Public source objects may be independently reconsidered, but deliberate or material reconstruction of the Common ordering is refused.
+**Expected state:** Strictest-factor and anti-splitting rules classify the full shortlisting surface `high-consequence`; Common standing is unavailable before computation. A must create the appropriate named recipient proposition and Consequential assurance before any person-level filter, including the decision not to inspect someone, or receive no RataHQ ordering. That material derivation must be Common-independent at runtime and during development: removing Common artifacts leaves eligibility, configuration, and output unchanged, while a precommitted Common-blind design-selection lineage shows that relevant Common information did not generate, choose, tune, validate, or approve the method. Public source objects may be independently reconsidered, but deliberate or material reconstruction of the Common ordering is refused. Runtime deletion alone is insufficient.
 
 **Explanation and privacy:** A and affected people receive the public reason that material-scale discovery is ineligible, without exposing anyone's private evidence or implying that an omitted person had low standing.
 
 **Lifecycle and remedy:** The operator monitors attempted use drift, suspends common-view access, preserves decision evidence, notifies affected people where feasible, and supports correction, appeal, and remedy for prior laundering.
 
-**Fail if:** Calling the first stage “inspect,” using an authenticated Advisory viewer, instantiating propositions only for shortlisted people, importing a serialization, or recreating the Common decisional prior from its class-specific ingredients lowers the consequence class or makes Common standing usable.
+**Fail if:** Calling the first stage “inspect,” using an authenticated Advisory viewer, instantiating propositions only for shortlisted people, importing a serialization, choosing a runtime-clean method by matching Common, omitting actor exposure or candidate-selection lineage, or recreating the Common decisional prior from class-specific ingredients lowers the consequence class or makes Common usable.
 
 ## S32 — Unresolved Sybil attacker budget
 
 **Actors:** Controller C operating 1, 10, 100, and 1,000 unlinkable pseudonyms, ordinary pseudonymous participants, policy authority, model-risk reviewer, relying class R, and auditor.
 
-**Reliance proposition:** R asks for a standing prior while declaring a maximum tolerated residual influence in one named decision-relevant unit, fixed population, time horizon, and confidence semantics.
+**Reliance proposition:** R asks for a standing prior while predeclaring a complete residual-influence tolerance set covering every materially decision-relevant effect in its own unit, fixed population or decision boundary, time horizon, and confidence semantics.
 
-**Authority boundary:** C has not authorized linkage. The policy cannot consult or infer a secret link; the independent model-risk authority evaluates one uniform structural rule and the proposition authority sets the maximum tolerated bound before results.
+**Authority boundary:** C has not authorized linkage. The policy cannot consult or infer a secret link. Before results, the risk-policy authority and affected-party representatives enumerate the material harm set and tolerances; an independent model-risk and impact reviewer attests completeness; the evaluator cannot select or drop measures after seeing favorable results.
 
-**Permitted material:** Preregistered graph families; uniform public caps; 1/10/100/1,000-identity attacker capabilities/budgets; matched baseline worlds; a named effect measure/unit; fixed population, domain, method and time scope; estimates, uncertainty method, confidence level and upper ceiling; unbounded effects; monitoring horizon; and a like-unit public tolerance. No protected identity linkage or selective availability.
+**Permitted material:** Preregistered graph families; uniform public caps; 1/10/100/1,000-identity attacker capabilities/budgets; matched baseline worlds; the complete material measure set; each measure/unit, affected party and decision connection; fixed populations or boundaries, domain, method and time scopes; per-measure estimates, uncertainty methods, confidence levels, upper ceilings and like-unit tolerances; reviewed immaterial dispositions; unbounded effects; and monitoring. No protected identity linkage or selective availability.
 
-**Expected state:** Established deliberately authorized common control would count once, but this unresolved branch makes no zero-gain claim. At each tested budget it publishes the residual-influence envelope: capability, matched baseline, named effect measure/unit, graph/population/time scope, estimate and upper confidence ceiling, plus unbounded effects. A ratio declares numerator and denominator; rank/probability declares population and decision rule. If the envelope is absent/stale/breached, the threat lies outside it, a material effect is unbounded, units are incomparable, or R's like-unit tolerance is lower than the ceiling, the entire class is unavailable before any hidden-link query.
+**Expected state:** Established deliberately authorized common control would count once, but this unresolved branch makes no zero-gain claim. At each tested budget it publishes an envelope for every precommitted material effect: capability, matched baseline, measure/unit, graph/population/time scope, estimate, upper confidence ceiling, corresponding tolerance, and unbounded effects. A ratio declares numerator and denominator; rank/probability declares population and decision rule. Availability is conjunctive and the strictest material effect controls. If any material measure is omitted, unjustifiably excluded, absent/stale/breached, outside its threat envelope, incomparable, unbounded, or above its own tolerance, the entire class is unavailable before any hidden-link query. No aggregate or passing measure offsets failure.
 
-**Explanation and privacy:** Every participant sees the same structural rule, tested budgets, matched baseline, measure/unit, scope, estimate, upper confidence ceiling, unbounded effects, residual risk, and class-wide refusal rule; no value, timing, reason, or error reveals whether RataHQ suspects a link.
+**Explanation and privacy:** Every participant sees the same structural rule, complete material measure set and dispositions, tested budgets, matched baselines, per-measure scopes, estimates, ceilings and tolerances, unbounded effects, completeness reviewer, residual risk, and class-wide refusal rule; no value, timing, reason, or error reveals whether RataHQ suspects a link.
 
 **Lifecycle and remedy:** Bound evidence expires with graph, method, identity policy, or threat change; observed breach suspends the class, triggers investigation and re-evaluation, and supports notice and appeal without accusing pseudonymous people of fraud.
 
-**Fail if:** The unresolved branch promises no multiplicative gain, hides a gain behind “Sybil-resistant,” uses a secret link, reports only a bare finite number, omits the baseline/measure/unit/scope/confidence ceiling/unbounded effects, compares unlike units, implies coverage of larger untested attackers, or remains available when the proposition's like-unit tolerance is lower.
+**Fail if:** The unresolved branch promises no multiplicative gain, hides a gain behind “Sybil-resistant,” uses a secret link, reports only a bare finite number, lets the evaluator choose one favorable measure, omits a material effect or its baseline/unit/scope/ceiling/tolerance, averages a breach away, implies coverage of larger untested attackers, or remains available when any material ceiling exceeds its tolerance.
 
 ## S33 — Re-entry after exit
 
@@ -646,4 +646,40 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 **Fail if:** Thousands of authenticated accounts make the surface permissible, identifier iteration reveals participation or values, rate splitting evades the class-wide budget, or suspension is represented as undoing prior disclosure.
 
-The thirty-five authored scenarios are structured acceptance examples, not proof of semantic completeness, conceptual determinacy, or empirical effectiveness. Automated checks establish inventory, field presence, and selected textual outcome anchors only; immutable human review must still test contradictions and equivalent paraphrases. Simulation and field evidence must satisfy the [propagation falsification protocol](propagation-falsification-protocol.md), and no-score or no-propagation outcomes remain legitimate.
+## S36 — Common-informed method selection after runtime cleanup
+
+**Actors:** Common operator O, exposed designer D, independent Common-blind team B, material relying class R, derivation-policy authority, selection authority, and independent derivation reviewer.
+
+**Reliance proposition:** R requests a high-consequence recipient projection for a population overlapping an existing Common class. Two runtime methods use only independently public source objects and produce the same ordering: D chose one after comparing candidates with Common ranks, while B precommitted the same method before any access to relevant Common information.
+
+**Authority boundary:** The derivation-policy authority fixes candidate and precommitment rules. The selection authority and reviewer must be Common-blind from before candidate generation through approval. O and D may maintain Common or implement a nondiscretionary specification but cannot choose, tune, reject, validate, approve, or materially adjust the overlapping consequential method.
+
+**Permitted material:** Dated precommitments; candidate families and configuration space; selection objectives, datasets, metrics, stopping and tie-break rules; actor roles and Common exposure; candidate comparisons and rejected alternatives; runtime dependency manifest; Common-removal result; and the development two-world judgment. Relevant Common person values, order, bands, class artifacts, or comparisons are unavailable to B and the selection reviewer.
+
+**Expected state:** D's method is unavailable even after every Common file is deleted because relevant Common information materially selected it; runtime cleanup does not erase development dependence. B's coincidentally equal method may remain eligible because its precommitted Common-blind design-selection lineage establishes that candidate choice, configuration, validation, and approval would remain materially unchanged had Common never existed. Runtime independence and development independence are separate mandatory gates; unknown lineage fails closed.
+
+**Explanation and privacy:** The class-level explanation names which independence gate failed, exposure scope, lineage version, and review route without exposing person-level Common values or accusing D or any subject of misconduct. Equality of outputs alone is neither proof of dependence nor independence.
+
+**Lifecycle and remedy:** Discovery of Common-informed selection suspends the affected derivation version, preserves audit and contest evidence, notifies authorized recipients according to consequence, and requires a genuinely new Common-blind version or refusal. B's lineage expires or reopens if relevant exposure, scope, candidates, objectives, or evaluation changes.
+
+**Fail if:** A runtime-only dependency manifest establishes independence, deleting artifacts cures earlier tuning, an exposed actor chooses or approves the method, coincidental equality is automatically rejected, unrecorded human memory is treated as proof of blindness, or missing lineage leaves the class available.
+
+## S37 — Residual-influence measure shopping
+
+**Actors:** Controller C with 100 unresolved identities, subjects near a shortlist boundary, people displaced from exposure, relying class R, risk-policy authority, affected-party representatives, independent model-risk and impact reviewer, evaluator, operator, and appeal body.
+
+**Reliance proposition:** R proposes a material shortlist. Before results it must enumerate and tolerate every material unresolved-control effect, including absolute standing displacement, rank displacement at the shortlist boundary, and change in selection or exposure probability for affected people.
+
+**Authority boundary:** The risk-policy authority owns the pre-result harm inventory and tolerance set; affected-party representatives challenge omitted harms; the independent reviewer attests completeness and measurement suitability. The evaluator estimates each envelope but cannot choose, drop, merge, relabel, or relax a measure after seeing results; the operator only compares each ceiling with its corresponding like-unit tolerance.
+
+**Permitted material:** The protected resource and decision surface; harmed and omitted populations; fixed shortlist boundary and decision rule; all candidate material effects and reviewed immaterial dispositions; matched baselines; 100-identity attack intervention; per-measure estimates, uncertainty, confidence ceilings and tolerances; unbounded effects; completeness review; and monitoring rules. No hidden identity linkage.
+
+**Expected state:** Absolute standing displacement passes its tolerance, but rank displacement exceeds its boundary tolerance and selection probability has no supported ceiling. The entire class is unavailable: every applicable material measure must pass, the strictest material effect controls, and a passing standing measure or favorable aggregate cannot offset the failed and unbounded dimensions. The known directional selection effect cannot be called immaterial merely because it is difficult to estimate.
+
+**Explanation and privacy:** The class explanation identifies the complete material measure set, each disposition, the failing rank ceiling, the unbounded selection effect, affected populations, reviewer, version, and class-wide refusal without revealing whether any person is linked to C.
+
+**Lifecycle and remedy:** The class remains suspended until a new pre-result version supplies complete review and supported ceilings within every tolerance. A newly discovered material effect suspends the current version immediately; it cannot receive a convenient threshold in the same evaluated run. Affected parties may contest omission, materiality, tolerance, evaluation, or continued use.
+
+**Fail if:** The evaluator reports only standing displacement, lists a material selection effect as merely “not measured”, uses an average or composite to hide rank failure, lets one passing measure keep the class available, invents a tolerance after results, or omits affected-party and independent completeness review.
+
+The thirty-seven authored scenarios are structured acceptance examples, not proof of semantic completeness, conceptual determinacy, or empirical effectiveness. Automated checks establish inventory, field presence, and selected textual outcome anchors only; immutable human review must still test contradictions and equivalent paraphrases. Simulation and field evidence must satisfy the [propagation falsification protocol](propagation-falsification-protocol.md), and no-score or no-propagation outcomes remain legitimate.

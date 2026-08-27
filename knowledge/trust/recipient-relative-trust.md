@@ -24,7 +24,7 @@ This is the **Purpose-relative projection** mode defined by [network standing](n
 
 The projection visibly separates:
 
-- optional [Common standing](network-standing.md) as a separately labeled prior only when this proposition is also `limited-reversible`; material-controlled and high-consequence projections must remain Common-independent, may reconsider public source objects and general governance/vocabulary rules, but cannot depend on or reconstruct the Common class, cohort/order, anchor distribution, tuned method, thresholds, cached paths, result, band, or rank;
+- optional [Common standing](network-standing.md) as a separately labeled prior only when this proposition is also `limited-reversible`; material-controlled and high-consequence projections must satisfy [Common independence and design-selection lineage](common-independence-and-design-lineage.md), may reconsider independently public source objects and general governance/vocabulary rules, but cannot depend on Common at runtime or use relevant Common information to generate, choose, tune, validate, approve, or materially adjust the recipient method;
 - paths from recipient-selected trust roots;
 - portable assertions from source communities;
 - the recipient's relevant direct experience;
@@ -33,7 +33,7 @@ The projection visibly separates:
 
 An output must not call system standing “personalized” merely because the recipient requested it. Personalization requires actual recipient-rooted evidence or an explicit statement that none exists.
 
-For a material-controlled or high-consequence proposition, the dependency manifest includes a Common-removal counterfactual: deleting every Common result and Common-class derived artifact must leave evidence eligibility, cohort construction, anchors/seeds, method configuration, thresholds, and output unchanged. Accidental equality does not establish dependence, but choosing an equivalent configuration to recreate a Common ordering does. Failure of that counterfactual makes the projection ineligible.
+For a material-controlled or high-consequence proposition, runtime and development independence are separate gates. The runtime dependency manifest deletes every Common result and class-derived artifact without changing evidence eligibility, cohort construction, anchors/seeds, configuration, thresholds, or output. The design-selection lineage begins before candidate generation, records precommitment, actor exposure, candidates, objectives, comparisons, tuning, validation and approval, and asks whether the selection procedure would remain materially unchanged had relevant Common information never been available. The selection authority and reviewer are Common-blind for the overlapping scope. Accidental equality is permitted only when that lineage establishes independent selection; missing, uncertain, or Common-informed lineage makes the projection ineligible even if the runtime deletion test passes.
 
 ## Recipient root discipline
 

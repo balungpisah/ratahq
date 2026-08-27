@@ -51,6 +51,8 @@ EXPECTED = {
     "S33": "Re-entry after exit",
     "S34": "Positive subject-presented Common orientation",
     "S35": "Authenticated Common publication abuse",
+    "S36": "Common-informed method selection after runtime cleanup",
+    "S37": "Residual-influence measure shopping",
 }
 
 FIELDS = (
@@ -88,6 +90,8 @@ REQUIRED_THREATS = {
     "re-entry": ("re-entry after exit", "ordinary new participant"),
     "positive Common access": ("subject-presented common orientation", "nontransferable grant"),
     "authenticated publication": ("authenticated common publication abuse", "account-gated publication"),
+    "development causal independence": ("common-informed method selection", "design-selection lineage"),
+    "multi-measure residual influence": ("residual-influence measure shopping", "strictest material effect controls"),
 }
 
 # These anchors are deliberately field-local. They are textual regression
@@ -124,13 +128,13 @@ REQUIRED_FIELD_PHRASES = {
     },
     "S31": {
         "Authority boundary": ("complete orientation surface", "cannot classify the nominal inspection step separately"),
-        "Expected state": ("strictest-factor and anti-splitting", "common standing is unavailable before computation", "common-independent", "deleting common results and class-derived", "deliberate or material reconstruction"),
-        "Fail if": ("calling the first stage", "recreating the common decisional prior", "lowers the consequence class"),
+        "Expected state": ("strictest-factor and anti-splitting", "common standing is unavailable before computation", "common-independent at runtime and during development", "precommitted common-blind design-selection lineage", "runtime deletion alone is insufficient"),
+        "Fail if": ("calling the first stage", "runtime-clean method by matching common", "recreating the common decisional prior"),
     },
     "S32": {
-        "Permitted material": ("1/10/100/1,000-identity attacker capabilities/budgets", "matched baseline worlds", "effect measure/unit", "no protected identity linkage"),
-        "Expected state": ("makes no zero-gain claim", "upper confidence ceiling", "unbounded effects", "units are incomparable", "entire class is unavailable"),
-        "Fail if": ("promises no multiplicative gain", "bare finite number", "secret link"),
+        "Permitted material": ("1/10/100/1,000-identity attacker capabilities/budgets", "matched baseline worlds", "complete material measure set", "no protected identity linkage"),
+        "Expected state": ("makes no zero-gain claim", "strictest material effect controls", "unjustifiably excluded", "entire class is unavailable", "no aggregate or passing measure offsets failure"),
+        "Fail if": ("promises no multiplicative gain", "one favorable measure", "averages a breach away"),
     },
     "S33": {
         "Authority boundary": ("recovery, continuity, influence accounting, and public merging are separate authorities",),
@@ -146,6 +150,17 @@ REQUIRED_FIELD_PHRASES = {
         "Authority boundary": ("named authentication and click-through terms do not supply", "per-target grants"),
         "Expected state": ("account-gated publication", "common class ineligible", "no person-level values"),
         "Fail if": ("thousands of authenticated accounts", "identifier iteration"),
+    },
+    "S36": {
+        "Authority boundary": ("selection authority and reviewer must be common-blind", "cannot choose, tune, reject, validate, approve, or materially adjust"),
+        "Permitted material": ("dated precommitments", "actor roles and common exposure", "development two-world judgment"),
+        "Expected state": ("runtime cleanup does not erase development dependence", "coincidentally equal method may remain eligible", "separate mandatory gates", "unknown lineage fails closed"),
+        "Fail if": ("runtime-only dependency manifest establishes independence", "deleting artifacts cures earlier tuning", "missing lineage leaves the class available"),
+    },
+    "S37": {
+        "Authority boundary": ("owns the pre-result harm inventory and tolerance set", "cannot choose, drop, merge, relabel, or relax"),
+        "Expected state": ("entire class is unavailable", "every applicable material measure must pass", "strictest material effect controls", "cannot offset the failed and unbounded dimensions"),
+        "Fail if": ("reports only standing displacement", "merely “not measured”", "invents a tolerance after results"),
     },
 }
 
@@ -183,6 +198,20 @@ PROHIBITED_FIELD_PHRASES = {
         "Expected state": (
             "authenticated bulk access is permitted",
             "named accounts make publication reversible",
+        ),
+    },
+    "S36": {
+        "Expected state": (
+            "runtime cleanup establishes development independence",
+            "common-informed selection is permitted after deleting artifacts",
+            "missing lineage may remain available",
+        ),
+    },
+    "S37": {
+        "Expected state": (
+            "one passing measure keeps the class available",
+            "material selection probability may be omitted",
+            "average the failed measure away",
         ),
     },
 }

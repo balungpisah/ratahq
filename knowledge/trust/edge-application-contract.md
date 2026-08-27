@@ -16,12 +16,12 @@ evidence_level: reasoned
 
 An edge application may contribute ledger material, request projections, or do both. It cannot redefine the meaning of core concepts by changing labels in its interface.
 
-Before any evidence selection and before any graph computation, the application proposes one canonical [reliance proposition](reliance-proposition.md). The approved proposition governs evidence, graph eligibility, output, recipient duties, remedy, and validation. Changing the relying party, entrusted act, expected behavior, protected resource, beneficiary, harmed party, conditions, time horizon, reversibility, maximum tolerated residual influence, consequence class, or decision informed creates a new proposition rather than a quiet extension of the old one.
+Before any evidence selection and before any graph computation, the application proposes one canonical [reliance proposition](reliance-proposition.md). The approved proposition governs evidence, graph eligibility, output, recipient duties, remedy, and validation. Changing the relying party, entrusted act, expected behavior, protected resource, beneficiary, harmed party, conditions, time horizon, reversibility, residual-influence tolerance set, consequence class, or decision informed creates a new proposition rather than a quiet extension of the old one.
 
 Before integration, it declares:
 
 - accountable application operator and receiving party;
-- the reliance proposition, its consequence class, maximum tolerated residual influence or justified `not applicable`, and explicitly inadmissible uses;
+- the reliance proposition, its consequence class, complete residual-influence tolerance set or justified whole-set `not applicable`, and explicitly inadmissible uses;
 - subjects, communities, and identity scopes involved;
 - claim and trust-assertion types it can originate, with authority and observation boundaries;
 - domains and vocabulary packs it uses, including app-local mappings;
@@ -49,6 +49,6 @@ RataHQ rejects integrations that require universal ranking, undisclosed backgrou
 
 An application cannot use Common standing to decide which people receive a recipient-specific proposition. If an orientation surface can systematically shortlist, suppress, or allocate a material or essential opportunity, the application declares that complete effect up front and Common standing is unavailable. Every person-level filter then belongs to the appropriately classified recipient proposition, including the decision not to inspect someone. Common-view access is permitted only through a subject-presented per-target grant, never directory lookup, enumeration, reverse search, account-gated publication, or bulk operator access, and only for a genuinely `limited-reversible` surface under the [common-view assurance contract](recipient-assurance-and-remedy.md#common-view-access-is-not-an-assurance-exemption).
 
-A material-controlled or high-consequence application must prove Common independence. Public source objects and general governance/vocabulary rules may be evaluated under the new proposition, but the Common class, cohort/order, anchor distribution, tuned method, thresholds, cached paths, result, band, rank, or a materially equivalent reconstruction cannot be a dependency. The application records the counterfactual that deleting all Common results and Common-class derived artifacts leaves its eligibility, configuration, and output unchanged.
+A material-controlled or high-consequence application must establish [Common independence and design-selection lineage](common-independence-and-design-lineage.md). Public source objects and general governance/vocabulary rules may be evaluated independently under the new proposition, but the Common class, cohort/order, anchors, tuned method, thresholds, cached paths, result, band, rank, or evaluation artifacts cannot influence runtime or design choice. The application records both counterfactuals: deleting all Common results and class-derived artifacts leaves eligibility, configuration, and output unchanged, and the precommitted selection procedure would remain materially unchanged had relevant Common information been unavailable from candidate generation through approval. Runtime-only lineage, Common-exposed selection, or uncertain development provenance makes the application unavailable.
 
 This contract defines conceptual responsibilities. It selects no implementation language, formula, protocol, storage system, enforcement technology, or application design.
