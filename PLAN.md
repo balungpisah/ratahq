@@ -102,8 +102,8 @@ Depth: tree 4   Mode: orchestrated
 
 This expansion documents everything architecture and implementation must later prove before RataHQ may be called production-ready. It does not claim that documentation, a passing linter, or an unimplemented design is production readiness.
 
-- **Identity invariant:** one RataHQ Subject ID names exactly one RataHQ identity context, not necessarily one biological human. A person may retain multiple deliberately unlinked contexts under the existing plurality policy.
-- **Tenant and external-principal invariant:** every application has exactly one administrative `TenantId`; a standalone app receives a system-created singleton tenant. An external principal is namespaced by provider kind, canonical issuer, adapter-selected tagged scope kind/value, provider subject, and namespace version. One identity context may have many bindings; one active external-principal key may resolve to at most one context.
+- **Identity invariant:** superseded on 2026-08-28 by the stage-10 human invariant: one canonical RataHQ `SubjectId` denotes one actual human. The system records uncertainty, suspected duplicates and contested resolutions without silently creating alternate personas.
+- **Tenant and external-principal invariant:** every application has exactly one administrative `TenantId`; a standalone app receives a system-created singleton tenant. An external principal is namespaced by provider kind, canonical issuer, adapter-selected tagged scope kind/value, provider subject, and namespace version. One human may have many application bindings; one active external-principal key may resolve to at most one human.
 - **Authentication invariant:** OAuth, OIDC, passkeys, recovery proofs, and future mechanisms prove bounded control or authentication facts. They do not silently establish personhood, merge contexts, admit evidence, authorize graph use, or authorize disclosure.
 - **Application invariant:** tenant/application registration, community authority, recipient responsibility, payer status, and constitutional authority are distinct roles even when one organization occupies several of them.
 - **Lifecycle invariant:** link, reject, conflict, unlink, transfer, merge, split, recovery, provider deletion, compromise, suspension, and tombstone are explicit auditable transitions with fail-closed ambiguity.
@@ -316,7 +316,7 @@ Depth: tree 9   Operating mode: NeuroArxiv greenfield
 
 ### Contract
 
-- **Shell invariant:** each request, grant, operation, subscription and event resolves an exact application, canonical tenant, installation, environment and client. Applications receive opaque application-scoped subject handles and can link their users only through explicit lifecycle transitions.
+- **Shell invariant:** each request, grant, operation, subscription and event resolves an exact application, its one owning canonical tenant, environment and client. Applications receive opaque application-scoped subject handles and bind their users to the one canonical human only through explicit lifecycle transitions. The former independent installation coordinate is superseded by the stage-10 repair.
 - **HTTP/schema invariant:** OpenAPI 3.1.2 with JSON Schema 2020-12 is the contract-first REST/JSON profile; schemas and fixtures are authoritative over derives and generated SDKs. OpenAPI 3.2 waits for a conformance spike.
 - **Delegation invariant:** RataHQ operates a narrow OAuth authorization server/resource server for RataHQ APIs using code + PKCE, mandatory PAR, RAR and resource binding. It is not an OpenID Provider or general login/identity service.
 - **Command invariant:** every consequential command uses the original idempotency key, semantic fingerprint, precondition where applicable and one durable operation receipt. Timeout/disconnect is unknown commit, never rollback.
@@ -336,8 +336,49 @@ Depth: tree 9   Operating mode: NeuroArxiv greenfield
 
 ### Status log
 
-- 2026-08-28: Three exact no-widen screens preserved two zero-result lanes and one two-record event lane. Three bounded term broadenings produced 38 unique candidates; six finalists were read full-text in six isolated reader turns.
+- 2026-08-28: Three exact no-widen screens preserved two zero-result lanes and one two-record event lane. Three bounded term broadenings produced 38 unique candidates. Six isolated agents reported full-text reads; only their structured synthesis was retained, so the later repair narrows reproducibility claims rather than inventing missing raw reader/page records.
 - 2026-08-28: REST/JSON with OpenAPI 3.1.2/JSON Schema 2020-12 is selected over GraphQL and gRPC for the initial public contract. The schema bundle and conformance fixtures, not Rust derives or generated clients, own the wire contract.
 - 2026-08-28: RataHQ conceptually operates a narrow OAuth authorization server for its APIs with mandatory PAR/RAR/PKCE and opaque tokens; it does not become a general OpenID Provider. Exact application/tenant/install/client resolution and scoped subject handles preserve the many-application shell.
 - 2026-08-28: Durable command receipts resolve unknown commit. CloudEvents 1.0.2/AsyncAPI 3.1.0 webhooks use at-least-once delivery, signed raw bytes, resource revision/sequence, dead letter and pull reconciliation. Compatibility and SDK rules are explicit.
 - 2026-08-28: Sixteen executable acceptance rows and destructive documentation mutations keep protocol conformance, interoperability, OAuth implementation, dependency admission and production validation open. No implementation or deployment is authorized.
+
+## Human identity and integration-protocol semantic repair
+
+Depth: tree 10   Operating mode: unlazy orchestrated repair
+
+### Contract
+
+- **Human invariant:** one canonical RataHQ `SubjectId` denotes one actual human. The system's inability to prove biological uniqueness perfectly creates explicit provisional, suspected-duplicate and contested states; it does not change the referent into a persona or identity context.
+- **Membership invariant:** one human may control or belong to many application accounts through OAuth binding or direct signup. Those external principals are many-to-one aliases/memberships of the human, never additional RataHQ people; one external principal has at most one active human binding.
+- **Application invariant:** RataHQ serves many applications. Every `ApplicationId` has exactly one owning `TenantId`; no independent installation identity may silently create cross-tenant authority. A tenant-specific deployment is represented by its registered application coordinate.
+- **Resolution invariant:** direct signup, OAuth callback, recovery, link, unlink, duplicate resolution, merge and split are explicit lifecycle operations with current proof, policy, notification, contest, audit and derived-state invalidation. Authentication proves bounded account control, not truth or uniqueness by itself.
+- **Operation invariant:** one authoritative operation aggregate owns command identity, idempotency, phase, effect knowledge and final outcome. HTTP status, batch/item views and delivery state are projections of that model, not rival state machines.
+- **Delegation invariant:** OAuth grants, authorization transactions, codes, tokens and refresh families have singular owners, exact cardinalities and current-authority revalidation cuts. RataHQ remains a narrow authorization server for RataHQ APIs and a separate OIDC relying party for login/binding.
+- **Delivery invariant:** external event identifiers and causal handles are application/subscription scoped; signatures bind subscription and delivery identities plus the exact public target. Ordinary data catch-up is distinct from minimized mandatory lifecycle/control notices.
+- **Evolution invariant:** compatibility covers success and failure behavior, event subscription, authority/privacy tightening, identity scope, limits, emergency retirement and purpose-bounded non-reconstructive schema-coordinate retention.
+- **Evidence invariant:** the rejected cold review is preserved verbatim and every finding receives a repair or explicit disposition. Full-reader claims state exactly what was retained and do not claim independently reproducible page coverage that was not recorded.
+- **Stage invariant:** this repairs the conceptual architecture and documentation only. It does not authorize implementation, deployment, dependency admission or production readiness.
+
+### Ownership
+
+- Human-identity leaf owns vision/passport/trust identity semantics, tenant/application registry, external-account binding, authentication/recovery identity language, and the identity gate.
+- Operation/OAuth leaf owns authoritative operation and OAuth lifecycle cards plus consistency, authoritative-state and module ownership integration.
+- Event/evolution leaf owns public API/event delivery, webhook security, control notices, compatibility and retention contracts.
+- Review/evidence leaf owns the preserved cold review, finding reconciliation, reader-evidence correction, scenarios, checkers and destructive mutations.
+- The driver owns this plan, root gates, shared integration decision, index/log, aggregate runners and final cross-leaf reconciliation. Leaves may link to reserved filenames but must not redefine another leaf's aggregate.
+
+### Tree
+
+- 10 Repair human identity and integration protocol semantics ........ G63–G65, G67–G73
+  - 10.1 Rebase `SubjectId` and application membership cardinality .... `gates/integration-protocol-repair/leaf-human-identity.md` H1–H5
+  - 10.2 Unify operation and OAuth grant lifecycle authority ......... `gates/integration-protocol-repair/leaf-operation-oauth.md` O1–O5
+  - 10.3 Harden events, control notices and compatibility ............ `gates/integration-protocol-repair/leaf-event-evolution.md` E1–E5
+  - 10.4 Preserve and reconcile the cold-review/evidence record ...... `gates/integration-protocol-repair/leaf-review-evidence.md` R1–R5
+  - 10.5 Integrate, mutation-test and obtain a fresh exact review ..... `gates/integration-protocol-repair/node-integration.md` N1–N6
+
+### Status log
+
+- 2026-08-28: The user corrected the canonical identity referent: one RataHQ identity is one human, while that human may have many OAuth- or direct-signup application memberships. The former identity-context doctrine and one-human-one-ID prohibition are reopened across the repository.
+- 2026-08-28: The cold review of exact clean commit `b9a542c6e27ffdd468ac398b2468b723027e353f` returned `Not ready for further technology selection` with 1 Blocker, 6 Major, 1 Minor and 4 Notes. G63–G65 and G67 are reopened; repair must preserve the report, reconcile every finding and pass a new immutable review.
+- 2026-08-28: Four gated repair leaves now rebase one canonical human/many application memberships, remove installation authority, unify Operation and OAuth lifecycle ownership, harden event/signature/notice/evolution semantics, preserve the exact rejected review and narrow reader-evidence claims honestly.
+- 2026-08-28: Seventeen new destructive mutations and all historical production, reference-architecture and technology-selection suites pass. G63–G72 and node N1–N5 are closed; only a fresh exact-commit cold review (G73/N6) remains before this semantic repair is accepted as the new planning baseline.

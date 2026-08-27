@@ -32,7 +32,7 @@ The historical account says Review A was the broader discovery audit and Review 
 | A M2–M3 / B F11 — dispute process and abuse | **Accepted.** Standing, interim effect, resolver, deadlines, terminal unresolved state, and griefing defenses are defined. |
 | A M4 / B F4 — collective work | **Accepted.** Group outcomes and individual role claims are distinct; group evidence cannot be automatically individualized. |
 | A M5 — authorship and assistance | **Accepted.** Execution, judgment, direction, review, responsibility, tools, delegates, and shared accounts are separated. |
-| A M6 / B F9 — identity cardinality | **Accepted.** Multiple legitimate identity contexts and sensitive, consent-bound linkage are supported. |
+| A M6 / B F9 — identity cardinality | **Superseded 2026-08-28.** The earlier repair supported multiple legitimate identity contexts. Current product doctrine instead uses one canonical `SubjectId` per actual human, many application memberships per human, and explicit uncertain/duplicate/merge/split states without public cross-app linkage. |
 | A M7 / B F6, F13 — erasure and source loss | **Accepted.** Erasure, restriction, tombstones, exit, orphaned authority, compromise, and downstream invalidation now have semantics. |
 | A M8 / B F8 — semantic portability | **Accepted.** Local definitions, mappings, authority, allowed inference, and context-laundering rules now travel with claims. |
 | A M9 — rating vocabulary | **Accepted.** Conclusion, coverage, strength, sufficiency, confidence, uncertainty, completeness, and recency are distinct. |

@@ -348,7 +348,7 @@ def check_contradictions(bundle: Path, errors: list[str]) -> None:
         "blockchain is required",
         "microservices are required",
         "incremental maintenance is the correctness oracle",
-        "one subjectid names one biological human",
+        "authentication proves a subjectid is a unique human",
     ):
         if phrase in combined:
             errors.append(f"reference architecture contains prohibited outcome: {phrase}")

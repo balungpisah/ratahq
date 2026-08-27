@@ -42,7 +42,7 @@ No substantive reliance proposition is needed for these control reads. The fixed
 Every ordinary decision request names:
 
 - authenticated actor, actor kind, `ApplicationId`, its canonical non-null `TenantId` (including a registry-created singleton tenant for a standalone application), session/credential epoch, root issuance/revalidation epoch and compatibility-decision identity where required, assurance, and freshness;
-- subject identity context or explicitly subjectless resource, without exposing unrelated identity links;
+- canonical human `SubjectId`, application membership/alias where required, or explicitly subjectless resource, without exposing unrelated memberships or identity links;
 - action, canonical resource type and instance/version, requested fields, query scope, and quantity;
 - declared purpose, relying party/recipient, reliance proposition and consequence class where applicable;
 - community mandate, evidence authority, disclosure grant, delegation chain, and recipient assurance references as applicable;
@@ -85,7 +85,7 @@ Long-running and asynchronous product work is authorized at acceptance and reaut
 
 ## Purpose and noninterference enforcement
 
-Purpose is a governed identifier linked to allowed operations, fields, recipients, retention, derivations, and prohibitions; free text does not authorize use. A new purpose, recipient, decision, audience, or consequence creates a new evaluation. Application access to one identity context never enables reverse lookup, directory enumeration, graph-neighbor inspection, hidden-link probing, or another application's handle.
+Purpose is a governed identifier linked to allowed operations, fields, recipients, retention, derivations, and prohibitions; free text does not authorize use. A new purpose, recipient, decision, audience, or consequence creates a new evaluation. Application access to one human through its scoped membership/handle never enables reverse lookup, directory enumeration, graph-neighbor inspection, hidden-link probing, or another application's handle.
 
 Common-view and recipient-specific outputs obey the noninterference and design-lineage rules in the [edge application contract](../trust/edge-application-contract.md). Authorization cannot make a prohibited derivation legitimate. A policy that permits reading source data does not automatically permit graph use, rating, model training, export, or disclosure.
 

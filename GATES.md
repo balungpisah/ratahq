@@ -153,10 +153,10 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay verifies all P1–P7 gates across eight architecture cards; the leaf gate checker reports `ALL MET (7 met)`.
 
-- [x] G30: Tenant/application registration and external-account binding explicitly support one RataHQ identity context linked to many namespaced app/OAuth principals without equating an identity context with one biological human.
+- [x] G30: Tenant/application registration and external-account binding explicitly support one canonical human linked to many namespaced app/OAuth/direct-signup principals, with governed uncertainty and duplicate resolution.
   CHECK: python3 scripts/check_production_readiness.py knowledge --check identity
   EXPECT: /IDENTITY AND TENANCY CONTRACT: complete/
-  EVIDENCE: `check_production_readiness.py --check identity` reports `IDENTITY AND TENANCY CONTRACT: complete`; every application has one administrative tenant (a singleton tenant when standalone), and each external key uses an adapter-selected tagged scope kind/value. Adversarial contracts cover namespace choice, account recycling, pairwise subjects, collision quarantine, replay/session swapping, compromise, and cross-tenant isolation.
+  EVIDENCE: `check_production_readiness.py --check identity` and its negative fixtures pass. One human has one intended canonical `SubjectId`, many application memberships, one owning tenant per application, no authoritative installation, and governed provisional/duplicate/merge/split repair.
 
 - [x] G31: Security, privacy, data governance, cryptographic custody, compliance evidence, abuse response, and incident handling have owned readiness contracts and fail-closed states.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-readiness/leaf-security-data-governance.md
@@ -330,27 +330,59 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 
 ## Multi-application integration protocol selection
 
-- [x] G63: A reproducible Greenfield packet accounts for 38 unique arXiv records and six isolated full-text reads across executable API contracts, deprecation, GraphQL cost and delivery/consistency semantics.
+- [x] G63: A reproducible Greenfield packet accounts for 38 unique arXiv records and reports the six isolated reader records at their actually retained evidentiary strength.
   CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check research
   EXPECT: /INTEGRATION PROTOCOL RESEARCH: complete/
-  EVIDENCE: Three fixed no-widen screens preserve two zero-result lanes and one two-record event lane; one bounded broadening per lane yields 38 exact IDs, 6 finalists, 10 supporting/trap records and 22 exclusions. Six one-paper reader turns preserve paper-specific evidence and limitations.
+  EVIDENCE: The research and repair checkers verify 38 exact IDs, 6 finalists, 10 supporting/trap records and 22 exclusions. Six isolated agents reported full-text reads; the committed synthesis and ledger explicitly disclose that raw transcripts, PDF digests and page spans were not retained.
 
-- [x] G64: The public HTTP/schema profile and exact many-application shell are selected with a narrow OAuth authorization-server role that delegates RataHQ API authority without becoming global identity or ambient tenant authority.
+- [x] G64: The public HTTP/schema profile and exact many-application shell implement one canonical human per `SubjectId`, many app memberships per human, one owning tenant per application, and a narrow OAuth authorization-server role.
   CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check decision
   EXPECT: /PUBLIC CONTRACT: OpenAPI 3.1.2 REST JSON/ and /DELEGATION: narrow OAuth AS with PAR RAR PKCE/
-  EVIDENCE: OpenAPI 3.1.2/JSON Schema 2020-12 is canonical over derives; exact application/tenant/installation/environment/client resolution and opaque scoped handles prevent cross-app joins; code + PKCE, mandatory PAR/RAR and resource binding preserve server-side current grants while general OIDC-provider behavior is prohibited.
+  EVIDENCE: OpenAPI 3.1.2/JSON Schema 2020-12 remains canonical. Identity/membership checks require one actual human, many OAuth/direct-signup memberships, application-scoped handles, one owning tenant per application, and no installation authority; PAR/RAR/PKCE preserve current server-side grants while general OIDC-provider behavior is prohibited.
 
-- [x] G65: Commands, queries, errors, events, webhook integrity, reconciliation, versioning, deprecation and SDKs have exact failure and authority boundaries.
+- [x] G65: Operations, OAuth lifecycles, queries, errors, events, webhook integrity, control notices, reconciliation, versioning, deprecation and SDKs have singular owners and exact failure/authority boundaries.
   CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check decision
   EXPECT: /COMMANDS: durable idempotent operation receipts/ and /EVENTS: signed at-least-once CloudEvents with catch-up/ and /EVOLUTION: explicit major and deprecation lifecycle/
-  EVIDENCE: Semantic fingerprints and durable receipts resolve unknown commit; bounded queries and RFC 9457 preserve privacy; CloudEvents/AsyncAPI plus outbox, RFC 9530/RFC 9421, stable ID/revision, dead letter and catch-up reject exactly-once/global order; additive/breaking classifications and thin SDK limits are explicit.
+  EVIDENCE: One authoritative Operation resolves unknown commit/effect/cancellation/batches; OAuth objects have exact owners and six current-authority cuts. Subscription-scoped CloudEvents, attempt IDs, exact signing/endpoint validation, control notices, finite compatibility retention, RFC 9457 and thin SDK limits are explicit.
 
 - [x] G66: Current Rust serialization, schema validation/generation, event, problem, signing and OAuth candidates have exact dated versions and evidence-limited dispositions.
   CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check ecosystem
   EXPECT: /INTEGRATION ECOSYSTEM: dispositioned/
   EVIDENCE: Serde, JSON Schema, Utoipa/Schemars, Rust codegen, CloudEvents, AsyncAPI, HTTP problems, signatures/digests, JCS, OAuth and Axum are classified. No authorization-server framework, event generator, GraphQL or gRPC public stack is admitted.
 
-- [x] G67: The integration selection is indexed, linked, mutation-tested, noncontradictory with prior decisions, placeholder-free and preserves all prior suites without authorizing implementation, deployment or production readiness.
+- [x] G67: The repaired integration selection is indexed, linked, mutation-tested, noncontradictory with prior decisions, placeholder-free and preserves all prior suites without authorizing implementation, deployment or production readiness.
   CHECK: bash scripts/test_technology_selection.sh
   EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
-  EVIDENCE: The aggregate replays integration and all prior technology mutations; OKF/index and reference-architecture suites; five leaf ledgers; placeholder scan and diff hygiene. OAuth-AS implementation, SDK languages, limits/retention, ingress/issuer topology, broker, dependencies, implementation, deployment and production validation remain open.
+  EVIDENCE: `bash scripts/test_technology_selection.sh` and the repair aggregate pass all prior suites, five technology leaves, repaired checks/mutations, OKF/index, placeholders and diff hygiene. OAuth-AS implementation, SDK languages, numeric limits, ingress/issuer topology, broker, dependencies, implementation, deployment and production validation remain open.
+
+## Human identity and integration-protocol semantic repair
+
+- [x] G68: Every current normative card agrees that one canonical `SubjectId` denotes one actual human, while uncertainty and duplicates are explicit states rather than alternate identity contexts.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check identity
+  EXPECT: /HUMAN IDENTITY MODEL: complete/
+  EVIDENCE: The identity checker, old-doctrine repository scan and destructive mutations pass across vision, architecture, passport, trust, evidence, rating, governance and operations; historical text is explicitly marked superseded.
+
+- [x] G69: OAuth and direct signup bind many application principals to one human through explicit lifecycle operations without treating authentication as proof of uniqueness, truth or authorization.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
+  EXPECT: /APPLICATION MEMBERSHIP MODEL: complete/
+  EVIDENCE: The membership checker verifies create-or-bind branches, application membership/principal uniqueness, one owning tenant, no installation, provisional duplicate handling, app-scoped handles, merge/split and current authentication limits.
+
+- [x] G70: One authoritative operation model and one owned OAuth delegation lifecycle replace rival status vocabularies and unowned grant/token state.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check operation-oauth
+  EXPECT: /OPERATION AND OAUTH LIFECYCLES: complete/
+  EVIDENCE: The lifecycle checker verifies singular Operation/Application ownership, target-domain atomic link, phase/effect/final state, transport/batch projection and tombstone; Registry owns clients and Authority owns PAR/consent/grant/code/token/refresh with six validation cuts.
+
+- [x] G71: Event identifiers, signatures, endpoint validation, control notices and compatibility/retention rules close every delivery and evolution finding.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check event-evolution
+  EXPECT: /EVENT AND EVOLUTION MODEL: complete/
+  EVIDENCE: The event/evolution checker verifies internal-ID nondisclosure, (`source`,`id`) scope, two-recipient fixtures, signed subscription/attempt/target, metadata/compromise, connection-time DNS pinning, separate notice authority/capacity/remedy, semantic compatibility and finite non-reconstructive retention.
+
+- [x] G72: The exact rejected review is preserved and all eight actionable findings plus retained notes have explicit dispositions backed by current cards and tests.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check review
+  EXPECT: /INTEGRATION REPAIR REVIEW RECORD: reconciled/
+  EVIDENCE: The review checker binds exact `b9a542c…`, 329 lines and SHA-256 `55d249…`; IP-B01, IP-M01–M06, IP-m01 and IP-N01–N04 each have one explicit disposition. Seventeen destructive mutations pass.
+
+- [ ] G73: All leaf gates, negative mutations, OKF/index checks and historical suites pass, then a fresh independent exact-commit review reports no blocker or unresolved major.
+  CHECK: bash scripts/test_integration_protocol_repair.sh && python3 scripts/check_integration_protocol_repair_review.py integration-protocol-repair-review-evidence.json
+  EXPECT: /ALL_INTEGRATION_PROTOCOL_REPAIR_GATES_OK/ and /INTEGRATION PROTOCOL REPAIR REVIEW: verified/
+  EVIDENCE: Pending integrated validation and fresh immutable review.

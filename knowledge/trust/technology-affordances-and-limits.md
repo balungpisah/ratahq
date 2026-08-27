@@ -25,7 +25,7 @@ Existing systems technology can support:
 - durable event and lifecycle histories with correction, revocation, and re-derivation;
 - global graph construction and Markov, personalized-walk, bounded-depth, or other iterative computations at useful scale;
 - versioned vocabulary packs, stable identifiers, explicit mappings, and semantic filters;
-- recipient-rooted projections, privacy-aware access control, pseudonymous identity scopes, and selective disclosure;
+- recipient-rooted projections, privacy-aware access control, one protected canonical person coordinate with application-scoped pseudonymous aliases, and selective disclosure;
 - immutable pre-selection authorizations, immutable realized eligible/excluded dependency records, separately immutable pre-execution derivation specifications, linked immutable post-execution result manifests, counterfactual sensitivity checks, and human-legible reason traces;
 - simulation of honest, Sybil, collusive, captured-anchor, and context-laundering scenarios; and
 - delivery receipts, lifecycle notices, audit logs, and contractual enforcement signals for recipients.
@@ -37,7 +37,7 @@ These capabilities are sufficient to prototype and evaluate bounded candidates. 
 No available mechanism automatically guarantees:
 
 - that an authenticated claim is true, fair, relevant, or independently observed;
-- that one account equals one human, or that one human has only one legitimate identity;
+- that one account equals one human, or that a registration/proofing mechanism can perfectly enforce one-human-one-canonical-ID; a human may legitimately have many accounts and aliases beneath the canonical person;
 - Sybil-proof or collusion-proof Common standing under arbitrary anchors and topology; a complete residual-influence evaluation only describes preregistered capabilities and budgets, matched baselines, the enumerated material measure set, graph/population/time scopes, and confidence ceilings;
 - objective mappings across cultures, communities, occupations, and purposes;
 - a universal transitivity law for trust;
@@ -46,7 +46,7 @@ No available mechanism automatically guarantees:
 - explanation that reveals every path without exposing protected third parties; or
 - unbiased consequential use merely because a model is transparent.
 
-Current technology also cannot simultaneously promise invisible cross-pseudonym linkage, perfect duplicate-influence control, and resistance to output probing. The [identity and influence policy](identity-and-influence-plurality.md) therefore requires a declared assurance state, uniform non-linkage behavior, an accepted residual Sybil risk, and `unavailable` when the required independence cannot be established without prohibited linkage. For unresolved control, “bounded” means a preregistered evaluation at attacker budgets including 1, 10, 100, and 1,000 controlled identities starts from a complete material-harm inventory and gives each applicable measure its own matched baseline, unit, graph/population/time scope, estimate, uncertainty method, upper confidence ceiling, and like-unit tolerance. It does not mean zero gain or an unbounded-attacker guarantee. A threat beyond the tested envelope has no supported claim. Missing/stale evaluation, omitted or unjustifiably excluded material effects, incomparable units, a breached ceiling, or any material unbounded effect makes the class unavailable; the strictest effect controls. The concrete identity and privacy mechanism, measure definitions, numeric tolerances, and formula remain open.
+Current technology also cannot simultaneously promise perfect duplicate detection, zero false merges, zero residual Sybil gain, hidden-alias non-correlation, and resistance to output probing. The [identity and influence policy](identity-and-influence-plurality.md) therefore treats one-human-one-canonical-ID as the intended semantic invariant while requiring provisional/suspected-duplicate states, non-adverse containment, explicit false-merge and missed-duplicate evidence, protected aliases/memberships, a declared residual Sybil envelope, and `unavailable` where the needed assurance is unsupported. “Bounded” means preregistered evaluation at attacker budgets including 1, 10, 100, and 1,000 attempted accounts, with a complete material-harm inventory and per-measure baseline, unit, graph/population/time scope, estimate, uncertainty, ceiling, and tolerance. It does not mean perfect deduplication or an unbounded-attacker guarantee. Missing/stale evaluation, omitted effects, incomparable units, breached ceilings, or material unbounded effects make the class unavailable; the strictest effect controls. The concrete identity/privacy mechanism and numeric policy remain open.
 
 ## Heuristic contract
 

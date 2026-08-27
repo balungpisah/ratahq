@@ -96,7 +96,7 @@ EXPECTED_CAPABILITIES = (
     "Product and governance / commercial, billing, and entitlement separation",
     "Architecture / system and trust boundaries",
     "Architecture / tenant onboarding and offboarding",
-    "Identity and access / identity binding and conflicts",
+    "Identity and access / canonical human, membership, and conflict lifecycle",
     "Architecture / authentication and sessions",
     "Architecture / authorization and policy",
     "Architecture / ledger, graph, and projection runtime",
@@ -165,9 +165,11 @@ def check_identity(bundle: Path, errors: list[str]) -> None:
     authentication = normalized(read(bundle, PLATFORM[3], errors))
     registry = normalized(read(bundle, PLATFORM[1], errors))
     required_binding = {
-        "identity context is not a claim of one biological human": "human/context distinction",
-        "many external-principal bindings": "one-to-many binding",
-        "at most one identity context": "active-key uniqueness",
+        "denotes exactly one actual human": "one-human referent",
+        "one person may have memberships in many applications": "one-to-many application membership",
+        "resolves to at most one `subjectid`": "active-key uniqueness",
+        "provisional`, `suspected-duplicate`, and `contested`": "identity uncertainty states",
+        "oauth and direct signup both enter one explicit": "shared create-or-bind lifecycle",
         "issuer": "issuer namespace",
         "namespace-scope-kind": "tagged namespace scope kind",
         "namespace-scope-id": "tagged namespace scope id",
@@ -197,7 +199,8 @@ def check_identity(bundle: Path, errors: list[str]) -> None:
     for phrase in (
         "oauth grants disclosure authority",
         "authentication proves biological personhood",
-        "one subjectid names one biological human",
+        "one subjectid may intentionally name a persona instead of a human",
+        "one application may have many tenant installations",
         "email address is a stable external key",
     ):
         if phrase in combined:

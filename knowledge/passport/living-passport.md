@@ -14,11 +14,11 @@ evidence_level: reasoned
 
 # Living passport
 
-The RataHQ passport is a person-centered interface over authorized material in the [trust ledger](../trust/trust-ledger.md). It helps the person understand claims associated with their identity contexts, exercise disclosure and contest rights, and assemble a purpose-bound **trust projection** for a recipient. It is not the ledger itself, not public by default, and never implied to be a complete description of the person.
+The RataHQ passport is a person-centered interface over authorized material in the [trust ledger](../trust/trust-ledger.md). It helps the person understand claims associated with their canonical `SubjectId`, application memberships, and presentation aliases; exercise disclosure and contest rights; and assemble a purpose-bound **trust projection** for a recipient. It is not the ledger itself, not public by default, and never implied to be a complete description of the person.
 
 ## Person-controlled continuity
 
-The passport can follow a person across contexts without forcing every legitimate identity into one recipient-visible identity. The person decides which claims and identity contexts to present and whether a sensitive linkage may travel. Independent sources retain authority over their own claims; person control does not allow silent rewriting.
+The passport can follow one canonical person across many applications without forcing every membership, name, or pseudonym into one recipient-visible profile. The person decides which claims and presentation aliases to present and whether sensitive cross-membership linkage may travel. Independent sources retain authority over their own claims; person control does not allow silent rewriting.
 
 The [three clocks](three-clocks.md) distinguish information that changes rarely, accumulates over time, or changes rapidly. These clocks guide review and presentation, not trust weight or admission.
 
@@ -42,4 +42,4 @@ The passport must not become a public background-check database or unrestricted 
 
 Closing the passport ends future subject-authorized projections and person-level standing under the [nonparticipant and post-exit policy](../trust/nonparticipant-and-post-exit.md). Independently retained public claims remain claims of their sources, not a surviving passport or permission to assemble an ambient dossier.
 
-A later continuity-aware return creates a new participation epoch under [re-entry after exit](../trust/re-entry-after-exit.md). Signing into an old account does not reopen the old passport, restore consent or standing, or reactivate claims. A new pseudonym with no authorized continuity is ordinary admission and neither authorizes identity linkage nor produces an old-context re-entry state.
+A later return creates a new participation epoch under [re-entry after exit](../trust/re-entry-after-exit.md). Signing into an old application account does not reopen the passport, restore consent or standing, or reactivate claims. Presenting a new pseudonym does not create a second legitimate `SubjectId`; where continuity is not yet established, the signup remains provisional or suspected-duplicate and receives neither old-state restoration nor unrestricted duplicate influence.

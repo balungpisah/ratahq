@@ -26,7 +26,7 @@ Each authoritative aggregate has one owning module, a monotonic revision or equi
 
 Local order establishes only that aggregate's accepted lifecycle. Occurred, observed, effective, accepted, and recorded times remain distinct. A late claim may describe an earlier event, but its timestamp cannot insert it before a revocation or rewrite the owner's committed history. Restores and migrations preserve aggregate identity, revisions, tombstones, and uniqueness epochs.
 
-Declared uniqueness invariants—such as one active versioned external-principal key resolving to at most one `SubjectId`, and every `ApplicationId` belonging to exactly one canonical non-null `TenantId`—are committed with the owning aggregate or a documented transactional uniqueness scope. This does not create one-human-one-context: one person may retain multiple deliberately unlinked identity contexts.
+Declared uniqueness invariants—one active versioned external principal resolving to at most one `SubjectId`, one resolved human retaining at most one active canonical `SubjectId`, and every `ApplicationId` belonging to exactly one canonical non-null `TenantId`—are committed with the owning aggregate or a documented transactional uniqueness scope. Because technology cannot perfectly prove human uniqueness at admission, possible duplicates or conflations enter explicit provisional/contested lifecycle and may not silently merge trust, bindings or authority.
 
 ## Cross-aggregate consistency
 
@@ -48,21 +48,21 @@ No interface implies read-your-writes, monotonic reads, causal reads, consistent
 
 ## Idempotency and semantic duplication
 
-**Idempotency** is scoped to retrying one intended command, not deduplicating the world. A retryable mutation provides `(caller/application, operation scope, idempotency key)` and normalized semantic content. The owner atomically persists the key, normalized digest, aggregate mutation, committed revision, and typed result.
+**Idempotency** is scoped to retrying one intended command, not deduplicating the world. A retryable mutation resolves one canonical [`Operation`](operation-receipt-and-effect-lifecycle.md) from `(ClientId, ApplicationId, owning TenantId, major API line, operation kind, idempotency key)` plus a versioned complete semantic fingerprint. Every scope coordinate comes from authenticated registry resolution. The Application command, query, and event module is the sole owner of this aggregate. The target owner does not persist a rival operation status or idempotency result; at the effect boundary one declared transaction atomically commits the Operation effect link, target mutation/revision, causal record and required obligations.
 
-- Same scope/key and same normalized semantic command: return the original result, including its committed revision and downstream effect status.
+- Same scope/key and same normalized semantic command: return the same Operation, including its phase, effect knowledge, final result when terminal, committed target revision and downstream effect knowledge.
 - Same scope/key with different semantic content: return `conflict`; never overwrite the old reservation or guess caller intent.
 - A different key: a different operation. It may still be a semantic duplicate and must pass domain rules rather than transport deduplication.
 
-Normalization is versioned and excludes transport noise while retaining every meaning-bearing field, including subject, purpose, recipient, proposition, authority, source identity, effective scope, and payload version. Retention covers the maximum retry/delayed-delivery window plus governed margin, while erasure may replace protected result detail with enough non-reconstructive tombstone state to prevent duplicate mutation. After the advertised key horizon, a caller cannot assume retry suppression and must resolve operation status or submit a newly authorized command.
+Normalization is versioned and excludes transport noise while retaining every meaning-bearing field, including subject, purpose, recipient, proposition, authority, source identity, effective scope, preconditions and payload version. Retention covers the maximum retry/delayed-delivery window plus governed margin, while erasure may replace protected result detail with the Operation contract's minimum non-reconstructive tombstone. After the advertised key horizon, a caller cannot assume retry suppression and must first resolve the Operation; a new command requires new authority and cannot be represented as a retry of the erased operation.
 
 Two witnesses can legitimately assert similar propositions. Two copies, exports, credentials, or signatures rooted in one canonical Observation remain one evidentiary dependency. Semantic duplicate detection can flag review, link copies to a canonical upstream identity, or reject a uniqueness violation, but cannot erase provenance, collapse independent witnesses, infer hidden identity, or silently merge claims.
 
 ## Unknown commit
 
-An **Unknown commit** occurs when the caller loses a response or times out after the owner may have crossed its commit point. Timeout, disconnect, process cancellation, gateway failure, or retry exhaustion does not establish rejection or rollback.
+An **unknown commit** occurs when the caller loses a response or times out after the Operation entered `effect-commit-pending`. Timeout, disconnect, process cancellation, gateway failure or retry exhaustion does not establish rejection or rollback.
 
-The interface returns or allows reconstruction of an operation identity before commit attempt. The caller resolves uncertainty by querying operation status or retrying the exact same idempotency key and normalized command. Status is one of `not-seen`, `in-progress`, `committed` with original typed result, `rejected`, `conflict`, or `indeterminate` when authoritative recovery is still underway. `not-seen` is safe to resubmit only within the stated status consistency and key-retention contract.
+The Operation identity/fingerprint is durable before commit attempt. The caller resolves uncertainty by querying it or retrying the exact same idempotency key and normalized command. The one normative model is `phase + effect_knowledge + final_outcome`; `not-seen` is only a lookup result, not an Operation state. `commit-in-flight` and `indeterminate` prohibit a duplicate attempt. `not-seen` is safe to resubmit only within the stated status-consistency and key-retention contract.
 
 The system does not issue a compensating semantic reversal merely because the client timed out. Compensation is a new authorized lifecycle command, records causation, and respects effects already observed by others. For a protected external effect whose commit status is unknown, new attempts pause or use the receiver's stable idempotency capability; absent that capability, state remains `delivery-unknown` and reconciliation/notice owns resolution.
 
@@ -108,10 +108,10 @@ Batch reads preserve per-item outcomes and accurate submitted/accepted/denied/ch
 
 ## Cancellation
 
-**Cancellation** is a request to stop work that has not crossed an irreversible or durable effect point. It is best-effort and has a causal identity; disconnecting a client is not cancellation.
+**Cancellation** is a compare-and-set request against the canonical Operation to stop work that has not crossed an irreversible or durable effect point. It is best-effort and has a causal identity; disconnecting a client is not cancellation.
 
-- Before command commit, the owner may record `cancelled-before-commit`.
-- After authoritative commit, cancellation cannot roll back the fact. It may prevent optional downstream work and records `committed-cancellation-requested`; required invalidation, audit, rights, security, and notice work continues.
+- While effect knowledge is `not-attempted` or positively `not-committed`, the owner may finish `cancelled-before-effect`.
+- At `effect-commit-pending`, cancellation records a request and first resolves the commit. After authoritative commit, cancellation cannot roll back the fact or produce a cancelled final outcome. It may prevent optional downstream work and records `cancellation-requested-after-effect`; required invalidation, audit, rights, security, and notice work continues.
 - Before protected selection, cancellation records the unused immutable selection authorization as cancelled/expired. During selection it stops further source reads, seals a non-usable cancelled snapshot record with observed dependencies/gaps, and cannot proceed to execution. During graph/output execution, cancellation prevents publication, seals the run disposition, marks the isolated generation cancelled, and applies governed retention/erasure. It never exposes a partial snapshot or generation as usable/complete and never edits an earlier phase artifact.
 - After external handoff, the state is `cancellation-requested-after-handoff`; receiver acknowledgement or inability to recall is tracked. RataHQ does not claim deletion from memory or uncontrolled copies.
 
@@ -127,7 +127,7 @@ Retry uses exponential/bounded schedules with jitter and expiry appropriate to t
 
 ## Partial failure and recovery
 
-Every stage and batch item records one of `accepted`, `rejected`, `conflict`, `challenge`, `pending`, `cancelled`, `partial`, `stale`, `invalidated`, `unavailable`, `committed`, `delivery-unknown`, or a domain-specific terminal state. Retriable is separate from success, and safe reason categories do not leak cross-tenant, hidden-link, policy, or protected evidence state.
+Every mutating batch item is either part of one declared atomic Operation or has its own child Operation; every submitted item remains represented. Operation lifecycle uses only the canonical phase/effect/final model. `partial` is a deterministic parent-batch summary, never an item or writable operation state. Reads and domain workflows may still use their own explicitly named `pending`, `stale`, `invalidated`, `unavailable` or domain lifecycle states. Retriable is separate from success, and safe reason categories do not leak cross-tenant, hidden-link, policy, or protected evidence state.
 
 Recovery follows this acyclic order:
 
@@ -163,8 +163,10 @@ If the backup predates a revocation, erasure, exit, tombstone, credential compro
 
 | Failure | Safe behavior | Recovery evidence |
 | --- | --- | --- |
-| Owner unavailable before known commit | `unavailable` or `pending`; retry exact key | Operation status and owner revision |
-| Response lost after possible commit | `unknown commit`; no new semantic key | Original idempotency result |
+| Owner unavailable before known commit | Operation remains `registered`/`evaluating` or finishes failed with `effect=not-committed`; retry exact key | Canonical Operation and owner revision |
+| Response lost after possible commit | Operation is `effect-commit-pending`/`reconciling`; no new semantic key | Operation effect link plus target revision/causal record |
+| Cancellation races authoritative commit | Resolve same Operation; cancelled only with positive no-effect, otherwise committed outcome and continuing required obligations | Operation transition and atomic target-effect link |
+| OAuth client, grant, consent, token or subject authority becomes stale | Stop issuance/use and challenge, reject or remain unavailable at the next cut; no cached positive | Current OAuth aggregate revisions and effect-bound policy decision |
 | Duplicate causal message | Reapply idempotently with no semantic duplicate | Inbox/event identity and unchanged result |
 | Cross-stream reorder or gap | Buffer/quarantine; watermark does not advance | Missing revision reconciled or family rebuilt |
 | Policy/authorization facts stale | Deny/challenge/unavailable; no cached positive fallback | Current immutable decision and bound |
@@ -175,14 +177,15 @@ If the backup predates a revocation, erasure, exit, tombstone, credential compro
 | Selection absent/post-hoc, snapshot incomplete/stale, or later phase offered as earlier authority | Stop protected reads or quarantine downstream work; no graph/output execution or publication | Immutable selection authorization predating first candidate read, usable snapshot with exact dependency/gap/digest/watermark lineage, separately sealed derivation authorization, linked run record |
 | Derivation backlog | Mark stale/rebuilding/unavailable by consequence | Source plus invalidation watermark and rebuilt generation |
 | Dependency index suspect | Invalidate containing family, not just known dependents | Reconstructed index and full-rebuild comparison |
-| External acknowledgement lost | Retry stable delivery ID or remain delivery-unknown | Receiver query/acknowledgement contract |
+| External acknowledgement lost | Retry the stable subscription-scoped external event ID with a fresh per-attempt `delivery_id`, or remain delivery-unknown | Receiver query/acknowledgement contract |
 | Erasure during processing | Fence publication, delete/restrict intermediate state, advance invalidation | No forbidden payload across active/prior generations |
 | Restore missing later lifecycle evidence | Quarantine affected scope; never resurrect older positive state | Reconciled revocation/erasure/tombstone authority |
 | Common or design lineage uncertain | Entire overlapping material/high class unavailable | Independent runtime and development counterfactual evidence |
 
 ## Required production evidence
 
-- Model-based, property, concurrency, and fault-injection tests for aggregate ordering, expected revisions, idempotency/key conflicts, semantic duplicates, unknown commits, cancellation races, compensation, and owner failover fencing.
+- Model-based, property, concurrency, and fault-injection tests for every Operation phase/effect/final combination, aggregate ordering, expected revisions, idempotency/fingerprint conflicts, semantic duplicates, unknown commits, cancellation races, compensation, and owner failover fencing.
+- OAuth lifecycle tests mutate client, tenant/application, subject/binding, consent, grant, policy and incident state immediately before PAR, approval, code redemption, issuance/refresh, introspection and protected effect; no stale grant may pass.
 - Queue/consumer tests for duplicate, late, reordered, missing, poison, expired, and redelivered work; atomic outbox/inbox or equivalent handoff; and external receivers with non-idempotent or unknown effects.
 - Watermark/read tests under partition, replica lag, clock skew, policy boundary, invalidation backlog, corrupt checkpoint/index, missing artifact, and batch partial failure, proving stale/partial never appears current.
 - Phase-order fault tests around every seal/read boundary, candidate/Common observation, cancellation, source/selector/method loss, invalidation, replay, publication and restore, proving no later phase authorizes or repairs an earlier phase and no non-usable snapshot reaches graph/output execution.
@@ -193,7 +196,7 @@ If the backup predates a revocation, erasure, exit, tombstone, credential compro
 
 ## Release-blocking failures
 
-Release is blocked by a claimed cross-aggregate/global order that is not enforced; root transition without singular owner/predecessor/quorum/epoch; repeatable, concurrently visible, or partly committed genesis; a surviving genesis capability or superuser; old-root reactivation or threshold reduction after verifier loss; last-write-wins governed state; non-atomic idempotency; treating transport duplication as semantic duplication; retrying unknown commit with a new operation; protected selection before immutable selection authorization; a snapshot missing exact realized eligible/excluded/gap/digest/watermark lineage; execution authorization sealed after graph/output observation; a later phase used as earlier authority; advancing a watermark across a gap; source watermark without invalidation coverage; silent partial/batch omission; client disconnect as rollback; unbounded or ownerless poison work; stale positive fallback under policy/flow failure; external exactly-once claims; a generic recovery/control-plane bypass; restore that trusts old phase/derived state, skips independent root/genesis verification or later lifecycle reconciliation, reopens without a current enforcement snapshot, or resurrects revoked/erased/exited state; or any uncertain consequential condition presented as current trust instead of unavailable.
+Release is blocked by a claimed cross-aggregate/global order that is not enforced; root transition without singular owner/predecessor/quorum/epoch; repeatable, concurrently visible, or partly committed genesis; a surviving genesis capability or superuser; old-root reactivation or threshold reduction after verifier loss; last-write-wins governed state; a rival protocol/domain operation status; non-atomic Operation/target-effect linkage; a failure without effect knowledge; treating transport duplication as semantic duplication; retrying unknown commit with a new operation; cancellation manufactured after effect; stale OAuth authority at any mandatory cut; protected selection before immutable selection authorization; a snapshot missing exact realized eligible/excluded/gap/digest/watermark lineage; execution authorization sealed after graph/output observation; a later phase used as earlier authority; advancing a watermark across a gap; source watermark without invalidation coverage; silent partial/batch omission; client disconnect as rollback; unbounded or ownerless poison work; stale positive fallback under policy/flow failure; external exactly-once claims; a generic recovery/control-plane bypass; restore that trusts old phase/derived state, skips independent root/genesis verification or later lifecycle reconciliation, reopens without a current enforcement snapshot, or resurrects revoked/erased/exited state; or any uncertain consequential condition presented as current trust instead of unavailable.
 
 ## Technology-selection boundary
 

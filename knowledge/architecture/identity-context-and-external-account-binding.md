@@ -1,22 +1,39 @@
 ---
 type: Lifecycle Model
-title: Identity context and external-account binding
-description: One RataHQ Subject ID names one identity context while explicit, private, auditable bindings connect that context to many namespaced external principals.
+title: Human identity and application-account binding
+description: One canonical RataHQ Subject ID denotes one actual human while explicit memberships bind that human to many application accounts and presentation aliases.
 tags:
   - architecture
   - identity
   - account-linking
 status: draft
-normative_stability: proposed
+normative_stability: agreed
 mechanism_maturity: conceptually_selected
 evidence_level: reasoned
 ---
 
-# Identity context and external-account binding
+# Human identity and application-account binding
 
-A `SubjectId` names exactly one RataHQ identity context. It is an opaque, never-reassigned system identifier for a governed continuity of claims, control, and presentation. An **identity context is not a claim of one biological human**, one legal identity, one login account, or one globally visible profile. A person may maintain multiple deliberately unlinked contexts under [identity plurality](../passport/identity-plurality.md), and RataHQ must not infer their relationship.
+A canonical RataHQ `SubjectId` denotes exactly one actual human. It is an opaque, never-reassigned system identifier for that human's governed continuity of claims, rights, participation, control, and remedy. One human is intended to have at most one active canonical `SubjectId` in RataHQ. A `SubjectId` is not a public name, civil identifier, login account, application user ID, OAuth subject, pseudonym, profile, or claim that every biographical attribute is known.
 
-## Canonical identifiers and cardinality
+Technology cannot perfectly prove that two signups are or are not the same biological person. That epistemic limit does not change the referent into a persona or “identity context.” It creates explicit `provisional`, `suspected-duplicate`, and `contested` states, conservative authority, and governed resolution. A duplicate `SubjectId` is a possible integrity defect to investigate and repair, never a legitimate way for one human to multiply portable trust and never, by suspicion alone, evidence of fraud or untrustworthiness.
+
+The filename and some historical links retain the former phrase “identity context.” Before the 2026-08-28 correction, that phrase meant a canonical subject that need not be one human. That doctrine is superseded. Current cards use **person** for the canonical `SubjectId`, **application membership** for an application's relationship to the person, and **presentation alias** for a name or pseudonym that may remain hidden from other recipients.
+
+## Canonical aggregates and ownership
+
+The Identity owner is the singular writer for:
+
+- the person aggregate keyed by `SubjectId`, including canonical status, controller grants, suspected-duplicate cases, merge/split dispositions, and minimal non-reassignment tombstones;
+- the application-membership aggregate keyed by `MembershipId`, binding exactly one `SubjectId` to exactly one `ApplicationId` and therefore to that application's one owning `TenantId`;
+- the external-principal binding and application-local account binding used to authenticate or resolve that membership; and
+- application-scoped subject handles and presentation aliases, which reveal neither the canonical `SubjectId` nor other memberships.
+
+The Tenant/application registry exclusively owns `ApplicationId -> TenantId`. The Identity owner consumes that current registry fact and cannot invent or override it. There is no normative `InstallationId` aggregate. A tenant-specific deployment or integration is represented by its registered `ApplicationId`; a non-authoritative product-family label may group applications for discovery but grants no identity, data, token, event, or cross-tenant authority.
+
+The constitutional identity-policy authority sets admissible proof, collision handling, privacy, and risk classes. A subject controller proposes ordinary creation/link/unlink actions. A separately accountable identity adjudicator authorizes contested continuity, merge, or erroneous-merge split after conflicts are declared. An independent reviewer examines consequential or disputed decisions, and an appeal body can affirm, narrow, remand, correct, or refuse. Application operators, tenant administrators, OAuth providers, communities, payers, recipients, and support personnel do not become person-identity authorities through their ordinary roles.
+
+## External principal and application membership
 
 An `ExternalPrincipalRef` is the versioned tuple:
 
@@ -25,105 +42,127 @@ An `ExternalPrincipalRef` is the versioned tuple:
  provider-subject, namespace-version)
 ```
 
-The canonical external key always includes **issuer, a tagged namespace scope, subject, and namespace version**. `namespace-scope-kind` is one of the adapter contract's explicit kinds—provider-public, pairwise-sector, tenant, or application—and `namespace-scope-id` is its canonical value; an issuer-wide public subject uses a declared issuer-scoped sentinel rather than an absent or empty value. The versioned provider adapter selects this tag/value from the provider's published subject contract. Callers cannot choose it. Provider-kind selects the adapter and comparison contract; it is not a substitute for issuer. Issuer, scope, and subject values use exact octet/string comparison after only the canonicalization explicitly required by that provider contract. Case folding, Unicode normalization, URL rewriting, alias resolution, or local “cleanup” is forbidden unless the provider specification mandates it and the namespace version records the canonicalization and scope-selection rule.
+The canonical external key always includes issuer, a tagged namespace scope, subject, and namespace version. `namespace-scope-kind` is one of the provider adapter's explicit contracts—provider-public, pairwise-sector, tenant, or application—and `namespace-scope-id` is its canonical value. The versioned adapter selects the tag/value; callers cannot choose it. Issuer, scope, and subject use exact comparison after only provider-mandated canonicalization recorded by `namespace-version`. Email, telephone, display name, username, device ID, mutable employee number, OAuth access token, and an unnamespaced row ID are attributes or proofs, not canonical keys.
 
-Every application belongs to exactly one administrative `TenantId`; a standalone application receives a system-created singleton tenant. That administrative tenant is distinct from the external subject's tagged scope: a provider-public or pairwise-sector subject is not relabeled as tenant-scoped merely because the request carries a `TenantId`. The exact scope tag/value is used unchanged for authoritative uniqueness, cache keys, audit, events, restore, and namespace migrations.
+An application-local account uses an equally explicit `ApplicationAccountRef`:
 
-Email address, telephone number, display name, username, employee number without issuer namespace, OAuth access token, device ID, and application-local database row are attributes or proofs, not stable external keys. Mutable or recycled attributes can help a reviewed recovery ceremony but never resolve or auto-link a context.
+```text
+(ApplicationId, account-namespace, application-user-id, namespace-version)
+```
 
-The invariants are:
+Direct signup binds this account reference; OAuth/OIDC signup may bind both it and the exact external principal. Neither path creates a second kind of RataHQ person. The authoritative cardinalities are:
 
-- one identity context may have **many external-principal bindings** and many authentication methods;
-- one active `ExternalPrincipalRef` resolves to **at most one identity context** globally within that exact namespace;
-- one provider subject under two issuer, tagged scope, environment, or namespace versions is two different external keys;
-- public and pairwise OIDC subjects remain scoped to their issuer and client/sector contract; a pairwise subject is never correlated across sectors by heuristic;
-- a binding proves only that an authorized ceremony associated the external principal with the context at a time and assurance level;
-- no uniqueness rule claims one-human-one-context, and separate contexts are not treated as suspicious by default; and
-- identity linkage is sensitive evidence and cannot be enumerated across applications, tenants, recipients, or contexts.
+- one active canonical `SubjectId` denotes one actual human, and one human is intended to have at most one such active ID;
+- one person may have memberships in many applications;
+- one active membership binds exactly one `SubjectId` to exactly one `ApplicationId`;
+- one (`SubjectId`, `ApplicationId`) pair has at most one active membership, although that membership may have many authenticators, external-principal bindings, roles, or presentation aliases;
+- one active exact `ExternalPrincipalRef` or `ApplicationAccountRef` resolves to at most one `SubjectId` and one active membership in its exact namespace;
+- one application has exactly one owning `TenantId`, including a system-created singleton tenant for a standalone application; and
+- no application or tenant may enumerate the person's other memberships, bindings, aliases, claims, or participation merely because they share the RataHQ person.
 
-Every application receives an application-scoped opaque handle for an authorized context. The canonical `SubjectId` and other applications' handles or bindings are not disclosed merely because the application contributed evidence about the same context.
+Every membership records `MembershipId`, `SubjectId`, `ApplicationId`, the registry-resolved owning `TenantId`, application-local account reference where present, external principals/authenticators, roles or member state asserted by the application, creation route (`oauth`, `direct-signup`, `invitation`, or governed migration), controller confirmation, authority/purpose, lifecycle state, proof and policy versions, effective/expiry time, and transition provenance. The tenant is revalidated from the registry at every authoritative transition; it is not a caller-supplied second owner.
 
-## Binding record
+## Person and membership creation
 
-Each binding records the `ExternalPrincipalRef`, `SubjectId`, application/tenant through which it was established, state, authority and purpose, ceremony and adapter version, proof references or digests, authentication assurance and freshness, subject-controller confirmation, risk checks, created/effective/expired times, superseded binding, dispute/compromise flags, and the actor and policy versions for every transition. Raw OAuth tokens, recovery secrets, biometric data, and unnecessary provider profile attributes are not retained as binding evidence.
+OAuth and direct signup both enter one explicit `create-or-bind-membership` ceremony. Authentication first establishes only bounded control of the presented principal/account. It does not prove that the controller is a new human, establish civil identity, admit evidence, authorize graph participation, or confer disclosure authority.
 
-The uniqueness reservation for an active external key and creation of its binding is one atomic authoritative operation. Retries use the same operation identity. Search indexes, caches, provider profile data, and graph similarity cannot decide uniqueness.
+The ceremony then chooses exactly one recorded branch:
 
-## Identity-context creation and control
+1. **Bind existing person.** A currently authenticated controller proves control of an existing `SubjectId`; the Identity owner atomically creates or returns the one membership for (`SubjectId`, `ApplicationId`) and binds the new account/principal if no conflict exists.
+2. **Create provisional person.** If the participant represents that they have no RataHQ person and policy permits creation, the Identity owner creates a `provisional` `SubjectId`, one controller grant, and the first membership atomically. It records the proof class, duplicate checks actually performed, residual uncertainty, review/expiry bound, and which portable effects remain unavailable until activation.
+3. **Quarantine possible duplicate.** If current evidence conflicts or indicates a possible existing person, the proposed membership and candidate person enter `suspected-duplicate` or `contested`. The system neither silently creates an unrestricted second person nor reveals the possible existing record. Local access that does not multiply portable influence may continue only under an explicit risk decision.
+4. **Reject or defer.** Missing authority, stale proof, provider uncertainty, uniqueness reservation failure, or unavailable review yields a typed, non-enumerating refusal or `unavailable`; it is never permission to guess.
 
-Creating a context is an explicit, idempotent operation authorized for a registered application flow or a platform subject flow. It provides notice of RataHQ identity semantics, records the controller grant and applicable consent/policy versions, creates one new opaque `SubjectId`, and may atomically establish the first external binding after the full Link ceremony. It does not search for a “matching human,” require a universal legal identity, or collapse an existing context. A person choosing a fresh legitimate context receives a fresh `SubjectId`; anti-abuse treatment follows public influence rules rather than secret identity correlation.
+No branch uses name, email, device, activity, social graph, graph neighbors, or similarity as automatic identity truth. Such signals may only open a privacy-governed duplicate review and cannot by themselves merge people or produce an adverse output. A direct-signup implementation may ask for an existing-account sign-in or recovery challenge before new-person creation, but it cannot force disclosure of unrelated aliases or application memberships.
 
-Control of a context is a versioned grant, not possession of the `SubjectId`. The grant names permitted controller actions, authenticators/bindings that can exercise them, assurance, delegation prohibition, effective/expiry times, recovery route, and lifecycle state. Adding or removing a controller, removing the last usable authenticator, transferring control, or exiting requires step-up, notice, conflict checks, and a safe recovery or explicit terminal path. An application operator, tenant administrator, community authority, payer, evidence issuer, recipient, authentication provider, or support agent never becomes controller merely through its role.
+## Person state and duplicate resolution
 
-Context lifecycle is `active`, `restricted`, `suspended`, `exiting`, or `tombstoned`, with reason, authority, effective time, review/appeal and dependent-state consequences. Restriction and suspension are narrow and contestable. Exit follows [retention, erasure, and exit](../passport/retention-erasure-and-exit.md); re-entry follows the [re-entry contract](../trust/re-entry-after-exit.md) and never silently reactivates old bindings, grants, consent, evidence, graph eligibility, or disclosure.
+The canonical state machine is:
 
-## Linking authority and ceremony
+```text
+provisional -> active -> restricted/suspended -> exiting -> tombstoned
+provisional/active -> suspected-duplicate -> active | contested | merge-authorized
+active/merged -> erroneous-merge-suspected -> contested -> split-authorized
+```
 
-A Link operation requires all of the following:
+`provisional` means the intended human referent and controller are recorded but activation evidence or the collision-review bound is incomplete. Portable standing, cross-application derivation, consequential disclosure, controller transfer, and identity-sensitive merge are unavailable unless their policy expressly admits the recorded assurance. Expiry without resolution restricts the record; it does not silently activate it.
 
-1. a currently authenticated controller of the target identity context at assurance appropriate to linkage;
-2. fresh proof of control of the exact external principal through its registered provider adapter;
-3. explicit confirmation naming both contexts, application/tenant, consequences, intended evidence scope, and whether the link will be disclosed;
-4. authorization under constitutional, platform, subject, tenant/application, and incident policy;
-5. an unexpired, single-use transaction bound to initiating session, target context, provider, issuer, tagged namespace scope, application, tenant, redirect origin, nonce, and verifier; and
-6. an atomic no-conflict check against the authoritative external-key reservation.
+`suspected-duplicate` records candidate `SubjectId`s or a candidate-to-existing relationship, reason class, permissible reviewers, evidence scope, expiry, affected capabilities, and noninterference boundary. The case is itself protected data. It does not disclose the other record, lower a score, publish a warning, or justify treating either human as dishonest. Where allowing both records to affect the same portable computation could multiply influence, the affected computation uses a predeclared uniform bound or becomes unavailable; it never secretly selects a target for punishment.
 
-Link transaction tokens are high-entropy, short-lived, single-use, audience-restricted, and protected against CSRF, replay, login-CSRF, browser/session swapping, open redirects, and authorization-response mix-up. Completion in a different session, application, tenant, issuer, redirect, or context fails closed. Application credentials prove which application is calling; even a compromised application credential cannot authorize a cross-tenant linkage or impersonate the subject controller.
+`contested` freezes merge, split, controller transfer, high-consequence disclosure, and new portable influence at the narrowest affected scope. All parties who can safely be notified receive the proposed referent, evidence classes, restrictions, reviewer, deadline, and appeal route without exposing another person's credentials or protected aliases.
 
-OAuth/OIDC, passkeys, provider sessions, recovery proofs, and institutional credentials are authentication inputs only. They never silently establish personhood, merge contexts, admit evidence, authorize graph use, or authorize disclosure.
+### Canonical merge
 
-## Lifecycle transitions
+A merge is permitted only when the adjudicator finds, under the declared proof and review standard, that two `SubjectId`s refer to the same actual human and that the continuing ID/controller disposition is authorized. It:
 
-All transitions append a causally linked record. Content erasure may leave a minimal collision-prevention and accountability tombstone under the retention policy.
+- selects one continuing canonical `SubjectId`; marks every superseded ID as a non-reusable alias/tombstone that resolves only inside the Identity owner;
+- moves each membership and external binding through an individually authorized, conflict-checked transition rather than bulk copying authority;
+- preserves original claim, evidence, participation, and controller provenance; conflicting facts remain conflicting and no source assertion is rewritten;
+- revokes or challenges affected sessions, tokens, recovery routes, grants, exports, subscriptions, and application handles as their contracts require;
+- invalidates every graph view, projection, standing, rating, explanation, cache, search result, comparison population, and recipient artifact whose membership, independence, lineage, or authorization could change; and
+- records notice, appeal, rollback limits, and a complete before/after dependency manifest.
+
+A merge means “these duplicate RataHQ records have been adjudicated as one human.” It does not certify legal name, every attribute, honesty, or claim truth. Automatic merge, oldest/newest-wins, email equality, provider equality across scopes, graph similarity, and support-only approval are prohibited.
+
+### Erroneous-merge split
+
+A split repairs a merge that joined two or more actual humans or mixed their memberships/claims. It never creates a second identity for one human as a presentation feature. The adjudicator identifies the continuing person and creates or restores a canonical `SubjectId` for each other actual human; establishes separate controller and recovery grants; explicitly assigns each membership and binding; and quarantines ambiguous items until the proper claimant/source can reattribute them. No claim, evidence, trust edge, sanction, or favorable history moves merely because it was present on the merged record.
+
+Split advances all affected identity, membership, credential, policy, graph, projection, disclosure, and event epochs. It revokes or challenges sessions; invalidates and rebuilds derivatives from authoritative assignments; issues correction or lifecycle notices to authorized recipients; preserves a protected lineage between the erroneous merge and repair; and provides remedy for harms caused by prior coalescing. Until repair completes, affected consequential output is `unavailable`, not guessed from the old merge.
+
+## Membership and binding transitions
+
+All transitions are idempotent, causally linked, and effect-time reauthorized.
 
 | Transition | Preconditions and result |
 | --- | --- |
-| **Link** | Complete the ceremony above; reserve the exact external key and activate one binding. Existing claims do not move and the linkage is not disclosed automatically. |
-| **Reject** | Record a subject cancellation, insufficient proof, prohibited purpose, stale ceremony, or policy refusal without creating a binding. Rejection is not evidence of fraud. |
-| **Conflict** | If a key is already active elsewhere, proofs disagree, provider namespace changed, or uniqueness cannot be established, quarantine the proposed binding. Never auto-merge, pick the older/newer account, or reveal the other context. |
-| **Unlink** | Require authorized context control and consequence-aware confirmation. Revoke resolution through that key and sessions depending on it. Historical claims stay with their original context and provenance; downstream invalidation and notices follow their own contracts. |
-| **Transfer** | Move one external binding only after control and notice for source and target contexts or a governed recovery/adjudication path. Use revoke-then-reserve atomically; do not transfer evidence, grants, standing, or undisclosed linkage. |
-| **Merge** | After high-assurance control or adjudication for every participating context, create or select one continuing context, individually decide binding transfers, preserve source-context tombstones and provenance, and recompute authorized outputs. A merge never asserts biological identity and never launders conflicting evidence. |
-| **Split** | Create a new identity context and explicitly assign only approved bindings and future control. Existing claims remain attached to their original context unless a separately authorized correction or reattribution claim moves them. Both contexts receive new app-scoped handles where authorized. |
-| **Recovery** | Restore control through the recovery contract and a new authenticator/session epoch. Recovery alone cannot create or transfer a binding, reactivate claims, link other contexts, admit evidence, enable graph use, or disclose information. |
-| **Provider deletion** | Mark the binding provider-deleted or unverifiable, revoke dependent login capability, retain only governed provenance/tombstone, and invalidate outputs that required current provider control. It does not delete the RataHQ context. |
-| **Provider subject reassignment or account recycling** | Treat a provider's namespace epoch or continuity uncertainty as a new `namespace-version`; quarantine resolution and require fresh verification and reviewed transfer. A new holder never inherits the old binding, evidence, grants, or sessions. |
-| **Compromise** | Revoke affected bindings/authenticators and dependent sessions, freeze merge/transfer/high-risk disclosure, notify through independent channels, preserve forensic evidence within policy, and enter adjudication/recovery. Compromise is not a finding about the subject's character. |
-| **Suspension** | Temporarily stop login resolution, linkage changes, graph use, or disclosure at the narrowest justified scope with reason, notice, review time, appeal, and explicit reinstatement. It does not erase the context. |
-| **Tombstone** | After governed exit or deletion, remove prohibited content and retain only a non-reusable ID/key digest or keyed collision marker, disposition, timing, and authority needed for safety, rights, and non-reassignment. Tombstones are not searchable profiles. |
+| **Link** | A current person controller and fresh exact account/principal proof authorize adding a binding to the existing application membership. Atomic uniqueness prevents another subject or membership from owning it. |
+| **Join application** | Creates the sole active (`SubjectId`, `ApplicationId`) membership after current account control, person control or new-person ceremony, application policy, notice, and registry tenant revalidation. It does not import the application's roles as RataHQ authority. |
+| **Reject** | Records cancellation, insufficient proof, prohibited purpose, stale ceremony, or policy refusal without a membership/binding. Rejection is not fraud evidence. |
+| **Conflict** | Quarantines an account/principal already bound elsewhere, contradictory controller proof, namespace change, or uncertain uniqueness. It reveals no other person and never auto-merges. |
+| **Unlink principal** | Revokes resolution and dependent sessions through one principal after step-up and consequence-aware confirmation. The application membership and person remain unless separately transitioned. |
+| **Leave application** | Ends the membership, revokes its account bindings, sessions, roles, subscriptions, and future application access, and applies claim/retention duties independently. It does not delete the person or memberships in other applications. |
+| **Transfer binding** | Moves one account/principal only after source and target control or governed adjudication, using atomic revoke-then-reserve. It transfers no claims, standing, consent, or other membership. |
+| **Recovery** | Restores bounded control through a new authenticator/session epoch. Recovery cannot create another person, establish duplicate identity, transfer a membership, merge/split, admit evidence, or disclose data. |
+| **Provider deletion/reassignment** | Revokes or quarantines the binding, advances namespace version where continuity is uncertain, and requires fresh reviewed proof. A recycled account inherits nothing. |
+| **Compromise/suspension** | Revokes affected authenticators and sessions; freezes risky linkage, merge/split, export, graph use, and disclosure at the narrowest scope; gives notice, review, appeal, and reinstatement rules. |
+| **Tombstone** | Removes prohibited content while retaining only purpose-bounded collision/non-reassignment markers, disposition, authority, and repair lineage. Tombstones are not searchable profiles. |
 
-Merge, split, transfer, and reattribution are separate operations. One cannot be used as a shortcut for another. When person-control claims conflict, the system chooses quarantine and bounded continuity service over automatic irreversible change. Affected parties receive due process under [dispute and due process](../evidence/dispute-due-process.md).
+## Presentation aliases and privacy
+
+One human may use many names, pseudonyms, roles, and application-local profiles without receiving multiple canonical people. A `PresentationAlias` is subordinate to one `SubjectId` and scoped to an application, recipient, community, or purpose. Its relation to other aliases is protected identity-linkage data. Applications receive application-scoped opaque subject handles; ordinary recipients see only the authorized alias and material. The canonical `SubjectId`, other aliases, other application memberships, and duplicate-review state are not disclosed or made inferable through values, availability, errors, timing, counts, explanations, webhook identifiers, logs, exports, or support tools.
+
+Canonical human continuity may be used internally only for the exact constituted purposes that require it: preventing two active canonical records after adequate adjudication, routing subject rights, and enforcing authorized influence integrity. It does not authorize an ambient dossier or cross-application discovery. A hidden alias or membership never changes a recipient's projection unless the person or another valid right-holder authorizes the required scope. Pseudonymity remains legitimate; the difference is that aliases are privacy surfaces of one person record rather than additional canonical people.
 
 ## Resolution contract
 
-Resolution accepts a verified adapter result plus application and its canonical non-null tenant context; constructs the exact versioned external key from the adapter-selected `(scope-kind, scope-id)`; and returns one of `resolved`, `unbound`, `conflict`, `suspended`, `provider-unavailable`, or `namespace-unsupported`. `resolved` returns only the application-scoped handle and binding state authorized for the caller. `unbound` does not automatically create a RataHQ context. `conflict` does not reveal the owner or existence details of another context.
+Resolution accepts a verified adapter result plus `ApplicationId`; obtains its current non-null owning `TenantId` from the registry; constructs the exact versioned principal/account key; and returns one of `resolved-membership`, `unbound`, `provisional`, `suspected-duplicate`, `contested`, `suspended`, `provider-unavailable`, or `namespace-unsupported`. Success returns only the application-scoped subject handle, membership state, and authority authorized for that caller. `unbound` starts no implicit person or membership. Conflict states disclose neither another `SubjectId` nor whether a second application account exists.
 
-Provider outage, stale issuer metadata/keys, ambiguous issuer, missing administrative tenant context, absent or unsupported tagged subject scope, suspected reassignment, failed uniqueness reservation, or cache disagreement is fail-closed. Negative and positive resolution caches are keyed by the exact scope tag/value and bounded by provider continuity, binding state, credential revocation, and namespace version; an authoritative transition invalidates them.
+Provider outage, stale issuer metadata/keys, ambiguous issuer, missing registry ownership, unsupported scope, suspected account recycling, failed reservation, or cache disagreement fails closed. Positive and negative caches are keyed by exact application, tenant, issuer, scope tag/value, namespace version, person epoch, membership epoch, and binding state. Every authoritative identity transition invalidates them and all dependent authorization material within a declared measured bound.
 
-## Audit, privacy, and noninterference
+## Audit and required production evidence
 
-Audit evidence records actor, application/tenant, purpose, target pseudonym or protected reference, transition, before/after state, ceremony and policy versions, decision, reason category, causation, and time. It excludes reusable credentials, raw tokens, secret link values, biometric material, and unnecessary provider attributes. Access to linkage audit is separately authorized and itself audited.
+Audit records actor, application and registry-resolved tenant, protected person reference, membership, transition, before/after state, ceremony, proof/assurance class, policy and identity epochs, decision, reason category, dependency invalidations, causation, and time. It excludes reusable credentials, raw tokens, recovery secrets, biometric material, unnecessary provider attributes, and cross-application aliases not needed for the audit purpose. Linkage-audit access is separately authorized and audited.
 
-Hidden links cannot be used to deduplicate, propagate, score, warn, rank, change availability, or answer probes in a way that reveals the relationship. Combined projections require a separate subject-authorized linkage claim and purpose. Influence protections follow [identity and influence plurality](../trust/identity-and-influence-plurality.md) without making hidden person linkage a prerequisite.
+Before implementation can be called production-ready, evidence must include:
 
-## Required production evidence
-
-- Model-based and concurrency tests for every transition, retry, timeout, rollback, restore, and race, including simultaneous links to the same external key.
-- Adversarial tests for email/username reuse, case/canonicalization confusion, malicious issuer metadata, public/pairwise subject confusion, tenant omission, provider subject recycling, account takeover, CSRF, replay, session swapping, mix-up, and compromised application credentials.
-- Verified uniqueness and tombstone behavior across primary storage, replicas, backups, restore, region failover, cache invalidation, and provider namespace-version migration.
-- Privacy tests proving applications, tenants, recipients, support tools, logs, timing, errors, and bulk interfaces cannot enumerate cross-context linkage.
-- Audited exercises of conflict, transfer, merge, split, recovery, provider deletion, compromise, suspension, appeal, and exit with dependent-output invalidation.
+- model and concurrency tests for direct signup, OAuth create-or-bind, invitation, login, join, link, conflict, unlink, leave, transfer, recovery, provisional expiry, suspected duplicate, contest, merge, split, provider deletion/reassignment, compromise, exit, retry, crash, restore, and race;
+- uniqueness tests across primary storage, replicas, failover, backup/restore, migration, cache, and delayed events for both exact principals and (`SubjectId`, `ApplicationId`) membership;
+- paired privacy tests proving two applications cannot correlate a person through handles, delivery IDs, errors, timing, support, logs, or exports and cannot enumerate other memberships or duplicate cases;
+- hostile signup tests for email/username reuse, provider subject recycling, session swapping, account takeover, stolen invitation, link CSRF/replay/mix-up, malicious issuer metadata, scope confusion, application/tenant confusion, and duplicate creation under retry;
+- merge/split fault tests proving no silent authority copy, no mixed-human claim laundering, exact session/token revocation, exhaustive dependency invalidation, rebuild from authoritative assignments, correction notices, appeal, and remedy; and
+- an identity assurance evaluation that states false-merge and missed-duplicate limits, subgroup harms, operator/adjudicator abuse, residual Sybil risk, review latency, and the precise claims the technology cannot make.
 
 ## Release-blocking failures
 
-Release is blocked by any route that uses email or username as canonical key; omits issuer, tagged scope kind/value, subject, namespace version, application, or canonical tenant context; lets a caller select provider scope; normalizes beyond the provider contract; uses different scope values in uniqueness, caches, audit, or migrations; lets one active key resolve to multiple contexts; correlates pairwise subjects; auto-merges a collision; lets a recycled account inherit continuity; accepts a replayed or session-swapped link; allows app credentials to create cross-tenant links; moves evidence during binding changes; reveals another context during conflict; or performs an unaudited lifecycle transition.
+Release is blocked by any route that treats a `SubjectId` as a persona rather than one human; knowingly permits one human to operate multiple unrestricted canonical IDs; treats a name/email/device/graph match as identity truth; silently creates, merges, splits, or reassigns a person; allows an OAuth/direct-signup account to bind two active people; creates multiple active memberships for one person/application pair; exposes canonical or cross-application identifiers; omits application or registry-owned tenant from uniqueness and authorization; introduces `InstallationId` as a competing authority; lets application credentials create or link a human without subject ceremony; lets recovery bypass duplicate/merge/split safeguards; moves claims or grants implicitly; or leaves derived state valid after a material identity repair.
 
 ## Technology-selection boundary
 
-This contract selects identity semantics, cardinality, module ownership, state transitions, privacy, failure behavior, and proof obligations. It does not select an identity vendor, OAuth library, passkey server, database uniqueness mechanism, cryptographic suite, workflow engine, or programming language. Provider-specific logic belongs behind versioned internal adapters and cannot leak provider quirks into the canonical identity model.
+This contract selects the referent, cardinalities, owners, states, authority boundaries, privacy, failure behavior, and proof obligations. It does not claim perfect biometric/civil uniqueness and does not select an identity vendor, proofing provider, OAuth/passkey library, database constraint, matching model, cryptographic suite, workflow engine, or programming language. Provider-specific logic remains behind versioned adapters.
 
 ## Standards used as mechanism references
 
-- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) defines issuer-scoped subjects and pairwise identifiers. It supplies external authentication vocabulary, not RataHQ personhood or linkage authority.
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) defines issuer-scoped subjects and pairwise identifiers. It supplies account-control vocabulary, not RataHQ person uniqueness or linkage authority.
 - [OAuth 2.0 Security Best Current Practice, RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html) informs PKCE, issuer mix-up defenses, exact redirect matching, replay protection, and audience restriction.
-- [Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/) is a W3C Recommendation dated 2026-08-25 and documents relying-party-scoped public-key authentication; Recommendation status is not a guarantee of account continuity or identity truth.
+- [Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/) documents relying-party-scoped public-key authentication; it does not establish that one credential equals one human.

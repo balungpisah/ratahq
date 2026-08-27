@@ -18,7 +18,7 @@ These laws survive changes in algorithms, architecture, vocabulary packs, and ap
 
 ## 1. The person is the subject, not the inventory
 
-Participation, disclosure, identity linkage, contest, and exit are person-centered. Control does not permit rewriting independent claims; provenance preserves who asserted what.
+One canonical RataHQ `SubjectId` denotes one actual human. That human may have many application memberships, accounts, authenticators, roles, names, and pseudonymous presentation aliases without becoming several RataHQ people. Technology's inability to prove human uniqueness perfectly creates provisional, suspected-duplicate, contested, merge, and repair states; it does not redefine the subject as a persona. Participation, disclosure, alias linkage, contest, and exit are person-centered. Control does not permit rewriting independent claims; provenance preserves who asserted what.
 
 ## 2. The ledger stores assertions, not human worth
 
@@ -77,6 +77,8 @@ RataHQ refuses whole-person worth, character, honesty, integrity, universal trus
 ## 15. Adversarial pressure is normal
 
 Identity farming, Sybils, collusion, reciprocal inflation, captured anchors, malicious communities, context laundering, compromised issuers, copied evidence, retaliation, selective disclosure, and recipient misuse are baseline conditions. Detection reduces uncertainty only when validated; it does not prove guilt.
+
+One-human-one-canonical-ID is an integrity invariant, not a claim of perfect detection. Suspected duplicates cannot silently multiply portable influence, but suspicion alone cannot become an adverse score, disclosure, or automatic merge.
 
 ## 16. Applications inform relationships; they do not decide them
 

@@ -1,7 +1,7 @@
 ---
 type: Decision Record
 title: PostgreSQL authoritative persistence and transaction decision
-description: RataHQ selects PostgreSQL relational current state, append-addressable lifecycle history, atomic operation receipts and outbox, and rebuildable derived generations without making an immutable event log the sole source of truth.
+description: RataHQ selects PostgreSQL relational current state, append-addressable lifecycle history, one atomic Operation aggregate and outbox, and rebuildable derived generations without making an immutable event log the sole source of truth.
 tags:
   - architecture
   - persistence
@@ -18,7 +18,7 @@ evidence_level: reasoned
 
 ## Decision
 
-RataHQ selects **PostgreSQL as the initial authoritative database**, with PostgreSQL 18.6 as the dated evaluation baseline. The logical model is **normalized relational current state plus append-addressable lifecycle history**, not full event sourcing. Every accepted authoritative command atomically commits its current-state mutation, aggregate revision, lifecycle record, operation/idempotency receipt, causal/invalidation obligations, and transactional-outbox rows in one database transaction.
+RataHQ selects **PostgreSQL as the initial authoritative database**, with PostgreSQL 18.6 as the dated evaluation baseline. The logical model is **normalized relational current state plus append-addressable lifecycle history**, not full event sourcing. Every accepted application command uses the one authoritative [`Operation`](operation-receipt-and-effect-lifecycle.md) owned by the Application command, query, and event module. At the irreversible effect boundary, one declared transaction atomically commits the target owner's current-state mutation/revision/lifecycle record, the Operation's effect link and result, causal/invalidation/audit obligations, and transactional-outbox rows.
 
 The initial system has one authoritative PostgreSQL database and one logical writable-primary authority. Logical module and schema ownership remain separate even when co-located. Read replicas, standby/failover products, regions, backup products, cloud services, connection proxies, object stores, search stores, graph engines, and external brokers remain unselected. A failover cannot create two accepted writer histories.
 
@@ -35,14 +35,14 @@ For each governed aggregate, the relational model separates:
 1. **Current state** — one normalized row or bounded relational set with aggregate identity, canonical tenant/application scope, lifecycle state, monotonic revision, controlling policy/root/schema epochs, and the minimum current fields needed by its owner.
 2. **Lifecycle journal** — one append-addressable transition record with stable event/operation identity, owner and aggregate identity, prior/new revision, transition type, actor/authority, tenant/application, distinct time meanings, causation, policy/schema versions, disposition, and protected-payload reference/digest.
 3. **Protected payload** — purpose- and retention-bounded content stored separately enough that erasure, restriction, key destruction, or legal hold can change its disposition without rewriting the meaning of the lifecycle transition.
-4. **Operation receipt** — the caller/application, operation scope, idempotency key, normalization version and command digest, operation state, committed revision/event identities, typed result or protected result reference, retry horizon, and erasure-safe tombstone.
+4. **Operation receipt (canonical `Operation` aggregate)** — the authenticated `ClientId`, `ApplicationId`, owning `TenantId`, major API line, operation kind and idempotency key; normalization version and complete semantic fingerprint; canonical phase, effect knowledge and final outcome; target transaction/revision/causal links; typed result or protected result reference; parent/child item coordinates, retry horizon and erasure-safe tombstone. “Operation receipt” is retained as a storage-shape name only: this is the one writable operation/idempotency authority, while HTTP, polling, queue and SDK records are projections or observations.
 5. **Causal obligation** — transactional outbox and invalidation rows carrying stable identity, exact source coordinates, predecessor/stream revision, tenant/application, causation, schema, classification, retention, and payload/reference needed by the declared consumer.
 
 The lifecycle journal is append-addressable, not physically immortal. A transition's existence and non-reusable tombstone may survive while protected content is erased or restricted. No digest, WAL record, replica, backup, outbox payload, audit row, or derived view may be used to reconstruct content whose authorized disposition is erased.
 
 ## Identity, tenancy, and temporal rules
 
-- Every tenant-scoped authoritative key, uniqueness rule, index, foreign key, operation receipt, journal row, outbox item, inbox/checkpoint, and derived row carries the canonical non-null `TenantId` and exact `ApplicationId` wherever the architecture requires them. A globally unique row identifier never substitutes for scope.
+- Every tenant-scoped authoritative key, uniqueness rule, index, foreign key, Operation, journal row, outbox item, inbox/checkpoint, and derived row carries the canonical non-null `TenantId` and exact `ApplicationId` wherever the architecture requires them. Operation idempotency additionally carries authenticated `ClientId`, major API line and operation kind. A globally unique row identifier never substitutes for scope.
 - Composite database constraints carry tenant/application scope through references. Cross-tenant joins or mutations require a separately named interface and authority; they are not enabled by omitting the scope column.
 - PostgreSQL row-level security is a **defense in depth**, with `ENABLE` and `FORCE ROW LEVEL SECURITY`, a non-owner/non-`BYPASSRLS` application role, explicit `USING` and `WITH CHECK`, transaction-local reset-safe scope context, pool-reuse tests, and negative tests. It is not the product authorization system. Superuser, ownership, referential-integrity side channels, maintenance paths, backup, logical replication, and policy mistakes remain separate threats.
 - `occurred_at`, `effective_from`/`effective_until`, `observed_at`, `accepted_at`, and `recorded_at` remain distinct typed meanings. PostgreSQL `timestamptz`, range types, exclusion/temporal constraints, and transaction time may implement declared parts; no database default or temporal feature may collapse the meanings.
@@ -56,20 +56,20 @@ The default evaluation profile for authoritative mutations is `SERIALIZABLE`. We
 
 One retryable transaction attempt:
 
-1. begins with exact stable command inputs, operation identity, idempotency key, explicit accepted-time candidate, randomness products, authority/context references, and expected revisions;
+1. begins with exact stable command inputs, Operation identity, authenticated `(ClientId, ApplicationId, owning TenantId, major API line, operation kind, idempotency key)` scope, explicit accepted-time candidate, randomness products, authority/context references, and expected revisions;
 2. loads only the rows/predicates required to revalidate current authority, lifecycle, uniqueness, and command preconditions;
-3. resolves an existing operation receipt: same normalized command returns its durable result, a different digest conflicts, and an in-progress/indeterminate receipt remains explicit;
+3. asks the Operation owner to resolve the existing aggregate: same normalized fingerprint returns its canonical state/result, a different fingerprint conflicts, and `effect-commit-pending`/`reconciling` remains explicit;
 4. invokes a pure domain transition that performs no network, filesystem, queue, clock, random, telemetry-export, or external service effect;
-5. writes the current-state change with its expected revision, lifecycle journal record, operation result, invalidations, minimized audit obligation, and outbox rows; and
+5. writes the target current-state change with its expected revision, lifecycle journal record, the Operation committed-effect link/result, invalidations, minimized audit obligation, and outbox rows; and
 6. commits once and returns the exact operation and committed aggregate revision.
 
 SQLSTATE `40001` serialization failure and a proven pre-commit deadlock/abort may retry the complete pure attempt with the **same** command and operation identity under bounded backoff. Domain conflict, uniqueness conflict, denial, challenge, invalid input, expiry, or unsupported version is not a serialization retry. Retry exhaustion is a typed unavailable/conflict outcome, not success.
 
 ### Unknown commit
 
-A client or worker timeout, cancellation, disconnect, process crash, failover, or error while awaiting `COMMIT` cannot prove rollback. If the driver cannot establish the server's commit result, the outcome is `UnknownCommit`. The caller queries the operation receipt or retries the exact same normalized command and idempotency key. It never generates a new key, runs compensation, or repeats an external effect merely because the response was lost.
+A client or worker timeout, cancellation, disconnect, process crash, failover, or error while awaiting `COMMIT` cannot prove rollback. The adapter outcome is `UnknownCommit`; canonically, the same Operation remains `effect-commit-pending` or enters `reconciling` with indeterminate knowledge. The caller queries that aggregate or retries the exact same scoped key and fingerprint. It never generates a new key, runs compensation, or repeats an external effect merely because the response was lost.
 
-Driver rollback-on-drop is cleanup, not proof that a sent commit did not happen. Database and Rust error taxonomies must preserve `serialization-retryable`, `precommit-aborted`, `committed`, `rejected`, `conflict`, and `indeterminate/unknown-commit` as different outcomes.
+Driver rollback-on-drop is cleanup, not proof that a sent commit did not happen. Database and Rust error taxonomies must preserve `serialization-retryable`, `precommit-aborted`, `committed`, `rejected`, `conflict`, and `indeterminate/unknown-commit` as different observations that map into the canonical Operation fields rather than becoming a second state machine.
 
 ### Consistent source cuts
 
@@ -89,7 +89,7 @@ PostgreSQL WAL, physical replicas, and point-in-time archives are infrastructure
 
 An erasure/restriction command atomically advances authoritative disposition, creates invalidation and serving fences, and records the minimal non-reusable tombstone. Physical removal from active/derived copies and expiry/filtering of backup material follow bounded owned workflows. Cryptographic deletion may assist but is not presumed complete merely because one key was removed.
 
-Restored PostgreSQL bytes remain quarantined. Restore validates root/genesis, ownership, aggregate revisions, uniqueness, operation receipts, journal continuity, outbox/inbox coordinates, tombstones, and later revocation/erasure/exit evidence before an enforcement snapshot reopens scope. WAL/PITR can restore database consistency; it cannot decide which older positive state remains authorized. Derived tables are rebuilt through a new four-phase chain and never promoted from backup as source truth.
+Restored PostgreSQL bytes remain quarantined. Restore validates root/genesis, ownership, aggregate revisions, uniqueness, Operation/target effect links and tombstones, journal continuity, outbox/inbox coordinates, and later revocation/erasure/exit evidence before an enforcement snapshot reopens scope. WAL/PITR can restore database consistency; it cannot decide which older positive state remains authorized. Derived tables are rebuilt through a new four-phase chain and never promoted from backup as source truth.
 
 ## Rust persistence boundary and crate disposition
 
@@ -131,7 +131,7 @@ Before implementation acceptance, one disposable persistence spike must satisfy 
 | --- | --- | --- |
 | Transaction atomicity | Current row, revision, lifecycle record, operation result, invalidation and outbox all commit or none do across injected failure at every statement/commit boundary | Reject schema/driver/profile; no partial repair from derived state |
 | Isolation and retry | Concurrent uniqueness, expected-revision, predicate, genesis, binding, grant, claim and erasure fixtures serialize or return exact conflict/retry/unknown states; retry closure has no non-database effect | Keep transaction unavailable; weaken isolation only with per-class proof and tests |
-| Unknown commit | Socket/process cancellation before/during/after commit resolves through one stable operation receipt without duplicate mutation or false rollback | Reject driver wrapper and transaction runner |
+| Unknown commit | Socket/process cancellation before/during/after commit resolves through one stable Operation aggregate without duplicate mutation, rival result or false rollback | Reject driver wrapper and transaction runner |
 | Tenant/application isolation | Composite constraints, roles and forced RLS reject cross-scope select/write/join/export/backup/support paths with non-enumerating results | Reject schema and access path |
 | Lifecycle and erasure | Temporal meanings survive transitions; content erasure/restriction leaves only authorized tombstone and cannot be reconstructed through journal, outbox, dead letter, replica, backup or derived rebuild | Reject storage shape/retention mechanism |
 | Outbox/inbox recovery | Crash, lease expiry, duplicate, reorder, gap, poison item and worker race preserve at-least-once internal processing, contiguous checkpoints and owned terminal state | Keep downstream publication unavailable |

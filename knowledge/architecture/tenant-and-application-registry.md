@@ -14,7 +14,11 @@ evidence_level: reasoned
 
 # Tenant and application registry
 
-The registry is the control-plane source of truth for which applications may call RataHQ and under what operational envelope. A tenant is the mandatory administrative and isolation namespace for one or more applications. An application is one independently registered integration and authorization audience. A standalone application receives a system-created singleton tenant; absence of tenant context is never represented by `null`, an empty value, or an application ID pretending to be a tenant. Neither tenant nor application is a trust community, relying party, payer, or governor merely because it is registered.
+The registry is the control-plane source of truth for which applications may call RataHQ and under what operational envelope. A tenant is the mandatory administrative and isolation namespace for one or more applications. An application is one independently registered integration and authorization audience and belongs to exactly one owning tenant for its entire active lifecycle. A standalone application receives a system-created singleton tenant; absence of tenant context is never represented by `null`, an empty value, or an application ID pretending to be a tenant. Neither tenant nor application is a trust community, relying party, payer, or governor merely because it is registered.
+
+RataHQ serves many applications, while one canonical human may hold a distinct application membership in many of them through OAuth, direct signup, invitation, or governed migration. Those memberships do not make the applications co-owners of the person and do not expose one application's user identifier to another.
+
+There is no authoritative `InstallationId`. A tenant-specific deployment or customer integration is registered as its own `ApplicationId` with exactly one `TenantId`. A catalog or product-family label may group applications for human discovery, but it is non-authoritative and cannot scope clients, principals, memberships, tokens, event subscriptions, data, quotas, or cross-tenant access.
 
 ## First management registration
 
@@ -33,6 +37,8 @@ Every application record has:
 - effective configuration and policy version, data residency/retention profile, assurance tier, quota and rate-limit profile, incident status, and risk-review evidence;
 - lifecycle state, state reason, effective time, actor, approvals, superseded record, and scheduled deletion or tombstone state; and
 - immutable application identity across display-name, operator-contact, credential, endpoint, pricing, and configuration changes.
+
+The application record never embeds a second owning tenant through a client, endpoint, deployment, or installation object. Moving an application to a different tenant is an explicit exceptional transfer with old/new owner authority, conflict review, credential and subscription reissue, membership/session revalidation, notice, audit, and rollback limits; it is not a mutable foreign-key update. Where those guarantees cannot be met, the old application is decommissioned and a new tenant-owned `ApplicationId` is registered.
 
 Secrets are stored only by reference to approved custody. Registry reads return redacted credential metadata, never reusable secret material. Human-facing names, domains, email addresses, package identifiers, and OAuth client names are mutable attributes and are not canonical identifiers.
 
@@ -73,7 +79,7 @@ An effective policy is the strict conjunction of constitutional rules, platform 
 
 ## Isolation and discoverability
 
-Application APIs expose application-scoped opaque handles. An operator cannot list whether the same identity context, external account, community membership, claim, recipient, or application exists elsewhere. Cross-application collaboration requires an explicit governed object and purpose, not a shared tenant alone. Search, logs, metrics, support tools, exports, caches, webhook destinations, and test environments preserve the same isolation.
+Application APIs expose application-scoped opaque handles. An operator cannot list whether the same canonical human, presentation alias, external account, application membership, community membership, claim, recipient, or application exists elsewhere. The canonical `SubjectId` never crosses this boundary. Cross-application collaboration requires an explicit governed object and purpose, not a shared tenant or product-family label. Search, logs, metrics, support tools, exports, caches, webhook destinations, and test environments preserve the same isolation.
 
 Production, staging, development, and local applications are distinct records, credentials, external-principal namespaces, endpoints, quotas, and data realms. The registry supplies the same canonical `TenantId` to policy, cache, identity, audit, event, and migration keys; no component independently invents a standalone-application convention. Synthetic data cannot be silently joined to production identities. Registry backups and disaster recovery preserve uniqueness, revoked credentials, tombstones, and lifecycle ordering.
 
@@ -85,14 +91,14 @@ Deleting an application does not claim that its historical evidence never existe
 
 - Registry schema and transition tests covering registration, restriction, suspend, reactivation, operator/tenant transfer, credential rotation and compromise, decommission, delete, tombstone, and restore.
 - Empty-install tests covering exact genesis template, expected-empty compare-and-set, concurrent attempts, crash/retry at each staged write and visibility boundary, non-resolving quarantine, irreversible handoff, genesis tombstone restore, and proof that the first management application receives no product authority.
-- Isolation tests across tenants, applications, environments, logs, metrics, search, caches, exports, support tooling, provider namespaces, and event subscriptions.
+- Isolation tests across tenants, applications, environments, human memberships, logs, metrics, search, caches, exports, support tooling, provider namespaces, and event subscriptions, including paired tests proving the same human cannot be correlated across two applications.
 - Evidence that payment status cannot change evidence admission, graph influence, rating, policy outcome, queue priority for consequential work, or governance authority.
 - Credential inventory, age and rotation reports; revocation propagation measurements; orphaned-application and orphaned-secret detection.
 - Quota tests proving explicit total/partial results, bounded retry behavior, and protected subject-rights and incident paths.
 
 ## Release-blocking failures
 
-Release is blocked by an application without an accountable operator; an undocumented seed/initializer; genesis state visible before complete commit; a repeatable or caller-expandable genesis registration; a surviving genesis capability; a first management application with product/evidence privilege; a credential shared across applications or environments; implicit authority derived from tenant membership or payment; a role that combines registry administration with unrestricted subject or evidence access; cross-tenant enumeration; unversioned effective policy; untested suspend/delete/restore transitions; reusable deleted identifiers; credential revocation outside its bound; or quotas that silently change semantic results.
+Release is blocked by an application without exactly one owning tenant and accountable operator; an authoritative `InstallationId` or client-selected tenant; an undocumented seed/initializer; genesis state visible before complete commit; a repeatable or caller-expandable genesis registration; a surviving genesis capability; a first management application with product/evidence privilege; a credential shared across applications or environments; implicit authority derived from tenant membership or payment; a role that combines registry administration with unrestricted subject or evidence access; canonical-human or cross-tenant enumeration; unversioned effective policy; untested suspend/delete/restore/tenant-transfer transitions; reusable deleted identifiers; credential revocation outside its bound; or quotas that silently change semantic results.
 
 ## Technology-selection boundary
 

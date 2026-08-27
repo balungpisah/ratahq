@@ -29,7 +29,7 @@ expect_failure "contract authority weakened" \
   'informal JSON examples' \
   "architecture/multi-application-integration-protocol-decision.md"
 expect_failure "tenant shell weakened" \
-  'exact registered application, canonical non-null tenant, installation, environment, client' \
+  'every request and durable record resolves one exact registered application' \
   'optional caller-selected tenant' \
   "architecture/multi-application-integration-protocol-decision.md"
 expect_failure "global identity leaked" \
@@ -53,7 +53,7 @@ expect_failure "exactly-once claimed" \
   'exactly-once globally ordered delivery' \
   "architecture/multi-application-integration-protocol-decision.md"
 expect_failure "event became ledger replica" \
-  'Event data is the minimum authorized notification, not a replica of the trust ledger' \
+  'The canonical internal event ID is never disclosed' \
   'Events replicate the complete trust ledger' \
   "architecture/multi-application-integration-protocol-decision.md"
 expect_failure "SDK became authority" \

@@ -19,7 +19,7 @@ The [living passport](living-passport.md) holds information with meaningfully di
 
 ## Foundational clock
 
-Foundational information is usually stable and changes rarely. Examples within the product boundary may include a chosen name, a durable identity-context label, or a long-lived authorization when legitimately needed for a stated purpose. Stability is only update cadence: it does not imply admission, relevance, authorization, trust, or disclosure. [Passport admission and minimization](passport-admission.md) excludes sensitive identity facts that lack a legitimate portability or reliance purpose.
+Foundational information is usually stable and changes rarely. Examples within the product boundary may include a chosen name, a durable presentation-alias label, or a long-lived authorization when legitimately needed for a stated purpose. The canonical `SubjectId` itself is infrastructure continuity, not passport content. Stability is only update cadence: it does not imply admission, relevance, authorization, trust, or disclosure. [Passport admission and minimization](passport-admission.md) excludes sensitive identity facts that lack a legitimate portability or reliance purpose.
 
 ## Accumulating clock
 

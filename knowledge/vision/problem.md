@@ -27,6 +27,8 @@ Existing substitutes each discard something important:
 
 The difficult problem is not merely collecting more signal. It is deciding **which trust may travel, how far, for which entrusted act, for whose benefit and risk, through what semantics, with what uncertainty, and under whose governance**. A global substrate is useful because it can see connected evidence and trust relationships across the same system. That substrate remains safe only if every delivered result is authorized for a bounded proposition, contextual, and explainable.
 
+Application-local accounts make the boundary worse when the same human appears as unrelated users in many systems. RataHQ therefore needs one governed human continuity beneath many OAuth- or direct-signup memberships, without turning that continuity into a public cross-application identifier. The hard identity problem is to preserve that intended one-human-one-canonical-ID invariant while admitting that current technology can miss duplicates or falsely suggest a match. Honest provisional and contested states are part of the trust problem, not an implementation afterthought.
+
 RataHQ must therefore support two truths at once:
 
 1. community-earned trust can provide a meaningful system-wide prior; and
