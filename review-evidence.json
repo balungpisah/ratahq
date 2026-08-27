@@ -1,0 +1,10 @@
+{
+  "baseline_commit": "afed716db2b84404a466b4a267a382c92a981140",
+  "report_path": "knowledge/references/ratahq-okf-0.2-cold-review-afed716.md",
+  "report_sha256": "482da8c230273595c7373407002f754239bca020f84bdb972564f5138fa30eca",
+  "verdict": "Ready with bounded nonblocking architecture/research gates",
+  "blockers": 0,
+  "unresolved_majors": [],
+  "reviewed_at": "2026-08-27",
+  "reviewer": "independent cold reviewer /root/cold_review_afed716"
+}

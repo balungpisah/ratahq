@@ -1,7 +1,7 @@
 ---
 type: Test Suite
 title: Trust stress scenarios
-description: Thirty-five structured journeys test honest cold-start, authority, disclosure, semantics, adversaries, lifecycle, privacy, and remedies with explicit failure criteria.
+description: Thirty-seven structured journeys test honest cold-start, authority, disclosure, semantics, adversaries, lifecycle, privacy, and remedies with explicit failure criteria.
 tags:
   - trust
   - scenarios

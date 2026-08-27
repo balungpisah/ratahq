@@ -50,8 +50,8 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EVIDENCE: The five vision surfaces now say “Trust earned somewhere should help a person begin somewhere new,” define the trust cold-start, distinguish global substrate from universal meaning, and place the job-market passport at the edge.
 
 - [x] G10: The model separates the durable trust ledger, derived typed trust graph, Common standing, recipient-relative trust, evidence sufficiency, and bounded substantive assessment without treating trust as stored human worth.
-  CHECK: rg -n 'Trust ledger|Typed trust graph|Network standing|Recipient-relative trust|Evidence sufficiency' knowledge/trust/*.md
-  EXPECT: All five canonical concepts are defined in the trust spine.
+  CHECK: rg -n 'Trust ledger|Typed trust graph|Network standing|Recipient-relative trust|Evidence sufficiency|Bounded substantive assessment' knowledge/trust/*.md
+  EXPECT: The ledger and graph layers plus all four output concepts are defined in the trust spine.
   EVIDENCE: The six-layer model and four outputs remain separate. Common is subject-presented orientation; material/high recipient derivation now requires runtime removal plus precommitted Common-blind design-selection lineage. Runtime cleanup cannot erase Common-informed selection, while coincidental equality may pass only with independent lineage. Sufficiency and assessment remain orthogonal, and ratings present one output only.
 
 - [x] G11: Global Markov computation is a documented hypothesis with explicit seeds, typed transitions, contextual filtering, restart/attenuation, versioning, attack limits, and no selected production formula.
@@ -94,10 +94,10 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /INDEX COVERAGE: complete/, /OKF 0.2 VALID/, /OKF_LINTER_TESTS_OK/, /REBASE COVERAGE: complete/, /SCENARIOS: 37\/37 present/, /TEXTUAL OUTCOME ANCHORS: 14\/14 present/, /SEMANTIC REVIEW: human immutable review required/, /REBASE_CHECK_TESTS_OK/, and /NO_PLACEHOLDERS/
   EVIDENCE: The full command reports index coverage complete, `OKF 0.2 VALID`, linter tests passing, rebase 36/36 with zero core leaks, 37/37 scenarios, 14/14 textual anchors with the human-review disclaimer, `REBASE_CHECK_TESTS_OK`, and no placeholders.
 
-- [ ] G19: A fresh independent review of the repaired baseline reports no blockers, and every remaining major is explicitly bounded outside the conceptual-architecture entry contract.
+- [x] G19: A fresh independent review of the repaired baseline reports no blockers, and every remaining major is explicitly bounded outside the conceptual-architecture entry contract.
   CHECK: python3 scripts/check_final_review.py review-evidence.json
   EXPECT: /FINAL REVIEW ARTIFACT: verified/ and /REVIEW BLOCKERS: 0/
-  EVIDENCE: pending
+  EVIDENCE: The independent review of exact clean commit `afed716db2b84404a466b4a267a382c92a981140` reports `Ready with bounded nonblocking architecture/research gates`, zero blockers, zero majors, two minors, and two notes. Its 456-line repository copy has SHA-256 `482da8c230273595c7373407002f754239bca020f84bdb972564f5138fa30eca`; `check_final_review.py` verifies the immutable baseline, tracked artifact, hash, verdict, and blocker count. MIN-1 and MIN-2 are repaired as reviewed metadata/gate-record corrections; N-1 and N-2 remain explicit boundaries.
 
 ## Cold-review rectification
 
@@ -136,12 +136,12 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /STATUS AXES: present/
   EVIDENCE: `STATUS AXES: present` and `COVERAGE VOCABULARY: present`; every concept has valid independent axes and none uses `mechanism_maturity: architecture_ready`.
 
-- [ ] G27: Current gates execute transitively, historical gates are labeled historical, and structural checks make no semantic-completeness claim.
+- [x] G27: Current gates execute transitively, historical gates are labeled historical, and structural checks make no semantic-completeness claim.
   CHECK: bash scripts/test_all_gates.sh
   EXPECT: /ALL_CURRENT_GATES_OK/
-  EVIDENCE: pending
+  EVIDENCE: `test_all_gates.sh` reports `ALL_CURRENT_GATES_OK` after independently replaying OKF/index validation, linter fixtures, rebase and scenario checks, all review dispositions, current leaf gates, mutation tests, final-review artifact verification, wiring, placeholder, and diff-hygiene checks. Textual tools continue to disclaim semantic completeness.
 
 - [x] G28: The repaired bundle is structurally conformant, fully indexed, placeholder-free, regression-tested, and cleanly separates knowledge foundation from conceptual architecture.
   CHECK: python3 scripts/okf_lint.py knowledge --check-index-coverage && bash scripts/test_okf_lint.sh && python3 scripts/check_rebase.py knowledge && python3 scripts/check_scenarios.py knowledge/trust/stress-scenarios.md && python3 scripts/check_review_rectification.py knowledge --check all && bash scripts/test_rebase_checks.sh
   EXPECT: /OKF 0\.2 VALID/, /REVIEW RECTIFICATION SHAPES: present/, and /REBASE_CHECK_TESTS_OK/
-  EVIDENCE: Combined checks pass: OKF/index, linter fixtures, rebase 36/36, scenarios 37/37, textual anchors 14/14 with mandatory human review, all 27+8+3+8+4 dispositions, five preserved reports, expanded additive/replacement mutants, wiring, placeholders, and diff hygiene. No card claims architecture readiness; G19 still requires a new independent immutable review.
+  EVIDENCE: Combined checks pass: OKF/index, linter fixtures, rebase 36/36, scenarios 37/37, textual anchors 14/14 with mandatory human review, all 27+8+3+8+4 rejection dispositions, six preserved reports, expanded additive/replacement mutants, wiring, placeholders, and diff hygiene. The separate final entry decision records the passing G19 review and keeps conceptual readiness distinct from empirical or operational validation.
