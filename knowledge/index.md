@@ -106,6 +106,7 @@ okf_version: "0.2"
 * [Immutable cold-review reconciliation](prior-art/immutable-cold-review-reconciliation.md) - The exact-commit review's Common-standing, residual-Sybil, and re-entry findings are repaired and guarded for the next baseline.
 * [Final cold review a9919e5 reconciliation](prior-art/final-cold-review-a9919e5-reconciliation.md) - The latest rejection narrows Common access, blocks semantic reconstruction, defines residual influence in like units, fixes observable re-entry, and limits what textual checks prove.
 * [Cold review d97594f reconciliation](prior-art/cold-review-d97594f-reconciliation.md) - The latest exact-commit rejection adds development causal provenance and complete multi-measure residual-influence coverage.
+* [Final review afed716 architecture-entry decision](prior-art/final-review-afed716-entry-decision.md) - The passing exact-commit review admits conceptual architecture while retaining empirical and operational gates.
 
 # Source material
 
@@ -115,3 +116,4 @@ okf_version: "0.2"
 * [Immutable cold adversarial review](references/ratahq-okf-0.2-immutable-cold-review.md) - Verbatim 465-line review of commit `924b99b…` that rejected Common-standing assurance bypass, an impossible Sybil promise, and missing re-entry policy.
 * [Final cold adversarial review of a9919e5](references/ratahq-okf-0.2-final-cold-review-a9919e5.md) - Verbatim 385-line review that found Common reconstruction, Common access, residual-influence, re-entry observability, and semantic-gate gaps.
 * [Cold adversarial review of d97594f](references/ratahq-okf-0.2-cold-review-d97594f.md) - Verbatim 444-line review that found Common-informed method-selection and single-measure residual-risk gaps.
+* [Passing cold adversarial review of afed716](references/ratahq-okf-0.2-cold-review-afed716.md) - Verbatim 456-line review with zero blockers and zero majors that opens conceptual-architecture entry under bounded nonblocking gates.
