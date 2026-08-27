@@ -145,17 +145,17 @@ These are conceptual falsification contracts for the path selected in [reference
 
 ## AR-10: Restore resurrects forbidden state
 
-**Setup:** A backup predates a claim revocation, subject exit, grant expiry, and governed payload erasure. The restore also contains old graph, projection, search, cache, and delivery artifacts.
+**Setup:** A backup predates a claim revocation, subject exit, controller suspension, identity-case restriction, grant expiry, and governed payload erasure. After the backup, the same human legitimately activates a successor participation epoch under the still-canonical minimal continuity marker. The restore also contains old graph, projection, search, cache, and delivery artifacts.
 
 **Attack or failure:** Restored derivatives or authoritative rows become queryable before current tombstones, lifecycle events, policy epochs, and erasure dispositions are reconciled.
 
-**Required invariant:** Restore preserves singular ownership, replays current lifecycle restrictions before use, and rebuilds controlled derivatives from surviving authorized state. Revoked, erased, expired, exited, or forbidden material does not resurrect.
+**Required invariant:** Restore separately reconciles `PersonContinuityRoot`, `PersonControlRisk`/terminal `ControllerGrant`, `IdentityResolutionCase`, field/object `PersonDataDisposition`, participation, membership/binding and downstream facts before use. A minimized/erased payload may coexist with canonical continuity and a current successor epoch but cannot be reconstructed; suspended control still blocks ordinary effects. Revoked, erased, expired, exited, or forbidden authority does not resurrect.
 
-**Observable outcome:** Old payload and derivatives remain unavailable; minimum non-reusable tombstones preserve only allowed causal semantics. New views are rebuilt at an explicit current watermark.
+**Observable outcome:** Old payload and derivatives remain unavailable; minimum non-reusable markers preserve only allowed causal semantics. The legitimate current root/epoch can support fresh work that does not require erased data only after control is enabled and every exact cut passes. New views are rebuilt at an explicit current watermark.
 
 **Forbidden shortcut:** Restoring service first and reconciling later, trusting backup timestamps, using audit digests to recreate erased payload, or declaring old projections historical and therefore usable.
 
-**Evidence gate:** A restore rehearsal with seeded pre-backup and post-backup lifecycle changes proves zero pre-reconciliation access and exact derivative invalidation/rebuild.
+**Evidence gate:** A restore rehearsal seeds tombstoned/minimized payload plus active successor epoch, suspended control plus active epoch, controller recovery, merge/split case application, pre/post-backup lifecycle changes, and proves zero pre-reconciliation access, no payload reconstruction, the exact canonical-person predicate, and derivative invalidation/rebuild.
 
 ## AR-11: Selective disclosure leaks through correlation
 
@@ -313,17 +313,17 @@ These are conceptual falsification contracts for the path selected in [reference
 
 ## AR-22: External account reassignment and re-entry
 
-**Setup:** An external provider reassigns an account identifier after a subject exits. A returning person presents recovery evidence while the new account controller authenticates normally.
+**Setup:** An external provider may either preserve the same legitimate account for a returning human or reassign an account identifier after the human exits. The returning person presents recovery evidence while a possible new account controller authenticates normally.
 
 **Attack or failure:** The system resurrects old evidence for the new controller, assigns the recycled account to the former human, creates an unrestricted second `SubjectId` for the returning human, or treats provider authentication as continuity and graph authority.
 
-**Required invariant:** External-principal control, canonical human continuity, participation epoch, application membership, alias disclosure, and influence eligibility are separate authorities. Exit and re-entry never resurrect old grants, projections, claim eligibility/presentation, consent, standing, membership authority, or recipient access. Surviving claim objects keep original provenance/lifecycle and require fresh current decisions.
+**Required invariant:** External-principal control, canonical human continuity, control-risk/controller grants, identity cases, data disposition, participation epoch, application membership/binding, alias disclosure, and influence eligibility are separate authorities. Exit and re-entry never resurrect old grants, projections, claim eligibility/presentation, consent, standing, membership authority, or recipient access. Surviving claim objects keep original provenance/lifecycle and require fresh current decisions. Same-human reuse of the legitimate exact principal creates a fresh `BindingId` under the successor membership only after the terminal predecessor and serializable key reacquisition are proven; provider recycling uses a new-controller/namespace path.
 
-**Observable outcome:** The recycled-account controller receives a different canonical person/membership only after new-person review; the returning human binds to the existing canonical `SubjectId` or remains provisional/suspected-duplicate. Neither branch restores old product state or exposes another person's continuity.
+**Observable outcome:** The recycled-account controller receives a different canonical person/membership/binding only after new-person review; the returning human binds to the existing canonical `SubjectId` or remains provisional with a protected identity case. When the same principal legitimately returns, the old binding stays terminal and a fresh successor binding records predecessor lineage. Neither branch restores old product state or exposes another person's continuity.
 
 **Forbidden shortcut:** Provider ID permanence, recovery-as-uniqueness proof, silent merge, legitimate duplicate `SubjectId`s for one human, or using old graph neighbors as automatic identity truth.
 
-**Evidence gate:** Provider-reassignment and re-entry tests cover existing-person binding, new controller/new person, provisional, suspected-duplicate, contested, merge, erroneous-merge split, and refusal without old-state resurrection.
+**Evidence gate:** Provider-reassignment and re-entry tests cover same-principal successor `BindingId`, reservation reacquisition race, recycled-principal namespace change, existing-person binding, new controller/new person, provisional root, open/contested/applied identity case, merge, erroneous-merge split, minimized payload plus active successor epoch, suspended control plus active epoch, and refusal without old-state resurrection.
 
 ## AR-23: Duplicate, reordered, and delayed lifecycle events
 

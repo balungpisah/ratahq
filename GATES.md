@@ -360,12 +360,12 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G68: Every current normative card agrees that one canonical `SubjectId` denotes one actual human, while uncertainty and duplicates are explicit states rather than alternate identity contexts.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check identity
   EXPECT: /HUMAN IDENTITY MODEL: complete/
-  EVIDENCE: The identity checker, old-doctrine repository scan and destructive mutations pass across vision, architecture, passport, trust, evidence, rating, governance and operations; historical text is explicitly marked superseded.
+  EVIDENCE: The identity checker, old-doctrine repository scan and destructive mutations pass across vision, architecture, passport, trust, evidence, rating, governance and operations. Identity singularly owns orthogonal continuity-root, control-risk/controller-grant, identity-case and field/object data-disposition facts with complete lifecycles and one exact current-effect predicate; historical persona and overloaded person-state text is explicitly superseded.
 
 - [x] G69: OAuth and direct signup bind many application principals to one human through an explicit owned membership lifecycle without treating authentication as proof of uniqueness, truth or authorization.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
   EXPECT: /APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers/
-  EVIDENCE: Identity now singularly owns both the one-current `ParticipationEpoch` aggregate and the complete eight-state membership/binding lifecycle across the reviewed inventory. Create/reactivate, terminal successor/non-reuse, atomic first-membership activation, epoch fencing, person-tombstone/restore interaction, application/provider/merge/split/exit cases and surviving person-attached claim continuity are explicit; structural checks and the 94-mutation suite pass without claiming perfect human uniqueness.
+  EVIDENCE: Identity now singularly owns the canonical-person facts, one-current `ParticipationEpoch`, complete membership lifecycle, and immutable binding identities/lineage across the reviewed inventory. Create/reactivate, terminal successor/non-reuse, atomic first-membership activation, provisional proposed-epoch binding, same-principal fresh successor binding, payload-erasure/restore interaction, provider recycling, merge/split/exit and surviving person-attached claim continuity are explicit; structural checks and the 116-mutation suite pass without claiming perfect human uniqueness.
 
 - [x] G70: One authoritative operation model and disjoint complete human/workload OAuth lifecycles replace rival status vocabularies and unowned grant/token state.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check operation-oauth
@@ -380,7 +380,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G72: Every exact rejected review is preserved and every actionable finding plus retained note has an explicit disposition backed by current cards and cross-card tests.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check review
   EXPECT: /REJECTED INTEGRATION REVIEWS: exact artifacts reconciled/
-  EVIDENCE: The exact 329-line, 682-line, 708-line and 395-line rejected reviews are commit/SHA-bound and reconciled row-by-row, including all retained notes. The fourth reconciliation covers the participation-epoch aggregate, exact human-OAuth origin, protected claim provenance, sole public membership handle, surviving-claim wording and readiness phase. The all-category checker passes and the destructive suite reports 94 mutations; independent semantic closure remains G73/N6.
+  EVIDENCE: The exact 329-line, 682-line, 708-line, 395-line and 306-line rejected reviews are commit/SHA-bound and reconciled row-by-row, including all retained notes. The fifth reconciliation covers orthogonal canonical-person facts/current-effect predicate, unbound PAR qualification, provisional epoch binding and fresh same-principal binding lineage. The all-category checker passes and the destructive suite reports 116 mutations; independent semantic closure remains G73/N6.
 
 - [ ] G73: All leaf gates, negative mutations, OKF/index checks and historical suites pass, then a fresh independent exact-commit review reports no blocker or unresolved major.
   CHECK: bash scripts/test_integration_protocol_repair.sh && python3 scripts/check_integration_protocol_repair_review.py integration-protocol-repair-review-evidence.json

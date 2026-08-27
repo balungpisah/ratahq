@@ -32,7 +32,7 @@ Every aggregate records:
 
 A `SubjectId` may have many historical epochs but at most one **epoch-reserving** aggregate in `proposed`, `under-review`, `contested`, `active`, or `exiting`. `refused`, `exited`, `superseded`, and `tombstoned` are terminal and do not reserve the current slot. At most one epoch is `active`. Creating or activating another epoch while a reserving epoch exists conflicts safely; concurrent applications cannot create separate current epochs.
 
-Every `ApplicationMembership` belongs to exactly one `ParticipationEpochId`. Every current human authentication session, OAuth transaction/decision/grant/code/token/refresh family, ordinary human-authorized subscription, eligibility snapshot, derivation, projection, disclosure package, and person-level output records that exact epoch plus the invalidation coordinates required by its owner. A historical claim may predate or outlive an epoch, but any current use records the epoch that authorized that use.
+Every `ApplicationMembership` belongs to exactly one `ParticipationEpochId`; a provisional first membership may bind the one reserving proposal/review epoch, while an effect-authorizing membership requires that exact epoch active. Every current human authentication session, selected human OAuth transaction and its decision/grant/code/token/refresh-family descendants, ordinary human-authorized subscription, eligibility snapshot, derivation, projection, disclosure package, and person-level output records that exact epoch plus the invalidation coordinates required by its owner. A human-delegation PAR is explicitly human/epoch-unbound until the one compare-and-set human-selection transition; from selection onward the transaction and every descendant carry the same immutable `HumanAuthorityOrigin`. A historical claim may predate or outlive an epoch, but any current use records the epoch that authorized that use.
 
 ## Complete lifecycle
 
@@ -51,11 +51,11 @@ There is no transition from a terminal state. A return after `exited` creates a 
 
 `proposed` records the subject's deliberate request and intended relations but authorizes no product effect. `under-review` means the complete required decision set is being assembled. `contested` freezes activation while continuity, authority, whitewashing-policy application, conflict, or appeal is unresolved. `active` is the only state that may support a newly permitted person-level effect. `exiting` immediately fences new effects while closure and notices complete. `exited` proves the epoch is terminal; it is not a distrust or claim-truth judgment.
 
-## Canonical-person state is not participation state
+## Canonical-person facts are not participation state
 
-Identity maintains the `SubjectId` continuity root and its duplicate/merge/split/control/erasure facts independently from participation. The root's minimized or tombstoned payload is not reactivated by return. When law and policy require prior personal payload to remain erased, a successor epoch references only the minimum protected continuity/non-reassignment fact needed to avoid a second canonical human; it cannot reconstruct erased identity, claim, credential, alias, or linkage content.
+Identity maintains the orthogonal [canonical-person continuity, control-risk, identity-case, and data-disposition facts](canonical-person-continuity-control-and-data-disposition.md) independently from participation. A root remains canonical through exit and return; its minimized or erased payload is not reactivated. When law and policy require prior personal payload to remain erased, a successor epoch references only the minimum protected continuity/non-reassignment fact needed to avoid a second canonical human; it cannot reconstruct erased identity, claim, credential, alias, or linkage content.
 
-The former person-state shorthand `active`, `restricted`, `suspended`, `exiting`, or `tombstoned` is interpreted only as the current canonical-person control/risk and data-disposition facet, never as the participation-period state machine. A successor epoch may become active under a retained minimal continuity root without reversing the predecessor epoch, a person-payload tombstone, or any erased field. Every protected effect therefore checks both the canonical-person control/risk/invalidation fact and the exact current participation epoch; neither substitutes for the other.
+There is no combined person-status enum. `PersonContinuityRoot`, `PersonControlRisk`, `ControllerGrant`, `IdentityResolutionCase`, and field/object `PersonDataDisposition` each have their own complete lifecycle and invalidation coordinate. A successor epoch may become active under a retained minimal continuity marker without reversing the predecessor epoch or any minimized/erased field. Every protected effect applies the canonical-person current-effect predicate and the exact current participation epoch; neither substitutes for the other.
 
 ## Proposal, review, and atomic activation
 
@@ -69,7 +69,7 @@ Retry uses the same command identity and manifest digest. A crash or ambiguous r
 
 Before every protected human effect, the owning module verifies:
 
-1. the exact `SubjectId` continuity/control/risk and person invalidation epoch;
+1. the exact canonical `PersonContinuityRoot`, `PersonControlRisk`/required `ControllerGrant`, applicable `IdentityResolutionCase` interim decision, permitted `PersonDataDisposition`, and their revisions/person invalidation epoch;
 2. the exact `ParticipationEpochId` is the sole active epoch and its recorded revision/invalidation position is current;
 3. the exact originating `MembershipId`, `membership_epoch`, and `binding_epoch` where the effect is application-membership mediated;
 4. the effect owner's grant, policy, root, incident, purpose, recipient, source, lifecycle, and data dependencies; and
@@ -87,7 +87,7 @@ Changing an active epoch to `exiting` immediately denies newly permitted effects
 
 ## Restore, failover, and cache behavior
 
-Restore first reconciles the highest canonical-person invalidation epoch; every `ParticipationEpochId`, ordinal, revision, state, terminal tombstone, and successor link; and all bound membership and downstream invalidation positions. A restored older `active` state loses to any later `exiting`, `exited`, `superseded`, or tombstoned fact. If more than one reserving/current epoch appears, required decisions are missing, first-membership atomicity is uncertain, or the dependency fence is incomplete, all affected person-level effects remain `unavailable` until authoritative repair.
+Restore first reconciles the canonical-person root/control/grant/case/data facts and their highest invalidation coordinates; every `ParticipationEpochId`, ordinal, revision, state, terminal tombstone, and successor link; and all bound membership and downstream invalidation positions. A restored older active epoch loses to any later `exiting`, `exited`, `superseded`, or epoch-tombstoned fact; an older enabled-control or retained-data value loses to the canonical-person contract's later restriction, revocation, minimization, or erasure. If more than one reserving/current epoch appears, required decisions are missing, first-membership atomicity is uncertain, or the dependency fence is incomplete, all affected person-level effects remain `unavailable` until authoritative repair.
 
 Caches and replicas never choose the current epoch by greatest local timestamp or by finding any active membership. They use the exact owner revision and invalidation watermark within a bounded freshness contract. Failover cannot allocate a new ordinal or activate an epoch until the one-current reservation is proven at the authoritative seam.
 
