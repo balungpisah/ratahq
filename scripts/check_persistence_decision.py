@@ -170,12 +170,12 @@ def check_boundary(bundle: Path, errors: list[str]) -> None:
     require(policy, POLICY, {
         "selects PostgreSQL as the initial authoritative database": "integrated persistence choice",
         "rejects full event sourcing and premature distributed storage": "integrated alternative disposition",
-        "neither decision authorizes implementation": "planning-only policy",
+        "These decisions do not authorize implementation": "planning-only policy",
     }, errors)
     require(language, LANGUAGE, {
         "later [authoritative persistence and transaction decision]": "forward decision link",
         "selects PostgreSQL without changing the language decision": "noncontradictory stage update",
-        "Runtime, web framework, external broker": "remaining unselected stack",
+        "External broker, policy engine, identity provider": "remaining unselected stack",
     }, errors)
 
 
