@@ -27,7 +27,7 @@ Scope: Reconcile all repair leaves, preserve earlier suites and require a fresh 
   EXPECT: empty output
   EVIDENCE: `git diff --check` is empty and the aggregate non-reference marker scan finds no TODO/TBD/FIXME/placeholder/coming-soon/fill-this marker. Current cards and reconciliation retain the explicit conceptual-only, no-implementation/no-production-readiness boundary.
 
-- [ ] N6: A fresh independent review of an exact clean repair commit reports zero Blockers and zero unresolved Majors, with its temporary Markdown preserved and cryptographically bound.
+- [x] N6: A fresh independent review of an exact clean repair commit reports zero Blockers and zero unresolved Majors, with its temporary Markdown preserved and cryptographically bound.
   CHECK: python3 scripts/check_integration_protocol_repair_review.py integration-protocol-repair-review-evidence.json
   EXPECT: /INTEGRATION PROTOCOL REPAIR REVIEW: verified/
-  EVIDENCE: Pending.
+  EVIDENCE: The independent review of exact clean commit `e79bd4da65a3dfb950bf1e779e2a253b11296cae` reports `Ready with bounded nonblocking corrections`, 0 Blockers, 0 Majors, 2 Minors and 5 Notes. Its temporary artifact is preserved verbatim as a tracked 448-line file with SHA-256 `384c616d696e0ae74e5529089d6fbb79285b996e39ead9c89d6febff904e7762`; both Minors and all Notes are reconciled, the bounded corrections are committed at `cfb0448de7479bd85c80b475b5ab82085a65d846`, and the immutable evidence checker verifies commit ancestry, bytes, counts, verdict and rows.

@@ -1,0 +1,25 @@
+{
+  "reviewed_commit": "e79bd4da65a3dfb950bf1e779e2a253b11296cae",
+  "correction_commit": "cfb0448de7479bd85c80b475b5ab82085a65d846",
+  "report_path": "knowledge/references/ratahq-okf-0.2-cold-adversarial-review-e79bd4d.md",
+  "report_sha256": "384c616d696e0ae74e5529089d6fbb79285b996e39ead9c89d6febff904e7762",
+  "report_line_count": 448,
+  "reconciliation_path": "knowledge/prior-art/cold-review-e79bd4d-reconciliation.md",
+  "verdict": "Ready with bounded nonblocking corrections",
+  "blockers": 0,
+  "majors": 0,
+  "minors": 2,
+  "notes": 5,
+  "unresolved_majors": [],
+  "finding_ids": [
+    "E79-m1",
+    "E79-m2",
+    "E79-N1",
+    "E79-N2",
+    "E79-N3",
+    "E79-N4",
+    "E79-N5"
+  ],
+  "reviewed_at": "2026-08-28",
+  "reviewer": "independent cold-review agent /root/cold_review_e79bd4d"
+}

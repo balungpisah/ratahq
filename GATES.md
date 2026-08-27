@@ -350,10 +350,10 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /INTEGRATION ECOSYSTEM: dispositioned/
   EVIDENCE: Serde, JSON Schema, Utoipa/Schemars, Rust codegen, CloudEvents, AsyncAPI, HTTP problems, signatures/digests, JCS, OAuth and Axum are classified. No authorization-server framework, event generator, GraphQL or gRPC public stack is admitted.
 
-- [x] G67: The repaired integration selection is indexed, linked, mutation-tested, structurally consistent across declared consumers, placeholder-free and preserves all prior suites without authorizing implementation, deployment or production readiness; independent review remains the semantic gate.
+- [x] G67: The repaired integration selection is indexed, linked, mutation-tested, structurally consistent across declared consumers, placeholder-free and preserves all prior suites without authorizing implementation, deployment or production readiness; independent exact-commit review supplies the separate semantic gate.
   CHECK: bash scripts/test_technology_selection.sh
   EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
-  EVIDENCE: The declared-consumer checker and 45 mutations pass. Rebase, production-documentation, reference-architecture and technology-selection suites all pass; OKF/index and diff hygiene pass. Semantic closure and implementation/deployment/production authorization remain open.
+  EVIDENCE: The declared-consumer checker and expanded 118-mutation suite pass. Rebase, production-documentation, reference-architecture and technology-selection suites all pass; OKF/index and diff hygiene pass. The independent exact-commit review supplies conceptual semantic closure while implementation, deployment and production authorization remain open.
 
 ## Human identity and integration-protocol semantic repair
 
@@ -380,9 +380,9 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G72: Every exact rejected review is preserved and every actionable finding plus retained note has an explicit disposition backed by current cards and cross-card tests.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check review
   EXPECT: /REJECTED INTEGRATION REVIEWS: exact artifacts reconciled/
-  EVIDENCE: The exact 329-line, 682-line, 708-line, 395-line and 306-line rejected reviews are commit/SHA-bound and reconciled row-by-row, including all retained notes. The exact 448-line passing review of `e79bd4d…` is also SHA-bound and reconciled across two repaired Minors and five retained Notes. The all-category checker passes and the destructive suite reports 118 mutations; immutable passing-evidence closure remains G73/N6.
+  EVIDENCE: The exact 329-line, 682-line, 708-line, 395-line and 306-line rejected reviews are commit/SHA-bound and reconciled row-by-row, including all retained notes. The exact 448-line passing review of `e79bd4d…` is also SHA-bound and reconciled across two repaired Minors and five retained Notes. The all-category checker passes and the destructive suite reports 118 mutations; immutable passing evidence is verified by G73/N6.
 
-- [ ] G73: All leaf gates, negative mutations, OKF/index checks and historical suites pass, then a fresh independent exact-commit review reports no blocker or unresolved major.
+- [x] G73: All leaf gates, negative mutations, OKF/index checks and historical suites pass, then a fresh independent exact-commit review reports no blocker or unresolved major.
   CHECK: bash scripts/test_integration_protocol_repair.sh && python3 scripts/check_integration_protocol_repair_review.py integration-protocol-repair-review-evidence.json
   EXPECT: /ALL_INTEGRATION_PROTOCOL_REPAIR_GATES_OK/ and /INTEGRATION PROTOCOL REPAIR REVIEW: verified/
-  EVIDENCE: Pending integrated validation and fresh immutable review.
+  EVIDENCE: Exact commit `e79bd4da65a3dfb950bf1e779e2a253b11296cae` received the verdict `Ready with bounded nonblocking corrections` with 0 Blockers and 0 Majors. The exact 448-line report and SHA-256 are immutable evidence; corrections at `cfb0448de7479bd85c80b475b5ab82085a65d846` address both Minors without changing authoritative semantics. The evidence checker, 118 mutations, all repair leaves, all historical suites, OKF/index validation and diff hygiene pass. This closes conceptual semantic review only; implementation and production remain unauthorized.
