@@ -327,3 +327,30 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: bash scripts/test_technology_selection.sh
   EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
   EVIDENCE: The aggregate replays authentication/crypto plus prior runtime, persistence and language mutations; OKF/index and reference-architecture suites; four technology leaf ledgers; placeholder scan and diff hygiene. Public providers/authorization-server role, KMS/HSM/CA, ingress/termination, exact at-rest algorithms, dependency admission, implementation, deployment and production readiness remain open.
+
+## Multi-application integration protocol selection
+
+- [x] G63: A reproducible Greenfield packet accounts for 38 unique arXiv records and six isolated full-text reads across executable API contracts, deprecation, GraphQL cost and delivery/consistency semantics.
+  CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check research
+  EXPECT: /INTEGRATION PROTOCOL RESEARCH: complete/
+  EVIDENCE: Three fixed no-widen screens preserve two zero-result lanes and one two-record event lane; one bounded broadening per lane yields 38 exact IDs, 6 finalists, 10 supporting/trap records and 22 exclusions. Six one-paper reader turns preserve paper-specific evidence and limitations.
+
+- [x] G64: The public HTTP/schema profile and exact many-application shell are selected with a narrow OAuth authorization-server role that delegates RataHQ API authority without becoming global identity or ambient tenant authority.
+  CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check decision
+  EXPECT: /PUBLIC CONTRACT: OpenAPI 3.1.2 REST JSON/ and /DELEGATION: narrow OAuth AS with PAR RAR PKCE/
+  EVIDENCE: OpenAPI 3.1.2/JSON Schema 2020-12 is canonical over derives; exact application/tenant/installation/environment/client resolution and opaque scoped handles prevent cross-app joins; code + PKCE, mandatory PAR/RAR and resource binding preserve server-side current grants while general OIDC-provider behavior is prohibited.
+
+- [x] G65: Commands, queries, errors, events, webhook integrity, reconciliation, versioning, deprecation and SDKs have exact failure and authority boundaries.
+  CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check decision
+  EXPECT: /COMMANDS: durable idempotent operation receipts/ and /EVENTS: signed at-least-once CloudEvents with catch-up/ and /EVOLUTION: explicit major and deprecation lifecycle/
+  EVIDENCE: Semantic fingerprints and durable receipts resolve unknown commit; bounded queries and RFC 9457 preserve privacy; CloudEvents/AsyncAPI plus outbox, RFC 9530/RFC 9421, stable ID/revision, dead letter and catch-up reject exactly-once/global order; additive/breaking classifications and thin SDK limits are explicit.
+
+- [x] G66: Current Rust serialization, schema validation/generation, event, problem, signing and OAuth candidates have exact dated versions and evidence-limited dispositions.
+  CHECK: python3 scripts/check_integration_protocol_decision.py knowledge --check ecosystem
+  EXPECT: /INTEGRATION ECOSYSTEM: dispositioned/
+  EVIDENCE: Serde, JSON Schema, Utoipa/Schemars, Rust codegen, CloudEvents, AsyncAPI, HTTP problems, signatures/digests, JCS, OAuth and Axum are classified. No authorization-server framework, event generator, GraphQL or gRPC public stack is admitted.
+
+- [x] G67: The integration selection is indexed, linked, mutation-tested, noncontradictory with prior decisions, placeholder-free and preserves all prior suites without authorizing implementation, deployment or production readiness.
+  CHECK: bash scripts/test_technology_selection.sh
+  EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
+  EVIDENCE: The aggregate replays integration and all prior technology mutations; OKF/index and reference-architecture suites; five leaf ledgers; placeholder scan and diff hygiene. OAuth-AS implementation, SDK languages, limits/retention, ingress/issuer topology, broker, dependencies, implementation, deployment and production validation remain open.

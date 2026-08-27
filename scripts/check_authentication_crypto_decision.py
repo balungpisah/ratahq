@@ -187,7 +187,7 @@ def check_boundary(bundle: Path, errors: list[str]) -> None:
     }, errors)
     require(policy, POLICY, {
         "The fourth selects bounded OIDC and WebAuthn profiles": "integrated fourth selection",
-        "identity/KMS vendors, public authorization-server role": "unselected vendor/role",
+        "identity/KMS vendors, authorization-server product": "unselected vendor/implementation",
         "These decisions do not authorize implementation": "planning boundary",
     }, errors)
 
