@@ -103,9 +103,9 @@ def check_decision(bundle: Path, errors: list[str]) -> None:
         "application/tenant/environment coordinates": "application record coordinates",
         "Canonical person, source, constitutional, root/genesis and continuing control-obligation records retain their own authority shape": "non-application authority exception",
         "one internal RataHQ `SubjectId` denotes one actual human": "human referent",
-        "many explicit application memberships": "many application memberships",
+        "many explicit participation epochs and application memberships": "many application memberships",
         "rejected independent `InstallationId` model": "installation rejection",
-        "application-scoped subject handles": "handle isolation",
+        "applications receive only the current relation's `ApplicationMembershipHandle`": "handle isolation",
         "narrow OAuth 2.0 authorization server and resource server for RataHQ APIs": "narrow AS role",
         "does not operate a general identity provider or OpenID Provider": "OIDC-provider prohibition",
         "Authorization Code with PKCE `S256`": "code/PKCE",
@@ -165,7 +165,7 @@ def check_boundary(bundle: Path, errors: list[str]) -> None:
     auth = read(bundle, AUTH, errors)
     policy = read(bundle, POLICY, errors)
     require(decision, DECISION, {
-        "application-scoped subject handle": "OAuth handle boundary",
+        "sole `ApplicationMembershipHandle`": "OAuth handle boundary",
         "Authentication, application-membership binding and OAuth authorization are separate ceremonies": "link/grant separation",
         "The canonical internal event ID is never disclosed": "event authority",
         "No canonical Subject ID": "identifier prohibition",

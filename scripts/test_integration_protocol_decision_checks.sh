@@ -37,7 +37,7 @@ expect_failure "tenant record shell weakened" \
   'An application-mediated durable record may omit the' \
   "architecture/multi-application-integration-protocol-decision.md"
 expect_failure "global identity leaked" \
-  'application-scoped subject handles' \
+  "applications receive only the current relation's \`ApplicationMembershipHandle\`" \
   'canonical global subject identifiers' \
   "architecture/multi-application-integration-protocol-decision.md"
 expect_failure "OAuth broadened to identity provider" \

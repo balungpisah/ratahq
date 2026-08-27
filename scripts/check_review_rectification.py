@@ -158,7 +158,7 @@ def check_lifecycle(bundle: Path, errors: list[str]) -> None:
         "discoverability", "public claim", "return requires a new epoch",
     ), errors)
     require(bundle, "trust/re-entry-after-exit.md", (
-        "new participation epoch", "existing-person return", "provisional apparent newcomer",
+        "one new `ParticipationEpochId`", "existing-person return", "provisional apparent newcomer",
         "suspected duplicate / contested", "incorrect merge repaired by split",
         "recovery is not graph authority", "no automatic standing carry-over",
         "create-or-bind review", "canonical `SubjectId`", "whitewashing", "notice", "remedy",

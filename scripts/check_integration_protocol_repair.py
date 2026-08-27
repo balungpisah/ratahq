@@ -18,6 +18,7 @@ from pathlib import Path
 
 
 IDENTITY = "architecture/identity-context-and-external-account-binding.md"
+PARTICIPATION = "architecture/participation-epoch-lifecycle.md"
 REGISTRY = "architecture/tenant-and-application-registry.md"
 DECISION = "architecture/multi-application-integration-protocol-decision.md"
 OPERATION = "architecture/operation-receipt-and-effect-lifecycle.md"
@@ -36,6 +37,17 @@ CONSISTENCY = "architecture/consistency-and-failure-model.md"
 SCENARIOS = "trust/architecture-stress-scenarios.md"
 REENTRY = "trust/re-entry-after-exit.md"
 VOCABULARY = "vision/vocabulary.md"
+STATUS_READINESS = "vision/status-and-readiness.md"
+CLAIM_AUTHORITY = "evidence/authority-and-claims.md"
+CLAIM_LIFECYCLE = "evidence/claim-lifecycle.md"
+RETENTION_EXIT = "passport/retention-erasure-and-exit.md"
+LIVING_PASSPORT = "passport/living-passport.md"
+DERIVATION = "architecture/derivation-view-and-rebuild.md"
+PROJECTION = "architecture/projection-and-selective-disclosure.md"
+CONTROL_BOOTSTRAP = "architecture/control-metadata-bootstrap-and-recovery.md"
+AUTHORIZATION = "architecture/authorization-and-policy-enforcement.md"
+INFO_FLOW = "architecture/information-flow-and-disclosure-enforcement.md"
+DECISION_RIGHTS = "governance/decision-rights.md"
 DATA_GOVERNANCE = "operations/data-governance-residency-and-lifecycle.md"
 RESEARCH = "prior-art/api-event-and-versioning-research.md"
 LEDGER = "references/integration-protocol-arxiv-search-ledger-2026-08-28.md"
@@ -61,6 +73,13 @@ RIR_REVIEW_COMMIT = "7f2351bbbef5028b0c7a2d5f62111573f28aa3e1"
 RIR_FINDINGS = ("RIR-M01", "RIR-M02", "RIR-M03", "RIR-M04", "RIR-m01", "RIR-m02", "RIR-m03")
 RIR_NOTES = ("RIR-N01", "RIR-N02", "RIR-N03", "RIR-N04", "RIR-N05")
 
+CR37_RECONCILIATION = "prior-art/cold-review-37b8017-reconciliation.md"
+CR37_REVIEW = "references/ratahq-okf-0.2-cold-adversarial-review-37b8017.md"
+CR37_REVIEW_SHA256 = "99c3ac2d66843efc1753ddf5891d522621b5438254ecb03012562bbe8a9fa81e"
+CR37_REVIEW_COMMIT = "37b8017f255be168674180892dc223b32c3ddf6d"
+CR37_FINDINGS = ("CR37-M1", "CR37-M2", "CR37-m1", "CR37-m2", "CR37-m3", "CR37-m4")
+CR37_NOTES = ("CR37-N1", "CR37-N2", "CR37-N3", "CR37-N4", "CR37-N5")
+
 
 # FIP-M04's declared reviewable inventory. A card that starts making one of
 # these normative claims must be added here in the same change.
@@ -71,11 +90,22 @@ NORMATIVE_CONSUMERS: dict[str, tuple[str, ...]] = {
     ),
     "oauth-principal-variants": (
         OAUTH, AUTH_CRYPTO, DECISION, CONTRACT, SYSTEM_MAP, MODULE_CATALOG,
-        AUTHORITATIVE_STATE,
+        AUTHORITATIVE_STATE, SESSION, CONSISTENCY,
     ),
     "membership-and-application-owner": (
         IDENTITY, SESSION, REGISTRY, DECISION, VOCABULARY,
-        AUTHORITATIVE_STATE, MODULE_CATALOG, AUTHORITY_PLANES, REENTRY,
+        AUTHORITATIVE_STATE, MODULE_CATALOG, AUTHORITY_PLANES, REENTRY, PARTICIPATION,
+        CONTRACT, SYSTEM_MAP, CONTROL_BOOTSTRAP, EVENT, AUTHORIZATION, INFO_FLOW,
+        CONSISTENCY, SCENARIOS,
+    ),
+    "participation-epoch": (
+        PARTICIPATION, IDENTITY, REENTRY, AUTHORITATIVE_STATE, AUTHORITY_PLANES,
+        MODULE_CATALOG, SYSTEM_MAP, CONSISTENCY, SESSION, OAUTH, DECISION,
+        CONTRACT, DERIVATION, PROJECTION, DECISION_RIGHTS,
+    ),
+    "claim-origin-and-survival": (
+        CLAIM_AUTHORITY, CLAIM_LIFECYCLE, RETENTION_EXIT, LIVING_PASSPORT,
+        IDENTITY, REENTRY, AUTHORITATIVE_STATE, DECISION, MODULE_CATALOG,
     ),
     "event-enrollment": (EVENT, EVOLUTION, CONTRACT, DECISION),
     "event-gap-and-cursor": (EVENT, EVOLUTION, CONTRACT, DECISION, PERSISTENCE),
@@ -197,7 +227,7 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "Applications never receive `MembershipId`": "internal membership nondisclosure",
         "`ApplicationMembershipHandle` scoped to that one `ApplicationId`": "public membership handle",
         "that application's one immutable owning `TenantId`": "membership owner immutability",
-        "tenant-change successor application requires an expressly rebound membership": "successor membership rule",
+        "changes for every post-terminal rejoin or successor application": "successor membership rule",
         "There is no normative `InstallationId` aggregate": "installation rejection",
         "## Normative ApplicationMembership lifecycle": "normative membership lifecycle",
         "Identity is the sole lifecycle owner": "singular lifecycle owner",
@@ -211,12 +241,13 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "Every accepted material transition advances `membership_epoch`": "membership epoch advance",
         "also advances `binding_epoch`": "binding epoch advance",
         "dependency manifest must exhaustively": "dependent-authority fencing",
-        "Restore reconciles the highest authoritative person/membership/binding/application epochs and all tombstones before serving": "restore reconciliation",
-        "cannot lower an epoch, turn a terminal state pair-reserving": "restore terminal non-resurrection",
+        "Restore reconciles the highest authoritative canonical-person invalidation epoch, every participation epoch/revision/state/tombstone": "restore reconciliation",
+        "cannot lower an epoch, select two reserving participation epochs, turn a terminal state current": "restore terminal non-resurrection",
     }, errors)
     require(texts[VOCABULARY], VOCABULARY, {
         "opaque internal `MembershipId`": "canonical membership vocabulary",
-        "`ApplicationMembershipHandle` exposed only when one application": "public handle vocabulary",
+        "sole application-visible human/member address": "singular public handle vocabulary",
+        "There is no separate `SubjectHandle`": "no competing subject handle",
     }, errors)
     require(registry, REGISTRY, {
         "exactly one immutable owning tenant for the full lifetime of its `ApplicationId`": "identifier-lifetime owner immutability",
@@ -235,17 +266,17 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "rejected independent `InstallationId` model": "integration installation rejection",
         "`MembershipId`": "integration internal membership name",
         "`ApplicationMembershipHandle`": "integration public membership handle",
-        "Identity—not Registry—is the singular owner of the `ApplicationMembership` aggregate": "decision singular membership owner",
+        "Identity—not Registry—is the singular owner of the one-current `ParticipationEpoch` aggregate, `ApplicationMembership` aggregate": "decision singular identity owner",
         "exact pair-reserving states are `provisional`, `active`, `restricted`, `suspended`, and `leaving`": "decision pair-reserving states",
         "Only `suspended` may reactivate": "decision reactivation boundary",
-        "A terminal ID/handle never becomes current": "decision terminal non-reuse",
-        "post-terminal rejoin creates a fresh successor membership and handle": "decision successor rule",
+        "A terminal epoch, membership ID, or handle never becomes current": "decision terminal non-reuse",
+        "post-terminal return creates a fresh epoch, successor membership and handle": "decision successor rule",
     }, errors)
     require(texts[AUTHORITY_PLANES], AUTHORITY_PLANES, {
         "registry owns tenant and application registration": "planes registry scope",
         "it owns no human `ApplicationMembership` or membership mutation": "planes Registry non-ownership",
-        "identity owns `SubjectId`, the `ApplicationMembership` aggregate keyed by `MembershipId`": "planes Identity ownership",
-        "every person, membership, and binding lifecycle transition": "planes lifecycle ownership",
+        "identity owns `SubjectId`, the `ParticipationEpoch` aggregate keyed by `ParticipationEpochId`": "planes Identity ownership",
+        "every person, participation, membership, and binding lifecycle transition": "planes lifecycle ownership",
     }, errors)
     require(texts[MODULE_CATALOG], MODULE_CATALOG, {
         "It owns no human `ApplicationMembership`": "catalog Registry non-ownership",
@@ -257,7 +288,7 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
     }, errors)
     require(texts[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
         "Identity is the only writer": "state singular membership writer",
-        "One pair-reserving `ApplicationMembership` binds one `SubjectId` to one `ApplicationId`": "state pair reservation",
+        "One pair-reserving `ApplicationMembership` binds one `SubjectId`, its exact `ParticipationEpochId`, and one `ApplicationId`": "state pair reservation",
         "Registry owns no human membership": "state Registry non-ownership",
         "terminated`, `superseded`, and `tombstoned` are terminal": "state terminal states",
         "A post-terminal rejoin creates a fresh successor": "state successor rule",
@@ -274,7 +305,7 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
     require(texts[REENTRY], REENTRY, {
         "always a new successor `ApplicationMembership` with a fresh `MembershipId` and `ApplicationMembershipHandle`": "re-entry successor identity",
         "it is never membership reactivation": "re-entry non-reactivation",
-        "Exit-terminal memberships never reactivate": "re-entry terminal non-resurrection",
+        "Exit-terminal epochs and memberships never reactivate": "re-entry terminal non-resurrection",
         "Membership **reactivation** is reserved for the reversible `suspended -> active|restricted` transition": "re-entry reactivation boundary",
         "Old identifiers remain protected historical coordinates": "re-entry predecessor fencing",
     }, errors)
@@ -331,6 +362,163 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "subjectid plurality and non-correlation",
         "restore verifies subjectid plurality",
     ), "superseded restore doctrine", errors)
+
+
+def check_participation_claims(bundle: Path, errors: list[str]) -> None:
+    epochs = inventory_texts(bundle, "participation-epoch", errors)
+    participation = epochs[PARTICIPATION]
+    require(participation, PARTICIPATION, {
+        "Identity is the sole storage and transition owner of the `ParticipationEpoch` aggregate": "singular epoch owner",
+        "immutable unpredictable `ParticipationEpochId`": "epoch identifier",
+        "monotonic `participation_epoch_revision` used by compare-and-set": "epoch revision",
+        "at most one **epoch-reserving** aggregate": "one reserving epoch",
+        "At most one epoch is `active`": "one active epoch",
+        "## Complete lifecycle": "closed lifecycle section",
+        "create -> proposed": "epoch creation transition",
+        "active -> exiting": "epoch exit transition",
+        "exiting -> exited": "terminal exit transition",
+        "There is no transition from a terminal state": "terminal non-reactivation",
+        "Canonical-person state is not participation state": "person/participation separation",
+        "The root's minimized or tombstoned payload is not reactivated by return": "person tombstone non-resurrection",
+        "Activation is one serializable Identity command over the current epoch slot": "atomic activation",
+        "first membership and its bindings become current in the same commit as activation or neither becomes current": "first-membership atomicity",
+        "Every current human authentication session, OAuth transaction/decision/grant/code/token/refresh family": "downstream epoch binding",
+        "Restore first reconciles the highest canonical-person invalidation epoch": "restore reconciliation",
+    }, errors)
+    require(epochs[IDENTITY], IDENTITY, {
+        "participation-epoch aggregate": "identity-owned epoch aggregate",
+        "one serializable current-epoch reservation per `SubjectId`": "identity epoch cardinality",
+        "Every membership records": "membership schema",
+        "exact `ParticipationEpochId` and participation invalidation position": "membership epoch binding",
+    }, errors)
+    require(epochs[REENTRY], REENTRY, {
+        "Identity-owned [participation epoch]": "re-entry aggregate link",
+        "sole writer of the `ParticipationEpoch` aggregate": "re-entry owner",
+        "one serializable Identity command establishes the epoch": "re-entry atomic activation",
+        "Every current membership and dependent artifact records the exact new `ParticipationEpochId`": "re-entry downstream binding",
+    }, errors)
+    require(epochs[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
+        "| Participation epoch | Identity resolution and binding": "authoritative aggregate row",
+        "at most one reserving/current epoch and at most one active epoch": "authoritative cardinality",
+        "Terminal epochs never reactivate": "authoritative terminal rule",
+    }, errors)
+    require(epochs[AUTHORITY_PLANES], AUTHORITY_PLANES, {
+        "`ParticipationEpoch` aggregate keyed by `ParticipationEpochId` with one current reservation per human": "planes epoch owner",
+    }, errors)
+    require(epochs[MODULE_CATALOG], MODULE_CATALOG, {
+        "complete `ParticipationEpoch` aggregate keyed by `ParticipationEpochId`": "catalog epoch ownership",
+        "one-current reservation": "catalog epoch cardinality",
+        "participation proposal/review/atomic activation and exit": "catalog epoch lifecycle",
+    }, errors)
+    require(epochs[SYSTEM_MAP], SYSTEM_MAP, {
+        "one-current `ParticipationEpoch` aggregates": "system-map epoch ownership",
+        "propose/review/activate/exit participation": "system-map epoch seam",
+    }, errors)
+    require(epochs[CONSISTENCY], CONSISTENCY, {
+        "exactly one reserving/current `ParticipationEpoch` per subject": "restore epoch cardinality",
+        "every terminal epoch and successor reconciled": "restore terminal lineage",
+    }, errors)
+    require(epochs[SESSION], SESSION, {
+        "internal `ParticipationEpochId` and `MembershipId`": "session epoch binding",
+        "protected person, participation, membership, and binding epochs": "session epoch cuts",
+    }, errors)
+    require(epochs[OAUTH], OAUTH, {
+        "`HumanAuthorityOrigin` is the immutable internal tuple": "OAuth origin tuple",
+        "ParticipationEpochId, participation_epoch_revision, participation_invalidation_position": "OAuth participation origin",
+        "MembershipId, membership_epoch, binding_epoch": "OAuth membership origin",
+    }, errors)
+    require(epochs[DECISION], DECISION, {
+        "one-current `ParticipationEpoch` aggregate": "decision epoch owner",
+        "Each membership records one exact active `ParticipationEpochId`": "decision membership epoch",
+    }, errors)
+    require(epochs[CONTRACT], CONTRACT, {
+        "exact internal `SubjectId`, active `ParticipationEpochId`, originating `MembershipId`": "API authority lineage",
+        "Every human-authorized subscription records the exact `ParticipationEpochId`": "subscription epoch lineage",
+    }, errors)
+    require(epochs[DERIVATION], DERIVATION, {
+        "exact active `ParticipationEpochId`/revision/invalidation position": "derivation epoch lineage",
+        "A successor epoch or membership never satisfies a predecessor phase": "derivation successor fencing",
+    }, errors)
+    require(epochs[PROJECTION], PROJECTION, {
+        "protected internal lineage to the exact active `ParticipationEpochId`": "projection epoch lineage",
+        "A successor participation epoch or membership never makes a predecessor package current": "projection successor fencing",
+    }, errors)
+    require(epochs[DECISION_RIGHTS], DECISION_RIGHTS, {
+        "Identity is the sole writer of the `ParticipationEpoch` aggregate": "decision-right storage owner",
+        "operational steward may request activation only after the immutable manifest": "activation role separation",
+    }, errors)
+    for relative, text in epochs.items():
+        forbid(text, relative, (
+            "multiple current participation epochs are allowed",
+            "a terminal participation epoch may reactivate",
+            "restore may reactivate an exited participation epoch",
+            "restore selects the newest timestamp as active",
+            "application owns the participation epoch",
+            "operational steward is the epoch state owner",
+        ), "participation-epoch authority contradiction", errors)
+
+    claims = inventory_texts(bundle, "claim-origin-and-survival", errors)
+    require(claims[CLAIM_AUTHORITY], CLAIM_AUTHORITY, {
+        "| Protected origin attribution |": "claim origin field",
+        "non-public origin `MembershipId`": "origin membership",
+        "relevant `binding_epoch` or separately named attribution epoch": "origin attribution epoch",
+        "genuinely membership-independent claim marks this field inapplicable": "alternative attribution basis",
+        "cannot authorize login, grant, presentation, derivation, disclosure, or successor-membership use": "origin non-authority",
+    }, errors)
+    canonical_survival = (
+        "A surviving claim object remains attached to the canonical `SubjectId` with original"
+    )
+    for relative in (CLAIM_LIFECYCLE, RETENTION_EXIT, LIVING_PASSPORT, AUTHORITATIVE_STATE):
+        require(claims[relative], relative, {canonical_survival: "surviving claim-object continuity"}, errors)
+    require(claims[IDENTITY], IDENTITY, {
+        "A skill, achievement, witnessed contribution, or other surviving claim remains attached": "identity claim continuity",
+        "successor membership inherits no access or presentation right": "successor non-authority",
+    }, errors)
+    require(claims[MODULE_CATALOG], MODULE_CATALOG, {
+        "conditionally required protected origin-membership/attribution coordinates": "ledger origin schema",
+        "terminal membership plus successor without provenance rebinding": "ledger successor test",
+    }, errors)
+    for relative, text in claims.items():
+        forbid(text, relative, (
+            "does not restore erased material, consent, standing, claims, recipients",
+            "without restoring old material, consent, standing, recipients, or claims",
+            "restore erased content, consent, linkage, recipients, claims",
+            "reactivate claims",
+            "membership authority automatically resume",
+        ), "claim-object/authority conflation", errors)
+
+    vocabulary = read(bundle, VOCABULARY, errors)
+    decision = read(bundle, DECISION, errors)
+    contract = read(bundle, CONTRACT, errors)
+    require(vocabulary, VOCABULARY, {
+        "sole application-visible human/member address": "single public handle",
+        "There is no separate `SubjectHandle`": "competing handle rejection",
+    }, errors)
+    require(decision, DECISION, {
+        "sole application-visible human/member address": "decision single handle",
+        "stable cross-membership handle": "decision stable-handle rejection",
+    }, errors)
+    require(contract, CONTRACT, {
+        "only human/member reference exposed to an application": "API single handle",
+        "stable cross-membership `SubjectHandle`": "API competing-handle rejection",
+    }, errors)
+    for path in active_markdown(bundle):
+        body = path.read_text(encoding="utf-8")
+        if re.search(r"^\|\s*`?SubjectHandle`?\s*\|", body, flags=re.MULTILINE):
+            errors.append(f"{path.relative_to(bundle)} defines forbidden competing SubjectHandle row")
+        if "is a stable cross-membership join key" in normalized(body):
+            errors.append(f"{path.relative_to(bundle)} makes the public handle stable across memberships")
+
+    status = read(bundle, STATUS_READINESS, errors)
+    require(status, STATUS_READINESS, {
+        "knowledge foundation, conceptual model, conceptual architecture, reference-architecture principles, and technology-selection decisions": "current phase inventory",
+        "All remain pre-implementation": "pre-implementation boundary",
+        "unresolved Blocker or Major": "semantic review blocker",
+    }, errors)
+    forbid(status, STATUS_READINESS, (
+        "This repository currently contains a **knowledge foundation** and **conceptual model**. Conceptual architecture is the next phase",
+        "implementation technology selection remains a later phase",
+    ), "stale readiness phase", errors)
 
 
 def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
@@ -434,7 +622,7 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "`WorkloadAuthorizationGrant` | Authority, policy, and grants | The subjectless variant": "workload grant owner row",
         "`ClientCredentialsTransaction` | Authority, policy, and grants": "client-credentials owner row",
         "`AccessTokenRecord`": "tagged access-token aggregate",
-        "`human-delegation(AuthorizationGrantId, SubjectId)`": "human token tag",
+        "`human-delegation(AuthorizationGrantId, HumanAuthorityOrigin)`": "human token origin tag",
         "`workload-authority(WorkloadAuthorizationGrantId, WorkloadPrincipalId)`": "workload token tag",
         "Authority, policy, and grants module** owns every authorization transaction": "OAuth aggregate owner",
         "Tenant and application registry owns client and workload-principal registration": "registry boundary",
@@ -458,6 +646,12 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "A transaction can produce at most one code over its whole retained lifetime": "lifetime one-code invariant",
         "A restored `completed` transaction remains completed": "restore completed invariant",
         "every consumed code slot remain unusable": "restore code-slot invariant",
+        "`HumanAuthorityOrigin` is the immutable internal tuple": "human origin tuple",
+        "At human selection, before rendering or consent": "origin binding cut",
+        "Every `ConsentDecision`, human `AuthorizationGrant`, `AuthorizationCode`, human `AccessTokenRecord`, and `RefreshTokenFamily` copies that same immutable origin tuple": "origin propagation",
+        "current membership must be the same recorded `MembershipId`": "same-origin membership cut",
+        "A successor `ParticipationEpochId` or `MembershipId` is a mismatch": "successor substitution refusal",
+        "restored artifact naming an exited/successor participation epoch": "restore origin fencing",
     }, errors)
     require(oauths[AUTH_CRYPTO], AUTH_CRYPTO, {
         "separate subjectless workload variant": "authentication workload variant",
@@ -467,6 +661,8 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "human OAuth authorization-server profile is consent-only": "authentication human consent-only",
         "terminates its parent `AuthorizationTransaction` as `completed`": "authentication successful completion",
         "terminal no-resurrection/no-second-code rules": "authentication no-second-code",
+        "transaction binds the exact internal `HumanAuthorityOrigin`": "authentication origin binding",
+        "every OAuth descendant carries that immutable origin": "authentication origin propagation",
     }, errors)
     require(oauths[DECISION], DECISION, {
         "non-human profile is Client Credentials for a registered confidential client acting only under a pre-existing subjectless workload mandate and grant": "decision workload variant",
@@ -478,13 +674,16 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "`ConsentDecision` is the only selected human authority source": "decision exact human authority source",
         "makes its parent transaction terminal `completed`": "decision successful completion",
         "one code slot is permanently consumed and restore cannot issue a second code": "decision no-second-code",
+        "transaction and every descendant bind the same immutable `HumanAuthorityOrigin`": "decision origin propagation",
+        "A successor epoch or membership never satisfies that origin": "decision successor refusal",
     }, errors)
     require(oauths[CONTRACT], CONTRACT, {
         "exactly one applicable principal variant": "request principal union",
         "subjectless workload principal/grant": "request workload variant",
         "Client authentication alone is never authorization": "client-auth non-authority",
-        "no fake/null `SubjectId` or membership": "contract no fake subject",
+        "no fake/null `SubjectId`, participation epoch or membership": "contract no fake subject",
         "disjoint principal variants cannot convert": "contract non-conversion",
+        "exact internal `SubjectId`, active `ParticipationEpochId`, originating `MembershipId`": "contract human lineage",
     }, errors)
     require(oauths[MODULE_CATALOG], MODULE_CATALOG, {
         "subjectless workload seam": "module workload seam",
@@ -495,18 +694,30 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "complete consent-only human OAuth-AS": "module human consent-only",
         "atomic successful `completed`/`redeemed` disposition": "module successful completion",
         "non-reusable one-code-slot history": "module no-second-code",
+        "one immutable `HumanAuthorityOrigin`": "module origin tuple",
+        "old-grant/new-membership substitution refusal": "module successor refusal",
     }, errors)
     require(oauths[SYSTEM_MAP], SYSTEM_MAP, {
         "subjectless workload principals": "system-map workload principal",
         "subjectless workload mandates/grants/client-credentials transactions": "system-map workload authority",
         "disjoint human/workload OAuth transitions": "system-map variant separation",
         "canonical human's exact `ConsentDecision`": "system-map exact human consent",
-        "issues one-use codes": "system-map one-code ceremony",
+        "through one-use codes": "system-map one-code ceremony",
         "terminates the human authorization transaction as `completed`": "system-map successful completion",
+        "exact current `HumanAuthorityOrigin`": "system-map origin binding",
+        "successor membership cannot revive its predecessor": "system-map successor refusal",
     }, errors)
     require(oauths[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
-        "workload scope binds a non-human `WorkloadPrincipal` and contains no subject or membership": "state workload subjectlessness",
+        "workload scope binds a non-human `WorkloadPrincipal` and contains no subject, participation epoch, or membership": "state workload subjectlessness",
         "Workload tokens have no refresh family or conversion to human delegation": "state refresh/conversion refusal",
+        "Human scope binds the exact canonical subject, `ParticipationEpochId`, originating `MembershipId`": "state human origin",
+    }, errors)
+    require(oauths[SESSION], SESSION, {
+        "internal `ParticipationEpochId` and `MembershipId`": "session origin coordinates",
+        "protected person, participation, membership, and binding epochs": "session origin epochs",
+    }, errors)
+    require(oauths[CONSISTENCY], CONSISTENCY, {
+        "exact human OAuth origin `ParticipationEpochId`/`MembershipId` and epoch lineage": "restore OAuth origin",
     }, errors)
     rival_oauth = (
         "`WorkloadAccessTokenRecord`",
@@ -522,12 +733,16 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "human mandate is an unnamed authority source",
         "a completed transaction may issue another code",
         "restore may return a completed transaction to code-issued",
+        "successor membership may satisfy an old human grant",
+        "human oauth artifacts bind only subjectid and applicationid",
+        "refresh rotation may change humanauthorityorigin",
+        "restore may rebind an old grant to the current membership",
     )
     for relative, text in oauths.items():
         forbid(text, relative, rival_oauth, "OAuth principal-role contradiction", errors)
     discover_token_consumers(
         bundle,
-        ("ConsentDecision", "no-second-code", "one-code-slot"),
+        ("ConsentDecision", "no-second-code", "one-code-slot", "HumanAuthorityOrigin"),
         "oauth-principal-variants", "human OAuth authority/lifecycle", errors,
     )
 
@@ -771,6 +986,32 @@ def verify_reconciliation(
             errors.append(f"{relative} must disposition {finding_id} in exactly one table row")
 
 
+def verify_cr37_review(review: str, errors: list[str]) -> None:
+    if not review:
+        return
+    digest = hashlib.sha256(review.encode("utf-8")).hexdigest()
+    if digest != CR37_REVIEW_SHA256:
+        errors.append(f"{CR37_REVIEW} SHA-256 mismatch: {digest}")
+    if len(review.splitlines()) != 395:
+        errors.append(f"{CR37_REVIEW} must contain exactly 395 lines")
+    require(review, CR37_REVIEW, {
+        CR37_REVIEW_COMMIT: "exact reviewed commit",
+        "Exact verdict: `Not ready`": "rejected verdict",
+        "| Blocker | 0 |": "blocker count",
+        "| Major | 2 |": "major count",
+        "| Minor | 4 |": "minor count",
+        "| Note / non-finding | 5 |": "note count",
+    }, errors)
+    for finding_id in ("M1", "M2", "m1", "m2", "m3", "m4"):
+        count = len(re.findall(rf"^## Finding {re.escape(finding_id)} —", review, flags=re.MULTILINE))
+        if count != 1:
+            errors.append(f"{CR37_REVIEW} must contain exactly one heading for {finding_id}")
+    for note_id in ("N1", "N2", "N3", "N4", "N5"):
+        count = len(re.findall(rf"^### {re.escape(note_id)} —", review, flags=re.MULTILINE))
+        if count != 1:
+            errors.append(f"{CR37_REVIEW} must contain exactly one heading for {note_id}")
+
+
 def check_review(bundle: Path, errors: list[str]) -> None:
     old_recon = read(bundle, OLD_RECONCILIATION, errors)
     old_review = read(bundle, OLD_REVIEW, errors)
@@ -778,6 +1019,8 @@ def check_review(bundle: Path, errors: list[str]) -> None:
     fip_review = read(bundle, FIP_REVIEW, errors)
     rir_recon = read(bundle, RIR_RECONCILIATION, errors)
     rir_review = read(bundle, RIR_REVIEW, errors)
+    cr37_recon = read(bundle, CR37_RECONCILIATION, errors)
+    cr37_review = read(bundle, CR37_REVIEW, errors)
     verify_review_artifact(
         old_review, OLD_REVIEW, OLD_REVIEW_SHA256, 329, OLD_REVIEW_COMMIT,
         "not coherent enough to serve as the stable base",
@@ -813,11 +1056,23 @@ def check_review(bundle: Path, errors: list[str]) -> None:
         rir_recon, RIR_RECONCILIATION, RIR_FINDINGS + RIR_NOTES, 708,
         RIR_REVIEW_SHA256, "Not ready for the next conceptual-architecture phase", errors,
     )
+    verify_cr37_review(cr37_review, errors)
+    verify_reconciliation(
+        cr37_recon, CR37_RECONCILIATION, CR37_FINDINGS + CR37_NOTES, 395,
+        CR37_REVIEW_SHA256, "`Not ready`", errors,
+    )
     plan = read_repo(bundle, "PLAN.md", errors)
     review_gate = read_repo(bundle, "gates/integration-protocol-repair/leaf-review-evidence.md", errors)
     forbid(plan, "PLAN.md", ("application/tenant/install/client resolution",), "unmarked superseded installation wording", errors)
     forbid(review_gate, "gates/integration-protocol-repair/leaf-review-evidence.md", ("each appear exactly once",), "overstated total-occurrence claim", errors)
     forbid(rir_recon, RIR_RECONCILIATION, (
+        "inventories cover every current consumer",
+        "checker covers every current consumer",
+        "all semantic consumers are textually discoverable",
+        "exhaustive semantic proof",
+        "checker proves semantic closure",
+    ), "consumer-coverage or semantic-proof overclaim", errors)
+    forbid(cr37_recon, CR37_RECONCILIATION, (
         "inventories cover every current consumer",
         "checker covers every current consumer",
         "all semantic consumers are textually discoverable",
@@ -851,6 +1106,7 @@ def main() -> int:
         check_identity(args.bundle, errors)
     if args.check in {"membership", "all"}:
         check_membership(args.bundle, errors)
+        check_participation_claims(args.bundle, errors)
     if args.check in {"operation-oauth", "all"}:
         check_operation_oauth(args.bundle, errors)
     if args.check in {"event-evolution", "all"}:

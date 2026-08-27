@@ -47,4 +47,6 @@ The weakest material claim controls the card-level label unless the body labels 
 
 ## Phase boundary
 
-This repository currently contains a **knowledge foundation** and **conceptual model**. Conceptual architecture is the next phase: it may decide module responsibilities, durable interfaces, state ownership, and technology-neutral system decomposition only after all architecture-entry gates pass. Production architecture, implementation technology, formula selection, deployment, and empirical validation remain later phases.
+This repository currently contains the **knowledge foundation, conceptual model, conceptual architecture, reference-architecture principles, and technology-selection decisions**. All remain pre-implementation and subject to their named review and validation gates. The current identity/integration architecture is not ready while an exact-commit review has an unresolved Blocker or Major; specifically, the 37b8017 review requires authoritative participation-epoch and exact human-OAuth origin-membership lineage repairs before that architecture may be treated as ready.
+
+Implementation, dependency admission, deployment topology, production operation, formula/propagation selection, numeric policy, field validation, attack-resistance evidence, accessibility/comprehension evidence, privacy measurement, incident/restore drills, and independent replication remain later work. A selected language or interface contract is a conceptual constraint, not proof of working or production-ready software.

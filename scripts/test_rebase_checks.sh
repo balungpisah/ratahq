@@ -91,7 +91,7 @@ make_mutant \
 
 make_mutant \
     reentry-resurrection \
-    "X or Y binds P to S through create-or-bind review and creates a new participation epoch without restoring old material, consent, standing, recipients, or claims." \
+    'X or Y binds P to S through create-or-bind review and serializably creates one new `ParticipationEpoch` without reconstructing erased material or restoring old consent, claim eligibility, presentation, standing, recipients, or membership/disclosure authority.' \
     'Sign-in resurrects the old passport, standing, consents, recipients, and every surviving claim automatically.' \
     "S33 'Expected state' lacks declared textual outcome anchor"
 
