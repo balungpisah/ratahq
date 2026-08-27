@@ -1,0 +1,34 @@
+---
+type: Policy
+title: Retention, erasure, and exit
+description: Provenance preservation is bounded by purpose, safety, law, source survival, and a person's ability to leave.
+tags:
+  - passport
+  - retention
+  - erasure
+  - lifecycle
+status: stable
+---
+
+# Retention, erasure, and exit
+
+Auditability does not mean permanent inspectability. RataHQ preserves history only while it has a legitimate purpose and authority to retain it, subject to safety, law, and the rights of affected people.
+
+## Erasure outcomes
+
+An authorized erasure request can produce different outcomes by field and obligation:
+
+- **erase content** when RataHQ has no overriding duty or safe reason to retain it;
+- **restrict access** when content must temporarily survive for a dispute, legal obligation, fraud investigation, or the protection of another person;
+- **retain a minimal tombstone** recording that an object once existed and was erased, without retaining its sensitive substance; or
+- **refuse narrowly** when a specific overriding obligation applies, with the basis, scope, review date, and contest route explained where lawful.
+
+Erasure must propagate to eligible graph views, derived outputs, and future trust projections. Recipients that retain a projection receive the appropriate correction, invalidation, or erasure notice under [recipient duties](recipient-duties.md). RataHQ cannot guarantee deletion of unauthorized copies, but it must not treat that limit as permission to ignore downstream accountability.
+
+## Exit and source loss
+
+A person can close participation and stop future subject-authorized projections without surrendering contest or remedy rights. The exit contract states what is erased, restricted, tombstoned, legally retained, independently controlled by another claimant, or already disclosed. An independently governed public assertion needs its own lawful basis and due process; it cannot be relabeled as the person's continuing participation.
+
+When a source disappears, loses authority, reports compromise, or can no longer support inspection, its claims become **orphaned**, **authority-lost**, or **integrity-uncertain** as applicable. Historical existence may remain supportable while current validity or proof is not. Affected graph views and projections become stale, superseded, or not answerable; they do not continue unchanged because an old authenticated record still exists.
+
+The exact storage and deletion mechanism remains open. These semantic outcomes constrain it.

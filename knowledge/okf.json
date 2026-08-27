@@ -1,0 +1,10 @@
+{
+  "$comment": "Optional Penna profile manifest for tooling. This file is not OKF version authority; only the bundle-root index.md may declare okf_version.",
+  "okf": "0.2",
+  "profiles": [
+    {
+      "id": "penna.zettelkasten",
+      "description": "Penna zettelkasten authoring conventions layered on the permissive OKF 0.2 core."
+    }
+  ]
+}

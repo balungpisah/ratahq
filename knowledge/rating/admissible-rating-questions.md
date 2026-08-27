@@ -1,0 +1,27 @@
+---
+type: Policy
+title: Admissible rating questions
+description: RataHQ permits only bounded reliance and contribution questions and refuses whole-person, character, integrity, and universal-trust judgments.
+tags:
+  - rating
+  - policy
+  - boundaries
+status: stable
+---
+
+# Admissible rating questions
+
+A question is admissible only when it is narrower than the person, tied to a legitimate declared purpose, answerable from authorized evidence, time-bounded where change matters, and capable of a fair contest process. Naming a broad “domain” does not make an otherwise prohibited judgment valid.
+
+RataHQ will not author or transmit as its rating:
+
+- whole-person worth, merit, goodness, or social value;
+- character, honesty, integrity, loyalty, or universal trustworthiness;
+- universal competence, universal social standing, or a global professional rank;
+- protected traits, health, family status, political belief, or proxies for them;
+- predicted criminality, obedience, culture fit, or other high-stakes personality verdicts; or
+- any cross-domain aggregate intended to total-order people.
+
+A narrow question about a directly relevant behavior may be admissible where the whole-person label is not. “Were the submitted reports delivered by the agreed dates during this project?” can be evidenced; “Is this person reliable?” overgeneralizes across time and context. A reviewed claim about the correctness of a named artifact is not a rating of intelligence.
+
+The named [interpreting authority](../passport/purpose-profile-and-materiality.md) must justify admissibility before selecting evidence, graph paths, or a presentation form. RataHQ refuses to compute or rate when the question is prohibited, the purpose is illegitimate, the evidence is insufficient, or the likely interpretation cannot be kept within scope. Rewording a forbidden question, composing several allowed ratings, or using a recipient's private formula does not cure the violation.
