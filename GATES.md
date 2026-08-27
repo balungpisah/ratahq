@@ -2,18 +2,18 @@
 
 Scope: A complete, navigable, conformant knowledge foundation for a global typed trust substrate with contextual outputs, person control, semantic containment, attack resistance, edge applications, and prior-art lineage without prematurely choosing production architecture.
 
-- [ ] G1: Every current review-rectification leaf and integration gate is satisfied with evidence; original gates remain historical records rather than current proof.
+- [x] G1: Every current review-rectification leaf and integration gate is satisfied with evidence; original gates remain historical records rather than current proof.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/review-rectification/leaf-governance-reliance.md gates/review-rectification/leaf-standing-disclosure.md gates/review-rectification/leaf-semantics-propagation.md gates/review-rectification/leaf-integration.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: gates/review-rectification/leaf-integration.md: 7 gates | ALL MET (28 met)
 
 - [x] G2: The complete knowledge bundle conforms to the repository's OKF 0.2 and house-rule checker.
   CHECK: python3 scripts/okf_lint.py knowledge
   EXPECT: /OKF 0\.2 VALID/
   EVIDENCE: OKF 0.2 VALID
 
-- [x] G3: The bundle contains no unfinished placeholder language.
-  CHECK: if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' knowledge; then exit 1; else echo NO_PLACEHOLDERS; fi
+- [x] G3: Current concept cards contain no unfinished marker language; verbatim source reports are excluded from this authorship check.
+  CHECK: if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' knowledge --glob '!**/references/**'; then exit 1; else echo NO_PLACEHOLDERS; fi
   EXPECT: NO_PLACEHOLDERS
   EVIDENCE: NO_PLACEHOLDERS
 
@@ -30,7 +30,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G6: Disclosure selection is nondeceptive and protected inputs obey a determinate noninterference or restricted-process contract without hidden adverse signaling.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check disclosure
   EXPECT: /DISCLOSURE CONTRACT SHAPE: present/
-  EVIDENCE: `DISCLOSURE CONTRACT SHAPE: present`; S16/S17 require counterfactual noninterference, fixed frame and completeness-fact authority, and the Restricted-process boundary. Completeness-leak and protected-penalty mutants are rejected.
+  EVIDENCE: DISCLOSURE CONTRACT SHAPE: present
 
 - [x] G7: Purpose limits survive delivery as recipient duties rather than presentation wishes internal to RataHQ.
   CHECK: rg -n 'Conditions of receipt|RataHQ.s duty on misuse|RataHQ refuses integrations' knowledge/passport/recipient-duties.md
@@ -67,17 +67,17 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G13: Constitutional governance gives mandates a legitimate root, separates powers, assigns decision rights and precedence, and resists both self-declared malicious communities and captured incumbents.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check governance
   EXPECT: /GOVERNANCE CONTRACT SHAPE: present/
-  EVIDENCE: GOVERNANCE CONTRACT SHAPE: present
+  EVIDENCE: `GOVERNANCE CONTRACT SHAPE: present`; the charter roots authority in a constituency, separates powers, controls common control and funding capture, and provides independent appeal. The decision-rights matrix assigns all five permissions, including renewed re-entry authority, without letting authentication or recovery substitute for graph authority.
 
 - [x] G14: Structured adversarial and honest scenarios cover all original and cold-review journeys with actors, reliance proposition, authorities, expected state, privacy, lifecycle, remedy, and explicit failure criteria.
   CHECK: python3 scripts/check_scenarios.py knowledge/trust/stress-scenarios.md
-  EXPECT: /SCENARIOS: 30\/30 present/ and /STRUCTURED FIELDS: complete/ and /REQUIRED THREATS: complete/
-  EVIDENCE: `SCENARIOS: 30/30 present`, `STRUCTURED FIELDS: complete`, `REQUIRED THREATS: complete`, and `SEMANTIC CONTRACTS: 7/7 guarded`; S01–S30 carry all eight fields and six inventory/semantic mutants are rejected.
+  EXPECT: /SCENARIOS: 33\/33 present/ and /STRUCTURED FIELDS: complete/ and /REQUIRED THREATS: complete/ and /SEMANTIC CONTRACTS: 10\/10 guarded/
+  EVIDENCE: `SCENARIOS: 33/33 present`, `STRUCTURED FIELDS: complete`, `REQUIRED THREATS: complete`, and `SEMANTIC CONTRACTS: 10/10 guarded`; S31–S33 cover Common-stage shortlist laundering, unresolved-Sybil attacker budgets, and every re-entry branch.
 
-- [x] G15: Historical review and rebase claims are qualified to the evidence actually preserved; both cold-review reports are immutable source material and all 27 original plus eight follow-on findings/notes have dispositions.
+- [x] G15: Historical review and rebase claims are qualified to preserved evidence; all three rejection reports are immutable source material and their 27 original, eight follow-on, and three immutable-baseline findings/notes have dispositions.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check findings
-  EXPECT: /REVIEW FINDINGS: 27\/27 disposed/, /FRESH REVIEW FINDINGS: 8\/8 disposed/, and /HISTORICAL CLAIMS: qualified/
-  EVIDENCE: `REVIEW FINDINGS: 27/27 disposed`, `FRESH REVIEW FINDINGS: 8/8 disposed`, and `HISTORICAL CLAIMS: qualified`. The reports are verbatim at 1,098 and 432 lines; the latter SHA-256 is `454fa34d75afc7d1b070c38a023d25d6b206710b37ea2d5dd189f8e1c8dda504`. Pre-Git claims remain testimony, not proof.
+  EXPECT: /REVIEW FINDINGS: 27\/27 disposed/, /FRESH REVIEW FINDINGS: 8\/8 disposed/, /IMMUTABLE REVIEW FINDINGS: 3\/3 disposed/, and /HISTORICAL CLAIMS: qualified/
+  EVIDENCE: The checker reports all four expected lines. The verbatim reports are 1,098, 432, and 465 lines with SHA-256 `f994eb98cee487a778266fc0df5b64c677f934200315e6812c5da44a28b98d19`, `454fa34d75afc7d1b070c38a023d25d6b206710b37ea2d5dd189f8e1c8dda504`, and `480deb4609592917af738dc2704d1f3c97f37d9ac789952ffc9723b5354fa4d4`. Pre-Git claims remain testimony, not proof.
 
 - [x] G16: Job-market material remains complete and navigable under an application layer rather than being deleted or mistaken for the core product.
   CHECK: test -f knowledge/applications/job-market.md && rg -n 'edge application|external job-market|hiring' knowledge/applications/job-market.md
@@ -87,12 +87,12 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G17: Research claims are labeled source-supported, RataHQ synthesis, or untested intuition, and propagation has precommitted success and rejection criteria including no-propagation as a valid winner.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check research
   EXPECT: /RESEARCH CLAIM LABELS: present/ and /FALSIFICATION CONTRACT SHAPE: present/
-  EVIDENCE: `RESEARCH CLAIM LABELS: present` and `FALSIFICATION CONTRACT SHAPE: present`; the protocol preregisters independent outcomes, baselines, graph families, attacker budgets, minimum useful benefit, rejection ceilings, fairness, leakage, explanation fidelity, and no propagation.
+  EVIDENCE: `RESEARCH CLAIM LABELS: present` and `FALSIFICATION CONTRACT SHAPE: present`; the protocol preregisters independent outcomes, baselines, graph families, 1/10/100/1,000-identity attacker budgets and per-budget bounds, minimum useful benefit, rejection ceilings, fairness, leakage, explanation fidelity, and no propagation.
 
 - [x] G18: The rebased bundle is conformant, fully indexed, placeholder-free, internally linked, and its deterministic tests pass.
-  CHECK: python3 scripts/okf_lint.py knowledge --check-index-coverage && bash scripts/test_okf_lint.sh && python3 scripts/check_rebase.py knowledge && python3 scripts/check_scenarios.py knowledge/trust/stress-scenarios.md && bash scripts/test_rebase_checks.sh && if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' knowledge; then exit 1; else echo NO_PLACEHOLDERS; fi
-  EXPECT: /INDEX COVERAGE: complete/, /OKF 0.2 VALID/, /OKF_LINTER_TESTS_OK/, /REBASE COVERAGE: complete/, /SCENARIOS: 30\/30 present/, /STRUCTURED FIELDS: complete/, /REBASE_CHECK_TESTS_OK/, and /NO_PLACEHOLDERS/
-  EVIDENCE: `INDEX COVERAGE: complete`, `OKF 0.2 VALID`, `OKF_LINTER_TESTS_OK`, `REBASE COVERAGE: complete (36/36)`, `CORE JOB-MARKET LEAKS: 0`, `SCENARIOS: 30/30 present`, `STRUCTURED FIELDS: complete`, `REQUIRED THREATS: complete`, `REBASE_CHECK_TESTS_OK`, and `NO_PLACEHOLDERS` all passed together after rectification.
+  CHECK: python3 scripts/okf_lint.py knowledge --check-index-coverage && bash scripts/test_okf_lint.sh && python3 scripts/check_rebase.py knowledge && python3 scripts/check_scenarios.py knowledge/trust/stress-scenarios.md && bash scripts/test_rebase_checks.sh && if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' knowledge --glob '!**/references/**'; then exit 1; else echo NO_PLACEHOLDERS; fi
+  EXPECT: /INDEX COVERAGE: complete/, /OKF 0.2 VALID/, /OKF_LINTER_TESTS_OK/, /REBASE COVERAGE: complete/, /SCENARIOS: 33\/33 present/, /SEMANTIC CONTRACTS: 10\/10 guarded/, /REBASE_CHECK_TESTS_OK/, and /NO_PLACEHOLDERS/
+  EVIDENCE: The full command reports index coverage complete, `OKF 0.2 VALID`, linter tests passing, `REBASE COVERAGE: complete (36/36)`, 33/33 scenarios, 10/10 semantic contracts, `REBASE_CHECK_TESTS_OK`, and `NO_PLACEHOLDERS`.
 
 - [ ] G19: A fresh independent review of the repaired baseline reports no blockers, and every remaining major is explicitly bounded outside the conceptual-architecture entry contract.
   CHECK: python3 scripts/check_final_review.py review-evidence.json
@@ -109,12 +109,12 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G21: A bounded reliance proposition determines the entrusted act, expected behavior, parties, conditions, exposure, reversibility, consequence, and exact decision before evidence or graph selection.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check reliance
   EXPECT: /RELIANCE PROPOSITION SHAPE: present/
-  EVIDENCE: `RELIANCE PROPOSITION SHAPE: present`; its field-to-policy table governs evidence, graph eligibility, output, recipient duty, and validation, while its exhaustive consequence table maps three classes to three minimum assurance packages with strictest-factor precedence and separate refusal dispositions.
+  EVIDENCE: RELIANCE PROPOSITION SHAPE: present
 
 - [x] G22: Network standing has explicit noninterchangeable modes covering input universe, derivation basis, purpose, visibility, privacy, comparability, exit, explanation, and withholding.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check standing
   EXPECT: /NETWORK STANDING MODE SHAPES: present/
-  EVIDENCE: `NETWORK STANDING MODE SHAPES: present`; Common standing uses the common public universe and a `limited-reversible` public discovery-viewer proposition, Purpose-relative projection uses its separately authorized private view, and Internal experiment cannot affect treatment.
+  EVIDENCE: NETWORK STANDING MODE SHAPES: present
 
 - [x] G23: The semantic object model, bounded substantive assessment, negative and conflict roles, and dependency lifecycle remove the fourth-output and copied-evidence ambiguities.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check objects
@@ -129,7 +129,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G25: Identity plurality, common-control influence, post-exit state, direct-experience confounding, uncertainty response, recipient assurance, and lifecycle-delivery failure all have explicit contracts.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check lifecycle
   EXPECT: /IDENTITY INFLUENCE SHAPE: present/ and /NONPARTICIPANT STATE SHAPE: present/ and /DIRECT EXPERIENCE SHAPE: present/ and /RECIPIENT ASSURANCE SHAPE: present/ and /DELIVERY FAILURE SHAPE: present/
-  EVIDENCE: `IDENTITY INFLUENCE SHAPE: present`, `NONPARTICIPANT STATE SHAPE: present`, `DIRECT EXPERIENCE SHAPE: present`, `RECIPIENT ASSURANCE SHAPE: present`, and `DELIVERY FAILURE SHAPE: present`. Hidden linkage requires deliberate authorization or a class-wide rule; exit cannot restore a person surface; direct experience is not independent validation; uncertainty response stays distinct from adverse inference; assurance and notice failure have explicit refusal/remedy states.
+  EVIDENCE: All five lifecycle shape lines are present. Established, deliberately authorized common control counts once; unresolved control exposes a tested residual bound instead of a zero-gain promise. Exit ends person-level eligibility; re-entry creates a new epoch and account recovery restores no graph authority. Direct experience is not independent validation; uncertainty remains distinct from adverse inference; assurance and notice failure have explicit refusal/remedy states.
 
 - [x] G26: Status metadata separates normative stability, mechanism maturity, and evidence level; no card is architecture-ready merely because its law is agreed.
   CHECK: python3 scripts/check_review_rectification.py knowledge --check status
@@ -144,4 +144,4 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G28: The repaired bundle is structurally conformant, fully indexed, placeholder-free, regression-tested, and cleanly separates knowledge foundation from conceptual architecture.
   CHECK: python3 scripts/okf_lint.py knowledge --check-index-coverage && bash scripts/test_okf_lint.sh && python3 scripts/check_rebase.py knowledge && python3 scripts/check_scenarios.py knowledge/trust/stress-scenarios.md && python3 scripts/check_review_rectification.py knowledge --check all && bash scripts/test_rebase_checks.sh
   EXPECT: /OKF 0\.2 VALID/, /REVIEW RECTIFICATION SHAPES: present/, and /REBASE_CHECK_TESTS_OK/
-  EVIDENCE: The full pre-review suite emitted `INDEX COVERAGE: complete`, `OKF 0.2 VALID`, `OKF_LINTER_TESTS_OK`, `REBASE COVERAGE: complete (36/36)`, `SCENARIOS: 30/30 present`, `SEMANTIC CONTRACTS: 7/7 guarded`, `REVIEW RECTIFICATION SHAPES: present`, `REBASE_CHECK_TESTS_OK`, `NO_PLACEHOLDERS`, and clean diff whitespace. G19 remains independently open.
+  EVIDENCE: The combined check reports `OKF 0.2 VALID`, index coverage complete, linter tests passing, rebase coverage 36/36, scenarios 33/33, semantic contracts 10/10, all 27+8+3 review dispositions, all rectification shapes present, and `REBASE_CHECK_TESTS_OK`. Status metadata keeps conceptual architecture and empirical validation as later phases.

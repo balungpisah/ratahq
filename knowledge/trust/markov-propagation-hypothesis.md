@@ -41,13 +41,13 @@ Before normalization, the method must:
 
 ## Two person-facing projection modes
 
-A Common-standing run uses the public common input universe and a governed, domain-specific anchor distribution. A recipient-relative run uses its authorized purpose view, recipient roots, and direct experience, possibly with Common standing as a separately labeled prior. The two distributions, privacy views, and outputs remain visibly distinct and noncomparable. “Global” describes potential graph reach, not universal semantic validity or permission to mix private inputs into a common result.
+A Common-standing run uses the common input universe and a governed, domain-specific anchor distribution only for an approved limited/reversible surface. A `limited-reversible` recipient-relative run may use that emitted result as a separately labeled prior. A `material-controlled` or `high-consequence` run derives anew under its own proposition and assurance, though independently eligible common-universe objects and governed anchors may participate. Recipient roots and direct experience remain recipient-scoped. The distributions, privacy views, and outputs remain visibly distinct and noncomparable. “Global” describes potential graph reach, not universal semantic validity or permission to mix private inputs into a common result.
 
 An Internal experiment is a separate evaluation mode, not a third person-facing result. Its values cannot affect standing, eligibility, or recipient treatment.
 
 ## Attack limits
 
-Restart and attenuation can bound distant influence, but do not alone defeat Sybils, collusion, reciprocal rings, captured seeds, patient infiltration, compromised issuers, context laundering, or strategic edge deletion. High connectivity may reflect a healthy community or coordinated manipulation. Low connectivity may reflect a newcomer or marginalized group. Structural anomaly signals therefore trigger uncertainty, review, or capped influence—not automatic guilt.
+Restart and attenuation can bound distant influence, but do not alone defeat Sybils, collusion, reciprocal rings, captured seeds, patient infiltration, compromised issuers, context laundering, or strategic edge deletion. High connectivity may reflect a healthy community or coordinated manipulation. Low connectivity may reflect a newcomer or marginalized group. Structural anomaly signals therefore trigger uncertainty, review, or capped influence—not automatic guilt. An unresolved-identity policy must report the largest amplification supported by preregistered 1, 10, 100, and 1,000-identity attacker budgets for each graph family. No finite supported bound, a stale or breached bound, or a proposition tolerance below the bound rejects the projection class; attenuation cannot be called perfect deduplication.
 
 Anchor choice is the dominant constitutional attack surface. An honest algorithm over captured seeds yields captured standing. Typed semantic filters can also be attacked through permissive mappings or category capture. Method evaluation must vary both.
 

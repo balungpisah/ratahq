@@ -45,6 +45,9 @@ EXPECTED = {
     "S28": "Bad prior correction",
     "S29": "Disconnected graph with strong direct evidence",
     "S30": "Full compound attack",
+    "S31": "Common-standing shortlist laundering",
+    "S32": "Unresolved Sybil attacker budget",
+    "S33": "Re-entry after exit",
 }
 
 FIELDS = (
@@ -77,6 +80,9 @@ REQUIRED_THREATS = {
     "copied evidence": ("copied evidence", "dependency"),
     "notice failure": ("lifecycle notice failure", "acknowledg"),
     "compound attack": ("full compound attack", "sybil"),
+    "material-scale discovery": ("shortlist laundering", "anti-splitting"),
+    "residual Sybil bound": ("1, 10, 100, and 1,000", "amplification bound"),
+    "re-entry": ("re-entry after exit", "new participation epoch"),
 }
 
 # These are deliberately field-local. A phrase in ``Fail if`` must not satisfy
@@ -111,7 +117,22 @@ REQUIRED_FIELD_PHRASES = {
         "Explanation and privacy": ("cannot distinguish linked from unlinked identities",),
     },
     "S30": {
-        "Expected state": ("deliberate authorized assurance or a uniform class-wide rule", "fixed before hidden-link inspection"),
+        "Expected state": ("deliberate authorized assurance", "uniform class-wide rule", "tested residual amplification bound", "no zero-gain claim", "fixed before hidden-link inspection"),
+    },
+    "S31": {
+        "Authority boundary": ("complete discovery surface", "cannot classify the nominal inspection step separately"),
+        "Expected state": ("strictest-factor and anti-splitting", "common standing is unavailable before computation", "including the decision not to inspect someone"),
+        "Fail if": ("calling the first stage", "lowers the consequence class"),
+    },
+    "S32": {
+        "Permitted material": ("1/10/100/1,000-identity attacker budgets", "no protected identity linkage"),
+        "Expected state": ("makes no zero-gain claim", "finite supported amplification bound at each tested budget", "no claim beyond the largest tested", "entire proposition class is unavailable"),
+        "Fail if": ("promises no multiplicative gain", "secret link"),
+    },
+    "S33": {
+        "Authority boundary": ("recovery, continuity, influence accounting, and public merging are separate authorities",),
+        "Expected state": ("new epoch without restoring old material, consent, standing, recipients, or claims", "new-context return leaves x post-exit", "recovery-only link authenticates access but cannot affect standing"),
+        "Fail if": ("sign-in resurrects", "recovery authority becomes graph authority"),
     },
 }
 

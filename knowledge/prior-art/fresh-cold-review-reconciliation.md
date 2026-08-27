@@ -39,3 +39,5 @@ The first review's 27-row [reconciliation](cold-adversarial-review-reconciliatio
 ## Architecture-entry rule
 
 This register does not declare readiness. Entry to conceptual architecture requires all current leaf gates to carry fresh evidence, every deterministic check and semantic mutation to pass, and a new independent cold review of one immutable commit to report zero blockers. Any remaining major must be explicitly bounded outside the architecture-entry contract rather than merely renamed or deferred.
+
+The next exact-commit review did return new findings; they are preserved in the [immutable cold-review reconciliation](immutable-cold-review-reconciliation.md). That later register governs the additional repair cycle without rewriting this history.

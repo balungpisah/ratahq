@@ -43,6 +43,8 @@ The conceptual requirement is reproducible, accountable history. It does not sel
 
 Historical entries do not remain derivation-effective forever. Active graph views apply object-specific lifecycle, authorization, purpose, dependency, and retention rules. A corrected or revoked assertion may remain visible to an authorized auditor while contributing no current effect. Revoking a Credential changes its issuer warrant without erasing a separately witnessed Event; correcting an Observation makes material dependent Assessments stale or review-required without rewriting their authors' conclusions.
 
+Exit is a Policy event that ends future person-level eligibility for the identity context under its manifest. Re-entry is a later, distinct participation-epoch Policy event under [re-entry after exit](re-entry-after-exit.md), not deletion of Exit. It names the presented context, continuity scope, renewed permissions, and fresh eligibility decisions. Old subject-controlled material, consent, standing, and recipient relationships do not reactivate by implication; independently surviving claims retain their own identities and require a new derivation decision.
+
 ## Admission
 
 Syntactic validity and authenticated origin are insufficient for admission. The assertion also needs a legitimate purpose, scoped authority, minimal content, known vocabulary status, contest path, and an honest evidence class. RataHQ may quarantine unsupported or dangerous material without converting quarantine into a judgment about the subject.

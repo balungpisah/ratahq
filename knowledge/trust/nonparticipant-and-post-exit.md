@@ -37,8 +37,12 @@ An independent **public claim** can survive nonparticipation or exit only as the
 
 A recipient remains free to consider lawfully obtained independent public information under its own authority and accountability. That fact does not authorize RataHQ to perform a post-exit projection. A narrowly constituted [restricted process](visibility-and-derivation-authority.md#restricted-process-exception) may preserve or use material for a specific safety or legal act, but it does not restore graph standing, publication, or general discoverability.
 
+## Return requires a new epoch
+
+Exit never expires merely because the person signs in again, proves control of an old account, creates a new pseudonym, or a source submits another claim. Deliberate return follows the [re-entry after exit](re-entry-after-exit.md) contract: same-context return, new-context return, voluntary scoped linkage, and disputed linkage have different effects; all five permissions are renewed; old standing and consent do not revive; surviving claims need fresh eligibility; and account recovery never implies graph or disclosure authority.
+
 ## Exit convergence
 
 Exit has an effective time and a manifest of erased, restricted, tombstoned, independently retained, and previously delivered material. Derived outputs whose authority depended on participation stop future eligibility. RataHQ cannot retract human memory or unauthorized copies; it must issue the lifecycle state and remedy available without claiming impossible deletion.
 
-The detailed outcomes are defined in [retention, erasure, and exit](../passport/retention-erasure-and-exit.md). The passport boundary is defined in [living passport](../passport/living-passport.md), and mode-specific exit behavior in [network standing](network-standing.md).
+The detailed outcomes are defined in [retention, erasure, and exit](../passport/retention-erasure-and-exit.md). The passport boundary is defined in [living passport](../passport/living-passport.md), mode-specific exit behavior in [network standing](network-standing.md), and return in [re-entry after exit](re-entry-after-exit.md).

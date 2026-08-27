@@ -19,7 +19,7 @@ Ratings are permitted because humans cannot read every claim, graph path, and ar
 
 A rating is not a fifth inference output. It is an optional presentation of exactly one of the outputs defined in [trust outputs](../trust/trust-outputs.md): common standing, recipient-relative trust, evidence sufficiency, or bounded substantive assessment. Those outputs answer different questions and may not be averaged, stacked, color-blended, or otherwise fused into a single favorable or unfavorable impression.
 
-No whole-person score may represent a person, their worth, character, or universal trustworthiness, whether opaque or transparent. Common standing is a system-wide domain prior; purpose-relative projection is private and proposition-specific; neither is a global human rank. A rating must not become an automatic eligibility rule or substantive decision. The [admissible-question policy](admissible-rating-questions.md) constrains what may be rated before any evidence is selected.
+No whole-person score may represent a person, their worth, character, or universal trustworthiness, whether opaque or transparent. Common standing is a system-common domain prior restricted to a genuinely `limited-reversible` discovery surface and named Advisory access; purpose-relative projection is private and proposition-specific; neither is a global human rank. A rating must not become an automatic eligibility, shortlisting, or substantive decision rule. The [admissible-question policy](admissible-rating-questions.md) constrains what may be rated before any evidence is selected.
 
 ## Rating laws
 

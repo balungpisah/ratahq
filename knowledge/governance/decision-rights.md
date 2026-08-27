@@ -57,4 +57,8 @@ The matrix is applied with these authority boundaries:
 5. Emergency power may only suspend, narrow, restrict, or refuse. It cannot create ordinary positive authority, hidden influence, permanent policy, or a favorable exception for an incumbent.
 6. If protected-input use departs from ordinary noninterference, it occurs in the separately governed restricted process; the ordinary projection cannot pretend the protected input was ordinary evidence.
 
+## Participation-state transition application
+
+Exit and re-entry apply the same five permissions rather than forming an implied sixth shortcut. For re-entry, the subject is proposer and necessary authorizer for the presented identity context and private material; the chartered admission authority authorizes the new participation epoch; the retention authority preserves the prior exit outcome; the derivation authority decides current graph/output eligibility; each source retains authority over its surviving claims; and the disclosure/explanation authorities establish new audiences and reasons. The operational steward activates the epoch only after those decisions. An independent reviewer examines disputed continuity and whitewashing-policy application, and the independent appeal body can affirm, narrow, remand, correct, or refuse. Authentication, account recovery, or a public claim cannot substitute for any of these roles.
+
 These are conceptual decision rights. They select no workflow engine, protocol, data structure, formula, storage medium, or enforcement technology.

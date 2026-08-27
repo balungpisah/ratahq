@@ -43,10 +43,10 @@ grep -Fq 'REBASE COVERAGE: complete (36/36)' "$TEST_ROOT/rebase.out"
 grep -Fq 'CORE JOB-MARKET LEAKS: 0' "$TEST_ROOT/rebase.out"
 
 python3 scripts/check_scenarios.py "$BUNDLE/trust/stress-scenarios.md" >"$TEST_ROOT/scenarios.out"
-grep -Fq 'SCENARIOS: 30/30 present' "$TEST_ROOT/scenarios.out"
+grep -Fq 'SCENARIOS: 33/33 present' "$TEST_ROOT/scenarios.out"
 grep -Fq 'STRUCTURED FIELDS: complete' "$TEST_ROOT/scenarios.out"
 grep -Fq 'REQUIRED THREATS: complete' "$TEST_ROOT/scenarios.out"
-grep -Fq 'SEMANTIC CONTRACTS: 7/7 guarded' "$TEST_ROOT/scenarios.out"
+grep -Fq 'SEMANTIC CONTRACTS: 10/10 guarded' "$TEST_ROOT/scenarios.out"
 
 python3 scripts/check_review_rectification.py "$BUNDLE" --check all >"$TEST_ROOT/rectification.out"
 grep -Fq 'REVIEW RECTIFICATION SHAPES: present' "$TEST_ROOT/rectification.out"
@@ -54,7 +54,7 @@ grep -Fq 'REVIEW RECTIFICATION SHAPES: present' "$TEST_ROOT/rectification.out"
 bash scripts/test_rebase_checks.sh >"$TEST_ROOT/rebase-tests.out"
 grep -Fq 'REBASE_CHECK_TESTS_OK' "$TEST_ROOT/rebase-tests.out"
 
-if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' "$BUNDLE" >"$TEST_ROOT/placeholders.out"; then
+if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' "$BUNDLE" --glob '!**/references/**' >"$TEST_ROOT/placeholders.out"; then
     echo 'unfinished placeholder language found' >&2
     cat "$TEST_ROOT/placeholders.out" >&2
     exit 1

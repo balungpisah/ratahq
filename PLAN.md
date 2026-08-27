@@ -63,7 +63,7 @@ Depth: conceptual repair tree 4   Mode: orchestrated
 1. Run OKF structural and link validation with complete index coverage.
 2. Run isolated linter regression tests.
 3. Verify all 36 pre-rebase cards have an explicit disposition and no legacy job-first phrasing remains in core cards.
-4. Verify all thirty structured stress scenarios, required fields, and required threats are present.
+4. Verify all thirty-three structured stress scenarios, required fields, required threats, and reviewed semantic contracts are present.
 5. Run the trust-rebase mutation tests.
 6. Perform implementation, conceptual-domain, contradiction, and final-polish passes.
 
@@ -81,3 +81,6 @@ Depth: conceptual repair tree 4   Mode: orchestrated
 - 2026-08-27: Rectification defined reliance, constituted governance, three standing modes, selection regimes, noninterference, four outputs, semantic objects and path composition, identity/exit behavior, recipient assurance, lifecycle delivery, falsification, thirty journeys, and three readiness axes; structural entry checks pass pending fresh independent review.
 - 2026-08-27: The first fresh review correctly returned `Not ready` with two blockers, three majors, one minor, and two notes; all were accepted, their conceptual repairs were applied, and the demonstrated semantic counterexamples became negative mutation tests.
 - 2026-08-27: Current readiness remains open pending a cold review bound to an immutable repaired commit; the dirty-workspace review is discovery evidence, not G19 evidence.
+- 2026-08-27: The cold review of immutable commit `924b99b…` returned `Not ready` with IR-B1, IR-B2, and IR-M1. Their Common-standing, residual-Sybil, and re-entry seams were reopened before repair; that report remains discovery evidence rather than G19 evidence.
+- 2026-08-27: The immutable-review repair limits Common standing to named Advisory access on a complete limited/reversible surface, replaces the impossible unresolved-Sybil zero-gain promise with preregistered per-budget residual bounds and class-wide refusal, and makes every return after exit a newly authorized participation epoch.
+- 2026-08-27: The renewed four-pass audit and deterministic suite pass across 74 concept cards, 36/36 rebase dispositions, 33/33 structured scenarios, ten semantic contracts, three preserved rejection reports, and all 28 current leaf gates. Root readiness remains open only for a new cold review of the next clean immutable baseline.

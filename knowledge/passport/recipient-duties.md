@@ -35,6 +35,8 @@ These are conceptual conditions even before an enforcement mechanism is selected
 
 The required control strength is not uniform. The [recipient assurance model](../trust/recipient-assurance-and-remedy.md) maps `limited-reversible`, `material-controlled`, and `high-consequence` propositions to Advisory, Controlled, and Consequential control packages. `Assurance-insufficient` and `categorically prohibited` cause refusal; they are not packages. A recipient cannot satisfy a Consequential package through acceptance text alone. Every downstream processor or secondary recipient must be named, scoped, and bound before receiving a usable projection; otherwise onward disclosure is prohibited.
 
+Common standing does not waive these duties. Each viewer is a named authenticated Advisory recipient even though the value is system-common and viewer identity cannot affect it. Anonymous republication, scraping into a ranking, systematic shortlisting, and use as a preliminary filter for a material opportunity are outside receipt authority. The common-view operator monitors aggregate exclusion and use drift, while a downstream material decision requires a new proposition and its stricter package before any person is filtered.
+
 ## RataHQ's duty on misuse
 
 RataHQ must let the person report suspected misuse, preserve relevant delivery and authorization evidence, investigate within a declared process, notify affected parties when safe and lawful, suspend or refuse further delivery to a recipient whose breach creates unacceptable risk, and state what remedy it can and cannot provide. A recipient's payment or market power does not weaken these duties.
