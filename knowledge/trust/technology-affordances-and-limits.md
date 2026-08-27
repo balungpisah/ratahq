@@ -26,7 +26,7 @@ Existing systems technology can support:
 - global graph construction and Markov, personalized-walk, bounded-depth, or other iterative computations at useful scale;
 - versioned vocabulary packs, stable identifiers, explicit mappings, and semantic filters;
 - recipient-rooted projections, privacy-aware access control, pseudonymous identity scopes, and selective disclosure;
-- immutable pre-run derivation specifications linked to immutable post-run result manifests, counterfactual sensitivity checks, and human-legible reason traces;
+- immutable pre-selection authorizations, immutable realized eligible/excluded dependency records, separately immutable pre-execution derivation specifications, linked immutable post-execution result manifests, counterfactual sensitivity checks, and human-legible reason traces;
 - simulation of honest, Sybil, collusive, captured-anchor, and context-laundering scenarios; and
 - delivery receipts, lifecycle notices, audit logs, and contractual enforcement signals for recipients.
 

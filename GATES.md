@@ -188,22 +188,22 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G36: RataHQ has a concise, research-bounded set of architectural principles that preserves every founding law while ruling out graph-first, score-first, credential-first, blockchain-first, and topology-first shortcuts.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/reference-architecture/leaf-foundations-modules.md
   EXPECT: /ALL MET/
-  EVIDENCE: Parent replay reports `ALL MET (26 met)`. The foundations leaf now includes the independently rooted, fixed-purpose, acyclic control-metadata/bootstrap and restore contract while retaining all 22 principles and five topology-neutral planes.
+  EVIDENCE: Parent replay reports `ALL MET (26 met)`. Foundations now include separated Root Release Authority/record ownership/custody/activation verification, one-use genesis and irreversible handoff, plus the independently verified fixed-purpose control bootstrap and restore contract while retaining all 22 principles and topology-neutral planes.
 
 - [x] G37: Authority and data flow through a small set of deep modules whose interfaces, owned state, forbidden decisions, errors, consistency and test surfaces are explicit without implying microservices.
   CHECK: python3 scripts/check_reference_architecture.py knowledge --check modules
   EXPECT: /REFERENCE ARCHITECTURE MODULES: complete/
-  EVIDENCE: The module checker reports complete across exactly thirteen modules and all seven interface fields per module. Recipient-assurance evidence/lifecycle now has one authoritative owner, and canonical Audit and accountability excludes runtime health, release, incident and continuity source state.
+  EVIDENCE: The module checker reports complete across exactly thirteen modules and all seven interface fields. Authority/policy owns the root transition record without becoming an external/fourteenth product-data module; graph eligibility/derivation owns four immutable phase records as derived lineage; recipient assurance and Audit/accountability boundaries remain singular.
 
 - [x] G38: Authoritative lifecycle, derived views, invalidation, deterministic replay, full rebuild, incremental maintenance, watermarks, partial failure and disaster restoration form one coherent state model.
   CHECK: python3 scripts/check_reference_architecture.py knowledge --check state
   EXPECT: /REFERENCE ARCHITECTURE STATE MODEL: complete/
-  EVIDENCE: The state checker reports complete. Restore is quarantined and root-first, recipient/processor assurance has revisioned lifecycle and dual watermarks, and immutable pre-run specifications/run authorizations are distinct from immutable linked post-run records/result manifests.
+  EVIDENCE: The state checker reports complete. Root/genesis transitions serialize with permanent handoff/tombstone and rollback refusal. Selection authorization, realized eligibility, execution authorization and run record are four acyclic immutable artifacts; full rebuild uses that chain. Assurance lifecycle, watermarks and quarantined restore remain explicit.
 
 - [x] G39: Purpose-bound authorization, information-flow defense, projection minimization, selective disclosure, explanation and post-delivery recipient duty compose without treating provenance, credentials or access as truth.
   CHECK: python3 scripts/check_reference_architecture.py knowledge --check privacy
   EXPECT: /REFERENCE ARCHITECTURE PRIVACY AND PROJECTION: complete/
-  EVIDENCE: The privacy checker reports complete. Preliminary access is restricted to exact control metadata; ordinary authorization and flow decisions precede substantive work; projection binds current assurance revisions/watermarks; and packages, proofs, receipts and audit records cannot become evidence or truth.
+  EVIDENCE: The privacy checker reports complete. Root/genesis cannot read product evidence; preliminary access is exact control metadata; ordinary authorization/flow/audit bind protected eligibility selection before its first candidate read and graph/output execution separately; projection/assurance/proof/receipt truth boundaries remain intact.
 
 - [x] G40: The reference architecture preserves historical arXiv search accounting with explicit reproducibility limits and an inspectable six-finalist evidence boundary, isolated read levels, scores, source-specific traps, selected synthesis, rejected alternatives, load-bearing risk and unresolved empirical question.
   CHECK: python3 scripts/check_reference_architecture.py knowledge --check research
@@ -213,12 +213,12 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G41: Architecture stress scenarios cover authority bypass, lifecycle/rebuild races, cross-tenant and hidden-link leakage, declassification failure, stale/partial views, malicious methods, selective-disclosure correlation, explanation misuse and restore resurrection.
   CHECK: python3 scripts/check_reference_architecture.py knowledge --check scenarios
   EXPECT: /REFERENCE ARCHITECTURE SCENARIOS: complete/
-  EVIDENCE: The scenario checker requires and finds the exact stable set AR-01 through AR-36, all six structured fields, and every named threat family. AR-29 through AR-36 add bootstrap, assurance, degraded audit, cancellation, protected capacity, adapter exfiltration and mixed-version migration; presence remains conceptual rather than behavioral proof.
+  EVIDENCE: The scenario checker requires and finds exact stable IDs AR-01 through AR-38, all six fields and every named threat family. AR-37 covers empty install, root lifecycle and non-repeatable handoff; AR-38 covers pre-selection authorization and four-phase ordering. Presence remains conceptual rather than behavioral proof.
 
 - [x] G42: All new cards are indexed, structurally conformant, linked to the reviewed foundation, mutation-tested, placeholder-free, and pass prior and new aggregate checks without claiming semantic proof.
   CHECK: bash scripts/test_reference_architecture.sh
   EXPECT: /ALL_REFERENCE_ARCHITECTURE_GATES_OK/
-  EVIDENCE: `bash scripts/test_reference_architecture.sh` reports `ALL_REFERENCE_ARCHITECTURE_GATES_OK` after the prior production suite, 14/14 inventory, OKF/index coverage, 26/26 authored leaf gates, architecture mutations, ten review-checker adversarial tests, placeholder scan and diff hygiene. It still prints `SEMANTIC REVIEW: immutable human review required`.
+  EVIDENCE: `bash scripts/test_reference_architecture.sh` reports `ALL_REFERENCE_ARCHITECTURE_GATES_OK` after the prior production suite, 14/14 inventory, OKF/index coverage, 26/26 authored leaf gates, root/selection/scenario mutations, sixteen review-checker adversarial tests, placeholder scan and diff hygiene. It still prints `SEMANTIC REVIEW: immutable human review required`.
 
 - [ ] G43: A fresh independent immutable review finds no blocker or unresolved major in the integrated reference-architecture baseline.
   CHECK: python3 scripts/check_reference_architecture_review.py reference-architecture-review-evidence.json

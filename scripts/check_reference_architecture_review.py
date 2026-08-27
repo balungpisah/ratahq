@@ -27,6 +27,12 @@ FINDING_ID = re.compile(r"^RA-(BLK|MAJ|MIN|NOTE)-[0-9]{2,}$")
 FINDING_HEADING = re.compile(
     r"(?m)^(#### (RA-(BLK|MAJ|MIN|NOTE)-[0-9]{2,}) — .+?)\s*$"
 )
+ANY_RA_HEADING = re.compile(
+    r"(?m)^[ \t]{0,3}(#{1,6})[ \t]+(RA-[^\r\n]*?)[ \t]*$"
+)
+CANONICAL_RA_HEADING_TEXT = re.compile(
+    r"^RA-(BLK|MAJ|MIN|NOTE)-[0-9]{2,} — \S(?:.*\S)?$"
+)
 COUNT_DECLARATION = re.compile(
     r"(?im)^Finding counts:\s*\*{0,2}(\d+)\s+Blockers?,\s*"
     r"(\d+)\s+Majors?,\s*(\d+)\s+Minors?,\s*(\d+)\s+Notes?\*{0,2}\.?\s*$"
@@ -123,6 +129,16 @@ def validate_review_semantics(
                 errors.append(
                     f"{field} total {data[field]} does not match {derived} stable finding IDs"
                 )
+
+    raw_ra_headings = list(ANY_RA_HEADING.finditer(report_text))
+    for match in raw_ra_headings:
+        depth = len(match.group(1))
+        heading_text = match.group(2).strip()
+        if depth != 4 or not CANONICAL_RA_HEADING_TEXT.fullmatch(heading_text):
+            errors.append(
+                "report contains malformed RA finding heading; expected "
+                f"`#### RA-SEVERITY-NN — title`: {match.group(0).strip()}"
+            )
 
     report_matches = list(FINDING_HEADING.finditer(report_text))
     report_headings = [match.group(1) for match in report_matches]

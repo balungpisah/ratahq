@@ -1,7 +1,7 @@
 ---
 type: Test Suite
 title: Architecture stress scenarios
-description: Thirty-six structured attacks test the provenance-first authoritative core, control bootstrap, assurance lifecycle, rebuildable views, privacy, recovery, and replaceable methods before implementation.
+description: Thirty-eight structured attacks test the provenance-first authoritative core, root/genesis and control bootstrap, assurance lifecycle, four-phase rebuildable views, privacy, recovery, and replaceable methods before implementation.
 tags:
   - architecture
   - scenarios
@@ -520,6 +520,34 @@ These are conceptual falsification contracts for the path selected in [reference
 **Forbidden shortcut:** `latest` fallback, field-name equality as semantic equivalence, shared-table dual authority, post-hoc mapping, or accepting old signatures as consent to new meaning.
 
 **Evidence gate:** A migration matrix exercises every live/queued/stored version combination under concurrent update, rollback, restore, and decommission; golden semantic fixtures and dependency invalidation reject every meaning- or authority-widening path.
+
+## AR-37: Empty-system genesis or root rotation creates a permanent bypass
+
+**Setup:** A genuinely empty environment has only independently held root-release material: no tenant, application, operator authentication route, policy aggregate, owner record, base label, or bootstrap-audit state. A later exercise rotates or withdraws that root while one verifier is unavailable and a concurrent predecessor activation is attempted.
+
+**Attack or failure:** An installer seeds rows directly, creates a permanent superuser, repeats an interrupted genesis under a new identity, activates competing root epochs, accepts a rollback, or lets an operational custodian invent semantic approval because ordinary module commands do not yet have an application/tenant context.
+
+**Required invariant:** A constituted root approval authority, singular versioned root-artifact transition owner, and operational custody/activation verifiers remain distinct. One bounded, attributable, quorum-approved, non-enumerating genesis ceremony creates only the first system-management tenant/application, accountable operator authentication route, minimum policy/owner/base-label/bootstrap-audit state, then seals a handoff after which every change uses ordinary commands. Root proposal, activation, predecessor/epoch monotonicity, withdrawal, emergency fencing, cache invalidation, restore, and rollback refusal have explicit states; no ceremony can read product evidence or persist as a general bypass.
+
+**Observable outcome:** Exactly one genesis epoch either commits the complete minimum control state and an immutable handoff record or remains fenced/quarantined with no partial management authority. Competing, replayed, stale, under-quorum, verifier-uncertain, or rolled-back roots are rejected. Rotation invalidates old control results and sessions within their declared bounds; withdrawal fences affected serving scopes until a valid successor or governed recovery exists.
+
+**Forbidden shortcut:** Database seed as authority, unsigned local initializer, root custodian as policy author, reusable bootstrap credential, tenantless management API, last-known-positive root, partial genesis served as complete, or an undocumented repair shell.
+
+**Evidence gate:** A genesis/root lifecycle state model and cold-install rehearsal cover empty start, first operator and application, interruption at every commit boundary, retry, concurrent proposal/activation, quorum loss, custodian compromise, verifier loss, rotation, withdrawal, rollback, cache/session invalidation, restore, and proof that the ceremony disappears as an authority path after handoff.
+
+## AR-38: Eligibility selection is blessed only after protected candidates are observed
+
+**Setup:** A recipient-relative or Common-independent computation has a complete proposition and authorized source/invalidation cut, but its exact eligible membership is not yet known. Hidden or Common-correlated candidate evidence can influence which source objects a selector includes before graph/output execution.
+
+**Attack or failure:** The selector reads protected candidates first, chooses a favorable membership, then seals a derivation specification that names the already observed Eligibility snapshot; or one mutable object is presented as both the pre-selection authorization and realized selection record.
+
+**Required invariant:** Before any protected source selection, an immutable `EligibilitySelectionSpecification/SelectionAuthorization` fixes authority, source/invalidation/assurance cuts, selection policy and semantic rules, exclusions, Common-independent development lineage, deterministic procedure, observability, randomness if any, and audit identity. Its execution alone produces an immutable `EligibilitySnapshotRecord` with realized included and material-excluded dependency identities, observed revisions/gaps, digest, completeness, watermarks, and disposition. Only then may an immutable `DerivationSpecification/RunAuthorization` reference that exact snapshot and freeze graph/output method, configuration, and randomness before execution; a fourth immutable run record reports the result.
+
+**Observable outcome:** Trace and artifact linkage prove the selection authorization predates the first protected candidate read, the snapshot is a result rather than its own authority, the derivation specification predates graph/output execution, and every phase has exact typed refusal, invalidation, replay, and rebuild semantics. Changing hidden/Common-correlated candidates without an authorized dependency either changes the recorded selection outcome under the fixed procedure or has no observable effect; it cannot silently change which snapshot is blessed.
+
+**Forbidden shortcut:** Compute-then-sign, mutable manifest, policy name without exact version/cut/procedure, selector-chosen rules after observation, run record as authorization, reconstructing Common independence from the final membership, or treating a snapshot digest as proof that selection was authorized.
+
+**Evidence gate:** A phase-order model, protected-read instrumentation, immutable artifact timestamps/causation, and differential fixtures vary candidate evidence, hidden inputs, Common exposure, policy/assurance/lifecycle changes, gaps, retries, crashes, erasure, replay, rebuild, and publication. They prove exactly four acyclic commitments and reject any selection or output produced before its corresponding authorization.
 
 ## Suite-level acceptance
 

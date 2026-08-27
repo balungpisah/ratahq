@@ -22,12 +22,12 @@ Scope: Preserve the exact NeuroArxiv evidence boundary, turn it into falsifiable
   EXPECT: Matching decision-program anchors.
   EVIDENCE: Exact CHECK matched every required decision-program anchor; the card includes immutable packets, no-change comparison, six thin slices, conjunctive acceptance, mandatory rejection, expiry triggers, and an explicit no-implementation boundary.
 
-- [x] R5: `architecture-stress-scenarios.md` contains exactly the stable IDs AR-01 through AR-36, each with setup, attack/failure, required invariant, observable outcome, forbidden shortcut and evidence gate.
+- [x] R5: `architecture-stress-scenarios.md` contains exactly the stable IDs AR-01 through AR-38, each with setup, attack/failure, required invariant, observable outcome, forbidden shortcut and evidence gate.
   CHECK: python3 scripts/check_reference_architecture.py knowledge --check scenarios
   EXPECT: /REFERENCE ARCHITECTURE SCENARIOS: complete/
-  EVIDENCE: The checker proves one each of AR-01 through AR-36, all six fields per scenario, and the declared threat anchors. AR-29 through AR-36 cover bootstrap, cold restore, assurance lifecycle, critical audit degradation, cancellation after partial effect, protected-capacity starvation, adapter exfiltration, and mixed-version migration.
+  EVIDENCE: The checker proves one each of AR-01 through AR-38, all six fields, and declared threat anchors. AR-37 attacks empty genesis/root lifecycle and AR-38 attacks protected selection before immutable authorization; both late-ID deletion mutations fail.
 
 - [x] R6: Cards pass OKF validation; scenario coverage includes every named threat family; integrated reread finds no paper laundering, metric invention, production claim or placeholder.
   CHECK: python3 scripts/okf_lint.py knowledge && rg -n 'authority bypass|cross-tenant|hidden-link|declassification|stale|partial|rebuild|restore|selective disclosure|correlation|explanation|malicious method|unknown commit' knowledge/trust/architecture-stress-scenarios.md && if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this|papers prove RataHQ|production-ready' knowledge/prior-art/reference-architecture-research.md knowledge/architecture/architecture-decision-and-validation-program.md knowledge/trust/architecture-stress-scenarios.md; then exit 1; else echo RESEARCH_VALIDATION_CLEAN; fi
   EXPECT: Matching threat anchors and /RESEARCH_VALIDATION_CLEAN/
-  EVIDENCE: OKF/index validation, research/scenario checks, exact-paper mutation, stable-ID mutation, and forbidden-language scan pass. Human reread keeps paper claims within inspected evidence, broad-search provenance honestly bounded, and scenario presence explicitly distinct from behavioral proof.
+  EVIDENCE: OKF/index validation, research/scenario checks, exact-paper mutation, early/late stable-ID mutations, and forbidden-language scan pass. Human reread keeps paper claims within inspected evidence, broad-search provenance honestly bounded, and all 38 scenarios explicitly distinct from behavioral proof.

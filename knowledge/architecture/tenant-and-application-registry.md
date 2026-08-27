@@ -16,6 +16,12 @@ evidence_level: reasoned
 
 The registry is the control-plane source of truth for which applications may call RataHQ and under what operational envelope. A tenant is the mandatory administrative and isolation namespace for one or more applications. An application is one independently registered integration and authorization audience. A standalone application receives a system-created singleton tenant; absence of tenant context is never represented by `null`, an empty value, or an application ID pretending to be a tenant. Neither tenant nor application is a trust community, relying party, payer, or governor merely because it is registered.
 
+## First management registration
+
+The only registration without an existing ordinary `RequestContext` occurs inside the [root release and genesis ceremony](control-metadata-bootstrap-and-recovery.md#first-install-genesis-ceremony). `stageGenesisRegistry(GenesisCapability, RootTransitionContext)` accepts an Authority-module-issued capability bound to one approved epoch-one root, deployment/genesis identity, reserved attempt, exact expected-empty namespace, first system-management `TenantId`/`ApplicationId` templates, accountable operator reference, management audience, credential-reference slots, owner revision, `BaseControlLabel`, expiry, and bootstrap-audit identity. It cannot accept caller-chosen identifiers, capabilities, an additional tenant/application, or product configuration.
+
+The registry stages those records in quarantine and returns an immutable owner receipt; neither record resolves through ordinary lookup until the root-owned `GenesisCommit` visibility pointer covers every required owner receipt. Retry with the same attempt and digest returns the same staged/committed outcome. A different attempt, an existing application/tenant or genesis tombstone, a mismatched template, or a partially populated namespace is `Conflict` or `Unavailable`, never permission to guess, delete state, or create a second management root. After `GenesisHandoff`, the genesis capability is revoked and the registry accepts every later registration only through `registerOrTransition(ApplicationCommand, RequestContext)`. The first application is an ordinary isolated management application after handoff, not a super-tenant or evidence reader.
+
 ## Application record
 
 Every application record has:
@@ -78,6 +84,7 @@ Deleting an application does not claim that its historical evidence never existe
 ## Required production evidence
 
 - Registry schema and transition tests covering registration, restriction, suspend, reactivation, operator/tenant transfer, credential rotation and compromise, decommission, delete, tombstone, and restore.
+- Empty-install tests covering exact genesis template, expected-empty compare-and-set, concurrent attempts, crash/retry at each staged write and visibility boundary, non-resolving quarantine, irreversible handoff, genesis tombstone restore, and proof that the first management application receives no product authority.
 - Isolation tests across tenants, applications, environments, logs, metrics, search, caches, exports, support tooling, provider namespaces, and event subscriptions.
 - Evidence that payment status cannot change evidence admission, graph influence, rating, policy outcome, queue priority for consequential work, or governance authority.
 - Credential inventory, age and rotation reports; revocation propagation measurements; orphaned-application and orphaned-secret detection.
@@ -85,7 +92,7 @@ Deleting an application does not claim that its historical evidence never existe
 
 ## Release-blocking failures
 
-Release is blocked by an application without an accountable operator; a credential shared across applications or environments; implicit authority derived from tenant membership or payment; a role that combines registry administration with unrestricted subject or evidence access; cross-tenant enumeration; unversioned effective policy; untested suspend/delete/restore transitions; reusable deleted identifiers; credential revocation outside its bound; or quotas that silently change semantic results.
+Release is blocked by an application without an accountable operator; an undocumented seed/initializer; genesis state visible before complete commit; a repeatable or caller-expandable genesis registration; a surviving genesis capability; a first management application with product/evidence privilege; a credential shared across applications or environments; implicit authority derived from tenant membership or payment; a role that combines registry administration with unrestricted subject or evidence access; cross-tenant enumeration; unversioned effective policy; untested suspend/delete/restore transitions; reusable deleted identifiers; credential revocation outside its bound; or quotas that silently change semantic results.
 
 ## Technology-selection boundary
 

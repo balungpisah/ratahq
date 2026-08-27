@@ -19,13 +19,13 @@ An explanation is a governed presentation of the basis, scope, uncertainty, life
 
 ## Usage context
 
-Every explanation request fixes its **Usage context** before explanation generation: authenticated requester and role; affected subject; named recipient or reviewer; application/tenant; exact decision, projection, presentation, lifecycle event, or refusal; declared purpose and complete reliance proposition; consequence class; intended action; language, accessibility and domain-literacy needs; requested depth; explanation authority; and policy, grant, source, method, and lifecycle versions.
+Every explanation request fixes its **Usage context** before explanation generation: authenticated requester and role; affected subject; named recipient or reviewer; application/tenant; exact decision, projection, presentation, lifecycle event, or refusal; declared purpose and complete reliance proposition; consequence class; intended action; language, accessibility and domain-literacy needs; requested depth; explanation authority; and policy, grant, source, selection-specification, snapshot-record, derivation-specification, run-record, method, and lifecycle versions where a derivation is involved.
 
 Changing recipient, purpose, proposition, decision, consequence, action, or depth creates a new authorization and explanation. A recipient's permission to receive a projection does not imply permission to inspect every source, path, identity link, policy defense, or audit event. A subject's due-process explanation and an operator's diagnostic explanation may describe the same event differently because their authorized details and tasks differ, while remaining faithful to the same record.
 
 ## Explanation seam and typed artifact
 
-The explanation module exposes one logical seam: given the Usage context and immutable references to the exact decision record, projection manifest, disclosed source versions, policy trace, uncertainty record, lifecycle state, and allowed explanation depth, return a versioned explanation artifact or `deny`, `challenge`, or `unavailable`.
+The explanation module exposes one logical seam: given the Usage context and immutable references to the exact decision record, projection package, disclosed source versions, complete four-phase derivation lineage where applicable, policy trace, uncertainty record, lifecycle state, and allowed explanation depth, return a versioned explanation artifact or `deny`, `challenge`, or `unavailable`.
 
 The artifact records explanation identity/version, target artifact and version, requester/recipient, purpose and proposition, consequence class, generated time and freshness, authorized facts and source references, reason structure, uncertainty, lifecycle, a predeclared safe-redaction policy that does not vary with hidden-input existence, contest/correction/appeal route, restrictions, policy version, explanation method/template version, and comprehension profile. It is stored and retained as a rebuildable derived view when authoritative dependencies survive, not as an alternate source of claims or immortal archive of erased payload.
 
@@ -35,7 +35,7 @@ An explanation is adequate only when it enables its intended audience to perform
 
 - what bounded question was asked, who is relying, for what decision, under which conditions and consequence class;
 - which of Common standing, recipient-relative trust, evidence sufficiency, or bounded substantive assessment is being shown, keeping all present outputs distinct;
-- the disclosure-selection regime, authorized input classes, material source and derivation versions, freshness, lifecycle, and permitted conclusion;
+- the disclosure-selection regime, authorized input classes, material source and four-phase derivation versions, freshness, lifecycle, and permitted conclusion;
 - the decisive authorized reasons, policy obligations, uncertainty, known visible limitations, and what the result does not mean;
 - whether the result is complete, limited, stale, invalidated, not answerable, denied, challenged, or unavailable under the named contract; and
 - how the affected person or recipient can inspect permitted support, correct facts, contest reasoning, appeal a consequential use, request refresh, or seek remedy.
@@ -44,13 +44,13 @@ For `limited-reversible` advisory use, concise layered explanation may be adequa
 
 ## Faithfulness and provenance fidelity
 
-**Faithfulness** means every stated reason is mechanically or independently traceable to the exact inputs, rules, transformations, and versions that actually determined the target result. A fluent summary, post-hoc feature importance, generic policy text, example path, or plausible narrative is not faithful unless the contract shows how it corresponds to the decision process. Illustrative evidence is labeled and cannot impersonate a decisive reason or add representativeness.
+**Faithfulness** means every stated reason is mechanically or independently traceable to the exact precommitted selection rules, realized included/excluded/gap dependency lineage, precommitted execution method, observed inputs, transformations, and versions that actually determined the target result. A fluent summary, post-hoc feature importance, generic policy text, example path, or plausible narrative is not faithful unless the contract shows how it corresponds to the decision process. Illustrative evidence is labeled and cannot impersonate a decisive reason or add representativeness.
 
 Three tests remain distinct. **Trace fidelity** asks whether the artifact reflects the factors and rules actually used. **Semantic fidelity** asks whether it preserves the meaning, scope, authority, lifecycle, and uncertainty of those factors. **Contextual adequacy** asks whether the authorized recipient can use it for the assigned understanding, contest, or review task. Passing one does not imply the others; an exact machine trace may be unintelligible, and a clear narrative may be false to the run.
 
 **Provenance fidelity** preserves the distinction between claimant assertion, evidence kind, authenticated origin, lifecycle fact, derived interpretation, and explanation. The explanation names source and interpreter authority and their scope; it does not collapse `verified source` into `verified fact`, a valid credential into current suitability, an authorized computation into justified reliance, or a projection into a complete person record. Redaction may hide protected detail, but it cannot silently change who asserted what or upgrade certainty.
 
-Where the implementation is nondeterministic, the explanation identifies the exact run, stable decision-relevant factors, bounded variance, and reproducibility limit. A regenerated explanation must remain semantically consistent with the recorded target result or identify why faithful regeneration is unavailable.
+Where the implementation is nondeterministic, the explanation identifies the exact selection specification, snapshot record, derivation specification and run record, stable decision-relevant factors, bounded variance, and reproducibility limit. A regenerated explanation must remain semantically consistent with the recorded target result or identify why faithful regeneration is unavailable.
 
 ## Uncertainty
 
@@ -90,7 +90,7 @@ The explanation owner predeclares task-based success thresholds and harmful-misu
 
 A [Projection package or Verifier presentation](projection-and-selective-disclosure.md) may reference an explanation envelope, but proof verification reports only the bounded cryptographic, origin, binding, status, and freshness results it actually checked. It does not narrate unverified truth. A Receipt records delivery or acknowledgement; a Notice records a lifecycle communication and required action. Each may have its own concise explanation, but none inherits access to the underlying projection or claim merely by reference.
 
-Explanations are reauthorized at access and regenerated or invalidated when policy, grant, source, lifecycle, method, mapping, or target version changes. Past explanations delivered to uncontrolled human perception cannot be recalled; current access, correction and invalidation Notice, recipient duties, audit, and remedy address that limit honestly.
+Explanations are reauthorized at access and regenerated or invalidated when policy, grant, source, lifecycle, selection procedure/snapshot, method, mapping, any phase watermark, or target version changes. Past explanations delivered to uncontrolled human perception cannot be recalled; current access, correction and invalidation Notice, recipient duties, audit, and remedy address that limit honestly.
 
 ## Audit and accountability
 
@@ -100,7 +100,7 @@ Subjects and affected parties receive an intelligible account of consequential u
 
 ## Required production evidence
 
-- Traceability fixtures tying every explanation statement and omission rule to the exact target input, decision rule, source/manifest version, policy, lifecycle state, and authorized depth.
+- Traceability fixtures tying every explanation statement and omission rule to the exact target input, selection authorization, realized eligibility record, derivation authorization, run/result record, policy, lifecycle state, and authorized depth.
 - Golden and adversarial tests for the four trust outputs, policy decisions, projection verification, freshness, lifecycle notices, partial/unavailable states, misleading causal language, invented Counterfactuals, and provenance laundering.
 - Differential noninterference tests proving hidden claims, identity links, recipient-private roots, third-party material, and Restricted-process records cannot change explanation content, error, timing, depth, or next steps for an unauthorized observer.
 - Task-based Comprehension results by consequence class and relevant population, with accessibility and localization evidence, harmful-misunderstanding analysis, release thresholds, and verified remediation.

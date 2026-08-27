@@ -145,6 +145,30 @@ class ReviewSemanticChecks(unittest.TestCase):
         evidence["findings"] = findings
         self.assert_rejected(evidence, valid_report(), "severity must be Minor")
 
+    def test_ready_rejects_ascii_hyphen_finding_heading(self) -> None:
+        report = valid_report() + "\n#### RA-MAJ-99 - Hidden unresolved major\n"
+        self.assert_rejected(valid_evidence(), report, "malformed RA finding heading")
+
+    def test_ready_rejects_wrong_depth_finding_heading(self) -> None:
+        report = valid_report() + "\n### RA-MAJ-99 — Hidden unresolved major\n"
+        self.assert_rejected(valid_evidence(), report, "malformed RA finding heading")
+
+    def test_ready_rejects_missing_title_finding_heading(self) -> None:
+        report = valid_report() + "\n#### RA-MAJ-99 —\n"
+        self.assert_rejected(valid_evidence(), report, "malformed RA finding heading")
+
+    def test_ready_rejects_unknown_severity_finding_heading(self) -> None:
+        report = valid_report() + "\n#### RA-MAJOR-99 — Hidden unresolved major\n"
+        self.assert_rejected(valid_evidence(), report, "malformed RA finding heading")
+
+    def test_ready_rejects_duplicate_id_with_altered_punctuation(self) -> None:
+        report = valid_report() + "\n#### RA-MIN-01: Altered duplicate\n"
+        self.assert_rejected(valid_evidence(), report, "malformed RA finding heading")
+
+    def test_ready_rejects_unledgered_canonical_finding_heading(self) -> None:
+        report = valid_report() + "\n#### RA-NOTE-99 — Unledgered note\n"
+        self.assert_rejected(valid_evidence(), report, "do not exactly match")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
