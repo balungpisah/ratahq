@@ -42,6 +42,14 @@ Semantic identity is not file identity. Copying one Observation into two exports
 
 An object may have several facets without collapsing them. An app record can be an Artifact containing an Observation and a Claim about account attribution. A Credential can package that Claim. A reviewer can author an Assessment of the artifact. Each facet receives its own actor, authority, dependency, uncertainty, and lifecycle state.
 
+## Derivation provenance includes design choices
+
+A Derivation's dependency identity is not limited to serialized runtime inputs. When a policy forbids one output from shaping another, the derivation manifest also carries a versioned **design-selection lineage**: candidate families, selection objectives, evaluation data, comparisons, tuning, rejected candidates, material manual choices, actor exposure, approval, and precommitment timing. This is a provenance facet of the Derivation and its governing Policy events, not an eleventh evidence class and not a claim about the subject.
+
+For the specialized Common boundary, [Common independence and design-selection lineage](common-independence-and-design-lineage.md) treats relevant Common information as a causal dependency when it influenced candidate generation, method or configuration choice, validation criteria, stopping, or approval—even if no Common artifact remains at runtime. Removing a runtime file cannot remove a completed design dependency. Conversely, shared independently public source objects or coincidentally equal results do not create dependency when a precommitted Common-blind lineage establishes independent selection.
+
+Every independence claim therefore states both its runtime dependency counterfactual and its development/selection counterfactual. A missing, materially exposed, or indeterminate lineage makes the affected derivation class unavailable rather than silently asserting independence. Later discovery of design dependence follows the same lifecycle discipline as another material dependency: suspend the version, preserve audit and contest, notify authorized recipients as required, and create a genuinely new derivation under independent authority.
+
 ## Lifecycle propagation
 
 Lifecycle effects travel only through declared dependencies and never by semantic contagion:

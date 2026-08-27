@@ -26,6 +26,7 @@ okf_version: "0.2"
 * [Typed trust graph](trust/typed-trust-graph.md) - A global multilayer derivation retains edge meaning so relationships cannot be treated as interchangeable.
 * [Trust outputs](trust/trust-outputs.md) - Standing, recipient-relative trust, sufficiency, and bounded substantive assessment answer different questions.
 * [Network standing](trust/network-standing.md) - Common standing, purpose-relative projection, and internal experiment have noninterchangeable authorization and publication contracts.
+* [Common independence and design-selection lineage](trust/common-independence-and-design-lineage.md) - Material and high-consequence methods must be independent of relevant Common information at runtime and throughout selection, tuning, validation, and approval.
 * [Recipient-relative trust](trust/recipient-relative-trust.md) - A recipient-rooted projection explains what prior this recipient may use for one purpose.
 * [Evidence sufficiency](trust/evidence-sufficiency.md) - Sufficiency decides whether authorized evidence can answer a bounded question independently of standing.
 * [Bounded substantive assessment](trust/bounded-substantive-assessment.md) - A named interpreter applies a declared method to authorized evidence and authors a contestable conclusion.
@@ -33,6 +34,7 @@ okf_version: "0.2"
 * [Visibility and derivation authority](trust/visibility-and-derivation-authority.md) - Admission, retention, computation, disclosure, and explanation remain separate permissions.
 * [Disclosure selection](trust/disclosure-selection.md) - Subject-curated, frame-complete, rule-bound, and illustrative regimes constrain what a supplied set may claim.
 * [Identity and influence plurality](trust/identity-and-influence-plurality.md) - Identity non-linkage and common-control influence limits coexist without promising one-human-one-node.
+* [Residual-influence completeness contract](trust/residual-influence-contract.md) - Every material unresolved-control effect needs its own precommitted tolerance and ceiling or reviewed immaterial disposition; the strictest effect controls.
 * [Nonparticipant and post-exit behavior](trust/nonparticipant-and-post-exit.md) - Claim survival, identity resolution, graph eligibility, output eligibility, and discoverability change independently after exit.
 * [Re-entry after exit](trust/re-entry-after-exit.md) - Same-context return, system-unlinked ordinary admission, privately authenticated continuity, scoped linkage, recovery, claim eligibility, standing, and whitewashing have observable new-epoch branches.
 * [Trust anchors and governance](trust/trust-anchors-and-governance.md) - Pretrust allocation requires explicit scope, stewardship, transparency, contest, and capture resistance.
@@ -43,7 +45,7 @@ okf_version: "0.2"
 * [Recipient assurance and remedy](trust/recipient-assurance-and-remedy.md) - Technical, contractual, audit, and legal controls scale with consequence and bind downstream use, sanction, and remedy.
 * [Projection lifecycle delivery](trust/projection-lifecycle-delivery.md) - Delivery modes, acknowledgement, failed notice, refresh, suspension, and stale-use liability govern already released projections.
 * [Technology affordances and limits](trust/technology-affordances-and-limits.md) - Current technology enables a testable global substrate but not truth, universal semantics, or attack-proof identity.
-* [Trust stress scenarios](trust/stress-scenarios.md) - Thirty-five structured journeys cover honest failures, semantic leakage, Common access and reconstruction, adversaries, governance, privacy, lifecycle, re-entry, and compound attacks.
+* [Trust stress scenarios](trust/stress-scenarios.md) - Thirty-seven structured journeys cover honest failures, semantic leakage, Common access and development reconstruction, multi-measure attacks, governance, privacy, lifecycle, re-entry, and compound attacks.
 
 # Semantic containment
 
@@ -103,6 +105,7 @@ okf_version: "0.2"
 * [Fresh cold-review reconciliation](prior-art/fresh-cold-review-reconciliation.md) - The first post-rectification review's six findings and two notes are repaired, regression-guarded, and bound to a new immutable-review obligation.
 * [Immutable cold-review reconciliation](prior-art/immutable-cold-review-reconciliation.md) - The exact-commit review's Common-standing, residual-Sybil, and re-entry findings are repaired and guarded for the next baseline.
 * [Final cold review a9919e5 reconciliation](prior-art/final-cold-review-a9919e5-reconciliation.md) - The latest rejection narrows Common access, blocks semantic reconstruction, defines residual influence in like units, fixes observable re-entry, and limits what textual checks prove.
+* [Cold review d97594f reconciliation](prior-art/cold-review-d97594f-reconciliation.md) - The latest exact-commit rejection adds development causal provenance and complete multi-measure residual-influence coverage.
 
 # Source material
 
@@ -111,3 +114,4 @@ okf_version: "0.2"
 * [First fresh cold adversarial review](references/ratahq-okf-0.2-final-cold-adversarial-review.md) - Verbatim 432-line review that rejected the dirty rectification workspace with two blockers and exposed six follow-on findings.
 * [Immutable cold adversarial review](references/ratahq-okf-0.2-immutable-cold-review.md) - Verbatim 465-line review of commit `924b99b…` that rejected Common-standing assurance bypass, an impossible Sybil promise, and missing re-entry policy.
 * [Final cold adversarial review of a9919e5](references/ratahq-okf-0.2-final-cold-review-a9919e5.md) - Verbatim 385-line review that found Common reconstruction, Common access, residual-influence, re-entry observability, and semantic-gate gaps.
+* [Cold adversarial review of d97594f](references/ratahq-okf-0.2-cold-review-d97594f.md) - Verbatim 444-line review that found Common-informed method-selection and single-measure residual-risk gaps.

@@ -29,6 +29,9 @@ Depth: conceptual repair tree 4   Mode: orchestrated
 - Safety seam: protected inputs obey noninterference unless a narrowly constituted restricted process applies; an exception never becomes a covert standing penalty.
 - Status seam: `status` remains OKF lifecycle metadata; `normative_stability`, `mechanism_maturity`, and `evidence_level` express conceptual readiness independently.
 - Verification seam: phrase checks prove document shape only. Conceptual gates cite scenario outcomes, decision tables, contradiction resolution, and independent review.
+- Common-independence seam: material/high derivations are causally independent at runtime and throughout candidate generation, selection, tuning, validation, and approval; runtime cleanup cannot erase a Common-informed design choice.
+- Residual-influence seam: the proposition predeclares the complete material harm set, with one like-unit tolerance and ceiling per applicable effect or reviewed immaterial disposition; the strictest material effect controls.
+- Review-artifact seam: every commissioned review writes its full report to temporary Markdown and reports path, line count, SHA-256, verdict, and exact finding counts before any repository preservation.
 
 ### File ownership
 
@@ -63,7 +66,7 @@ Depth: conceptual repair tree 4   Mode: orchestrated
 1. Run OKF structural and link validation with complete index coverage.
 2. Run isolated linter regression tests.
 3. Verify all 36 pre-rebase cards have an explicit disposition and no legacy job-first phrasing remains in core cards.
-4. Verify all thirty-five structured stress scenarios, required fields, required threats, selected textual outcome anchors, and the mandatory human-review disclaimer are present.
+4. Verify all thirty-seven structured stress scenarios, required fields, required threats, fourteen selected textual outcome anchors, and the mandatory human-review disclaimer are present.
 5. Run the trust-rebase mutation tests.
 6. Perform implementation, conceptual-domain, contradiction, and final-polish passes.
 
@@ -87,3 +90,5 @@ Depth: conceptual repair tree 4   Mode: orchestrated
 - 2026-08-27: The cold review of exact clean commit `a9919e5…` returned `Not ready` with FR-B1–B3, FR-M1–M2, FR-m1, and two non-findings. The report is preserved verbatim; all implicated gates were reopened before repair.
 - 2026-08-27: Repair direction narrows Common standing to subject-presented non-enumerable access, requires Common-independent material derivations, defines a like-unit residual-influence envelope, separates system-unlinked admission from continuity-aware re-entry, and labels automation as textual regression evidence rather than semantic proof.
 - 2026-08-27: The post-a9919e5 four-pass audit corrected publication-to-every-viewer wording and the non-recall/reversibility classification, then closed all 28 current leaf gates. Deterministic checks pass across 75 concept cards, 35 scenarios, 12 selected textual anchors, four preserved rejection reports, and expanded additive/replacement mutants. Only a new independent immutable review remains before architecture entry.
+- 2026-08-27: The cold review of exact clean commit `d97594f…` returned `Not ready` with CR2-B1, CR2-B2, and two notes. Its 444-line report is preserved verbatim; the implicated root and leaf gates were reopened before repair.
+- 2026-08-27: The d97594f repair adds development/selection causality and Common-blind role separation, replaces the singular residual tolerance with a complete pre-result multi-measure set, and adds S36–S37 plus exact additive/replacement alarms. A new immutable review remains mandatory.
