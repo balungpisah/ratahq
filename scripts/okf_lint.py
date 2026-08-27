@@ -8,8 +8,11 @@ must use an OKF 0.2 value, and internal Markdown links must resolve.  Upstream
 OKF consumers are required to tolerate broken links and may read ``timestamp``;
 those two failures here are house authoring rules, not extra OKF core claims.
 
-``--check-index-coverage`` is another house policy.  It makes the root index a
-complete, non-duplicating inventory, although OKF itself makes indexes optional.
+``--check-index-coverage`` is another house policy. It makes the root index a
+complete, non-duplicating inventory of concept cards, although OKF itself makes
+indexes optional. Markdown files below ``references/`` are preserved source
+documents rather than concept cards; they are checked only as readable files
+and may intentionally lack OKF frontmatter.
 The optional ``okf.json`` profile manifest is never version authority: only the
 bundle-root ``index.md`` may declare ``okf_version``.
 """
@@ -500,7 +503,11 @@ def lint(bundle: Path, check_index_coverage: bool) -> list[str]:
         return [f"{bundle}: bundle root is not a directory"]
 
     markdown_files = sorted(bundle.rglob("*.md"), key=lambda path: path.relative_to(bundle).as_posix())
-    concepts = [path for path in markdown_files if path.name not in RESERVED]
+    concepts = [
+        path
+        for path in markdown_files
+        if path.name not in RESERVED and path.relative_to(bundle).parts[0] != "references"
+    ]
     root_index_body = ""
     for path in markdown_files:
         relative = path.relative_to(bundle)
@@ -515,6 +522,9 @@ def lint(bundle: Path, check_index_coverage: bool) -> list[str]:
                 root_index_body = body
         elif path.name == "log.md":
             validate_log(bundle, path, text, errors)
+        elif relative.parts[0] == "references":
+            # Preserved source documents are deliberately not concept cards.
+            continue
         else:
             validate_concept(bundle, path, text, errors)
 

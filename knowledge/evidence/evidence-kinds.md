@@ -7,6 +7,9 @@ tags:
   - claims
   - provenance
 status: draft
+normative_stability: mixed
+mechanism_maturity: candidate
+evidence_level: reasoned
 ---
 
 # Evidence kinds

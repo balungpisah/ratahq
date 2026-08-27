@@ -1,5 +1,8 @@
 # Gates: Evidence and rating integration
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: Evidence semantics support concise rating without collapsing provenance or overstating truth.
 
 - [x] G1: Evidence and rating leaf gates are fully met.

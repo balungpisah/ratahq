@@ -1,5 +1,8 @@
 # Gates: Lineage and tooling integration
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: Source testimony is preserved faithfully and the resulting bundle is mechanically trustworthy.
 
 - [x] G1: Lineage and tooling leaf gates are fully met.

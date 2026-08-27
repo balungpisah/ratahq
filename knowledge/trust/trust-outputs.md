@@ -1,36 +1,47 @@
 ---
 type: Model
 title: Trust outputs
-description: Network standing, recipient-relative trust, and evidence sufficiency answer different questions and must be presented separately.
+description: Common standing, recipient-relative trust, evidence sufficiency, and bounded substantive assessment answer different questions and must be presented separately.
 tags:
   - trust
   - standing
   - projection
-status: stable
+status: draft
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Trust outputs
 
-## Network standing
+Every output is requested against the same canonical [bounded reliance proposition](reliance-proposition.md). Its entrusted act, expected behavior, relying party, subject, beneficiaries and harmed parties, conditions, domain concepts, time horizon, reversibility, consequence class, and decision informed parameterize input and path eligibility, the permitted output form, comparison, refusal, recipient duties, and validation. A material field change creates a new proposition and requires renewed eligibility; a broad domain or purpose label is insufficient.
 
-**Network standing** is a system-wide, domain-specific prior derived from a declared graph snapshot, eligible typed transitions, governed trust anchors, and a versioned method. It asks: *given the system's declared roots and eligible relationships in this domain, how much supported standing reaches this subject?*
+## Common standing
 
-It is useful for cross-community discovery and for recipients with little local graph context. It is not “how trustworthy is this person?” A standing result always carries domain, represented period, graph coverage, anchor policy, method version, uncertainty, and a route to explanation. It may be unavailable where the graph or anchors are too weak. Its full contract is in [network standing](network-standing.md).
+**Common standing** is the public, system-common mode in the network-standing family: a `limited-reversible`, domain-specific discovery prior derived for a bounded reliance proposition or an approved class of materially equivalent propositions from one common authorized input universe, declared graph snapshot, eligible typed transitions, governed trust anchors, and versioned method. It asks: *for this proposition scope, public anchor policy, common input universe, graph snapshot, time, and method, how much supported standing reaches this participating identity context?*
+
+It is useful for cross-community discovery and for recipients with little local graph context. It is not “how trustworthy is this person?” Private or recipient-relative inputs never affect it. A standing result always carries its mode, domain, represented period, graph coverage, anchor policy, method version, uncertainty, and a route to explanation. It may be unavailable where the public graph, identity/influence bound, or anchors are too weak. Its full mode contract is in [network standing](network-standing.md). The card's Internal experiment mode is not a person-facing trust output and cannot affect standing or treatment.
 
 ## Recipient-relative trust
 
-**Recipient-relative trust** asks: *given this recipient's declared roots, purpose, prior relationships, and direct experience, what justified prior may it use with this subject for this domain?* It may use network standing as one input, but does not simply relabel it. The projection explains the relative contribution of recipient roots, system anchors, portable community evidence, and direct experience.
+**Recipient-relative trust**, delivered as the Purpose-relative projection mode, asks: *for this reliance proposition, given this recipient's declared roots, prior relationships, and relevant direct experience, what justified prior may it use with this subject under the proposition's conditions?* It may use Common standing as a separately labeled public input, but does not simply relabel it. The projection explains the distinct contribution of recipient roots, system anchors, portable community evidence, and direct experience.
 
-A recipient with no roots may receive only a carefully labeled network-standing prior. A recipient with relevant experience should receive a more personalized result. Different recipients can obtain different outputs without implying that truth changes by observer. See [recipient-relative trust](recipient-relative-trust.md).
+A recipient with no roots may receive only carefully labeled Common standing. A recipient with relevant experience may receive a purpose-bound local result. Different recipients can obtain different outputs without implying that truth changes by observer, and those privacy views are not comparable with each other or with Common standing. See [recipient-relative trust](recipient-relative-trust.md).
 
 ## Evidence sufficiency
 
-**Evidence sufficiency** asks whether authorized evidence meets a public minimum to answer a bounded substantive question. It considers coverage, relevance, authority, independence, recency, accessibility, conflict, and observation limits. It is orthogonal to standing: high standing cannot manufacture evidence for a specific capability, and low standing does not negate strong direct evidence.
+**Evidence sufficiency** asks whether authorized evidence meets a public minimum to answer a bounded substantive question. It considers observation coverage, source integration status, disclosure scope, profile satisfaction, relevance, authority, independence, recency, accessibility, conflict, and observation limits. It is orthogonal to standing: high standing cannot manufacture evidence for a specific capability, and low standing does not negate strong direct evidence.
 
 The non-leakage result is one of: sufficient for the named question, limited to a narrower question, or not answerable from authorized evidence. It must not reveal, count, characterize, or hint that undisclosed adverse material exists. See [evidence sufficiency](evidence-sufficiency.md).
 
+## Bounded substantive assessment
+
+**Bounded substantive assessment** asks: *given sufficient authorized evidence, what conclusion does this accountable interpreter reach about this exact question under this declared method?* It owns the favorable, unfavorable, mixed, categorical, or refusal conclusion that the other outputs do not.
+
+An assessment identifies its Question, Interpreter, Method, Evidence and canonical dependencies, Conclusion, Uncertainty, Lifecycle, and Contest route. Standing may be a labeled prior but cannot manufacture evidence; sufficiency permits an answer but does not choose its favorability. See [bounded substantive assessment](bounded-substantive-assessment.md).
+
 ## Presentation rule
 
-An interface may put the three outputs near each other, but it cannot combine them into one unlabeled number, color, or rank. If a compact rating is used, its definition names exactly which output it compresses. Comparison is admissible only across materially compatible domains, purposes, graph and method versions, anchor policies, evidence standards, and time boundaries.
+An interface may put the four outputs near each other, but it cannot combine them into one unlabeled number, color, or rank. A compact rating names exactly which output it presents. When it presents a substantive Conclusion, it points to the assessment that authored that conclusion; the rating is not a fifth interpretation. Comparison is admissible only across materially compatible questions, domains, purposes, graph and method versions, anchor policies, evidence standards, and time boundaries.
 
 The eventual numeric or categorical forms remain open in [rating form](../rating/rating-form-open-question.md).

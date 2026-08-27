@@ -1,5 +1,8 @@
 # Gates: Vision and product boundary
 
+Historical gate record: preserved as evidence of the initial passport-first build; not current readiness evidence.
+historical: true
+
 Scope: Stable north star, problem definition, infrastructure boundary, and founding laws.
 
 - [x] G1: Four vision concepts exist with conformant frontmatter.

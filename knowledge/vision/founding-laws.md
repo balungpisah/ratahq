@@ -7,6 +7,9 @@ tags:
   - principles
   - trust
 status: stable
+normative_stability: agreed
+mechanism_maturity: unspecified
+evidence_level: reasoned
 ---
 
 # Founding laws
@@ -31,7 +34,7 @@ Trust has a source, subject, relationship, domain, direction, time, and authorit
 
 ## 5. Global substrate does not imply universal meaning
 
-The Typed trust graph and some computations may span the same system. Every output still declares its domain, purpose, anchors, graph snapshot, and method. Network standing is a system-wide contextual prior, never a universal rank.
+The Typed trust graph and some computations may span the same system. Every output still declares its bounded reliance proposition, domain, anchors, graph snapshot, and method. Common standing is a system-wide contextual discovery prior; network standing as a family also includes private purpose-relative and internal experimental modes. None is a universal rank.
 
 ## 6. Ontology determines where trust may travel
 
@@ -86,3 +89,11 @@ A legitimate outside consumer can understand supported paths, terms, authority l
 ## 18. Mechanisms are hypotheses until validated
 
 No implementation language, database, protocol, cryptographic system, identity provider, ontology, propagation formula, threshold, or visual form follows automatically from these laws. The current [Markov proposal](../trust/markov-propagation-hypothesis.md) remains a testable hypothesis.
+
+## 19. Reliance is specified before trust is computed
+
+A domain and purpose label are insufficient. Every consequential request first declares the relying party, subject, entrusted act or discretion, expected behavior, beneficiary, materially harmed parties, protected resource, conditions, horizon, reversibility, consequence class, and exact decision informed. That [bounded reliance proposition](../trust/reliance-proposition.md) constrains evidence, semantic routing, anchor eligibility, output form, recipient assurance, direct-experience relevance, and refusal.
+
+## 20. Authority must be constituted, not merely declared
+
+A written mandate does not legitimize itself. RataHQ, communities, anchors, vocabulary stewards, interpreters, restricted processes, and appeal bodies derive bounded authority through a public [constitutional governance](../governance/constitutional-governance.md) chain with representation, separation of powers, common-control analysis, removal, amendment, and independent appeal.

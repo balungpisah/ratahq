@@ -8,6 +8,9 @@ tags:
   - erasure
   - lifecycle
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Retention, erasure, and exit
@@ -28,6 +31,8 @@ Erasure must propagate to eligible graph views, derived outputs, and future trus
 ## Exit and source loss
 
 A person can close participation and stop future subject-authorized projections without surrendering contest or remedy rights. The exit contract states what is erased, restricted, tombstoned, legally retained, independently controlled by another claimant, or already disclosed. An independently governed public assertion needs its own lawful basis and due process; it cannot be relabeled as the person's continuing participation.
+
+Exit also ends future person-level Common standing, recipient-relative projections, ratings, passport discoverability, and identity resolution by RataHQ. Surviving public claims may remain in their source context, but they cannot be assembled into an ambient dossier or used to recreate current standing. The complete retention, graph eligibility, output eligibility, discoverability, notice, contest, and independent-public-claim rules are in [nonparticipant and post-exit states](../trust/nonparticipant-and-post-exit.md).
 
 When a source disappears, loses authority, reports compromise, or can no longer support inspection, its claims become **orphaned**, **authority-lost**, or **integrity-uncertain** as applicable. Historical existence may remain supportable while current validity or proof is not. Affected graph views and projections become stale, superseded, or not answerable; they do not continue unchanged because an old authenticated record still exists.
 

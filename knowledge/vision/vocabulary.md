@@ -7,6 +7,9 @@ tags:
   - vocabulary
   - contracts
 status: stable
+normative_stability: agreed
+mechanism_maturity: unspecified
+evidence_level: reasoned
 ---
 
 # Canonical product vocabulary
@@ -18,15 +21,28 @@ status: stable
 | **Trust assertion** | A claim that one actor, community, or institution places or withdraws bounded trust in a subject for a named domain, relationship, and time. “Vouch” and “endorsement” are application-language aliases. |
 | **Typed trust graph** | A versioned derivation whose nodes and edges retain identity scope, claim type, domain, authority, direction, time, and lifecycle state. It is global within the same system but never semantically uniform. |
 | **Trust anchor** | A governed source of initial trust mass or pretrust for a particular computation and domain. An anchor is a contestable policy choice, not an algorithmic fact. |
-| **Network standing** | A system-wide, domain-specific derived prior produced from a declared graph snapshot, anchors, and method. It is not universal standing or a property stored on the person. |
+| **Bounded reliance proposition** | The canonical statement of relying party, subject, entrusted act, expected behavior, beneficiary and harmed parties, conditions, protected resource, time, reversibility, consequence class, and exact decision informed. It precedes evidence and graph selection. |
+| **Common standing** | A system-wide, domain-specific discovery prior computed only from a public or otherwise common eligible input universe. It is identical for every observer of the same version and never contains private hidden material. |
+| **Purpose-relative projection** | A private, proposition-specific derivation over authorized inputs. It may traverse the global graph but is not common standing and is not comparable across privacy views. |
+| **Internal experiment** | A nondelivered research computation used to test candidate methods. It grants no authority for a real decision. |
+| **Network standing** | The family name for explicitly noninterchangeable common-standing, purpose-relative, and internal experimental modes. It is never universal standing or a stored property of the person. |
 | **Recipient-relative trust** | A projection from a named recipient's roots, purpose, and direct experience toward a subject in a named domain. It answers “why may this recipient begin with this prior?” |
 | **Evidence sufficiency** | Whether the authorized evidence meets the public minimum to answer a bounded question. Insufficient means not answerable, not untrustworthy. |
+| **Bounded substantive assessment** | A derived answer to an admissible evidence question, with named interpreter, method, conclusion, uncertainty, lifecycle, and contest. It is distinct from sufficiency and from its rating presentation. |
 | **Trust projection** | A purpose-bound package of evidence, scope, derived outputs, explanation, uncertainty, and lifecycle status released to an authorized recipient. |
 | **Passport** | A person-centered interface over authorized ledger material and projections. It is one application pattern, not the ledger itself and never implied complete. |
-| **Rating** | An optional compact presentation of a bounded projection. It may summarize standing, recipient-relative trust, evidence, or another admissible interpretation but cannot fuse them invisibly. |
+| **Rating** | An optional compact presentation of exactly one named derived output. It never creates the underlying assessment and cannot fuse outputs invisibly. |
 | **Recipient** | The accountable party relying on a projection under declared duties. Software is a delivery surface, not the responsible recipient. |
 | **Interpreting authority** | The accountable actor that selects an admissible question, applies a declared method, and authors a derived conclusion. A rating author is an interpreting authority for one rating. |
-| **Edge application** | A product that consumes or contributes to the substrate for a bounded reliance purpose without changing the core laws. |
+| **Edge application** | A product that consumes or contributes to the substrate for a bounded reliance proposition without changing the core laws. |
 | **Vocabulary pack** | A versioned set of domain concepts and relations, with named stewardship and provenance, used to constrain semantic routing. |
+| **Graph coverage** | The eligible nodes, edges, components, and anchor-connected reach represented by a graph view. |
+| **Observation coverage** | The relevant activity, conditions, periods, and vantage points that admitted evidence could observe. |
+| **Source integration status** | Whether relevant source records are connected, absent, unavailable, or known to exist outside integration. |
+| **Disclosure scope** | The subject-authorized or independently authorized material classes and frame released for one projection. |
+| **Profile satisfaction** | Whether supplied material satisfies the declared purpose profile under its named selection regime; it never means representative or person-complete by itself. |
+| **Selection regime** | The rule describing whether evidence is subject-curated, frame-complete, rule-bound sampled, or illustrative and which conclusions that selection permits. |
+| **Recipient assurance package** | The Advisory, Controlled, or Consequential bundle of technical, contractual, audit, and legal controls required by a proposition's governed consequence class. `Assurance-insufficient` and `categorically prohibited` are refusal dispositions, not stronger packages. |
+| **Projection delivery mode** | Live subscription, expiring artifact, fixed historical snapshot, or mandatory online freshness check, with explicit notice-failure behavior. |
 
-These terms describe conceptual responsibilities, not a selected architecture. In particular, “ledger” does not select blockchain, “graph” does not select a graph database, and “Markov” does not yet select a production formula. See the [trust model](../trust/trust-model.md) and [semantic routing](../ontology/semantic-routing.md).
+These terms describe conceptual responsibilities, not a selected architecture. In particular, “ledger” does not select blockchain, “graph” does not select a graph database, and “Markov” does not yet select a production formula. Concept readiness uses the independent axes in [status and readiness](status-and-readiness.md). See the [trust model](../trust/trust-model.md) and [semantic routing](../ontology/semantic-routing.md).

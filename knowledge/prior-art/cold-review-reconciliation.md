@@ -1,24 +1,29 @@
 ---
 type: Decision Register
 title: Cold-review reconciliation
-description: Two independent cold reviews are reconciled into accepted repairs, calibrated severities, and explicit non-findings.
+description: A historical reconciliation records claimed repairs from two earlier reviews whose full reports are not preserved in this repository.
 tags:
   - prior-art
   - review
   - decisions
 status: stable
+normative_stability: historical
+mechanism_maturity: not_applicable
+evidence_level: reasoned
 ---
 
 # Cold-review reconciliation
 
-Two cold reviews tested the first 20-card bundle. Review A was the better discovery audit: it found more actor, ontology, incentive, and lineage gaps and tied them to concrete failures. Review B was the better calibration pass: it was more restrained about what required a new conceptual round, corrected its own transparent-composite overclaim, and correctly treated conformance checks as structural only. RataHQ uses Review A for coverage and Review B for severity calibration.
+This is a **historical decision record**, not independently reproducible review evidence. It states that two cold reviews tested the first 20-card bundle, but their full reports are not preserved here; their independence, exact scope, and quotations therefore cannot now be audited from this repository. The table records the authors' reconciliation claims, not proof that each repair was sufficient. The later preserved [0.2 cold adversarial review](../references/ratahq-okf-0.2-cold-adversarial-review.md) found that several related issues remained only bounded, enforcement-dependent, or unresolved.
+
+The historical account says Review A was the broader discovery audit and Review B the more restrained calibration pass. That comparison is retained as testimony about the process, not as current validation.
 
 ## Disposition
 
 | Review finding | Disposition and repair |
 | --- | --- |
-| A B1 / B F1 — omission and materiality | **Accepted, blocker resolved.** A purpose profile names the rating author and sufficiency rule. Undisclosed facts are never exposed or hinted; insufficient authorized evidence yields a non-adverse not-rateable result. |
-| A B2, B6, M15, M16 / B F2 and amended F3 — recipient behavior | **Accepted, blocker resolved conceptually.** Receipt now has purpose, presentation, recombination, onward-use, retention, update, audit, and remedy duties. Enforcement mechanisms remain for architecture. |
+| A B1 / B F1 — omission and materiality | **Historically recorded as accepted; later review found a blocker.** The earlier repair did not settle selective favorable subsets or protected-input noninterference. Those are now separately specified, subject to final validation. |
+| A B2, B6, M15, M16 / B F2 and amended F3 — recipient behavior | **Historically recorded as conceptually resolved; bounded and enforcement-dependent.** Duties now have assurance classes, downstream privity, notice failure, sanctions, and remedy, but efficacy remains an implementation and field-validation question. |
 | A B3 / B question 10 — overly broad questions | **Accepted.** Whole-person worth, character, integrity, trustworthiness, overall employability, and global rank are prohibited regardless of transparency. |
 | A B4 — unobserved work | **Accepted with honesty constraint.** Alternative retrospective evidence paths are defined, but unsupported self-declaration is not relabeled independent evidence. Unequal observation cannot become adverse inference. |
 | A B5 / B taxonomy assessment | **Review A accepted.** Separation is the law; the six-kind taxonomy is a draft working model and records may express multiple evidence facets. Review B's recommendation to keep it stable was too permissive. |

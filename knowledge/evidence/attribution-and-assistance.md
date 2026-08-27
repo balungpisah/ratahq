@@ -8,6 +8,9 @@ tags:
   - authorship
   - ai
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Attribution, authorship, and assistance

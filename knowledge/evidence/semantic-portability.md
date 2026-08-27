@@ -7,6 +7,9 @@ tags:
   - portability
   - semantics
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Semantic portability

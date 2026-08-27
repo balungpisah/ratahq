@@ -20,7 +20,7 @@ minimal_output=$(python3 "$LINTER" "$MINIMAL_BUNDLE")
 printf '%s\n' "$minimal_output" | grep -Fqx 'OKF 0.2 VALID'
 
 VALID_BUNDLE="$TEST_ROOT/valid"
-mkdir -p "$VALID_BUNDLE/concepts"
+mkdir -p "$VALID_BUNDLE/concepts" "$VALID_BUNDLE/references"
 
 cat >"$VALID_BUNDLE/index.md" <<'EOF'
 ---
@@ -30,6 +30,7 @@ okf_version: "0.2"
 # Concepts
 
 * [Example](concepts/example.md) - Minimal conformant concept.
+* [Preserved review](references/review.md) - Verbatim source, not a concept card.
 EOF
 
 cat >"$VALID_BUNDLE/log.md" <<'EOF'
@@ -51,6 +52,12 @@ producer_extension:
 # Example
 
 Unknown types and metadata are valid. Return to the [index](../index.md).
+EOF
+
+cat >"$VALID_BUNDLE/references/review.md" <<'EOF'
+# Verbatim source
+
+Preserved Markdown sources below references intentionally have no concept frontmatter.
 EOF
 
 valid_output=$(python3 "$LINTER" --check-index-coverage "$VALID_BUNDLE")

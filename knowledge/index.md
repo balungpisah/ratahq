@@ -7,32 +7,49 @@ okf_version: "0.2"
 * [North star](vision/north-star.md) - Trust earned somewhere should help a person begin somewhere new without becoming a universal judgment.
 * [The trust cold-start problem](vision/problem.md) - Community-earned trust becomes inaccessible or misleading when a person crosses a social boundary.
 * [Product boundary](vision/product-boundary.md) - RataHQ is trust-ledger and projection infrastructure for edge applications, not a universal reputation authority.
-* [Founding laws](vision/founding-laws.md) - Eighteen laws govern portable trust, global computation, contextual meaning, person control, and accountable reliance.
+* [Founding laws](vision/founding-laws.md) - Twenty laws govern portable trust, bounded reliance, constituted authority, contextual meaning, person control, and accountable use.
 * [Canonical product vocabulary](vision/vocabulary.md) - Canonical terms separate durable assertions, graph structure, trust outputs, presentation, and use.
+* [Status and readiness](vision/status-and-readiness.md) - Normative stability, mechanism maturity, and evidence level remain independent readiness axes.
 * [Economic alignment](vision/economic-alignment.md) - Revenue cannot purchase disclosure, favorable derivation, anchor power, or authority over a person.
+
+# Constituted authority
+
+* [Constitutional governance](governance/constitutional-governance.md) - RataHQ authority is delegated by a chartered constituency with separation, appeal, and amendment constraints.
+* [Decision rights](governance/decision-rights.md) - Admission, retention, derivation, disclosure, and explanation have explicit proposal, authorization, veto, operation, appeal, and refusal rights.
 
 # Trust spine
 
-* [Trust model](trust/trust-model.md) - Five layers separate ledger, typed graph, network standing, recipient-relative trust, and evidence sufficiency.
+* [Bounded reliance proposition](trust/reliance-proposition.md) - Every consequential request declares the exact relationship, entrusted act, risks, horizon, consequence, and decision before selecting evidence or graph paths.
+* [Trust model](trust/trust-model.md) - Ledger, graph, propagation, four noninterchangeable outputs, presentation, and use remain distinct.
 * [Trust ledger](trust/trust-ledger.md) - Durable scoped assertions and lifecycle events support reproducible derivation without storing a reputation balance.
+* [Semantic object and dependency model](trust/semantic-object-and-dependency-model.md) - Events, observations, claims, artifacts, credentials, assessments, assertions, mappings, policy events, and derivations retain typed dependencies.
 * [Typed trust graph](trust/typed-trust-graph.md) - A global multilayer derivation retains edge meaning so relationships cannot be treated as interchangeable.
-* [Trust outputs](trust/trust-outputs.md) - Network standing, recipient-relative trust, and evidence sufficiency answer different questions.
-* [Network standing](trust/network-standing.md) - A system-wide domain prior supports discovery across the shared graph without becoming universal rank.
+* [Trust outputs](trust/trust-outputs.md) - Standing, recipient-relative trust, sufficiency, and bounded substantive assessment answer different questions.
+* [Network standing](trust/network-standing.md) - Common standing, purpose-relative projection, and internal experiment have noninterchangeable authorization and publication contracts.
 * [Recipient-relative trust](trust/recipient-relative-trust.md) - A recipient-rooted projection explains what prior this recipient may use for one purpose.
 * [Evidence sufficiency](trust/evidence-sufficiency.md) - Sufficiency decides whether authorized evidence can answer a bounded question independently of standing.
+* [Bounded substantive assessment](trust/bounded-substantive-assessment.md) - A named interpreter applies a declared method to authorized evidence and authors a contestable conclusion.
+* [Negative and conflicting signals](trust/negative-and-conflicting-signals.md) - Negative, cautionary, contradicted, disputed, missing, and resolved-unfavorable states retain distinct semantics and channels.
 * [Visibility and derivation authority](trust/visibility-and-derivation-authority.md) - Admission, retention, computation, disclosure, and explanation remain separate permissions.
+* [Disclosure selection](trust/disclosure-selection.md) - Subject-curated, frame-complete, rule-bound, and illustrative regimes constrain what a supplied set may claim.
+* [Identity and influence plurality](trust/identity-and-influence-plurality.md) - Identity non-linkage and common-control influence limits coexist without promising one-human-one-node.
+* [Nonparticipant and post-exit behavior](trust/nonparticipant-and-post-exit.md) - Claim survival, identity resolution, graph eligibility, output eligibility, and discoverability change independently after exit.
 * [Trust anchors and governance](trust/trust-anchors-and-governance.md) - Pretrust allocation requires explicit scope, stewardship, transparency, contest, and capture resistance.
 * [Markov propagation hypothesis](trust/markov-propagation-hypothesis.md) - A typed restartable walk is a testable candidate, not a selected production formula.
+* [Propagation falsification protocol](trust/propagation-falsification-protocol.md) - Candidate propagation must beat declared baselines under graph, attacker, fairness, leakage, and no-propagation tests or be rejected.
 * [Transition from borrowed trust to direct experience](trust/direct-experience-transition.md) - Portable trust helps a relationship begin, then yields to sufficient relevant direct experience.
 * [Edge application contract](trust/edge-application-contract.md) - Applications declare reliance purpose, authorities, requested outputs, recipient duties, and update behavior.
+* [Recipient assurance and remedy](trust/recipient-assurance-and-remedy.md) - Technical, contractual, audit, and legal controls scale with consequence and bind downstream use, sanction, and remedy.
+* [Projection lifecycle delivery](trust/projection-lifecycle-delivery.md) - Delivery modes, acknowledgement, failed notice, refresh, suspension, and stale-use liability govern already released projections.
 * [Technology affordances and limits](trust/technology-affordances-and-limits.md) - Current technology enables a testable global substrate but not truth, universal semantics, or attack-proof identity.
-* [Trust stress scenarios](trust/stress-scenarios.md) - Fifteen scenarios cover honest cold-start, semantic leakage, adversaries, governance, privacy, and lifecycle.
+* [Trust stress scenarios](trust/stress-scenarios.md) - Thirty structured journeys cover honest failures, semantic leakage, adversaries, governance, privacy, lifecycle, and compound attacks.
 
 # Semantic containment
 
 * [Semantic routing](ontology/semantic-routing.md) - Vocabulary relations constrain which trust paths are eligible before propagation determines reach.
 * [ESCO occupational vocabulary pack](ontology/esco-vocabulary-pack.md) - ESCO supports occupational containment but is not a universal ontology of people or trust.
 * [Cross-vocabulary mappings](ontology/cross-vocabulary-mappings.md) - Mappings are versioned consequential claims with evidence, authority, limits, and contest.
+* [Semantic path composition](ontology/semantic-path-composition.md) - Direction, purpose intersection, terminal and discovery mappings, incompatibility, cycles, hop limits, and approval constrain composed transfer.
 
 # Person interface and control
 
@@ -62,7 +79,7 @@ okf_version: "0.2"
 
 * [Admissible rating questions](rating/admissible-rating-questions.md) - Questions remain narrower than people and refuse universal character or trust judgments.
 * [Rating principles](rating/rating-principles.md) - A rating compresses one named trust output without becoming a universal judgment.
-* [Rating vocabulary](rating/rating-vocabulary.md) - Coverage, strength, sufficiency, confidence, uncertainty, completeness, and recency remain distinct.
+* [Rating vocabulary](rating/rating-vocabulary.md) - Outputs, five coverage dimensions, selection, strength, sufficiency, confidence, uncertainty, and recency remain distinct.
 * [Progressive disclosure for ratings](rating/progressive-disclosure.md) - A compact result opens to explanation, graph and method lineage, and permitted proof.
 * [Trust and rating attack model](rating/attack-model.md) - Identity, evidence, graph, anchors, semantics, interpretation, and disclosure all have attack surfaces.
 * [Rating form open question](rating/rating-form-open-question.md) - Percentiles, bands, categories, profiles, evidence indicators, narratives, and refusal remain under evaluation.
@@ -81,7 +98,11 @@ okf_version: "0.2"
 * [Cold-review reconciliation](prior-art/cold-review-reconciliation.md) - Earlier passport-first reviews remain historically accurate and are not misrepresented as trust-model review.
 * [Trust propagation research](prior-art/trust-propagation-research.md) - Four verified papers constrain transitivity, credentials, formal attacks, pretrust, and bounded influence.
 * [Trust-ledger rebase register](prior-art/trust-rebase-register.md) - Every one of the 36 pre-rebase concepts has an explicit disposition.
+* [OKF 0.2 cold adversarial review reconciliation](prior-art/cold-adversarial-review-reconciliation.md) - All 27 findings have explicit repairs, residual risks, and validation obligations.
+* [Fresh cold-review reconciliation](prior-art/fresh-cold-review-reconciliation.md) - The first post-rectification review's six findings and two notes are repaired, regression-guarded, and bound to a new immutable-review obligation.
 
 # Source material
 
 * [Grid first-consumer report](references/grid-first-consumer.txt) - Verbatim testimony from Raya's end-to-end integration with Grid 0.4.0.
+* [OKF 0.2 cold adversarial review](references/ratahq-okf-0.2-cold-adversarial-review.md) - Verbatim 1,098-line independent review that triggered this rectification.
+* [First fresh cold adversarial review](references/ratahq-okf-0.2-final-cold-adversarial-review.md) - Verbatim 432-line review that rejected the dirty rectification workspace with two blockers and exposed six follow-on findings.

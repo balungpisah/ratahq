@@ -7,6 +7,9 @@ tags:
   - job-market
   - passport
 status: draft
+normative_stability: mixed
+mechanism_maturity: candidate
+evidence_level: reasoned
 ---
 
 # Job-market passport
@@ -25,9 +28,9 @@ These are presentation and lifecycle lenses, not evidentiary ranks. Sensitive fo
 
 ## Application view
 
-For one named opportunity and recipient, the person reviews and authorizes a purpose-bound view. It can contain claims, context, evidence, a concise contribution summary, occupational mappings, evidence sufficiency, and an admissible trust projection. It never implies that the passport or person is complete.
+For one named opportunity and recipient, the edge application first declares a [bounded reliance proposition](../trust/reliance-proposition.md): for example, whether this employer may begin a limited working relationship that entrusts a particular role under named supervision, resources, risks, and review conditions. The person then reviews and authorizes a purpose-bound view under a named [selection regime](../trust/disclosure-selection.md). It can contain claims, context, evidence, a concise contribution summary, occupational mappings, evidence sufficiency, and one or more separately labeled trust outputs. It never implies that the passport or person is complete or that a curated set is representative.
 
-The view may help a reader answer narrow questions such as whether evidence supports a particular contribution capability under specified conditions. It cannot answer overall employability, character, universal trustworthiness, or protected-trait questions. A recipient remains responsible for lawful criteria, human review, due process, and the hiring decision.
+The view may help a reader answer narrow questions such as whether evidence supports a particular contribution capability under specified conditions. Common standing is optional discovery context, not a prerequisite for a useful view: strong direct evidence can support a bounded assessment even when the subject or community is disconnected from the graph. Purpose-relative projection, common standing, and internal experiment remain noninterchangeable. The view cannot answer overall employability, character, universal trustworthiness, or protected-trait questions. A recipient remains responsible for lawful criteria, human review, due process, and the hiring decision.
 
 ## ESCO and occupational containment
 
@@ -35,6 +38,6 @@ The application may use the [ESCO vocabulary pack](../ontology/esco-vocabulary-p
 
 ## Integration boundary
 
-RataHQ may supply authorized views to applicant-tracking, portfolio, opportunity-discovery, or assessment applications. It does not host listings, own application routing, rank all candidates, recommend a hiring outcome, compel total disclosure, or allow a recipient to search an ambient dossier. The recipient accepts [downstream duties](../passport/recipient-duties.md), and the application's contribution and consumption rights follow the [edge contract](../trust/edge-application-contract.md).
+RataHQ may supply authorized views to applicant-tracking, portfolio, opportunity-discovery, or assessment applications. It does not host listings, own application routing, rank all candidates, recommend a hiring outcome, compel total disclosure, or allow a recipient to search an ambient dossier. The recipient accepts [downstream duties](../passport/recipient-duties.md) and the technical, contractual, audit, and legal controls required by the proposition's [assurance package](../trust/recipient-assurance-and-remedy.md). The application's contribution and consumption rights follow the [edge contract](../trust/edge-application-contract.md).
 
 The earlier “living CV” vision is retained here as a useful product expression. It is no longer the north star of the substrate.

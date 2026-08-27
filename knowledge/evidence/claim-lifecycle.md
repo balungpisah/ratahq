@@ -7,6 +7,9 @@ tags:
   - lifecycle
   - contestability
 status: draft
+normative_stability: mixed
+mechanism_maturity: candidate
+evidence_level: reasoned
 ---
 
 # Claim lifecycle
@@ -44,6 +47,6 @@ The following matrix is normative. A concrete claim may refine these rules, but 
 
 Several states may apply at once. An expired claim may also be disputed; a superseded claim may later receive a correction; a reviewed outcome may be final within its appeal process and still be revoked for a later-discovered process failure. Interfaces must not compress these into one ambiguous active/inactive flag.
 
-When a lifecycle event changes a graph edge, derived interpretation, standing result, or rating input, downstream conclusions are marked stale and reconsidered rather than silently carried forward. Retaining recipients receive notices under [recipient duties](../passport/recipient-duties.md). Lost, orphaned, or compromised authority uses the states in [retention, erasure, and exit](../passport/retention-erasure-and-exit.md); dispute behavior follows [due process](dispute-due-process.md). The rules for source independence and claim authority remain those in [evidence kinds](./evidence-kinds.md) and [authority and claims](./authority-and-claims.md).
+When a lifecycle event changes a graph edge, assessment, standing result, or rating input, dependent outputs are marked stale and reconsidered rather than silently carried forward. A dependency change creates an update obligation, not a fictional guarantee of convergence. Generated, delivered, acknowledged, failed-notice, stale, invalidated, refreshed, and deleted projection states follow [projection lifecycle delivery](../trust/projection-lifecycle-delivery.md). Lost, orphaned, or compromised authority uses the states in [retention, erasure, and exit](../passport/retention-erasure-and-exit.md); dispute behavior follows [due process](dispute-due-process.md). The rules for source independence and claim authority remain those in [evidence kinds](./evidence-kinds.md) and [authority and claims](./authority-and-claims.md).
 
 The semantic matrix remains draft until erasure, source-loss, and dispute journeys verify that no kind needs a distinct lifecycle event or exception.

@@ -7,6 +7,9 @@ tags:
   - minimization
   - privacy
 status: stable
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
 ---
 
 # Passport admission and minimization

@@ -8,6 +8,9 @@ tags:
   - open-questions
   - architecture
 status: draft
+normative_stability: historical
+mechanism_maturity: not_applicable
+evidence_level: reasoned
 ---
 
 # Inheritance register

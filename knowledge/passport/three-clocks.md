@@ -8,6 +8,9 @@ tags:
   - intent
   - availability
 status: draft
+normative_stability: mixed
+mechanism_maturity: candidate
+evidence_level: reasoned
 ---
 
 # Three clocks of passport information
