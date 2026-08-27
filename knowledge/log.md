@@ -1,5 +1,12 @@
 # Knowledge update log
 
+## 2026-08-28
+
+* **Runtime and HTTP selection**: Three deterministic arXiv screens accounted for 39 unique records and five isolated abstract reads. RataHQ selects Tokio 1.x as its one async runtime, Axum over Tower as its HTTP adapter, and supervised cooperative concurrency with durable effects as the execution model.
+* **Task and cancellation boundary**: A named RataHQ Supervisor owns every first-party long-lived task. Detached handles, unbounded tasks/channels/fan-out, generic authoritative timeouts/retries/buffers, disconnect-as-rollback, unbounded blocking work, and in-memory-only required effects are prohibited.
+* **Admission and shutdown boundary**: Work-class/per-tenant admission defaults to early refusal with reserved critical capacity and explicit starvation bounds. Graceful shutdown is a seven-phase fence/quiesce/cancel/resolve/seal/join/exit protocol; forced termination remains a normal recovery fault resolved by receipts, outbox rows, leases, and checkpoints.
+* **Runtime ecosystem status**: Tokio 1.53.1, Tokio-util 0.7.19, Axum 0.8.9, Tower 0.5.3, and Tower HTTP 0.7.0 are dated evaluation baselines. Actix, Poem, Hyper, Smol, async-std, Glommio, actor/workflow frameworks, Loom, and Turmoil retain explicit counter, fallback, rejected, or conditional dispositions. No implementation or production dependency is accepted.
+
 ## 2026-08-27
 
 * **Authoritative persistence selection**: A Greenfield NeuroArxiv run accounted for 62 unique records across four fixed screens and six isolated abstract reads. RataHQ selects PostgreSQL 18.6 as the dated evaluation baseline for normalized relational current state, append-addressable lifecycle history, protected payload separation, operation receipts, causal obligations, and transactional outbox rows in one authoritative transaction.

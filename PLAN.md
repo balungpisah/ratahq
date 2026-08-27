@@ -230,7 +230,7 @@ Depth: tree 6   Operating mode: NeuroArxiv greenfield
 - **Scope invariant:** tenant/application keys and constraints remain explicit; forced RLS with transaction-local reset-safe context is defense in depth, not product authorization.
 - **Delivery invariant:** outbox state is durable; notification is only a hint; internal consumers are idempotent and gap-aware; external exactly-once claims require authoritative receiver acceptance evidence.
 - **Recovery invariant:** WAL/PITR restores database bytes, not current authorization. Restores remain quarantined until later erasure/revocation/exit is reconciled and derived state is rebuilt.
-- **Stage invariant:** PostgreSQL is conceptually selected with 18.6 as a dated evaluation baseline. SQLx and test crates are spike candidates only; implementation, topology, runtime, web framework, broker, cloud, and production readiness remain unselected.
+- **Stage invariant:** PostgreSQL is conceptually selected with 18.6 as a dated evaluation baseline. SQLx and test crates are spike candidates only. At this stage implementation, topology, runtime, web framework, broker, cloud, and production readiness remained unselected; the later runtime stage selects Tokio/Axum without authorizing the others.
 
 ### Tree
 
@@ -247,3 +247,34 @@ Depth: tree 6   Operating mode: NeuroArxiv greenfield
 - 2026-08-27: PostgreSQL is selected as the initial authoritative database. Relational current state, lifecycle journal, protected payload, operation receipt, causal obligations, and outbox commit atomically; full event sourcing is rejected as the default reconstruction model.
 - 2026-08-27: PostgreSQL 18.6 and SQLx 0.9.0 are evaluation baselines, not accepted production dependencies. Ten executable acceptance gates retain transaction, isolation, unknown-commit, scope, erasure, outbox, rebuild, restore, migration, and operability proof obligations.
 - 2026-08-27: The persistence documentation is conceptually complete and integrated. Implementation remains unauthorized; current workload, topology, continuity, residency, performance, maintainer, and operational evidence may change physical tactics but may not weaken the semantic invariants.
+
+## Rust runtime, HTTP, and worker execution selection
+
+Depth: tree 7   Operating mode: NeuroArxiv greenfield
+
+### Contract
+
+- **Runtime invariant:** Tokio is the one async runtime. One explicitly configured runtime exists per process; nested or alternate application runtimes require a renewed decision.
+- **Adapter invariant:** Axum/Tower own HTTP and outer middleware only. Framework, protocol, task-local, trace, and SQLx types cannot enter the pure domain kernel or become authority.
+- **Ownership invariant:** every first-party spawned task has a named supervisor, work class, causal operation, capacity/deadline/cancellation contract, failure policy, and join/drain path. Required work is durable before it is transiently scheduled.
+- **Cancellation invariant:** disconnect, timeout, dropped future, task abort, panic, shutdown, and process death never establish authoritative rollback. The persistence runner and operation receipt resolve exact outcomes.
+- **Capacity invariant:** work-class and per-tenant admission occurs before task creation, defaults to early refusal rather than hidden buffering, preserves bounded critical capacity, and declares starvation limits.
+- **Blocking invariant:** runtime workers never perform uncontrolled blocking or CPU-heavy work. Started blocking work is treated as unabortable and must be bounded or process-isolated.
+- **Shutdown invariant:** fence, ingress quiescence, cancellation request, transaction resolution, worker sealing, child joining, telemetry, and exit form one tested protocol; forced termination remains an expected recovery fault.
+- **Stage invariant:** Tokio/Axum/Tower are conceptually selected with dated evaluation baselines. Implementation, dependency admission, process placement, TLS/ingress, serialization, cloud, cryptographic/identity stack, graph compute, and production readiness remain open.
+
+### Tree
+
+- 7 Select Rust runtime, HTTP, and execution semantics ............... G53–G57
+  - 7.1 Research execution prior art with complete accounting ........ `gates/technology-selection/leaf-runtime-execution.md` X1
+  - 7.2 Select runtime, HTTP adapter, and owned supervision ........... `gates/technology-selection/leaf-runtime-execution.md` X2
+  - 7.3 Specify cancellation, capacity, blocking, and shutdown ........ `gates/technology-selection/leaf-runtime-execution.md` X3
+  - 7.4 Classify ecosystem and verification candidates ............... `gates/technology-selection/leaf-runtime-execution.md` X4
+  - 7.5 Integrate, mutation-test, and preserve prior suites ........... `gates/technology-selection/leaf-runtime-execution.md` X5
+
+### Status log
+
+- 2026-08-28: Three no-widen arXiv screens produced 14, 20, and 10 unique records with five cross-screen duplicates: 39 total. Five finalists were read abstract-only in isolated turns.
+- 2026-08-28: Tokio 1.x is selected as the one async runtime and Axum over Tower as the initial HTTP adapter. RataHQ owns supervision, task lifecycle, work-class admission, cancellation meaning, shutdown, and durable-effect recovery.
+- 2026-08-28: Actix Web remains the strongest HTTP counter-candidate; Smol is the viable alternate runtime. Neither solves a measured hard gap, while async-std is discontinued and Glommio targets an unmeasured Linux thread-per-core workload.
+- 2026-08-28: The documentation stage is complete with eleven executable acceptance gates and eleven destructive mutations. Implementation and production dependency admission remain unauthorized.

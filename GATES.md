@@ -273,3 +273,30 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: bash scripts/test_technology_selection.sh
   EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
   EVIDENCE: The aggregate runner replays seven language and ten persistence mutations, complete OKF/index validation, the prior reference-architecture suite, both technology leaf ledgers, placeholder scan, and diff hygiene. Rust and PostgreSQL are conceptually selected; runtime, framework, external broker, graph engine, cloud, cryptographic suite, physical topology, implementation, and production readiness remain open.
+
+## Rust runtime, HTTP, and worker execution selection
+
+- [x] G53: A bounded Greenfield packet accounts for 39 unique arXiv records, five isolated abstract reads, three fixed screens, and current official Rust ecosystem documentation without claiming exhaustive or production evidence.
+  CHECK: python3 scripts/check_runtime_execution_decision.py knowledge --check research
+  EXPECT: /RUNTIME RESEARCH: complete/
+  EVIDENCE: The complete ledger records 14, 20, and 10 unique screen results, five third-screen duplicates, 39 exact unique IDs, 5 finalists, 12 supporting/trap records, and 22 exclusions. The synthesis preserves paper-specific limits, scores, one recommendation, first step, load-bearing risk, alternates, and open execution-envelope thread.
+
+- [x] G54: Tokio is selected as the one async runtime and Axum over Tower as the HTTP adapter under RataHQ-owned supervised cooperative concurrency with durable effects.
+  CHECK: python3 scripts/check_runtime_execution_decision.py knowledge --check decision
+  EXPECT: /ASYNC RUNTIME DECISION: Tokio/ and /HTTP ADAPTER DECISION: Axum over Tower/ and /EXECUTION MODEL: supervised cooperative concurrency with durable effects/
+  EVIDENCE: One runtime per process, one named Supervisor seam, closed subsystem exits, observed panics, joined local fan-out, durable post-commit work, thin HTTP/application ports, and prohibitions on detached/unbounded work define the execution model.
+
+- [x] G55: Disconnect, deadline, cancellation, task abort, blocking work, overload, panic, graceful shutdown, forced termination, and restart cannot manufacture rollback or lose required work silently.
+  CHECK: python3 scripts/check_runtime_execution_decision.py knowledge --check decision
+  EXPECT: /EXECUTION MODEL: supervised cooperative concurrency with durable effects/
+  EVIDENCE: The decision distinguishes six cancellation/effect phases, prohibits generic authoritative timeout/retry/buffer layers, defines work-class/per-tenant early admission, treats started blocking work as unabortable, specifies a seven-phase shutdown protocol, and keeps eleven executable acceptance gates.
+
+- [x] G56: Current runtime, HTTP, supervision, observability, alternate, and verification candidates have exact dated versions and evidence-limited dispositions.
+  CHECK: python3 scripts/check_runtime_execution_decision.py knowledge --check ecosystem
+  EXPECT: /RUNTIME ECOSYSTEM: dispositioned/
+  EVIDENCE: Tokio/Tokio-util/Axum/Tower/Tower HTTP and tracing are selected or preferred candidates; Actix/Poem/Hyper are counter/fallback candidates; Smol/async-std/Glommio are explicitly dispositioned; Tokio-test/Loom/Turmoil remain bounded verification tools.
+
+- [x] G57: Runtime selection is indexed, linked, mutation-tested, noncontradictory with Rust/PostgreSQL, placeholder-free, and preserves prior suites without authorizing implementation or physical topology.
+  CHECK: bash scripts/test_technology_selection.sh
+  EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
+  EVIDENCE: The aggregate runner replays eleven runtime, ten persistence, and seven language mutations; complete OKF/index and reference-architecture suites; three technology leaf ledgers; placeholder scan; and diff hygiene. Process placement, TLS/ingress, serialization, identity/crypto, cloud, graph compute, implementation, dependency acceptance, and production readiness remain open.
