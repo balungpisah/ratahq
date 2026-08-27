@@ -8,7 +8,7 @@ tags:
   - events
   - integrations
 status: draft
-normative_stability: proposed
+normative_stability: agreed
 mechanism_maturity: conceptually_selected
 evidence_level: reasoned
 ---
@@ -89,11 +89,11 @@ Release is blocked by a mutation without idempotency or conflict semantics; call
 
 ## Technology-selection boundary
 
-This contract does not require REST, GraphQL, gRPC, a particular event format, gateway, queue, signing algorithm, schema registry, SDK language, or webhook vendor. Transport and tooling choices must preserve the same application isolation, semantics, compatibility, failure, security, observability and lifecycle guarantees.
+This contract was originally technology-neutral: it did not itself require REST, GraphQL, gRPC, a particular event format, gateway, queue, signing algorithm, schema registry, SDK language, or webhook vendor. The later [multi-application integration protocol decision](multi-application-integration-protocol-decision.md) now selects OpenAPI 3.1.2/JSON Schema 2020-12 REST/JSON, a narrow RataHQ OAuth authorization server, RFC 9457 problems, durable command receipts, CloudEvents 1.0.2 webhooks described by AsyncAPI 3.1.0, an RFC 9421/RFC 9530 integrity profile, explicit compatibility rules and thin SDKs. Gateway, broker, schema-registry product, first SDK languages, production OAuth-AS implementation, ingress topology and dependency admission remain open. The selected technology must preserve every semantic guarantee in this card and does not authorize implementation or production.
 
 ## Standards used as mechanism references
 
 - [HTTP Semantics, RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html) informs method, conditional request, and retry semantics but does not make arbitrary application commands idempotent.
 - [Problem Details for HTTP APIs, RFC 9457](https://www.rfc-editor.org/rfc/rfc9457.html) supplies an extensible error representation; safe RataHQ categories and redaction remain product responsibilities.
-- [CloudEvents 1.0.2](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md) is a candidate interoperable envelope, not an ordering or exactly-once guarantee.
-- [HTTP Message Signatures, RFC 9421](https://www.rfc-editor.org/rfc/rfc9421.html) is one possible webhook authentication mechanism; key custody, replay bounds, destination binding and rotation still require explicit design.
+- [CloudEvents 1.0.2](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md) is the selected interoperable envelope, not an ordering or exactly-once guarantee.
+- [HTTP Message Signatures, RFC 9421](https://www.rfc-editor.org/rfc/rfc9421.html) plus [Digest Fields, RFC 9530](https://www.rfc-editor.org/rfc/rfc9530.html) are the selected webhook integrity format; the RataHQ profile, custody, replay bounds, destination binding, rotation and implementation conformance remain product responsibilities.

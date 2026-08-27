@@ -292,7 +292,7 @@ Depth: tree 8   Operating mode: NeuroArxiv greenfield
 - **Recovery invariant:** recovery is a separate high-risk quarantined ceremony. Multiple passkeys plus offline single-use recovery codes are preferred; email, SMS, security questions, biography, activity and community graph are never sole proof.
 - **Workload invariant:** confidential applications/workloads use separately registered mTLS or `private_key_jwt` credentials with exact environment, audience, tenant/application, purpose and scope. Client credentials cannot impersonate a person or inherit broad tenant authority.
 - **Transport/custody invariant:** rustls/AWS-LC is the TLS spike baseline; one explicit provider prefers TLS 1.3 and permits TLS 1.2 only for bounded compatibility. Purpose-level `CryptoCustody`, envelope encryption, stable logical plus immutable exact key versions, CBOM and distinct rotation/algorithm/provider transitions prohibit generic crypto authority.
-- **Stage invariant:** the profiles and spike candidates are conceptually selected. Provider/vendor, public authorization-server role, KMS/HSM/CA, ingress/termination, exact at-rest algorithms, dependency admission, implementation, deployment and production readiness remain open.
+- **Stage invariant:** the profiles and spike candidates are conceptually selected. At this stage provider/vendor, public authorization-server role, KMS/HSM/CA, ingress/termination, exact at-rest algorithms, dependency admission, implementation, deployment and production readiness remained open; the later integration-protocol stage selects a narrow RataHQ authorization-server role without selecting its product or authorizing operation.
 
 ### Tree
 
@@ -309,3 +309,35 @@ Depth: tree 8   Operating mode: NeuroArxiv greenfield
 - 2026-08-28: OIDC code + PKCE and WebAuthn passkeys are selected for bounded human authentication. Opaque PostgreSQL-backed browser sessions/access tokens and quarantined recovery preserve current authority and lifecycle rather than embedding it in bearer JWTs.
 - 2026-08-28: Confidential workloads use mTLS or `private_key_jwt`; rustls 0.23.x/AWS-LC is the TLS spike baseline; `CryptoCustody` owns purpose, policy, key lineage, envelope context and separate migration ceremonies.
 - 2026-08-28: Ten executable acceptance rows and destructive documentation mutations keep protocol conformance, binding, recovery, session, workload, TLS, custody, secret exposure and dependency admission open. No implementation, deployment or production dependency is authorized.
+
+## Multi-application integration protocol selection
+
+Depth: tree 9   Operating mode: NeuroArxiv greenfield
+
+### Contract
+
+- **Shell invariant:** each request, grant, operation, subscription and event resolves an exact application, canonical tenant, installation, environment and client. Applications receive opaque application-scoped subject handles and can link their users only through explicit lifecycle transitions.
+- **HTTP/schema invariant:** OpenAPI 3.1.2 with JSON Schema 2020-12 is the contract-first REST/JSON profile; schemas and fixtures are authoritative over derives and generated SDKs. OpenAPI 3.2 waits for a conformance spike.
+- **Delegation invariant:** RataHQ operates a narrow OAuth authorization server/resource server for RataHQ APIs using code + PKCE, mandatory PAR, RAR and resource binding. It is not an OpenID Provider or general login/identity service.
+- **Command invariant:** every consequential command uses the original idempotency key, semantic fingerprint, precondition where applicable and one durable operation receipt. Timeout/disconnect is unknown commit, never rollback.
+- **Query/error invariant:** bounded authorized projections use opaque cursors and RFC 9457 problems while preserving field/row privacy, non-enumeration and explicit freshness/version.
+- **Event invariant:** CloudEvents 1.0.2 structured JSON over HTTPS, AsyncAPI 3.1.0, transactional outbox, stable IDs, per-resource revision/sequence, RFC 9530/RFC 9421 integrity, at-least-once delivery and catch-up replace any exactly-once/global-order claim.
+- **Evolution invariant:** `/api/v1`, explicit additive/breaking classification, machine diff plus semantic review, deprecation replacement/notice/removal boundary and thin reproducible SDKs preserve compatibility without moving authority into generators.
+- **Stage invariant:** the integration protocol is conceptually selected. Product endpoints, OAuth-AS implementation, SDK languages, numeric limits/retention, ingress/issuer topology, broker, dependency admission, implementation, deployment and production readiness remain open.
+
+### Tree
+
+- 9 Select multi-application integration protocol ................... G63–G67
+  - 9.1 Research API/event prior art with complete accounting ....... `gates/technology-selection/leaf-integration-protocol.md` I1
+  - 9.2 Select HTTP/schema, application shell and OAuth role ......... `gates/technology-selection/leaf-integration-protocol.md` I2
+  - 9.3 Select command, event, compatibility and SDK semantics ....... `gates/technology-selection/leaf-integration-protocol.md` I3
+  - 9.4 Classify Rust ecosystem candidates and limits ............... `gates/technology-selection/leaf-integration-protocol.md` I4
+  - 9.5 Integrate, mutation-test, and preserve prior suites .......... `gates/technology-selection/leaf-integration-protocol.md` I5
+
+### Status log
+
+- 2026-08-28: Three exact no-widen screens preserved two zero-result lanes and one two-record event lane. Three bounded term broadenings produced 38 unique candidates; six finalists were read full-text in six isolated reader turns.
+- 2026-08-28: REST/JSON with OpenAPI 3.1.2/JSON Schema 2020-12 is selected over GraphQL and gRPC for the initial public contract. The schema bundle and conformance fixtures, not Rust derives or generated clients, own the wire contract.
+- 2026-08-28: RataHQ conceptually operates a narrow OAuth authorization server for its APIs with mandatory PAR/RAR/PKCE and opaque tokens; it does not become a general OpenID Provider. Exact application/tenant/install/client resolution and scoped subject handles preserve the many-application shell.
+- 2026-08-28: Durable command receipts resolve unknown commit. CloudEvents 1.0.2/AsyncAPI 3.1.0 webhooks use at-least-once delivery, signed raw bytes, resource revision/sequence, dead letter and pull reconciliation. Compatibility and SDK rules are explicit.
+- 2026-08-28: Sixteen executable acceptance rows and destructive documentation mutations keep protocol conformance, interoperability, OAuth implementation, dependency admission and production validation open. No implementation or deployment is authorized.
