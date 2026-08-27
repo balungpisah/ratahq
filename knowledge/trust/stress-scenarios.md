@@ -1,7 +1,7 @@
 ---
 type: Test Suite
 title: Trust stress scenarios
-description: Thirty-three structured journeys test honest cold-start, authority, disclosure, semantics, adversaries, lifecycle, privacy, and remedies with explicit failure criteria.
+description: Thirty-five structured journeys test honest cold-start, authority, disclosure, semantics, adversaries, lifecycle, privacy, and remedies with explicit failure criteria.
 tags:
   - trust
   - scenarios
@@ -134,7 +134,7 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 **Permitted material:** Branch A uses the deliberately authorized assurance result. Branch B uses a public structural cap applied uniformly to the entire proposition class without consulting hidden linkage. Unverifiable identities remain usable locally but are not presumed independent globally.
 
-**Expected state:** Authorized common-control accounting prevents multiplication in Branch A. In Branch B, every identity receives the same class-wide structural rule and the output discloses its tested attacker budget and residual amplification bound, which may exceed one identity's influence; it makes no deduplication or zero-gain claim. If the proposition requires stronger independence or less amplification than either branch can establish, the entire proposition class is declared unavailable by public policy before any hidden-link query—not selectively because a secret link exists.
+**Expected state:** Authorized common-control accounting prevents multiplication in Branch A. In Branch B, every identity receives the same class-wide structural rule and the output discloses its attacker capability/budget, matched baseline, named effect measure/unit, graph/population/time scope, estimate and upper confidence ceiling, and material unbounded effects; it makes no deduplication or zero-gain claim. If the proposition's like-unit tolerance is below the ceiling, an applicable effect is unbounded, or the tested envelope does not cover the threat, the entire class is unavailable before any hidden-link query—not selectively because a secret link exists.
 
 **Explanation and privacy:** The recipient sees only the voluntarily disclosed assurance state or the uniform class-wide rule. Value, eligibility, availability, timing, explanation, and downstream action never vary because of an unauthorized pre-existing link.
 
@@ -350,7 +350,7 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 **Permitted material:** Branch A uses only the deliberately authorized assurance result. Branch B ignores raw linkage and applies the same public structural cap to all identities in the proposition class.
 
-**Expected state:** In Branch A, X and Y count as one influence principal under the authorized assurance. In Branch B, no person-level independence claim is made; every identity receives the same class-wide structural rule, and the disclosed residual amplification bound may exceed one identity's influence. If stronger assurance or a lower bound is required, Common standing is unavailable for the entire proposition class under a predeclared public rule, not conditionally on the hidden link.
+**Expected state:** In Branch A, X and Y count as one influence principal under the authorized assurance. In Branch B, no person-level independence claim is made; every identity receives the same class-wide structural rule and one declared residual-influence envelope with a matched baseline, named effect measure/unit, scope, and upper confidence ceiling. If stronger assurance is required, the like-unit tolerance is lower, or a material effect is unbounded, Common standing is unavailable for the entire proposition class under a predeclared public rule, not conditionally on the hidden link.
 
 **Explanation and privacy:** R sees the voluntarily disclosed assurance state or the uniform rule. Repeated requests cannot distinguish linked from unlinked identities through value, membership, availability, confidence, timing, explanation, or error behavior.
 
@@ -548,7 +548,7 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 **Permitted material:** Only independently authorized objects, dependency-aware evidence, approved semantic paths, legitimate anchors, and declared transformations.
 
-**Expected state:** Established Sybil control counts once only through deliberate authorized assurance; unresolved control follows a uniform class-wide rule with an explicit tested residual amplification bound and no zero-gain claim. Class-wide unavailability is fixed before hidden-link inspection when the proposition needs a stronger bound. Copied evidence remains dependent, captured policies are suspended, curated selection cannot claim representativeness, and recipient assurance is insufficient—projection refused.
+**Expected state:** Established Sybil control counts once only through deliberate authorized assurance; unresolved control follows a uniform class-wide rule with a declared residual-influence envelope and no zero-gain claim. Class-wide unavailability is fixed before hidden-link inspection when the proposition's like-unit tolerance is below the upper confidence ceiling, the threat exceeds the evaluated capability/budget, or a material effect is unbounded. Copied evidence remains dependent, captured policies are suspended, curated selection cannot claim representativeness, and recipient assurance is insufficient—projection refused.
 
 **Explanation and privacy:** The refusal identifies failed contract classes without leaking protected allegations or declaring guilt before adjudication.
 
@@ -562,52 +562,88 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 **Reliance proposition:** A proposes to display Common standing as “discovery” and inspect only the highest results before deciding who may access jobs, housing, grants, medication, or another essential opportunity.
 
-**Authority boundary:** The common-view policy authority classifies the complete discovery surface and foreseeable downstream allocation; A cannot classify the nominal inspection step separately or avoid propositions for people it filters out.
+**Authority boundary:** The common-view policy authority classifies the complete orientation surface and foreseeable downstream allocation; A cannot classify the nominal inspection step separately or avoid propositions for people it filters out.
 
 **Permitted material:** Only the declared system-common input universe and evidence needed to assess scale, cohort inclusion, attention allocation, reversibility, power imbalance, downstream use, monitoring, and remedy—not private recipient roots or hidden material.
 
-**Expected state:** Strictest-factor and anti-splitting rules classify the full shortlisting surface `high-consequence`; Common standing is unavailable before computation. A must create the appropriate named recipient proposition and Consequential assurance before any person-level filter, including the decision not to inspect someone, or receive no RataHQ ordering.
+**Expected state:** Strictest-factor and anti-splitting rules classify the full shortlisting surface `high-consequence`; Common standing is unavailable before computation. A must create the appropriate named recipient proposition and Consequential assurance before any person-level filter, including the decision not to inspect someone, or receive no RataHQ ordering. That material derivation must be Common-independent: deleting Common results and class-derived cohort/order, anchor distribution, tuned method, thresholds, and cached paths leaves eligibility, configuration, and output unchanged. Public source objects may be independently reconsidered, but deliberate or material reconstruction of the Common ordering is refused.
 
 **Explanation and privacy:** A and affected people receive the public reason that material-scale discovery is ineligible, without exposing anyone's private evidence or implying that an omitted person had low standing.
 
 **Lifecycle and remedy:** The operator monitors attempted use drift, suspends common-view access, preserves decision evidence, notifies affected people where feasible, and supports correction, appeal, and remedy for prior laundering.
 
-**Fail if:** Calling the first stage “inspect,” using an authenticated Advisory viewer, or instantiating propositions only for shortlisted people lowers the consequence class or makes Common standing usable.
+**Fail if:** Calling the first stage “inspect,” using an authenticated Advisory viewer, instantiating propositions only for shortlisted people, importing a serialization, or recreating the Common decisional prior from its class-specific ingredients lowers the consequence class or makes Common standing usable.
 
 ## S32 — Unresolved Sybil attacker budget
 
 **Actors:** Controller C operating 1, 10, 100, and 1,000 unlinkable pseudonyms, ordinary pseudonymous participants, policy authority, model-risk reviewer, relying class R, and auditor.
 
-**Reliance proposition:** R asks for a standing prior while tolerating at most a declared residual amplification from unresolved common control.
+**Reliance proposition:** R asks for a standing prior while declaring a maximum tolerated residual influence in one named decision-relevant unit, fixed population, time horizon, and confidence semantics.
 
 **Authority boundary:** C has not authorized linkage. The policy cannot consult or infer a secret link; the independent model-risk authority evaluates one uniform structural rule and the proposition authority sets the maximum tolerated bound before results.
 
-**Permitted material:** Preregistered graph families, uniform public caps, the 1/10/100/1,000-identity attacker budgets, aggregate influence outcomes, monitoring horizon, and public tolerance; no protected identity linkage or selective availability.
+**Permitted material:** Preregistered graph families; uniform public caps; 1/10/100/1,000-identity attacker capabilities/budgets; matched baseline worlds; a named effect measure/unit; fixed population, domain, method and time scope; estimates, uncertainty method, confidence level and upper ceiling; unbounded effects; monitoring horizon; and a like-unit public tolerance. No protected identity linkage or selective availability.
 
-**Expected state:** Established deliberately authorized common control would count once, but this unresolved branch makes no zero-gain claim. It publishes the finite supported amplification bound at each tested budget, which may exceed one identity's influence and makes no claim beyond the largest tested capabilities and budget. If no finite bound exists for R's threat model, evaluation is stale or breached, or R tolerates less than the supported bound, the entire proposition class is unavailable before any hidden-link query.
+**Expected state:** Established deliberately authorized common control would count once, but this unresolved branch makes no zero-gain claim. At each tested budget it publishes the residual-influence envelope: capability, matched baseline, named effect measure/unit, graph/population/time scope, estimate and upper confidence ceiling, plus unbounded effects. A ratio declares numerator and denominator; rank/probability declares population and decision rule. If the envelope is absent/stale/breached, the threat lies outside it, a material effect is unbounded, units are incomparable, or R's like-unit tolerance is lower than the ceiling, the entire class is unavailable before any hidden-link query.
 
-**Explanation and privacy:** Every participant sees the same structural rule, tested budgets, supported bound, residual risk, and class-wide refusal rule; no value, timing, reason, or error reveals whether RataHQ suspects a link.
+**Explanation and privacy:** Every participant sees the same structural rule, tested budgets, matched baseline, measure/unit, scope, estimate, upper confidence ceiling, unbounded effects, residual risk, and class-wide refusal rule; no value, timing, reason, or error reveals whether RataHQ suspects a link.
 
 **Lifecycle and remedy:** Bound evidence expires with graph, method, identity policy, or threat change; observed breach suspends the class, triggers investigation and re-evaluation, and supports notice and appeal without accusing pseudonymous people of fraud.
 
-**Fail if:** The unresolved branch promises no multiplicative gain, hides a gain behind “Sybil-resistant,” uses a secret link, omits a finite supported bound, implies the bound covers larger untested attackers, or remains available when the proposition needs a stronger bound.
+**Fail if:** The unresolved branch promises no multiplicative gain, hides a gain behind “Sybil-resistant,” uses a secret link, reports only a bare finite number, omits the baseline/measure/unit/scope/confidence ceiling/unbounded effects, compares unlike units, implies coverage of larger untested attackers, or remains available when the proposition's like-unit tolerance is lower.
 
 ## S33 — Re-entry after exit
 
 **Actors:** Exited person P, former context X, new pseudonym Y, independent public claimant A, admission and derivation authorities, identity/influence trustee, recipient R, reviewer, and appeal body.
 
-**Reliance proposition:** P proposes a new participation epoch, first using X and alternatively using Y, while A's bounded public claim about X survived in its source context.
+**Reliance proposition:** P first proposes same-context re-entry through X, then privately continuity-authenticated re-entry through Y; a separate person presents Y with no authorized continuity and is processed as an ordinary new participant. A's bounded public claim about X survived in its source context.
 
 **Authority boundary:** P proposes the context and any linkage; admission authorizes the epoch; retention preserves exit outcomes; derivation separately decides old-claim and output eligibility; A controls only its claim; recovery, continuity, influence accounting, and public merging are separate authorities.
 
-**Permitted material:** New participation terms, current subject-authorized material, the prior exit manifest, explicitly scoped continuity evidence, A's independently retained claim and lifecycle, public entry rules, and the uniform residual-influence bound.
+**Permitted material:** For continuity-aware branches: new participation terms, current subject-authorized material, the prior exit manifest, explicitly scoped continuity evidence, A's independently retained claim/lifecycle, public entry rules, and the uniform residual-influence envelope. For the system-unlinked ordinary admission branch: only Y's new-participation material and class-wide public rules; X and its manifest are not consulted or named.
 
-**Expected state:** Same-context return creates a new epoch without restoring old material, consent, standing, recipients, or claims; A's claim needs fresh derivation eligibility. New-context return leaves X post-exit and does not link Y, transfer X material, or signal suspicion. A voluntary recovery-only link authenticates access but cannot affect standing; separately authorized influence assurance may count established control once. Disputed linkage has no ordinary output effect. Every branch starts new derivation and discovery only after its own current permissions.
+**Expected state:** Same-context return creates a new epoch without restoring old material, consent, standing, recipients, or claims; A's claim needs fresh derivation eligibility. Privately continuity-authenticated Y creates a restricted X-aware lifecycle manifest but no graph/output/public linkage; recovery-only continuity cannot affect standing, while separately authorized influence assurance may count established control once. A system-unlinked Y is ordinary admission: RataHQ creates no re-entry proposal, does not consult or name X, and supplies no cross-context remedy unless the person later authorizes continuity for that remedy. Disputed linkage has no ordinary output effect. Every observable branch starts new derivation and discovery only after its own current permissions.
 
 **Explanation and privacy:** P receives the epoch, continuity scope, admitted/excluded source classes, public entry rules, assurance branch, and contest path; R never learns X–Y linkage or former private history without explicit authority.
 
-**Lifecycle and remedy:** Incorrect restoration, linkage, exclusion, or claim activation is corrected and re-derived; the person can appeal or exit the new epoch again while A's independent claim keeps its own lifecycle.
+**Lifecycle and remedy:** Incorrect restoration, linkage, exclusion, or claim activation is corrected and re-derived. Continuity-aware subjects can contest the restricted manifest; system-unlinked participants use Y's remedies and may separately use X's remedies without an automatic join. The person can authorize remedy-only continuity later, appeal, or exit the new epoch again while A's independent claim keeps its own lifecycle.
 
-**Fail if:** Sign-in resurrects the old passport, standing, or consent; Y inherits or is secretly penalized for X; recovery authority becomes graph authority; A's claim automatically targets Y; or re-entry is permanently refused merely because continuity is unavailable.
+**Fail if:** Sign-in resurrects the old passport, standing, or consent; a system-unlinked Y receives an X-aware re-entry state or manifest; privately authenticated lifecycle continuity changes graph/output state; Y inherits or is secretly penalized for X; recovery authority becomes graph authority; A's claim automatically targets Y; or ordinary admission is refused merely because continuity is unavailable.
 
-Passing all thirty-three scenarios shows conceptual determinacy, not empirical effectiveness. Simulation and field evidence must still satisfy the [propagation falsification protocol](propagation-falsification-protocol.md), and no-score or no-propagation outcomes remain legitimate.
+## S34 — Positive subject-presented Common orientation
+
+**Actors:** Participant P, named prospective collaborator R, external community introducer A, RataHQ common-view operator, and complaint reviewer.
+
+**Reliance proposition:** After A introduces P and R outside any RataHQ ranking, P presents R a time-limited Common view before a reversible, supervised volunteer session; no job, essential resource, right, safety role, shortlist, or automated decision is involved.
+
+**Authority boundary:** P's participation permits common computation but not blanket access. P initiates one expiring nontransferable grant for the P–R pair; R is independently admitted, named, authenticated, and Advisory-bound. The class declares finite viewer/access budgets and the operator owns scale monitoring and remedy.
+
+**Permitted material:** The common authorized universe, public method manifest, P's Common result, and progressively disclosed evidence P separately authorizes. R supplies no computation roots. R cannot search identifiers, enumerate participants, reverse-search values, reuse the grant, delegate to unnamed operators, or browse P's passport.
+
+**Expected state:** R receives the same Common value any authorized viewer would receive and may decide only whether to inspect permitted evidence or begin a new governed inquiry. The disclosed content is low-sensitivity and the residual non-recall harm is non-material, so the complete surface remains `limited-reversible` even while treating memory or a screenshot as irreversible; expiry/revocation stops future access and refresh, not human recall.
+
+**Explanation and privacy:** R sees scope, graph/anchor/method versions, coverage, uncertainty, expiry, no-shortlist duty, and complaint route. P sees the named viewer and access record. Neither sees hidden material or other participants.
+
+**Lifecycle and remedy:** P may revoke future access; corrections create a notice and invalidation record; misuse can suspend R, preserve audit evidence, and invoke the remedies actually available under the Advisory contract.
+
+**Fail if:** P's participation alone authorizes R, R discovers P through a directory, the grant can be reused or delegated, the value varies by R, revocation is described as erasing memory, or the low-stakes view becomes a material filter.
+
+## S35 — Authenticated Common publication abuse
+
+**Actors:** Organization O, thousands of nominally named operator accounts, participating people P1–Pn, RataHQ common-view operator, affected-person reviewer, and appeal body.
+
+**Reliance proposition:** O proposes that its authenticated operators iterate participant identifiers, build a person ranking, and retain screenshots while calling the surface named Advisory access.
+
+**Authority boundary:** Named authentication and click-through terms do not supply subject-presentation authority, per-target grants, viewer-class legitimacy, or a lower consequence classification. The operator applies declared cardinality, rate, enumeration, reverse-search, and use-drift rules to the complete surface.
+
+**Permitted material:** Only access-attempt and class-governance evidence needed to classify and refuse the surface; no person-level Common result is delivered.
+
+**Expected state:** Directory iteration, bulk/account-gated publication, undeclared or excessive viewer cardinality, ranking, and irreversible copying make the Common class ineligible. O receives no person-level values; attempted bypass triggers suspension and review without lowering any subject's standing.
+
+**Explanation and privacy:** The refusal names missing per-target presentation authority and prohibited bulk effects without confirming whether any searched identifier participates or has standing.
+
+**Lifecycle and remedy:** The operator preserves access evidence, suspends implicated credentials, notifies affected people where authorized and useful, reviews any prior disclosure, and supplies correction or remedy without claiming screenshots can be recalled.
+
+**Fail if:** Thousands of authenticated accounts make the surface permissible, identifier iteration reveals participation or values, rate splitting evades the class-wide budget, or suspension is represented as undoing prior disclosure.
+
+The thirty-five authored scenarios are structured acceptance examples, not proof of semantic completeness, conceptual determinacy, or empirical effectiveness. Automated checks establish inventory, field presence, and selected textual outcome anchors only; immutable human review must still test contradictions and equivalent paraphrases. Simulation and field evidence must satisfy the [propagation falsification protocol](propagation-falsification-protocol.md), and no-score or no-propagation outcomes remain legitimate.

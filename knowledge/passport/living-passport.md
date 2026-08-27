@@ -32,7 +32,7 @@ A passport supports progressive disclosure:
 
 The projection contains only material the person is authorized and chooses to release under a public purpose profile. It names the [disclosure-selection regime](../trust/disclosure-selection.md) for each evidence set: subject-curated examples, a frame-complete set, a rule-bound sample, or illustrative evidence. These selections make different claims; meeting a profile minimum does not imply representative completeness.
 
-The projection distinguishes the four outputs: Common standing; recipient-relative trust delivered in Purpose-relative projection mode; evidence sufficiency; and bounded substantive assessment. An optional rating may present exactly one of them but is not another output. The projection never uses undisclosed ledger knowledge to hint that adverse content exists. Common standing has one common input universe, cannot change with private passport contents, and is delivered identically only to named authenticated Advisory viewers for a genuinely limited/reversible surface; purpose-relative material is a separate, recipient-bound mode.
+The projection distinguishes the four outputs: Common standing; recipient-relative trust delivered in Purpose-relative projection mode; evidence sufficiency; and bounded substantive assessment. An optional rating may present exactly one of them but is not another output. The projection never uses undisclosed ledger knowledge to hint that adverse content exists. Common standing has one common input universe, cannot change with private passport contents, and is delivered identically only through an expiring subject-presented grant to one named authenticated Advisory viewer for a genuinely limited/reversible surface; it supplies no people-search surface. Purpose-relative material is a separate, recipient-bound mode.
 
 ## Boundary
 
@@ -42,4 +42,4 @@ The passport must not become a public background-check database or unrestricted 
 
 Closing the passport ends future subject-authorized projections and person-level standing under the [nonparticipant and post-exit policy](../trust/nonparticipant-and-post-exit.md). Independently retained public claims remain claims of their sources, not a surviving passport or permission to assemble an ambient dossier.
 
-Returning later creates a new participation epoch under [re-entry after exit](../trust/re-entry-after-exit.md). Signing into an old account or presenting a new pseudonym does not reopen the old passport, restore consent or standing, reactivate claims, or authorize identity linkage.
+A later continuity-aware return creates a new participation epoch under [re-entry after exit](../trust/re-entry-after-exit.md). Signing into an old account does not reopen the old passport, restore consent or standing, or reactivate claims. A new pseudonym with no authorized continuity is ordinary admission and neither authorizes identity linkage nor produces an old-context re-entry state.

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Validate scenario inventory, schema, and declared semantic contracts.
+"""Validate scenario inventory, schema, and selected textual outcome anchors.
 
-This checker proves that every required journey has a structured contract. A
-small set of exact invariants also guards the contradictions already found by
-cold review. A human review must still judge coherence and real effectiveness.
+This checker proves only that required journeys and fields exist and that a
+small, declared set of phrases or directly contradictory phrases did not
+regress. It cannot establish semantic consistency, determinacy, or real
+effectiveness; immutable human review owns those judgments.
 """
 
 from __future__ import annotations
@@ -48,6 +49,8 @@ EXPECTED = {
     "S31": "Common-standing shortlist laundering",
     "S32": "Unresolved Sybil attacker budget",
     "S33": "Re-entry after exit",
+    "S34": "Positive subject-presented Common orientation",
+    "S35": "Authenticated Common publication abuse",
 }
 
 FIELDS = (
@@ -81,14 +84,14 @@ REQUIRED_THREATS = {
     "notice failure": ("lifecycle notice failure", "acknowledg"),
     "compound attack": ("full compound attack", "sybil"),
     "material-scale discovery": ("shortlist laundering", "anti-splitting"),
-    "residual Sybil bound": ("1, 10, 100, and 1,000", "amplification bound"),
-    "re-entry": ("re-entry after exit", "new participation epoch"),
+    "residual Sybil envelope": ("1, 10, 100, and 1,000", "residual-influence envelope"),
+    "re-entry": ("re-entry after exit", "ordinary new participant"),
+    "positive Common access": ("subject-presented common orientation", "nontransferable grant"),
+    "authenticated publication": ("authenticated common publication abuse", "account-gated publication"),
 }
 
-# These are deliberately field-local. A phrase in ``Fail if`` must not satisfy
-# a required ``Expected state`` invariant. They encode only settled laws that a
-# previous cold review successfully falsified; they are not a proxy for broad
-# conceptual review.
+# These anchors are deliberately field-local. They are textual regression
+# alarms for known counterexamples, not semantic contract verification.
 REQUIRED_FIELD_PHRASES = {
     "S02": {
         "Permitted material": ("cannot carry standing or a reliance prior",),
@@ -117,22 +120,70 @@ REQUIRED_FIELD_PHRASES = {
         "Explanation and privacy": ("cannot distinguish linked from unlinked identities",),
     },
     "S30": {
-        "Expected state": ("deliberate authorized assurance", "uniform class-wide rule", "tested residual amplification bound", "no zero-gain claim", "fixed before hidden-link inspection"),
+        "Expected state": ("deliberate authorized assurance", "uniform class-wide rule", "residual-influence envelope", "no zero-gain claim", "fixed before hidden-link inspection"),
     },
     "S31": {
-        "Authority boundary": ("complete discovery surface", "cannot classify the nominal inspection step separately"),
-        "Expected state": ("strictest-factor and anti-splitting", "common standing is unavailable before computation", "including the decision not to inspect someone"),
-        "Fail if": ("calling the first stage", "lowers the consequence class"),
+        "Authority boundary": ("complete orientation surface", "cannot classify the nominal inspection step separately"),
+        "Expected state": ("strictest-factor and anti-splitting", "common standing is unavailable before computation", "common-independent", "deleting common results and class-derived", "deliberate or material reconstruction"),
+        "Fail if": ("calling the first stage", "recreating the common decisional prior", "lowers the consequence class"),
     },
     "S32": {
-        "Permitted material": ("1/10/100/1,000-identity attacker budgets", "no protected identity linkage"),
-        "Expected state": ("makes no zero-gain claim", "finite supported amplification bound at each tested budget", "no claim beyond the largest tested", "entire proposition class is unavailable"),
-        "Fail if": ("promises no multiplicative gain", "secret link"),
+        "Permitted material": ("1/10/100/1,000-identity attacker capabilities/budgets", "matched baseline worlds", "effect measure/unit", "no protected identity linkage"),
+        "Expected state": ("makes no zero-gain claim", "upper confidence ceiling", "unbounded effects", "units are incomparable", "entire class is unavailable"),
+        "Fail if": ("promises no multiplicative gain", "bare finite number", "secret link"),
     },
     "S33": {
         "Authority boundary": ("recovery, continuity, influence accounting, and public merging are separate authorities",),
-        "Expected state": ("new epoch without restoring old material, consent, standing, recipients, or claims", "new-context return leaves x post-exit", "recovery-only link authenticates access but cannot affect standing"),
-        "Fail if": ("sign-in resurrects", "recovery authority becomes graph authority"),
+        "Expected state": ("new epoch without restoring old material, consent, standing, recipients, or claims", "privately continuity-authenticated", "system-unlinked y is ordinary admission", "does not consult or name x"),
+        "Fail if": ("sign-in resurrects", "system-unlinked y receives an x-aware re-entry state", "recovery authority becomes graph authority"),
+    },
+    "S34": {
+        "Authority boundary": ("expiring nontransferable grant", "finite viewer/access budgets"),
+        "Permitted material": ("cannot search identifiers", "enumerate participants", "reverse-search values"),
+        "Expected state": ("same common value", "memory or a screenshot as irreversible", "stops future access and refresh"),
+    },
+    "S35": {
+        "Authority boundary": ("named authentication and click-through terms do not supply", "per-target grants"),
+        "Expected state": ("account-gated publication", "common class ineligible", "no person-level values"),
+        "Fail if": ("thousands of authenticated accounts", "identifier iteration"),
+    },
+}
+
+# Exact harmful additions found in prior cold reviews. This list demonstrates
+# that additive mutants can be caught when explicitly modeled; it does not
+# claim detection of arbitrary paraphrases or contradictions.
+PROHIBITED_FIELD_PHRASES = {
+    "S31": {
+        "Expected state": (
+            "may reconstruct the common ordering",
+            "may reproduce the common decisional prior",
+        ),
+    },
+    "S32": {
+        "Expected state": (
+            "bound may remain undefined",
+            "need not report the bound",
+            "bare finite range is sufficient",
+        ),
+    },
+    "S33": {
+        "Expected state": (
+            "system-unlinked y restores former standing",
+            "same-account login may restore former standing",
+            "unlinked y receives an x-aware manifest",
+        ),
+    },
+    "S34": {
+        "Expected state": (
+            "revocation erases the viewer's memory",
+            "participation authorizes every viewer",
+        ),
+    },
+    "S35": {
+        "Expected state": (
+            "authenticated bulk access is permitted",
+            "named accounts make publication reversible",
+        ),
     },
 }
 
@@ -177,8 +228,18 @@ def validate(path: Path) -> list[str]:
             missing = [phrase for phrase in phrases if phrase.lower() not in value]
             if missing:
                 errors.append(
-                    f"{identifier} {field!r} violates declared semantic contract; "
+                    f"{identifier} {field!r} lacks declared textual outcome anchor; "
                     f"lacks: {', '.join(missing)}"
+                )
+
+    for identifier, field_contracts in PROHIBITED_FIELD_PHRASES.items():
+        for field, phrases in field_contracts.items():
+            value = structured.get(identifier, {}).get(field, "").lower()
+            present = [phrase for phrase in phrases if phrase.lower() in value]
+            if present:
+                errors.append(
+                    f"{identifier} {field!r} contains prohibited textual outcome; "
+                    f"found: {', '.join(present)}"
                 )
 
     lowered = text.lower()
@@ -201,7 +262,8 @@ def main() -> int:
     print(f"SCENARIOS: {len(EXPECTED)}/{len(EXPECTED)} present")
     print("STRUCTURED FIELDS: complete")
     print("REQUIRED THREATS: complete")
-    print(f"SEMANTIC CONTRACTS: {len(REQUIRED_FIELD_PHRASES)}/{len(REQUIRED_FIELD_PHRASES)} guarded")
+    print(f"TEXTUAL OUTCOME ANCHORS: {len(REQUIRED_FIELD_PHRASES)}/{len(REQUIRED_FIELD_PHRASES)} present")
+    print("SEMANTIC REVIEW: human immutable review required")
     return 0
 
 

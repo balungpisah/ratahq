@@ -19,6 +19,7 @@ FINDINGS = [*(f"B{i}" for i in range(1, 5)), *(f"M{i}" for i in range(1, 17)),
             *(f"MIN{i}" for i in range(1, 6)), *(f"N{i}" for i in range(1, 3))]
 FRESH_FINDINGS = [*(f"F{i}" for i in range(1, 7)), *(f"N-F{i}" for i in range(1, 3))]
 IMMUTABLE_FINDINGS = ["IR-B1", "IR-B2", "IR-M1"]
+FINAL_COLD_FINDINGS = ["FR-B1", "FR-B2", "FR-B3", "FR-M1", "FR-M2", "FR-m1", "FR-N1", "FR-N2"]
 AXES = {
     "normative_stability": {"proposed", "mixed", "agreed", "historical", "superseded"},
     "mechanism_maturity": {"not_applicable", "unspecified", "candidate", "conceptually_selected", "architecture_ready"},
@@ -41,15 +42,33 @@ def require(bundle: Path, relative: str, phrases: tuple[str, ...], errors: list[
             errors.append(f"{relative} lacks contract phrase: {phrase}")
 
 
+def forbid(bundle: Path, relative: str, phrases: tuple[str, ...], errors: list[str]) -> None:
+    """Alarm on exact harmful additions already demonstrated by cold review.
+
+    This is intentionally narrow and does not claim arbitrary contradiction or
+    paraphrase detection.
+    """
+    content = read_card(bundle, relative, errors).lower()
+    for phrase in phrases:
+        if phrase.lower() in content:
+            errors.append(f"{relative} contains prohibited textual outcome: {phrase}")
+
+
 def check_reliance(bundle: Path, errors: list[str]) -> None:
     require(bundle, "trust/reliance-proposition.md", (
         "relying party", "entrusted act", "expected behavior", "beneficiary",
-        "harmed parties", "reversibility", "consequence class", "decision informed",
+        "harmed parties", "reversibility", "maximum tolerated residual influence", "consequence class", "decision informed",
         "field-to-policy", "limited-reversible", "material-controlled",
         "high-consequence", "advisory", "controlled", "consequential",
         "strictest triggered factor", "assurance-insufficient", "categorically prohibited",
-        "common-view proposition class", "complete surface", "names and authenticates its relying party",
+        "common-view proposition class", "complete surface", "names and authenticates the relying party",
         "splitting a consequential workflow", "no exception from consequence classification",
+        "common-independent", "cannot be an input, proxy, semantic reconstruction",
+        "subject-presentation grant", "nontransferable", "cannot erase human memory",
+    ), errors)
+    forbid(bundle, "trust/reliance-proposition.md", (
+        "may be semantically reconstructed for a material decision",
+        "may reconstruct common standing for a high-consequence decision",
     ), errors)
 
 
@@ -69,7 +88,12 @@ def check_standing(bundle: Path, errors: list[str]) -> None:
         "common standing", "purpose-relative projection", "internal experiment",
         "input universe", "visibility", "comparability", "exit", "withhold",
         "noninterchangeable", "common-view access and consequence boundary",
-        "no anonymous publication", "rank or shortlist",
+        "subject-presented, expiring, nontransferable grant", "target enumeration",
+        "authenticated publication", "rank or shortlist", "common-independent",
+    ), errors)
+    forbid(bundle, "trust/network-standing.md", (
+        "any authenticated viewer may query any participating subject",
+        "authenticated directory access is permitted",
     ), errors)
 
 
@@ -114,17 +138,18 @@ def check_lifecycle(bundle: Path, errors: list[str]) -> None:
         "common control", "probing", "residual sybil", "unavailable",
         "deliberately enters", "uniform structural limits", "before any hidden-link query",
         "does not promise zero multiplicative gain", "1, 10, 100, and 1,000",
-        "supported amplification bound",
+        "residual-influence envelope", "technology-neutral tuple rather than a bare number",
+        "matched baseline", "effect measure", "upper confidence ceiling", "unbounded effects",
     ), errors)
     require(bundle, "trust/nonparticipant-and-post-exit.md", (
         "identity resolution", "graph eligibility", "output eligibility",
         "discoverability", "public claim", "return requires a new epoch",
     ), errors)
     require(bundle, "trust/re-entry-after-exit.md", (
-        "new participation epoch", "same-context return", "new-context return without linkage",
-        "voluntary private linkage", "disputed or externally asserted linkage",
+        "new participation epoch", "same-context return", "ordinary new participation with no system linkage",
+        "privately continuity-authenticated re-entry", "disputed or externally asserted linkage",
         "recovery is not graph authority", "no automatic standing carry-over",
-        "whitewashing", "notice", "remedy",
+        "not a re-entry transition", "ordinary admission manifest", "whitewashing", "notice", "remedy",
     ), errors)
     require(bundle, "trust/direct-experience-transition.md", (
         "independent validation", "exposure", "observation opportunity",
@@ -139,6 +164,14 @@ def check_lifecycle(bundle: Path, errors: list[str]) -> None:
     require(bundle, "trust/projection-lifecycle-delivery.md", (
         "live subscription", "expiring", "fixed historical snapshot", "acknowledged",
         "failed notice", "refresh", "stale-use liability",
+    ), errors)
+    forbid(bundle, "trust/identity-and-influence-plurality.md", (
+        "envelope may be an undefined finite number",
+        "need not report the residual-influence envelope",
+    ), errors)
+    forbid(bundle, "trust/re-entry-after-exit.md", (
+        "system-unlinked context restores former standing",
+        "unlinked new participant receives an old-epoch manifest",
     ), errors)
 
 
@@ -168,11 +201,17 @@ def check_findings(bundle: Path, errors: list[str]) -> None:
     immutable_missing = [identifier for identifier in IMMUTABLE_FINDINGS if identifier not in immutable_ids]
     if immutable_missing:
         errors.append(f"immutable-review findings lack disposition: {', '.join(immutable_missing)}")
+    final_register = read_card(bundle, "prior-art/final-cold-review-a9919e5-reconciliation.md", errors)
+    final_ids = set(re.findall(r"^\| (FR-(?:B\d+|M\d+|m\d+|N\d+)) \|", final_register, flags=re.MULTILINE))
+    final_missing = [identifier for identifier in FINAL_COLD_FINDINGS if identifier not in final_ids]
+    if final_missing:
+        errors.append(f"a9919e5 final-review findings lack disposition: {', '.join(final_missing)}")
     require(bundle, "prior-art/trust-rebase-register.md", ("asserts", "does not prove"), errors)
     preserved_reviews = (
         ("references/ratahq-okf-0.2-cold-adversarial-review.md", 1098, "f994eb98cee487a778266fc0df5b64c677f934200315e6812c5da44a28b98d19"),
         ("references/ratahq-okf-0.2-final-cold-adversarial-review.md", 432, "454fa34d75afc7d1b070c38a023d25d6b206710b37ea2d5dd189f8e1c8dda504"),
         ("references/ratahq-okf-0.2-immutable-cold-review.md", 465, "480deb4609592917af738dc2704d1f3c97f37d9ac789952ffc9723b5354fa4d4"),
+        ("references/ratahq-okf-0.2-final-cold-review-a9919e5.md", 385, "78d5a6b9b95cb0ac35556e9328124eb23329915cfe6f98d33aad33675ed0aaf8"),
     )
     for relative, expected_lines, expected_sha in preserved_reviews:
         review = bundle / relative
@@ -241,7 +280,7 @@ OUTPUTS = {
     "mappings": ("SEMANTIC PATH ALGEBRA SHAPE: present",),
     "lifecycle": ("IDENTITY INFLUENCE SHAPE: present", "NONPARTICIPANT STATE SHAPE: present", "DIRECT EXPERIENCE SHAPE: present", "RECIPIENT ASSURANCE SHAPE: present", "DELIVERY FAILURE SHAPE: present"),
     "research": ("RESEARCH CLAIM LABELS: present", "FALSIFICATION CONTRACT SHAPE: present"),
-    "findings": ("REVIEW FINDINGS: 27/27 disposed", "FRESH REVIEW FINDINGS: 8/8 disposed", "IMMUTABLE REVIEW FINDINGS: 3/3 disposed", "HISTORICAL CLAIMS: qualified"),
+    "findings": ("REVIEW FINDINGS: 27/27 disposed", "FRESH REVIEW FINDINGS: 8/8 disposed", "IMMUTABLE REVIEW FINDINGS: 3/3 disposed", "A9919E5 FINAL REVIEW FINDINGS: 8/8 disposed", "HISTORICAL CLAIMS: qualified"),
     "status": ("STATUS AXES: present", "COVERAGE VOCABULARY: present"),
 }
 

@@ -39,7 +39,7 @@ A recipient remains free to consider lawfully obtained independent public inform
 
 ## Return requires a new epoch
 
-Exit never expires merely because the person signs in again, proves control of an old account, creates a new pseudonym, or a source submits another claim. Deliberate return follows the [re-entry after exit](re-entry-after-exit.md) contract: same-context return, new-context return, voluntary scoped linkage, and disputed linkage have different effects; all five permissions are renewed; old standing and consent do not revive; surviving claims need fresh eligibility; and account recovery never implies graph or disclosure authority.
+Exit never expires merely because the person signs in again, proves control of an old account, creates a new pseudonym, or a source submits another claim. A continuity-aware return follows the [re-entry after exit](re-entry-after-exit.md) contract: same-context return, privately continuity-authenticated re-entry, separate influence/public linkage, and disputed linkage have different effects; all five permissions are renewed; old standing and consent do not revive; surviving claims need fresh eligibility; and account recovery never implies graph or disclosure authority. A new context with no authorized continuity is ordinary admission, not an X-aware re-entry state, and no manifest or remedy names X.
 
 ## Exit convergence
 
