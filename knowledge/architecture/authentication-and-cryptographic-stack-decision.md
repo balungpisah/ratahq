@@ -78,14 +78,14 @@ Sender constraint is threat-driven, not decorative. Confidential clients crossin
 
 ## Workload and client authentication
 
-Every application/workload principal has a stable internal `ClientId` plus exact tenant, application, environment, credential, audience and permitted authentication-method records. Certificate subject strings, SANs and JWT `sub` values are adapter inputs, not the internal identity by themselves. Registration, credential activation, overlap rotation, revocation, transfer, suspension and deletion are explicit authoritative transitions.
+Every application client has a stable internal `ClientId` plus exact tenant, application, environment, credential, audience and permitted authentication-method records. A non-human workload has a separate registered `WorkloadPrincipalId`; one or more clients may authenticate it only under the exact cardinalities in the OAuth lifecycle. Neither identifier is a `SubjectId` or application membership. Certificate subject strings, SANs and JWT `sub` values are adapter inputs, not internal identities by themselves. Registration, credential activation, overlap rotation, revocation, transfer, suspension and deletion are explicit authoritative transitions.
 
 The preferred confidential-client methods are:
 
 - **mTLS** where both ends and certificate issuance/rotation/revocation can be operated and tested; and
 - **`private_key_jwt`** where the authorization endpoint can validate a short-lived, one-use client assertion with exact issuer/subject equal to the registered client, exact audience, expiry and replay-protected `jti` under an allowlisted algorithm/key.
 
-Client credentials grant is permitted only for the client's own bounded workload authority. It cannot impersonate a person, inherit a tenant administrator, link a user, admit evidence or obtain broader scope because the application hosts many users. Client-secret authentication is compatibility-only; secrets are never accepted from public clients. Bootstrap and genesis remain governed by their narrower one-use ceremony, not by a permanent master API key.
+Client Credentials is permitted only through the separate subjectless workload variant defined by the [OAuth delegation and grant lifecycle](oauth-delegation-and-grant-lifecycle.md). Successful mTLS or `private_key_jwt` authenticates the client but grants no authority by itself: issuance requires one explicit current `WorkloadMandateDecision` and `WorkloadAuthorizationGrant`, complete current-authority revalidation and a tagged short-lived workload token. The variant has no fake/null `SubjectId`, human membership, human consent or refresh family and cannot convert into human delegation. It cannot impersonate a person, inherit a tenant administrator, link/recover a user, admit evidence, delegate onward or access a portable human view. Client-secret authentication is compatibility-only; secrets are never accepted from public clients. Bootstrap and genesis remain governed by their narrower one-use ceremony, not by a permanent master API key.
 
 ## Transport and cryptographic custody
 
@@ -149,7 +149,7 @@ Before any implementation dependency is accepted, a disposable vertical slice mu
 
 Reassess this decision on a material WebAuthn/OIDC/OAuth security revision; selected-crate abandonment or critical advisory; provider/browser/authenticator incompatibility; cryptographic deprecation; jurisdiction/FIPS/PQ requirement; repeated account takeover, recovery or token incident; inability to meet revocation/rotation bounds; deployment topology change; or authentication contract change. Dated crate baselines expire before dependency admission and are refreshed at every implementation freeze.
 
-The first executable step is one disposable Axum/PostgreSQL slice with one pre-registered OIDC route, two passkeys for one context, one opaque browser session, one mTLS or private-key-JWT workload and a fake custody provider. It injects every boundary fault above and deletes all test data afterward. Passing authorizes only the next dependency review, not production.
+The first executable step is one disposable Axum/PostgreSQL slice with one pre-registered OIDC route, two passkeys for one canonical human, one opaque browser session, one mTLS or private-key-JWT workload principal/client pair, one pre-existing bounded workload mandate/grant and a fake custody provider. It injects every boundary fault above, including client-authentication-without-grant and human/workload variant confusion, and deletes all test data afterward. Passing authorizes only the next dependency review, not production.
 
 ## Open thread
 

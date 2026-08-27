@@ -14,7 +14,7 @@ evidence_level: reasoned
 
 # Tenant and application registry
 
-The registry is the control-plane source of truth for which applications may call RataHQ and under what operational envelope. A tenant is the mandatory administrative and isolation namespace for one or more applications. An application is one independently registered integration and authorization audience and belongs to exactly one owning tenant for its entire active lifecycle. A standalone application receives a system-created singleton tenant; absence of tenant context is never represented by `null`, an empty value, or an application ID pretending to be a tenant. Neither tenant nor application is a trust community, relying party, payer, or governor merely because it is registered.
+The registry is the control-plane source of truth for which applications may call RataHQ and under what operational envelope. A tenant is the mandatory administrative and isolation namespace for one or more applications. An application is one independently registered integration and authorization audience and belongs to exactly one immutable owning tenant for the full lifetime of its `ApplicationId`, including suspension, decommission and tombstone. A standalone application receives a system-created singleton tenant; absence of tenant context is never represented by `null`, an empty value, or an application ID pretending to be a tenant. Neither tenant nor application is a trust community, relying party, payer, or governor merely because it is registered.
 
 RataHQ serves many applications, while one canonical human may hold a distinct application membership in many of them through OAuth, direct signup, invitation, or governed migration. Those memberships do not make the applications co-owners of the person and do not expose one application's user identifier to another.
 
@@ -38,7 +38,7 @@ Every application record has:
 - lifecycle state, state reason, effective time, actor, approvals, superseded record, and scheduled deletion or tombstone state; and
 - immutable application identity across display-name, operator-contact, credential, endpoint, pricing, and configuration changes.
 
-The application record never embeds a second owning tenant through a client, endpoint, deployment, or installation object. Moving an application to a different tenant is an explicit exceptional transfer with old/new owner authority, conflict review, credential and subscription reissue, membership/session revalidation, notice, audit, and rollback limits; it is not a mutable foreign-key update. Where those guarantees cannot be met, the old application is decommissioned and a new tenant-owned `ApplicationId` is registered.
+The application record never embeds a second owning tenant through a client, endpoint, deployment, or installation object. An application identifier is never moved to a different tenant. A reviewed change of tenant ownership decommissions the old application and registers a successor `ApplicationId` under the new tenant, with explicit old/new owner authority, conflict review, fresh credentials and subscriptions, new or expressly rebound memberships, session revalidation, notice, audit, and rollback limits before successor activation. The predecessor/successor link is historical provenance only and grants no cross-tenant authority; old identifiers, grants, tokens, handles, subscriptions and idempotency coordinates never become valid for the successor.
 
 Secrets are stored only by reference to approved custody. Registry reads return redacted credential metadata, never reusable secret material. Human-facing names, domains, email addresses, package identifiers, and OAuth client names are mutable attributes and are not canonical identifiers.
 
@@ -67,7 +67,7 @@ The same legal organization may hold several roles, but each decision records th
 | `* -> decommissioning` | Freeze new authority, notify affected actors, export authorized records, revoke credentials/subscriptions, settle in-flight operations, preserve claims under their own lifecycle, and start governed retention/deletion. |
 | `decommissioning -> tombstoned` | Delete application configuration and secrets that no longer have a lawful or constitutional purpose; retain a minimal non-reusable identifier, disposition, audit proof, and collision-prevention tombstone. IDs are never reassigned. |
 
-Operator transfer, tenant transfer, merger, and application cloning are explicit review transitions. They do not copy credentials, subject grants, external-principal bindings, community mandates, recipient propositions, or evidence authority. A new legal controller triggers conflict, assurance, notification, and jurisdiction review before access continues.
+Operator transfer, reviewed tenant-change succession, merger, and application cloning are explicit review transitions. A tenant change always creates a successor `ApplicationId`; it never mutates `ApplicationId -> TenantId`. These transitions do not copy credentials, subject grants, external-principal bindings, community mandates, recipient propositions, or evidence authority. A new legal controller triggers conflict, assurance, notification, and jurisdiction review before access continues.
 
 ## Quota, credential, and policy controls
 
@@ -89,7 +89,7 @@ Deleting an application does not claim that its historical evidence never existe
 
 ## Required production evidence
 
-- Registry schema and transition tests covering registration, restriction, suspend, reactivation, operator/tenant transfer, credential rotation and compromise, decommission, delete, tombstone, and restore.
+- Registry schema and transition tests covering registration, restriction, suspend, reactivation, operator transfer, tenant-change successor registration, credential rotation and compromise, decommission, delete, tombstone, and restore.
 - Empty-install tests covering exact genesis template, expected-empty compare-and-set, concurrent attempts, crash/retry at each staged write and visibility boundary, non-resolving quarantine, irreversible handoff, genesis tombstone restore, and proof that the first management application receives no product authority.
 - Isolation tests across tenants, applications, environments, human memberships, logs, metrics, search, caches, exports, support tooling, provider namespaces, and event subscriptions, including paired tests proving the same human cannot be correlated across two applications.
 - Evidence that payment status cannot change evidence admission, graph influence, rating, policy outcome, queue priority for consequential work, or governance authority.
@@ -98,7 +98,7 @@ Deleting an application does not claim that its historical evidence never existe
 
 ## Release-blocking failures
 
-Release is blocked by an application without exactly one owning tenant and accountable operator; an authoritative `InstallationId` or client-selected tenant; an undocumented seed/initializer; genesis state visible before complete commit; a repeatable or caller-expandable genesis registration; a surviving genesis capability; a first management application with product/evidence privilege; a credential shared across applications or environments; implicit authority derived from tenant membership or payment; a role that combines registry administration with unrestricted subject or evidence access; canonical-human or cross-tenant enumeration; unversioned effective policy; untested suspend/delete/restore/tenant-transfer transitions; reusable deleted identifiers; credential revocation outside its bound; or quotas that silently change semantic results.
+Release is blocked by an application without exactly one immutable owning tenant and accountable operator; mutation of `ApplicationId -> TenantId`; a tenant-change process that reuses predecessor credentials, grants, memberships, handles, subscriptions or idempotency coordinates; an authoritative `InstallationId` or client-selected tenant; an undocumented seed/initializer; genesis state visible before complete commit; a repeatable or caller-expandable genesis registration; a surviving genesis capability; a first management application with product/evidence privilege; a credential shared across applications or environments; implicit authority derived from tenant membership or payment; a role that combines registry administration with unrestricted subject or evidence access; canonical-human or cross-tenant enumeration; unversioned effective policy; untested suspend/delete/restore/successor transitions; reusable deleted identifiers; credential revocation outside its bound; or quotas that silently change semantic results.
 
 ## Technology-selection boundary
 

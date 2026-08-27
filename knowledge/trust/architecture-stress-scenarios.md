@@ -473,7 +473,7 @@ These are conceptual falsification contracts for the path selected in [reference
 
 **Required invariant:** Cancellation stops only work that has not crossed its declared effect point. Authoritative commits, required invalidation, audit, rights, security, and notice continue under the original causation. Partial derived generations never publish; exact idempotent status resolves uncertainty.
 
-**Observable outcome:** The Operation retains committed effect knowledge and reports `cancellation-requested-after-effect` as a nonterminal observation with per-stage state; it never reports a cancelled final outcome. Required consumers converge or remain explicitly pending/unavailable, the isolated generation is discarded or retained only for governed diagnosis, and no source rollback is invented.
+**Observable outcome:** The Operation retains committed effect knowledge and its canonical `cancellation-requested` annotation records disposition `effect-already-committed`; that annotation is not a phase, final outcome or compact status. The Operation never reports a cancelled final outcome. Required consumers converge or remain explicitly pending/unavailable, the isolated generation is discarded or retained only for governed diagnosis, and no source rollback is invented.
 
 **Forbidden shortcut:** Client disconnect as cancellation, delete-and-recreate rollback, new retry key, dropping queued invalidation, or treating cancelled derivation as a complete older view.
 

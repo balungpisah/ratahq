@@ -25,7 +25,7 @@ The filename and some historical links retain the former phrase “identity cont
 The Identity owner is the singular writer for:
 
 - the person aggregate keyed by `SubjectId`, including canonical status, controller grants, suspected-duplicate cases, merge/split dispositions, and minimal non-reassignment tombstones;
-- the application-membership aggregate keyed by `MembershipId`, binding exactly one `SubjectId` to exactly one `ApplicationId` and therefore to that application's one owning `TenantId`;
+- the internal application-membership aggregate keyed by `MembershipId`, binding exactly one `SubjectId` to exactly one `ApplicationId` and therefore to that application's one immutable owning `TenantId`;
 - the external-principal binding and application-local account binding used to authenticate or resolve that membership; and
 - application-scoped subject handles and presentation aliases, which reveal neither the canonical `SubjectId` nor other memberships.
 
@@ -60,7 +60,7 @@ Direct signup binds this account reference; OAuth/OIDC signup may bind both it a
 - one application has exactly one owning `TenantId`, including a system-created singleton tenant for a standalone application; and
 - no application or tenant may enumerate the person's other memberships, bindings, aliases, claims, or participation merely because they share the RataHQ person.
 
-Every membership records `MembershipId`, `SubjectId`, `ApplicationId`, the registry-resolved owning `TenantId`, application-local account reference where present, external principals/authenticators, roles or member state asserted by the application, creation route (`oauth`, `direct-signup`, `invitation`, or governed migration), controller confirmation, authority/purpose, lifecycle state, proof and policy versions, effective/expiry time, and transition provenance. The tenant is revalidated from the registry at every authoritative transition; it is not a caller-supplied second owner.
+Every membership records the internal canonical `MembershipId`, `SubjectId`, `ApplicationId`, the registry-resolved owning `TenantId`, application-local account reference where present, external principals/authenticators, roles or member state asserted by the application, creation route (`oauth`, `direct-signup`, `invitation`, or governed migration), controller confirmation, authority/purpose, lifecycle state, proof and policy versions, effective/expiry time, and transition provenance. The tenant is revalidated from the registry at every authoritative transition; it is not a caller-supplied second owner. Applications never receive `MembershipId`; where an API must address the relation it receives an unpredictable, non-reassigned `ApplicationMembershipHandle` scoped to that one `ApplicationId`. That handle cannot be compared or resolved across applications and changes when a tenant-change successor application requires an expressly rebound membership.
 
 ## Person and membership creation
 
