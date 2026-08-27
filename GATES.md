@@ -145,3 +145,40 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: python3 scripts/okf_lint.py knowledge --check-index-coverage && bash scripts/test_okf_lint.sh && python3 scripts/check_rebase.py knowledge && python3 scripts/check_scenarios.py knowledge/trust/stress-scenarios.md && python3 scripts/check_review_rectification.py knowledge --check all && bash scripts/test_rebase_checks.sh
   EXPECT: /OKF 0\.2 VALID/, /REVIEW RECTIFICATION SHAPES: present/, and /REBASE_CHECK_TESTS_OK/
   EVIDENCE: Combined checks pass: OKF/index, linter fixtures, rebase 36/36, scenarios 37/37, textual anchors 14/14 with mandatory human review, all 27+8+3+8+4 rejection dispositions, six preserved reports, expanded additive/replacement mutants, wiring, placeholders, and diff hygiene. The separate final entry decision records the passing G19 review and keeps conceptual readiness distinct from empirical or operational validation.
+
+## Production-readiness documentation expansion
+
+- [x] G29: The platform shell assigns every major runtime responsibility to a deep module with a small interface, explicit invariants, failure states, ownership, and technology-selection boundary.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-readiness/leaf-platform-identity.md
+  EXPECT: /ALL MET/
+  EVIDENCE: Parent replay verifies all P1–P7 gates across eight architecture cards; the leaf gate checker reports `ALL MET (7 met)`.
+
+- [x] G30: Tenant/application registration and external-account binding explicitly support one RataHQ identity context linked to many namespaced app/OAuth principals without equating an identity context with one biological human.
+  CHECK: python3 scripts/check_production_readiness.py knowledge --check identity
+  EXPECT: /IDENTITY AND TENANCY CONTRACT: complete/
+  EVIDENCE: `check_production_readiness.py --check identity` reports `IDENTITY AND TENANCY CONTRACT: complete`; adversarial contracts cover provider namespace, account recycling, pairwise subjects, collision quarantine, replay/session swapping, compromise, and cross-tenant isolation.
+
+- [x] G31: Security, privacy, data governance, cryptographic custody, compliance evidence, abuse response, and incident handling have owned readiness contracts and fail-closed states.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-readiness/leaf-security-data-governance.md
+  EXPECT: /ALL MET/
+  EVIDENCE: Parent replay verifies all S1–S6 gates across six operations cards; the leaf gate checker reports `ALL MET (6 met)`.
+
+- [x] G32: Reliability, observability, capacity, deployment, migration, rollback, disaster recovery, support, vendor dependency, and software-supply-chain obligations have measurable evidence gates.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-readiness/leaf-delivery-operations.md
+  EXPECT: /ALL MET/
+  EVIDENCE: Parent replay verifies all O1–O7 gates across seven operations cards; the leaf gate checker reports `ALL MET (7 met)`.
+
+- [x] G33: A canonical production-readiness checklist covers product, governance, architecture, security, privacy, data, reliability, delivery, testing, operations, support, compliance, and retirement without confusing documentation with implementation.
+  CHECK: python3 scripts/check_production_readiness.py knowledge --check checklist
+  EXPECT: /PRODUCTION READINESS CHECKLIST: complete/ and /READINESS STATES: explicit/
+  EVIDENCE: The checker verifies 21/21 production cards, 40 populated readiness rows, all required domains/fields, five distinct lifecycle states, explicit applicability/exception evidence, and the rule that documentation cannot establish production readiness.
+
+- [ ] G34: The expanded Zettelkasten is fully indexed, internally linked, structurally conformant, and passes all prior and new deterministic checks without claiming semantic proof.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-readiness/leaf-integration.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G35: A fresh independent immutable review finds no blocker or unresolved major in the expanded production-readiness documentation contract.
+  CHECK: python3 scripts/check_production_review.py production-review-evidence.json
+  EXPECT: /PRODUCTION DOCUMENTATION REVIEW: verified/ and /REVIEW BLOCKERS: 0/
+  EVIDENCE: pending

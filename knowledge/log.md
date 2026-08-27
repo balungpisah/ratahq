@@ -2,6 +2,12 @@
 
 ## 2026-08-27
 
+* **Production-readiness expansion**: Added twenty-one architecture and operations cards plus a forty-row canonical readiness ledger covering the platform shell, identity and account binding, security, data, reliability, delivery, verification, governance operation, community onboarding, human comprehension, commercial separation, developer integration, and retirement.
+* **Multi-application identity contract**: One `SubjectId` now names one RataHQ identity context—not one biological human—while one context may bind many issuer/tenant/subject/version-scoped external principals and each active external key maps to at most one context.
+* **Authentication separation**: OAuth, OIDC, passkeys, sessions, and recovery are authentication adapters; they cannot silently establish personhood, merge contexts, admit evidence, enable graph use, or authorize disclosure.
+* **Honest readiness semantics**: Every new readiness row remains `documented`. Only later implementation, real integration, bounded production evidence, and retirement proof can advance the lifecycle; Markdown and green textual checks are not production readiness.
+* **Technology choice discipline**: Technology-neutral contracts precede selection, but language and platform consequences are explicit. RataHQ defaults to one primary production language and admits another only for a measured capability gap with full interoperability, delivery, security, observability, staffing, cost, and exit evidence.
+
 * **North-star rebase**: Reframed RataHQ around the [trust cold-start problem](vision/problem.md): trust earned somewhere should help a person begin somewhere new.
 * **Cold-review rectification**: Preserved the 1,098-line review, disposed all 27 findings in the [reconciliation register](prior-art/cold-adversarial-review-reconciliation.md), and kept unresolved implementation and evidence risks explicit.
 * **First fresh-review result**: Preserved the 432-line follow-up review whose `Not ready` verdict found two semantic/privacy blockers, three majors, one minor, and two provenance notes; accepted all eight items in the [fresh reconciliation](prior-art/fresh-cold-review-reconciliation.md).

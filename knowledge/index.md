@@ -47,6 +47,33 @@ okf_version: "0.2"
 * [Technology affordances and limits](trust/technology-affordances-and-limits.md) - Current technology enables a testable global substrate but not truth, universal semantics, or attack-proof identity.
 * [Trust stress scenarios](trust/stress-scenarios.md) - Thirty-seven structured journeys cover honest failures, semantic leakage, Common access and development reconstruction, multi-measure attacks, governance, privacy, lifecycle, re-entry, and compound attacks.
 
+# Conceptual architecture
+
+* [System context and module map](architecture/system-context-and-module-map.md) - Actors, trust boundaries, authoritative ownership, deep modules, data flows, and fail-closed outcomes define the platform shell.
+* [Tenant and application registry](architecture/tenant-and-application-registry.md) - Many applications enter through isolated, accountable records whose administrative, economic, community, recipient, and governance roles stay separate.
+* [Identity context and external-account binding](architecture/identity-context-and-external-account-binding.md) - One RataHQ Subject ID names one identity context that may bind many exactly namespaced external principals without claiming one human identity.
+* [Authentication, session, and recovery](architecture/authentication-session-and-recovery.md) - OAuth, OIDC, passkeys, sessions, and recovery provide bounded authentication facts without silently granting linkage or trust authority.
+* [Authorization and policy enforcement](architecture/authorization-and-policy-enforcement.md) - Every protected action crosses a deny-by-default, versioned, explainable, auditable decision and enforcement seam.
+* [Ledger, graph, and projection runtime](architecture/ledger-graph-and-projection-runtime.md) - Authoritative evidence, derived graphs, and disclosed projections compose through explicit idempotency, consistency, replay, and failure semantics.
+* [Application API and event contract](architecture/application-api-and-event-contract.md) - Versioned commands, queries, operations, events, retries, webhooks, quotas, and deprecation support isolated edge applications.
+* [Technology selection and polyglot policy](architecture/technology-selection-and-polyglot-policy.md) - One primary production language is the default; a second language requires a measured capability gap and full lifecycle evidence.
+
+# Production readiness and operations
+
+* [Production-readiness checklist](operations/production-readiness-checklist.md) - Forty owned release rows distinguish documented, implemented, integrated, production-validated, and retired states.
+* [Security and privacy engineering](operations/security-and-privacy-engineering.md) - Threat models, trust zones, isolation, least privilege, verification, and residual-risk decisions protect people and system operation.
+* [Cryptographic key and secret custody](operations/cryptographic-key-and-secret-custody.md) - Keys and secrets have purpose-separated generation, custody, rotation, revocation, recovery, migration, and destruction contracts.
+* [Data governance, residency, and lifecycle](operations/data-governance-residency-and-lifecycle.md) - Data is classified, minimized, provenance-preserving, region-aware, portable, and retired across source and derived stores.
+* [Audit evidence and accountability](operations/audit-evidence-and-accountability.md) - Privacy-bounded, time-aware, tamper-evident audit records make authority and lifecycle actions reviewable without creating a dossier.
+* [Abuse, safety, and incident response](operations/abuse-safety-and-incident-response.md) - Reporting, containment, forensics, recovery, notification, remedy, and learning cover technical and sociotechnical incidents.
+* [Compliance, accessibility, and assurance](operations/compliance-accessibility-and-assurance.md) - Jurisdiction-aware obligations, accessible journeys, contracts, vendors, rights, records, and bounded assurance govern release.
+* [Reliability, observability, and capacity](operations/reliability-observability-and-capacity.md) - Service levels, dependency budgets, telemetry, overload, time, capacity, and cost have measurable safe-failure contracts.
+* [Deployment, configuration, and change](operations/deployment-configuration-and-change.md) - Code, configuration, policy, schema, data, and model changes require progressive, compatible, reversible delivery evidence.
+* [Disaster recovery and continuity](operations/disaster-recovery-and-continuity.md) - Business impact, RPO/RTO, backup, clean restore, failover, provider exit, and safe shutdown require rehearsed evidence.
+* [Verification and test evidence](operations/verification-and-test-evidence.md) - Layered static, property, integration, contract, end-to-end, adversarial, performance, migration, restore, and production tests resist test theater.
+* [Software supply chain and delivery](operations/software-supply-chain-and-delivery.md) - Reviewed source, isolated builds, provenance, SBOM, signing, scanning, attestations, and controlled promotion bind releases to evidence.
+* [Operational ownership and support](operations/operational-ownership-and-support.md) - Named owners, runbooks, on-call, support, vendor management, access review, maintenance, deprecation, and retirement keep operation accountable.
+
 # Semantic containment
 
 * [Semantic routing](ontology/semantic-routing.md) - Vocabulary relations constrain which trust paths are eligible before propagation determines reach.

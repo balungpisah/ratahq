@@ -1,0 +1,96 @@
+---
+type: Contract
+title: Authentication, session, and recovery
+description: Authentication adapters establish bounded account-control facts; sessions and recovery never silently expand identity, evidence, graph, or disclosure authority.
+tags:
+  - architecture
+  - authentication
+  - sessions
+  - recovery
+status: draft
+normative_stability: proposed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
+---
+
+# Authentication, session, and recovery
+
+Authentication answers a narrow question: did an actor demonstrate control of an approved authenticator or external account under a named ceremony, assurance, and time? Authorization separately decides whether that actor may perform an action. Authentication does not prove biological personhood, legal identity, honesty, contribution, fitness, or trustworthiness.
+
+OAuth, OIDC, passkeys/WebAuthn, institutional SSO, recovery credentials, and future mechanisms are versioned **adapters** behind one internal authentication seam. An adapter cannot directly mutate an identity context, binding, claim, graph, projection, grant, or policy.
+
+## Separate facts and authorities
+
+| Fact or authority | Owner | Never inferred from login |
+| --- | --- | --- |
+| Authentication | Authentication module | Broad authorization or truth of provider attributes |
+| Account control | Identity binding plus a fresh approved proof | Control of other bindings or contexts |
+| Personhood or legal identity | Separate evidence/assurance process if a purpose requires it | One-account-one-human or one-human-one-context |
+| Identity linkage | [Explicit binding lifecycle](identity-context-and-external-account-binding.md) | Similar names, emails, devices, activity, graph, or active sessions |
+| Evidence admission | [Evidence authority](../evidence/authority-and-claims.md) and application contract | The provider authenticated the claimant |
+| Graph eligibility and derivation | Versioned graph policy and proposition | The evidence exists or a subject logged in |
+| Disclosure authority | Subject grant, recipient proposition, assurance, and policy | Session access to a profile screen |
+| Governance or operator authority | Separately delegated role and strong session | Tenant/application ownership or payment |
+
+## Adapter result contract
+
+Every successful adapter result includes provider/adaptor kind and version; exact issuer and external subject namespace; application/client and tenant; audience; authentication time; method and context; user-presence/verification facts where provided; key or credential identifier; nonce/transaction binding; provider metadata/key version; expiry; and validation result. Unknown, missing, unverifiable, stale, or contradictory required fields fail closed.
+
+For OIDC, the adapter validates issuer, audience and authorized party, signature and allowed algorithm, nonce, time bounds, authorization-code and redirect binding, and provider key/metadata freshness. OAuth access tokens alone are authorization artifacts for a resource and are not treated as login identity. Authorization-code flows follow current PKCE and mix-up defenses; implicit-flow tokens, open redirectors, wildcard production redirects, and unbounded bearer-token replay are rejected.
+
+For passkeys, the adapter validates relying-party ID/origin, challenge, credential ID, signature, sign counter or declared counter behavior, user presence, required user verification, attestation policy if any, and credential state. Synced and device-bound passkeys have different recovery and compromise properties; neither proves a unique human. Biometric templates remain inside the authenticator and are never ingested by RataHQ.
+
+## Session contract
+
+A session records an opaque session ID; authenticated actor and application/tenant; associated identity-context handle where resolved; authenticator and assurance facts; issue, last-use, absolute-expiry and idle-expiry times; device/channel binding where supported; allowed authentication purposes; policy and credential epoch; revocation state; and parent/recovery/delegation causation. Browser credentials use secure transport, restricted cookie scope, `HttpOnly`, an appropriate `SameSite` mode, origin/CSRF defenses, and no sensitive data in URLs. Machine sessions are audience- and application-bound.
+
+Sessions are short enough to bound stale authority. Rotation at login, privilege elevation, recovery, sensitive mutation, and suspected compromise prevents fixation. Refresh material is rotation- or sender-constrained, stored separately from access/session artifacts, and revoked on reuse detection. Logout revokes the current session; “logout all,” credential compromise, account suspension, application suspension, binding change, or policy action revokes the appropriate session family. Revocation reaches enforcement within a declared measured bound.
+
+Step-up reauthentication is required for binding, unlink, transfer, merge, split, recovery changes, credential enrollment/removal, export, consequential disclosure, operator impersonation, security settings, and other policy-classified actions. A recent low-assurance login is not silently upgraded. A challenge that cannot be completed yields `challenge` or `unavailable`, never an old permit.
+
+## Login state machine
+
+`initiated -> provider-bound -> proof-validated -> external-principal-resolved -> policy-evaluated -> session-issued` is the only success path. Each transaction is single-use and bound to application, tenant, redirect/origin, requested assurance, initiating user agent or channel, nonce/verifier, and expiry. Cancellation, mismatch, replay, ambiguity, provider outage, stale keys, conflicted/suspended binding, failed policy, or storage uncertainty terminates without a session.
+
+Session issue does not create an identity context by default. An unbound principal enters an explicit create-or-link decision with notice and confirmation. The system never silently chooses between an existing session and a newly authenticated provider account (“session swapping”).
+
+## Recovery contract
+
+Recovery restores bounded control when ordinary authenticators are lost; it is not a weaker alternate login with superpowers. Enrollment requires a healthy authenticated session, step-up, confirmation through an independent channel when available, and a recorded recovery risk profile. Supported recovery may combine pre-enrolled recovery codes, additional passkeys, verified organizational process, trusted contacts, delayed manual review, or other policy-approved factors. Security questions and publicly discoverable biographical facts are not sufficient.
+
+A recovery attempt records rate limits, risk evidence, challenged factors, reviewer conflicts, notifications, delay, and outcome without retaining reusable secrets. High-risk recovery enters a quarantine epoch: old sessions and affected authenticators are revoked; sensitive linkage, transfer, merge/split, export, graph participation changes, and consequential disclosure remain frozen for a declared delay or independent review; old and new channels receive actionable notice and contest paths. Recovery cannot silently establish personhood, link contexts, admit evidence, reactivate claims, authorize graph use, or authorize disclosure.
+
+Lost or compromised recovery factors can be rotated only after a stronger or independently reviewed ceremony. Support agents cannot view recovery secrets, override uniqueness, or both investigate and approve their own recovery action. Failed attempts do not reveal whether an identity, application, email, external principal, or recovery channel exists.
+
+## Service and operator authentication
+
+Applications and internal workloads use separately registered, audience-restricted, capability-minimal credentials with rotation, revocation, provenance, and environment isolation. Human operators use phishing-resistant authentication at the required assurance, just-in-time role elevation, short sessions, explicit reason, and independent approval for high-risk actions. Operator impersonation, if constitutionally permitted at all, is visible to the subject where safe, cannot obtain raw authenticators, cannot bypass policy, and is fully audited.
+
+## Failure and privacy behavior
+
+Authentication endpoints return stable non-enumerating outcomes, apply layered rate and abuse controls, and avoid differential content or timing where feasible. Logs exclude passwords, private keys, passkey credential secrets, raw tokens, authorization codes, cookies, recovery codes, full provider payloads, and biometric information. Provider claims are minimized and retained only when separately admitted as evidence.
+
+If revocation, credential state, issuer metadata, signing keys, binding status, risk policy, session store, or audit obligation cannot be checked within its freshness bound, login or the protected action is unavailable. Cached authentication can support only explicitly bounded low-risk continuity; it cannot authorize linkage or consequential disclosure beyond the dependency's freshness.
+
+## Required production evidence
+
+- Protocol conformance and negative tests for every adapter, including issuer/audience confusion, nonce and PKCE errors, algorithm/key confusion, redirect abuse, token replay, passkey origin/RP mismatch, cloned credentials, and provider outage/key rotation.
+- Session tests for fixation, CSRF, XSS exposure assumptions, rotation, idle/absolute expiry, concurrent logout, refresh reuse, privilege change, credential/application/binding suspension, and revocation propagation.
+- Recovery threat model and exercises for SIM/email takeover, lost devices, malicious support, social engineering, insider collusion, notification failure, recovery racing, and account enumeration.
+- Assurance matrix mapping every sensitive action to required method, freshness, step-up, quarantine, approval, fallback and terminal unavailable state.
+- Privacy review of adapter fields, telemetry, error behavior, retention, subject notice, and provider-data deletion.
+
+## Release-blocking failures
+
+Release is blocked if OAuth/OIDC/passkey success directly grants application authority; access tokens are accepted as identity without the adapter contract; authentication silently creates or merges a context; sessions lack application/tenant/audience binding, rotation, expiry, or bounded revocation; login/link transactions can be replayed or swapped; recovery is weaker than its protected actions, suppresses independent notice, or bypasses quarantine; support can seize an account alone; or secrets/tokens appear in logs.
+
+## Technology-selection boundary
+
+This contract does not choose an identity-as-a-service vendor, OAuth/OIDC/passkey library, token format, session store, cookie framework, risk engine, messaging channel, or cryptographic algorithm. Selections must track current standards and threat models, support adapter replacement and namespace versioning, and preserve the separation among login, control, personhood, linkage, admission, derivation, and disclosure.
+
+## Standards used as mechanism references
+
+- [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html) informs authenticator, session, phishing resistance, recovery, and assurance controls; RataHQ must still risk-classify its own actions.
+- [OAuth 2.0 Security Best Current Practice, RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html) is the baseline for OAuth adapter hardening.
+- [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) defines authentication claims and issuer/subject semantics, not RataHQ linkage or personhood.
+- [Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/) describes passkey/public-key ceremonies and privacy boundaries; its current Candidate Recommendation status and authenticator ecosystem behavior require implementation validation.
