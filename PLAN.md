@@ -93,3 +93,43 @@ Depth: conceptual repair tree 4   Mode: orchestrated
 - 2026-08-27: The cold review of exact clean commit `d97594f…` returned `Not ready` with CR2-B1, CR2-B2, and two notes. Its 444-line report is preserved verbatim; the implicated root and leaf gates were reopened before repair.
 - 2026-08-27: The d97594f repair adds development/selection causality and Common-blind role separation, replaces the singular residual tolerance with a complete pre-result multi-measure set, and adds S36–S37 plus exact additive/replacement alarms. A new immutable review remains mandatory.
 - 2026-08-27: The independent review of exact clean commit `afed716…` reports `Ready with bounded nonblocking architecture/research gates`, zero blockers, zero majors, two minors, and two notes. The two metadata/gate-record minors are repaired; the conceptual foundation may enter conceptual architecture while its empirical and operational gates remain open.
+
+## Production-readiness documentation expansion
+
+Depth: tree 4   Mode: orchestrated
+
+### Contract
+
+This expansion documents everything architecture and implementation must later prove before RataHQ may be called production-ready. It does not claim that documentation, a passing linter, or an unimplemented design is production readiness.
+
+- **Identity invariant:** one RataHQ Subject ID names exactly one RataHQ identity context, not necessarily one biological human. A person may retain multiple deliberately unlinked contexts under the existing plurality policy.
+- **External-principal invariant:** an external principal is namespaced by issuer/provider, tenant or application, provider subject, and namespace/version. One identity context may have many bindings; one active external-principal key may resolve to at most one context.
+- **Authentication invariant:** OAuth, OIDC, passkeys, recovery proofs, and future mechanisms prove bounded control or authentication facts. They do not silently establish personhood, merge contexts, admit evidence, authorize graph use, or authorize disclosure.
+- **Application invariant:** tenant/application registration, community authority, recipient responsibility, payer status, and constitutional authority are distinct roles even when one organization occupies several of them.
+- **Lifecycle invariant:** link, reject, conflict, unlink, transfer, merge, split, recovery, provider deletion, compromise, suspension, and tombstone are explicit auditable transitions with fail-closed ambiguity.
+- **Module seam:** identity resolution and binding is one deep module. Authentication providers are adapters at an internal seam; callers receive RataHQ outcomes and never provider-specific authorization semantics.
+- **Readiness invariant:** every checklist row names an accountable owner, required artifact or evidence, verification gate, failure/rollback behavior, and lifecycle state. `documented`, `implemented`, `integrated`, `production-validated`, and `retired` are distinct.
+- **Review invariant:** because this adds conceptual architecture, G19 remains historical evidence for `afed716…`; a new passing immutable review is required before this expanded documentation baseline is called complete.
+
+### File ownership
+
+- Platform/identity leaf owns new files below `knowledge/architecture/` only.
+- Security/data/governance leaf owns new security and data-governance files below `knowledge/operations/` only.
+- Delivery/operations leaf owns new reliability, delivery, verification, and readiness-checklist files below `knowledge/operations/` only and must not edit files owned by the security leaf.
+- Driver owns `PLAN.md`, `GATES.md`, `knowledge/index.md`, `knowledge/log.md`, scripts, integration gates, evidence metadata, and review preservation.
+- Leaves use existing canonical vocabulary and link to existing concepts rather than redefining them. Cross-leaf references may target the agreed filenames below before those files exist.
+
+### Tree
+
+- 3 Document the production-ready RataHQ architecture contract ........ G29–G35
+  - 3.1 Platform, tenancy, identity, and integration shell ............ `gates/production-readiness/leaf-platform-identity.md`
+  - 3.2 Security, data governance, compliance, and incidents .......... `gates/production-readiness/leaf-security-data-governance.md`
+  - 3.3 Reliability, delivery, verification, and operations ........... `gates/production-readiness/leaf-delivery-operations.md`
+  - 3.4 Integrate coverage, navigation, checks, and immutable review ... `gates/production-readiness/leaf-integration.md`
+
+### Status log
+
+- 2026-08-27: Production-readiness expansion opened after identifying that tenant/application registration, external-account binding, OAuth/OIDC semantics, and operational release evidence were not explicit in the reviewed conceptual foundation.
+- 2026-08-27: Platform/identity leaf authored eight cards and parent replay passed P1–P7, including exact multi-app binding cardinality and the one-primary-language default.
+- 2026-08-27: Security/data leaf authored six cards and parent replay passed S1–S6 across threat, custody, lifecycle, audit, incident, accessibility, vendor, and compliance evidence.
+- 2026-08-27: Delivery/operations leaf authored seven cards; parent replay passed O1–O7 and the readiness ledger was expanded from 34 to 40 populated rows after the integration audit found six omitted production surfaces.
