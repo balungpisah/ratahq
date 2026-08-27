@@ -17,7 +17,7 @@ evidence_level: prior_art_supported
 
 ## Greenfield mode and evidence boundary
 
-This NeuroArxiv run used **Greenfield** mode for pre-implementation architecture. It selects a conceptual path, not a stack or a production design. The search and reads below are the complete evidence boundary for this synthesis. Paper mechanisms are evidence within their inspected scope; they do not validate RataHQ.
+This NeuroArxiv run used **Greenfield** mode for pre-implementation architecture. It selects a conceptual path, not a stack or a production design. The six exact finalist records and their recorded read notes below are the inspectable evidence boundary for this synthesis. The broader search accounting is retained as historical process context, not as a reproducible or complete candidate ledger. Paper mechanisms are evidence within their inspected scope; they do not validate RataHQ.
 
 Every claim below uses one of three labels:
 
@@ -49,17 +49,17 @@ No representative throughput, graph size, tenancy count, latency service objecti
 
 This run does not select a language, database, graph engine, queue, process topology, cloud, blockchain, identity provider, cryptographic suite, propagation formula, rating form, universal score, or one-human-one-ID regime. It does not authorize implementation, establish production readiness, or prove that portable community trust improves decisions.
 
-## Search and reading provenance
+## Recorded search history and inspectable reading provenance
 
-The deterministic API search used a **twelve-year** window. Three sequential runs screened **46 unique candidates**:
+Working notes from the run report a **twelve-year** window and three sequential screens totaling **46 unique candidates**. The repository does not preserve the raw candidate ledger, exact query strings and encoding, endpoint parameters, execution timestamp, sorting and pagination rules, deduplication procedure, or per-candidate inclusion and exclusion decisions. The number 46 is therefore historical run accounting; it is not independently reproducible and does not establish search completeness or prove that the closest prior art was selected. The table preserves only the recorded search summary:
 
-| Run | Categories | Mechanism phrases | Unique records |
+| Run | Recorded categories | Recorded mechanism phrases | Historically recorded unique candidates |
 | --- | --- | --- | ---: |
 | Broad | `cs.DB`, `cs.DC`, `cs.CR`, `cs.MA`, `cs.HC` | `data provenance`; `incremental graph view`; `information flow control`; `sybil resistant reputation`; `trust calibration explanation` | 19 |
 | Trust | `cs.CR`, `cs.MA` | `decentralized trust management`; `reputation sybil collusion`; `trust propagation attack resistance`; `selective disclosure verifiable credentials` | 12 |
 | Ledger | `cs.DB`, `cs.DC` | `provenance graph query`; `incremental view maintenance graph`; `temporal graph provenance`; `event sourcing consistency` | 15 |
 
-Six finalists from that 46-paper set were then fetched as exact records from their direct arXiv pages with no fetch errors. The run accounting therefore records **52 total records considered**—46 unique candidate records screened plus six repeated exact-finalist record inspections—not 52 unique papers. Reading used a **two-wave isolated protocol**, organized as two bounded waves of three paper readers. Every reader received the same Decision packet and only one paper. Four were **Full-text** reads; two were **Abstract-only** after one failed full-text attempt. No abstract-only read is used for a detail absent from its inspected abstract.
+The six exact finalist identifiers, direct arXiv links, read levels, and recorded notes below are the surviving inspectable evidence. Historical accounting described those inspections as repeats after the 46-candidate screen, yielding 52 record-handling events rather than 52 unique papers; without the raw ledger, neither aggregate can be independently reconstructed from this repository. Reading used a recorded **two-wave isolated protocol**, organized as two bounded waves of three paper readers. Each reader was reported to receive the same Decision packet and one paper. Four records have **Full-text** notes; two have **Abstract-only** notes after a recorded failed full-text attempt. The failed retrieval artifact itself was not preserved. No abstract-only read is used for a detail absent from its inspected abstract.
 
 ## Evidence map
 

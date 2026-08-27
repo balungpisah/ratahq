@@ -25,6 +25,14 @@ if python3 "$SCRIPT_DIR/check_reference_architecture.py" "$missing" --check modu
 fi
 grep -Fq 'missing or unreadable reference-architecture card architecture/module-interface-catalog.md' "$TEST_ROOT/missing.err"
 
+missing_bootstrap=$(make_bundle missing-bootstrap-card)
+rm -- "$missing_bootstrap/architecture/control-metadata-bootstrap-and-recovery.md"
+if python3 "$SCRIPT_DIR/check_reference_architecture.py" "$missing_bootstrap" --check modules >"$TEST_ROOT/missing-bootstrap.out" 2>"$TEST_ROOT/missing-bootstrap.err"; then
+    echo 'missing control bootstrap card was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'missing or unreadable reference-architecture card architecture/control-metadata-bootstrap-and-recovery.md' "$TEST_ROOT/missing-bootstrap.err"
+
 module_field=$(make_bundle missing-module-field)
 SOURCE_TEXT='- **Owned state:**' REPLACEMENT_TEXT='- **State omitted:**' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "module field mutation source not found\n"' "$module_field/architecture/module-interface-catalog.md"
 if python3 "$SCRIPT_DIR/check_reference_architecture.py" "$module_field" --check modules >"$TEST_ROOT/module-field.out" 2>"$TEST_ROOT/module-field.err"; then
@@ -32,6 +40,14 @@ if python3 "$SCRIPT_DIR/check_reference_architecture.py" "$module_field" --check
     exit 1
 fi
 grep -Fq 'module contract 1 lacks field: Owned state:' "$TEST_ROOT/module-field.err"
+
+assurance_owner=$(make_bundle assurance-owner-laundering)
+SOURCE_TEXT='Recipient assurance record' REPLACEMENT_TEXT='Unowned assurance artifact' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/g or die "assurance owner mutation source not found\n"' "$assurance_owner/architecture/recipient-assurance-evidence-and-lifecycle.md"
+if python3 "$SCRIPT_DIR/check_reference_architecture.py" "$assurance_owner" --check state >"$TEST_ROOT/assurance-owner.out" 2>"$TEST_ROOT/assurance-owner.err"; then
+    echo 'recipient assurance without its authoritative record was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'lacks authoritative evidence record: recipient assurance record' "$TEST_ROOT/assurance-owner.err"
 
 graph=$(make_bundle graph-authority)
 printf '\nThe graph is the source of truth.\n' >>"$graph/architecture/derivation-view-and-rebuild.md"
@@ -72,5 +88,13 @@ if python3 "$SCRIPT_DIR/check_reference_architecture.py" "$field" --check scenar
     exit 1
 fi
 grep -Fq 'lacks field: Attack or failure:' "$TEST_ROOT/field.err"
+
+scenario_id=$(make_bundle missing-scenario-id)
+SOURCE_TEXT='## AR-29:' REPLACEMENT_TEXT='## AX-29:' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "scenario ID mutation source not found\n"' "$scenario_id/trust/architecture-stress-scenarios.md"
+if python3 "$SCRIPT_DIR/check_reference_architecture.py" "$scenario_id" --check scenarios >"$TEST_ROOT/scenario-id.out" 2>"$TEST_ROOT/scenario-id.err"; then
+    echo 'missing stable architecture scenario ID was incorrectly accepted' >&2
+    exit 1
+fi
+grep -Fq 'lacks stable IDs: AR-29' "$TEST_ROOT/scenario-id.err"
 
 printf '%s\n' 'REFERENCE_ARCHITECTURE_CHECK_TESTS_OK'

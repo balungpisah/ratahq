@@ -22,6 +22,8 @@ grep -Fq 'REFERENCE ARCHITECTURE DOCUMENTATION: complete' "$TEST_ROOT/reference.
 grep -Fq 'SEMANTIC REVIEW: immutable human review required' "$TEST_ROOT/reference.out"
 bash scripts/test_reference_architecture_checks.sh >"$TEST_ROOT/reference-tests.out"
 grep -Fq 'REFERENCE_ARCHITECTURE_CHECK_TESTS_OK' "$TEST_ROOT/reference-tests.out"
+python3 scripts/test_reference_architecture_review_checks.py >"$TEST_ROOT/review-checker-tests.out" 2>&1
+grep -Fq 'OK' "$TEST_ROOT/review-checker-tests.out"
 
 node "$GATE_CHECK" --status \
     gates/reference-architecture/leaf-foundations-modules.md \

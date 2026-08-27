@@ -39,7 +39,7 @@ Every dependency names the canonical upstream semantic identity and controlling 
 
 ## Durable does not mean immortal or append-only at any cost
 
-The conceptual requirement is reproducible, accountable history. It does not select blockchain, event sourcing, immutable storage, or public visibility. Privacy, safety, lawful erasure, key compromise, and source withdrawal can require deletion, tombstoning, access restriction, or cryptographic erasure. A derivation manifest can retain that an input became ineligible without retaining unnecessary personal content.
+The conceptual requirement is reproducible, accountable history. It does not select blockchain, event sourcing, immutable storage, or public visibility. Privacy, safety, lawful erasure, key compromise, and source withdrawal can require deletion, tombstoning, access restriction, or cryptographic erasure. A minimal lifecycle tombstone and the linked pre-run derivation specification/post-run result record can retain that a dependency became ineligible without retaining unnecessary personal content; replay may then become explicitly unavailable rather than justify prohibited retention.
 
 Historical entries do not remain derivation-effective forever. Active graph views apply object-specific lifecycle, authorization, purpose, dependency, and retention rules. A corrected or revoked assertion may remain visible to an authorized auditor while contributing no current effect. Revoking a Credential changes its issuer warrant without erasing a separately witnessed Event; correcting an Observation makes material dependent Assessments stale or review-required without rewriting their authors' conclusions.
 

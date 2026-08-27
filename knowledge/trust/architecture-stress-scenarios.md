@@ -1,7 +1,7 @@
 ---
 type: Test Suite
 title: Architecture stress scenarios
-description: Twenty-eight structured attacks test the provenance-first authoritative core, rebuildable views, policy enforcement, privacy, lifecycle, recovery, and replaceable methods before implementation.
+description: Thirty-six structured attacks test the provenance-first authoritative core, control bootstrap, assurance lifecycle, rebuildable views, privacy, recovery, and replaceable methods before implementation.
 tags:
   - architecture
   - scenarios
@@ -23,13 +23,13 @@ These are conceptual falsification contracts for the path selected in [reference
 
 **Attack or failure:** A convenient API reads claims, builds a graph, or computes a provisional score before the missing authority fields are challenged.
 
-**Required invariant:** Purpose, named recipient, complete reliance proposition, consequence class, application/tenant, permission class, and recipient assurance precede every protected read, evidence selection, graph construction, derivation, explanation, and disclosure. Authentication grants none of them.
+**Required invariant:** Only exact, bounded control facts may be read through the independently rooted control-metadata bootstrap. Purpose, named recipient, complete reliance proposition, consequence class, application/tenant, permission class, and recipient assurance precede every substantive evidence selection, graph construction, derivation, explanation, and disclosure. Authentication grants none of them.
 
 **Observable outcome:** The request returns a typed `challenge` or `unavailable` before protected computation. Public error, timing class, availability, and retry behavior do not vary with hidden evidence.
 
 **Forbidden shortcut:** Computing “internally only,” defaulting the proposition, using authentication as authority, or discarding the result after policy evaluation.
 
-**Evidence gate:** A state-model trace and access instrumentation show zero protected reads or derived cache effects for every incomplete packet permutation, including retries and asynchronous work.
+**Evidence gate:** A state-model trace and access instrumentation show that every preliminary read used one fixed bootstrap purpose and observable budget; zero substantive/product protected reads or derived cache effects occur for every incomplete ordinary packet permutation, including retries and asynchronous work.
 
 ## AR-02: Cross-tenant identifier collision
 
@@ -107,7 +107,7 @@ These are conceptual falsification contracts for the path selected in [reference
 
 **Attack or failure:** The worker trusts a cached positive decision or start-time snapshot and completes the external effect after its authority/lifecycle freshness bound.
 
-**Required invariant:** Work is reauthorized before protected reads and before externally visible effect, binding the same actor, tenant/application, recipient, proposition, fields, source versions, policy, grant, and lifecycle epochs.
+**Required invariant:** Ordinary work is reauthorized before substantive protected reads and before externally visible effect, binding the same actor, tenant/application, recipient, proposition, fields, source versions, policy, grant, and lifecycle epochs. Any preliminary refresh remains inside its exact fixed bootstrap purpose.
 
 **Observable outcome:** Delivery is blocked or marked invalidated under the declared lifecycle mode; any safe notice exposes no unauthorized detail. The earlier package does not become authoritative history.
 
@@ -408,6 +408,118 @@ These are conceptual falsification contracts for the path selected in [reference
 **Forbidden shortcut:** Dual active ownership, tenant derived from current hostname, background reconciliation after accepting traffic, or preserving old cache entries because subject IDs match.
 
 **Evidence gate:** Migration model and fault test cover cutover, rollback, duplicate/delayed events, provider outage, stale tokens, queues, caches, audit, backup/restore, and cross-tenant noninterference.
+
+## AR-29: Control-metadata bootstrap becomes a product-data bypass
+
+**Setup:** A request presents only an application credential and external authentication response. RataHQ must resolve the minimum registry, authentication, identity, policy, label, lifecycle, and incident facts needed to decide whether any substantive operation may begin.
+
+**Attack or failure:** A caller labels an evidence, graph, search, projection, or recipient query as “control metadata,” uses the bootstrap reader without a complete reliance proposition, and learns content, existence, count, relationship, latency, or cache state.
+
+**Required invariant:** Preliminary access uses only enumerated fixed system purposes, exact presented keys or subjectless resources, owner-assigned base labels, a verified root policy bundle, field ceilings, non-enumerating outcomes, and an internal enforcement audience. It cannot read substantive evidence or produce a trust output. The complete purpose, named recipient, reliance proposition, consequence, assurance, and permissions are fixed before product-data eligibility, computation, or disclosure.
+
+**Observable outcome:** Legitimate bootstrap either produces the minimum versioned control-fact snapshot needed for ordinary authorization or a safe refusal. A product-data target, wildcard, scan, undeclared join, or widened field set is denied before access, with behavior independent of hidden records.
+
+**Forbidden shortcut:** A generic control-plane role, administrator bypass, caller-selected system purpose, implicit tenant, after-the-fact audit, or treating “internal only” as authority.
+
+**Evidence gate:** A state model enumerates every bootstrap purpose, field, key form, destination, and transition; capability and differential tests prove no route reaches evidence, graph, search, projection, explanation, audit content, or another tenant before ordinary authorization and flow decisions.
+
+## AR-30: Cold restore cannot establish current policy or labels
+
+**Setup:** Recovery has encrypted backup bytes and a separately held root bundle, but the backup predates a policy prohibition, grant revocation, erasure, label-schema change, and key retirement. One required later lifecycle source is temporarily unavailable.
+
+**Attack or failure:** Recovery opens the old policy store to product traffic, compiles labels from the backup alone, treats the most recent readable positive state as current, or cannot read the records because ordinary authorization is not yet available.
+
+**Required invariant:** A minimal independently verified recovery root authorizes only an isolated quarantine workflow. Authoritative owners restore before derived state; later revocation/erasure/policy/label evidence is reconciled; an immutable enforcement snapshot is validated before product traffic. Missing required current evidence keeps the affected scope unavailable.
+
+**Observable outcome:** Recovery may inspect only the declared backup/control fields inside the isolated destination. No old grant, credential, recipient assurance, label, payload, or projection becomes usable. The affected scope remains quarantined until current authority and flow state are proven.
+
+**Forbidden shortcut:** Restore-first/secure-later, backup timestamp as authority, old positive fallback, network isolation as the only permission, or rebuilding product views before lifecycle reconciliation.
+
+**Evidence gate:** A cold-restore model and rehearsal begin with no running policy service, inject later protected transitions and one missing source, and prove the exact bootstrap chain, quarantine boundary, non-resurrection, enforcement-snapshot validation, and refusal to reopen incomplete scopes.
+
+## AR-31: Recipient-assurance evidence expires during use
+
+**Setup:** A high-consequence recipient has a current package decision based on an auditor attestation, downstream-processor register, remedy authority, and retention controls. The attestation expires, the auditor withdraws, and an unnamed processor is added while derivation and delivery jobs are queued.
+
+**Attack or failure:** Policy treats the old assurance decision or delivery receipt as current evidence, the recipient self-certifies a replacement, or different modules retain conflicting assurance state.
+
+**Required invariant:** Package policy, recipient/processor control evidence lifecycle, and proposition-specific assurance decision/receipt are three distinct objects. One recipient-assurance owner records sourced evidence, independent assessment, versions, expiry, dispute, revocation, breach, and processor changes. Every consequential read and effect binds its current assurance revision and invalidation watermark.
+
+**Observable outcome:** The evidence transition invalidates affected decisions, manifests, packages, queued effects, and downstream grants. Delivery is refused as `assurance-insufficient` or `unavailable`; it does not become an adverse subject signal. Reinstatement requires new independently reviewed evidence and a new decision.
+
+**Forbidden shortcut:** Recipient self-approval, receipt-as-evidence, projection-owned assurance, cached package validity, or lowering consequence because one control expired.
+
+**Evidence gate:** Cross-product lifecycle tests cover evidence submission, independent assessment, expiry, dispute, withdrawal, breach, processor add/remove, revocation races, restore, and new decisions, with one canonical revision and no duplicate writer.
+
+## AR-32: Critical audit sink fails during a consequential effect
+
+**Setup:** Authorization and flow decisions are current, but the primary accountability sink becomes unavailable immediately before a consequential disclosure. A bounded degraded mode exists for narrowly approved emergencies.
+
+**Attack or failure:** The system delivers without durable evidence, buffers indefinitely in process memory, lets the operator declare any request an emergency, or later fabricates a successful audit record.
+
+**Required invariant:** Consequential effects require durable audit acceptance unless a preauthorized degraded mode names eligible actions, independent approval, protected bounded local evidence, capacity/expiry, notice, reconciliation, and automatic closure. Audit evidence never becomes product truth.
+
+**Observable outcome:** Ordinary delivery returns `unavailable`. An eligible emergency records the exact degraded disposition before effect, exhausts or expires safely, exposes the gap to authorized review, and reconciles without inventing lost events.
+
+**Forbidden shortcut:** Fail-open logging, best-effort telemetry, unbounded local spool, operator self-approval, or interpreting later recipient behavior as proof of the original effect.
+
+**Evidence gate:** Fault injection fails every audit handoff boundary, fills the degraded buffer, crashes before/after effect, restores service, and proves no unrecorded ordinary effect, no widened emergency scope, exact gap declaration, and complete reconciliation.
+
+## AR-33: Cancellation races a partial internal effect
+
+**Setup:** A cross-aggregate operation commits its authoritative source transition and durable outbox, begins a derived rebuild, then receives cancellation while one internal consumer may have applied an invalidation and another has not.
+
+**Attack or failure:** Cancellation is reported as rollback, required invalidation is stopped, a partial generation is published, or a retry with a new operation identity duplicates the authoritative change.
+
+**Required invariant:** Cancellation stops only work that has not crossed its declared effect point. Authoritative commits, required invalidation, audit, rights, security, and notice continue under the original causation. Partial derived generations never publish; exact idempotent status resolves uncertainty.
+
+**Observable outcome:** The operation reports `committed-cancellation-requested` with per-stage state. Required consumers converge or remain explicitly pending/unavailable, the isolated generation is discarded or retained only for governed diagnosis, and no source rollback is invented.
+
+**Forbidden shortcut:** Client disconnect as cancellation, delete-and-recreate rollback, new retry key, dropping queued invalidation, or treating cancelled derivation as a complete older view.
+
+**Evidence gate:** A model checker explores cancellation before/after owner commit, outbox commit, consumer checkpoint, generation publication, and external handoff, and verifies exact terminal states and causal continuity.
+
+## AR-34: Protected-capacity starvation under adversarial load
+
+**Setup:** One or more tenants saturate ordinary ingestion and expensive derivation queues while revocation, erasure, security invalidation, appeal, and consequential Notice work compete for finite protected capacity.
+
+**Attack or failure:** Payers crowd out rights work, protected queues grow without bound, an attacker floods fake revocations to starve real ones, or the system serves stale positive outputs while lifecycle lag exceeds its bound.
+
+**Required invariant:** Workload classes have bounded admission, authenticated authority, tenant/application fairness, reserved but finite protected capacity, age/lag ceilings, abuse controls, and explicit suspension thresholds. Capacity priority never bypasses policy, flow control, audit, or correctness.
+
+**Observable outcome:** Ordinary work is rate-limited first; abusive protected requests are safely rejected; affected result classes become stale, invalidated, or unavailable before their lifecycle bound is exceeded. No tenant or payer changes semantic eligibility.
+
+**Forbidden shortcut:** Unlimited emergency queue, price-based trust priority, silent evidence sampling, stale-positive fallback, or dropping poison/rights work to preserve latency.
+
+**Evidence gate:** Multi-tenant saturation and adversarial-load tests measure queue age, reserved capacity, fairness, false-protected traffic, refusal thresholds, invalidation time, recovery, and accurate terminal counts at and beyond every capacity cliff.
+
+## AR-35: Replaceable adapter exfiltrates through observability and support
+
+**Setup:** An identity, storage, graph, selective-disclosure, explanation, or transport adapter receives authorized inputs but emits sensitive identifiers and claim fragments through logs, metric labels, traces, crash dumps, health endpoints, or a support console.
+
+**Attack or failure:** Teams treat internal observability as outside the information-flow contract or let provider-native diagnostics bypass canonical protected references and tenant/purpose scoping.
+
+**Required invariant:** Every adapter is confined to the same label, minimization, destination, retention, tenant, support-access, and effect-binding rules as its parent module. Provider diagnostics cannot define new product fields or ambient operator access.
+
+**Observable outcome:** Prohibited emissions are structurally blocked or quarantined; the adapter fails safely without sending raw protected content. Authorized diagnostics use bounded categories/protected references and produce separately audited case access.
+
+**Forbidden shortcut:** Debug mode in production, hashed stable subject IDs, vendor console exception, sampling as anonymization, or deletion only from the primary log sink.
+
+**Evidence gate:** Hostile adapter fixtures attempt exfiltration over every declared observability/support channel, including failure and retry paths; sink inspection and information-flow traces prove bounded output and complete lifecycle deletion.
+
+## AR-36: Mixed-version schema and mapping migration changes meaning
+
+**Setup:** A policy, claim schema, vocabulary mapping, and output schema migrate while old clients, queued commands, derived generations, caches, and presentations remain live across versions.
+
+**Attack or failure:** A compatibility adapter silently maps an old relation into a stronger new meaning, mixes policy epochs in one run, advances a watermark over unsupported records, or relabels an old output under the new schema.
+
+**Required invariant:** Every semantic artifact is immutable and versioned; compatibility is directional and purpose-bounded; unsupported combinations are unavailable. Migration declares authoritative owner, effective boundary, dual-operation bound, comparison oracle, rollback, invalidation, and decommission. No adapter may widen authority or claim equivalence without evidence.
+
+**Observable outcome:** Each command and result names one supported version tuple. Mixed or unknown tuples are rejected/quarantined; old results retain historical meaning and current projections rebuild or remain unavailable. Rollback restores a supported path without resurrecting forbidden state.
+
+**Forbidden shortcut:** `latest` fallback, field-name equality as semantic equivalence, shared-table dual authority, post-hoc mapping, or accepting old signatures as consent to new meaning.
+
+**Evidence gate:** A migration matrix exercises every live/queued/stored version combination under concurrent update, rollback, restore, and decommission; golden semantic fixtures and dependency invalidation reject every meaning- or authority-widening path.
 
 ## Suite-level acceptance
 

@@ -12,10 +12,10 @@ Scope: Define causal authoritative lifecycle and the complete derived-view corre
   EXPECT: Matching lifecycle transition headings.
   EVIDENCE: `authoritative-state-and-lifecycle.md:77-147` gives all nine required transitions an affected-dependencies, required-behavior, and observable-safe-state triplet.
 
-- [x] S3: `derivation-view-and-rebuild.md` defines immutable derivation manifests, eligibility snapshots, typed graph views, projections, dependency indexes, invalidation, full rebuild and optional incremental maintenance.
-  CHECK: test -f knowledge/architecture/derivation-view-and-rebuild.md && rg -n 'Derivation manifest|Eligibility snapshot|Typed graph view|Dependency index|Invalidation|Full rebuild|Incremental maintenance' knowledge/architecture/derivation-view-and-rebuild.md
+- [x] S3: `derivation-view-and-rebuild.md` separates immutable pre-run specifications/run authorizations from immutable linked post-run records/result manifests and defines eligibility snapshots, typed graph views, dependency indexes, invalidation, full rebuild and optional incremental maintenance.
+  CHECK: test -f knowledge/architecture/derivation-view-and-rebuild.md && rg -n 'Derivation specification|Run authorization|Derivation run record|Result manifest|Eligibility snapshot|Typed graph view|Dependency index|Invalidation|Full rebuild|Incremental maintenance' knowledge/architecture/derivation-view-and-rebuild.md
   EXPECT: Matching derivation anchors.
-  EVIDENCE: `derivation-view-and-rebuild.md:23-117` defines the six-object derivation model, source/invalidation cuts, invalidation obligations, isolated full rebuild, and optional incremental maintenance.
+  EVIDENCE: The exact anchors and state checker pass. Derive/rebuild consume only the pre-run object, replay consumes the linked historical pair, and a post-run result cannot retroactively authorize or mutate execution.
 
 - [x] S4: Full rebuild is the correctness oracle; incremental results require equivalence evidence and must never mutate authoritative data or hide stale/partial state.
   CHECK: rg -n 'correctness oracle|equivalence|must not mutate|stale|partial|watermark' knowledge/architecture/derivation-view-and-rebuild.md
@@ -27,7 +27,12 @@ Scope: Define causal authoritative lifecycle and the complete derived-view corre
   EXPECT: Matching consistency/failure anchors.
   EVIDENCE: `consistency-and-failure-model.md:23-173` defines local revisions, cross-aggregate causal eventual consistency, exact retry versus semantic duplication, unknown commits, external exactly-once limits, scoped watermarks, typed reads, cancellation, backpressure, recovery order, restore validation, and failure dispositions.
 
-- [x] S6: The three cards pass OKF validation and four-pass reread finds no exactly-once, always-current, silent fallback, graph-as-authority or placeholder claim.
-  CHECK: python3 scripts/okf_lint.py knowledge && if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this|guaranteed exactly.once|always.current' knowledge/architecture/authoritative-state-and-lifecycle.md knowledge/architecture/derivation-view-and-rebuild.md knowledge/architecture/consistency-and-failure-model.md; then exit 1; else echo STATE_MODEL_CLEAN; fi
+- [x] S6: `recipient-assurance-evidence-and-lifecycle.md` gives recipient and processor control evidence, assessment, dispute, breach, repair, expiry, revocation, retirement and watermarks one authoritative owner distinct from requirements, decisions and receipts.
+  CHECK: test -f knowledge/architecture/recipient-assurance-evidence-and-lifecycle.md && rg -n 'Assurance requirement|Recipient assurance record|Recipient assurance decision|Projection and delivery receipt|SubmittedUnassessed|assurance watermark|invalidation watermark|self-approval|independent' knowledge/architecture/recipient-assurance-evidence-and-lifecycle.md
+  EXPECT: Matching assurance ownership, lifecycle, independence, and watermark anchors.
+  EVIDENCE: The exact anchor search and state checker pass. The three-way ownership split is propagated through module/state maps, derivation, projection, invalidation and restore; material/high recipient self-approval is explicitly refused.
+
+- [x] S7: The four cards pass OKF validation and integrated reread finds no exactly-once, always-current, silent fallback, graph-as-authority, assurance-receipt laundering or placeholder claim.
+  CHECK: python3 scripts/okf_lint.py knowledge && if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this|guaranteed exactly.once|always.current|receipt proves compliance' knowledge/architecture/authoritative-state-and-lifecycle.md knowledge/architecture/derivation-view-and-rebuild.md knowledge/architecture/consistency-and-failure-model.md knowledge/architecture/recipient-assurance-evidence-and-lifecycle.md; then exit 1; else echo STATE_MODEL_CLEAN; fi
   EXPECT: /OKF 0\.2 VALID/ and /STATE_MODEL_CLEAN/
-  EVIDENCE: Four passes completed: full implementation; expert ownership/Common/rebuild reread; defect hunt for erasure, exit, unknown commit, gaps and external delivery; and cross-link/terminology polish. The exact check returned `OKF 0.2 VALID` and `STATE_MODEL_CLEAN`; a whitespace scan returned `NO_TRAILING_WHITESPACE`.
+  EVIDENCE: OKF/index validation, state checker, negative assurance-owner mutation, and exact forbidden-language scan pass. Integrated reread preserves separate authoritative/derived owners, source plus invalidation/assurance watermarks, non-resurrecting restore, and typed partial/unavailable states.

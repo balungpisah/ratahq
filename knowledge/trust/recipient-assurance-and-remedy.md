@@ -16,6 +16,16 @@ evidence_level: reasoned
 
 Recipient duties are promises until RataHQ can establish who accepted them, what evidence of compliance exists, what downstream parties inherit them, and what happens after breach. This concept defines control classes, assurance packages, and refusal dispositions without pretending that copying can be technically prevented.
 
+## Three objects, three owners
+
+Recipient assurance is not one writable field:
+
+1. The **Assurance requirement** is the governed consequence-to-minimum-package mapping. The Authority, policy, and grants module owns and versions it under the competent policy authority.
+2. The **Recipient assurance record** contains recipient and downstream-processor control evidence and attestations, their source and verification, independent assessment, exact scope, reviewer and authority, expiry, dispute, breach, suspension, repair, revocation, and retirement. The singular owner is the [Recipient assurance evidence and lifecycle module](../architecture/recipient-assurance-evidence-and-lifecycle.md).
+3. The **Recipient assurance decision** is an immutable proposition-specific policy decision binding one requirement version and exact current assurance revisions/watermark. A projection or delivery receipt may observe that decision and what was delivered; neither the decision nor receipt is evidence that the controls exist or that the recipient complied.
+
+The recipient may submit evidence and respond, but cannot classify itself or self-approve a `material-controlled` or `high-consequence` assurance claim. Those claims require the independent reviewer and decision-right separation specified by the current Assurance requirement. A changed recipient, downstream processor, operating scope, evidence version, reviewer status, expiry, dispute, breach, suspension, revocation, or retirement requires a new decision; the old positive decision cannot be reused.
+
 ## Control classes
 
 Every recipient contract declares four distinct control classes:
@@ -31,7 +41,7 @@ No class substitutes silently for another. An interface must not call a contract
 
 ## Assurance packages and dispositions
 
-The governed table in the bounded [reliance proposition](reliance-proposition.md#consequence-classification-and-assurance-disposition) maps the three inherent consequence classes to minimum packages. The policy authority versions that mapping; the recipient supplies control evidence but cannot classify itself; `material-controlled` and `high-consequence` uses receive independent review and appeal.
+The governed table in the bounded [reliance proposition](reliance-proposition.md#consequence-classification-and-assurance-disposition) maps the three inherent consequence classes to minimum packages. The policy authority versions that mapping; the recipient submits control evidence to the separate assurance-evidence owner but cannot classify or approve itself; `material-controlled` and `high-consequence` uses receive independent review and appeal.
 
 | Assurance package or disposition | Required meaning |
 | --- | --- |
@@ -57,9 +67,13 @@ A downstream processor or secondary recipient receives no usable projection unti
 
 RataHQ records delivery and declared transformation, but states honestly that covert screenshots, manual transcription, and undisclosed models may evade observation. The assurance package therefore includes the recipient's independently auditable controls and sanction exposure, not only RataHQ telemetry.
 
+Every named downstream processor has its own scoped identity, accepted duties, evidence versions, assessment disposition, lifecycle, and canonical revision within the Recipient assurance record. Adding, removing, substituting, or widening a processor advances the assurance invalidation watermark. Authorization, derivation, projection, delivery, and refresh bind that current processor set; an unknown or stale processor state makes consequential use unavailable.
+
 ## Breach, sanction, and remedy
 
 A suspected breach enters a bounded process with evidence preservation, notice where safe, recipient response, independent review at controlled and consequential levels, and a terminal outcome. Available responses include correction, access suspension, contract termination, downstream invalidation notice, public or regulator notice where authorized, restoration after verified repair, and compensation or other meaningful remedy where the governing process can order it.
+
+The assurance-evidence owner records breach, dispute, suspension, repair review, restoration, revocation, expiry, and retirement at one compare-and-set lifecycle seam. The policy owner decides the consequence for each affected proposition; projection records only the resulting restriction, invalidation, notice, or delivery observation. New protected computation and externally visible effects recheck the current requirement version, recipient/processor revisions, and assurance/invalidation watermarks. Restore cannot use a prior authorization, package, receipt, audit event, or recipient-held copy to recreate a positive assurance state.
 
 The subject receives an intelligible account of established delivery and material use. RataHQ never promises restoration of a lost opportunity it cannot provide. When effective remedy or enforcement is unavailable for the consequence class, the honest result is **assurance insufficient—projection refused**.
 

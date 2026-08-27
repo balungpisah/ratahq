@@ -16,7 +16,7 @@ evidence_level: reasoned
 
 RataHQ provides strong, narrow guarantees at authoritative owner seams and explicit weaker guarantees across aggregates, derivations, projections, and external systems. It does not claim a single global order, universal instantaneous freshness, or end-to-end exactly-once effects. Safe refusal and visible incompleteness are valid outcomes.
 
-The model preserves two independent defenses. [Authorization and policy enforcement](authorization-and-policy-enforcement.md) establishes whether an actor may attempt an operation; [information-flow and disclosure enforcement](information-flow-and-disclosure-enforcement.md) establishes whether protected information may enter, influence, or leave that computation. Success in one does not compensate for failure in the other. Purpose, recipient, and complete reliance proposition are bound before computation and rechecked before protected effects.
+The model preserves two independent defenses. [Authorization and policy enforcement](authorization-and-policy-enforcement.md) establishes whether an actor may attempt an operation; [information-flow and disclosure enforcement](information-flow-and-disclosure-enforcement.md) establishes whether protected information may enter, influence, or leave that computation. Success in one does not compensate for failure in the other. A narrow [control metadata bootstrap and recovery](control-metadata-bootstrap-and-recovery.md) decision assembles the facts needed by both without reading substantive product data. Purpose, named product recipient, and complete reliance proposition are then bound before evidence selection or ordinary product computation and rechecked before protected effects.
 
 This card supplies the failure semantics for [authoritative state and lifecycle](authoritative-state-and-lifecycle.md) and [derivation views and deterministic rebuild](derivation-view-and-rebuild.md). Those cards define meaning and ownership; this one defines what callers may observe when commits, causal propagation, rebuild, delivery, or recovery are incomplete.
 
@@ -35,7 +35,7 @@ There is no atomic transaction or total order across unrelated authoritative agg
 Cross-aggregate correctness is achieved through:
 
 - a durable process/workflow identity with explicit steps, preconditions, compensation authority, deadline, and terminal/safe state;
-- reauthorization and flow checks before every protected read and external effect, not only at initial acceptance;
+- the fixed control-metadata decision before each preliminary registry/authentication/identity/policy/label/incident read, followed by ordinary reauthorization and flow checks before every substantive protected read and external effect, not only at initial acceptance;
 - causal dependencies and per-aggregate/partition watermarks rather than invented wall-clock order;
 - durable invalidation when a later authoritative transition can change already-derived meaning; and
 - reconciliation against authoritative owners, with deterministic full rebuild as the oracle for derived views.
@@ -91,7 +91,7 @@ Clock skew is measured and bounded for deadlines, but clocks do not repair missi
 
 ## Read contracts
 
-Every read returns a typed envelope with request identity; application/canonical tenant and authorized subject handle scope; purpose, recipient, proposition and decision class; authoritative or derived status; object/result/manifest versions; source, applied, invalidation and policy watermarks; generated/observed/expiry times; completeness and gaps; uncertainty; permitted use; and a safe reason/contest route.
+Every ordinary product read returns a typed envelope with request identity; application/canonical tenant and authorized subject handle scope; purpose, recipient, proposition and decision class; authoritative or derived status; object/result/manifest versions; source, applied, invalidation and policy watermarks; generated/observed/expiry times; completeness and gaps; uncertainty; permitted use; and a safe reason/contest route. A preliminary control read instead returns the smaller fixed-shape envelope in the bootstrap contract: system purpose, internal recipient, exact owner/resource digest, tenant/application as soon as known, owner/root/label/incident versions, fields/cardinality/observable budget, freshness/invalidation bound, audit identity, and typed control outcome. The two envelopes are not interchangeable.
 
 Authoritative aggregate reads can offer current owner state at a committed local revision. Cross-aggregate and derived reads choose one explicit class:
 
@@ -127,16 +127,17 @@ Retry uses exponential/bounded schedules with jitter and expiry appropriate to t
 
 Every stage and batch item records one of `accepted`, `rejected`, `conflict`, `challenge`, `pending`, `cancelled`, `partial`, `stale`, `invalidated`, `unavailable`, `committed`, `delivery-unknown`, or a domain-specific terminal state. Retriable is separate from success, and safe reason categories do not leak cross-tenant, hidden-link, policy, or protected evidence state.
 
-Recovery follows this order:
+Recovery follows this acyclic order:
 
-1. fence compromised/stale writers and establish one owner epoch;
-2. restore authorization, policy, key/artifact, audit, and information-flow controls needed to work safely;
-3. recover authoritative aggregate state, local revisions, uniqueness, idempotency records, causal outboxes, lifecycle dispositions, erasure markers, and tombstones;
-4. reconcile accepted operations and unknown commits against authoritative owners;
-5. replay/reconcile causal delivery and invalidations, preserving gaps rather than skipping them;
-6. deterministically rebuild dependency indexes and all derived generations from an authorized cut;
-7. reconcile external deliveries/notices without assuming acknowledgement or exactly-once effects; and
-8. publish only after restored-state validation passes, with unresolved scopes unavailable.
+1. fence compromised/stale writers and every product ingress, egress, publication, search, support, and ordinary operator path; establish an isolated quarantine and one new recovery epoch;
+2. obtain the minimal root bundle through independent custody and verify its approvals, integrity, monotonic epoch, expiry, withdrawal state, owner identities, base-label schema, fixed recovery budgets, and bootstrap-audit acceptance path; stop if any property is uncertain;
+3. initialize only the preliminary control guard and bootstrap audit, then admit backup material as untrusted quarantined bytes under an exact owner/partition restore manifest;
+4. restore authoritative owners, local revisions, uniqueness, idempotency records, causal outboxes, lifecycle dispositions, erasure markers, tombstones, and owner-assigned base labels without treating any backup or derived copy as current or authoritative merely by possession;
+5. reconcile registry/application state, credentials/sessions, identity bindings, policies/grants/delegations, recipient assurance, incidents, claims/lifecycle, revocations, disputes, corrections, source loss, erasure/exit, tombstones, and labels against protected post-backup recovery evidence; preserve gaps and quarantine scopes rather than choosing an older positive state;
+6. validate singular ownership, canonical tenant/application cardinality, exact binding uniqueness, policy precedence, causal completeness, root/schema compatibility, and non-resurrection, then build one immutable enforcement snapshot binding the root, all contributing owner revisions/epochs, reconciliation watermark, unresolved scopes, generation time, and expiry;
+7. enable ordinary authorization and flow checks only against that snapshot; reconcile accepted operations and unknown commits, replay causal delivery and invalidation, and deterministically rebuild dependency indexes and derived generations from authorized cuts;
+8. reconcile external deliveries/notices without assuming acknowledgement or exactly-once effects; and
+9. reopen product traffic scope by scope only after restored-state validation proves the snapshot current, complete, audit-accepted, and non-quarantined. Any owner transition invalidates the snapshot and any unresolved scope remains `unavailable`.
 
 Compensation is domain-specific: revoke a mistakenly granted capability, issue a correction, invalidate a projection, notify a recipient, or create another authorized transition. It is not deletion of an already observed claim or falsification of causal history. Saga/workflow timeouts require an owner and explicit recovery path; no in-flight state may remain indefinitely ambiguous.
 
@@ -146,6 +147,7 @@ Compensation is domain-specific: revoke a mistakenly granted capability, issue a
 
 Before protected traffic resumes, validation proves:
 
+- independent root-bundle verification, no epoch rollback or uncertain withdrawal, exact fixed-purpose access, bootstrap-audit acceptance, owner-assigned base labels, control-cache invalidation, and one current immutable enforcement snapshot covering the reopened scope;
 - application-to-canonical-tenant cardinality, cross-tenant isolation, opaque ID non-reassignment, exact external-principal uniqueness, `SubjectId` plurality/non-correlation, and controller/binding epochs;
 - current policy/grant/delegation/consent precedence, credential/session revocations, application/recipient states, incident restrictions, and Common-independence lineage;
 - claim/lifecycle ordering, correction/dispute/revocation/source-loss states, exit and new participation epochs, erasure/restriction dispositions, minimal tombstones, and absence of forbidden payload resurrection;
@@ -164,6 +166,7 @@ If the backup predates a revocation, erasure, exit, tombstone, credential compro
 | Duplicate causal message | Reapply idempotently with no semantic duplicate | Inbox/event identity and unchanged result |
 | Cross-stream reorder or gap | Buffer/quarantine; watermark does not advance | Missing revision reconciled or family rebuilt |
 | Policy/authorization facts stale | Deny/challenge/unavailable; no cached positive fallback | Current immutable decision and bound |
+| Root, base label, bootstrap audit, or enforcement snapshot missing/stale | Keep serving or restored scope fenced and `unavailable`; no control-plane fallback | Independently verified current root, owner labels/revisions, accepted control audit, reconciled snapshot |
 | Flow-control label or declassification missing | Refuse computation/disclosure regardless of permit | Valid label, authority, and recipient/purpose binding |
 | Derivation backlog | Mark stale/rebuilding/unavailable by consequence | Source plus invalidation watermark and rebuilt generation |
 | Dependency index suspect | Invalidate containing family, not just known dependents | Reconstructed index and full-rebuild comparison |
@@ -179,10 +182,11 @@ If the backup predates a revocation, erasure, exit, tombstone, credential compro
 - Watermark/read tests under partition, replica lag, clock skew, policy boundary, invalidation backlog, corrupt checkpoint/index, missing artifact, and batch partial failure, proving stale/partial never appears current.
 - Saturation and recovery exercises measuring protected capacity, tenant/application fairness, retry storms, backlog age, refusal thresholds, drain/rebuild time, and accurate terminal counts.
 - Backup/region failover drills with pre-backup revocation, post-backup erasure/exit, key loss, incomplete causal logs, and derived-store corruption, proving restored-state validation and non-resurrection.
+- Cold-start and cold-restore tests proving the preliminary decision remains exact, tenant-bound, non-enumerating, audit-accepted and unable to reach product state; owners and later lifecycle evidence reconcile before the enforcement snapshot permits any traffic.
 
 ## Release-blocking failures
 
-Release is blocked by a claimed cross-aggregate/global order that is not enforced; last-write-wins governed state; non-atomic idempotency; treating transport duplication as semantic duplication; retrying unknown commit with a new operation; advancing a watermark across a gap; source watermark without invalidation coverage; silent partial/batch omission; client disconnect as rollback; unbounded or ownerless poison work; stale positive fallback under policy/flow failure; external exactly-once claims; restore that trusts derived state or resurrects revoked/erased/exited state; or any uncertain consequential condition presented as current trust instead of unavailable.
+Release is blocked by a claimed cross-aggregate/global order that is not enforced; last-write-wins governed state; non-atomic idempotency; treating transport duplication as semantic duplication; retrying unknown commit with a new operation; advancing a watermark across a gap; source watermark without invalidation coverage; silent partial/batch omission; client disconnect as rollback; unbounded or ownerless poison work; stale positive fallback under policy/flow failure; external exactly-once claims; a generic recovery/control-plane bypass; restore that trusts derived state, skips independent root verification or later lifecycle reconciliation, reopens without a current enforcement snapshot, or resurrects revoked/erased/exited state; or any uncertain consequential condition presented as current trust instead of unavailable.
 
 ## Technology-selection boundary
 
