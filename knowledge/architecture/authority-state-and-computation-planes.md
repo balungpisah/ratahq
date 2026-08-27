@@ -31,8 +31,8 @@ Before that complete decision can exist, the Authority plane uses the distinct [
 
 The **Authoritative state plane** records governed source facts through singular owners:
 
-- the registry owns tenant and application identity, membership, capabilities, credentials by reference, configuration, and lifecycle;
-- identity owns `SubjectId`, exact external-principal bindings, application-scoped handles, control grants, conflicts, and identity lifecycle;
+- the registry owns tenant and application registration, immutable `ApplicationId -> TenantId` ownership, client and workload-principal registration, capabilities, credentials by reference, configuration, and registry-object lifecycle; it owns no human `ApplicationMembership` or membership mutation;
+- identity owns `SubjectId`, the `ApplicationMembership` aggregate keyed by `MembershipId`, exact external-principal and application-account bindings, application-scoped `ApplicationMembershipHandle`s and aliases, control grants, uniqueness conflicts, and every person, membership, and binding lifecycle transition;
 - policy and grants own immutable versions and records of delegation, revocation, proposition approval, consequence-to-minimum Assurance requirements, proposition-specific Recipient assurance decisions, and constitutional decisions without owning either the human or institutional decision right that produced them or the assurance evidence assessed;
 - the same Authority, policy, and grants owner singularly records root proposals, activations, predecessors/epochs, withdrawals, emergency fences, invalidation watermarks, genesis attempts/commit/handoff, and the non-reusable genesis tombstone without inheriting the Root Release Authority's semantic decision right or the custodians' and verifiers' operational roles;
 - recipient assurance evidence and lifecycle owns recipient and downstream-processor control evidence, provenance, verification, independent assessment, scope, dispute, breach, suspension, verified repair, restoration, revocation, expiry, restriction, erasure, retirement, aggregate revisions, and assurance/invalidation watermarks;

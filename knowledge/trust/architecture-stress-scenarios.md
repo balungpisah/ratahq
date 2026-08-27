@@ -51,13 +51,13 @@ These are conceptual falsification contracts for the path selected in [reference
 
 **Attack or failure:** Eventual uniqueness, retry behavior, or duplicate delivery creates two active human owners, two memberships for one person/application pair, or incorrectly rejects the legitimate many-principals-to-one-membership relation.
 
-**Required invariant:** One canonical `SubjectId` denotes one actual human. That person may bind many external principals across many application memberships; one exact active principal resolves to at most one `SubjectId` and membership in its declared application/tenant/namespace, and one (`SubjectId`, `ApplicationId`) pair has at most one active membership.
+**Required invariant:** One canonical `SubjectId` denotes one actual human. That person may bind many external principals across many application memberships; one exact active principal resolves to at most one `SubjectId` and pair-reserving membership in its declared application/tenant/namespace, and one (`SubjectId`, `ApplicationId`) pair has at most one membership in `provisional`, `active`, `restricted`, `suspended`, or `leaving`. Only `suspended` can reactivate; a terminal membership/handle never becomes current and rejoin creates a fresh successor.
 
 **Observable outcome:** Exactly one conflicting exact-principal bind commits; the other returns a typed non-enumerating conflict and, where warranted, opens a protected duplicate case without automatic merge. The different-principal bind may commit to the same membership under its authority.
 
 **Forbidden shortcut:** Enforcing one external account per human, abandoning the one-human-one-canonical-ID invariant, last-write-wins reassignment, silent duplicate creation/merge, or a cleanup job that temporarily permits ambiguous active ownership.
 
-**Evidence gate:** A linearizable aggregate model and concurrency test enumerate commit, retry, timeout, and duplicate-event interleavings while preserving both cardinalities.
+**Evidence gate:** A linearizable aggregate model and concurrency test enumerate create-versus-create, create-versus-reactivate, suspend/reactivate, leave/rejoin, terminal-handle replay, restore resurrection, commit, retry, timeout, and duplicate-event interleavings while preserving pair and exact-principal reservations, epoch advancement, successor identity and exhaustive dependent-state fencing.
 
 ## AR-04: Hidden-link inference through output behavior
 

@@ -98,7 +98,10 @@ def check_decision(bundle: Path, errors: list[str]) -> None:
     text = read(bundle, DECISION, errors)
     require(text, DECISION, {
         "OpenAPI 3.1.2 with JSON Schema 2020-12": "HTTP/schema profile",
-        "every request and durable record resolves one exact registered application": "application shell",
+        "every external application-API request resolves one exact registered application": "scoped application request shell",
+        "Every application-mediated durable record carries the immutable": "scoped application record shell",
+        "application/tenant/environment coordinates": "application record coordinates",
+        "Canonical person, source, constitutional, root/genesis and continuing control-obligation records retain their own authority shape": "non-application authority exception",
         "one internal RataHQ `SubjectId` denotes one actual human": "human referent",
         "many explicit application memberships": "many application memberships",
         "rejected independent `InstallationId` model": "installation rejection",

@@ -28,9 +28,13 @@ expect_failure "contract authority weakened" \
   'OpenAPI 3.1.2 with JSON Schema 2020-12' \
   'informal JSON examples' \
   "architecture/multi-application-integration-protocol-decision.md"
-expect_failure "tenant shell weakened" \
-  'every request and durable record resolves one exact registered application' \
-  'optional caller-selected tenant' \
+expect_failure "tenant request shell weakened" \
+  'every external application-API request resolves one exact registered application' \
+  'some external application-API requests may omit registration' \
+  "architecture/multi-application-integration-protocol-decision.md"
+expect_failure "tenant record shell weakened" \
+  'Every application-mediated durable record carries the immutable' \
+  'An application-mediated durable record may omit the' \
   "architecture/multi-application-integration-protocol-decision.md"
 expect_failure "global identity leaked" \
   'application-scoped subject handles' \
