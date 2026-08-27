@@ -6,6 +6,8 @@ cd "$repo_dir"
 
 python3 scripts/check_integration_protocol_repair.py knowledge --check all >/dev/null
 bash scripts/test_integration_protocol_repair_checks.sh >/dev/null
+python3 scripts/check_integration_protocol_repair_review.py \
+  integration-protocol-repair-review-evidence.json >/dev/null
 bash scripts/test_technology_selection.sh >/dev/null
 bash scripts/test_production_docs.sh >/dev/null
 python3 scripts/okf_lint.py knowledge --check-index-coverage >/dev/null
