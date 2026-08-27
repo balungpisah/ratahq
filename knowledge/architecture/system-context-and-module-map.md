@@ -37,7 +37,7 @@ One organization can occupy multiple roles only through separately recorded gran
 ## Trust boundaries
 
 1. **Subject-device boundary.** Browsers, mobile clients, authenticators, and recovery channels are untrusted until a bounded proof is verified; device possession does not settle personhood.
-2. **Application and tenant boundary.** Every request is bound to an application and tenant isolation context. Identifiers, credentials, quotas, configuration, and results cannot leak across this boundary.
+2. **Application and tenant boundary.** Every request is bound to an application and exactly one tenant isolation context. A standalone application receives a system-created singleton tenant; missing tenant context is never encoded as null or inferred independently by a downstream module. Identifiers, credentials, quotas, configuration, and results cannot leak across this boundary.
 3. **External-provider boundary.** OAuth/OIDC issuers, credential issuers, webhooks, and community applications can be stale, compromised, replayed, reassigned, or unavailable. Their assertions retain source and namespace.
 4. **Control-plane boundary.** Registration, policy publication, key rotation, operator access, and emergency action are higher-risk than ordinary data-plane requests and require separate authority and audit.
 5. **Authoritative-data boundary.** Identity binding, application registry, grants, and ledger claims each have one authoritative owner. A cache, search index, graph, analytics store, or projection cannot become the source of truth.
@@ -63,16 +63,16 @@ The boundaries are logical contracts, not a requirement for separate services. A
 
 ## Data flow
 
-1. **Onboard:** the registry validates an accountable operator and creates a versioned application record. No evidence or subject access exists yet.
+1. **Onboard:** the registry validates an accountable operator, creates or selects exactly one administrative tenant namespace, and creates a versioned application record. A standalone application receives a system-created singleton tenant. No evidence or subject access exists yet.
 2. **Authenticate:** an adapter verifies a ceremony; the authentication module emits bounded actor, client, assurance, and freshness facts.
-3. **Resolve or bind:** identity resolution normalizes the exact external-principal namespace and either resolves one active binding or enters an explicit link/conflict path. It never guesses from email, name, activity, or graph similarity.
+3. **Resolve or bind:** identity resolution constructs the exact external-principal namespace as the provider adapter's versioned tagged scope `(scope-kind, scope-id)` and either resolves one active binding or enters an explicit link/conflict path. It never guesses the scope—or identity—from email, name, activity, or graph similarity.
 4. **Authorize:** the policy decision evaluates actor, subject, application, tenant, resource, action, purpose, recipient, proposition, delegation, assurance, and policy versions. Enforcement occurs before reads, writes, derivations, bulk operations, and delivery.
 5. **Ingest:** the ledger validates authority, provenance, consent, schema and idempotency, then records an accepted claim or explicit rejection.
 6. **Derive:** graph eligibility selects only authorized source versions; a reproducible run emits lineage, uncertainty, freshness, and invalidation dependencies.
 7. **Project and disclose:** the projection module binds selection to one approved purpose and recipient, applies minimization and assurance, and records delivery state.
 8. **React:** corrections, disputes, revocations, unlinking, policy changes, source loss, erasure, compromise, and recipient breach invalidate dependent state and deliver notices or refusal according to [projection lifecycle delivery](../trust/projection-lifecycle-delivery.md).
 
-Each hop carries stable request/event identity, causation, application and tenant context, actor, subject context when applicable, purpose, policy version, data classification, and trace correlation. Payload minimization applies at every seam.
+Each hop carries stable request/event identity, causation, `ApplicationId` and its canonical non-null `TenantId`, actor, subject context when applicable, purpose, policy version, data classification, and trace correlation. The same tenant value and external-namespace scope tag/value participate in policy, uniqueness, cache, audit, event, and migration keys. Payload minimization applies at every seam.
 
 ## Fail-closed and unavailable outcomes
 

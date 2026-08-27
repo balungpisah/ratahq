@@ -21,11 +21,13 @@ A `SubjectId` names exactly one RataHQ identity context. It is an opaque, never-
 An `ExternalPrincipalRef` is the versioned tuple:
 
 ```text
-(provider-kind, canonical-issuer, tenant-or-application-namespace,
+(provider-kind, canonical-issuer, namespace-scope-kind, namespace-scope-id,
  provider-subject, namespace-version)
 ```
 
-The canonical external key always includes **issuer, tenant/application namespace, subject, and namespace version**. Provider-kind selects the adapter and comparison contract; it is not a substitute for issuer. Issuer and subject values use exact octet/string comparison after only the canonicalization explicitly required by that provider contract. Case folding, Unicode normalization, URL rewriting, alias resolution, or local “cleanup” is forbidden unless the provider specification mandates it and the namespace version records that rule.
+The canonical external key always includes **issuer, a tagged namespace scope, subject, and namespace version**. `namespace-scope-kind` is one of the adapter contract's explicit kinds—provider-public, pairwise-sector, tenant, or application—and `namespace-scope-id` is its canonical value; an issuer-wide public subject uses a declared issuer-scoped sentinel rather than an absent or empty value. The versioned provider adapter selects this tag/value from the provider's published subject contract. Callers cannot choose it. Provider-kind selects the adapter and comparison contract; it is not a substitute for issuer. Issuer, scope, and subject values use exact octet/string comparison after only the canonicalization explicitly required by that provider contract. Case folding, Unicode normalization, URL rewriting, alias resolution, or local “cleanup” is forbidden unless the provider specification mandates it and the namespace version records the canonicalization and scope-selection rule.
+
+Every application belongs to exactly one administrative `TenantId`; a standalone application receives a system-created singleton tenant. That administrative tenant is distinct from the external subject's tagged scope: a provider-public or pairwise-sector subject is not relabeled as tenant-scoped merely because the request carries a `TenantId`. The exact scope tag/value is used unchanged for authoritative uniqueness, cache keys, audit, events, restore, and namespace migrations.
 
 Email address, telephone number, display name, username, employee number without issuer namespace, OAuth access token, device ID, and application-local database row are attributes or proofs, not stable external keys. Mutable or recycled attributes can help a reviewed recovery ceremony but never resolve or auto-link a context.
 
@@ -33,7 +35,7 @@ The invariants are:
 
 - one identity context may have **many external-principal bindings** and many authentication methods;
 - one active `ExternalPrincipalRef` resolves to **at most one identity context** globally within that exact namespace;
-- one provider subject under two issuer, tenant/application, sector, environment, or namespace versions is two different external keys;
+- one provider subject under two issuer, tagged scope, environment, or namespace versions is two different external keys;
 - public and pairwise OIDC subjects remain scoped to their issuer and client/sector contract; a pairwise subject is never correlated across sectors by heuristic;
 - a binding proves only that an authorized ceremony associated the external principal with the context at a time and assurance level;
 - no uniqueness rule claims one-human-one-context, and separate contexts are not treated as suspicious by default; and
@@ -63,7 +65,7 @@ A Link operation requires all of the following:
 2. fresh proof of control of the exact external principal through its registered provider adapter;
 3. explicit confirmation naming both contexts, application/tenant, consequences, intended evidence scope, and whether the link will be disclosed;
 4. authorization under constitutional, platform, subject, tenant/application, and incident policy;
-5. an unexpired, single-use transaction bound to initiating session, target context, provider, issuer, tenant/application namespace, redirect origin, nonce, and verifier; and
+5. an unexpired, single-use transaction bound to initiating session, target context, provider, issuer, tagged namespace scope, application, tenant, redirect origin, nonce, and verifier; and
 6. an atomic no-conflict check against the authoritative external-key reservation.
 
 Link transaction tokens are high-entropy, short-lived, single-use, audience-restricted, and protected against CSRF, replay, login-CSRF, browser/session swapping, open redirects, and authorization-response mix-up. Completion in a different session, application, tenant, issuer, redirect, or context fails closed. Application credentials prove which application is calling; even a compromised application credential cannot authorize a cross-tenant linkage or impersonate the subject controller.
@@ -94,9 +96,9 @@ Merge, split, transfer, and reattribution are separate operations. One cannot be
 
 ## Resolution contract
 
-Resolution accepts a verified adapter result plus application and tenant context; constructs the exact versioned external key; and returns one of `resolved`, `unbound`, `conflict`, `suspended`, `provider-unavailable`, or `namespace-unsupported`. `resolved` returns only the application-scoped handle and binding state authorized for the caller. `unbound` does not automatically create a RataHQ context. `conflict` does not reveal the owner or existence details of another context.
+Resolution accepts a verified adapter result plus application and its canonical non-null tenant context; constructs the exact versioned external key from the adapter-selected `(scope-kind, scope-id)`; and returns one of `resolved`, `unbound`, `conflict`, `suspended`, `provider-unavailable`, or `namespace-unsupported`. `resolved` returns only the application-scoped handle and binding state authorized for the caller. `unbound` does not automatically create a RataHQ context. `conflict` does not reveal the owner or existence details of another context.
 
-Provider outage, stale issuer metadata/keys, ambiguous issuer, missing tenant namespace, unsupported pairwise-subject scope, suspected reassignment, failed uniqueness reservation, or cache disagreement is fail-closed. Negative and positive resolution caches are bounded by provider continuity, binding state, credential revocation, and namespace version; an authoritative transition invalidates them.
+Provider outage, stale issuer metadata/keys, ambiguous issuer, missing administrative tenant context, absent or unsupported tagged subject scope, suspected reassignment, failed uniqueness reservation, or cache disagreement is fail-closed. Negative and positive resolution caches are keyed by the exact scope tag/value and bounded by provider continuity, binding state, credential revocation, and namespace version; an authoritative transition invalidates them.
 
 ## Audit, privacy, and noninterference
 
@@ -114,7 +116,7 @@ Hidden links cannot be used to deduplicate, propagate, score, warn, rank, change
 
 ## Release-blocking failures
 
-Release is blocked by any route that uses email or username as canonical key; omits issuer, tenant/application, subject, or namespace version; normalizes beyond the provider contract; lets one active key resolve to multiple contexts; correlates pairwise subjects; auto-merges a collision; lets a recycled account inherit continuity; accepts a replayed or session-swapped link; allows app credentials to create cross-tenant links; moves evidence during binding changes; reveals another context during conflict; or performs an unaudited lifecycle transition.
+Release is blocked by any route that uses email or username as canonical key; omits issuer, tagged scope kind/value, subject, namespace version, application, or canonical tenant context; lets a caller select provider scope; normalizes beyond the provider contract; uses different scope values in uniqueness, caches, audit, or migrations; lets one active key resolve to multiple contexts; correlates pairwise subjects; auto-merges a collision; lets a recycled account inherit continuity; accepts a replayed or session-swapped link; allows app credentials to create cross-tenant links; moves evidence during binding changes; reveals another context during conflict; or performs an unaudited lifecycle transition.
 
 ## Technology-selection boundary
 
@@ -124,4 +126,4 @@ This contract selects identity semantics, cardinality, module ownership, state t
 
 - [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) defines issuer-scoped subjects and pairwise identifiers. It supplies external authentication vocabulary, not RataHQ personhood or linkage authority.
 - [OAuth 2.0 Security Best Current Practice, RFC 9700](https://www.rfc-editor.org/rfc/rfc9700.html) informs PKCE, issuer mix-up defenses, exact redirect matching, replay protection, and audience restriction.
-- [Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/) documents relying-party-scoped public-key authentication and is a 2026 Candidate Recommendation, not a final guarantee of account continuity or identity truth.
+- [Web Authentication Level 3](https://www.w3.org/TR/webauthn-3/) is a W3C Recommendation dated 2026-08-25 and documents relying-party-scoped public-key authentication; Recommendation status is not a guarantee of account continuity or identity truth.

@@ -14,13 +14,13 @@ evidence_level: reasoned
 
 # Tenant and application registry
 
-The registry is the control-plane source of truth for which applications may call RataHQ and under what operational envelope. A tenant is an optional administrative and isolation container for one or more applications. An application is one independently registered integration and authorization audience. Neither is a trust community, relying party, payer, or governor merely because it is registered.
+The registry is the control-plane source of truth for which applications may call RataHQ and under what operational envelope. A tenant is the mandatory administrative and isolation namespace for one or more applications. An application is one independently registered integration and authorization audience. A standalone application receives a system-created singleton tenant; absence of tenant context is never represented by `null`, an empty value, or an application ID pretending to be a tenant. Neither tenant nor application is a trust community, relying party, payer, or governor merely because it is registered.
 
 ## Application record
 
 Every application record has:
 
-- opaque `ApplicationId`, owning `TenantId`, display metadata, verified operator, accountable contacts, and jurisdictional/hosting declarations required by policy;
+- opaque `ApplicationId`, exactly one owning `TenantId` (including a system-created singleton tenant for a standalone application), display metadata, verified operator, accountable contacts, and jurisdictional/hosting declarations required by policy;
 - application kind, allowed redirect/origin/endpoints, provider-adapter registrations, event destinations, public keys or credential references, credential version and expiry;
 - declared integration capabilities: claim types it may submit, queries and projections it may request, lifecycle events it can originate, subscription topics, and maximum consequence class;
 - linked but separately approved community mandates, recipient registrations, reliance propositions, payer account, and governance grants; absence of any link grants nothing;
@@ -69,7 +69,7 @@ An effective policy is the strict conjunction of constitutional rules, platform 
 
 Application APIs expose application-scoped opaque handles. An operator cannot list whether the same identity context, external account, community membership, claim, recipient, or application exists elsewhere. Cross-application collaboration requires an explicit governed object and purpose, not a shared tenant alone. Search, logs, metrics, support tools, exports, caches, webhook destinations, and test environments preserve the same isolation.
 
-Production, staging, development, and local applications are distinct records, credentials, external-principal namespaces, endpoints, quotas, and data realms. Synthetic data cannot be silently joined to production identities. Registry backups and disaster recovery preserve uniqueness, revoked credentials, tombstones, and lifecycle ordering.
+Production, staging, development, and local applications are distinct records, credentials, external-principal namespaces, endpoints, quotas, and data realms. The registry supplies the same canonical `TenantId` to policy, cache, identity, audit, event, and migration keys; no component independently invents a standalone-application convention. Synthetic data cannot be silently joined to production identities. Registry backups and disaster recovery preserve uniqueness, revoked credentials, tombstones, and lifecycle ordering.
 
 ## Delete and source-loss behavior
 
