@@ -46,16 +46,27 @@ okf_version: "0.2"
 * [Projection lifecycle delivery](trust/projection-lifecycle-delivery.md) - Delivery modes, acknowledgement, failed notice, refresh, suspension, and stale-use liability govern already released projections.
 * [Technology affordances and limits](trust/technology-affordances-and-limits.md) - Current technology enables a testable global substrate but not truth, universal semantics, or attack-proof identity.
 * [Trust stress scenarios](trust/stress-scenarios.md) - Thirty-seven structured journeys cover honest failures, semantic leakage, Common access and development reconstruction, multi-measure attacks, governance, privacy, lifecycle, re-entry, and compound attacks.
+* [Architecture stress scenarios](trust/architecture-stress-scenarios.md) - Twenty-eight falsification scenarios attack authority, isolation, lifecycle, rebuild, disclosure, explanation, recovery, and method boundaries before implementation.
 
 # Conceptual architecture
 
+* [Architecture principles](architecture/architecture-principles.md) - Twenty-two technology-neutral rules select a provenance-first, policy-enforced core with rebuildable derived views.
+* [Authority, state, and computation planes](architecture/authority-state-and-computation-planes.md) - Five logical planes make legal flows, forbidden reverse flows, and ingest-to-reaction context explicit.
+* [Module interface catalog](architecture/module-interface-catalog.md) - Twelve deep logical modules own small typed seams, substantial hidden complexity, consistency promises, and interface tests.
 * [System context and module map](architecture/system-context-and-module-map.md) - Actors, trust boundaries, authoritative ownership, deep modules, data flows, and fail-closed outcomes define the platform shell.
 * [Tenant and application registry](architecture/tenant-and-application-registry.md) - Many applications enter through isolated, accountable records whose administrative, economic, community, recipient, and governance roles stay separate.
 * [Identity context and external-account binding](architecture/identity-context-and-external-account-binding.md) - One RataHQ Subject ID names one identity context that may bind many exactly namespaced external principals without claiming one human identity.
 * [Authentication, session, and recovery](architecture/authentication-session-and-recovery.md) - OAuth, OIDC, passkeys, sessions, and recovery provide bounded authentication facts without silently granting linkage or trust authority.
 * [Authorization and policy enforcement](architecture/authorization-and-policy-enforcement.md) - Every protected action crosses a deny-by-default, versioned, explainable, auditable decision and enforcement seam.
+* [Information flow and disclosure enforcement](architecture/information-flow-and-disclosure-enforcement.md) - Authorization and secrecy/integrity flow decisions jointly constrain computation, release, operational copies, and side channels.
+* [Authoritative state and lifecycle](architecture/authoritative-state-and-lifecycle.md) - Singular owners, causal records, dependency effects, and retention-bounded payload rules govern source state and lifecycle change.
 * [Ledger, graph, and projection runtime](architecture/ledger-graph-and-projection-runtime.md) - Authoritative evidence, derived graphs, and disclosed projections compose through explicit idempotency, consistency, replay, and failure semantics.
+* [Derivation views and deterministic rebuild](architecture/derivation-view-and-rebuild.md) - Immutable manifests, eligibility snapshots, dependency indexes, invalidation, and full rebuild keep derived views inspectable and replaceable.
+* [Consistency and failure model](architecture/consistency-and-failure-model.md) - Per-aggregate order, cross-aggregate causal consistency, unknown outcomes, watermarks, backpressure, recovery, and restore remain explicit.
+* [Projection and selective disclosure](architecture/projection-and-selective-disclosure.md) - Purpose-bound packages and verifier presentations minimize disclosure while keeping claims, proofs, receipts, notices, and truth distinct.
+* [Contextual explanation contract](architecture/contextual-explanation-contract.md) - Recipient-specific explanations preserve faithful lineage, uncertainty, privacy, comprehension, and contest without inventing causality.
 * [Application API and event contract](architecture/application-api-and-event-contract.md) - Versioned commands, queries, operations, events, retries, webhooks, quotas, and deprecation support isolated edge applications.
+* [Architecture decision and validation program](architecture/architecture-decision-and-validation-program.md) - Decision packets, competing candidates, thin slices, reversibility, expiry, and explicit acceptance or rejection govern later choices.
 * [Technology selection and polyglot policy](architecture/technology-selection-and-polyglot-policy.md) - One primary production language is the default; a second language requires a measured capability gap and full lifecycle evidence.
 
 # Production readiness and operations
@@ -127,6 +138,7 @@ okf_version: "0.2"
 * [Inheritance register](prior-art/inheritance-register.md) - Grid and Raya ideas are inherited, reopened, deferred, or rejected explicitly.
 * [Cold-review reconciliation](prior-art/cold-review-reconciliation.md) - Earlier passport-first reviews remain historically accurate and are not misrepresented as trust-model review.
 * [Trust propagation research](prior-art/trust-propagation-research.md) - Four verified papers constrain transitivity, credentials, formal attacks, pretrust, and bounded influence.
+* [Reference architecture research](prior-art/reference-architecture-research.md) - Six verified finalists support selected architecture seams while leaving stack, propagation, rating, utility, and production fitness unproved.
 * [Trust-ledger rebase register](prior-art/trust-rebase-register.md) - Every one of the 36 pre-rebase concepts has an explicit disposition.
 * [OKF 0.2 cold adversarial review reconciliation](prior-art/cold-adversarial-review-reconciliation.md) - All 27 findings have explicit repairs, residual risks, and validation obligations.
 * [Fresh cold-review reconciliation](prior-art/fresh-cold-review-reconciliation.md) - The first post-rectification review's six findings and two notes are repaired, regression-guarded, and bound to a new immutable-review obligation.

@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 Technology-neutral architecture does **not** mean programming language, database, queue, or deployment choice has no effect. It means RataHQ first fixes semantic invariants, authority, ownership, interfaces, failure behavior and evidence obligations without letting a favorite technology redefine the product. Selection then evaluates how well candidates realize those contracts.
 
+The frozen inputs to that later selection are the [architecture principles](architecture-principles.md), [module interface catalog](module-interface-catalog.md), state and failure contracts, and the [architecture decision and validation program](architecture-decision-and-validation-program.md). None of those documents preselects Clojure or another stack; they define what any candidate must prove and what a language or topology may not silently redefine.
+
 The default is **one primary language** for production application code. Libraries, infrastructure configuration, database query languages, build tooling, and isolated research notebooks do not automatically count as additional production languages, but any artifact on an authoritative or availability-critical runtime path receives the same ownership, security, test and lifecycle scrutiny.
 
 ## Fitness criteria

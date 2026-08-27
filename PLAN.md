@@ -136,3 +136,49 @@ This expansion documents everything architecture and implementation must later p
 - 2026-08-27: A fresh independent review of exact clean commit `419b97e…` returned implementation-planning ready with zero blockers, zero majors, three local minors, and four bounded notes; the temporary Markdown report was preserved verbatim with its exact line count and SHA-256.
 - 2026-08-27: The three reviewed repairs made singleton tenancy and tagged provider namespaces canonical, strengthened row-level readiness verification and negative fixtures, and updated WebAuthn Level 3 status. The reviewer authorized freezing this baseline without another conceptual review because no broader contract changed.
 - 2026-08-27: Documentation completion opens implementation planning and technology selection, not production release. Every one of the forty readiness rows remains `documented` pending exact implementation, integration, and production-validation evidence.
+
+## Research-backed reference architecture
+
+Depth: tree 4   Mode: orchestrated   Operating mode: NeuroArxiv greenfield
+
+### Contract
+
+This stage converts the reviewed responsibility shell into a coherent reference architecture without selecting implementation technology. The selected path is **provenance-first, policy-enforced, rebuildable derived views**.
+
+- **Authoritative-state invariant:** tenant/application registry, identity bindings, grants/policies, evidence claims, and lifecycle decisions each have one authoritative owner. Audit, search, graph, analytics, cache, and projection state cannot mutate or reinterpret that authority.
+- **History invariant:** corrections, disputes, revocations, supersession, erasure, source loss, and exit are causal lifecycle transitions. Historical accountability does not imply immortal payload retention; governed erasure may leave only minimal non-reusable tombstones and dependency facts.
+- **Derivation invariant:** every graph snapshot, propagation result, assessment, rating, explanation, and projection identifies exact source watermarks, eligibility/policy/ontology/anchor/method versions, dependencies, freshness, and invalidation state. Incremental maintenance is an optimization; deterministic full rebuild is the correctness oracle.
+- **Purpose invariant:** recipient, bounded reliance proposition, purpose, consequence, and authorization precede selection or computation. No general graph query becomes authorized merely because its input exists.
+- **Flow invariant:** authorization governs actions; information-flow labels and explicit declassification/endorsement provide defense in depth inside controlled infrastructure. Neither mechanism promises control over human memory after delivery.
+- **Projection invariant:** authoritative claims and verifier-specific presentations are separate. Redacted packages, predicate proofs, selective-disclosure credentials, summaries, and explanations are replaceable projection adapters and never canonical identity or truth.
+- **Method invariant:** propagation and rating are optional replaceable pipelines, disabled by default, contextual rather than global judgments, and admitted only through the existing falsification gates. No architecture card selects Markov, PageRank, MeritRank, Solidago, or another formula.
+- **Module invariant:** modules are deep: one small interface owns substantial behavior and state. Logical module seams do not imply microservices, multiple deployables, or multiple languages. Start with the smallest coherent deployable topology that preserves ownership and test seams.
+- **Evidence invariant:** paper mechanisms remain source-supported only within inspected scope. RataHQ architectural synthesis and untested hypotheses are labeled separately; arXiv does not replace standards, security/legal review, field evidence, or production validation.
+- **Review invariant:** this stage changes conceptual architecture and therefore requires a fresh independent review of an exact clean commit before the baseline may be called reference-architecture ready.
+
+### Shared names and file ownership
+
+- Foundations/modules leaf owns only `knowledge/architecture/architecture-principles.md`, `authority-state-and-computation-planes.md`, and `module-interface-catalog.md`.
+- State/derivation leaf owns only `knowledge/architecture/authoritative-state-and-lifecycle.md`, `derivation-view-and-rebuild.md`, and `consistency-and-failure-model.md`.
+- Privacy/projection leaf owns only `knowledge/architecture/information-flow-and-disclosure-enforcement.md`, `projection-and-selective-disclosure.md`, and `contextual-explanation-contract.md`.
+- Research/validation leaf owns only `knowledge/prior-art/reference-architecture-research.md`, `knowledge/architecture/architecture-decision-and-validation-program.md`, and `knowledge/trust/architecture-stress-scenarios.md`.
+- The driver owns `PLAN.md`, `GATES.md`, `knowledge/index.md`, `knowledge/log.md`, scripts, integration/review gates, evidence metadata, report preservation, and any repair to existing cards.
+- Cross-leaf links may use the exact agreed filenames above. Leaves must not redefine `SubjectId`, application/tenant cardinality, the four trust outputs, Common, reliance proposition, authority roles, readiness states, or production gates.
+
+### Tree
+
+- 4 Establish the research-backed RataHQ reference architecture ........ G36–G43
+  - 4.1 Architectural principles, planes, and deep module interfaces ... `gates/reference-architecture/leaf-foundations-modules.md`
+  - 4.2 Authoritative state, derivation, consistency, and rebuild ........ `gates/reference-architecture/leaf-state-derivation.md`
+  - 4.3 Information flow, projection, selective disclosure, explanation . `gates/reference-architecture/leaf-privacy-projection.md`
+  - 4.4 Research synthesis, decision programme, and stress scenarios ..... `gates/reference-architecture/leaf-research-validation.md`
+  - 4.5 Integrate, regression-test, freeze, and independently review ...... `gates/reference-architecture/leaf-integration-review.md`
+
+### Status log
+
+- 2026-08-27: Reference-architecture stage opened after a greenfield NeuroArxiv screen of provenance, information-flow control, graph-view maintenance, selective disclosure, contextual explanation, and bounded-influence reputation mechanisms. The selected synthesis keeps authoritative evidence separate from policy-enforced rebuildable derived views.
+- 2026-08-27: Foundations authored 22 decision rules, five authority/state/computation planes, and an integrated twelve-module catalog; integration made information-flow and contextual explanation explicit deep seams rather than leaving them implicit inside authorization or projection.
+- 2026-08-27: State contracts now specify singular authoritative aggregates, nine lifecycle transitions, immutable manifests, dependency invalidation, scoped watermarks, unknown commits, deterministic rebuild as oracle, optional incremental equivalence, external-effect uncertainty, and non-resurrecting restore.
+- 2026-08-27: Privacy/projection contracts now compose authorization with information-flow control, separate authoritative claims from packages/presentations/receipts/notices, bound selective disclosure and correlation claims, and require faithful contextual explanations without promising control over human memory.
+- 2026-08-27: The research record preserves 46 unique candidates and six exact finalist inspections, with four full-text and two abstract-only reads; it selects the provenance-first path while keeping propagation and rating disabled behind one field-utility question and the existing falsification gates.
+- 2026-08-27: Twenty-eight architecture stress scenarios and strengthened negative mutations now pass. All 24 authored leaf gates and the complete prior production-documentation suite replay cleanly; the only open architecture-stage gate is fresh independent review of an exact clean commit.
