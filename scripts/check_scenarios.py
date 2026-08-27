@@ -138,7 +138,7 @@ REQUIRED_FIELD_PHRASES = {
     },
     "S33": {
         "Authority boundary": ("recovery, identity merge/split, graph eligibility, and disclosure remain separate",),
-        "Expected state": ("binds p to s", "new participation epoch without restoring old material", "provisional/suspected-duplicate", "q receives a different canonical person/membership"),
+        "Expected state": ("binds p to s", "serializably creates one new `participationepoch`", "surviving claim object remains attached", "provisional/suspected-duplicate", "q receives a different canonical person/membership"),
         "Fail if": ("sign-in resurrects", "unrestricted second canonical id", "recovery becomes merge/graph authority"),
     },
     "S34": {

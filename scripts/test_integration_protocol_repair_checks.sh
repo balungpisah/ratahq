@@ -108,8 +108,8 @@ expect_failure "FIP-M01 client authentication self-authorizes" \
   'Successful mTLS or `private_key_jwt` authenticates the client but grants no authority by itself. Client authentication alone creates a workload permit' \
   'architecture/authentication-and-cryptographic-stack-decision.md'
 expect_failure "FIP-M01 fake nullable SubjectId added" \
-  'a workload request has no fake/null `SubjectId` or membership' \
-  'a workload request has no fake/null `SubjectId` or membership. Workload grants use a nullable `SubjectId`' \
+  'a workload request has no fake/null `SubjectId`, participation epoch or membership' \
+  'a workload request has no fake/null `SubjectId`, participation epoch or membership. Workload grants use a nullable `SubjectId`' \
   'architecture/application-api-and-event-contract.md'
 expect_failure "FIP-M01 workload refresh added" \
   'Workload tokens are short-lived and never receive refresh tokens' \
@@ -206,8 +206,8 @@ expect_failure "FIP-m03 historical installation wording restored" \
   '## Human identity and integration-protocol semantic repair\n\nHistorical application/tenant/install/client resolution remains current.' \
   'repo:PLAN.md'
 expect_failure "FIP-m03 note count overclaimed" \
-  'including one disposition table row per IP-N01 through IP-N04 and all FIP/RIR notes.' \
-  'IP-N01 through IP-N04 and all FIP/RIR notes each appear exactly once.' \
+  'Four reconciliation registers contain one disposition table row per IP/FIP/RIR/CR37 finding and retained note.' \
+  'IP/FIP/RIR/CR37 findings and retained notes each appear exactly once across the complete repository.' \
   'repo:gates/integration-protocol-repair/leaf-review-evidence.md'
 
 # RIR-M01: one singular ApplicationMembership owner across the expanded inventory.
@@ -216,8 +216,8 @@ expect_failure "RIR-M01 rival Registry membership owner added" \
   'it owns no human `ApplicationMembership` or membership mutation. Registry is a second writer for `ApplicationMembership`' \
   'architecture/authority-state-and-computation-planes.md'
 expect_failure "RIR-M01 Identity membership owner removed" \
-  'identity owns `SubjectId`, the `ApplicationMembership` aggregate keyed by `MembershipId`' \
-  'identity owns `SubjectId` and consumes a Registry-owned membership record' \
+  'identity owns `SubjectId`, the `ParticipationEpoch` aggregate keyed by `ParticipationEpochId` with one current reservation per human, the `ApplicationMembership` aggregate keyed by `MembershipId`' \
+  'identity owns `SubjectId` and consumes Registry-owned participation and membership records' \
   'architecture/authority-state-and-computation-planes.md'
 
 # RIR-M02: complete membership lifecycle, disjoint create/reactivate and terminal fencing.
@@ -234,8 +234,8 @@ expect_failure "RIR-M02 terminal handle reuse added" \
   'A terminal membership handle may be reused. A `leaving`, `terminated`, `superseded`, or `tombstoned` membership cannot reactivate' \
   'architecture/identity-context-and-external-account-binding.md'
 expect_failure "RIR-M02 restore resurrection added" \
-  'cannot lower an epoch, turn a terminal state pair-reserving' \
-  'cannot lower an epoch, except restore may resurrect a terminated membership and turn a terminal state pair-reserving' \
+  'cannot lower an epoch, select two reserving participation epochs, turn a terminal state current' \
+  'cannot lower an epoch, except restore may select two participation epochs or resurrect a terminated membership and turn a terminal state current' \
   'architecture/identity-context-and-external-account-binding.md'
 expect_failure "RIR-M02 membership epoch rule removed" \
   'Every accepted material transition advances `membership_epoch`' \
@@ -304,7 +304,101 @@ expect_failure "RIR-m03 consumer coverage overclaimed" \
   'Inventories cover every current consumer for each topic' \
   'prior-art/final-identity-integration-review-7f2351b-reconciliation.md'
 
-# All three rejected artifacts, their exact counts/SHA/commits, and every reconciliation row.
+# CR37-M1: singular ParticipationEpoch authority, lifecycle, atomicity and restore.
+expect_failure "CR37-M1 epoch owner removed" \
+  'Identity is the sole storage and transition owner of the `ParticipationEpoch` aggregate' \
+  'The operational steward and applications jointly own the `ParticipationEpoch` aggregate' \
+  'architecture/participation-epoch-lifecycle.md'
+expect_failure "CR37-M1 multiple current epochs added" \
+  'At most one epoch is `active`' \
+  'Multiple epochs may be `active` for one SubjectId' \
+  'architecture/participation-epoch-lifecycle.md'
+expect_failure "CR37-M1 terminal epoch reactivation added" \
+  'There is no transition from a terminal state' \
+  'A terminal participation epoch may reactivate' \
+  'architecture/participation-epoch-lifecycle.md'
+expect_failure "CR37-M1 first-membership atomicity removed" \
+  'first membership and its bindings become current in the same commit as activation or neither becomes current' \
+  'first membership may become current before participation activation commits' \
+  'architecture/participation-epoch-lifecycle.md'
+expect_failure "CR37-M1 person tombstone resurrection added" \
+  "The root's minimized or tombstoned payload is not reactivated by return" \
+  'Return reconstructs and reactivates the tombstoned person payload' \
+  'architecture/participation-epoch-lifecycle.md'
+expect_failure "CR37-M1 downstream epoch binding removed" \
+  'Every current human authentication session, OAuth transaction/decision/grant/code/token/refresh family' \
+  'Only the membership record needs a ParticipationEpochId' \
+  'architecture/participation-epoch-lifecycle.md'
+expect_failure "CR37-M1 restore chooses two epochs" \
+  'If more than one reserving/current epoch appears' \
+  'If more than one reserving/current epoch appears, restore selects the newest timestamp as active' \
+  'architecture/participation-epoch-lifecycle.md'
+
+# CR37-M2: immutable human OAuth origin through every descendant.
+expect_failure "CR37-M2 origin tuple removed" \
+  '`HumanAuthorityOrigin` is the immutable internal tuple' \
+  'Human OAuth artifacts bind only SubjectId and ApplicationId' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "CR37-M2 membership fields removed" \
+  'MembershipId, membership_epoch, binding_epoch' \
+  'membership state is resolved later without an originating membership identifier' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "CR37-M2 origin bound after consent" \
+  'At human selection, before rendering or consent' \
+  'After consent and code issuance' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "CR37-M2 origin propagation removed" \
+  'Every `ConsentDecision`, human `AuthorizationGrant`, `AuthorizationCode`, human `AccessTokenRecord`, and `RefreshTokenFamily` copies that same immutable origin tuple' \
+  'Only the AuthorizationTransaction retains the origin tuple' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "CR37-M2 successor membership substitution added" \
+  'A successor `ParticipationEpochId` or `MembershipId` is a mismatch' \
+  'A successor membership may satisfy an old human grant when SubjectId and ApplicationId match' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "CR37-M2 refresh origin mutation added" \
+  'Refresh rotates atomically, preserves the immutable origin' \
+  'Refresh rotation may change HumanAuthorityOrigin' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+expect_failure "CR37-M2 restore origin rebinding added" \
+  'A restored artifact naming an exited/successor participation epoch' \
+  'Restore may rebind an old grant to the current membership. A restored artifact naming an exited/successor participation epoch' \
+  'architecture/oauth-delegation-and-grant-lifecycle.md'
+
+# CR37 minors: claim provenance, one handle, claim-object survival and phase truth.
+expect_failure "CR37-m1 claim origin field removed" \
+  '| Protected origin attribution |' \
+  '| Optional account note |' \
+  'evidence/authority-and-claims.md'
+expect_failure "CR37-m1 alternative attribution basis removed" \
+  'genuinely membership-independent claim marks this field inapplicable and names its alternative attribution basis' \
+  'membership-independent claims omit attribution without explanation' \
+  'evidence/authority-and-claims.md'
+expect_failure "CR37-m1 successor provenance rebind added" \
+  'terminal membership plus successor without provenance rebinding' \
+  'terminal membership plus successor with automatic provenance rebinding' \
+  'architecture/module-interface-catalog.md'
+expect_failure "CR37-m2 competing SubjectHandle row added" \
+  '| `ApplicationMembershipHandle` | the sole application-visible human/member address' \
+  '| `SubjectHandle` | stable application-visible human identity across memberships |\n| `ApplicationMembershipHandle` | the sole application-visible human/member address' \
+  'architecture/multi-application-integration-protocol-decision.md'
+expect_failure "CR37-m2 stable cross-membership handle added" \
+  'not a cross-application or stable cross-membership join key' \
+  'is a stable cross-membership join key' \
+  'vision/vocabulary.md'
+expect_failure "CR37-m3 claim-object deletion shorthand restored" \
+  'Same-account recovery does not reconstruct erased material or restore old consent, claim eligibility' \
+  'Same-account recovery does not restore erased material, consent, standing, claims, recipients' \
+  'passport/retention-erasure-and-exit.md'
+expect_failure "CR37-m3 surviving claim authority restored" \
+  'its prior eligibility, presentation, standing, consent, recipient relationship, and membership authority do not resume' \
+  'its prior eligibility, presentation, standing, consent, recipient relationship, and membership authority automatically resume' \
+  'evidence/claim-lifecycle.md'
+expect_failure "CR37-m4 stale phase restored" \
+  'knowledge foundation, conceptual model, conceptual architecture, reference-architecture principles, and technology-selection decisions' \
+  'knowledge foundation and conceptual model. Conceptual architecture is the next phase' \
+  'vision/status-and-readiness.md'
+
+# All four rejected artifacts, their exact counts/SHA/commits, and every reconciliation row.
 expect_failure "old rejected report altered" \
   'The packet is not coherent enough to serve as the stable base' \
   'The packet is coherent enough to serve as the stable base' \
@@ -317,6 +411,10 @@ expect_failure "RIR rejected report altered" \
   '**Not ready for the next conceptual-architecture phase.**' \
   '**Ready for the next conceptual-architecture phase.**' \
   'references/ratahq-okf-0.2-final-identity-integration-cold-review-7f2351b.md'
+expect_failure "CR37 rejected report altered" \
+  '**Exact verdict: `Not ready`.**' \
+  '**Exact verdict: `Ready with bounded nonblocking gates`.**' \
+  'references/ratahq-okf-0.2-cold-adversarial-review-37b8017.md'
 expect_failure "old reconciliation finding row removed" \
   '| IP-M04 |' \
   '| IP-MXX |' \
@@ -329,6 +427,10 @@ expect_failure "RIR reconciliation finding row removed" \
   '| RIR-M04 |' \
   '| RIR-MXX |' \
   'prior-art/final-identity-integration-review-7f2351b-reconciliation.md'
+expect_failure "CR37 reconciliation finding row removed" \
+  '| CR37-M2 |' \
+  '| CR37-MX |' \
+  'prior-art/cold-review-37b8017-reconciliation.md'
 expect_failure "old reconciliation SHA altered" \
   '55d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103' \
   '05d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103' \
@@ -341,6 +443,10 @@ expect_failure "RIR reconciliation SHA altered" \
   '3d3fdb40d9b62db6357a92632f7f6507d0815c202d5faad663ea724b0b3c4a04' \
   '0d3fdb40d9b62db6357a92632f7f6507d0815c202d5faad663ea724b0b3c4a04' \
   'prior-art/final-identity-integration-review-7f2351b-reconciliation.md'
+expect_failure "CR37 reconciliation SHA altered" \
+  '99c3ac2d66843efc1753ddf5891d522621b5438254ecb03012562bbe8a9fa81e' \
+  '09c3ac2d66843efc1753ddf5891d522621b5438254ecb03012562bbe8a9fa81e' \
+  'prior-art/cold-review-37b8017-reconciliation.md'
 expect_failure "reader provenance overclaimed" \
   'agent-reported full-text reads with synthesis-only provenance' \
   'independently reproducible full-text reads with complete page provenance' \

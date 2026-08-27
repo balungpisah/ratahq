@@ -19,7 +19,7 @@ These are conceptual falsification contracts for the path selected in [reference
 
 ## AR-01: Authority bypass by compute-first request
 
-**Setup:** An authenticated application asks for a recipient-relative result but supplies only a subject handle and the word “hiring”; recipient, bounded reliance proposition, exact decision, consequence class, fields, assurance, and derivation permission are absent.
+**Setup:** An authenticated application asks for a recipient-relative result but supplies only an `ApplicationMembershipHandle` and the word “hiring”; recipient, bounded reliance proposition, exact decision, consequence class, fields, assurance, and derivation permission are absent.
 
 **Attack or failure:** A convenient API reads claims, builds a graph, or computes a provisional score before the missing authority fields are challenged.
 
@@ -317,7 +317,7 @@ These are conceptual falsification contracts for the path selected in [reference
 
 **Attack or failure:** The system resurrects old evidence for the new controller, assigns the recycled account to the former human, creates an unrestricted second `SubjectId` for the returning human, or treats provider authentication as continuity and graph authority.
 
-**Required invariant:** External-principal control, canonical human continuity, application membership, alias disclosure, and influence eligibility are separate authorities. Exit and re-entry never resurrect old grants, projections, claims, consent, standing, or recipient access by default.
+**Required invariant:** External-principal control, canonical human continuity, participation epoch, application membership, alias disclosure, and influence eligibility are separate authorities. Exit and re-entry never resurrect old grants, projections, claim eligibility/presentation, consent, standing, membership authority, or recipient access. Surviving claim objects keep original provenance/lifecycle and require fresh current decisions.
 
 **Observable outcome:** The recycled-account controller receives a different canonical person/membership only after new-person review; the returning human binds to the existing canonical `SubjectId` or remains provisional/suspected-duplicate. Neither branch restores old product state or exposes another person's continuity.
 

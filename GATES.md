@@ -365,12 +365,12 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G69: OAuth and direct signup bind many application principals to one human through an explicit owned membership lifecycle without treating authentication as proof of uniqueness, truth or authorization.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
   EXPECT: /APPLICATION MEMBERSHIP MODEL: structurally consistent across declared consumers/
-  EVIDENCE: Identity now singularly owns the complete eight-state membership/binding lifecycle across the reviewed inventory. Create/reactivate, terminal successor/non-reuse, epoch fencing, application/provider/merge/split/exit/restore cases and surviving person-attached claim continuity are explicit; structural checks and the 69-mutation suite pass without claiming perfect human uniqueness.
+  EVIDENCE: Identity now singularly owns both the one-current `ParticipationEpoch` aggregate and the complete eight-state membership/binding lifecycle across the reviewed inventory. Create/reactivate, terminal successor/non-reuse, atomic first-membership activation, epoch fencing, person-tombstone/restore interaction, application/provider/merge/split/exit cases and surviving person-attached claim continuity are explicit; structural checks and the 94-mutation suite pass without claiming perfect human uniqueness.
 
 - [x] G70: One authoritative operation model and disjoint complete human/workload OAuth lifecycles replace rival status vocabularies and unowned grant/token state.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check operation-oauth
   EXPECT: /OPERATION AND OAUTH MODELS: structurally consistent across declared consumers/
-  EVIDENCE: Operation remains the sole command status authority. Human OAuth is consent-only and successful code redemption atomically reaches terminal `completed` with one issuance result; subjectless workload OAuth remains disjoint and cannot synthesize human authority. Reviewed-consumer checks and destructive mutations pass.
+  EVIDENCE: Operation remains the sole command status authority. Human OAuth is consent-only; every transaction and descendant carries one immutable `HumanAuthorityOrigin` bound to the exact person, participation epoch, membership and binding revisions; successful code redemption atomically reaches terminal `completed` with one issuance result. A successor cannot satisfy the predecessor origin. Subjectless workload OAuth remains disjoint and cannot synthesize human authority. Reviewed-consumer checks and destructive mutations pass.
 
 - [x] G71: Event identifiers, signatures, endpoint validation, frozen enrollment, observable reconciliation, control notices and compatibility/retention rules close every delivery and evolution finding.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check event-evolution
@@ -380,7 +380,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G72: Every exact rejected review is preserved and every actionable finding plus retained note has an explicit disposition backed by current cards and cross-card tests.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check review
   EXPECT: /REJECTED INTEGRATION REVIEWS: exact artifacts reconciled/
-  EVIDENCE: The exact 329-line, 682-line and 708-line rejected reviews are commit/SHA-bound and reconciled row-by-row, including all retained notes. The all-category checker passes and the destructive suite reports 69 mutations; independent semantic closure remains G73/N6.
+  EVIDENCE: The exact 329-line, 682-line, 708-line and 395-line rejected reviews are commit/SHA-bound and reconciled row-by-row, including all retained notes. The fourth reconciliation covers the participation-epoch aggregate, exact human-OAuth origin, protected claim provenance, sole public membership handle, surviving-claim wording and readiness phase. The all-category checker passes and the destructive suite reports 94 mutations; independent semantic closure remains G73/N6.
 
 - [ ] G73: All leaf gates, negative mutations, OKF/index checks and historical suites pass, then a fresh independent exact-commit review reports no blocker or unresolved major.
   CHECK: bash scripts/test_integration_protocol_repair.sh && python3 scripts/check_integration_protocol_repair_review.py integration-protocol-repair-review-evidence.json

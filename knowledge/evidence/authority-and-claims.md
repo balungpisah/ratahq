@@ -25,6 +25,7 @@ Every claim kind records the following fields or explicitly marks why a field is
 | --- | --- |
 | Actor | The person, system, or institution whose action is described; this may differ from the subject and claimant. |
 | Subject | The person, work, outcome, credential, or other thing the claim is about. |
+| Protected origin attribution | For an application-membership-attributed claim: the non-public origin `MembershipId`, origin `membership_epoch` and relevant `binding_epoch` or separately named attribution epoch, `ApplicationId` and canonical `TenantId`, plus alias/role where material and the attribution-assurance state. This is historical provenance, not current membership authority. A genuinely membership-independent claim marks this field inapplicable and names its alternative attribution basis. |
 | Activity / context | What happened or was assessed, under which conditions, role, relationship, and scope. |
 | Witness / source | Who or what directly supplied the observation, statement, issuance, review, or input. |
 | Authority | Why the claimant or source is entitled to make this particular claim, and the boundary of that entitlement. |
@@ -38,7 +39,7 @@ Every claim kind records the following fields or explicitly marks why a field is
 | Affected parties | People or groups named, inferable, or materially affected beyond the subject, with their notice, protection, consent where required, and contest rights. |
 | Accountable operator | The person or organization answerable for an observing system, community process, institution, reviewer, or interpreting service. |
 
-The envelope also names the claim's evidence kind from [evidence kinds](./evidence-kinds.md), current lifecycle state, uncertainty, and links to corrections, superseding claims, disputes, or underlying claims. A concise passport view may progressively disclose these details, but it must not discard them from the claim's meaning.
+The envelope also names the claim's evidence kind from [evidence kinds](./evidence-kinds.md), current lifecycle state, uncertainty, and links to corrections, superseding claims, disputes, or underlying claims. A protected origin-membership coordinate survives only under the claim's own retention/erasure authority, is never disclosed merely because an application knows the current member, and cannot authorize login, grant, presentation, derivation, disclosure, or successor-membership use. A concise passport view may progressively disclose these details, but it must not discard them from the claim's meaning.
 
 ## Authority is question-specific
 
