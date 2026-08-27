@@ -18,6 +18,7 @@ from pathlib import Path
 
 
 IDENTITY = "architecture/identity-context-and-external-account-binding.md"
+PERSON = "architecture/canonical-person-continuity-control-and-data-disposition.md"
 PARTICIPATION = "architecture/participation-epoch-lifecycle.md"
 REGISTRY = "architecture/tenant-and-application-registry.md"
 DECISION = "architecture/multi-application-integration-protocol-decision.md"
@@ -80,6 +81,13 @@ CR37_REVIEW_COMMIT = "37b8017f255be168674180892dc223b32c3ddf6d"
 CR37_FINDINGS = ("CR37-M1", "CR37-M2", "CR37-m1", "CR37-m2", "CR37-m3", "CR37-m4")
 CR37_NOTES = ("CR37-N1", "CR37-N2", "CR37-N3", "CR37-N4", "CR37-N5")
 
+R635_RECONCILIATION = "prior-art/cold-review-635630f-reconciliation.md"
+R635_REVIEW = "references/ratahq-okf-0.2-cold-adversarial-review-635630f.md"
+R635_REVIEW_SHA256 = "ab6f4cb5e699f02862d3d670dfca108525f77087429f0f55dfb569078c0c6904"
+R635_REVIEW_COMMIT = "635630f331de07b38fe492926183dacef6ed3715"
+R635_FINDINGS = ("635-M1", "635-m1", "635-m2", "635-m3")
+R635_NOTES = ("635-N1", "635-N2", "635-N3", "635-N4", "635-N5")
+
 
 # FIP-M04's declared reviewable inventory. A card that starts making one of
 # these normative claims must be added here in the same change.
@@ -90,22 +98,27 @@ NORMATIVE_CONSUMERS: dict[str, tuple[str, ...]] = {
     ),
     "oauth-principal-variants": (
         OAUTH, AUTH_CRYPTO, DECISION, CONTRACT, SYSTEM_MAP, MODULE_CATALOG,
-        AUTHORITATIVE_STATE, SESSION, CONSISTENCY,
+        AUTHORITATIVE_STATE, SESSION, CONSISTENCY, PERSON, PARTICIPATION,
     ),
     "membership-and-application-owner": (
-        IDENTITY, SESSION, REGISTRY, DECISION, VOCABULARY,
+        IDENTITY, PERSON, SESSION, REGISTRY, DECISION, VOCABULARY,
         AUTHORITATIVE_STATE, MODULE_CATALOG, AUTHORITY_PLANES, REENTRY, PARTICIPATION,
         CONTRACT, SYSTEM_MAP, CONTROL_BOOTSTRAP, EVENT, AUTHORIZATION, INFO_FLOW,
         CONSISTENCY, SCENARIOS,
     ),
     "participation-epoch": (
-        PARTICIPATION, IDENTITY, REENTRY, AUTHORITATIVE_STATE, AUTHORITY_PLANES,
+        PARTICIPATION, PERSON, IDENTITY, REENTRY, AUTHORITATIVE_STATE, AUTHORITY_PLANES,
         MODULE_CATALOG, SYSTEM_MAP, CONSISTENCY, SESSION, OAUTH, DECISION,
         CONTRACT, DERIVATION, PROJECTION, DECISION_RIGHTS,
     ),
     "claim-origin-and-survival": (
         CLAIM_AUTHORITY, CLAIM_LIFECYCLE, RETENTION_EXIT, LIVING_PASSPORT,
         IDENTITY, REENTRY, AUTHORITATIVE_STATE, DECISION, MODULE_CATALOG,
+    ),
+    "canonical-person-facts": (
+        PERSON, IDENTITY, PARTICIPATION, SESSION, OAUTH, AUTHORITATIVE_STATE,
+        AUTHORITY_PLANES, MODULE_CATALOG, SYSTEM_MAP, CONSISTENCY, DERIVATION,
+        PROJECTION, SCENARIOS, VOCABULARY, "architecture/architecture-principles.md",
     ),
     "event-enrollment": (EVENT, EVOLUTION, CONTRACT, DECISION),
     "event-gap-and-cursor": (EVENT, EVOLUTION, CONTRACT, DECISION, PERSISTENCE),
@@ -214,6 +227,104 @@ def check_identity(bundle: Path, errors: list[str]) -> None:
                 errors.append(f"{path.relative_to(bundle)} retains superseded identity doctrine: {phrase}")
 
 
+def check_person_model(bundle: Path, errors: list[str]) -> None:
+    texts = inventory_texts(bundle, "canonical-person-facts", errors)
+    person = texts[PERSON]
+    require(person, PERSON, {
+        "Identity is the singular storage and transition owner of four orthogonal authoritative facts": "orthogonal fact ownership",
+        "`PersonContinuityRoot` says which permanent internal identifier currently denotes the human": "continuity root",
+        "`PersonControlRisk` and its `ControllerGrant` lineage": "control-risk facts",
+        "`IdentityResolutionCase` records suspected duplicate, merge, erroneous-merge split": "separate identity cases",
+        "`PersonDataDisposition` determines whether each protected field/object class": "field/object data disposition",
+        "## Person continuity root": "continuity lifecycle section",
+        "provisional -> canonical | refused": "root establishment transitions",
+        "canonical -> superseded": "merge root transition",
+        "superseded -> canonical": "split restoration transition",
+        "There is therefore no whole-person `tombstoned` state": "no overloaded tombstone state",
+        "## Person control and risk": "control lifecycle section",
+        "unverified -> enabled | restricted | suspended | uncontrolled": "initial control transitions",
+        "recovery-held -> enabled | restricted | suspended | uncontrolled": "recovery transitions",
+        "uncontrolled -> recovery-held": "uncontrolled recovery path",
+        "`revoked`, `superseded`, and `tombstoned` are terminal": "terminal controller grants",
+        "Recovery creates a successor grant": "controller recovery succession",
+        "## Identity-resolution case lifecycle": "case lifecycle section",
+        "authorized -> applying": "case application transition",
+        "applying -> applied | repair-held": "case atomicity failure state",
+        "## Person data disposition": "data lifecycle section",
+        "retained -> restricted | erasure-pending | minimized | erased": "data disposition transitions",
+        "`erased` is terminal for that object/version": "erasure terminality",
+        "## Exact current-effect predicate": "current-effect predicate",
+        "PersonContinuityRoot.disposition == canonical": "canonical-root predicate",
+        "PersonControlRisk.state == enabled": "enabled-control predicate",
+        "no IdentityResolutionCase interim decision blocks this exact effect scope": "case predicate",
+        "every required protected field/object has a disposition that permits this use": "data predicate",
+        "canonical root + enabled control + active epoch + minimized/erased optional payload": "return valid combination",
+        "canonical root + suspended/recovery-held/uncontrolled control + active epoch": "suspension invalid combination",
+        "Restore reconciles, in order, every root disposition/revision": "restore ordering",
+        "Higher invalidation or more restrictive/terminal object state wins over an older positive snapshot": "restore precedence",
+    }, errors)
+    require(texts[IDENTITY], IDENTITY, {
+        "The complete authoritative model is the separate [canonical-person continuity, control, identity-case, and data-disposition contract]": "identity authoritative link",
+        "There is no combined person-status enum": "identity enum separation",
+        "minimized or erased optional payload may coexist with a canonical root": "identity return combination",
+        "active participation epoch cannot bypass suspended, recovery-held, or uncontrolled person control": "identity suspension cut",
+    }, errors)
+    require(texts[PARTICIPATION], PARTICIPATION, {
+        "There is no combined person-status enum": "participation person separation",
+        "canonical-person current-effect predicate": "participation current-effect cut",
+    }, errors)
+    require(texts[SESSION], SESSION, {
+        "canonical-person current-effect predicate": "session current-effect cut",
+        "optional person payload is minimized or erased": "session minimized-payload handling",
+        "Suspended/recovery-held/uncontrolled control permits only": "session suspended-control handling",
+    }, errors)
+    require(texts[OAUTH], OAUTH, {
+        "applies the exact canonical-person current-effect predicate for delegation": "OAuth selection cut",
+        "apply the exact canonical-person continuity/control/grant/case/data predicate": "OAuth effect cut",
+    }, errors)
+    require(texts[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
+        "| Person continuity root | Identity resolution and binding": "continuity aggregate row",
+        "| Person control/risk and controller grants | Identity resolution and binding": "control aggregate row",
+        "| Identity resolution case | Identity resolution and binding": "case aggregate row",
+        "| Person data disposition | Identity resolution and binding": "data aggregate row",
+    }, errors)
+    require(texts[MODULE_CATALOG], MODULE_CATALOG, {
+        "`PersonContinuityRoot`, one `PersonControlRisk` and its `ControllerGrant` lineage": "catalog fact ownership",
+        "exact current-effect combinations": "catalog predicate tests",
+    }, errors)
+    require(texts[SYSTEM_MAP], SYSTEM_MAP, {
+        "complete `PersonControlRisk`/`ControllerGrant`, `IdentityResolutionCase`, and object/class `PersonDataDisposition` lifecycles": "system-map person facts",
+    }, errors)
+    require(texts[DERIVATION], DERIVATION, {
+        "`PersonContinuityRoot`/`PersonControlRisk`/required `ControllerGrant`/applicable `IdentityResolutionCase` revisions": "derivation person lineage",
+        "person continuity/control/grant/case/data disposition revision": "dependency-index person lineage",
+    }, errors)
+    require(texts[PROJECTION], PROJECTION, {
+        "protected internal lineage to the exact `PersonContinuityRoot`, `PersonControlRisk`/required `ControllerGrant`": "projection person lineage",
+    }, errors)
+    require(texts[SCENARIOS], SCENARIOS, {
+        "tombstoned/minimized payload plus active successor epoch": "scenario return combination",
+        "suspended control plus active epoch": "scenario suspension combination",
+        "same-principal successor `BindingId`": "scenario binding successor",
+    }, errors)
+    require(texts[CONSISTENCY], CONSISTENCY, {
+        "separately orders `PersonContinuityRoot`, `PersonControlRisk`/`ControllerGrant`, `IdentityResolutionCase`, and field/object `PersonDataDisposition`": "consistency person ordering",
+    }, errors)
+    for relative, text in texts.items():
+        forbid(text, relative, (
+            "canonical-person facet state machine",
+            "provisional -> active -> restricted/suspended -> exiting -> tombstoned",
+            "active/merged -> erroneous-merge-suspected",
+            "payload tombstone is the person's authority state",
+            "active participation bypasses suspended person control",
+            "erased person payload must be reactivated before return",
+        ), "overloaded or contradictory canonical-person state", errors)
+    discover_token_consumers(
+        bundle, ("PersonControlRisk", "IdentityResolutionCase", "PersonDataDisposition"),
+        "canonical-person-facts", "canonical-person fact", errors,
+    )
+
+
 def check_membership(bundle: Path, errors: list[str]) -> None:
     texts = inventory_texts(bundle, "membership-and-application-owner", errors)
     identity, registry = texts[IDENTITY], texts[REGISTRY]
@@ -240,9 +351,14 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "cannot reactivate; the old membership contributes no authority": "terminal non-reactivation",
         "Every accepted material transition advances `membership_epoch`": "membership epoch advance",
         "also advances `binding_epoch`": "binding epoch advance",
+        "immutable non-reassigned `BindingId`": "binding identity",
+        "old binding never changes parent or becomes active again": "binding terminality",
+        "serializably verifies the predecessor binding is terminal, reacquires the one-active-key reservation": "same-principal successor binding",
+        "fresh `BindingId` subordinate to the fresh successor `MembershipId`": "fresh binding parent",
+        "Provider-subject recycling is different": "recycled-principal distinction",
         "dependency manifest must exhaustively": "dependent-authority fencing",
-        "Restore reconciles the highest authoritative canonical-person invalidation epoch, every participation epoch/revision/state/tombstone": "restore reconciliation",
-        "cannot lower an epoch, select two reserving participation epochs, turn a terminal state current": "restore terminal non-resurrection",
+        "Restore reconciles every `PersonContinuityRoot`, `PersonControlRisk`/terminal `ControllerGrant`, `IdentityResolutionCase`, field/object `PersonDataDisposition`": "restore reconciliation",
+        "lower an epoch, select two reserving participation epochs, turn a terminal state current": "restore terminal non-resurrection",
     }, errors)
     require(texts[VOCABULARY], VOCABULARY, {
         "opaque internal `MembershipId`": "canonical membership vocabulary",
@@ -269,14 +385,16 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "Identity—not Registry—is the singular owner of the one-current `ParticipationEpoch` aggregate, `ApplicationMembership` aggregate": "decision singular identity owner",
         "exact pair-reserving states are `provisional`, `active`, `restricted`, `suspended`, and `leaving`": "decision pair-reserving states",
         "Only `suspended` may reactivate": "decision reactivation boundary",
-        "A terminal epoch, membership ID, or handle never becomes current": "decision terminal non-reuse",
-        "post-terminal return creates a fresh epoch, successor membership and handle": "decision successor rule",
+        "A terminal epoch, membership ID, handle, or binding never becomes current": "decision terminal non-reuse",
+        "post-terminal return creates a fresh epoch, successor membership, handle and binding lineage": "decision successor rule",
+        "provisional first membership may bind the one reserving proposed/review epoch": "decision provisional epoch",
+        "fresh `BindingId` subordinate to the successor membership": "decision successor binding",
     }, errors)
     require(texts[AUTHORITY_PLANES], AUTHORITY_PLANES, {
         "registry owns tenant and application registration": "planes registry scope",
         "it owns no human `ApplicationMembership` or membership mutation": "planes Registry non-ownership",
-        "identity owns `SubjectId`, the `ParticipationEpoch` aggregate keyed by `ParticipationEpochId`": "planes Identity ownership",
-        "every person, participation, membership, and binding lifecycle transition": "planes lifecycle ownership",
+        "identity owns the `PersonContinuityRoot` keyed by `SubjectId`": "planes Identity ownership",
+        "and every transition of those facts": "planes lifecycle ownership",
     }, errors)
     require(texts[MODULE_CATALOG], MODULE_CATALOG, {
         "It owns no human `ApplicationMembership`": "catalog Registry non-ownership",
@@ -284,7 +402,8 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "monotonic membership/binding epochs": "catalog epochs",
         "disjoint suspend/reactivate versus terminal successor creation": "catalog create/reactivate separation",
         "Only a nonterminal `suspended` membership may reactivate": "catalog reactivation boundary",
-        "Terminal membership IDs/handles never become current": "catalog terminal non-reuse",
+        "Terminal membership IDs/handles/bindings never become current": "catalog terminal non-reuse",
+        "same-principal fresh-binding creation": "catalog successor binding",
     }, errors)
     require(texts[AUTHORITATIVE_STATE], AUTHORITATIVE_STATE, {
         "Identity is the only writer": "state singular membership writer",
@@ -292,13 +411,13 @@ def check_membership(bundle: Path, errors: list[str]) -> None:
         "Registry owns no human membership": "state Registry non-ownership",
         "terminated`, `superseded`, and `tombstoned` are terminal": "state terminal states",
         "A post-terminal rejoin creates a fresh successor": "state successor rule",
-        "terminal membership cannot return to a pair-reserving state": "state restore non-resurrection",
+        "terminal controller grant/membership/binding cannot become current": "state restore non-resurrection",
     }, errors)
     require(texts[SESSION], SESSION, {
-        "consumes, but never mutates, Identity's normative membership state and epochs": "session consumes Identity state",
-        "A `suspended -> active|restricted` reactivation is an Identity command": "session reactivation boundary",
+        "consumes, but never mutates, Identity's normative canonical-person, participation, membership and binding facts": "session consumes Identity state",
+        "A membership `suspended -> active|restricted` reactivation is an Identity command": "session reactivation boundary",
         "terminal states cannot reactivate": "session terminal non-reactivation",
-        "Every membership or binding epoch change rejects an old authentication fact": "session epoch invalidation",
+        "Every relevant canonical-person, membership, or binding revision change rejects an old authentication fact": "session epoch invalidation",
         "A successor membership": "session successor boundary",
         "no session is rebound": "session no-rebind rule",
     }, errors)
@@ -378,12 +497,14 @@ def check_participation_claims(bundle: Path, errors: list[str]) -> None:
         "active -> exiting": "epoch exit transition",
         "exiting -> exited": "terminal exit transition",
         "There is no transition from a terminal state": "terminal non-reactivation",
-        "Canonical-person state is not participation state": "person/participation separation",
-        "The root's minimized or tombstoned payload is not reactivated by return": "person tombstone non-resurrection",
+        "Canonical-person facts are not participation state": "person/participation separation",
+        "A root remains canonical through exit and return; its minimized or erased payload is not reactivated": "person payload non-resurrection",
         "Activation is one serializable Identity command over the current epoch slot": "atomic activation",
         "first membership and its bindings become current in the same commit as activation or neither becomes current": "first-membership atomicity",
-        "Every current human authentication session, OAuth transaction/decision/grant/code/token/refresh family": "downstream epoch binding",
-        "Restore first reconciles the highest canonical-person invalidation epoch": "restore reconciliation",
+        "Every current human authentication session, selected human OAuth transaction and its decision/grant/code/token/refresh-family descendants": "downstream epoch binding",
+        "human-delegation PAR is explicitly human/epoch-unbound": "unbound PAR exception",
+        "from selection onward the transaction and every descendant carry the same immutable `HumanAuthorityOrigin`": "post-selection origin propagation",
+        "Restore first reconciles the canonical-person root/control/grant/case/data facts": "restore reconciliation",
     }, errors)
     require(epochs[IDENTITY], IDENTITY, {
         "participation-epoch aggregate": "identity-owned epoch aggregate",
@@ -411,7 +532,7 @@ def check_participation_claims(bundle: Path, errors: list[str]) -> None:
         "participation proposal/review/atomic activation and exit": "catalog epoch lifecycle",
     }, errors)
     require(epochs[SYSTEM_MAP], SYSTEM_MAP, {
-        "one-current `ParticipationEpoch` aggregates": "system-map epoch ownership",
+        "one-current `ParticipationEpoch`": "system-map epoch ownership",
         "propose/review/activate/exit participation": "system-map epoch seam",
     }, errors)
     require(epochs[CONSISTENCY], CONSISTENCY, {
@@ -420,7 +541,8 @@ def check_participation_claims(bundle: Path, errors: list[str]) -> None:
     }, errors)
     require(epochs[SESSION], SESSION, {
         "internal `ParticipationEpochId` and `MembershipId`": "session epoch binding",
-        "protected person, participation, membership, and binding epochs": "session epoch cuts",
+        "protected `PersonContinuityRoot`, `PersonControlRisk`, required `ControllerGrant`": "session person cuts",
+        "participation, membership, and binding epochs": "session epoch cuts",
     }, errors)
     require(epochs[OAUTH], OAUTH, {
         "`HumanAuthorityOrigin` is the immutable internal tuple": "OAuth origin tuple",
@@ -429,7 +551,8 @@ def check_participation_claims(bundle: Path, errors: list[str]) -> None:
     }, errors)
     require(epochs[DECISION], DECISION, {
         "one-current `ParticipationEpoch` aggregate": "decision epoch owner",
-        "Each membership records one exact active `ParticipationEpochId`": "decision membership epoch",
+        "Each membership records exactly one `ParticipationEpochId`": "decision membership epoch",
+        "provisional first membership may bind the one reserving proposed/review epoch": "decision provisional epoch",
     }, errors)
     require(epochs[CONTRACT], CONTRACT, {
         "exact internal `SubjectId`, active `ParticipationEpochId`, originating `MembershipId`": "API authority lineage",
@@ -437,10 +560,10 @@ def check_participation_claims(bundle: Path, errors: list[str]) -> None:
     }, errors)
     require(epochs[DERIVATION], DERIVATION, {
         "exact active `ParticipationEpochId`/revision/invalidation position": "derivation epoch lineage",
-        "A successor epoch or membership never satisfies a predecessor phase": "derivation successor fencing",
+        "A successor control grant, epoch, membership, or binding never satisfies a predecessor phase": "derivation successor fencing",
     }, errors)
     require(epochs[PROJECTION], PROJECTION, {
-        "protected internal lineage to the exact active `ParticipationEpochId`": "projection epoch lineage",
+        "active `ParticipationEpochId`/revision/invalidation position": "projection epoch lineage",
         "A successor participation epoch or membership never makes a predecessor package current": "projection successor fencing",
     }, errors)
     require(epochs[DECISION_RIGHTS], DECISION_RIGHTS, {
@@ -651,7 +774,7 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "Every `ConsentDecision`, human `AuthorizationGrant`, `AuthorizationCode`, human `AccessTokenRecord`, and `RefreshTokenFamily` copies that same immutable origin tuple": "origin propagation",
         "current membership must be the same recorded `MembershipId`": "same-origin membership cut",
         "A successor `ParticipationEpochId` or `MembershipId` is a mismatch": "successor substitution refusal",
-        "restored artifact naming an exited/successor participation epoch": "restore origin fencing",
+        "restored artifact naming an older enabled-control cut": "restore origin fencing",
     }, errors)
     require(oauths[AUTH_CRYPTO], AUTH_CRYPTO, {
         "separate subjectless workload variant": "authentication workload variant",
@@ -675,7 +798,7 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
         "makes its parent transaction terminal `completed`": "decision successful completion",
         "one code slot is permanently consumed and restore cannot issue a second code": "decision no-second-code",
         "transaction and every descendant bind the same immutable `HumanAuthorityOrigin`": "decision origin propagation",
-        "A successor epoch or membership never satisfies that origin": "decision successor refusal",
+        "A successor person-control cut, epoch or membership never satisfies that origin": "decision successor refusal",
     }, errors)
     require(oauths[CONTRACT], CONTRACT, {
         "exactly one applicable principal variant": "request principal union",
@@ -714,7 +837,7 @@ def check_operation_oauth(bundle: Path, errors: list[str]) -> None:
     }, errors)
     require(oauths[SESSION], SESSION, {
         "internal `ParticipationEpochId` and `MembershipId`": "session origin coordinates",
-        "protected person, participation, membership, and binding epochs": "session origin epochs",
+        "participation, membership, and binding epochs": "session origin epochs",
     }, errors)
     require(oauths[CONSISTENCY], CONSISTENCY, {
         "exact human OAuth origin `ParticipationEpochId`/`MembershipId` and epoch lineage": "restore OAuth origin",
@@ -1012,6 +1135,32 @@ def verify_cr37_review(review: str, errors: list[str]) -> None:
             errors.append(f"{CR37_REVIEW} must contain exactly one heading for {note_id}")
 
 
+def verify_r635_review(review: str, errors: list[str]) -> None:
+    if not review:
+        return
+    digest = hashlib.sha256(review.encode("utf-8")).hexdigest()
+    if digest != R635_REVIEW_SHA256:
+        errors.append(f"{R635_REVIEW} SHA-256 mismatch: {digest}")
+    if len(review.splitlines()) != 306:
+        errors.append(f"{R635_REVIEW} must contain exactly 306 lines")
+    require(review, R635_REVIEW, {
+        R635_REVIEW_COMMIT: "exact reviewed commit",
+        "Exact verdict: `Not ready`": "rejected verdict",
+        "| Blocker | 0 |": "blocker count",
+        "| Major | 1 |": "major count",
+        "| Minor | 3 |": "minor count",
+        "| Note / non-finding | 5 |": "note count",
+    }, errors)
+    for finding_id in R635_FINDINGS:
+        count = len(re.findall(rf"^## Finding {re.escape(finding_id)} —", review, flags=re.MULTILINE))
+        if count != 1:
+            errors.append(f"{R635_REVIEW} must contain exactly one heading for {finding_id}")
+    for note_id in R635_NOTES:
+        count = len(re.findall(rf"^### {re.escape(note_id)} —", review, flags=re.MULTILINE))
+        if count != 1:
+            errors.append(f"{R635_REVIEW} must contain exactly one heading for {note_id}")
+
+
 def check_review(bundle: Path, errors: list[str]) -> None:
     old_recon = read(bundle, OLD_RECONCILIATION, errors)
     old_review = read(bundle, OLD_REVIEW, errors)
@@ -1021,6 +1170,8 @@ def check_review(bundle: Path, errors: list[str]) -> None:
     rir_review = read(bundle, RIR_REVIEW, errors)
     cr37_recon = read(bundle, CR37_RECONCILIATION, errors)
     cr37_review = read(bundle, CR37_REVIEW, errors)
+    r635_recon = read(bundle, R635_RECONCILIATION, errors)
+    r635_review = read(bundle, R635_REVIEW, errors)
     verify_review_artifact(
         old_review, OLD_REVIEW, OLD_REVIEW_SHA256, 329, OLD_REVIEW_COMMIT,
         "not coherent enough to serve as the stable base",
@@ -1061,6 +1212,11 @@ def check_review(bundle: Path, errors: list[str]) -> None:
         cr37_recon, CR37_RECONCILIATION, CR37_FINDINGS + CR37_NOTES, 395,
         CR37_REVIEW_SHA256, "`Not ready`", errors,
     )
+    verify_r635_review(r635_review, errors)
+    verify_reconciliation(
+        r635_recon, R635_RECONCILIATION, R635_FINDINGS + R635_NOTES, 306,
+        R635_REVIEW_SHA256, "`Not ready`", errors,
+    )
     plan = read_repo(bundle, "PLAN.md", errors)
     review_gate = read_repo(bundle, "gates/integration-protocol-repair/leaf-review-evidence.md", errors)
     forbid(plan, "PLAN.md", ("application/tenant/install/client resolution",), "unmarked superseded installation wording", errors)
@@ -1073,6 +1229,13 @@ def check_review(bundle: Path, errors: list[str]) -> None:
         "checker proves semantic closure",
     ), "consumer-coverage or semantic-proof overclaim", errors)
     forbid(cr37_recon, CR37_RECONCILIATION, (
+        "inventories cover every current consumer",
+        "checker covers every current consumer",
+        "all semantic consumers are textually discoverable",
+        "exhaustive semantic proof",
+        "checker proves semantic closure",
+    ), "consumer-coverage or semantic-proof overclaim", errors)
+    forbid(r635_recon, R635_RECONCILIATION, (
         "inventories cover every current consumer",
         "checker covers every current consumer",
         "all semantic consumers are textually discoverable",
@@ -1104,6 +1267,7 @@ def main() -> int:
     errors: list[str] = []
     if args.check in {"identity", "all"}:
         check_identity(args.bundle, errors)
+        check_person_model(args.bundle, errors)
     if args.check in {"membership", "all"}:
         check_membership(args.bundle, errors)
         check_participation_claims(args.bundle, errors)

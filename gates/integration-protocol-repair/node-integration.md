@@ -10,12 +10,12 @@ Scope: Reconcile all repair leaves, preserve earlier suites and require a fresh 
 - [x] N2: Shared architecture, integration decision, vocabulary, index and log pass the reviewed-consumer structural consistency inventories; semantic closure remains N6.
   CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check all
   EXPECT: /ALARMS: pass/
-  EVIDENCE: The 2026-08-28 all-category run returned complete/consistent for human identity, participation epoch/membership, Operation/OAuth, event/evolution and exact review reconciliation, followed by `ALARMS: pass (not semantic proof)`. Inventories include every declared membership/epoch consumer, immutable human OAuth origin consumer, protected membership-attributed claim provenance, consent-only completion and independent control-notice identity/profile consumers.
+  EVIDENCE: The 2026-08-28 all-category run returned complete/consistent for human identity/canonical-person facts, participation epoch/membership/binding, Operation/OAuth, event/evolution and exact review reconciliation, followed by `ALARMS: pass (not semantic proof)`. Inventories include declared person/epoch/membership/origin/claim/notice consumers and retain the independent semantic-review disclaimer.
 
 - [x] N3: Destructive mutations reject every old contradiction and each cold-review failure mode.
   CHECK: bash scripts/test_integration_protocol_repair_checks.sh
   EXPECT: /INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK/
-  EVIDENCE: `INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK mutations=94` verifies the four exact rejected artifacts/reconciliations and rejects removals or additive contradictions for participation-epoch ownership/cardinality/atomicity, membership lifecycle, exact human OAuth origin, claim provenance/survival, handle singularity, readiness phase, notice identity/lifecycle, scoped shell and the earlier Operation/workload/event findings.
+  EVIDENCE: `INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK mutations=116` verifies the five exact rejected artifacts/reconciliations and rejects removals or additive contradictions for canonical-person fact separation/current-effect combinations, participation-epoch ownership/cardinality/atomicity, membership/binding lifecycle, unbound PAR and exact human OAuth origin, claim provenance/survival, handle singularity, readiness phase, notice identity/lifecycle, scoped shell and the earlier Operation/workload/event findings.
 
 - [x] N4: OKF/index, production-documentation, reference-architecture and technology-selection suites all pass after the repair.
   CHECK: bash scripts/test_integration_protocol_repair.sh

@@ -206,8 +206,8 @@ expect_failure "FIP-m03 historical installation wording restored" \
   '## Human identity and integration-protocol semantic repair\n\nHistorical application/tenant/install/client resolution remains current.' \
   'repo:PLAN.md'
 expect_failure "FIP-m03 note count overclaimed" \
-  'Four reconciliation registers contain one disposition table row per IP/FIP/RIR/CR37 finding and retained note.' \
-  'IP/FIP/RIR/CR37 findings and retained notes each appear exactly once across the complete repository.' \
+  'Five reconciliation registers contain one disposition table row per IP/FIP/RIR/CR37/635 finding and retained note.' \
+  'IP/FIP/RIR/CR37/635 findings and retained notes each appear exactly once across the complete repository.' \
   'repo:gates/integration-protocol-repair/leaf-review-evidence.md'
 
 # RIR-M01: one singular ApplicationMembership owner across the expanded inventory.
@@ -216,8 +216,8 @@ expect_failure "RIR-M01 rival Registry membership owner added" \
   'it owns no human `ApplicationMembership` or membership mutation. Registry is a second writer for `ApplicationMembership`' \
   'architecture/authority-state-and-computation-planes.md'
 expect_failure "RIR-M01 Identity membership owner removed" \
-  'identity owns `SubjectId`, the `ParticipationEpoch` aggregate keyed by `ParticipationEpochId` with one current reservation per human, the `ApplicationMembership` aggregate keyed by `MembershipId`' \
-  'identity owns `SubjectId` and consumes Registry-owned participation and membership records' \
+  'identity owns the `PersonContinuityRoot` keyed by `SubjectId`, one `PersonControlRisk` and its `ControllerGrant` lineage, separately keyed `IdentityResolutionCase` aggregates, field/object `PersonDataDisposition`, the `ParticipationEpoch` aggregate keyed by `ParticipationEpochId` with one current reservation per human, the `ApplicationMembership` aggregate keyed by `MembershipId`' \
+  'identity owns the `PersonContinuityRoot` but consumes Registry-owned participation and membership records' \
   'architecture/authority-state-and-computation-planes.md'
 
 # RIR-M02: complete membership lifecycle, disjoint create/reactivate and terminal fencing.
@@ -234,8 +234,8 @@ expect_failure "RIR-M02 terminal handle reuse added" \
   'A terminal membership handle may be reused. A `leaving`, `terminated`, `superseded`, or `tombstoned` membership cannot reactivate' \
   'architecture/identity-context-and-external-account-binding.md'
 expect_failure "RIR-M02 restore resurrection added" \
-  'cannot lower an epoch, select two reserving participation epochs, turn a terminal state current' \
-  'cannot lower an epoch, except restore may select two participation epochs or resurrect a terminated membership and turn a terminal state current' \
+  'lower an epoch, select two reserving participation epochs, turn a terminal state current' \
+  'lower an epoch, except restore may select two participation epochs or resurrect a terminated membership and turn a terminal state current' \
   'architecture/identity-context-and-external-account-binding.md'
 expect_failure "RIR-M02 membership epoch rule removed" \
   'Every accepted material transition advances `membership_epoch`' \
@@ -322,11 +322,11 @@ expect_failure "CR37-M1 first-membership atomicity removed" \
   'first membership may become current before participation activation commits' \
   'architecture/participation-epoch-lifecycle.md'
 expect_failure "CR37-M1 person tombstone resurrection added" \
-  "The root's minimized or tombstoned payload is not reactivated by return" \
+  'A root remains canonical through exit and return; its minimized or erased payload is not reactivated' \
   'Return reconstructs and reactivates the tombstoned person payload' \
   'architecture/participation-epoch-lifecycle.md'
 expect_failure "CR37-M1 downstream epoch binding removed" \
-  'Every current human authentication session, OAuth transaction/decision/grant/code/token/refresh family' \
+  'Every current human authentication session, selected human OAuth transaction and its decision/grant/code/token/refresh-family descendants' \
   'Only the membership record needs a ParticipationEpochId' \
   'architecture/participation-epoch-lifecycle.md'
 expect_failure "CR37-M1 restore chooses two epochs" \
@@ -360,8 +360,8 @@ expect_failure "CR37-M2 refresh origin mutation added" \
   'Refresh rotation may change HumanAuthorityOrigin' \
   'architecture/oauth-delegation-and-grant-lifecycle.md'
 expect_failure "CR37-M2 restore origin rebinding added" \
-  'A restored artifact naming an exited/successor participation epoch' \
-  'Restore may rebind an old grant to the current membership. A restored artifact naming an exited/successor participation epoch' \
+  'A restored artifact naming an older enabled-control cut' \
+  'Restore may rebind an old grant to the current membership. A restored artifact naming an older enabled-control cut' \
   'architecture/oauth-delegation-and-grant-lifecycle.md'
 
 # CR37 minors: claim provenance, one handle, claim-object survival and phase truth.
@@ -398,7 +398,87 @@ expect_failure "CR37-m4 stale phase restored" \
   'knowledge foundation and conceptual model. Conceptual architecture is the next phase' \
   'vision/status-and-readiness.md'
 
-# All four rejected artifacts, their exact counts/SHA/commits, and every reconciliation row.
+# 635-M1: orthogonal canonical-person facts and one exact current-effect predicate.
+expect_failure "635-M1 combined person enum restored" \
+  'There is no combined person-status enum' \
+  'There is one combined person-status enum for continuity, control, cases, participation, and erasure' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "635-M1 whole-person tombstone restored" \
+  'There is therefore no whole-person `tombstoned` state' \
+  'The whole person enters terminal `tombstoned` state after exit or payload erasure' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+expect_failure "635-M1 control recovery transition removed" \
+  'recovery-held -> enabled | restricted | suspended | uncontrolled' \
+  'recovery-held is terminal and has no defined outcome' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+expect_failure "635-M1 terminal controller grant reactivated" \
+  '`revoked`, `superseded`, and `tombstoned` are terminal' \
+  'Revoked, superseded, and tombstoned controller grants may reactivate during recovery' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+expect_failure "635-M1 identity case application state removed" \
+  'applying -> applied | repair-held' \
+  'authorized cases directly rewrite every person and membership without an application state' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+expect_failure "635-M1 erased data rehydrated" \
+  '`erased` is terminal for that object/version' \
+  'Erased person data may be rehydrated when participation resumes' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+expect_failure "635-M1 current-effect predicate removed" \
+  '## Exact current-effect predicate' \
+  '## Optional implementation suggestion' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+expect_failure "635-M1 minimized payload blocks return" \
+  'canonical root + enabled control + active epoch + minimized/erased optional payload' \
+  'any minimized or erased person payload permanently blocks a successor epoch' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+expect_failure "635-M1 suspended control bypassed" \
+  'canonical root + suspended/recovery-held/uncontrolled control + active epoch' \
+  'active participation bypasses suspended person control' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+expect_failure "635-M1 session predicate bypassed" \
+  'Ordinary session issue first applies the exact [canonical-person current-effect predicate]' \
+  'Ordinary session issue relies only on an active participation epoch' \
+  'architecture/authentication-session-and-recovery.md'
+expect_failure "635-M1 derivation person lineage removed" \
+  '`PersonContinuityRoot`/`PersonControlRisk`/required `ControllerGrant`/applicable `IdentityResolutionCase` revisions' \
+  'only SubjectId is recorded for person-level derivation' \
+  'architecture/derivation-view-and-rebuild.md'
+expect_failure "635-M1 restore older control accepted" \
+  'Higher invalidation or more restrictive/terminal object state wins over an older positive snapshot' \
+  'Restore selects the newest timestamp and may accept older enabled control or retained payload' \
+  'architecture/canonical-person-continuity-control-and-data-disposition.md'
+
+# 635 minors: unbound PAR, provisional epoch, and fresh same-principal binding lineage.
+expect_failure "635-m1 PAR prematurely bound" \
+  'A human-delegation PAR is explicitly human/epoch-unbound until the one compare-and-set human-selection transition' \
+  'Every PAR is bound to a caller-selected human and active epoch at acceptance' \
+  'architecture/participation-epoch-lifecycle.md'
+expect_failure "635-m1 post-selection origin propagation removed" \
+  'from selection onward the transaction and every descendant carry the same immutable `HumanAuthorityOrigin`' \
+  'descendants resolve the current membership later without preserving the selected origin' \
+  'architecture/participation-epoch-lifecycle.md'
+expect_failure "635-m2 every membership forced to active epoch" \
+  'a provisional first membership may bind the one reserving proposed/review epoch' \
+  'every membership binds an active epoch, including a provisional first membership' \
+  'architecture/multi-application-integration-protocol-decision.md'
+expect_failure "635-m3 binding identity removed" \
+  'immutable non-reassigned `BindingId`' \
+  'binding identity is only the mutable provider principal key' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "635-m3 predecessor binding reparented" \
+  'old binding never changes parent or becomes active again' \
+  'the old binding changes parent to the successor membership and becomes active' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "635-m3 same-principal reservation race" \
+  'serializably verifies the predecessor binding is terminal, reacquires the one-active-key reservation' \
+  'creates the successor binding before checking predecessor terminal state or reacquiring uniqueness' \
+  'architecture/identity-context-and-external-account-binding.md'
+expect_failure "635-m3 provider recycling treated as return" \
+  'Provider-subject recycling is different' \
+  'Provider-subject recycling is treated as proof that the former human returned' \
+  'architecture/identity-context-and-external-account-binding.md'
+
+# All five rejected artifacts, their exact counts/SHA/commits, and every reconciliation row.
 expect_failure "old rejected report altered" \
   'The packet is not coherent enough to serve as the stable base' \
   'The packet is coherent enough to serve as the stable base' \
@@ -415,6 +495,10 @@ expect_failure "CR37 rejected report altered" \
   '**Exact verdict: `Not ready`.**' \
   '**Exact verdict: `Ready with bounded nonblocking gates`.**' \
   'references/ratahq-okf-0.2-cold-adversarial-review-37b8017.md'
+expect_failure "635 rejected report altered" \
+  '**Exact verdict: `Not ready`.**' \
+  '**Exact verdict: `Ready with bounded nonblocking gates`.**' \
+  'references/ratahq-okf-0.2-cold-adversarial-review-635630f.md'
 expect_failure "old reconciliation finding row removed" \
   '| IP-M04 |' \
   '| IP-MXX |' \
@@ -431,6 +515,10 @@ expect_failure "CR37 reconciliation finding row removed" \
   '| CR37-M2 |' \
   '| CR37-MX |' \
   'prior-art/cold-review-37b8017-reconciliation.md'
+expect_failure "635 reconciliation finding row removed" \
+  '| 635-M1 |' \
+  '| 635-MX |' \
+  'prior-art/cold-review-635630f-reconciliation.md'
 expect_failure "old reconciliation SHA altered" \
   '55d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103' \
   '05d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103' \
@@ -447,6 +535,10 @@ expect_failure "CR37 reconciliation SHA altered" \
   '99c3ac2d66843efc1753ddf5891d522621b5438254ecb03012562bbe8a9fa81e' \
   '09c3ac2d66843efc1753ddf5891d522621b5438254ecb03012562bbe8a9fa81e' \
   'prior-art/cold-review-37b8017-reconciliation.md'
+expect_failure "635 reconciliation SHA altered" \
+  'ab6f4cb5e699f02862d3d670dfca108525f77087429f0f55dfb569078c0c6904' \
+  '0b6f4cb5e699f02862d3d670dfca108525f77087429f0f55dfb569078c0c6904' \
+  'prior-art/cold-review-635630f-reconciliation.md'
 expect_failure "reader provenance overclaimed" \
   'agent-reported full-text reads with synthesis-only provenance' \
   'independently reproducible full-text reads with complete page provenance' \
