@@ -100,6 +100,11 @@ def check_modules(bundle: Path, errors: list[str]) -> None:
         "ingest-to-reaction": "complete flow journey",
         "rootcontrolbundle": "bootstrap root",
         "owner-assigned base labels": "owner-assigned bootstrap labels",
+        "root release authority": "root semantic authority",
+        "rootrelease": "root transition ownership",
+        "one-use genesis capability": "bounded genesis capability",
+        "eligibilityselectionspecification": "pre-selection authorization",
+        "eligibilitysnapshotrecord": "realized eligibility record",
     }, FOUNDATIONS[1], errors)
     require(catalog, {
         "small interface": "deep-module interface field",
@@ -109,6 +114,9 @@ def check_modules(bundle: Path, errors: list[str]) -> None:
         "typed outcomes": "typed outcome field",
         "consistency promise": "consistency interface field",
         "interface test surface": "test seam field",
+        "roottransitioncontext": "root transition context",
+        "eligibilityselectionspecification": "selection-phase interface",
+        "eligibilitysnapshotrecord": "selection result interface",
     }, FOUNDATIONS[2], errors)
     module_sections = re.split(r"(?m)^## \d+\. .+ module\s*$", catalog)[1:]
     if len(module_sections) != 13:
@@ -134,6 +142,12 @@ def check_modules(bundle: Path, errors: list[str]) -> None:
         "enforcementsnapshot": "recovery enforcement snapshot",
         "quarantine": "quarantined recovery",
         "cannot authorize": "control permit non-substitution",
+        "root release authority": "constituted root authority",
+        "roottransitioncontext": "root lifecycle transition context",
+        "genesiscapability": "one-use genesis capability",
+        "genesis handoff": "irreversible ordinary-operation handoff",
+        "root invalidation watermark": "root lifecycle invalidation",
+        "rollback": "root rollback refusal",
     }, FOUNDATIONS[3], errors)
 
 
@@ -143,6 +157,9 @@ def check_state(bundle: Path, errors: list[str]) -> None:
     consistency = read(bundle, STATE[2], errors)
     assurance = read(bundle, STATE[3], errors)
     require(authority, {
+        "root release and genesis transition": "root/genesis authoritative aggregate",
+        "eligibilityselectionspecification": "selection authorization inventory",
+        "eligibilitysnapshotrecord": "realized selection inventory",
         "authoritative aggregate inventory": "aggregate inventory",
         "command contract": "command contract",
         "causal record": "causal history",
@@ -159,6 +176,9 @@ def check_state(bundle: Path, errors: list[str]) -> None:
         "must not be immortal": "non-immortal payload rule",
     }, STATE[0], errors)
     require(derivation, {
+        "eligibilityselectionspecification": "immutable pre-selection specification",
+        "selectionauthorization": "pre-selection authorization",
+        "eligibilitysnapshotrecord": "immutable realized selection record",
         "derivation specification": "immutable pre-run specification",
         "run authorization": "pre-run authorization",
         "derivation run record": "immutable post-run record",
@@ -283,7 +303,7 @@ def check_scenarios(bundle: Path, errors: list[str]) -> None:
     relative = RESEARCH[2]
     text = read(bundle, relative, errors)
     ids = re.findall(r"(?m)^## (AR-\d{2}):", text)
-    expected_ids = {f"AR-{number:02d}" for number in range(1, 37)}
+    expected_ids = {f"AR-{number:02d}" for number in range(1, 39)}
     found_ids = set(ids)
     if found_ids != expected_ids:
         missing = sorted(expected_ids - found_ids)
@@ -311,6 +331,7 @@ def check_scenarios(bundle: Path, errors: list[str]) -> None:
         "control-metadata bootstrap", "recipient-assurance evidence",
         "critical audit sink", "protected-capacity starvation",
         "adapter exfiltrates", "mixed-version schema",
+        "empty-system genesis", "eligibility selection",
     ):
         if threat not in lower:
             errors.append(f"architecture stress suite lacks threat family: {threat}")

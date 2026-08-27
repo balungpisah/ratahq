@@ -19,6 +19,12 @@ Authentication answers a narrow question: did an actor demonstrate control of an
 
 OAuth, OIDC, passkeys/WebAuthn, institutional SSO, recovery credentials, and future mechanisms are versioned **adapters** behind one internal authentication seam. An adapter cannot directly mutate an identity context, binding, claim, graph, projection, grant, or policy.
 
+## Genesis operator authentication
+
+A genuinely empty deployment has no `ApplicationContext`, so it uses one narrower non-login ceremony defined by the approved epoch-one [root release](control-metadata-bootstrap-and-recovery.md#first-install-genesis-ceremony). `validateGenesisOperator(GenesisOperatorProof, RootTransitionContext)` validates only the precommitted one-use nominated-operator proof reference, method and assurance, deployment/genesis identity, reserved attempt, audience, challenge, expiry, Activation Verifier evidence, and bootstrap-audit acceptance. It returns an accountable `GenesisAuthenticationFact` bound to that attempt. It creates no session, tenant membership, `SubjectId`, external-principal binding, reusable product credential, role, or ordinary permit.
+
+`stageGenesisRoute(GenesisCapability, GenesisAuthenticationFact)` may then stage only the exact first management application's approved operator authentication route and initial credential/session epoch in quarantine. The route becomes usable only after the complete `GenesisCommit`; the nominated operator must then perform an ordinary application-bound authentication ceremony before receiving the first `RequestContext`. `GenesisHandoff` revokes the one-use proof and capability and advances their tombstone/epoch so backup restore, replay, a second verifier, or a changed ceremony cannot reuse them. A mismatched operator, route, attempt, artifact, challenge, environment, or existing genesis state is non-enumerating `Conflict`/`Unavailable`, never fallback to local support or a default password.
+
 ## Separate facts and authorities
 
 | Fact or authority | Owner | Never inferred from login |
@@ -77,12 +83,13 @@ If revocation, credential state, issuer metadata, signing keys, binding status, 
 - Protocol conformance and negative tests for every adapter, including issuer/audience confusion, nonce and PKCE errors, algorithm/key confusion, redirect abuse, token replay, passkey origin/RP mismatch, cloned credentials, and provider outage/key rotation.
 - Session tests for fixation, CSRF, XSS exposure assumptions, rotation, idle/absolute expiry, concurrent logout, refresh reuse, privilege change, credential/application/binding suspension, and revocation propagation.
 - Recovery threat model and exercises for SIM/email takeover, lost devices, malicious support, social engineering, insider collusion, notification failure, recovery racing, and account enumeration.
+- Genesis authentication tests for nominated-operator substitution, proof/challenge replay, verifier or custody loss, interrupted and concurrent attempts, route quarantine, ordinary post-commit login, handoff revocation, restore non-reuse, and absence of a persistent bootstrap account or session.
 - Assurance matrix mapping every sensitive action to required method, freshness, step-up, quarantine, approval, fallback and terminal unavailable state.
 - Privacy review of adapter fields, telemetry, error behavior, retention, subject notice, and provider-data deletion.
 
 ## Release-blocking failures
 
-Release is blocked if OAuth/OIDC/passkey success directly grants application authority; access tokens are accepted as identity without the adapter contract; authentication silently creates or merges a context; sessions lack application/tenant/audience binding, rotation, expiry, or bounded revocation; login/link transactions can be replayed or swapped; recovery is weaker than its protected actions, suppresses independent notice, or bypasses quarantine; support can seize an account alone; or secrets/tokens appear in logs.
+Release is blocked if a default, reusable, support-held, or uncommitted genesis credential exists; genesis authentication creates an ordinary session or survives handoff; OAuth/OIDC/passkey success directly grants application authority; access tokens are accepted as identity without the adapter contract; authentication silently creates or merges a context; sessions lack application/tenant/audience binding, rotation, expiry, or bounded revocation; login/link transactions can be replayed or swapped; recovery is weaker than its protected actions, suppresses independent notice, or bypasses quarantine; support can seize an account alone; or secrets/tokens appear in logs.
 
 ## Technology-selection boundary
 
