@@ -478,6 +478,16 @@ expect_failure "635-m3 provider recycling treated as return" \
   'Provider-subject recycling is treated as proof that the former human returned' \
   'architecture/identity-context-and-external-account-binding.md'
 
+# E79-m1/m2: current review chronology and protected post-exit continuity.
+expect_failure "E79-m1 stale readiness blocker restored" \
+  'The independent review of exact commit `e79bd4da65a3dfb950bf1e779e2a253b11296cae` reports **Ready with bounded nonblocking corrections**' \
+  'The 37b8017 review still requires authoritative participation-epoch repairs' \
+  'vision/status-and-readiness.md'
+expect_failure "E79-m2 all identity resolution ended on exit" \
+  'application-facing or person-level product identity resolution' \
+  'all identity resolution by RataHQ' \
+  'passport/retention-erasure-and-exit.md'
+
 # All five rejected artifacts, their exact counts/SHA/commits, and every reconciliation row.
 expect_failure "old rejected report altered" \
   'The packet is not coherent enough to serve as the stable base' \
