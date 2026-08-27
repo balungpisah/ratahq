@@ -15,7 +15,7 @@ evidence_level: reasoned
 
 # Ledger, graph, and projection runtime
 
-The evidence ledger, graph runtime, and projection runtime have different authority. The ledger owns accepted claims and lifecycle relations. A graph snapshot is a versioned eligible interpretation of ledger state for a bounded proposition. A projection is an authorized disclosure assembled from source and derivation versions. Neither graph nor projection may write inferred facts back into the ledger or identity system.
+The evidence ledger, graph runtime, and projection runtime have different authority. The ledger owns accepted claims and lifecycle relations. A graph snapshot is a versioned eligible interpretation of ledger state for a bounded proposition. A projection is an authorized disclosure assembled from source and derivation versions. Neither graph nor projection may write inferred facts back into the ledger or identity system. The detailed [authoritative lifecycle](authoritative-state-and-lifecycle.md), [derivation and rebuild](derivation-view-and-rebuild.md), and [consistency and failure](consistency-and-failure-model.md) contracts specialize this older runtime shell and control wherever wording differs in precision.
 
 ## Authoritative records and event envelope
 

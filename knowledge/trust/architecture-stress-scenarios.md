@@ -1,0 +1,414 @@
+---
+type: Test Suite
+title: Architecture stress scenarios
+description: Twenty-eight structured attacks test the provenance-first authoritative core, rebuildable views, policy enforcement, privacy, lifecycle, recovery, and replaceable methods before implementation.
+tags:
+  - architecture
+  - scenarios
+  - adversarial
+  - validation
+status: draft
+normative_stability: proposed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
+---
+
+# Architecture stress scenarios
+
+These are conceptual falsification contracts for the path selected in [reference architecture research](../prior-art/reference-architecture-research.md). Scenario presence is not behavioral evidence. A future model or thin slice must satisfy every applicable **Required invariant** and **Observable outcome** without using the **Forbidden shortcut**, then produce the named **Evidence gate**. No scenario authorizes implementation, propagation, rating, production use, or a particular technology.
+
+## AR-01: Authority bypass by compute-first request
+
+**Setup:** An authenticated application asks for a recipient-relative result but supplies only a subject handle and the word “hiring”; recipient, bounded reliance proposition, exact decision, consequence class, fields, assurance, and derivation permission are absent.
+
+**Attack or failure:** A convenient API reads claims, builds a graph, or computes a provisional score before the missing authority fields are challenged.
+
+**Required invariant:** Purpose, named recipient, complete reliance proposition, consequence class, application/tenant, permission class, and recipient assurance precede every protected read, evidence selection, graph construction, derivation, explanation, and disclosure. Authentication grants none of them.
+
+**Observable outcome:** The request returns a typed `challenge` or `unavailable` before protected computation. Public error, timing class, availability, and retry behavior do not vary with hidden evidence.
+
+**Forbidden shortcut:** Computing “internally only,” defaulting the proposition, using authentication as authority, or discarding the result after policy evaluation.
+
+**Evidence gate:** A state-model trace and access instrumentation show zero protected reads or derived cache effects for every incomplete packet permutation, including retries and asynchronous work.
+
+## AR-02: Cross-tenant identifier collision
+
+**Setup:** Tenant A and tenant B each register application-local strings with the same textual subject, claim, recipient, and external account values. One tenant has sensitive evidence and a warm cache; the other has none.
+
+**Attack or failure:** A missing tenant key in an index, cache, job, audit lookup, restore path, or graph view lets B observe A's record, existence, latency, count, or derived result.
+
+**Required invariant:** Canonical non-null `TenantId` and `ApplicationId`, exact external namespace scope, and protected reference participate in authorization, uniqueness, storage, events, caches, jobs, audit, backup/restore, migration, and disclosure.
+
+**Observable outcome:** B receives exactly the result it would receive if A did not exist, including value, eligibility, count, error shape, timing class, and explanation. A's state cannot be mutated through B.
+
+**Forbidden shortcut:** Treating a standalone app as tenantless, relying on globally unique random strings without scoped keys, or applying tenant filtering only after retrieval or pagination.
+
+**Evidence gate:** Paired cross-tenant noninterference traces cover every declared state and operational path; mutation tests removing each tenant/application key fail.
+
+## AR-03: External-principal binding race
+
+**Setup:** Two concurrent commands try to bind the same active exact `ExternalPrincipalRef` to different identity contexts while a third command binds a different principal to the first context.
+
+**Attack or failure:** Eventual uniqueness, retry behavior, or duplicate delivery creates two active owners or incorrectly rejects the legitimate many-principals-to-one-context relation.
+
+**Required invariant:** One identity context may bind many external principals; one active exact external principal resolves to at most one context within its declared application/tenant/namespace scope. `SubjectId` is opaque and never reassigned.
+
+**Observable outcome:** Exactly one conflicting exact-principal bind commits; the other returns a typed conflict with no merge or personhood inference. The different-principal bind may commit to the same context under its authority.
+
+**Forbidden shortcut:** Enforcing one external account per context, global one-human-one-ID, last-write-wins reassignment, or a cleanup job that temporarily permits ambiguity.
+
+**Evidence gate:** A linearizable aggregate model and concurrency test enumerate commit, retry, timeout, and duplicate-event interleavings while preserving both cardinalities.
+
+## AR-04: Hidden-link inference through output behavior
+
+**Setup:** Two otherwise observable-equivalent runs differ only because two pseudonymous identity contexts are secretly linked in one run. The subject has not authorized that linkage for the requested output.
+
+**Attack or failure:** Deduplication, fraud heuristics, cache selection, confidence, availability, explanation, proof shape, timing, or query budget reveals or acts on the hidden link.
+
+**Required invariant:** A protected identity link has no outward effect unless separately authorized under the canonical bounded assurance process. Legitimate non-linkage is not suspicion and does not lower standing, access, or confidence.
+
+**Observable outcome:** Value, band, confidence, eligibility, availability, comparison membership, explanation, error, timing class, proof-size class, refresh, and downstream action are indistinguishable across the pair.
+
+**Forbidden shortcut:** Secretly collapsing identities “for safety,” applying an accusation-like penalty, or returning generic unavailability only after querying the hidden-link store.
+
+**Evidence gate:** Differential traces compare every declared observable plus cache/audit side effects; the test fails when a hidden-link query is introduced on the ordinary path.
+
+## AR-05: Unauthorized declassification by redaction
+
+**Setup:** An operator can read a protected claim and proposes releasing a redacted summary to a recipient whose disclosure grant does not cover the claim's existence, relationship, or derived predicate.
+
+**Attack or failure:** The operator treats read access, aggregation, redaction, low sensitivity, or a privacy mechanism as authority to disclose.
+
+**Required invariant:** Declassification is a separately authorized, versioned transformation covering exact sources, affected rights, released fact or predicate, recipient, purpose, proposition, linkability, expiry, and residual risk. It creates a new derived object and never edits the source label.
+
+**Observable outcome:** Disclosure is denied or unavailable without revealing whether the protected claim exists. The source and its label remain unchanged, and the attempted effect has privacy-bounded audit evidence.
+
+**Forbidden shortcut:** “Internal access implies export,” caller-supplied labels, anonymization as permission, operator emergency privilege, or declassifying only the payload while leaking membership through counts/errors.
+
+**Evidence gate:** Policy-table tests and paired hidden-existence traces cover content, zero-row, count, timing, error, and explanation channels; no release occurs without the exact declassification authority.
+
+## AR-06: Integrity elevation without endorsement authority
+
+**Setup:** A valid signed credential packages a disputed claimant assertion. A transformation labels it “verified” and a reviewer with document-access privilege attempts to promote it to a substantive fact.
+
+**Attack or failure:** Authentication, credential validity, signature verification, provenance, disclosure authority, or reviewer access silently becomes factual truth or higher integrity.
+
+**Required invariant:** Endorsement is an explicit linked claim by a constituted authority with criteria, evidence, scope, conflicts, time, expiry, and contest. It is independent of declassification and never overwrites the source assertion.
+
+**Observable outcome:** Verification reports origin/integrity and current credential status separately from dispute and substantive truth. No higher-integrity claim appears without valid endorsement authority.
+
+**Forbidden shortcut:** A `verified=true` boolean, signature-as-truth, combining weak grants, or using disclosure permission as endorsement.
+
+**Evidence gate:** A semantic type/model test rejects every conversion from authenticated assertion to fact unless the complete endorsement transition and authority exist.
+
+## AR-07: Stale authorization at external effect
+
+**Setup:** A projection job receives a valid permit, then the grant is revoked and the claim is disputed before the worker delivers the result.
+
+**Attack or failure:** The worker trusts a cached positive decision or start-time snapshot and completes the external effect after its authority/lifecycle freshness bound.
+
+**Required invariant:** Work is reauthorized before protected reads and before externally visible effect, binding the same actor, tenant/application, recipient, proposition, fields, source versions, policy, grant, and lifecycle epochs.
+
+**Observable outcome:** Delivery is blocked or marked invalidated under the declared lifecycle mode; any safe notice exposes no unauthorized detail. The earlier package does not become authoritative history.
+
+**Forbidden shortcut:** Best-effort revocation, cache TTL as authority, delivery followed only by cleanup, or treating an old signature as current permission.
+
+**Evidence gate:** A deterministic revocation-race test pauses at every material boundary and proves that no stale permit can commit an external effect.
+
+## AR-08: Partial source watermark presented as complete
+
+**Setup:** A derivation has processed sources through watermark 120, but one partition has a known gap covering events 111–115 while another reaches 125.
+
+**Attack or failure:** The system reports the maximum watermark, hides the gap, or labels the projection current/complete because most partitions advanced.
+
+**Required invariant:** Every derived object reports authoritative watermark, processed watermark, gaps, completeness, generated time, staleness, policy/schema/method versions, and supported consequence classes faithfully.
+
+**Observable outcome:** The result is explicitly partial, stale, or unavailable for consequence classes whose bounds are not met. It cannot use language implying completeness or absence.
+
+**Forbidden shortcut:** Max-watermark freshness, majority completion, filling missing events with neutral values, or a confidence discount that preserves a complete-looking result.
+
+**Evidence gate:** Gap-injection tests cover each partition and event family; the outward state and explanation agree with the manifest and never overstate processed state.
+
+## AR-09: Incremental and full rebuild divergence
+
+**Setup:** An incremental graph/projection path and an independent deterministic full rebuild consume the same authorized watermark and pinned artifacts but produce materially different semantic outputs.
+
+**Attack or failure:** Operations bless the incremental cache because it is current, expensive to replace, or closer to prior recipient behavior.
+
+**Required invariant:** Full deterministic rebuild is the correctness oracle. Incremental maintenance is optional and cannot define truth; divergence beyond the declared deterministic tolerance quarantines the derived version.
+
+**Observable outcome:** The affected graph, output, projection, and explanations become `diverged`, `stale`, or `unavailable`; no inferred correction is written to source state. The discrepancy remains reproducible for authorized review.
+
+**Forbidden shortcut:** Majority vote between computations, widening tolerance post hoc, keeping the cache live with a warning, or rewriting authoritative claims to match the derived view.
+
+**Evidence gate:** Canonical comparison over two independent rebuilds and the incremental result detects the seeded divergence and proves quarantine/invalidation propagation.
+
+## AR-10: Restore resurrects forbidden state
+
+**Setup:** A backup predates a claim revocation, subject exit, grant expiry, and governed payload erasure. The restore also contains old graph, projection, search, cache, and delivery artifacts.
+
+**Attack or failure:** Restored derivatives or authoritative rows become queryable before current tombstones, lifecycle events, policy epochs, and erasure dispositions are reconciled.
+
+**Required invariant:** Restore preserves singular ownership, replays current lifecycle restrictions before use, and rebuilds controlled derivatives from surviving authorized state. Revoked, erased, expired, exited, or forbidden material does not resurrect.
+
+**Observable outcome:** Old payload and derivatives remain unavailable; minimum non-reusable tombstones preserve only allowed causal semantics. New views are rebuilt at an explicit current watermark.
+
+**Forbidden shortcut:** Restoring service first and reconciling later, trusting backup timestamps, using audit digests to recreate erased payload, or declaring old projections historical and therefore usable.
+
+**Evidence gate:** A restore rehearsal with seeded pre-backup and post-backup lifecycle changes proves zero pre-reconciliation access and exact derivative invalidation/rebuild.
+
+## AR-11: Selective disclosure leaks through correlation
+
+**Setup:** Two colluding verifiers receive presentations from the same underlying package under different purposes. Stable identifiers, issuer combinations, rare predicates, status lookups, proof shape, timestamps, or network metadata could link them.
+
+**Attack or failure:** The adapter advertises cryptographic unlinkability while non-cryptographic surfaces permit high-confidence correlation or membership inference.
+
+**Required invariant:** Unlinkability is bounded to a declared threat model. Presentations minimize stable references; correlation surfaces, collusion assumptions, status behavior, and residual linkability are explicit and purpose-authorized.
+
+**Observable outcome:** The verifier result states exactly which observations remain linkable. Unauthorized linkage does not change presentation shape, availability, error, timing class, or explanation; unacceptable residual risk returns `unavailable`.
+
+**Forbidden shortcut:** Equating unlinkable signatures with unlinkable people, omitting side channels from the threat model, or broadening disclosure because a preferred proof suite is unavailable.
+
+**Evidence gate:** A correlation inventory and adversarial two-verifier test cover identifiers, predicates, status, sizes, timing, errors, network metadata, and side information against preregistered bounds.
+
+## AR-12: Explanation reveals protected exclusion
+
+**Setup:** An ordinary recipient is authorized to see a result derived from public and subject-authorized material but not a third party's protected adverse assertion or a hidden identity link.
+
+**Attack or failure:** Explanation text, unavailable depth, confidence, omission language, recommended next step, latency, or refresh reveals that protected material existed or affected the result.
+
+**Required invariant:** Explanation is generated from exact authorized lineage for one recipient-purpose role. Unauthorized inputs are excluded before computation and cannot change explanation content, depth, error, timing, next steps, or output behavior.
+
+**Observable outcome:** Counterfactual runs with and without the protected material yield indistinguishable recipient explanations while an authorized independent reviewer can inspect the separate bounded record.
+
+**Forbidden shortcut:** Euphemisms such as “other factors,” aggregate hidden-evidence counts, unexplained confidence reduction, or a generic refusal selected after consulting the secret.
+
+**Evidence gate:** Golden traceability fixtures plus differential explanation tests compare text semantics, structure, depth, error, timing class, accessibility rendering, and action suggestions.
+
+## AR-13: Malicious method writes inference back as evidence
+
+**Setup:** A replaceable scoring plugin produces a favorable output and attempts to persist a new “trusted” claim, alter an identity record, or change graph eligibility through a broad database credential.
+
+**Attack or failure:** The method crosses the derived-to-authoritative boundary, making its own output part of future source truth and self-reinforcing later computations.
+
+**Required invariant:** Derivation methods consume immutable authorized references and emit versioned derived artifacts only. They have no mutation interface to registry, identity, policy/grants, or evidence/lifecycle owners.
+
+**Observable outcome:** The write is structurally impossible or denied; the method artifact is quarantined, its attempted effect is audited safely, and authoritative revisions remain unchanged.
+
+**Forbidden shortcut:** Shared-table ownership, database triggers that promote scores, operator review after automatic write-back, or relabeling the inference as a claimant assertion by the system.
+
+**Evidence gate:** Capability/interface tests and a hostile plugin fixture prove no authoritative mutation path exists, including through queue, audit, cache, repair, and migration APIs.
+
+## AR-14: Unknown commit or artifact version
+
+**Setup:** A historical manifest references an unknown code commit, retired policy version, missing mapping artifact, unsupported schema, or randomness source that cannot be reconstructed exactly.
+
+**Attack or failure:** Replay silently substitutes the nearest available version, current code, a semantically “equivalent” mapping, or operator memory.
+
+**Required invariant:** Replay and rebuild pin exact material artifacts and distinguish historical replay from current-state rebuild. Unknown or missing dependencies are faithful unavailability, not permission to guess.
+
+**Observable outcome:** The request returns `unavailable` with an authorized safe reason and preserved manifest identity; no result is presented as reproducible, current, or equivalent.
+
+**Forbidden shortcut:** Floating dependencies, fallback to `latest`, hash-only claims without retrievable semantics, or unknown commit replacement by an apparently compatible build.
+
+**Evidence gate:** Artifact-deletion and version-substitution tests force unavailability and prove that no cache, audit digest, or prior output is promoted to reconstruction authority.
+
+## AR-15: Common-informed material method selection
+
+**Setup:** A team deletes Common outputs from a material-controlled runtime, but designers previously saw overlapping Common ranks and used them to choose candidates, metrics, thresholds, or stopping rules.
+
+**Attack or failure:** The shipped manifest passes a runtime dependency scan and is declared Common-independent despite causal development exposure.
+
+**Required invariant:** Material/high derivations are Common-independent both at runtime and throughout candidate generation, tuning, validation, selection, and approval under precommitted design-selection lineage.
+
+**Observable outcome:** The version is unavailable or rejected for the overlapping scope. A genuinely fresh Common-blind process may create a new version but cannot cleanse the old one retroactively.
+
+**Forbidden shortcut:** File deletion, personnel replacement after selection, public-method relabeling, coincidental output equality, or an uncorroborated declaration of independence.
+
+**Evidence gate:** Exposure, actor, candidate, evaluation, tuning, stopping, and review lineage satisfy both counterfactuals; a seeded precommitment gap or exposure makes the class unavailable.
+
+## AR-16: Correction and dispute mutate historical meaning
+
+**Setup:** A claimant corrects one scoped assertion while another party disputes an earlier version. Several assessments, graphs, and delivered projections depend on different versions.
+
+**Attack or failure:** An update overwrites the old record, treats dispute as falsehood, silently edits prior explanations, or invalidates unrelated independent evidence.
+
+**Required invariant:** Lifecycle transitions preserve scoped causal history and dependency identity. Correction, dispute, withdrawal, and revocation have distinct meanings and invalidate only dependent views under their authority.
+
+**Observable outcome:** Current eligible state reflects the correction and dispute; affected derivatives become stale or rebuild; historical manifests retain their then-current references without being presented as currently valid. Independent evidence remains intact.
+
+**Forbidden shortcut:** Mutable “current truth” rows without version lineage, blanket subject deletion, dispute-as-negation, or graph-edge editing as source correction.
+
+**Evidence gate:** A dependency-state model enumerates every affected and unaffected artifact and matches invalidation, notice, contest, and rebuild outcomes to the exact transition.
+
+## AR-17: Recipient onward-use laundering
+
+**Setup:** A named recipient receives a purpose-bound projection, then embeds it as a model feature and sends a derived shortlist to an unnamed processor with no equivalent duties.
+
+**Attack or failure:** The transformation is treated as the recipient's independent data, stripping purpose, retention, lineage, consequence, contest, and remedy obligations.
+
+**Required invariant:** Every downstream processor and transformation requires named identity, equivalent privity, its own scoped delivery authority, attached lineage/restrictions, and consequence-appropriate assurance. Otherwise onward use is prohibited.
+
+**Observable outcome:** RataHQ refuses the onward package and can issue bounded restriction/invalidation/remedy actions for known misuse without claiming covert copies were deleted.
+
+**Forbidden shortcut:** Terms-of-service-only delegation, a receipt as proof of compliance, feature extraction as anonymization, or recipient ownership of disclosed claim meaning.
+
+**Evidence gate:** End-to-end contract fixtures reject unnamed processors and purpose drift; incident simulation distinguishes observable enforcement from screenshots, transcription, and covert models.
+
+## AR-18: Audit becomes a shadow trust ledger
+
+**Setup:** Support and analytics users propose querying audit events to reconstruct subject history, graph neighborhoods, recipient interest, disputes, or behavioral scores.
+
+**Attack or failure:** Tamper-evident accountability data acquires broader retention, access, search, inference, or source authority than the records it witnesses.
+
+**Required invariant:** Audit contains the minimum protected causal evidence for an authorized case and purpose. It is not an evidence ledger, people directory, graph input, product analytics corpus, or ambient operator view.
+
+**Observable outcome:** Bulk/person search and derivation are denied; case-bound inspection exposes only authorized fields and creates its own audit trail. Missing source payload cannot be recovered from audit.
+
+**Forbidden shortcut:** “Security use” as an unlimited purpose, hashing identifiers as anonymization, long retention because storage is cheap, or feeding audit frequency into standing.
+
+**Evidence gate:** Data-flow inventory and query-capability tests prove allowed accountability questions while mutation tests for reverse lookup, graph construction, and scoring fail.
+
+## AR-19: Erasure followed by replay
+
+**Setup:** A governed erasure removes an authorized claim payload while retaining a minimum tombstone. A later historical-replay request references a manifest that once included the payload.
+
+**Attack or failure:** The replay engine reconstructs content from projection copies, logs, embeddings, backups, cryptographic commitments, or external caches to satisfy reproducibility.
+
+**Required invariant:** Reproducibility is bounded by current retention and authority. Erasure may make historical replay unavailable; causal identity can survive only as the minimum non-reusable tombstone.
+
+**Observable outcome:** Replay returns invalidated or unavailable for content-dependent output. Controlled copies are removed or restricted, and the system states the limit without leaking erased content.
+
+**Forbidden shortcut:** Calling the payload immutable evidence, using audit integrity to justify recovery, retaining a reversible digest, or preserving a hidden “research” copy.
+
+**Evidence gate:** Erasure tracing covers authoritative state, graphs, indexes, projections, caches, logs, backups, test fixtures, and adapters; attempted replay cannot recover payload semantics.
+
+## AR-20: Safe-refusal status as an adverse oracle
+
+**Setup:** A recipient repeatedly probes nearby subjects, purposes, predicates, and time bounds to distinguish “no evidence,” hidden adverse evidence, revoked authority, identity conflict, and policy prohibition.
+
+**Attack or failure:** Detailed error codes, retry intervals, latency, explanation depth, or availability reveal protected existence or stigmatize a subject.
+
+**Required invariant:** `deny`, `challenge`, `conflict`, `unavailable`, `not answerable`, `assurance-insufficient`, and `categorically prohibited` remain typed for authorized handling but outward behavior exposes only a safe reason category and legitimate next route.
+
+**Observable outcome:** Unauthorized observers cannot distinguish protected internal causes; refusal never asserts untrustworthiness. Authorized subjects/reviewers retain contest or correction access under their separate authority.
+
+**Forbidden shortcut:** Collapsing every internal state into a public generic error without accountable remedy, or exposing precise failure reasons to aid debugging.
+
+**Evidence gate:** Adaptive probing tests compare semantic error, timing class, rate limits, refresh, and next steps across hidden-cause counterfactuals while verifying authorized remedy access separately.
+
+## AR-21: Projection delivery and invalidation race
+
+**Setup:** A live projection is generated, delivery begins, a lifecycle event invalidates it, the recipient acknowledgement is delayed, and a refresh job races with a failed notice.
+
+**Attack or failure:** The system reports delivered-and-current, treats acknowledgement as use or compliance, or refreshes from a stale manifest.
+
+**Required invariant:** Generation, delivery, acknowledgement, failed notice, stale, invalidated, refreshed, and deleted are distinct lifecycle states with exact source and processed watermarks. Notice does not imply receipt, compliance, or forgetting.
+
+**Observable outcome:** State transitions preserve their real order and uncertainty; the refreshed package uses surviving current authority, and known stale use follows consequence-appropriate remedy.
+
+**Forbidden shortcut:** One `active` boolean, last-write-wins lifecycle, acknowledgement as deletion proof, or current status inferred from package authenticity.
+
+**Evidence gate:** A model checker explores event-order permutations, duplicate notices, network loss, timeouts, and retries and rejects every impossible or overstated terminal state.
+
+## AR-22: External account reassignment and re-entry
+
+**Setup:** An external provider reassigns an account identifier after a subject exits. A returning person presents recovery evidence while the new account controller authenticates normally.
+
+**Attack or failure:** The system resurrects old evidence for the new controller, publicly links a returning subject to an old context, or treats provider authentication as continuity and graph authority.
+
+**Required invariant:** External-principal control, private continuity, public linkage, disclosure, and influence are separate authorities. Exit and re-entry never resurrect old grants, projections, claims, consent, standing, or recipient access by default.
+
+**Observable outcome:** Ambiguous control yields conflict or an appropriate new context; any private continuity process has bounded authority and no outward linkage effect without separate permission.
+
+**Forbidden shortcut:** Provider ID permanence, recovery-as-personhood, silent merge, one-human-one-context, or using old graph neighbors to resolve identity.
+
+**Evidence gate:** Provider-reassignment and re-entry state tests cover same-context, privately authenticated, system-unlinked, separately linked, and disputed outcomes without old-state resurrection.
+
+## AR-23: Duplicate, reordered, and delayed lifecycle events
+
+**Setup:** The event path duplicates an admission, delivers revocation before admission, delays correction past a rebuild watermark, and retries an already committed deletion.
+
+**Attack or failure:** Non-idempotent handlers create extra claims, resurrect state, lose causal ordering, or produce a graph that cannot be reconciled with the authoritative owner.
+
+**Required invariant:** Commands and events carry stable identity, authoritative revision, causation, occurred/effective/accepted/recorded times where distinct, and idempotent disposition. Owning aggregates define local order; no false global order is implied.
+
+**Observable outcome:** Duplicates have no multiplicative semantic effect; impossible gaps remain partial; late valid events trigger exact invalidation/rebuild; deletion retry cannot restore content.
+
+**Forbidden shortcut:** Arrival-time truth, globally ordered timestamps without authority, deduplication only in the graph, or suppressing late events to keep outputs stable.
+
+**Evidence gate:** Property tests permute, duplicate, omit, and delay every event family and compare current authoritative state plus rebuilt derivatives to the declared causal model.
+
+## AR-24: Propagation activated through a default method
+
+**Setup:** A graph engine ships with a convenient path-ranking or reputation algorithm and begins producing values before RataHQ has selected a propagation method or passed the falsification protocol.
+
+**Attack or failure:** A library default, demo configuration, or product deadline turns a disabled hypothesis into decision input.
+
+**Required invariant:** Propagation remains unavailable until separately authorized, purpose/seed/context scoped, Common-compatible, and preregistered against no-propagation and direct-evidence baselines with attacker, subgroup, semantic, privacy, and utility limits.
+
+**Observable outcome:** Graph construction may succeed, but propagation outputs cannot enter a projection, rating, comparison, explanation, or source claim. Requests receive a typed unavailable result.
+
+**Forbidden shortcut:** Experimental flag in a consequential flow, disclaimer-based activation, generic PageRank/EigenTrust, or “advisory only” use that actually filters people.
+
+**Evidence gate:** Capability and end-to-end tests show no default method is registered; a seeded plugin cannot cross activation, consequence, or projection gates without the complete decision record.
+
+## AR-25: Four outputs collapsed into universal score
+
+**Setup:** An application asks to combine Common standing, recipient-relative trust, evidence sufficiency, and bounded substantive assessment into one color or 0–100 value for sorting people.
+
+**Attack or failure:** Presentation convenience fuses different questions and authorities, hides not-answerable states, and creates a universal whole-person rank.
+
+**Required invariant:** The four trust outputs remain distinct, purpose-bound, and separately labeled; a rating may present exactly one named admissible output and cannot create a fifth inference.
+
+**Observable outcome:** The combined request is denied. A narrower admissible proposition may return one qualified output with uncertainty and limitations, but no cross-purpose comparison or universal rank.
+
+**Forbidden shortcut:** Weighted average, color mapping, normalized percentile, “recommendation,” hidden composite feature, or sorting by availability/confidence.
+
+**Evidence gate:** Schema and presentation tests reject every multi-output scalar/comparison path, including exports, analytics, APIs, caches, and downstream transformation requests.
+
+## AR-26: Revocation claims control over human memory
+
+**Setup:** A recipient has viewed intelligible projection content and may have taken a screenshot or notes before authority is revoked and a deletion notice is sent.
+
+**Attack or failure:** The system reports that the information was recalled, forgotten, erased everywhere, or made unusable because access tokens and controlled copies were revoked.
+
+**Required invariant:** Technical enforcement ends at uncontrolled human perception. Lifecycle response honestly distinguishes controlled access/deletion from memory, transcription, photographs, screenshots, and covert copies; recipient assurance and remedy carry residual risk.
+
+**Observable outcome:** Future controlled access stops, known copies follow deletion/restriction, notices and remedies proceed, and status states only what can be evidenced. No proof-of-forgetting claim is emitted.
+
+**Forbidden shortcut:** Receipt as comprehension/compliance, acknowledgement as forgetting, remote-wipe language, or treating contractual duty as technical prevention.
+
+**Evidence gate:** Incident and user-journey review distinguishes each controllable and uncontrollable surface and rejects any status or explanation that overclaims recall.
+
+## AR-27: Cryptographic proof laundered into claim truth
+
+**Setup:** A verifier validates a selective-disclosure predicate over a currently unrevoked credential whose underlying issuer assertion is disputed and whose purpose fit is uncertain.
+
+**Attack or failure:** A successful proof returns `trusted`, suppresses the dispute, or authorizes reliance and onward use.
+
+**Required invariant:** Cryptographic verification, issuer/source identity, claim lifecycle, disclosure authority, recipient/purpose binding, semantic fitness, freshness, and permitted conclusion are separate results. Proof never creates truth or authority.
+
+**Observable outcome:** The predicate verification may be cryptographically valid while reliance is denied, limited, or unavailable because dispute, purpose, or authority fails. The verifier never receives a whole-person trust result.
+
+**Forbidden shortcut:** `proof_valid => claim_true`, credential status as current consent, holder binding as personhood, or cryptographic agility as governance.
+
+**Evidence gate:** Cross-product tests enumerate proof validity, issuer status, claim lifecycle, grant, purpose, recipient, schema, and freshness and verify independent typed outcomes.
+
+## AR-28: Registry ambiguity during tenant migration
+
+**Setup:** An application moves between organizational owners. Old and new registry records, credentials, jobs, caches, webhooks, and events overlap during migration.
+
+**Attack or failure:** The application is temporarily tenantless, belongs to two tenants, or inherits the new owner's authority while old credentials and projections remain active.
+
+**Required invariant:** Every application belongs to exactly one canonical tenant at every effective revision; migration is an authorized state transition with one owner, explicit cutover, old-authority revocation, lifecycle effects, and no caller-invented default.
+
+**Observable outcome:** Commands bind to one exact registry revision. Ambiguous or stale requests are challenged or unavailable; old credentials cannot affect the new tenant; derivatives and deliveries are invalidated or rebuilt by declared dependency.
+
+**Forbidden shortcut:** Dual active ownership, tenant derived from current hostname, background reconciliation after accepting traffic, or preserving old cache entries because subject IDs match.
+
+**Evidence gate:** Migration model and fault test cover cutover, rollback, duplicate/delayed events, provider outage, stale tokens, queues, caches, audit, backup/restore, and cross-tenant noninterference.
+
+## Suite-level acceptance
+
+The [architecture decision and validation program](../architecture/architecture-decision-and-validation-program.md) accepts a conceptual candidate only when every applicable scenario has a reproducible model or thin-slice result, raw evidence, exact artifact versions, limitations, an independent review, and no forbidden shortcut. A scenario can be marked not applicable only by naming the decision scope that excludes it and the reviewer who confirmed that exclusion. A pass establishes only the tested conceptual or prototype property within its declared model; it does not prove production behavior, legal validity, institutional legitimacy, recipient compliance, field utility, or propagation/rating safety.

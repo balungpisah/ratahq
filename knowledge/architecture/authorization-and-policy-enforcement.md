@@ -25,6 +25,8 @@ RataHQ is **deny by default**. Authentication supplies bounded facts; it is not 
 
 These are logical roles and may share a deployable while preserving independent contracts and tests. The policy engine cannot become the source of truth for identities, claims, grants, recipient assurance, or lifecycle state.
 
+Authorization is necessary but not sufficient for protected computation or release. The independently testable [information-flow and disclosure enforcement](information-flow-and-disclosure-enforcement.md) seam composes the permit with secrecy/integrity labels, destination and transformation constraints, declassification or endorsement authority, and the exact proposed effect. Neither decision may stand in for the other, and both fail closed when their material context is missing or stale.
+
 ## Decision request and result
 
 Every request names:
@@ -75,7 +77,7 @@ Common-view and recipient-specific outputs obey the noninterference and design-l
 
 ## Explanation and audit
 
-Every result retains the decision identity, evaluated policy and fact versions, rule identifiers, inputs by protected reference/digest, obligations, reason category, decision time, expiry, enforcement outcome, and override/break-glass lineage. Subject- and operator-facing explanations state what was requested, which authority was missing or controlling, what can be corrected or contested, and which details are withheld to protect others. Explanations must not leak hidden identities, security controls, sealed evidence, or another tenant's existence.
+Every result retains the decision identity, evaluated policy and fact versions, rule identifiers, inputs by protected reference/digest, obligations, reason category, decision time, expiry, enforcement outcome, and override/break-glass lineage. That record supplies exact protected reason material to the [contextual explanation module](contextual-explanation-contract.md), which owns recipient- and purpose-specific explanation artifacts. Subject- and operator-facing views state what was requested, which authority was missing or controlling, what can be corrected or contested, and which details are withheld to protect others. They must not leak hidden identities, security controls, sealed evidence, or another tenant's existence.
 
 Audit is tamper-evident, time-synchronized, privacy-bounded, access-controlled, retention-governed, and exportable for an authorized review. Policy authors cannot erase adverse decisions. Audit failure blocks consequential effects unless a constitutionally approved, narrowly scoped emergency procedure explicitly defines safe operation, independent approval, durable local evidence, notice, expiry, and reconciliation.
 
