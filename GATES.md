@@ -246,3 +246,30 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: bash scripts/test_technology_selection.sh
   EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
   EVIDENCE: The aggregate runner passes seven negative mutations, OKF/index coverage, the complete prior reference-architecture aggregate, all four language-selection leaf gates, placeholder scan, and diff hygiene while printing planning-only status.
+
+## Authoritative persistence and transaction selection
+
+- [x] G48: A bounded Greenfield packet accounts for 62 unique arXiv records, six isolated abstract reads, four fixed search screens, current PostgreSQL capabilities, and current Rust candidates without claiming exhaustive or production evidence.
+  CHECK: python3 scripts/check_persistence_decision.py knowledge --check research
+  EXPECT: /PERSISTENCE RESEARCH: complete/
+  EVIDENCE: The complete ledger records 29, 0, 21, and 12 unique results; all 62 identifiers appear exactly once with 6 finalist, 28 supporting/trap, and 28 excluded dispositions. The synthesis preserves read levels, source limitations, one recommendation, the load-bearing risk, first step, rejected alternatives, and open workload/operations thread.
+
+- [x] G49: PostgreSQL is selected as the initial authoritative database with relational current state, append-addressable lifecycle history, protected payload separation, operation receipts, causal obligations, and outbox rows in one transaction.
+  CHECK: python3 scripts/check_persistence_decision.py knowledge --check decision
+  EXPECT: /PERSISTENCE DECISION: PostgreSQL/ and /TRANSACTION MODEL: relational current state plus lifecycle journal and outbox/
+  EVIDENCE: The decision selects PostgreSQL 18.6 as a dated evaluation baseline and one logical writable-primary authority. It specifies serializable command attempts, SQLSTATE 40001 retry classification, receipt-based unknown-commit resolution, exact source cuts, scope constraints, RLS defense in depth, durable outbox scans, receiver acceptance evidence, WAL boundaries, and quarantined non-resurrecting restore.
+
+- [x] G50: Full event sourcing and premature distributed or multi-writer persistence are rejected without losing causal history, rebuildability, replaceability, or a measured future reopening path.
+  CHECK: python3 scripts/check_persistence_decision.py knowledge --check decision
+  EXPECT: /PERSISTENCE DECISION: PostgreSQL/
+  EVIDENCE: Current truth is directly inspectable and constrained while lifecycle events remain append-addressable and protected content erasable. EventCore/KurrentDB, FoundationDB/Cockroach-style distribution, logical decoding as primary event source, no-history tables, and blockchain/authenticated-log authority retain explicit dispositions and reassessment conditions.
+
+- [x] G51: Rust persistence and test candidates have exact dated versions and evidence-limited dispositions rather than automatic dependency admission.
+  CHECK: python3 scripts/check_persistence_decision.py knowledge --check crates
+  EXPECT: /RUST PERSISTENCE CANDIDATES: dispositioned/
+  EVIDENCE: SQLx/sqlx-cli 0.9.0, proptest 1.11.0, proptest-state-machine 0.8.0, testcontainers 0.28.0, Diesel 2.3.12, tokio-postgres 0.7.18, outbox-postgres 0.3.0, EventCore 2.0.1, KurrentDB eventstore 4.0.0, and FoundationDB 0.11.0 have explicit preferred, conditional, counter, fallback, reference, or rejection statuses.
+
+- [x] G52: The decision is indexed, linked, mutation-tested, noncontradictory with the language selection, placeholder-free, and preserves every prior technology/reference-architecture gate without authorizing implementation.
+  CHECK: bash scripts/test_technology_selection.sh
+  EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
+  EVIDENCE: The aggregate runner replays seven language and ten persistence mutations, complete OKF/index validation, the prior reference-architecture suite, both technology leaf ledgers, placeholder scan, and diff hygiene. Rust and PostgreSQL are conceptually selected; runtime, framework, external broker, graph engine, cloud, cryptographic suite, physical topology, implementation, and production readiness remain open.

@@ -216,3 +216,34 @@ Depth: tree 5   Operating mode: NeuroArxiv greenfield
 - 2026-08-27: Three deterministic arXiv screens across `cs.PL`, `cs.SE`, and `cs.DC` plus direct verification produced 26 unique records. Four exact finalists were read abstract-only in isolated turns. Current official sources identify Rust 1.98.0, Clojure 1.12.5, Gleam 1.18.0, and `gleam_otp` 1.3.0.
 - 2026-08-27: Rust is selected over Gleam and Clojure as RataHQ's one primary production language. Gleam is the strongest runner-up but has an unverified pure-language ecosystem boundary; Clojure's optional/static-plus-runtime discipline is a weaker default for closed authoritative state machines.
 - 2026-08-27: The selection is conceptually complete for planning. Implementation remains unauthorized pending a disposable language-fit spike and exact domain-state, deterministic-rebuild, concurrency/failure, ecosystem, supply-chain, and maintainer/operations evidence.
+
+## Authoritative persistence and transaction selection
+
+Depth: tree 6   Operating mode: NeuroArxiv greenfield
+
+### Contract
+
+- **Authority invariant:** one logical writable-primary PostgreSQL authority owns accepted current state; replicas, projections, graph, search, queues, WAL, backups, and audit evidence cannot become product truth by possession.
+- **History invariant:** normalized current state and append-addressable lifecycle history coexist in one transaction, while protected payloads remain separable for restriction and erasure. The lifecycle journal is not an immortal event payload store.
+- **Command invariant:** current mutation, revision, lifecycle record, operation receipt, invalidation/causal obligation, minimized audit obligation, and outbox rows commit together or not at all.
+- **Failure invariant:** authoritative mutations use a serializable evaluation profile, pure bounded retries with stable inputs, explicit `UnknownCommit`, and receipt-based resolution. Network or external effects never occur inside the retry closure.
+- **Scope invariant:** tenant/application keys and constraints remain explicit; forced RLS with transaction-local reset-safe context is defense in depth, not product authorization.
+- **Delivery invariant:** outbox state is durable; notification is only a hint; internal consumers are idempotent and gap-aware; external exactly-once claims require authoritative receiver acceptance evidence.
+- **Recovery invariant:** WAL/PITR restores database bytes, not current authorization. Restores remain quarantined until later erasure/revocation/exit is reconciled and derived state is rebuilt.
+- **Stage invariant:** PostgreSQL is conceptually selected with 18.6 as a dated evaluation baseline. SQLx and test crates are spike candidates only; implementation, topology, runtime, web framework, broker, cloud, and production readiness remain unselected.
+
+### Tree
+
+- 6 Select authoritative persistence and transaction semantics ........ G48–G52
+  - 6.1 Research persistence prior art with complete accounting ....... `gates/technology-selection/leaf-authoritative-persistence.md` P1
+  - 6.2 Select the relational authority and transaction profile ....... `gates/technology-selection/leaf-authoritative-persistence.md` P2
+  - 6.3 Dispose event-sourced and distributed alternatives ............ `gates/technology-selection/leaf-authoritative-persistence.md` P3
+  - 6.4 Classify Rust persistence and test candidates ................. `gates/technology-selection/leaf-authoritative-persistence.md` P4
+  - 6.5 Integrate, mutation-test, and preserve prior suites ............ `gates/technology-selection/leaf-authoritative-persistence.md` P5
+
+### Status log
+
+- 2026-08-27: Four deterministic no-widen arXiv screens produced 29, 0, 21, and 12 unique records after deduplication: 62 total, with six exact finalists read abstract-only in isolated turns.
+- 2026-08-27: PostgreSQL is selected as the initial authoritative database. Relational current state, lifecycle journal, protected payload, operation receipt, causal obligations, and outbox commit atomically; full event sourcing is rejected as the default reconstruction model.
+- 2026-08-27: PostgreSQL 18.6 and SQLx 0.9.0 are evaluation baselines, not accepted production dependencies. Ten executable acceptance gates retain transaction, isolation, unknown-commit, scope, erasure, outbox, rebuild, restore, migration, and operability proof obligations.
+- 2026-08-27: The persistence documentation is conceptually complete and integrated. Implementation remains unauthorized; current workload, topology, continuity, residency, performance, maintainer, and operational evidence may change physical tactics but may not weaken the semantic invariants.

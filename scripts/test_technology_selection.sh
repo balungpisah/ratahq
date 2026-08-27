@@ -6,10 +6,14 @@ cd "$repo_dir"
 
 python3 scripts/check_primary_language_decision.py knowledge --check all >/dev/null
 bash scripts/test_primary_language_decision_checks.sh >/dev/null
+python3 scripts/check_persistence_decision.py knowledge --check all >/dev/null
+bash scripts/test_persistence_decision_checks.sh >/dev/null
 python3 scripts/okf_lint.py knowledge --check-index-coverage >/dev/null
 bash scripts/test_reference_architecture.sh >/dev/null
 node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status \
   gates/technology-selection/leaf-primary-language.md >/dev/null
+node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status \
+  gates/technology-selection/leaf-authoritative-persistence.md >/dev/null
 if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' knowledge --glob '!**/references/**' >/dev/null; then
   echo "incomplete marker found" >&2
   exit 1

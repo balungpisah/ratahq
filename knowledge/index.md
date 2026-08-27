@@ -71,6 +71,7 @@ okf_version: "0.2"
 * [Architecture decision and validation program](architecture/architecture-decision-and-validation-program.md) - Decision packets, competing candidates, thin slices, reversibility, expiry, and explicit acceptance or rejection govern later choices.
 * [Technology selection and polyglot policy](architecture/technology-selection-and-polyglot-policy.md) - One primary production language is the default; a second language requires a measured capability gap and full lifecycle evidence.
 * [Rust primary production language decision](architecture/primary-language-decision.md) - Rust is the one planned production language under a stable, safe-first-party, typed-domain profile and executable acceptance gates.
+* [PostgreSQL authoritative persistence and transaction decision](architecture/authoritative-persistence-and-transaction-decision.md) - PostgreSQL holds relational present truth, lifecycle history, operation receipts, and outbox obligations in one authoritative transaction without making full event sourcing the source of truth.
 
 # Production readiness and operations
 
@@ -143,6 +144,7 @@ okf_version: "0.2"
 * [Trust propagation research](prior-art/trust-propagation-research.md) - Four verified papers constrain transitivity, credentials, formal attacks, pretrust, and bounded influence.
 * [Reference architecture research](prior-art/reference-architecture-research.md) - Six verified finalists support selected architecture seams while leaving stack, propagation, rating, utility, and production fitness unproved.
 * [Primary production language research](prior-art/primary-language-research.md) - A greenfield Rust, Gleam, and Clojure comparison selects Rust while preserving ecosystem, maintainer, and executable validation boundaries.
+* [Persistence and transaction research](prior-art/persistence-and-transaction-research.md) - A 62-record Greenfield screen selects PostgreSQL current state plus lifecycle history and outbox over full event sourcing or premature distributed storage.
 * [Reference architecture review ec2d3a7 reconciliation](prior-art/reference-architecture-review-ec2d3a7-reconciliation.md) - The rejected exact-commit review's two majors, five minors, and three notes are repaired or retained while renewed review remains mandatory.
 * [Reference architecture review 4f25c22 reconciliation](prior-art/reference-architecture-review-4f25c22-reconciliation.md) - The renewed review's root/genesis, eligibility-phase, and report-parser findings are repaired while another exact-commit review remains mandatory.
 * [Reference architecture review de06248 technology-selection entry decision](prior-art/reference-architecture-review-de06248-entry-decision.md) - The passing third review admits technology-selection planning after two bounded repairs while leaving implementation and validation gates open.
@@ -169,3 +171,5 @@ okf_version: "0.2"
 * [Rejected reference-architecture re-review of 4f25c22](references/ratahq-okf-0.2-reference-architecture-re-review-4f25c22.md) - Verbatim 282-line review with two majors, one minor, and five notes that exposed missing root/genesis ownership and eligibility-selection precommitment.
 * [Passing reference-architecture third cold review of de06248](references/ratahq-okf-0.2-reference-architecture-third-cold-review-de06248.md) - Verbatim 231-line review with zero blockers, zero majors, two repaired minors, and three retained research/validation notes.
 * [Primary-language arXiv search ledger](references/primary-language-arxiv-search-ledger-2026-08-27.md) - Complete 26-record query, candidate, finalist, and disposition accounting for the Rust, Gleam, and Clojure decision.
+* [Persistence arXiv search ledger](references/persistence-arxiv-search-ledger-2026-08-27.md) - Complete four-screen accounting for 62 unique database, event-history, deletion, dual-write, and distributed-transaction records.
+* [Persistence and Rust ecosystem snapshot](references/persistence-rust-ecosystem-snapshot-2026-08-27.md) - Dated PostgreSQL 18.6 and Rust crate observations with candidate-specific admission limits.
