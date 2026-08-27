@@ -16,7 +16,7 @@ evidence_level: reasoned
 
 Technology-neutral architecture does **not** mean programming language, database, queue, or deployment choice has no effect. It means RataHQ first fixes semantic invariants, authority, ownership, interfaces, failure behavior and evidence obligations without letting a favorite technology redefine the product. Selection then evaluates how well candidates realize those contracts.
 
-The frozen inputs to that later selection are the [architecture principles](architecture-principles.md), [module interface catalog](module-interface-catalog.md), state and failure contracts, and the [architecture decision and validation program](architecture-decision-and-validation-program.md). None of those documents preselects Clojure or another stack; they define what any candidate must prove and what a language or topology may not silently redefine.
+The frozen inputs to selection are the [architecture principles](architecture-principles.md), [module interface catalog](module-interface-catalog.md), state and failure contracts, and the [architecture decision and validation program](architecture-decision-and-validation-program.md). Those contracts do not derive a language automatically; they define what every candidate must prove and what a language or topology may not silently redefine. The later [primary-language decision](primary-language-decision.md) applies this procedure and selects Rust for implementation planning subject to executable gates.
 
 The default is **one primary language** for production application code. Libraries, infrastructure configuration, database query languages, build tooling, and isolated research notebooks do not automatically count as additional production languages, but any artifact on an authoritative or availability-critical runtime path receives the same ownership, security, test and lifecycle scrutiny.
 
@@ -93,4 +93,4 @@ Release is blocked by a technology without a reviewable decision record; benchma
 
 ## Technology-selection boundary
 
-This card governs how implementation technology will be chosen; it does not preselect Clojure, Rust, Java, Kotlin, Go, TypeScript, Python, a database, graph engine, cloud, or topology. The first decision should compare the smallest credible candidate set against the frozen RataHQ contracts. Until that evidence exists, “one primary language” is a complexity-control default, not a verdict for or against any named language.
+This card governs how implementation technology is chosen. The first completed candidate comparison selects Rust over Gleam and Clojure as the one primary production language for planning; it does not select a database, async runtime, framework, queue, graph engine, cloud, cryptographic suite, or topology and does not authorize implementation. “One primary language” remains a complexity-control rule, while Rust remains subject to the decision's executable ecosystem, correctness, operability, expiry, and reassessment gates.
