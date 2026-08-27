@@ -29,7 +29,7 @@ Every claim below uses one of three labels:
 
 ### Mechanism-level problem
 
-Choose a technology-neutral reference architecture for multi-application, multi-tenant trust-evidence infrastructure. One identity context may bind many external principals. Authoritative scoped claims must preserve provenance, correction, dispute, revocation, lifecycle, and replay semantics. Graphs and recipient-purpose projections are versioned derived views. Privacy includes tenant/application noninterference, hidden-link protection, minimization, and enforceable recipient duties. Universal reputation is forbidden; propagation and rating are optional hypotheses.
+Choose a technology-neutral reference architecture for multi-application, multi-tenant trust-evidence infrastructure. The original research brief used an identity-context abstraction that could bind many external principals; the 2026-08-28 product correction now makes the referent one actual human with many application memberships while retaining the same privacy and binding mechanics. Authoritative scoped claims must preserve provenance, correction, dispute, revocation, lifecycle, and replay semantics. Graphs and recipient-purpose projections are versioned derived views. Privacy includes tenant/application noninterference, hidden-link protection, minimization, and enforceable recipient duties. Universal reputation is forbidden; propagation and rating are optional hypotheses.
 
 ### Success criteria
 
@@ -43,11 +43,11 @@ Choose a technology-neutral reference architecture for multi-application, multi-
 
 ### Constraints and assumptions
 
-No representative throughput, graph size, tenancy count, latency service objective, team profile, deployment platform, regulatory jurisdiction, or cost ceiling is yet established. The architecture must therefore expose measurable seams and refuse premature topology. Privacy, lifecycle, auditability, deterministic replay/rebuild, and bounded explanation are load-bearing; performance claims are not available. Authentication or cryptographic integrity never establishes claim truth, personhood, one-human-one-identity, authority, relevance, or fitness for reliance.
+No representative throughput, graph size, tenancy count, latency service objective, team profile, deployment platform, regulatory jurisdiction, or cost ceiling is yet established. The architecture must therefore expose measurable seams and refuse premature topology. Privacy, lifecycle, auditability, deterministic replay/rebuild, and bounded explanation are load-bearing; performance claims are not available. Authentication or cryptographic integrity never by itself establishes claim truth, that two records are or are not the same human, authority, relevance, or fitness for reliance.
 
 ### Non-goals
 
-This run does not select a language, database, graph engine, queue, process topology, cloud, blockchain, identity provider, cryptographic suite, propagation formula, rating form, universal score, or one-human-one-ID regime. It does not authorize implementation, establish production readiness, or prove that portable community trust improves decisions.
+This run did not select a language, database, graph engine, queue, process topology, cloud, blockchain, identity provider, cryptographic suite, propagation formula, rating form, universal score, or human-deduplication mechanism. The later one-human-per-canonical-`SubjectId` product invariant is a semantic decision, not a mechanism selected by these papers. It does not authorize implementation, establish production readiness, or prove that portable community trust improves decisions.
 
 ## Recorded search history and inspectable reading provenance
 
@@ -182,7 +182,7 @@ The **Load-bearing risk** is that borrowed community trust may not improve real 
 
 ### Avoid list
 
-**Avoid:** making a graph, credential, projection, presentation, audit record, authentication result, or cryptographic proof authoritative; consulting protected material before purpose/recipient authorization; universal scores or whole-person ranks; graph-first architecture; credential-first truth; blockchain-first history; IFC-first governance; incremental-only correctness; inference written back as source evidence; one-human-one-ID assumptions; one microservice per logical seam; premature polyglot or database selection; claims of production fitness from papers or conceptual tests; and enabling propagation or rating because an interface exists.
+**Avoid:** making a graph, credential, projection, presentation, audit record, authentication result, or cryptographic proof authoritative; consulting protected material before purpose/recipient authorization; universal scores or whole-person ranks; graph-first architecture; credential-first truth; blockchain-first history; IFC-first governance; incremental-only correctness; inference written back as source evidence; pretending technology perfectly proves one-human uniqueness or silently tolerating duplicate canonical humans; one microservice per logical seam; premature polyglot or database selection; claims of production fitness from papers or conceptual tests; and enabling propagation or rating because an interface exists.
 
 ## Runner-up approaches
 

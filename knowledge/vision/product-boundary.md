@@ -24,7 +24,7 @@ RataHQ may:
 - derive a system-wide typed trust graph without presenting the graph as truth;
 - compute common, purpose-relative, or internal experimental standing only under their noninterchangeable authorization and publication contracts;
 - use governed vocabulary packs and explicit mappings to constrain semantic travel;
-- support person-controlled identity linkage, purpose-bound disclosure, and explicit [nonparticipant and post-exit states](../trust/nonparticipant-and-post-exit.md);
+- maintain one intended canonical `SubjectId` per human while binding many application memberships and audience-scoped aliases, support purpose-bound disclosure, and preserve explicit [nonparticipant and post-exit states](../trust/nonparticipant-and-post-exit.md);
 - present concise projections that open back to permitted explanation and proof;
 - condition delivery on recipient duties, audit consequential use, and provide contest and remedy paths; and
 - expose a stable application contract so multiple edge applications can use the substrate without redefining its laws.
@@ -37,7 +37,8 @@ RataHQ does not:
 - assume that global graph computation creates globally valid meaning;
 - treat a claim, credential, endorsement, graph edge, or provenance record as automatically true;
 - make the recipient's substantive decision or remove its duty to exercise judgment;
-- require one public identity or reveal linkage among legitimately separate identities;
+- require one public name/profile or reveal linkage among a person's legitimately separated aliases, memberships, or audiences;
+- claim that OAuth, biometrics, identity proofing, similarity, or civil identifiers can perfectly prove one-human uniqueness;
 - certify that a person's record is complete or imply that undisclosed adverse material exists;
 - let a payer, anchor operator, community, vocabulary steward, or edge application secretly control the model; or
 - promise that propagation, cryptography, identity assurance, or anomaly detection makes the system attack-proof.

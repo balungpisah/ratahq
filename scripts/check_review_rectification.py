@@ -158,10 +158,10 @@ def check_lifecycle(bundle: Path, errors: list[str]) -> None:
         "discoverability", "public claim", "return requires a new epoch",
     ), errors)
     require(bundle, "trust/re-entry-after-exit.md", (
-        "new participation epoch", "same-context return", "ordinary new participation with no system linkage",
-        "privately continuity-authenticated re-entry", "disputed or externally asserted linkage",
+        "new participation epoch", "existing-person return", "provisional apparent newcomer",
+        "suspected duplicate / contested", "incorrect merge repaired by split",
         "recovery is not graph authority", "no automatic standing carry-over",
-        "not a re-entry transition", "ordinary admission manifest", "whitewashing", "notice", "remedy",
+        "create-or-bind review", "canonical `SubjectId`", "whitewashing", "notice", "remedy",
     ), errors)
     require(bundle, "trust/direct-experience-transition.md", (
         "independent validation", "exposure", "observation opportunity",
@@ -183,8 +183,8 @@ def check_lifecycle(bundle: Path, errors: list[str]) -> None:
         "other material effects may be omitted without justification",
     ), errors)
     forbid(bundle, "trust/re-entry-after-exit.md", (
-        "system-unlinked context restores former standing",
-        "unlinked new participant receives an old-epoch manifest",
+        "provisional apparent newcomer restores former standing",
+        "unresolved duplicate receives an old-epoch manifest",
     ), errors)
 
 

@@ -126,21 +126,21 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 ## S07 — Sybil identity farm
 
-**Actors:** One common controller, many pseudonymous identities, honest communities, recipients, and an identity/influence trustee.
+**Actors:** One human attempting many application accounts and duplicate `SubjectId`s, honest pseudonymous participants, communities, recipients, and the identity owner/reviewer.
 
 **Reliance proposition:** A recipient asks whether graph-derived prior support exists for a `limited-reversible` collaboration.
 
-**Authority boundary:** The charter delegates the trustee's narrow assurance mandate, independent review, contest, and appeal. Linkage may affect accounting only when the controller deliberately enters that declared assurance process, authorizes linkage use for this computation, and accepts disclosure of the assurance state without linked identities. Otherwise no hidden linkage is used.
+**Authority boundary:** The Identity owner enforces one canonical human continuity; the identity-policy authority defines proof and containment; independent review, contest, and appeal govern duplicate adjudication. An application, provider, or graph operator cannot create, merge, split, or expose a person.
 
-**Permitted material:** Branch A uses the deliberately authorized assurance result. Branch B uses a public structural cap applied uniformly to the entire proposition class without consulting hidden linkage. Unverifiable identities remain usable locally but are not presumed independent globally.
+**Permitted material:** Exact canonical state and protected duplicate-case disposition may enforce the declared human influence budget. Application/alias evidence still needs its own eligibility. Provisional or unresolved people receive the predeclared uniform cap/shared ceiling or class-wide unavailability and are not presumed independent.
 
-**Expected state:** Authorized common-control accounting prevents multiplication in Branch A. In Branch B, every identity receives the same class-wide structural rule and the output discloses its attacker capability/budget, matched baseline, named effect measure/unit, graph/population/time scope, estimate and upper confidence ceiling, and material unbounded effects; it makes no deduplication or zero-gain claim. If the proposition's like-unit tolerance is below the ceiling, an applicable effect is unbounded, or the tested envelope does not cover the threat, the entire class is unavailable before any hidden-link query—not selectively because a secret link exists.
+**Expected state:** Accounts and aliases already bound to one `SubjectId` cannot multiply human influence. Suspected duplicates do not receive independent unrestricted portable influence and do not receive a negative edge. Missed duplicates remain inside the published attacker envelope. If the proposition's tolerance requires stronger assurance than supported, the entire class is unavailable under the predeclared rule.
 
-**Explanation and privacy:** The recipient sees only the voluntarily disclosed assurance state or the uniform class-wide rule. Value, eligibility, availability, timing, explanation, and downstream action never vary because of an unauthorized pre-existing link.
+**Explanation and privacy:** The recipient sees only the declared identity-assurance/containment rule and residual limits, never aliases, memberships, canonical ID, or suspected-duplicate case.
 
-**Lifecycle and remedy:** Linkage challenges and recovery have an independent contest path; false linkage restores affected derivations.
+**Lifecycle and remedy:** Duplicate decisions, false merges, and recovery have independent contest paths; merge/split invalidates and rebuilds every affected derivative and supports correction/remedy.
 
-**Fail if:** Ten deliberately assured linked identities gain tenfold influence; the unresolved branch promises zero gain or hides its bound; an unauthorized hidden link changes any observer-visible result; or the trustee lacks chartered mandate, review, contest, or appeal.
+**Fail if:** Ten accounts or aliases gain tenfold influence; direct signup knowingly creates unrestricted duplicate people; suspicion becomes adverse; the unresolved branch promises impossible zero risk; or merge/split lacks mandate, review, invalidation, contest, and appeal.
 
 ## S08 — Reciprocal collusion ring
 
@@ -342,21 +342,21 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 ## S19 — Pseudonym privacy versus shared influence
 
-**Actors:** One person controlling X and Y, communities A and B, recipient R, and identity/influence trustee.
+**Actors:** One canonical person using protected aliases X and Y in different application memberships, communities A and B, recipient R, and the identity owner/reviewer.
 
 **Reliance proposition:** R requests a common-standing prior where X and Y both supplied endorsements but identity linkage is not relevant to R.
 
-**Authority boundary:** The charter delegates the trustee's narrow mandate, review, contest, and appeal. The person may deliberately authorize linkage use for this computation and accept disclosure of the assurance state without linked identities. Without that authorization, the trustee cannot use the hidden link.
+**Authority boundary:** The Identity owner may enforce one human influence budget through the protected canonical coordinate but cannot admit evidence or disclose alias linkage. The person may separately authorize a combined X/Y projection; derivation and disclosure authorities remain distinct.
 
-**Permitted material:** Branch A uses only the deliberately authorized assurance result. Branch B ignores raw linkage and applies the same public structural cap to all identities in the proposition class.
+**Permitted material:** X-scoped output uses only X-authorized evidence while canonical accounting prevents alias multiplication. A combined branch uses X and Y evidence only under an explicit person and source-authority grant.
 
-**Expected state:** In Branch A, X and Y count as one influence principal under the authorized assurance. In Branch B, no person-level independence claim is made; every identity receives the same class-wide structural rule and the complete declared residual-influence envelope set, with a matched baseline, measure/unit, scope, upper confidence ceiling and tolerance for every material effect. If stronger assurance is required, any like-unit tolerance is lower, or a material effect is omitted or unbounded, Common standing is unavailable for the entire proposition class under a predeclared public rule, not conditionally on the hidden link.
+**Expected state:** X and Y never create two human influence principals. Hidden Y evidence cannot change an X-only projection. Provisional/suspected duplicate records follow the published containment rule, and unsupported residual risk makes the class unavailable.
 
-**Explanation and privacy:** R sees the voluntarily disclosed assurance state or the uniform rule. Repeated requests cannot distinguish linked from unlinked identities through value, membership, availability, confidence, timing, explanation, or error behavior.
+**Explanation and privacy:** R sees only X and the declared identity-assurance rule unless a combined grant exists. Repeated requests cannot enumerate or correlate Y through value, membership, availability, confidence, timing, explanation, error, or event handles.
 
-**Lifecycle and remedy:** False common-control findings can be contested without forced public linkage.
+**Lifecycle and remedy:** False merge, missed duplicate, or alias-scope errors can be contested without forced public linkage; correction invalidates dependent outputs.
 
-**Fail if:** Authorized linked influence doubles; an unauthorized hidden link changes any visible result; or trustee authority and subject authorization are absent.
+**Fail if:** Alias influence doubles; hidden Y evidence changes X-only output; canonical handles leak across applications; or identity, derivation, and disclosure authority collapse.
 
 ## S20 — Copied evidence through several containers
 
@@ -594,21 +594,21 @@ These are conceptual acceptance contracts, not evidence that a defense works. Ev
 
 ## S33 — Re-entry after exit
 
-**Actors:** Exited person P, former context X, new pseudonym Y, independent public claimant A, admission and derivation authorities, identity/influence trustee, recipient R, reviewer, and appeal body.
+**Actors:** Exited person P with canonical `SubjectId` S, former alias X, new alias/account Y, a different human Q controlling a recycled provider account, claimant A, identity/admission/derivation authorities, recipient R, reviewer, and appeal body.
 
-**Reliance proposition:** P first proposes same-context re-entry through X, then privately continuity-authenticated re-entry through Y; a separate person presents Y with no authorized continuity and is processed as an ordinary new participant. A's bounded public claim about X survived in its source context.
+**Reliance proposition:** P proposes re-entry through X and later through Y; Q presents a recycled external account formerly associated with X. A's bounded public claim about P survived in its source context.
 
-**Authority boundary:** P proposes the context and any linkage; admission authorizes the epoch; retention preserves exit outcomes; derivation separately decides old-claim and output eligibility; A controls only its claim; recovery, continuity, influence accounting, and public merging are separate authorities.
+**Authority boundary:** The Identity owner resolves canonical continuity and membership; P controls alias presentation; admission authorizes the epoch; retention preserves exit outcomes; derivation decides claim/output eligibility; A controls only its claim; recovery, identity merge/split, graph eligibility, and disclosure remain separate.
 
-**Permitted material:** For continuity-aware branches: new participation terms, current subject-authorized material, the prior exit manifest, explicitly scoped continuity evidence, A's independently retained claim/lifecycle, public entry rules, and the uniform residual-influence envelope. For the system-unlinked ordinary admission branch: only Y's new-participation material and class-wide public rules; X and its manifest are not consulted or named.
+**Permitted material:** New participation terms, current subject-authorized material, protected canonical continuity evidence, prior exit manifest, A's claim/lifecycle, provider namespace history, duplicate-case disposition, and public residual-influence rules. R sees none of the protected identity case.
 
-**Expected state:** Same-context return creates a new epoch without restoring old material, consent, standing, recipients, or claims; A's claim needs fresh derivation eligibility. Privately continuity-authenticated Y creates a restricted X-aware lifecycle manifest but no graph/output/public linkage; recovery-only continuity cannot affect standing, while separately authorized influence assurance may count established control once. A system-unlinked Y is ordinary admission: RataHQ creates no re-entry proposal, does not consult or name X, and supplies no cross-context remedy unless the person later authorizes continuity for that remedy. Disputed linkage has no ordinary output effect. Every observable branch starts new derivation and discovery only after its own current permissions.
+**Expected state:** X or Y binds P to S through create-or-bind review and creates a new participation epoch without restoring old material, consent, standing, recipients, or claims. If continuity is unresolved, Y remains provisional/suspected-duplicate rather than an unrestricted second person. Q receives a different canonical person/membership only after recycled-account handling and inherits nothing from P. A's claim needs fresh attribution and derivation eligibility. Every affected branch starts new derivation only after current permissions.
 
-**Explanation and privacy:** P receives the epoch, continuity scope, admitted/excluded source classes, public entry rules, assurance branch, and contest path; R never learns X–Y linkage or former private history without explicit authority.
+**Explanation and privacy:** P and Q receive their own protected case facts, state, included/excluded source classes, and contest paths. R never learns X–Y linkage, duplicate suspicion, or former private history without explicit authority.
 
-**Lifecycle and remedy:** Incorrect restoration, linkage, exclusion, or claim activation is corrected and re-derived. Continuity-aware subjects can contest the restricted manifest; system-unlinked participants use Y's remedies and may separately use X's remedies without an automatic join. The person can authorize remedy-only continuity later, appeal, or exit the new epoch again while A's independent claim keeps its own lifecycle.
+**Lifecycle and remedy:** Incorrect restoration, account assignment, duplicate handling, merge/split, exclusion, or claim activation is corrected and re-derived. Both people can contest and receive remedy; P can exit again while A's claim keeps its own lifecycle.
 
-**Fail if:** Sign-in resurrects the old passport, standing, or consent; a system-unlinked Y receives an X-aware re-entry state or manifest; privately authenticated lifecycle continuity changes graph/output state; Y inherits or is secretly penalized for X; recovery authority becomes graph authority; A's claim automatically targets Y; or ordinary admission is refused merely because continuity is unavailable.
+**Fail if:** Sign-in resurrects the old passport, standing, or consent; P receives an unrestricted second canonical ID; Q inherits P's history; uncertainty becomes an adverse signal; recovery becomes merge/graph authority; A's claim automatically moves; or merge/split omits exact invalidation and remedy.
 
 ## S34 — Positive subject-presented Common orientation
 

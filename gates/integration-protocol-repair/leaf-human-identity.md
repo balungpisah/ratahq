@@ -1,0 +1,28 @@
+# Gates: human identity and application membership
+
+Scope: Rebase normative identity semantics without pretending that technology can perfectly prove biological uniqueness.
+
+- [x] H1: `SubjectId` has one current referent—one actual human—and all conflicting identity-context/persona doctrine is removed or explicitly historical.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check identity
+  EXPECT: /HUMAN IDENTITY MODEL: complete/
+  EVIDENCE: 2026-08-28 direct run returned `HUMAN IDENTITY MODEL: complete`; an owned-scope exhaustive `rg` found no active former-doctrine phrase, with the only retained match explicitly labeled `Superseded identity note` or pre-2026-08-28 history.
+
+- [x] H2: Provisional identity, suspected duplicate, contested binding, canonical merge and erroneous-merge split have explicit owners, states, safeguards and invalidation consequences.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check identity
+  EXPECT: /HUMAN IDENTITY MODEL: complete/
+  EVIDENCE: 2026-08-28 direct identity check passed; the human-identity card names the Identity owner, identity-policy authority, adjudicator, independent reviewer and appeal body; its state machine and merge/split sections require quarantine, session/token revocation, exhaustive dependency invalidation, rebuild, notice, appeal and remedy.
+
+- [x] H3: OAuth and direct signup create or bind application memberships many-to-one to a human; one external principal cannot have two active human bindings.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
+  EXPECT: /APPLICATION MEMBERSHIP MODEL: complete/
+  EVIDENCE: 2026-08-28 direct run returned `APPLICATION MEMBERSHIP MODEL: complete`; the shared create-or-bind ceremony, (`SubjectId`,`ApplicationId`) uniqueness, exact principal/account cardinality and login/session enforcement are documented.
+
+- [x] H4: Each `ApplicationId` has exactly one owning `TenantId`, and no competing installation aggregate or ambient cross-tenant authority remains.
+  CHECK: python3 scripts/check_integration_protocol_repair.py knowledge --check membership
+  EXPECT: /APPLICATION MEMBERSHIP MODEL: complete/
+  EVIDENCE: 2026-08-28 direct membership check passed; both registry and identity contracts say one `ApplicationId` has exactly one owning `TenantId`, reject authoritative `InstallationId`, and require a separate tenant-owned application registration for each tenant-facing integration.
+
+- [x] H5: Identity/signup/link/unlink/recovery/merge/split scenarios and negative mutations reject duplicate creation, silent merge, stale authority and cross-application correlation.
+  CHECK: bash scripts/test_integration_protocol_repair_checks.sh
+  EXPECT: /INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK/
+  EVIDENCE: 2026-08-28 direct run returned `INTEGRATION_PROTOCOL_REPAIR_CHECK_TESTS_OK`; the suite exercised 17 destructive mutations. Owned architecture/stress scenarios cover OAuth/direct signup, principal races, provider recycling, duplicate uncertainty, re-entry, canonical merge, erroneous-merge split, invalidation/rebuild and two-application non-correlation.

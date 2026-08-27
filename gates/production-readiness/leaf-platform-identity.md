@@ -12,10 +12,10 @@ Scope: Technology-neutral module contracts for the RataHQ runtime shell, includi
   EXPECT: Registration, role, control, and lifecycle contracts are present.
   EVIDENCE: Parent replay: `P2_OK`; the registry separates application lifecycle from community, recipient, payer, and constitutional authority.
 
-- [x] P3: Identity contexts and external principals have exact cardinality, namespace, linking authority, conflict, unlink, merge/split, recovery, compromise, and audit contracts.
-  CHECK: test -f knowledge/architecture/identity-context-and-external-account-binding.md && rg -n 'issuer.*tenant.*subject|many external|at most one|not.*biological human|Link|Unlink|Merge|Split|Recovery|Compromise|Audit' knowledge/architecture/identity-context-and-external-account-binding.md
-  EXPECT: The canonical identity-binding model and lifecycle are explicit.
-  EVIDENCE: Parent replay: `P3_OK`; the exact external namespace, one-to-many binding, active-key uniqueness, and full lifecycle are present.
+- [x] P3: One canonical `SubjectId` denotes one actual human; many OAuth/direct-signup application memberships and external principals bind to that person with exact application/tenant cardinality, honest duplicate uncertainty, merge/split repair, privacy, invalidation, and audit contracts.
+  CHECK: test -f knowledge/architecture/identity-context-and-external-account-binding.md && rg -n 'denotes exactly one actual human|one person may have memberships in many applications|one.*ApplicationId.*one owning.*TenantId|There is no normative `InstallationId`|provisional|suspected-duplicate|Canonical merge|Erroneous-merge split|OAuth and direct signup|invalidation|Audit' knowledge/architecture/identity-context-and-external-account-binding.md
+  EXPECT: The canonical human, application-membership, uncertainty, repair, and lifecycle model is explicit.
+  EVIDENCE: 2026-08-28 leaf replay returned the required identity/cardinality, OAuth/direct-signup membership, no-InstallationId, provisional/duplicate, merge/split, invalidation, and audit clauses.
 
 - [x] P4: Authentication and sessions treat OAuth/OIDC/passkeys as adapters and separate login, account control, personhood, linkage, admission, derivation, and disclosure authority.
   CHECK: test -f knowledge/architecture/authentication-session-and-recovery.md && rg -n 'OAuth|OIDC|passkey|adapter|session|personhood|linkage|admission|disclosure|recovery' knowledge/architecture/authentication-session-and-recovery.md

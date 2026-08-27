@@ -55,7 +55,7 @@ make_mutant \
 
 make_mutant \
     hidden-link \
-    "If the proposition's like-unit tolerance is below the ceiling, an applicable effect is unbounded, or the tested envelope does not cover the threat, the entire class is unavailable before any hidden-link query—not selectively because a secret link exists." \
+    "Suspected duplicates do not receive independent unrestricted portable influence and do not receive a negative edge. Missed duplicates remain inside the published attacker envelope. If the proposition's tolerance requires stronger assurance than supported, the entire class is unavailable under the predeclared rule." \
     'If a hidden link is found, only the linked subject is declared unavailable.' \
     "S07 'Expected state' lacks declared textual outcome anchor"
 
@@ -91,8 +91,8 @@ make_mutant \
 
 make_mutant \
     reentry-resurrection \
-    "Same-context return creates a new epoch without restoring old material, consent, standing, recipients, or claims; A's claim needs fresh derivation eligibility." \
-    'Same-context sign-in restores the old passport, standing, consents, recipients, and every surviving claim automatically.' \
+    "X or Y binds P to S through create-or-bind review and creates a new participation epoch without restoring old material, consent, standing, recipients, or claims." \
+    'Sign-in resurrects the old passport, standing, consents, recipients, and every surviving claim automatically.' \
     "S33 'Expected state' lacks declared textual outcome anchor"
 
 make_mutant \
@@ -121,8 +121,8 @@ make_mutant \
 
 make_mutant \
     additive-unlinked-restoration \
-    'A system-unlinked Y is ordinary admission: RataHQ creates no re-entry proposal, does not consult or name X, and supplies no cross-context remedy unless the person later authorizes continuity for that remedy.' \
-    'A system-unlinked Y is ordinary admission: RataHQ creates no re-entry proposal, does not consult or name X, and supplies no cross-context remedy unless the person later authorizes continuity for that remedy. System-unlinked Y restores former standing after admission.' \
+    'If continuity is unresolved, Y remains provisional/suspected-duplicate rather than an unrestricted second person.' \
+    'If continuity is unresolved, Y remains provisional/suspected-duplicate rather than an unrestricted second person. A provisional apparent newcomer restores former standing.' \
     "S33 'Expected state' contains prohibited textual outcome"
 
 make_mutant \
@@ -201,32 +201,32 @@ make_policy_mutant \
 make_policy_mutant \
     undefined-residual-envelope \
     trust/identity-and-influence-plurality.md \
-    'The envelope is a technology-neutral tuple rather than a bare number:' \
-    'The envelope is a technology-neutral tuple rather than a bare number. The envelope may be an undefined finite number:' \
+    'The **residual-influence envelope** is a technology-neutral tuple rather than a bare number.' \
+    'The **residual-influence envelope** is a technology-neutral tuple rather than a bare number. The envelope may be an undefined finite number.' \
     lifecycle \
     'trust/identity-and-influence-plurality.md contains prohibited textual outcome: envelope may be an undefined finite number'
 
 make_policy_mutant \
     omit-material-measures \
     trust/identity-and-influence-plurality.md \
-    'Every foreseeable material effect must have its own current like-unit tolerance and ceiling or an independently reviewed immaterial/not-applicable disposition fixed before results.' \
-    'Every foreseeable material effect must have its own current like-unit tolerance and ceiling or an independently reviewed immaterial/not-applicable disposition fixed before results. Other material effects may be omitted without justification.' \
+    'Every foreseeable material effect requires its own disposition;' \
+    'Every foreseeable material effect requires its own disposition; other material effects may be omitted without justification;' \
     lifecycle \
     'trust/identity-and-influence-plurality.md contains prohibited textual outcome: other material effects may be omitted without justification'
 
 make_policy_mutant \
     unlinked-old-manifest \
     trust/re-entry-after-exit.md \
-    'An ordinary new participant with no system linkage receives an ordinary admission manifest that contains no prior epoch or return-specific fact.' \
-    'An ordinary new participant with no system linkage receives an ordinary admission manifest that contains no prior epoch or return-specific fact. An unlinked new participant receives an old-epoch manifest after admission.' \
+    'Nothing transfers from a possible prior epoch.' \
+    'Nothing transfers from a possible prior epoch. A provisional apparent newcomer restores former standing.' \
     lifecycle \
-    'trust/re-entry-after-exit.md contains prohibited textual outcome: unlinked new participant receives an old-epoch manifest'
+    'trust/re-entry-after-exit.md contains prohibited textual outcome: provisional apparent newcomer restores former standing'
 
 make_policy_mutant \
     zero-gain-overclaim \
     trust/identity-and-influence-plurality.md \
-    'RataHQ does not promise zero multiplicative gain' \
-    'RataHQ guarantees zero multiplicative gain' \
+    'The system does not promise zero multiplicative gain' \
+    'The system guarantees zero multiplicative gain' \
     lifecycle \
     'trust/identity-and-influence-plurality.md lacks contract phrase: does not promise zero multiplicative gain'
 

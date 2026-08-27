@@ -59,7 +59,7 @@ def check_research(bundle: Path, errors: list[str]) -> None:
         "Mode:** Greenfield": "operating mode",
         "38 unique verified arXiv records": "unique total",
         "6 finalists, 10 supporting/trap records and 22 exclusions": "disposition total",
-        "Each finalist was read full-text by a separate isolated reader": "isolation",
+        "agent-reported full-text reads with synthesis-only provenance": "qualified isolation evidence",
         "QuickREST": "contract finalist",
         "Deprecation of RESTful APIs": "deprecation finalist",
         "Empirical Study of GraphQL Schemas": "GraphQL schema finalist",
@@ -77,7 +77,7 @@ def check_research(bundle: Path, errors: list[str]) -> None:
         "--no-widen": "fixed screens",
         "0 + 0": "zero-result preservation",
         "one direct term broadening": "bounded follow-up",
-        "Full-text isolation record": "isolation record",
+        "Isolated-reader evidence record": "isolation record",
     }, errors)
     for paper_id in EXPECTED_ARXIV_IDS:
         if ledger.count(f"`{paper_id}`") != 1:
@@ -98,7 +98,10 @@ def check_decision(bundle: Path, errors: list[str]) -> None:
     text = read(bundle, DECISION, errors)
     require(text, DECISION, {
         "OpenAPI 3.1.2 with JSON Schema 2020-12": "HTTP/schema profile",
-        "exact registered application, canonical non-null tenant, installation, environment, client": "application shell",
+        "every request and durable record resolves one exact registered application": "application shell",
+        "one internal RataHQ `SubjectId` denotes one actual human": "human referent",
+        "many explicit application memberships": "many application memberships",
+        "rejected independent `InstallationId` model": "installation rejection",
         "application-scoped subject handles": "handle isolation",
         "narrow OAuth 2.0 authorization server and resource server for RataHQ APIs": "narrow AS role",
         "does not operate a general identity provider or OpenID Provider": "OIDC-provider prohibition",
@@ -106,7 +109,7 @@ def check_decision(bundle: Path, errors: list[str]) -> None:
         "mandatory pushed authorization requests": "PAR requirement",
         "rich authorization details": "RAR requirement",
         "Idempotency-Key": "command key",
-        "digest of the validated semantic command": "semantic fingerprint",
+        "semantic request fingerprints": "semantic fingerprint",
         "timeout or disconnect never implies rollback": "unknown commit",
         "application/problem+json": "problem profile",
         "CloudEvents 1.0.2 structured JSON": "event envelope",
@@ -116,7 +119,7 @@ def check_decision(bundle: Path, errors: list[str]) -> None:
         "RFC 9530 `Content-Digest`": "content digest",
         "RFC 9421 HTTP Message Signatures": "signature profile",
         "Ed25519": "signature spike",
-        "catch-up endpoint": "reconciliation",
+        "ordinary-data reconciliation": "reconciliation",
         "`/api/v1`": "major line",
         "Every deprecation names a replacement": "deprecation lifecycle",
         "Generated SDKs are thin transport adapters": "SDK boundary",
@@ -159,9 +162,9 @@ def check_boundary(bundle: Path, errors: list[str]) -> None:
     auth = read(bundle, AUTH, errors)
     policy = read(bundle, POLICY, errors)
     require(decision, DECISION, {
-        "Token issuance returns an application-scoped subject handle": "OAuth handle boundary",
-        "OAuth authorization and application-account linking are separate ceremonies": "link/grant separation",
-        "Event data is the minimum authorized notification, not a replica of the trust ledger": "event authority",
+        "application-scoped subject handle": "OAuth handle boundary",
+        "Authentication, application-membership binding and OAuth authorization are separate ceremonies": "link/grant separation",
+        "The canonical internal event ID is never disclosed": "event authority",
         "No canonical Subject ID": "identifier prohibition",
         "No generated SDK": "generator prohibition",
         "Passing authorizes only dependency and implementation planning": "first-step limit",

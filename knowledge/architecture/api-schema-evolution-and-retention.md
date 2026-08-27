@@ -1,0 +1,101 @@
+---
+type: Decision
+title: API schema evolution and retention
+description: Observable success, failure, event, authority, identity, limit, and acknowledgement semantics evolve under one explicit compatibility registry with purpose-bounded non-reconstructive history.
+tags:
+  - architecture
+  - api
+  - schema
+  - compatibility
+  - retention
+status: draft
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
+---
+
+# API schema evolution and retention
+
+Compatibility is what an authorized client can observe and act upon, not merely whether JSON still parses. Wire schema, error and retry behavior, event selection, privacy enforcement, identifier scope, limits, acknowledgement, and retirement all belong to the contract. Machine schema diff is necessary but cannot discover every semantic break; accountable semantic review is mandatory.
+
+## Versioned release authority
+
+Each release has one content-addressed contract bundle containing OpenAPI, JSON Schema, AsyncAPI/event schemas, problem types and codes, lifecycle/operation projections, signature profile, limits profile, conformance fixtures, semantic change registry, migration guide, supported-version/deprecation record, and SDK-generation inputs. The committed bundle is authoritative over Rust derives, server annotations, generated documentation, and SDKs.
+
+A release decision records old and new bundle digest, affected endpoints/events/clients, machine diff, semantic classification, privacy/security review, owner, rollout/rollback plan, notice, support boundary, and evidence. Any observable change omitted from that registry blocks release.
+
+## Compatibility taxonomy
+
+| Change class | Default classification and required behavior |
+| --- | --- |
+| Optional response field | Additive only at a named extension point where unknown-field fixtures prove clients ignore it safely; otherwise breaking |
+| Request field, validation, default, null, unit, time or normalization | Adding optional input is coordination-sensitive and cannot alter omitted behavior; required input, narrowed range, changed validation/default/null/unit/time/Unicode meaning is breaking |
+| Identifier or authority scope | Any change to tenant/application/subscription/subject/resource/operation scope, opacity, uniqueness, binding, audience, permission, or ownership is breaking and requires migration/non-correlation fixtures |
+| HTTP status or operation state | Adding, removing, remapping, or changing terminality/transition meaning is breaking, even when the body still parses |
+| Problem type or machine error code | Adding is additive only in an explicitly open documented namespace with unknown-code fixtures and unchanged status/retry meaning; otherwise addition, removal, rename, remap, or changed redaction is breaking |
+| Retry and backoff | Any change to `retriable`, retry condition, idempotency expectation, `Retry-After`, backoff, attempt/age limit, unknown-commit handling, or terminality is breaking |
+| Rate/resource limit | A reduction, new dimension, changed quota scope, pagination/cursor bound, payload/response/time limit, priority, or overload behavior is breaking unless the prior contract explicitly published the bound as dynamic and the new value remains inside that bound |
+| Event schema or meaning | Field rules follow response rules; changed event type meaning, ordering/revision semantics, data class, purpose, resource scope, or retention is breaking |
+| New event type | Opt-in only. It is not delivered to an existing subscription until that subscription explicitly adds the type and supported schema range; wildcard means a governed approved set, never future automatic enrollment |
+| Event acknowledgement | Changing accepted status, response deadline, durable-inbox requirement, duplicate response, retry-on-status rule, or distinction between receipt and business application/remedy is breaking |
+| Privacy or authority tightening | Behavior-breaking even when immediately necessary for safety or constitutional correctness; it follows the emergency enforcement contract below and is never mislabeled compatible |
+| Disclosure expansion or weakened authority | Prohibited without new authority and purpose review; a version bump cannot legalize or legitimize it |
+| Deprecation or emergency retirement | Breaking at removal. Ordinary retirement requires replacement, usage inventory, notice and support window; emergency retirement may be immediate only through the recorded exception below |
+
+A behavior is not made additive by hiding it behind `404`, returning less data, changing timing, or updating generated SDKs. Server, documentation, examples, fixtures, and SDKs must agree on error, retry, status, event, limit, and acknowledgement behavior.
+
+## Event subscription negotiation
+
+Every subscription records an explicit allowlist of event types and a supported schema range per type. Creation and change return the resolved set and contract-bundle digest. Producers do not send a newly defined type to old subscriptions, including wildcard subscriptions, until an authorized opt-in or version negotiation occurs. Receivers must quarantine and visibly report an unknown type/version; they may acknowledge durable quarantine according to the existing version's contract so one unknown event cannot deadlock the entire delivery stream.
+
+A breaking event migration may overlap old/new event schemas and signature keys for a bounded period. The producer records which representation was sent for each subscription and never transforms erased or unauthorized detail merely to satisfy an old consumer.
+
+## Privacy and authority tightening
+
+Tightening current authorization, disclosure, identity scope, retention, or security can break a consumer while still being mandatory. The classification remains **behavior-breaking**. An immediate enforcement exception requires:
+
+- an authorized, recorded security/constitutional decision with threat or invalid-authority evidence, affected contract versions and applications, start time, review/expiry, and accountable owner;
+- the least disruptive safe enforcement, preserving non-enumeration and returning a stable typed problem/status rather than silently changing meaning;
+- explicit retryability/backoff (normally non-retryable until the client remediates), a safe remediation/migration/exit path, client inventory, notification when safe, and affected-person/recipient remedy;
+- monitoring for repeated retries, inference leakage, duplicate effects, inaccessible rights or control notices, and an incident path;
+- a follow-up contract release and fixture even when the unsafe behavior can never be restored.
+
+Rollback never means reinstating disclosure or authority known to be unsafe. If the exception is invalid or overbroad, rollback narrows the enforcement to the last proven-safe rule and remedies people or applications harmed by the overreach.
+
+## Deprecation and emergency retirement
+
+Ordinary deprecation publishes start, replacement, migration guide, active-client inventory, direct notice, adoption telemetry, last supported date, and removal evidence. It preserves the old contract only while doing so remains authorized and safe.
+
+Emergency retirement is an incident/governance transition, not an undocumented deployment. The decision identifies the vulnerable or prohibited versions/capabilities, reason, authority, effective deadline (including immediate), typed failure returned thereafter, data and rights impact, safe export/exit or replacement where possible, application and affected-person notice, support/remedy, evidence preservation, review date, and closure. Clients never fall back automatically to an older or broader contract.
+
+## Purpose-bounded schema-coordinate retention
+
+There is no indefinite per-operation, per-event, or per-person compatibility history. Public contract bundles and schemas may remain in a non-personal archive because they describe public interfaces. Linkable record-level coordinates follow a separate purpose-specific schedule.
+
+| Record | Permitted purpose and trigger | Detail expiry and minimal remainder |
+| --- | --- | --- |
+| Command/idempotency result | Safe retry, unknown-commit resolution, contest and bounded audit from command acceptance | After the published retry/contest/accountability horizon, remove request/result/resource/subject detail; if replay suppression still has a current purpose, retain only an application-scoped keyed lookup token, contract major/schema digest, coarse disposition class, and final expiry |
+| Ordinary event/fan-out | Delivery, catch-up, gap reconciliation and bounded recipient dispute from event creation | Erase payload, subject/resource, internal causation and exact timing at the governed horizon; a needed tombstone contains only subscription-scoped keyed event token, public schema digest, coarse delivered/not-delivered disposition, and expiry |
+| Delivery attempt | Replay defense and operational/incident evidence from attempt | Remove target detail, response body and precise timing when no longer needed; a bounded attempt tombstone retains scoped keyed delivery token, coarse outcome/key epoch and expiry |
+| Control notice | Discharge of a continuing recipient duty and remedy from obligation creation | Keep minimized obligation/ack/remedy state only until the duty, contest, and required accountability horizon closes; then retain a non-reconstructive scoped disposition tombstone or nothing, as the governing schedule permits |
+| Public schema/release bundle | Interpret a supported or historically contested public contract from release | Content-addressed public schema and semantic registry may outlive record detail because they contain no event, operation, subject, recipient, or behavioral occurrence |
+
+A non-reconstructive tombstone contains no canonical `SubjectId`, external subject/resource handle, raw payload, evidence, graph/rating data, internal event/operation/trace ID, recipient target, free text, exact timestamp, or globally stable identifier. It is accessible only by exact application/subscription-scoped lookup for the retained purpose, is excluded from search/analytics/graph construction, and expires or becomes unusable when its scoped lookup secret is destroyed. Coarse time or disposition is retained only when necessity is documented.
+
+Retention schedules name accountable owner, purpose, trigger, maximum horizon, legal/independent duty, field set, query surface, access, erasure/hold behavior, backups/restores, and verification. Numeric horizons are release/configuration decisions that must be finite and tested before production; absence of a selected value fails closed rather than becoming forever.
+
+Erasure, exit, revocation, or source loss can shorten or minimize record detail before the ordinary horizon. They do not remove a still-authorized replay-suppression or control-notice obligation, and that narrow remainder cannot authorize data replay, identity linkage, graph use, or disclosure. Restore reapplies expiry and tombstones before delivery or query resumes.
+
+## Migration and verification
+
+Each compatibility decision has positive and negative fixtures for old client/new server, new client/old server where supported, rolling producer/consumer versions, unknown fields/codes/types, changed status/retry/ack behavior, reduced authorization, new identity scope, limit reduction, emergency retirement, and record erasure. Traffic shadowing or replay uses only authorized minimized fixtures and cannot silently retain production payloads.
+
+SDKs expose open vocabularies as non-exhaustive/unknown-preserving types, distinguish typed failures and unknown commit, do not invent retries, and surface subscription opt-in and deprecation. An SDK release is a transport aid, not proof of server compatibility or authority.
+
+## Release-blocking failures
+
+Release is blocked by a change absent from the semantic registry; error/status/retry/backoff/ack behavior treated as implementation detail; automatic delivery of a new event type; privacy tightening called compatible; changed identifier or authority scope without a versioned migration; reduced limits outside a published dynamic bound; emergency retirement without typed failure, authority, notice and remedy; a generated SDK that hides unknowns or retries blindly; or record-level schema coordinates retained without a finite purpose, horizon, minimal field set and non-reconstruction test.
+
+## Limits of this decision
+
+This card selects evolution semantics, not a schema-registry vendor, gateway, deployment mechanism, numeric limit, retention duration, SDK language, or legal basis. Machine diff cannot prove semantic compatibility, and a retained public schema cannot reconstruct a record whose identifying and payload coordinates have been erased.

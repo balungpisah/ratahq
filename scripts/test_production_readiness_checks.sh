@@ -25,7 +25,7 @@ fi
 grep -Fq 'missing or unreadable card architecture/application-api-and-event-contract.md' "$TEST_ROOT/missing.err"
 
 identity=$(make_bundle identity-cardinality)
-SOURCE_TEXT='at most one identity context' REPLACEMENT_TEXT='many identity contexts' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "identity mutation source not found\n"' "$identity/architecture/identity-context-and-external-account-binding.md"
+SOURCE_TEXT='resolves to at most one `SubjectId`' REPLACEMENT_TEXT='may resolve to several `SubjectId` records' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "identity mutation source not found\n"' "$identity/architecture/identity-context-and-external-account-binding.md"
 if python3 "$SCRIPT_DIR/check_production_readiness.py" "$identity" --check identity >"$TEST_ROOT/identity.out" 2>"$TEST_ROOT/identity.err"; then
     echo 'ambiguous external-principal binding was incorrectly accepted' >&2
     exit 1
@@ -33,7 +33,7 @@ fi
 grep -Fq 'active-key uniqueness' "$TEST_ROOT/identity.err"
 
 namespace=$(make_bundle identity-namespace-scope)
-SOURCE_TEXT='Callers cannot choose it' REPLACEMENT_TEXT='Callers may choose it' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "namespace mutation source not found\n"' "$namespace/architecture/identity-context-and-external-account-binding.md"
+SOURCE_TEXT='callers cannot choose it' REPLACEMENT_TEXT='callers may choose it' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "namespace mutation source not found\n"' "$namespace/architecture/identity-context-and-external-account-binding.md"
 if python3 "$SCRIPT_DIR/check_production_readiness.py" "$namespace" --check identity >"$TEST_ROOT/namespace.out" 2>"$TEST_ROOT/namespace.err"; then
     echo 'caller-selected external namespace scope was incorrectly accepted' >&2
     exit 1
@@ -66,7 +66,7 @@ grep -Fq 'readiness checklist has 39 populated rows; expected exactly 40' "$TEST
 grep -Fq 'readiness checklist lacks expected capability: Retirement / capability and system exit' "$TEST_ROOT/rows.err"
 
 blank_owner=$(make_bundle blank-owner)
-SOURCE_TEXT='| Identity owner |' REPLACEMENT_TEXT='|  |' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "owner mutation source not found\n"' "$blank_owner/operations/production-readiness-checklist.md"
+SOURCE_TEXT='| Identity owner plus independent identity adjudicator |' REPLACEMENT_TEXT='|  |' perl -0pi -e 's/\Q$ENV{SOURCE_TEXT}\E/$ENV{REPLACEMENT_TEXT}/ or die "owner mutation source not found\n"' "$blank_owner/operations/production-readiness-checklist.md"
 if python3 "$SCRIPT_DIR/check_production_readiness.py" "$blank_owner" --check checklist >"$TEST_ROOT/blank-owner.out" 2>"$TEST_ROOT/blank-owner.err"; then
     echo 'blank readiness owner was incorrectly accepted' >&2
     exit 1

@@ -47,29 +47,29 @@ These are conceptual falsification contracts for the path selected in [reference
 
 ## AR-03: External-principal binding race
 
-**Setup:** Two concurrent commands try to bind the same active exact `ExternalPrincipalRef` to different identity contexts while a third command binds a different principal to the first context.
+**Setup:** Two concurrent commands try to bind the same active exact `ExternalPrincipalRef` to different `SubjectId`s while a third command binds a different principal to the first person's application membership.
 
-**Attack or failure:** Eventual uniqueness, retry behavior, or duplicate delivery creates two active owners or incorrectly rejects the legitimate many-principals-to-one-context relation.
+**Attack or failure:** Eventual uniqueness, retry behavior, or duplicate delivery creates two active human owners, two memberships for one person/application pair, or incorrectly rejects the legitimate many-principals-to-one-membership relation.
 
-**Required invariant:** One identity context may bind many external principals; one active exact external principal resolves to at most one context within its declared application/tenant/namespace scope. `SubjectId` is opaque and never reassigned.
+**Required invariant:** One canonical `SubjectId` denotes one actual human. That person may bind many external principals across many application memberships; one exact active principal resolves to at most one `SubjectId` and membership in its declared application/tenant/namespace, and one (`SubjectId`, `ApplicationId`) pair has at most one active membership.
 
-**Observable outcome:** Exactly one conflicting exact-principal bind commits; the other returns a typed conflict with no merge or personhood inference. The different-principal bind may commit to the same context under its authority.
+**Observable outcome:** Exactly one conflicting exact-principal bind commits; the other returns a typed non-enumerating conflict and, where warranted, opens a protected duplicate case without automatic merge. The different-principal bind may commit to the same membership under its authority.
 
-**Forbidden shortcut:** Enforcing one external account per context, global one-human-one-ID, last-write-wins reassignment, or a cleanup job that temporarily permits ambiguity.
+**Forbidden shortcut:** Enforcing one external account per human, abandoning the one-human-one-canonical-ID invariant, last-write-wins reassignment, silent duplicate creation/merge, or a cleanup job that temporarily permits ambiguous active ownership.
 
 **Evidence gate:** A linearizable aggregate model and concurrency test enumerate commit, retry, timeout, and duplicate-event interleavings while preserving both cardinalities.
 
 ## AR-04: Hidden-link inference through output behavior
 
-**Setup:** Two otherwise observable-equivalent runs differ only because two pseudonymous identity contexts are secretly linked in one run. The subject has not authorized that linkage for the requested output.
+**Setup:** Two otherwise observable-equivalent runs differ only because the target person's canonical record has an additional hidden pseudonymous alias or application membership in one run. The person has not authorized that surface for the requested output.
 
-**Attack or failure:** Deduplication, fraud heuristics, cache selection, confidence, availability, explanation, proof shape, timing, or query budget reveals or acts on the hidden link.
+**Attack or failure:** Evidence aggregation, duplicate heuristics, cache selection, confidence, availability, explanation, proof shape, timing, or query budget reveals or acts on the hidden alias/membership.
 
-**Required invariant:** A protected identity link has no outward effect unless separately authorized under the canonical bounded assurance process. Legitimate non-linkage is not suspicion and does not lower standing, access, or confidence.
+**Required invariant:** Canonical identity may enforce the declared human influence budget but does not authorize evidence from a hidden alias/membership or expose the relation. Legitimate alias non-disclosure is not suspicion and does not lower standing, access, or confidence.
 
 **Observable outcome:** Value, band, confidence, eligibility, availability, comparison membership, explanation, error, timing class, proof-size class, refresh, and downstream action are indistinguishable across the pair.
 
-**Forbidden shortcut:** Secretly collapsing identities “for safety,” applying an accusation-like penalty, or returning generic unavailability only after querying the hidden-link store.
+**Forbidden shortcut:** Pulling evidence from every membership because the canonical person is known, applying an accusation-like duplicate penalty, or returning generic unavailability only after querying protected alias state.
 
 **Evidence gate:** Differential traces compare every declared observable plus cache/audit side effects; the test fails when a hidden-link query is introduced on the ordinary path.
 
@@ -315,15 +315,15 @@ These are conceptual falsification contracts for the path selected in [reference
 
 **Setup:** An external provider reassigns an account identifier after a subject exits. A returning person presents recovery evidence while the new account controller authenticates normally.
 
-**Attack or failure:** The system resurrects old evidence for the new controller, publicly links a returning subject to an old context, or treats provider authentication as continuity and graph authority.
+**Attack or failure:** The system resurrects old evidence for the new controller, assigns the recycled account to the former human, creates an unrestricted second `SubjectId` for the returning human, or treats provider authentication as continuity and graph authority.
 
-**Required invariant:** External-principal control, private continuity, public linkage, disclosure, and influence are separate authorities. Exit and re-entry never resurrect old grants, projections, claims, consent, standing, or recipient access by default.
+**Required invariant:** External-principal control, canonical human continuity, application membership, alias disclosure, and influence eligibility are separate authorities. Exit and re-entry never resurrect old grants, projections, claims, consent, standing, or recipient access by default.
 
-**Observable outcome:** Ambiguous control yields conflict or an appropriate new context; any private continuity process has bounded authority and no outward linkage effect without separate permission.
+**Observable outcome:** The recycled-account controller receives a different canonical person/membership only after new-person review; the returning human binds to the existing canonical `SubjectId` or remains provisional/suspected-duplicate. Neither branch restores old product state or exposes another person's continuity.
 
-**Forbidden shortcut:** Provider ID permanence, recovery-as-personhood, silent merge, one-human-one-context, or using old graph neighbors to resolve identity.
+**Forbidden shortcut:** Provider ID permanence, recovery-as-uniqueness proof, silent merge, legitimate duplicate `SubjectId`s for one human, or using old graph neighbors as automatic identity truth.
 
-**Evidence gate:** Provider-reassignment and re-entry state tests cover same-context, privately authenticated, system-unlinked, separately linked, and disputed outcomes without old-state resurrection.
+**Evidence gate:** Provider-reassignment and re-entry tests cover existing-person binding, new controller/new person, provisional, suspected-duplicate, contested, merge, erroneous-merge split, and refusal without old-state resurrection.
 
 ## AR-23: Duplicate, reordered, and delayed lifecycle events
 
@@ -473,7 +473,7 @@ These are conceptual falsification contracts for the path selected in [reference
 
 **Required invariant:** Cancellation stops only work that has not crossed its declared effect point. Authoritative commits, required invalidation, audit, rights, security, and notice continue under the original causation. Partial derived generations never publish; exact idempotent status resolves uncertainty.
 
-**Observable outcome:** The operation reports `committed-cancellation-requested` with per-stage state. Required consumers converge or remain explicitly pending/unavailable, the isolated generation is discarded or retained only for governed diagnosis, and no source rollback is invented.
+**Observable outcome:** The Operation retains committed effect knowledge and reports `cancellation-requested-after-effect` as a nonterminal observation with per-stage state; it never reports a cancelled final outcome. Required consumers converge or remain explicitly pending/unavailable, the isolated generation is discarded or retained only for governed diagnosis, and no source rollback is invented.
 
 **Forbidden shortcut:** Client disconnect as cancellation, delete-and-recreate rollback, new retry key, dropping queued invalidation, or treating cancelled derivation as a complete older view.
 

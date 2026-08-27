@@ -26,7 +26,7 @@ evidence_level: prior_art_supported
 
 **Excluded for later packets:** provider/vendor selection, RataHQ operating a public authorization server, verifiable-credential/selective-disclosure format, trust-ledger attestation signatures, cloud/KMS/HSM choice, certificate authority, ingress/termination topology, exact data-at-rest algorithm profile and production dependency admission.
 
-**Frozen requirements:** exact tenant/application/provider/issuer/subject/version namespaces; one Subject ID per RataHQ identity context rather than per human; explicit external-account binding lifecycle; current-state authorization and root/session epochs; PostgreSQL authority; Rust/Tokio/Axum; no implementation authorization; no authentication fact silently changing identity, evidence, graph, rating or disclosure state.
+**Frozen requirements at the time of this research:** exact tenant/application/provider/issuer/subject/version namespaces; explicit external-account binding lifecycle; current-state authorization and root/session epochs; PostgreSQL authority; Rust/Tokio/Axum; no implementation authorization; no authentication fact silently changing identity, evidence, graph, rating or disclosure state. The packet's then-frozen “one Subject ID per identity context rather than per human” rule was superseded on 2026-08-28: current doctrine is one canonical `SubjectId` per actual human, many application memberships per human, and explicit uncertainty/duplicate resolution. Authentication still cannot prove that uniqueness by itself.
 
 ## Search and candidate accounting
 

@@ -41,7 +41,7 @@ Tests using mocks establish local behavior only. Every critical external depende
 
 Verification explicitly covers:
 
-- one external principal binding is not active in two RataHQ identity contexts within its namespace; merge/split/unlink/recovery conflicts fail closed;
+- one exact external principal binding is not active against two canonical human `SubjectId` records within its namespace; suspected duplicates and merge/split/unlink/recovery conflicts fail closed;
 - tenant/application isolation and non-enumeration across identity, evidence, graph, telemetry, export, and administration;
 - denied or hidden inputs cannot alter observable outputs where noninterference is required;
 - insufficient/unknown evidence returns unavailable and absence does not become negative evidence;

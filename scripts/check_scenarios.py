@@ -87,7 +87,7 @@ REQUIRED_THREATS = {
     "compound attack": ("full compound attack", "sybil"),
     "material-scale discovery": ("shortlist laundering", "anti-splitting"),
     "residual Sybil envelope": ("1, 10, 100, and 1,000", "residual-influence envelope"),
-    "re-entry": ("re-entry after exit", "ordinary new participant"),
+    "re-entry": ("re-entry after exit", "create-or-bind review"),
     "positive Common access": ("subject-presented common orientation", "nontransferable grant"),
     "authenticated publication": ("authenticated common publication abuse", "account-gated publication"),
     "development causal independence": ("common-informed method selection", "design-selection lineage"),
@@ -102,9 +102,9 @@ REQUIRED_FIELD_PHRASES = {
         "Expected state": ("permits discovery only", "without any prior traveling"),
     },
     "S07": {
-        "Authority boundary": ("deliberately enters", "authorizes linkage use"),
-        "Permitted material": ("uniformly to the entire proposition class", "without consulting hidden linkage"),
-        "Expected state": ("before any hidden-link query", "not selectively because a secret link exists"),
+        "Authority boundary": ("one canonical human continuity", "cannot create, merge, split, or expose a person"),
+        "Permitted material": ("protected duplicate-case disposition", "predeclared uniform cap/shared ceiling"),
+        "Expected state": ("cannot multiply human influence", "entire class is unavailable"),
     },
     "S16": {
         "Expected state": ("in both counterfactuals", "outcome-independent frame", "completeness fact"),
@@ -118,10 +118,10 @@ REQUIRED_FIELD_PHRASES = {
         "Expected state": ("never discoverable through person-centered standing", "only inside its independently authorized source or claim context"),
     },
     "S19": {
-        "Authority boundary": ("deliberately authorize linkage use", "without that authorization"),
-        "Permitted material": ("same public structural cap to all identities",),
-        "Expected state": ("entire proposition class", "not conditionally on the hidden link"),
-        "Explanation and privacy": ("cannot distinguish linked from unlinked identities",),
+        "Authority boundary": ("one human influence budget", "separately authorize a combined x/y projection"),
+        "Permitted material": ("canonical accounting prevents alias multiplication",),
+        "Expected state": ("never create two human influence principals", "hidden y evidence cannot change an x-only projection"),
+        "Explanation and privacy": ("cannot enumerate or correlate y",),
     },
     "S30": {
         "Expected state": ("deliberate authorized assurance", "uniform class-wide rule", "residual-influence envelope", "no zero-gain claim", "fixed before hidden-link inspection"),
@@ -137,9 +137,9 @@ REQUIRED_FIELD_PHRASES = {
         "Fail if": ("promises no multiplicative gain", "one favorable measure", "averages a breach away"),
     },
     "S33": {
-        "Authority boundary": ("recovery, continuity, influence accounting, and public merging are separate authorities",),
-        "Expected state": ("new epoch without restoring old material, consent, standing, recipients, or claims", "privately continuity-authenticated", "system-unlinked y is ordinary admission", "does not consult or name x"),
-        "Fail if": ("sign-in resurrects", "system-unlinked y receives an x-aware re-entry state", "recovery authority becomes graph authority"),
+        "Authority boundary": ("recovery, identity merge/split, graph eligibility, and disclosure remain separate",),
+        "Expected state": ("binds p to s", "new participation epoch without restoring old material", "provisional/suspected-duplicate", "q receives a different canonical person/membership"),
+        "Fail if": ("sign-in resurrects", "unrestricted second canonical id", "recovery becomes merge/graph authority"),
     },
     "S34": {
         "Authority boundary": ("expiring nontransferable grant", "finite viewer/access budgets"),
@@ -183,9 +183,9 @@ PROHIBITED_FIELD_PHRASES = {
     },
     "S33": {
         "Expected state": (
-            "system-unlinked y restores former standing",
+            "provisional apparent newcomer restores former standing",
             "same-account login may restore former standing",
-            "unlinked y receives an x-aware manifest",
+            "unresolved duplicate receives an old-epoch manifest",
         ),
     },
     "S34": {

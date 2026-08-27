@@ -16,6 +16,10 @@ evidence_level: reasoned
 
 | Term | Canonical meaning |
 | --- | --- |
+| **Subject ID** | The opaque, never-reassigned canonical RataHQ identifier for one actual human. One human is intended to have at most one active canonical `SubjectId`; provisional or suspected duplicates are governed uncertainty/repair states, not legitimate personas. |
+| **Application membership** | The authoritative relationship between exactly one `SubjectId` and one `ApplicationId`. A human may have memberships in many applications through OAuth, direct signup, invitation, or migration; each membership remains application-scoped. |
+| **Presentation alias** | A name, pseudonym, role, or profile subordinate to one `SubjectId` and scoped to an application, community, recipient, or purpose. Alias linkage is protected and does not make the canonical ID public. |
+| **External principal** | A provider- and namespace-scoped account-control identifier that may authenticate or bind an application membership. It is not a human identifier, and one exact active principal may resolve to at most one active person/membership. |
 | **Trust ledger** | The durable history of scoped claims, trust assertions, evidence references, authority, provenance, consent, and lifecycle events. It is not a balance of trust or a stored reputation score. |
 | **Claim** | A scoped assertion by a claimant about a subject. Provenance supports origin and integrity, not truth. |
 | **Trust assertion** | A claim that one actor, community, or institution places or withdraws bounded trust in a subject for a named domain, relationship, and time. “Vouch” and “endorsement” are application-language aliases. |
