@@ -272,7 +272,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G52: The decision is indexed, linked, mutation-tested, noncontradictory with the language selection, placeholder-free, and preserves every prior technology/reference-architecture gate without authorizing implementation.
   CHECK: bash scripts/test_technology_selection.sh
   EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
-  EVIDENCE: The aggregate runner replays seven language and ten persistence mutations, complete OKF/index validation, the prior reference-architecture suite, both technology leaf ledgers, placeholder scan, and diff hygiene. Rust and PostgreSQL are conceptually selected; runtime, framework, external broker, graph engine, cloud, cryptographic suite, physical topology, implementation, and production readiness remain open.
+  EVIDENCE: The aggregate runner replays seven language and ten persistence mutations, complete OKF/index validation, the prior reference-architecture suite, both then-current technology leaf ledgers, placeholder scan, and diff hygiene. At that stage Rust and PostgreSQL were conceptually selected while runtime, framework, external broker, graph engine, cloud, cryptographic suite, physical topology, implementation, and production readiness remained open; later stages select runtime and bounded authentication/crypto profiles without implementation.
 
 ## Rust runtime, HTTP, and worker execution selection
 
@@ -299,4 +299,31 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G57: Runtime selection is indexed, linked, mutation-tested, noncontradictory with Rust/PostgreSQL, placeholder-free, and preserves prior suites without authorizing implementation or physical topology.
   CHECK: bash scripts/test_technology_selection.sh
   EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
-  EVIDENCE: The aggregate runner replays eleven runtime, ten persistence, and seven language mutations; complete OKF/index and reference-architecture suites; three technology leaf ledgers; placeholder scan; and diff hygiene. Process placement, TLS/ingress, serialization, identity/crypto, cloud, graph compute, implementation, dependency acceptance, and production readiness remain open.
+  EVIDENCE: The aggregate runner replays eleven runtime, ten persistence, and seven language mutations; complete OKF/index and reference-architecture suites; three then-current technology leaf ledgers; placeholder scan; and diff hygiene. At that stage process placement, TLS/ingress, serialization, identity/crypto, cloud, graph compute, implementation, dependency acceptance, and production readiness remained open; G58–G62 later select bounded authentication/crypto profiles without implementing them.
+
+## Authentication and cryptographic stack selection
+
+- [x] G58: A reproducible Greenfield packet accounts for 27 unique arXiv records and six isolated full-text reads across OAuth/OIDC, passkey/recovery, and crypto-agility lanes while distinguishing paper evidence, architecture inference, and current standards.
+  CHECK: python3 scripts/check_authentication_crypto_decision.py knowledge --check research
+  EXPECT: /AUTHENTICATION AND CRYPTO RESEARCH: complete/
+  EVIDENCE: One preserved zero-result exact OAuth screen, one 11-result direct follow-up, one 7-result passkey screen and one 9-result crypto-lifecycle screen produce 27 exact IDs. The ledger contains 6 finalists, 7 supporting/trap records and 14 exclusions; full-text page/read records, scores, limitations, one recommendation, first step, load-bearing risk, alternates and open threads remain explicit.
+
+- [x] G59: Human authentication, session/token and recovery profiles establish only bounded control facts and preserve explicit many-application external binding, current authorization, root epochs and fail-closed lifecycle.
+  CHECK: python3 scripts/check_authentication_crypto_decision.py knowledge --check decision
+  EXPECT: /HUMAN AUTHENTICATION: OIDC code plus PKCE and WebAuthn passkeys/ and /SESSION MODEL: opaque PostgreSQL-backed keyed-verifier state/
+  EVIDENCE: Registered OIDC routes bind issuer/client/tenant/application/redirect/browser/state/nonce/PKCE; WebAuthn binds RP/origin/challenge/user verification and random non-global handles; opaque session/access records bind current epochs and scope; recovery prefers multiple passkeys plus offline codes under notification and quarantine. None implies personhood, linkage, evidence, graph, rating or disclosure authority.
+
+- [x] G60: Confidential workload authentication, transport cryptography and application custody have selected bounded profiles without generic JWT, crypto helper, master key, silent provider negotiation or vendor lock-in.
+  CHECK: python3 scripts/check_authentication_crypto_decision.py knowledge --check decision
+  EXPECT: /WORKLOAD AUTHENTICATION: mTLS or private_key_jwt/ and /TLS BASELINE: rustls with AWS-LC/ and /CRYPTO CUSTODY: purpose-level versioned port/
+  EVIDENCE: Exact registered workload identities use mTLS or replay-protected private-key assertions and narrowly bound access. rustls/AWS-LC is the one-provider TLS spike baseline with TLS 1.3 preference and bounded TLS 1.2 compatibility. `CryptoCustody`, envelope AAD, stable logical/exact version coordinates, CBOM and separate rotation/algorithm/provider ceremonies retain cryptographic governance.
+
+- [x] G61: Current Rust protocol, session, TLS/provider, secret-handling and conditional password candidates have exact dated versions and evidence-limited dispositions.
+  CHECK: python3 scripts/check_authentication_crypto_decision.py knowledge --check ecosystem
+  EXPECT: /AUTHENTICATION AND CRYPTO ECOSYSTEM: dispositioned/
+  EVIDENCE: `openidconnect` 4.0.1/`oauth2` 5.0.0 and `webauthn-rs` 0.5.5 are selected relying-party spike candidates; `tower-sessions` 0.15.0 cannot own session authority; rustls 0.23.43/AWS-LC 1.18.0 is the TLS/provider spike; secrecy 0.10.3/zeroize 1.9.0 are bounded hygiene candidates; Argon2 0.6.0 is conditional; generic JWT and KMS/HSM SDKs remain unselected.
+
+- [x] G62: The authentication/crypto selection is indexed, linked, mutation-tested, noncontradictory with prior decisions, placeholder-free and preserves all prior suites without authorizing implementation, deployment, provider/vendor choice or production readiness.
+  CHECK: bash scripts/test_technology_selection.sh
+  EXPECT: /ALL_TECHNOLOGY_SELECTION_GATES_OK/
+  EVIDENCE: The aggregate replays authentication/crypto plus prior runtime, persistence and language mutations; OKF/index and reference-architecture suites; four technology leaf ledgers; placeholder scan and diff hygiene. Public providers/authorization-server role, KMS/HSM/CA, ingress/termination, exact at-rest algorithms, dependency admission, implementation, deployment and production readiness remain open.

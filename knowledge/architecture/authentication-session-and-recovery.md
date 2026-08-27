@@ -8,7 +8,7 @@ tags:
   - sessions
   - recovery
 status: draft
-normative_stability: proposed
+normative_stability: agreed
 mechanism_maturity: conceptually_selected
 evidence_level: reasoned
 ---
@@ -106,7 +106,7 @@ Release is blocked if a default, reusable, support-held, or uncommitted genesis 
 
 ## Technology-selection boundary
 
-This contract does not choose an identity-as-a-service vendor, OAuth/OIDC/passkey library, token format, session store, cookie framework, risk engine, messaging channel, or cryptographic algorithm. Selections must track current standards and threat models, support adapter replacement and namespace versioning, and preserve the separation among login, control, personhood, linkage, admission, derivation, and disclosure.
+The later [authentication and cryptographic stack decision](authentication-and-cryptographic-stack-decision.md) selects OIDC code flow with PKCE, WebAuthn passkeys, opaque PostgreSQL-backed sessions and access tokens, asymmetric workload authentication, rustls/AWS-LC as a TLS spike baseline, and a purpose-level custody seam. It does not choose an identity-as-a-service vendor, public authorization-server role, KMS/HSM, certificate authority, risk engine, messaging channel, deployment topology, or final dependency set. Every selection preserves the separation among login, control, personhood, linkage, admission, derivation, and disclosure.
 
 ## Standards used as mechanism references
 

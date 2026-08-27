@@ -73,6 +73,7 @@ okf_version: "0.2"
 * [Rust primary production language decision](architecture/primary-language-decision.md) - Rust is the one planned production language under a stable, safe-first-party, typed-domain profile and executable acceptance gates.
 * [PostgreSQL authoritative persistence and transaction decision](architecture/authoritative-persistence-and-transaction-decision.md) - PostgreSQL holds relational present truth, lifecycle history, operation receipts, and outbox obligations in one authoritative transaction without making full event sourcing the source of truth.
 * [Tokio, Axum, and supervised execution decision](architecture/runtime-http-and-worker-execution-decision.md) - One Tokio runtime and an Axum/Tower HTTP boundary operate under RataHQ-owned task supervision, admission, cancellation, shutdown, and durable-effect semantics.
+* [Authentication and cryptographic stack decision](architecture/authentication-and-cryptographic-stack-decision.md) - Bounded OIDC and WebAuthn, opaque sessions/tokens, asymmetric workload credentials, rustls transport, and purpose-separated custody prove control without becoming trust authority.
 
 # Production readiness and operations
 
@@ -147,6 +148,7 @@ okf_version: "0.2"
 * [Primary production language research](prior-art/primary-language-research.md) - A greenfield Rust, Gleam, and Clojure comparison selects Rust while preserving ecosystem, maintainer, and executable validation boundaries.
 * [Persistence and transaction research](prior-art/persistence-and-transaction-research.md) - A 62-record Greenfield screen selects PostgreSQL current state plus lifecycle history and outbox over full event sourcing or premature distributed storage.
 * [Rust runtime and service execution research](prior-art/runtime-and-service-execution-research.md) - A 39-record Greenfield screen selects Tokio with an owned supervisor and Axum/Tower adapter while preserving exact cancellation and durable-work boundaries.
+* [Authentication and cryptography research](prior-art/authentication-and-cryptography-research.md) - A 27-record Greenfield packet and six isolated full-text reads select bounded authentication, token, TLS, and custody profiles while preserving semantic authority limits.
 * [Reference architecture review ec2d3a7 reconciliation](prior-art/reference-architecture-review-ec2d3a7-reconciliation.md) - The rejected exact-commit review's two majors, five minors, and three notes are repaired or retained while renewed review remains mandatory.
 * [Reference architecture review 4f25c22 reconciliation](prior-art/reference-architecture-review-4f25c22-reconciliation.md) - The renewed review's root/genesis, eligibility-phase, and report-parser findings are repaired while another exact-commit review remains mandatory.
 * [Reference architecture review de06248 technology-selection entry decision](prior-art/reference-architecture-review-de06248-entry-decision.md) - The passing third review admits technology-selection planning after two bounded repairs while leaving implementation and validation gates open.
@@ -177,3 +179,5 @@ okf_version: "0.2"
 * [Persistence and Rust ecosystem snapshot](references/persistence-rust-ecosystem-snapshot-2026-08-27.md) - Dated PostgreSQL 18.6 and Rust crate observations with candidate-specific admission limits.
 * [Runtime arXiv search ledger](references/runtime-arxiv-search-ledger-2026-08-28.md) - Complete accounting for 39 cooperative scheduling, concurrency testing, admission, backpressure, and async-runtime records.
 * [Rust runtime and HTTP ecosystem snapshot](references/rust-runtime-ecosystem-snapshot-2026-08-28.md) - Dated Tokio, Axum, Tower, alternative-runtime, framework, supervision, and test-tool observations.
+* [Authentication arXiv search ledger](references/authentication-arxiv-search-ledger-2026-08-28.md) - Complete accounting for 27 OAuth/OIDC, WebAuthn/recovery, and cryptographic-agility records.
+* [Rust authentication and cryptography ecosystem snapshot](references/rust-authentication-crypto-ecosystem-snapshot-2026-08-28.md) - Dated OIDC, OAuth, WebAuthn, session, rustls/provider, secret-handling, and password-hashing observations.
