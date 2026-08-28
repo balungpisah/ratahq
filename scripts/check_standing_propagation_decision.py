@@ -31,6 +31,8 @@ FILES = {
     "reconciliation": "prior-art/standing-propagation-cold-review-reconciliation.md",
     "renewed_review": "references/ratahq-okf-0.2-standing-propagation-renewed-cold-review-46eaabb.md",
     "renewed_reconciliation": "prior-art/standing-propagation-renewed-cold-review-reconciliation.md",
+    "final_review": "references/ratahq-okf-0.2-standing-propagation-final-cold-review-33adfd9.md",
+    "final_reconciliation": "prior-art/standing-propagation-final-cold-review-reconciliation.md",
     "vocabulary": "vision/vocabulary.md",
     "index": "index.md",
     "log": "log.md",
@@ -76,6 +78,16 @@ RENEWED_REVIEW_FINDINGS = (
     ("SP-NOTE-02", "Release, rollback, emergency control, and Common-independence remain fail closed", "Retained — bounded finding."),
     ("SP-NOTE-03", "Monitoring and simulation remain broad, privacy-bounded, and nonaccusatory outside the denominator defect", "Retained — bounded finding."),
     ("SP-NOTE-04", "Direct evidence and no propagation remain legitimate winners; empirical claims remain bounded", "Retained — bounded finding."),
+)
+
+FINAL_REVIEW_COMMIT = "33adfd913478701384a2f7e3e9d29e81c93679de"
+FINAL_REVIEW_SHA256 = "2ca52faa7d72aabfbcbbb4c410947154ebc25b8b98f5edff242ceb1a51004ad1"
+FINAL_REVIEW_VERDICT = "Ready for Stage 11 conceptual completion with four bounded nonblocking evidence notes"
+FINAL_REVIEW_FINDINGS = (
+    ("SP-NOTE-01", "The research packet is bounded candidate-generation evidence, not a complete literature review"),
+    ("SP-NOTE-02", "The exact computation and fixtures are conceptual oracles, not implementation evidence"),
+    ("SP-NOTE-03", "Monitoring, attacks, fairness, privacy, and remedy are specified but not behaviorally validated"),
+    ("SP-NOTE-04", "Direct evidence and no propagation remain the required production boundary"),
 )
 
 CONSUMER_LINKS = {
@@ -143,6 +155,7 @@ INDEX_LINKS = tuple(FILES[key] for key in (
 REVIEW_INDEX_LINKS = (
     FILES["review"], FILES["reconciliation"],
     FILES["renewed_review"], FILES["renewed_reconciliation"],
+    FILES["final_review"], FILES["final_reconciliation"],
 )
 
 
@@ -581,6 +594,7 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
     for term in (
         "Standing propagation", "Standing method", "Method release",
         "Parameter set version", "Derivation run", "Experimental standing method",
+        "Conceptual completion", "Bounded nonblocking evidence note",
         "Standing uncertainty envelope", "Propagation anomaly", "Standing-method governance",
         "Mode scope", "Canonical influence principal", "Canonical budget key",
         "Raw semantic state coordinate", "Computational node key",
@@ -607,6 +621,8 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "not causal responsibility": "additive/causal boundary",
         "Time or interaction count alone cannot establish sufficiency": "transition sufficiency boundary",
         "distinct from evidence that such a surface exists or is serving": "production-target claim boundary",
+        "It is not implementation, integration, empirical validation, calibrated safety, behavioral validation, person-facing authorization, production readiness or deployment": "conceptual completion boundary",
+        "It remains an explicit downstream gate": "bounded evidence-note boundary",
         "never automatically an adverse fact": "anomaly nonclaim",
         "cannot tune constitutional invariants": "governance boundary",
     }, errors)
@@ -638,7 +654,13 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "0 Blockers, 2 Majors, 1 Minor and 4 Notes": "renewed review counts log",
         "Both renewed Majors and the renewed Minor are accepted and repaired": "renewed repair disposition log",
         "all four renewed Notes remain explicit ordered regression boundaries": "renewed retained notes log",
-        "final exact-commit cold review": "pending final review log",
+        FINAL_REVIEW_COMMIT: "final reviewed commit log",
+        FINAL_REVIEW_SHA256: "final review digest log",
+        "0 Blockers, 0 Majors, 0 Minors and 4 Notes": "final review counts log",
+        FINAL_REVIEW_VERDICT: "final ready verdict log",
+        "all four are nonblocking only for Stage 11 conceptual completion": "final note boundary log",
+        "remain hard downstream gates": "final downstream gates log",
+        "I7 remains open": "driver-owned evidence boundary log",
         "not empirical, implementation or production evidence": "evidence boundary log",
     }, errors)
 
@@ -729,10 +751,67 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
             "renewed-review reconciliation must preserve all 7 findings in exact order/title/disposition"
         )
 
+    final_review = cards["final_review"]
+    if len(final_review.splitlines()) != 362:
+        errors.append(
+            "final cold review must remain exactly 362 lines; "
+            f"found {len(final_review.splitlines())}"
+        )
+    if hashlib.sha256(final_review.encode("utf-8")).hexdigest() != FINAL_REVIEW_SHA256:
+        errors.append("final cold review does not match its immutable SHA-256")
+    require(final_review, FILES["final_review"], {
+        f"Reviewed commit: `{FINAL_REVIEW_COMMIT}`": "exact final reviewed commit",
+        "Finding counts: **0 Blocker, 0 Major, 0 Minor, 4 Note**.": "exact final review counts",
+        "Unresolved Blocker IDs: none": "zero unresolved final blockers",
+        "Unresolved Major IDs: none": "zero unresolved final majors",
+        f"Final verdict: **{FINAL_REVIEW_VERDICT}**": "exact final ready verdict",
+    }, errors)
+    final_review_headings = re.findall(
+        r"(?m)^#### (SP-NOTE-\d{2}) — (.+)$", final_review
+    )
+    if final_review_headings != list(FINAL_REVIEW_FINDINGS):
+        errors.append("final cold review finding headings/order changed")
+
+    final_reconciliation = cards["final_reconciliation"]
+    require(final_reconciliation, FILES["final_reconciliation"], {
+        FINAL_REVIEW_COMMIT: "final reviewed commit binding",
+        FINAL_REVIEW_SHA256: "final review digest binding",
+        "/private/tmp/ratahq-stage11-coldreview-E7BQEa/ratahq-stage11-final-cold-review-33adfd9.md": "external final report path",
+        "362 lines": "final line-count binding",
+        FINAL_REVIEW_VERDICT: "final verdict binding",
+        "0 Blocker, 0 Major, 0 Minor, 4 Note": "final count binding",
+        "zero unresolved Blockers and zero unresolved Majors": "final zero-unresolved binding",
+        "All four are nonblocking only for Stage 11 conceptual completion and remain downstream gates": "bounded conceptual-completion boundary",
+        "not implementation, integration, empirical usefulness, calibrated attack resistance, production monitoring, fairness, privacy, remedy effectiveness, person-facing propagation or deployment": "final downstream evidence boundary",
+        "I7 remains open until the driver supplies a tracked evidence JSON file naming the final full reconciliation commit": "driver-owned I7 boundary",
+        "direct evidence/no propagation remains the only authorized production-target disposition": "final production boundary",
+    }, errors)
+    reconciliation_commit = re.findall(
+        r"(?m)^Reconciliation commit: `(PENDING_DRIVER_RECONCILIATION_COMMIT|[0-9a-f]{40})`$",
+        final_reconciliation,
+    )
+    if len(reconciliation_commit) != 1:
+        errors.append(
+            "final reconciliation must contain exactly one driver-patchable full reconciliation commit field"
+        )
+    final_reconciliation_rows = re.findall(
+        r"(?m)^\| (SP-NOTE-\d{2}) \| (.+?) \| \*\*(Retained — bounded nonblocking evidence note\.)\*\* \|",
+        final_reconciliation,
+    )
+    expected_final_rows = [
+        (finding_id, title, "Retained — bounded nonblocking evidence note.")
+        for finding_id, title in FINAL_REVIEW_FINDINGS
+    ]
+    if final_reconciliation_rows != expected_final_rows:
+        errors.append(
+            "final-review reconciliation must preserve all 4 Notes in exact report order/title/disposition"
+        )
+
     status_texts = [
         cards[key] for key in FILES
         if key not in {
             "review", "reconciliation", "renewed_review", "renewed_reconciliation",
+            "final_review", "final_reconciliation",
             "vocabulary", "index", "log",
         }
     ]
@@ -807,7 +886,8 @@ def main() -> int:
     print("STANDING PROPAGATION SCENARIOS: 22")
     print("FIRST COLD REVIEW: 0 Blocker, 3 Major, 3 Minor, 4 Note; 10 dispositions reconciled")
     print("RENEWED COLD REVIEW: 0 Blocker, 2 Major, 1 Minor, 4 Note; 7 dispositions reconciled")
-    print("FINAL COLD REVIEW: pending")
+    print("FINAL COLD REVIEW: 0 Blocker, 0 Major, 0 Minor, 4 Note; ready for Stage 11 conceptual completion; 4 dispositions reconciled")
+    print("FINAL REVIEW EVIDENCE: pending driver-owned reconciliation commit and tracked evidence JSON")
     print("IMPLEMENTATION STATUS: not authorized")
     print("EMPIRICAL STATUS: unvalidated")
     print("STANDING PROPAGATION DECISION: complete")

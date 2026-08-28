@@ -457,10 +457,26 @@ expect_failure "renewed report index link removed" \
   "index.md" \
   "](references/ratahq-okf-0.2-standing-propagation-renewed-cold-review-46eaabb.md)" \
   "](references/renewed-report-link-removed.md)"
-expect_failure "log review boundary removed" \
+expect_failure "final reconciliation index link removed" \
+  "index.md" \
+  "](prior-art/standing-propagation-final-cold-review-reconciliation.md)" \
+  "](prior-art/final-reconciliation-link-removed.md)"
+expect_failure "final report index link removed" \
+  "index.md" \
+  "](references/ratahq-okf-0.2-standing-propagation-final-cold-review-33adfd9.md)" \
+  "](references/final-report-link-removed.md)"
+expect_failure "glossary conceptual-completion boundary removed" \
+  "vision/vocabulary.md" \
+  "| **Conceptual completion** |" \
+  "| **Production completion** |"
+expect_failure "glossary bounded-note downstream gate removed" \
+  "vision/vocabulary.md" \
+  "| **Bounded nonblocking evidence note** |" \
+  "| **Dismissed evidence note** |"
+expect_failure "log final reviewed-commit binding removed" \
   "log.md" \
-  "exact-commit cold review" \
-  "documentation review is unnecessary"
+  "33adfd913478701384a2f7e3e9d29e81c93679de" \
+  "0000000000000000000000000000000000000000"
 expect_failure "verbatim review bytes changed" \
   "references/ratahq-okf-0.2-standing-propagation-cold-review-7b7c1bc.md" \
   "Canonical-principal influence accounting is asserted" \
@@ -469,6 +485,10 @@ expect_failure "verbatim renewed review bytes changed" \
   "references/ratahq-okf-0.2-standing-propagation-renewed-cold-review-46eaabb.md" \
   "Principal-coordinate collapse invents typed paths" \
   "Principal-coordinate collapse was always impossible"
+expect_failure "verbatim final review bytes changed" \
+  "references/ratahq-okf-0.2-standing-propagation-final-cold-review-33adfd9.md" \
+  "The research packet is bounded candidate-generation evidence" \
+  "The research packet proves complete literature coverage"
 expect_failure "reconciliation finding removed" \
   "prior-art/standing-propagation-cold-review-reconciliation.md" \
   "SP-MAJ-03 — Recipient direct-experience displacement is required but absent from parameter completeness" \
@@ -497,6 +517,54 @@ expect_failure "renewed reconciliation retained note weakened" \
   "prior-art/standing-propagation-renewed-cold-review-reconciliation.md" \
   "| **SP-NOTE-04 — Direct evidence and no propagation remain legitimate winners; empirical claims remain bounded** | **Retained — bounded finding.** |" \
   "| **SP-NOTE-04 — Direct evidence and no propagation remain legitimate winners; empirical claims remain bounded** | **Dismissed.** |"
+expect_failure "final reconciliation external path weakened" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "/private/tmp/ratahq-stage11-coldreview-E7BQEa/ratahq-stage11-final-cold-review-33adfd9.md" \
+  "/tmp/unknown-final-report.md"
+expect_failure "final reconciliation line count weakened" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  '`362 lines`' \
+  '`unknown lines`'
+expect_failure "final reconciliation commit field removed" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  'Reconciliation commit: `PENDING_DRIVER_RECONCILIATION_COMMIT`' \
+  'Reconciliation commit: pending'
+expect_failure "final reconciliation research Note removed" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "| SP-NOTE-01 | The research packet is bounded candidate-generation evidence, not a complete literature review |" \
+  "| SP-NOTE-01 | Complete literature coverage was proven |"
+expect_failure "final reconciliation oracle Note removed" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "| SP-NOTE-02 | The exact computation and fixtures are conceptual oracles, not implementation evidence |" \
+  "| SP-NOTE-02 | The fixtures prove an implementation exists |"
+expect_failure "final reconciliation behavioral Note removed" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "| SP-NOTE-03 | Monitoring, attacks, fairness, privacy, and remedy are specified but not behaviorally validated |" \
+  "| SP-NOTE-03 | Monitoring and safety are behaviorally validated |"
+expect_failure "final reconciliation production Note removed" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "| SP-NOTE-04 | Direct evidence and no propagation remain the required production boundary |" \
+  "| SP-NOTE-04 | Experimental propagation is production authorized |"
+expect_failure "final reconciliation retained disposition weakened" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "**Retained — bounded nonblocking evidence note.**" \
+  "**Dismissed.**"
+expect_failure "final conceptual-only nonblocking boundary weakened" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "All four are nonblocking only for Stage 11 conceptual completion and remain downstream gates" \
+  "All four are permanently nonblocking"
+expect_failure "final downstream evidence boundary weakened" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "not implementation, integration, empirical usefulness, calibrated attack resistance, production monitoring, fairness, privacy, remedy effectiveness, person-facing propagation or deployment" \
+  "evidence of implementation, validation and deployment"
+expect_failure "final driver-owned I7 boundary removed" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "I7 remains open until the driver supplies a tracked evidence JSON file naming the final full reconciliation commit" \
+  "I7 is complete"
+expect_failure "final direct/no-propagation boundary weakened" \
+  "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
+  "direct evidence/no propagation remains the only authorized production-target disposition" \
+  "experimental propagation is production-authorized"
 expect_failure "successor epoch consumer invariant weakened" \
   "trust/residual-influence-contract.md" \
   'a successor `ParticipationEpochId` for the same permanent `SubjectId` does not create another human principal budget' \
