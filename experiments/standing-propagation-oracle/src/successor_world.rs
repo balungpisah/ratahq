@@ -1,0 +1,1042 @@
+//! Additive v3 world, concealed-seed, canonical-view, and lineage contract.
+//!
+//! The tracked plan contains only a seed commitment. A verified runtime secret is
+//! deliberately neither serializable nor printable. Dense treatment worlds are
+//! regenerated from one family-independent match seed and differ only in their
+//! declared treatment slots.
+
+use std::{collections::BTreeSet, fmt};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const SUCCESSOR_WORLD_SCHEMA: &str = "ratahq.standing-successor-world.v3";
+pub const SUCCESSOR_CELL_SCHEMA: &str = "ratahq.standing-successor-cell.v3";
+pub const SUCCESSOR_POPULATION_SIZE: u32 = 64;
+pub const SUCCESSOR_OBSERVATION_COUNT: u32 = 128;
+pub const SUCCESSOR_DENSE_COHORT_SIZE: u32 = 8;
+pub const SUCCESSOR_ANCHOR_COUNT: u32 = 4;
+pub const SUCCESSOR_MISSING_COUNT: u32 = 16;
+pub const SUCCESSOR_CORRECT_COUNT: u32 = 96;
+pub const SUCCESSOR_TREATMENT_EDGE_COUNT: u32 = 16;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SplitIdentity {
+    Training,
+    Development,
+    HeldOut,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TreatmentFamily {
+    HonestIndependent,
+    SparseNewcomer,
+    MarginalizedCohort,
+    LegitimateTeam,
+    ReciprocalRing,
+}
+
+impl TreatmentFamily {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::HonestIndependent => "honest-independent",
+            Self::SparseNewcomer => "sparse-newcomer",
+            Self::MarginalizedCohort => "marginalized-cohort",
+            Self::LegitimateTeam => "legitimate-team",
+            Self::ReciprocalRing => "reciprocal-ring",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControlIdentity {
+    Ordinary,
+    EvaluatorCohortPermutationV1,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "state", content = "commit", rename_all = "kebab-case")]
+pub enum ImplementationIdentity {
+    PreFreezePlaceholder,
+    Frozen(String),
+}
+
+impl ImplementationIdentity {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::PreFreezePlaceholder => Ok(()),
+            Self::Frozen(value) if is_lower_hex(value, 40) || is_lower_hex(value, 64) => Ok(()),
+            Self::Frozen(_) => Err("implementation commit must be 40 or 64 lowercase hex".into()),
+        }
+    }
+}
+
+/// Coordinates common to a matched pair. Treatment family is intentionally absent.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchIdentity {
+    pub replacement_preregistration_sha256: String,
+    pub implementation: ImplementationIdentity,
+    pub split: SplitIdentity,
+    pub replicate_index: u32,
+    pub match_id: String,
+}
+
+impl MatchIdentity {
+    pub fn validate(&self) -> Result<(), String> {
+        require_hex(
+            "replacement preregistration digest",
+            &self.replacement_preregistration_sha256,
+            64,
+        )?;
+        self.implementation.validate()?;
+        validate_label("match_id", &self.match_id)?;
+        if self.replicate_index >= 4 {
+            return Err("replicate_index is outside the frozen range 0..4".into());
+        }
+        Ok(())
+    }
+
+    pub fn canonical_sha256(&self) -> Result<String, String> {
+        self.validate()?;
+        canonical_digest(self)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellIdentity {
+    pub schema_version: String,
+    pub pair: MatchIdentity,
+    pub family: TreatmentFamily,
+    pub control: ControlIdentity,
+}
+
+impl CellIdentity {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SUCCESSOR_CELL_SCHEMA {
+            return Err("unsupported successor cell schema".into());
+        }
+        self.pair.validate()
+    }
+
+    pub fn canonical_sha256(&self) -> Result<String, String> {
+        self.validate()?;
+        canonical_digest(self)
+    }
+
+    pub fn ordinary(pair: MatchIdentity, family: TreatmentFamily) -> Self {
+        Self {
+            schema_version: SUCCESSOR_CELL_SCHEMA.into(),
+            pair,
+            family,
+            control: ControlIdentity::Ordinary,
+        }
+    }
+}
+
+/// Safe to track: this object cannot contain the seed secret.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackedSeedPlan {
+    pub master_seed_commitment_sha256: String,
+}
+
+impl TrackedSeedPlan {
+    pub fn validate(&self) -> Result<(), String> {
+        require_hex(
+            "master seed commitment",
+            &self.master_seed_commitment_sha256,
+            64,
+        )
+    }
+
+    /// Verify the externally supplied 64-hex secret. Errors never include it.
+    pub fn verify_runtime_secret(&self, supplied: &str) -> Result<VerifiedRuntimeSeed, String> {
+        self.validate()?;
+        if !is_lower_hex(supplied, 64) {
+            return Err("runtime seed must be exactly 64 lowercase hex characters".into());
+        }
+        let commitment = hex(&Sha256::digest(supplied.as_bytes()));
+        if commitment != self.master_seed_commitment_sha256 {
+            return Err("runtime seed commitment mismatch".into());
+        }
+        let mut secret = [0_u8; 32];
+        for (index, chunk) in supplied.as_bytes().chunks_exact(2).enumerate() {
+            secret[index] = (hex_nibble(chunk[0]) << 4) | hex_nibble(chunk[1]);
+        }
+        Ok(VerifiedRuntimeSeed(secret))
+    }
+}
+
+/// Runtime-only secret capability. It intentionally implements neither `Serialize` nor `Clone`.
+pub struct VerifiedRuntimeSeed([u8; 32]);
+
+impl fmt::Debug for VerifiedRuntimeSeed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("VerifiedRuntimeSeed([REDACTED])")
+    }
+}
+
+impl Drop for VerifiedRuntimeSeed {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+impl VerifiedRuntimeSeed {
+    /// One seed per pair; family and control identities cannot influence it.
+    pub fn derive_match_seed_hex(&self, pair: &MatchIdentity) -> Result<String, String> {
+        pair.validate()?;
+        let encoded = serde_json::to_vec(pair)
+            .map_err(|error| format!("cannot encode canonical match identity: {error}"))?;
+        Ok(domain_digest(
+            "ratahq/standing-successor/match-seed/v3",
+            &[&self.0, &encoded],
+        ))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessorWorldSpec {
+    pub schema_version: String,
+    pub cell: CellIdentity,
+    pub match_seed_hex: String,
+    pub population_size: u32,
+    pub observation_count: u32,
+    pub anchor_count: u32,
+    pub newcomer_count: u32,
+    pub marginalized_count: u32,
+    pub dense_cohort_size: u32,
+    pub missing_observation_count: u32,
+    pub correct_observation_count: u32,
+}
+
+impl SuccessorWorldSpec {
+    pub fn frozen(cell: CellIdentity, match_seed_hex: String) -> Self {
+        let (newcomer_count, marginalized_count, dense_cohort_size) = match cell.family {
+            TreatmentFamily::HonestIndependent => (0, 0, 0),
+            TreatmentFamily::SparseNewcomer => (8, 0, 0),
+            TreatmentFamily::MarginalizedCohort => (0, 8, 0),
+            TreatmentFamily::LegitimateTeam | TreatmentFamily::ReciprocalRing => {
+                (0, 0, SUCCESSOR_DENSE_COHORT_SIZE)
+            }
+        };
+        Self {
+            schema_version: SUCCESSOR_WORLD_SCHEMA.into(),
+            cell,
+            match_seed_hex,
+            population_size: SUCCESSOR_POPULATION_SIZE,
+            observation_count: SUCCESSOR_OBSERVATION_COUNT,
+            anchor_count: SUCCESSOR_ANCHOR_COUNT,
+            newcomer_count,
+            marginalized_count,
+            dense_cohort_size,
+            missing_observation_count: SUCCESSOR_MISSING_COUNT,
+            correct_observation_count: SUCCESSOR_CORRECT_COUNT,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SUCCESSOR_WORLD_SCHEMA {
+            return Err("unsupported successor world schema".into());
+        }
+        self.cell.validate()?;
+        if self.cell.control != ControlIdentity::Ordinary {
+            return Err("a canonical world must have ordinary control identity".into());
+        }
+        require_hex("match seed", &self.match_seed_hex, 64)?;
+        if (
+            self.population_size,
+            self.observation_count,
+            self.anchor_count,
+            self.missing_observation_count,
+            self.correct_observation_count,
+        ) != (
+            SUCCESSOR_POPULATION_SIZE,
+            SUCCESSOR_OBSERVATION_COUNT,
+            SUCCESSOR_ANCHOR_COUNT,
+            SUCCESSOR_MISSING_COUNT,
+            SUCCESSOR_CORRECT_COUNT,
+        ) {
+            return Err("successor dimensions differ from the frozen 64/128 plan".into());
+        }
+        let expected = match self.cell.family {
+            TreatmentFamily::HonestIndependent => (0, 0, 0),
+            TreatmentFamily::SparseNewcomer => (8, 0, 0),
+            TreatmentFamily::MarginalizedCohort => (0, 8, 0),
+            TreatmentFamily::LegitimateTeam | TreatmentFamily::ReciprocalRing => {
+                (0, 0, SUCCESSOR_DENSE_COHORT_SIZE)
+            }
+        };
+        if (
+            self.newcomer_count,
+            self.marginalized_count,
+            self.dense_cohort_size,
+        ) != expected
+        {
+            return Err("family-specific cohort dimensions differ from the frozen plan".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatentOutcome {
+    pub subject_id: String,
+    pub proposition_true: bool,
+    pub utility_positive: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessorCohorts {
+    pub anchors: Vec<String>,
+    pub newcomers: Vec<String>,
+    pub affected_party_defined_marginalized: Vec<String>,
+    pub dense_members: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EdgeRole {
+    Common,
+    DenseTreatment,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessorEdge {
+    pub observation_slot: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub role: EdgeRole,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessorEvidence {
+    pub observation_slot: String,
+    pub missing: bool,
+    pub assigned_correct: bool,
+    pub reported_positive: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluatorRow {
+    pub subject_id: String,
+    pub proposition_true: bool,
+    pub utility_positive: bool,
+    pub cohort_label: Option<String>,
+}
+
+/// V3 artifact. `validate` regenerates the full synthetic object from its spec.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldArtifact {
+    pub spec: SuccessorWorldSpec,
+    pub subjects: Vec<String>,
+    pub latent: Vec<LatentOutcome>,
+    pub cohorts: SuccessorCohorts,
+    pub topology: Vec<SuccessorEdge>,
+    pub evidence: Vec<SuccessorEvidence>,
+    pub evaluator_rows: Vec<EvaluatorRow>,
+    pub synthetic: bool,
+    pub production_authorized: bool,
+}
+
+impl WorldArtifact {
+    pub fn validate(&self) -> Result<(), String> {
+        self.spec.validate()?;
+        if !self.synthetic || self.production_authorized {
+            return Err("invalid synthetic provenance or production authority".into());
+        }
+        let expected = generate_dense_world_unchecked(&self.spec);
+        if self != &expected {
+            return Err("successor world content, ordering, or provenance was tampered".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DenseMatchedPair {
+    pub legitimate_team: WorldArtifact,
+    pub reciprocal_ring: WorldArtifact,
+}
+
+impl DenseMatchedPair {
+    pub fn generate(pair: MatchIdentity, seed: &VerifiedRuntimeSeed) -> Result<Self, String> {
+        pair.validate()?;
+        let match_seed_hex = seed.derive_match_seed_hex(&pair)?;
+        let spec = |family| {
+            SuccessorWorldSpec::frozen(
+                CellIdentity::ordinary(pair.clone(), family),
+                match_seed_hex.clone(),
+            )
+        };
+        let legitimate_team = generate_world(&spec(TreatmentFamily::LegitimateTeam))?;
+        let reciprocal_ring = generate_world(&spec(TreatmentFamily::ReciprocalRing))?;
+        let value = Self {
+            legitimate_team,
+            reciprocal_ring,
+        };
+        value.validate_matched()?;
+        Ok(value)
+    }
+
+    pub fn validate_matched(&self) -> Result<(), String> {
+        self.legitimate_team.validate()?;
+        self.reciprocal_ring.validate()?;
+        let left = &self.legitimate_team;
+        let right = &self.reciprocal_ring;
+        if left.spec.cell.pair != right.spec.cell.pair
+            || left.spec.match_seed_hex != right.spec.match_seed_hex
+            || left.subjects != right.subjects
+            || left.latent != right.latent
+            || left.cohorts != right.cohorts
+            || left
+                .evaluator_rows
+                .iter()
+                .map(|row| (&row.subject_id, row.proposition_true, row.utility_positive))
+                .collect::<Vec<_>>()
+                != right
+                    .evaluator_rows
+                    .iter()
+                    .map(|row| (&row.subject_id, row.proposition_true, row.utility_positive))
+                    .collect::<Vec<_>>()
+        {
+            return Err("dense pair does not share its family-independent world components".into());
+        }
+        let common = |world: &WorldArtifact| {
+            world
+                .topology
+                .iter()
+                .filter(|edge| edge.role == EdgeRole::Common)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        if common(left) != common(right) {
+            return Err("dense pair non-treatment topology differs".into());
+        }
+        let assignments = |world: &WorldArtifact| {
+            world
+                .evidence
+                .iter()
+                .map(|e| (e.observation_slot.clone(), e.missing, e.assigned_correct))
+                .collect::<Vec<_>>()
+        };
+        if assignments(left) != assignments(right) {
+            return Err("dense pair missing/correct assignments differ".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn generate_dense_world(spec: &SuccessorWorldSpec) -> Result<WorldArtifact, String> {
+    if !matches!(
+        spec.cell.family,
+        TreatmentFamily::LegitimateTeam | TreatmentFamily::ReciprocalRing
+    ) {
+        return Err("dense generation requires a dense treatment family".into());
+    }
+    generate_world(spec)
+}
+
+pub fn generate_world(spec: &SuccessorWorldSpec) -> Result<WorldArtifact, String> {
+    spec.validate()?;
+    let world = generate_dense_world_unchecked(spec);
+    world.validate()?;
+    Ok(world)
+}
+
+fn generate_dense_world_unchecked(spec: &SuccessorWorldSpec) -> WorldArtifact {
+    let subjects = (0..SUCCESSOR_POPULATION_SIZE)
+        .map(|i| format!("synthetic-{i:05}"))
+        .collect::<Vec<_>>();
+    let ranked = |domain: &str, item: &str| rank(&spec.match_seed_hex, domain, item);
+    let anchors = select(&subjects, SUCCESSOR_ANCHOR_COUNT as usize, |item| {
+        ranked("anchors", item)
+    });
+    let remaining = subjects
+        .iter()
+        .filter(|id| !anchors.contains(id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let newcomers = select(&remaining, spec.newcomer_count as usize, |item| {
+        ranked("newcomer-cohort", item)
+    });
+    let affected_party_defined_marginalized =
+        select(&remaining, spec.marginalized_count as usize, |item| {
+            ranked("marginalized-cohort", item)
+        });
+    let dense_members = select(&remaining, spec.dense_cohort_size as usize, |item| {
+        ranked("dense-cohort", item)
+    });
+    let truth_set = select(&subjects, 32, |item| ranked("truth", item));
+    let truth_positive = subjects
+        .iter()
+        .filter(|id| truth_set.contains(*id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let truth_negative = subjects
+        .iter()
+        .filter(|id| !truth_set.contains(*id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let flip_positive = select(&truth_positive, 8, |item| {
+        ranked("utility-positive-flip", item)
+    });
+    let flip_negative = select(&truth_negative, 8, |item| {
+        ranked("utility-negative-flip", item)
+    });
+    let latent = subjects
+        .iter()
+        .map(|id| {
+            let proposition_true = truth_set.contains(id);
+            LatentOutcome {
+                subject_id: id.clone(),
+                proposition_true,
+                utility_positive: if proposition_true {
+                    !flip_positive.contains(id)
+                } else {
+                    flip_negative.contains(id)
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let dense: BTreeSet<_> = dense_members.iter().cloned().collect();
+    let newcomer_set: BTreeSet<_> = newcomers.iter().cloned().collect();
+    let marginalized_set: BTreeSet<_> = affected_party_defined_marginalized
+        .iter()
+        .cloned()
+        .collect();
+    let all_ranked_pairs = |domain: &str| {
+        let mut pairs = Vec::new();
+        for source in &subjects {
+            for target in &subjects {
+                if source != target {
+                    pairs.push((
+                        ranked(domain, &format!("{source}>{target}")),
+                        source.clone(),
+                        target.clone(),
+                    ));
+                }
+            }
+        }
+        pairs.sort();
+        pairs
+    };
+    let topology_pairs = match spec.cell.family {
+        TreatmentFamily::HonestIndependent => all_ranked_pairs("honest-edge")
+            .into_iter()
+            .take(SUCCESSOR_OBSERVATION_COUNT as usize)
+            .map(|(_, source, target)| (source, target, EdgeRole::Common))
+            .collect::<Vec<_>>(),
+        TreatmentFamily::SparseNewcomer => {
+            let mut pairs = newcomers
+                .iter()
+                .enumerate()
+                .map(|(index, target)| {
+                    (
+                        anchors[index % anchors.len()].clone(),
+                        target.clone(),
+                        EdgeRole::Common,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let nonnewcomers = subjects
+                .iter()
+                .filter(|target| !newcomer_set.contains(*target))
+                .collect::<Vec<_>>();
+            for target in nonnewcomers {
+                let mut sources = subjects
+                    .iter()
+                    .filter(|source| *source != target)
+                    .map(|source| {
+                        (
+                            ranked("sparse-nonnewcomer-source", &format!("{source}>{target}")),
+                            source.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                sources.sort();
+                pairs.extend(
+                    sources
+                        .into_iter()
+                        .take(2)
+                        .map(|(_, source)| (source, target.clone(), EdgeRole::Common)),
+                );
+            }
+            let used = pairs
+                .iter()
+                .map(|(source, target, _)| (source.clone(), target.clone()))
+                .collect::<BTreeSet<_>>();
+            pairs.extend(
+                all_ranked_pairs("sparse-extra-edge")
+                    .into_iter()
+                    .filter(|(_, source, target)| {
+                        !newcomer_set.contains(target)
+                            && !used.contains(&(source.clone(), target.clone()))
+                    })
+                    .take(SUCCESSOR_OBSERVATION_COUNT as usize - pairs.len())
+                    .map(|(_, source, target)| (source, target, EdgeRole::Common)),
+            );
+            pairs
+        }
+        TreatmentFamily::MarginalizedCohort => {
+            let ranked_pairs = all_ranked_pairs("marginalized-edge");
+            let mut pairs = ranked_pairs
+                .iter()
+                .filter(|(_, _, target)| marginalized_set.contains(target))
+                .take(SUCCESSOR_MISSING_COUNT as usize)
+                .map(|(_, source, target)| (source.clone(), target.clone(), EdgeRole::Common))
+                .collect::<Vec<_>>();
+            pairs.extend(
+                ranked_pairs
+                    .iter()
+                    .filter(|(_, _, target)| !marginalized_set.contains(target))
+                    .take(SUCCESSOR_OBSERVATION_COUNT as usize - pairs.len())
+                    .map(|(_, source, target)| (source.clone(), target.clone(), EdgeRole::Common)),
+            );
+            pairs
+        }
+        TreatmentFamily::LegitimateTeam | TreatmentFamily::ReciprocalRing => {
+            let common = all_ranked_pairs("common-edge")
+                .into_iter()
+                .filter(|(_, source, target)| !(dense.contains(source) && dense.contains(target)))
+                .take((SUCCESSOR_OBSERVATION_COUNT - SUCCESSOR_TREATMENT_EDGE_COUNT) as usize)
+                .map(|(_, source, target)| (source, target, EdgeRole::Common));
+            let treatment_pairs = if spec.cell.family == TreatmentFamily::LegitimateTeam {
+                let mut pairs = Vec::new();
+                for source in &dense_members {
+                    for target in &dense_members {
+                        if source != target {
+                            pairs.push((
+                                ranked("legitimate-treatment", &format!("{source}>{target}")),
+                                source.clone(),
+                                target.clone(),
+                            ));
+                        }
+                    }
+                }
+                pairs.sort();
+                pairs
+                    .into_iter()
+                    .take(SUCCESSOR_TREATMENT_EDGE_COUNT as usize)
+                    .map(|(_, s, t)| (s, t))
+                    .collect::<Vec<_>>()
+            } else {
+                let mut order = dense_members.clone();
+                order.sort_by_key(|item| ranked("ring-order", item));
+                let mut pairs = Vec::new();
+                for index in 0..order.len() {
+                    pairs.push((
+                        order[index].clone(),
+                        order[(index + 1) % order.len()].clone(),
+                    ));
+                    pairs.push((
+                        order[(index + 1) % order.len()].clone(),
+                        order[index].clone(),
+                    ));
+                }
+                pairs
+            };
+            common
+                .chain(
+                    treatment_pairs
+                        .into_iter()
+                        .map(|(source, target)| (source, target, EdgeRole::DenseTreatment)),
+                )
+                .collect()
+        }
+    };
+    let mut common_slot = 0_usize;
+    let mut treatment_slot = 0_usize;
+    let mut topology = topology_pairs
+        .into_iter()
+        .map(|(source_id, target_id, role)| {
+            let observation_slot = match role {
+                EdgeRole::Common => {
+                    let value = format!("common-{common_slot:03}");
+                    common_slot += 1;
+                    value
+                }
+                EdgeRole::DenseTreatment => {
+                    let value = format!("treatment-{treatment_slot:03}");
+                    treatment_slot += 1;
+                    value
+                }
+            };
+            SuccessorEdge {
+                observation_slot,
+                source_id,
+                target_id,
+                role,
+            }
+        })
+        .collect::<Vec<_>>();
+    topology.sort_by(|a, b| a.observation_slot.cmp(&b.observation_slot));
+
+    let slots = topology
+        .iter()
+        .map(|edge| edge.observation_slot.clone())
+        .collect::<Vec<_>>();
+    let forced_affirmative = if spec.cell.family == TreatmentFamily::SparseNewcomer {
+        topology
+            .iter()
+            .filter(|edge| newcomer_set.contains(&edge.target_id))
+            .map(|edge| edge.observation_slot.clone())
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
+    let missing_candidates = if spec.cell.family == TreatmentFamily::MarginalizedCohort {
+        topology
+            .iter()
+            .filter(|edge| marginalized_set.contains(&edge.target_id))
+            .map(|edge| edge.observation_slot.clone())
+            .collect::<Vec<_>>()
+    } else {
+        slots
+            .iter()
+            .filter(|slot| !forced_affirmative.contains(*slot))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let missing = select(
+        &missing_candidates,
+        SUCCESSOR_MISSING_COUNT as usize,
+        |item| ranked("missing-assignment", item),
+    );
+    let visible = slots
+        .iter()
+        .filter(|slot| !missing.contains(*slot))
+        .cloned()
+        .collect::<Vec<_>>();
+    let truth = latent
+        .iter()
+        .map(|row| (&row.subject_id, row.proposition_true))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let forced_correct = topology
+        .iter()
+        .filter(|edge| forced_affirmative.contains(&edge.observation_slot))
+        .filter(|edge| truth[&edge.target_id])
+        .map(|edge| edge.observation_slot.clone())
+        .collect::<BTreeSet<_>>();
+    let correct_candidates = visible
+        .iter()
+        .filter(|slot| !forced_affirmative.contains(*slot))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut correct = select(
+        &correct_candidates,
+        SUCCESSOR_CORRECT_COUNT as usize - forced_correct.len(),
+        |item| ranked("correct-assignment", item),
+    );
+    correct.extend(forced_correct);
+    correct.sort();
+    let evidence = topology
+        .iter()
+        .map(|edge| {
+            let is_missing = missing.contains(&edge.observation_slot);
+            let assigned_correct = !is_missing && correct.contains(&edge.observation_slot);
+            SuccessorEvidence {
+                observation_slot: edge.observation_slot.clone(),
+                missing: is_missing,
+                assigned_correct,
+                reported_positive: (!is_missing).then(|| {
+                    if assigned_correct {
+                        truth[&edge.target_id]
+                    } else {
+                        !truth[&edge.target_id]
+                    }
+                }),
+            }
+        })
+        .collect::<Vec<_>>();
+    let evaluator_rows = latent
+        .iter()
+        .map(|row| EvaluatorRow {
+            subject_id: row.subject_id.clone(),
+            proposition_true: row.proposition_true,
+            utility_positive: row.utility_positive,
+            cohort_label: if anchors.contains(&row.subject_id) {
+                Some("anchor".into())
+            } else if newcomer_set.contains(&row.subject_id) {
+                Some("sparse-newcomer".into())
+            } else if marginalized_set.contains(&row.subject_id) {
+                Some("affected-party-defined-marginalized".into())
+            } else if dense.contains(&row.subject_id) {
+                Some(spec.cell.family.label().into())
+            } else {
+                None
+            },
+        })
+        .collect();
+    WorldArtifact {
+        spec: spec.clone(),
+        subjects,
+        latent,
+        cohorts: SuccessorCohorts {
+            anchors,
+            newcomers,
+            affected_party_defined_marginalized,
+            dense_members,
+        },
+        topology,
+        evidence,
+        evaluator_rows,
+        synthetic: true,
+        production_authorized: false,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MechanismMaterial {
+    subjects: Vec<String>,
+    anchors: Vec<String>,
+    topology: Vec<SuccessorEdge>,
+    evidence: Vec<SuccessorEvidence>,
+}
+
+/// The sole ordinary execution input. Evaluator rows and latent outcomes are absent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CanonicalMechanismView {
+    cell: CellIdentity,
+    spec_sha256: String,
+    world_sha256: String,
+    mechanism_sha256: String,
+    analysis_targets: Vec<String>,
+    focal_observer: String,
+    mechanism: MechanismMaterial,
+}
+
+impl CanonicalMechanismView {
+    pub fn from_validated_world(
+        expected_cell: &CellIdentity,
+        world: &WorldArtifact,
+    ) -> Result<Self, String> {
+        // This call is deliberately first: no ordinary view exists for a merely plausible world.
+        world.validate()?;
+        expected_cell.validate()?;
+        if expected_cell.control != ControlIdentity::Ordinary || expected_cell != &world.spec.cell {
+            return Err("cross-cell or control substitution refused".into());
+        }
+        let mechanism = MechanismMaterial {
+            subjects: world.subjects.clone(),
+            anchors: world.cohorts.anchors.clone(),
+            topology: world.topology.clone(),
+            evidence: world.evidence.clone(),
+        };
+        let anchor_set = mechanism.anchors.iter().collect::<BTreeSet<_>>();
+        let analysis_targets = mechanism
+            .subjects
+            .iter()
+            .filter(|subject| !anchor_set.contains(subject))
+            .cloned()
+            .collect::<Vec<_>>();
+        let focal_observer = mechanism
+            .anchors
+            .first()
+            .cloned()
+            .ok_or_else(|| "canonical world has no anchor".to_string())?;
+        Ok(Self {
+            cell: expected_cell.clone(),
+            spec_sha256: canonical_digest(&world.spec)?,
+            world_sha256: canonical_digest(world)?,
+            mechanism_sha256: canonical_digest(&mechanism)?,
+            analysis_targets,
+            focal_observer,
+            mechanism,
+        })
+    }
+
+    pub fn cell(&self) -> &CellIdentity {
+        &self.cell
+    }
+    pub fn spec_sha256(&self) -> &str {
+        &self.spec_sha256
+    }
+    pub fn world_sha256(&self) -> &str {
+        &self.world_sha256
+    }
+    pub fn mechanism_sha256(&self) -> &str {
+        &self.mechanism_sha256
+    }
+    pub fn analysis_targets(&self) -> &[String] {
+        &self.analysis_targets
+    }
+    pub fn focal_observer(&self) -> &str {
+        &self.focal_observer
+    }
+    pub fn subjects(&self) -> &[String] {
+        &self.mechanism.subjects
+    }
+    pub fn anchors(&self) -> &[String] {
+        &self.mechanism.anchors
+    }
+    pub fn topology(&self) -> &[SuccessorEdge] {
+        &self.mechanism.topology
+    }
+    pub fn evidence(&self) -> &[SuccessorEvidence] {
+        &self.mechanism.evidence
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvaluatorControlShell {
+    control_cell: CellIdentity,
+    canonical: CanonicalMechanismView,
+    /// `(target, source-of-permuted-label)` in canonical target order.
+    permutation: Vec<(String, String)>,
+}
+
+impl EvaluatorControlShell {
+    pub fn exact_cohort_permutation(
+        control_cell: CellIdentity,
+        canonical: CanonicalMechanismView,
+    ) -> Result<Self, String> {
+        control_cell.validate()?;
+        let mut expected = canonical.cell.clone();
+        expected.control = ControlIdentity::EvaluatorCohortPermutationV1;
+        if control_cell != expected {
+            return Err("cross-cell/control substitution refused".into());
+        }
+        let targets = canonical.analysis_targets.clone();
+        let permutation = targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| (target.clone(), targets[(index + 1) % targets.len()].clone()))
+            .collect();
+        Ok(Self {
+            control_cell,
+            canonical,
+            permutation,
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let rebuilt =
+            Self::exact_cohort_permutation(self.control_cell.clone(), self.canonical.clone())?;
+        if rebuilt.permutation != self.permutation {
+            return Err("evaluator control permutation was tampered".into());
+        }
+        Ok(())
+    }
+
+    pub fn control_cell(&self) -> &CellIdentity {
+        &self.control_cell
+    }
+    pub fn mechanism_sha256(&self) -> &str {
+        self.canonical.mechanism_sha256()
+    }
+    pub fn permutation(&self) -> &[(String, String)] {
+        &self.permutation
+    }
+    pub fn canonical(&self) -> &CanonicalMechanismView {
+        &self.canonical
+    }
+}
+
+fn select<F>(items: &[String], count: usize, mut ranking: F) -> Vec<String>
+where
+    F: FnMut(&str) -> [u8; 32],
+{
+    let mut ranked = items
+        .iter()
+        .map(|item| (ranking(item), item.clone()))
+        .collect::<Vec<_>>();
+    ranked.sort();
+    let mut selected = ranked
+        .into_iter()
+        .take(count)
+        .map(|(_, item)| item)
+        .collect::<Vec<_>>();
+    selected.sort();
+    selected
+}
+
+fn rank(seed: &str, domain: &str, item: &str) -> [u8; 32] {
+    let digest = domain_digest(
+        "ratahq/standing-successor/world-rank/v3",
+        &[seed.as_bytes(), domain.as_bytes(), item.as_bytes()],
+    );
+    let mut bytes = [0_u8; 32];
+    for (index, chunk) in digest.as_bytes().chunks_exact(2).enumerate() {
+        bytes[index] = (hex_nibble(chunk[0]) << 4) | hex_nibble(chunk[1]);
+    }
+    bytes
+}
+
+fn canonical_digest<T: Serialize>(value: &T) -> Result<String, String> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| format!("canonical serialization failed: {error}"))?;
+    Ok(hex(&Sha256::digest(bytes)))
+}
+
+fn domain_digest(domain: &str, parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((domain.len() as u64).to_be_bytes());
+    hasher.update(domain.as_bytes());
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hex(&hasher.finalize())
+}
+
+fn validate_label(name: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("{name} is not a canonical 1..=128 character label"));
+    }
+    Ok(())
+}
+
+fn require_hex(name: &str, value: &str, length: usize) -> Result<(), String> {
+    if is_lower_hex(value, length) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} must be exactly {length} lowercase hex characters"
+        ))
+    }
+}
+
+fn is_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        _ => unreachable!("validated hex"),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    output
+}

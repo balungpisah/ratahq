@@ -1,0 +1,16 @@
+# Standing successor replacement analysis/metric gates
+
+- [x] A1: One typed ordered analysis population and focal-observer rule are canonical and mutation-tested.
+  EVIDENCE: `successor_analysis::canonical_population` validates exact non-anchor truth/cohort domains, emits one lexicographically ordered unit per target and freezes the lexicographically first anchor as focal. `population_is_one_sorted_unit_per_nonanchor_and_uses_first_anchor` and the extra-anchor truth-map mutation pass in the focused suite.
+
+- [x] A2: Four-bin Beta(1,1) calibration is exact, training-only, deterministic and defined for empty bins.
+  EVIDENCE: `CalibrationBin::for_score`, `fit_training_calibration` and immutable `CalibrationSet` use exact `Rational` boundaries and `(positives+1)/(count+2)`. Hand calculations at `0`, `1/4`, `1/2`, `3/4`, `1` produce `[1/3,2/3,1/3,1/2]`; an all-empty NoPropagation table produces four exact `1/2` values. Development-fit, training-application and missing-table mutations are refused.
+
+- [x] A3: Availability and abstention are uniform; full-population Brier/ECE use exact `1/2` for unavailable outputs and coverage remains separate.
+  EVIDENCE: Stable typed rules enforce never/always/focal-evidence/affirmative-anchor-reachability availability for all nine methods, including exact-zero ZeroStart and the always-abstaining NoPropagation and NoPropagationEvidenceSummary diagnostics. `evidence_summary_remains_abstaining_even_with_focal_evidence` proves focal evidence cannot turn the executable evidence-summary diagnostic into event-prediction coverage while DirectEvidenceOnly/BayesianDirect remain supported. Availability-evidence tampering and unsupported numeric zero are rejected. Hand-calculated asymmetric-abstention tests measure full-population Brier `1/8`, coverage `1/2`, ECE `1/4`; all-unavailable balanced rows measure Brier `1/4`, coverage `0`, ECE `0`.
+
+- [x] A4: All replacement metric formulas have typed estimands, denominators, directions, thresholds and exact error/cohort-control predicates.
+  EVIDENCE: Six analysis-owned metric definitions pin typed estimands, denominator names, directions and thresholds. Exact proposition/utility Brier, coverage, four-bin ECE and closed-boundary (`<=1/4`, `>=3/4`) confident-error predicates are hand-checked. Marginalized/noncohort Brier values `1/8` and `5/8`, coverage `1/2` and `1/2`, and deltas `-1/2` and `0` pass; unequal denominators and cross-cell substitutions fail.
+
+- [x] A5: The metric engine is descriptive-only, rejects missing/invalid/zero-denominator inputs, and cannot authorize candidate advancement or production.
+  EVIDENCE: Empty overall/cohort populations, duplicates, invalid score/support/cohort states and absent tables are explicit errors; zero confident denominator is an explicit typed failure state rather than a fabricated rate. `AnalysisOutcome` has only `DescriptiveOnly` disposition and both authorization accessors are structurally false. Measured verification: direct `rustfmt --edition 2024 --check` passes; focused `cargo clippy --test successor_analysis_contract -- -D warnings` passes; focused test target passes 16/16 using training/development labels only and no successor held-out coordinate.

@@ -8,7 +8,9 @@ pub mod pilot;
 pub mod preregistration;
 pub mod rational;
 pub mod simulator;
+pub mod successor_analysis;
 pub mod successor_preregistration;
+pub mod successor_world;
 
 pub use error::OracleError;
 pub use model::{ArtifactEnvelope, Manifest};

@@ -531,3 +531,30 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: All six integration gates pass. The immutable 195-line report has SHA-256 `eec08c1089037060b8b140e3aecdea6085271a9c95ce771e9bc88f6cf5545bf7` and verdict `Not ready for held-out execution`; its 6 Blockers, 6 Majors, 1 Minor and 4 Notes are dispositioned in order. Ten verifier mutations plus focused and historical aggregates pass. Execution and production remain unauthorized.
+
+## Standing successor replacement design and runner
+
+- [ ] G101: A bounded prior-art/design contract selects one common-estimand and selective-prediction repair without claiming external validity.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-research-semantics.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G102: Analysis units, calibration, abstention, all metric formulas and descriptive-only decision semantics are typed and executable.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-analysis-metrics.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G103: Replacement worlds have exact matched counterfactuals, canonical execution views, concealed-seed commitment interfaces and full lineage.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-world-lineage.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G104: One typed nine-method runner and strict quarantined report execute training/development coordinates only in tests and enforce exact work/resource limits.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-runner-report.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G105: A replacement preregistration binds the complete implementation before secret reveal, all rejected-review findings are re-audited, and held-out execution stays blocked pending independent custody/review.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/node-integration.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending

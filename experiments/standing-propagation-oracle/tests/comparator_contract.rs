@@ -1,9 +1,10 @@
 use ratahq_standing_propagation_oracle::{
     comparators::{
-        COMPARATOR_INPUT_SCHEMA, COMPARATOR_METHOD_VERSION, COMPARATOR_OUTPUT_SCHEMA,
-        COMPARATOR_PUBLICATION_STATE, ComparatorAnchor, ComparatorInput, ComparatorMethod,
-        ComparatorParameters, DirectObservation, MAX_COMPARATOR_NODES, MAX_COMPARATOR_OBSERVATIONS,
-        MAX_PATH_DEPTH, MAX_PPR_ITERATIONS, run, run_all,
+        COMPARATOR_EXECUTION_POLICY_VERSION, COMPARATOR_INPUT_SCHEMA, COMPARATOR_METHOD_VERSION,
+        COMPARATOR_OUTPUT_SCHEMA, COMPARATOR_PUBLICATION_STATE, ComparatorAnchor, ComparatorInput,
+        ComparatorMethod, ComparatorParameters, DirectObservation, MAX_COMPARATOR_NODES,
+        MAX_COMPARATOR_OBSERVATIONS, MAX_PATH_DEPTH, MAX_PATH_EXPANSIONS, MAX_PPR_ITERATIONS, run,
+        run_all,
     },
     rational::Rational,
 };
@@ -361,4 +362,103 @@ fn adversarial_dependencies_missingness_and_paths_are_safe() {
     zero_edge.parameters = ComparatorParameters::bounded_path(1);
     zero_edge.observations = vec![observation("anchor", "target", "zero-quality", 0, 4)];
     assert!(run(&zero_edge).unwrap().abstained);
+}
+
+#[test]
+fn path_expansion_policy_is_public_and_versioned() {
+    assert_eq!(
+        COMPARATOR_EXECUTION_POLICY_VERSION,
+        "standing-comparator-execution-policy-v1"
+    );
+    assert_eq!(MAX_PATH_EXPANSIONS, 65_536);
+}
+
+#[test]
+fn bounded_path_accepts_exact_cap_and_refuses_before_cap_plus_one() {
+    fn parallel_paths(count: usize) -> ComparatorInput {
+        let mut input = base(ComparatorMethod::BoundedDepthPath);
+        input.parameters = ComparatorParameters::bounded_path(1);
+        input.observations = (0..count)
+            .map(|index| {
+                observation(
+                    "anchor",
+                    "target",
+                    &format!("development-exact-dimension-{index:05}"),
+                    1,
+                    0,
+                )
+            })
+            .collect();
+        input
+    }
+
+    let at_cap = run(&parallel_paths(MAX_PATH_EXPANSIONS)).unwrap();
+    assert_eq!(at_cap.orientation, Some(Rational::one()));
+    assert_eq!(
+        at_cap.dependency_trace,
+        vec!["development-exact-dimension-00000"]
+    );
+
+    let over_cap = run(&parallel_paths(MAX_PATH_EXPANSIONS + 1)).unwrap_err();
+    assert!(over_cap.to_string().contains("path expansion count"));
+    assert!(over_cap.to_string().contains("resource cap"));
+
+    let mut guarded_over_cap = base(ComparatorMethod::BoundedDepthPath);
+    guarded_over_cap.parameters = ComparatorParameters::bounded_path(1);
+    guarded_over_cap.observations = (0..=MAX_PATH_EXPANSIONS)
+        .map(|index| {
+            observation(
+                "anchor",
+                "anchor",
+                &format!("cycle-guard-still-counts-{index:05}"),
+                1,
+                0,
+            )
+        })
+        .collect();
+    assert!(
+        run(&guarded_over_cap)
+            .unwrap_err()
+            .to_string()
+            .contains("path expansion count")
+    );
+}
+
+#[test]
+fn bounded_path_counts_combinatorial_branches_deterministically() {
+    let mut input = base(ComparatorMethod::BoundedDepthPath);
+    input.nodes = vec![
+        "observer".into(),
+        "anchor".into(),
+        "left".into(),
+        "right".into(),
+        "left-a".into(),
+        "left-b".into(),
+        "right-a".into(),
+        "right-b".into(),
+        "target".into(),
+    ];
+    input.parameters = ComparatorParameters::bounded_path(3);
+    input.observations = vec![
+        observation("anchor", "left", "01-left", 1, 0),
+        observation("anchor", "right", "02-right", 1, 0),
+        observation("left", "left-a", "03-left-a", 1, 1),
+        observation("left", "left-b", "04-left-b", 1, 1),
+        observation("right", "right-a", "05-right-a", 1, 1),
+        observation("right", "right-b", "06-right-b", 1, 1),
+        observation("left-a", "target", "07-target", 1, 1),
+        observation("left-b", "target", "08-target", 1, 1),
+        observation("right-a", "target", "09-target", 1, 1),
+        observation("right-b", "target", "10-target", 1, 1),
+    ];
+
+    let expected = run(&input).unwrap();
+    assert_eq!(expected.orientation, Some(r(1, 4)));
+    assert_eq!(
+        expected.selected_path_nodes,
+        vec!["anchor", "left", "left-a", "target"]
+    );
+    input.nodes.reverse();
+    input.observations.reverse();
+    assert_eq!(run(&input).unwrap(), expected);
 }
