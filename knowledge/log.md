@@ -1,5 +1,10 @@
 # Knowledge update log
 
+## 2026-08-29
+
+* **Standing successor v6 independent custody design**: An isolated read-only architecture audit of exact target `677e3fa` returns the verdict that the current repository boundary cannot support genuinely independent custody. Reconciliation with RFC 9180 corrects the relayed design: X25519 is not a signature key, HPKE supplies no replay prevention, and releasing plaintext seed to an operator-controlled process cannot prove one execution. The selected boundary adds an independent executor (optionally strengthened by attested confidential computation), countersigned trust anchors and witness split-view detection. `stored_claim_evidence_replays_into_two_live_process_capabilities` confirms V6R-BLK-02 without credential, key, receipt, nonce, signature, world, coordinate, authorization or protected-state access. This is a design input to a future exact-target review, not that review, and approves nothing.
+* **V5 and v6 gate findings recorded**: Historical v5 gates remain visibly refused and its held-out executor is permanently fail-closed at `677e3fa`; repair is additive v6. G115, G116 and G118 remain visibly open because each requires independent organizations, an external execution/custody boundary, a real authorized run or a fresh external reviewer. The v6 integration leaf now carries concrete audit findings in place of `pending`; no `ABANDON` marker hides live work. V6 remains pre-result and unauthorized.
+
 ## 2026-08-28
 
 * **Rejected standing successor cold review**: Three fresh exact-commit audits of `ea527fcf2f92b37ceb5d5f130da2df97138fd276` return `Not ready for held-out execution` with 6 Blockers, 6 Majors, 1 Minor and 4 Notes. The complete 195-line report is preserved at SHA-256 `eec08c1089037060b8b140e3aecdea6085271a9c95ce771e9bc88f6cf5545bf7`; all findings are accepted, execution remains refused, Pilot 1 remains rejected and production remains unauthorized.

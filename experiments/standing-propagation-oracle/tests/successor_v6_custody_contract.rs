@@ -175,6 +175,50 @@ fn campaign_global_claim_is_independent_of_nonce_and_terminal_recovery_is_idempo
 }
 
 #[test]
+fn stored_claim_evidence_replays_into_two_live_process_capabilities() {
+    let mut custodian = ConformanceCustodian::new();
+    let lineage = custodian.lineage();
+    let policy = custodian.policy(lineage.clone());
+    let approval_receipt = custodian.approval(lineage);
+    let first_approval = policy.verify_approval(&approval_receipt).unwrap();
+    let second_approval = policy.verify_approval(&approval_receipt).unwrap();
+    let genesis = custodian.genesis(first_approval.campaign_digest_sha256());
+    let (claim_receipt, claim_checkpoint) = custodian
+        .claim(&first_approval, &"a".repeat(64), 1_000, 1_300)
+        .unwrap();
+
+    let mut first_tracker =
+        CheckpointTracker::bootstrap(&genesis, first_approval.campaign_digest_sha256(), &policy)
+            .unwrap();
+    let mut replay_tracker =
+        CheckpointTracker::bootstrap(&genesis, second_approval.campaign_digest_sha256(), &policy)
+            .unwrap();
+
+    let first = verify_claim(
+        &first_approval,
+        &claim_receipt,
+        &claim_checkpoint,
+        &mut first_tracker,
+        &policy,
+        1_010,
+    )
+    .unwrap();
+    let replay = verify_claim(
+        &second_approval,
+        &claim_receipt,
+        &claim_checkpoint,
+        &mut replay_tracker,
+        &policy,
+        1_010,
+    )
+    .unwrap();
+
+    assert_eq!(first.claim_receipt_sha256(), replay.claim_receipt_sha256());
+    first.ensure_live(1_020).unwrap();
+    replay.ensure_live(1_020).unwrap();
+}
+
+#[test]
 fn burned_is_terminal_and_never_carries_an_envelope() {
     let (mut custodian, policy, approval) = setup();
     let genesis = custodian.genesis(approval.campaign_digest_sha256());
