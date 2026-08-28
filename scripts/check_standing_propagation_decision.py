@@ -83,6 +83,7 @@ RENEWED_REVIEW_FINDINGS = (
 FINAL_REVIEW_COMMIT = "33adfd913478701384a2f7e3e9d29e81c93679de"
 FINAL_REVIEW_SHA256 = "2ca52faa7d72aabfbcbbb4c410947154ebc25b8b98f5edff242ceb1a51004ad1"
 FINAL_REVIEW_VERDICT = "Ready for Stage 11 conceptual completion with four bounded nonblocking evidence notes"
+FINAL_RECONCILIATION_COMMIT = "0d3eec196986faea0d2bae83502830df1bf56e49"
 FINAL_REVIEW_FINDINGS = (
     ("SP-NOTE-01", "The research packet is bounded candidate-generation evidence, not a complete literature review"),
     ("SP-NOTE-02", "The exact computation and fixtures are conceptual oracles, not implementation evidence"),
@@ -660,7 +661,7 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         FINAL_REVIEW_VERDICT: "final ready verdict log",
         "all four are nonblocking only for Stage 11 conceptual completion": "final note boundary log",
         "remain hard downstream gates": "final downstream gates log",
-        "I7 remains open": "driver-owned evidence boundary log",
+        "I7 and G80 are closed by tracked exact review evidence": "tracked final evidence log",
         "not empirical, implementation or production evidence": "evidence boundary log",
     }, errors)
 
@@ -783,17 +784,20 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "zero unresolved Blockers and zero unresolved Majors": "final zero-unresolved binding",
         "All four are nonblocking only for Stage 11 conceptual completion and remain downstream gates": "bounded conceptual-completion boundary",
         "not implementation, integration, empirical usefulness, calibrated attack resistance, production monitoring, fairness, privacy, remedy effectiveness, person-facing propagation or deployment": "final downstream evidence boundary",
-        "I7 remains open until the driver supplies a tracked evidence JSON file naming the final full reconciliation commit": "driver-owned I7 boundary",
+        "I7 and G80 close only after tracked evidence names the final full reconciliation commit": "tracked I7/G80 boundary",
+        "That verification is now tracked and passing": "final verification disposition",
         "direct evidence/no propagation remains the only authorized production-target disposition": "final production boundary",
     }, errors)
     reconciliation_commit = re.findall(
-        r"(?m)^Reconciliation commit: `(PENDING_DRIVER_RECONCILIATION_COMMIT|[0-9a-f]{40})`$",
+        r"(?m)^Reconciliation commit: `([0-9a-f]{40})`$",
         final_reconciliation,
     )
     if len(reconciliation_commit) != 1:
         errors.append(
-            "final reconciliation must contain exactly one driver-patchable full reconciliation commit field"
+            "final reconciliation must contain exactly one full reconciliation commit field"
         )
+    elif reconciliation_commit[0] != FINAL_RECONCILIATION_COMMIT:
+        errors.append("final reconciliation commit does not match the tracked evidence anchor")
     final_reconciliation_rows = re.findall(
         r"(?m)^\| (SP-NOTE-\d{2}) \| (.+?) \| \*\*(Retained — bounded nonblocking evidence note\.)\*\* \|",
         final_reconciliation,
@@ -887,7 +891,7 @@ def main() -> int:
     print("FIRST COLD REVIEW: 0 Blocker, 3 Major, 3 Minor, 4 Note; 10 dispositions reconciled")
     print("RENEWED COLD REVIEW: 0 Blocker, 2 Major, 1 Minor, 4 Note; 7 dispositions reconciled")
     print("FINAL COLD REVIEW: 0 Blocker, 0 Major, 0 Minor, 4 Note; ready for Stage 11 conceptual completion; 4 dispositions reconciled")
-    print("FINAL REVIEW EVIDENCE: pending driver-owned reconciliation commit and tracked evidence JSON")
+    print("FINAL REVIEW EVIDENCE: verified against tracked report and reconciliation")
     print("IMPLEMENTATION STATUS: not authorized")
     print("EMPIRICAL STATUS: unvalidated")
     print("STANDING PROPAGATION DECISION: complete")

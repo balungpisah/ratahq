@@ -527,7 +527,7 @@ expect_failure "final reconciliation line count weakened" \
   '`unknown lines`'
 expect_failure "final reconciliation commit field removed" \
   "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
-  'Reconciliation commit: `PENDING_DRIVER_RECONCILIATION_COMMIT`' \
+  'Reconciliation commit: `0d3eec196986faea0d2bae83502830df1bf56e49`' \
   'Reconciliation commit: pending'
 expect_failure "final reconciliation research Note removed" \
   "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
@@ -557,10 +557,10 @@ expect_failure "final downstream evidence boundary weakened" \
   "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
   "not implementation, integration, empirical usefulness, calibrated attack resistance, production monitoring, fairness, privacy, remedy effectiveness, person-facing propagation or deployment" \
   "evidence of implementation, validation and deployment"
-expect_failure "final driver-owned I7 boundary removed" \
+expect_failure "final tracked I7/G80 boundary removed" \
   "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
-  "I7 remains open until the driver supplies a tracked evidence JSON file naming the final full reconciliation commit" \
-  "I7 is complete"
+  "I7 and G80 close only after tracked evidence names the final full reconciliation commit" \
+  "I7 and G80 close without tracked evidence"
 expect_failure "final direct/no-propagation boundary weakened" \
   "prior-art/standing-propagation-final-cold-review-reconciliation.md" \
   "direct evidence/no propagation remains the only authorized production-target disposition" \
