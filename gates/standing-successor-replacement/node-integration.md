@@ -15,5 +15,5 @@
 - [x] I5: Focused, mutation, OKF and historical regressions pass from a clean tree.
   EVIDENCE: integrated Rust aggregate passes 76/76 including the exact 20+20 census; focused preregistration 4/4 and runner 3/3 pass; fmt, clippy `-D warnings`, diff hygiene, OKF/index, OKF mutations, rebase mutations, the preserved successor-review verifier and ten destructive mutations all pass.
 
-- [ ] I6: A new exact-commit independent review controls whether seed reveal and one held-out run may proceed.
-  EVIDENCE: pending
+- [x] I6: A new exact-commit independent review controls whether seed reveal and one held-out run may proceed.
+  EVIDENCE: three fresh isolated reviews of exact clean target `ae3bf0ca9a9f2b7a60446cf5d5b486b0a09c5a4d` independently return `Not ready for held-out execution`. Consolidated strongest severity is 6 Blocker, 4 Major, 1 Minor and 4 Note. The v3 fixture expires before reveal, no authorization artifact exists and the seed remains concealed.

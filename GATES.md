@@ -554,7 +554,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: all six runner gates and four resource-hardening gates pass. The exact 20 Training + 20 Development census emits 21,600 rows through one nine-method path, report/cell mutations refuse, path work is capped, and public/test held-out execution refuses.
 
-- [ ] G105: A replacement preregistration binds the complete implementation before secret reveal, all rejected-review findings are re-audited, and held-out execution stays blocked pending independent custody/review.
+- [x] G105: A replacement preregistration binds the complete implementation before secret reveal, all rejected-review findings are re-audited, and held-out execution stays blocked pending independent custody/review.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/node-integration.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: all six integration gates pass. Exact target `ae3bf0c…` received three isolated reviews; all reject execution. The consolidated 6 Blocker, 4 Major, 1 Minor and 4 Note register expires v3 before reveal, preserves the concealed commitment and orders a new additive repair. No held-out or production authority exists.
