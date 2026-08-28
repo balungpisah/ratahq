@@ -10,6 +10,7 @@ pub mod preregistration;
 pub mod rational;
 pub mod replacement_preregistration;
 pub mod replacement_preregistration_v4;
+pub mod replacement_preregistration_v5;
 pub mod simulator;
 pub mod successor_analysis;
 pub mod successor_authority;

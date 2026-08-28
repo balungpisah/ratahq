@@ -651,3 +651,4 @@ Depth: tree 4   Mode: orchestrated brownfield implementation
 ### Status log
 
 - 2026-08-28: Stage 18 opened directly from the unanimous v4 refusal. Work remains pre-result: no real seed access, held-out instantiation, nonce, authorization or result is permitted before a new exact freeze and review.
+- 2026-08-28: Sealed-session core froze at `b19d47b64154f3732d23fba21fd3165e22deda5b`. The additive v5 fixture has bytes SHA-256 `e04a58b8…` and exact held-out cell-set SHA-256 `13fb5c9b…`; authority, seed and execution remain absent. Focused authority/world/adapter/v4/v5 and lint checks pass. The exhaustive development-only report mutation test remains pending after exceeding ten minutes without failure output.

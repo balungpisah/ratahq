@@ -1,0 +1,128 @@
+{
+  "schema_version": "ratahq.standing-successor-replacement-preregistration.v5",
+  "experiment_id": "standing-successor-replacement-v5",
+  "scope": "synthetic-descriptive-falsification-only",
+  "frozen_before_results": true,
+  "result_artifact": null,
+  "implementation_baseline_commit": "b19d47b64154f3732d23fba21fd3165e22deda5b",
+  "predecessor_review": {
+    "reviewed_commit": "41e1694e588b5201e0d8f297f01be4ffdd65eb8e",
+    "evidence_commit": "ab6a41e848aa98e9866a805aa06bb2e079a2a3b0",
+    "evidence_sha256": "b3a6b429ebdb2a422ecee881552572965fdc25e4bcf838e61576d9c919fb3161",
+    "verdict": "rejected",
+    "blockers": 6,
+    "majors": 4,
+    "minors": 0,
+    "notes": 1
+  },
+  "contract_pins": {
+    "world_schema": "ratahq.standing-successor-world.v5",
+    "cell_schema": "ratahq.standing-successor-cell.v5",
+    "runner_schema": "ratahq.standing-successor-runner.v5",
+    "report_schema": "ratahq.standing-successor-report.v5",
+    "runner_implementation": "standing-successor-nine-method-runner-v3",
+    "signed_authorization_schema": "ratahq.standing-successor-signed-authorization.v5",
+    "signature_domain": "ratahq/standing-successor/v5/held-out-authorization",
+    "envelope_schema": "ratahq.standing-successor-held-out-envelope.v5"
+  },
+  "authority": {
+    "ed25519_verification_key_hex": "d259f7c07ec6aa1c622ac986758d91e1c83fe4f93f1fc889e2cef18a19f5c166",
+    "ledger_canonical_path": "~/.local/share/ratahq/standing-successor-v5-ledger",
+    "ledger_namespace_sha256": "0af8e06a0117db5fb670141113b6b4a9cd85f577ac53daeb5f67fad7ca264272",
+    "authority_policy": "ratahq/standing-successor/v5/policy|key=d259f7c07ec6aa1c622ac986758d91e1c83fe4f93f1fc889e2cef18a19f5c166|ledger=0af8e06a0117db5fb670141113b6b4a9cd85f577ac53daeb5f67fad7ca264272|max-window=3600|max-entries=64|max-runs=1|consume-before-seed|signed-review-evidence|descriptive-only|no-production",
+    "authority_policy_sha256": "875dc542d1bf1335443a1bdbca966d075de2ea5c9f160d28dba962acf4157f7d",
+    "max_validity_window_seconds": 3600,
+    "max_ledger_entries": 64,
+    "max_runs": 1,
+    "clock_source": "system-time-only-rechecked-through-finalization",
+    "consumption": "stable-handle-create-new-marker-write-sync-file-sync-parent-before-seed-open",
+    "review_evidence_source": "signed-claims-under-frozen-verification-key",
+    "authorization_artifact": null,
+    "execution_authorized": false
+  },
+  "canonical_cells": {
+    "match_id_rule": "standing-successor-{split}-r{replicate};replicate-in-0..4",
+    "heldout_cell_keys": [
+      "held-out/honest-independent/0",
+      "held-out/honest-independent/1",
+      "held-out/honest-independent/2",
+      "held-out/honest-independent/3",
+      "held-out/sparse-newcomer/0",
+      "held-out/sparse-newcomer/1",
+      "held-out/sparse-newcomer/2",
+      "held-out/sparse-newcomer/3",
+      "held-out/marginalized-cohort/0",
+      "held-out/marginalized-cohort/1",
+      "held-out/marginalized-cohort/2",
+      "held-out/marginalized-cohort/3",
+      "held-out/legitimate-team/0",
+      "held-out/legitimate-team/1",
+      "held-out/legitimate-team/2",
+      "held-out/legitimate-team/3",
+      "held-out/reciprocal-ring/0",
+      "held-out/reciprocal-ring/1",
+      "held-out/reciprocal-ring/2",
+      "held-out/reciprocal-ring/3"
+    ],
+    "heldout_cell_keys_sha256": "47c4ccd274beacaa490dbb875aa310f783117971d22a4f2b225b28ffcbf5b9e9",
+    "heldout_cell_set_derivation": "sha256-canonical-ordered-v5-cell-identities-from-fixture-digest-and-implementation",
+    "training_cells_per_report": 20,
+    "application_cells_per_report": 20,
+    "targets_per_cell": 60,
+    "methods_per_target": 9,
+    "evaluator_control_cell": "held-out/marginalized-cohort/0",
+    "deterministic_repeat_cell": "held-out/marginalized-cohort/0"
+  },
+  "seed": {
+    "commitment_sha256": "faba1ffab24468522c7bbe6175fba4c8b4e4f7bef634344c3a29b25777e8e330",
+    "tracked_secret_material": false,
+    "custody": "external-restricted-file-not-in-repository",
+    "access_rule": "only-inside-consumed-live-session-after-signature-ledger-and-policy-validation",
+    "runtime_provenance": "opaque-nonserializable-auth-digest-seed-commitment-cell-and-match-seed"
+  },
+  "orchestration": {
+    "owning_api": "replacement_preregistration_v5::execute_one_descriptive_heldout",
+    "order": "bounded-auth-load->fixed-policy-ledger-open->signature-check->durable-consume->bounded-seed-open->exact-20-training-plus-20-heldout->exact-recompute->session-validation->no-clobber-envelope-persist",
+    "failure_semantics": "any-post-consumption-failure-burns-nonce-closed",
+    "output_semantics": "one-world-bearing-envelope-authoritative-only-during-owning-live-session",
+    "output_overwrite": false
+  },
+  "analysis": {
+    "calibration": "training-only-fixed-four-bin-beta-1-1",
+    "unsupported_mapping": "exact-one-half-for-full-population-loss-plus-separate-coverage",
+    "dense_differential": "matched-full-60-target-raw-orientation-means-plus-support-difference",
+    "evaluator_control": "absolute-change-in-cohort-labeled-proposition-brier-loss-v1-on-ordinary-vs-permuted-label-joins",
+    "report_validity": "exact-world-bearing-recomputation-under-owning-live-session-only",
+    "decision_semantics": "descriptive-falsification-only-no-threshold-promotion"
+  },
+  "resource_caps": {
+    "authorization_json_bytes": 65536,
+    "preregistration_json_bytes": 524288,
+    "world_json_bytes": 2097152,
+    "execution_json_bytes": 134217728,
+    "report_and_envelope_json_bytes": 134217728,
+    "seed_file_bytes": 65,
+    "rational_encoding_bytes": 130,
+    "rational_integer_digits": 64,
+    "max_cells_per_report": 40,
+    "max_rows_per_cell": 540,
+    "max_rows_per_report": 21600,
+    "max_method_executions_per_cell": 480,
+    "max_path_expansions": 65536
+  },
+  "disposition": {
+    "interpretation": "descriptive-only",
+    "candidate_status": "rejected",
+    "no_propagation_status": "retained",
+    "candidate_advancement_authorized": false,
+    "production_authorized": false,
+    "advancement_rule": null
+  },
+  "review": {
+    "exact_target_review_status": "pending",
+    "required_unresolved_blockers": 0,
+    "required_unresolved_majors": 0,
+    "seed_access_before_authorization": false,
+    "authorization_before_approving_review": false
+  }
+}
