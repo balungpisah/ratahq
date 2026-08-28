@@ -1,19 +1,31 @@
 # Standing successor preregistration gates
 
-- [ ] P1: The successor schema pins exact comparator versions/formulas, world families, generator ranges, split commitments and immutable release identities.
-  EVIDENCE: pending
+- [x] P1: The successor schema pins exact comparator versions/formulas, world families, generator ranges, split commitments and immutable release identities.
+  CHECK: `cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test successor_preregistration_contract pins_exact_methods_formulas_worlds_and_cell_accounting`
+  EXPECT: `/test result: ok/`
+  EVIDENCE: 2026-08-28 repaired pass (1 passed). The strict v2 fixture pins comparator input/output schemas, method version, world spec/artifact schemas, candidate-adapter output schema/version, all nine methods in canonical order, exact formulas, PPR `alpha=1/2` and 16 iterations, and bounded-path depth 3. The unchanged rejected candidate pins the actual adapter mapping from sorted synthetic mechanism fields into its pilot-1 Manifest, including evidence admission/exclusion, principals, anchors, paths, exact `restart=1/2`, decay 1, depth 2, budgets/discount and resource caps. Five world families pin counts `64/32/32/8-flips-per-class/4/128/96/16`, yielding exactly 16 truth/utility disagreements while retaining 32 positive utility outcomes. Three splits times five families times four replicates is structurally fixed at 60 base cells, exactly 20 held out; dense partners bind split, replicate, seed, match and every common count.
 
-- [ ] P2: Utility, calibration, abstention/coverage, cohort harm, attack gain, privacy-probe and deterministic-divergence measures have exact units and directions.
-  EVIDENCE: pending
+- [x] P2: Utility, calibration, abstention/coverage, cohort harm, attack gain, privacy-probe and deterministic-divergence measures have exact units and directions.
+  CHECK: `cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test successor_preregistration_contract pins_all_metric_definitions_directions_and_thresholds`
+  EXPECT: `/test result: ok/`
+  EVIDENCE: 2026-08-28 repaired pass (1 passed). Ten canonically ordered hard-rejection metrics separately pin exact Brier loss against `proposition_true` and noisy `utility_outcome_positive`, sparse-newcomer coverage gain `>=1/8`, proposition-based four-bin exact ECE and confident-error, affected-party-defined proposition-Brier/coverage deltas, candidate-only matched dense differential `<=1/16`, frozen pilot-1 SP-04 captured-anchor gain `==0`, all-nine-method evaluator-label divergence `==0`, and all-nine-method deterministic divergence `==0`. Every metric now has exact `evaluated_methods` and `reference_methods`: five orientation references for loss/calibration/harm, six nontransitive-or-abstaining references for maximum coverage, candidate-only dense/SP-04 probes, and all methods for structural divergence. Undefined excluded-method metrics are not missing.
 
-- [ ] P3: Thresholds, multiplicity, missing/unknown/NaN behavior, tie-breaking and conjunctive advancement are fixed and fail closed.
-  EVIDENCE: pending
+- [x] P3: Thresholds, multiplicity, missing/unknown/NaN behavior, tie-breaking and conjunctive advancement are fixed and fail closed.
+  CHECK: `cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test successor_preregistration_contract strict_schema_and_any_contract_mutation_are_rejected && cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test successor_preregistration_contract predecessor_rejection_review_and_no_production_are_immutable`
+  EXPECT: two `/test result: ok/` matches
+  EVIDENCE: 2026-08-28 repaired pass (2 tests). Advancement is a familywise conjunction with no averaging/offset or post-result selection: fail, missing, unknown, invalid, zero-denominator and candidate tie all reject; NoPropagation remains the global tie winner. Best means minimum exact Brier/ECE/confident-error or maximum exact coverage over that metric's ordered `reference_methods`; a missing/invalid value among listed evaluated/reference methods rejects, while an unlisted method is undefined rather than falsely missing. All nine methods still execute in every one of 20 held-out base cells, every applicable pair is required, independent review must complete, and production remains unauthorized. Strict parsing/frozen equality rejects mutations to split order/count, utility flips, adapter pins, method eligibility, ground-truth definition, frozen captured source, thresholds and decision boundaries.
 
-- [ ] P4: Training/development/held-out seed namespaces are domain separated and validation cannot reveal or execute held-out outcomes.
-  EVIDENCE: pending
+- [x] P4: Training/development/held-out seed namespaces are domain separated and validation cannot reveal or execute held-out outcomes.
+  CHECK: `cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test successor_preregistration_contract seed_namespaces_are_exact_distinct_and_nonexecuting && cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test successor_preregistration_contract validation_surface_has_no_world_or_result_execution_path`
+  EXPECT: two `/test result: ok/` matches
+  EVIDENCE: 2026-08-28 repaired pass (2 tests). Ordered namespaces are now literally `training`, `development`, `held-out`; training is explicitly `structural-smoke-only-no-tuning`, and development also forbids tuning. The exact derivation is `sha256(master-seed-hex || 0x00 || split-label || 0x00 || family-id || 0x00 || replicate-index)` using canonical unsigned-decimal indices; split, family and replicate mutations produce distinct digests and out-of-plan coordinates reject. The 60 base cells are separate from evaluator-label permutations and deterministic repeats (derived controls) and from the one exact frozen pilot-1 SP-04 attacked/control auxiliary replay. Source quarantine verifies the validator/binary contain no world-construction or comparator/candidate evaluation symbol and import no result artifact type; they only parse, validate, hash and emit preregistration identity.
 
 - [ ] P5: The frozen fixture validates canonically and its Git commit/digest are recorded before any held-out successor report exists.
-  EVIDENCE: pending
+  CHECK: `cargo run --quiet --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --bin standing-successor-preregister` and the same command with `-- experiments/standing-propagation-oracle/fixtures/falsification-pilot-v2.preregistration.json`; `shasum -a 256 experiments/standing-propagation-oracle/fixtures/falsification-pilot-v2.preregistration.json`
+  EXPECT: both validator invocations emit canonical SHA-256 `ae55ae1c60dc3be65a42bc57e65fec80bf3cb95115d88135eb3c9a9decb691ff`; raw bytes hash to `c17fb8b096b85900123d710525da441b8ab359bfb6188bc3d441e2650f8c9f67`
+  EVIDENCE: 2026-08-28 repaired canonical/default and explicit-fixture validation passed with identical canonical digests; raw fixture bytes are pinned in the contract test and `result_artifact` is null. No successor result artifact exists and no held-out outcome was constructed or evaluated. The checkbox remains open solely until the integration driver records the exact pre-result Git commit in a separate closure commit.
 
-- [ ] P6: Pilot 1 remains immutable and rejected; successor metadata cannot supersede, reinterpret or tune its result.
-  EVIDENCE: pending
+- [x] P6: Pilot 1 remains immutable and rejected; successor metadata cannot supersede, reinterpret or tune its result.
+  CHECK: `cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test successor_preregistration_contract predecessor_rejection_review_and_no_production_are_immutable`
+  EXPECT: `/test result: ok/`
+  EVIDENCE: 2026-08-28 pass (1 passed). The successor freezes pilot-1 preregistration commit `1abcf18328d352ade6d94e62a4ed211da25aee0e`, result baseline `827f47525ab8f7cfda03e9c5dd24831c25b1afc3`, disposition `rejected-no-propagation-retained`, and false supersede/reinterpret flags. Candidate release and parameter set remain pilot-1 values with `unchanged-and-rejected` disposition. Pilot-1 raw preregistration/report byte hashes remain `24277cb75c3b2aa92957e896f82fa0c7a2a0ed8d321f4dcdb914fa0af99ae276` and `5d78d00f964392d03adb1b2b1fc7103a82f8af86fb9fbf2a7941bb8efaf00515`.
