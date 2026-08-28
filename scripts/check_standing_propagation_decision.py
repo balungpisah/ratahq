@@ -29,6 +29,8 @@ FILES = {
     "scenarios": "trust/standing-propagation-stress-scenarios.md",
     "review": "references/ratahq-okf-0.2-standing-propagation-cold-review-7b7c1bc.md",
     "reconciliation": "prior-art/standing-propagation-cold-review-reconciliation.md",
+    "renewed_review": "references/ratahq-okf-0.2-standing-propagation-renewed-cold-review-46eaabb.md",
+    "renewed_reconciliation": "prior-art/standing-propagation-renewed-cold-review-reconciliation.md",
     "vocabulary": "vision/vocabulary.md",
     "index": "index.md",
     "log": "log.md",
@@ -64,6 +66,18 @@ REVIEW_FINDINGS = (
     ("SP-NOTE-04", "Direct evidence/no propagation can win and empirical claims remain bounded", "Retained — bounded finding."),
 )
 
+RENEWED_REVIEW_COMMIT = "46eaabbd4ff862b78f527d0d7ee0e85e852b4bc2"
+RENEWED_REVIEW_SHA256 = "a95aa5dcc666fefea0175711b9511ad0a8d14a1ee6ee3e2c07c45d2010f7302c"
+RENEWED_REVIEW_FINDINGS = (
+    ("SP-MAJ-01", "Principal-coordinate collapse invents typed paths that are absent from the sealed graph", "Accepted — repaired."),
+    ("SP-MAJ-02", "Restart mass has contradictory mandatory concentration denominators", "Accepted — repaired."),
+    ("SP-MIN-01", "Four registry rows double-wrap their governed state type", "Accepted — repaired."),
+    ("SP-NOTE-01", "The clipped-restart recurrence remains numerically coherent within its corrected semantic boundary", "Retained — bounded finding."),
+    ("SP-NOTE-02", "Release, rollback, emergency control, and Common-independence remain fail closed", "Retained — bounded finding."),
+    ("SP-NOTE-03", "Monitoring and simulation remain broad, privacy-bounded, and nonaccusatory outside the denominator defect", "Retained — bounded finding."),
+    ("SP-NOTE-04", "Direct evidence and no propagation remain legitimate winners; empirical claims remain bounded", "Retained — bounded finding."),
+)
+
 CONSUMER_LINKS = {
     "trust/markov-propagation-hypothesis.md": "standing-propagation-method-selection.md",
     "trust/network-standing.md": "standing-propagation-method-selection.md",
@@ -93,31 +107,43 @@ RECONCILIATION_LINKS = {
     for relative in CONSUMER_LINKS
 }
 
+RENEWED_RECONCILIATION_LINKS = {
+    relative: (
+        "standing-propagation-renewed-cold-review-reconciliation.md"
+        if relative.startswith("prior-art/")
+        else "../prior-art/standing-propagation-renewed-cold-review-reconciliation.md"
+    )
+    for relative in CONSUMER_LINKS
+}
+
 CONSUMER_REPAIR_PHRASES = {
-    "trust/markov-propagation-hypothesis.md": "canonical principal/control budgeting",
-    "trust/network-standing.md": "direct-experience transition policy",
-    "trust/trust-model.md": "canonical-principal/control transform",
-    "trust/trust-outputs.md": "source/principal/control concentration",
-    "trust/typed-trust-graph.md": "non-tunable pre-`W` transform",
-    "trust/propagation-falsification-protocol.md": "SP-01 through SP-21",
-    "trust/residual-influence-contract.md": "canonical_principal_budget",
+    "trust/markov-propagation-hypothesis.md": "typed semantic state to remain separate from principal/control budgeting",
+    "trust/network-standing.md": "separate anchor-origin/full/depth-positive ledger totals",
+    "trust/trust-model.md": "all 22 families one global governed-state wrapper",
+    "trust/trust-outputs.md": "F_L=A_L+D_L",
+    "trust/typed-trust-graph.md": "RepresentationalEquivalenceCertificate",
+    "trust/propagation-falsification-protocol.md": "SP-01 through SP-22",
+    "trust/residual-influence-contract.md": "successor `ParticipationEpochId`",
     "trust/common-independence-and-design-lineage.md": "External `ModeScope`",
-    "trust/direct-experience-transition.md": "direct_experience_transition_policy_ref",
-    "trust/negative-and-conflicting-signals.md": "recipient transition policy",
-    "ontology/semantic-path-composition.md": "atomic trace hop",
+    "trust/direct-experience-transition.md": "global one-layer governed-state schema",
+    "trust/negative-and-conflicting-signals.md": "anchor-origin posting",
+    "ontology/semantic-path-composition.md": "principal/control equality cannot splice",
     "prior-art/trust-propagation-research.md": "complete accounting of its bounded fetched inventory",
-    "architecture/derivation-view-and-rebuild.md": "External Phase-1 `ModeScope`",
-    "architecture/ledger-graph-and-projection-runtime.md": "Atomic source/principal/control trace postings",
-    "operations/reliability-observability-and-capacity.md": "sealed atomic trace",
-    "operations/deployment-configuration-and-change.md": "External `ModeScope`",
-    "operations/abuse-safety-and-incident-response.md": "Additive trace concentration",
+    "architecture/derivation-view-and-rebuild.md": "representational-equivalence-certificate",
+    "architecture/ledger-graph-and-projection-runtime.md": "F_L=A_L+D_L",
+    "operations/reliability-observability-and-capacity.md": "anchor concentration uses `A_L`",
+    "operations/deployment-configuration-and-change.md": "exactly one global `GovernedState<PayloadFor<Family>>` wrapper",
+    "operations/abuse-safety-and-incident-response.md": "never receives an invented source, principal, controller or dependency",
 }
 
 INDEX_LINKS = tuple(FILES[key] for key in (
     "ledger", "research", "selection", "computation", "parameters", "release",
     "governance", "monitoring", "simulator", "scenarios",
 ))
-REVIEW_INDEX_LINKS = (FILES["review"], FILES["reconciliation"])
+REVIEW_INDEX_LINKS = (
+    FILES["review"], FILES["reconciliation"],
+    FILES["renewed_review"], FILES["renewed_reconciliation"],
+)
 
 
 def normalize(text: str) -> str:
@@ -259,7 +285,21 @@ def check_computation(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "nonnegative reduced rational numbers": "exact arithmetic",
         "non-tunable pre-`W` transform": "principal-accounting transform",
         "influence-key resolution, dependency collapse, dependency-class discount, canonical-budget allocation, and only then `W`/transition construction": "pre-W composition order",
+        "The transform keeps three namespaces disjoint": "state/principal/presentation separation",
+        "RawSemanticStateCoordinate = (semantic_node_class, node_id, node_version, participation_epoch_or_not_applicable, source_person_provenance_epoch_or_not_applicable, lifecycle_epoch, proposition_domain_scope_digest, semantic_authority_digest)": "raw semantic state coordinate",
         "CanonicalInfluencePrincipalKey": "canonical principal key",
+        "own accountable outgoing influence allocation only": "principal budget-only role",
+        "PresentationAlias = (presentation_alias_id, underlying_semantic_coordinate, presentation_scope_digest)": "presentation alias namespace",
+        "It creates no graph node, edge, seed, eligible source, influence principal, incoming coordinate, outgoing row or budget": "presentation non-node boundary",
+        "The default `ComputationalStateCoordinate` is exactly the raw semantic state coordinate": "no default semantic collapse",
+        "The only permitted collapse is an explicit `RepresentationalEquivalenceCertificate`": "certified representation collapse",
+        "In the absence of this exact proof, no collapse occurs": "equivalence fail-closed rule",
+        "merely shared issuer/principal/control": "shared-principal non-equivalence",
+        "Principal equality does not alter source/target coordinates": "principal/state separation",
+        "human(SubjectId, person_invalidation_epoch)": "permanent-human principal key",
+        "Successive `ParticipationEpochId` values and historical source-person epochs never create new influence principals or budgets": "successor-epoch principal invariance",
+        "same permanent `SubjectId` must be joined to the one snapshot-current canonical-person invalidation coordinate": "snapshot-current human equality",
+        "Using a source's historical person epoch as the principal-key epoch is a conflict and makes the snapshot unusable": "historical-epoch split refusal",
         "ControlDisposition": "control disposition",
         "`unknown-or-unavailable(reason_class)`." : "unknown primary grouping refusal",
         "canonical_principal_budget(class)": "single class budget",
@@ -287,6 +327,12 @@ def check_computation(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "each of its `d` ordered source hops receives exactly `m/d`": "fixed equal-hop attribution",
         "This equal-hop additive convention is bookkeeping, not a causal influence claim": "additive/causal separation",
         "Canonical-principal acceptance fixtures": "principal fixture suite",
+        "principal-distinct-object-no-splice": "distinct-object no-splice fixture",
+        "every depth has `x_t=0`": "no-splice exact-zero oracle",
+        "separate `claim1`/`claim2` coordinates and rows": "distinct semantic rows",
+        "principal-successor-participation-epochs": "successor-epoch principal fixture",
+        "all eligible outgoing atomics copy the fixture's one snapshot-current canonical-person invalidation coordinate": "successor-epoch single-principal oracle",
+        "split one `SubjectId`'s human principal or budget by `ParticipationEpochId` or a stale artifact-local person epoch": "successor-epoch destructive rule",
         "principal-alias-membership-fanout-N": "alias/membership invariance fixture",
         "known-and-unresolved-control": "known/unresolved control fixture",
         "semantic equivalence tolerance is zero": "incremental/full rebuild equivalence",
@@ -302,6 +348,12 @@ def check_computation(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         errors.append(f"parameter registry must contain exactly 22 families; missing={missing}, extra={extra}")
     require(parameters, FILES["parameters"], {
         "Every run binds one immutable signed `ParameterSetVersion` containing every applicable value": "complete immutable set",
+        "family_values: ExhaustiveMap<ParameterFamily, GovernedState<PayloadFor<ParameterFamily>>>": "single global governed-state schema",
+        "Each serialized family cell contains exactly one governed-state discriminator": "one wrapper per family",
+        "No selected-payload cell in either table may itself name `GovernedState`": "payload-table wrapper exclusion",
+        "The schema AST rejects `GovernedState` as any `PayloadFor` result": "nested wrapper rejection",
+        "produce `GovernedState<GovernedState<T>>`": "double-wrapper mutation rejection",
+        "for each of all 22 families, one valid `selected(T)` record": "all-family schema fixture",
         "Missing keys, wildcard defaults, environment values, library defaults, operator overrides": "default/override refusal",
         "strictest controls": "strictest residual effect",
         "Any failed check invalidates the whole set": "conjunctive compatibility",
@@ -321,6 +373,14 @@ def check_computation(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "Every other numeric or policy-bearing family is explicitly unset": "no imported calibration",
         "direct-evidence/no-propagation production target": "production invariant",
     }, errors)
+    governed_payload_rows = re.findall(
+        r"(?m)^\| `([a-z_]+)` \| `[^`]*GovernedState[^`]*`;", parameters
+    )
+    if governed_payload_rows:
+        errors.append(
+            "parameter table payload cells must not contain GovernedState; "
+            f"double-wrapped families={governed_payload_rows}"
+        )
 
 
 def check_release_governance(bundle: Path, cards: dict[str, str], errors: list[str]) -> None:
@@ -370,16 +430,27 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
     require(monitoring, FILES["monitoring"], {
         "Sealed additive attribution contract": "sealed attribution contract",
         "computed only by grouping the complete protected additive contribution trace bound to the run": "trace-only metrics",
-        "source_node_id, canonical_influence_principal, common_control_group, application_group, tenant_group, issuer_group, funding_group, appointment_group": "atomic source/control dimensions",
+        "anchor-origin-depth-zero(anchor_group, depth=0, target_or_sink, loss_reason)": "anchor-origin trace variant",
+        "depth-positive-source-hops(anchor_group, depth>0, ordered_source_hops, target_or_sink, loss_reason)": "depth-positive trace variant",
+        "atomic source node, canonical influence principal, primary budget/control dispositions and keys, every required control dimension, dependency identity/class, edge type and semantic path": "atomic source/principal/control dimensions",
+        "has no `SourceHop` and therefore no source-node, canonical-principal, controller, application, tenant, issuer, funding, appointment or dependency attribution": "no invented anchor attribution",
         "known-public(group_id)": "public group state",
         "known-protected(opaque_snapshot_group_ref)": "protected group state",
         "unknown(reason_class)": "unknown group state",
         "not-applicable(reviewed_disposition_id)": "reviewed nonapplicability",
-        "any applicable `unknown` makes that metric `unknown`": "unknown release block",
-        "Dependency collapse preserves postings rather than erasing their atomic source/principal/control tags": "collapse lineage preservation",
-        "At target clipping, every positive incoming tagged posting is scaled by the exact common clip factor": "clip lineage preservation",
-        "C_x(Q) = sum": "exact contribution algebra",
-        "grouping the same postings by source node, principal, controller, application, tenant, issuer, funding or appointment group must reconcile to that identical total": "group-by reconciliation",
+        "any applicable depth-positive `unknown` makes that metric `unknown`": "unknown release block",
+        "Dependency collapse preserves depth-positive postings rather than erasing their atomic source/principal/control tags": "collapse lineage preservation",
+        "every positive incoming tagged posting—whether anchor-origin or depth-positive—is scaled by the exact common clip factor": "clip lineage preservation",
+        "F_L = sum_{r in R_L} mass(r)": "full terminal total",
+        "A_L = sum_{r in R_L, origin(r)=anchor-origin-depth-zero} mass(r)": "anchor-origin total",
+        "D_L = sum_{r in R_L, origin(r)=depth-positive-source-hops} mass(r)": "depth-positive total",
+        "F_L = A_L + D_L": "terminal ledger partition",
+        "The origin classes are disjoint and exhaustive, so every ledger must satisfy the exact identity": "disjoint exhaustive terminal ledgers",
+        "C_x(L)=sum allocated_mass(x)": "exact depth-positive contribution algebra",
+        "must sum exactly to `D_L`": "depth-positive group-by reconciliation",
+        "Anchor grouping uses `A_L`; source/principal/control/dependency and path/edge concentration use `D_L`; full output/sink distribution and conservation use `F_L`": "typed denominator discipline",
+        "does not acquire an anchor-as-source principal or controller": "anchor-only noninvention",
+        "one denominator kind from `full-terminal(F_L)`, `anchor-origin-depth-zero(A_L)`, or `depth-positive-attributed(D_L)`": "declared denominator kinds",
         "additive accounting attribution, not causation": "additive/causal distinction",
         "separately sealed counterfactual perturbation specification": "sealed causal ablation",
         "Output distribution": "distribution monitoring",
@@ -424,8 +495,14 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
         "1, 10, 100 and 1,000": "four budgets",
         "Public-manifest adaptation": "adaptive attack",
         "atomic contribution-trace schema/version": "trace manifest binding",
-        "source node, canonical influence principal": "source/principal trace coverage",
-        "common-control/application/tenant/issuer/funding/appointment": "control trace coverage",
+        "depth-zero restart posting retains anchor group": "anchor-origin trace coverage",
+        "depth-positive posting retains its complete ordered source hops": "source/principal trace coverage",
+        "source node, canonical influence principal, every preregistered lawfully known common-control/application/tenant/issuer/funding/appointment grouping": "complete depth-positive dimensions",
+        "anchor grouping over `A_L` and equal-hop `C_x`, deterministic top-`k` and HHI over `D_L`": "typed simulator denominators",
+        "assign the anchor an undeclared source principal/controller": "no invented simulator anchor principal",
+        "F_L=A_L+D_L": "simulator terminal partition",
+        "origin classes must be disjoint and exhaustive": "simulator origin partition",
+        "one ledger's denominator cannot be reused by another query": "per-ledger denominator isolation",
         "causal sensitivity is obtained solely by the separately sealed complete counterfactual rerun": "causal rerun separation",
         "NoPropagation": "no-propagation comparator",
         "BayesianDirect": "Bayesian comparator",
@@ -442,8 +519,8 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
         "Ties, safer baseline performance, missing evidence, `unknown`, `not-measurable` or an unbounded dimension select no propagation": "no-propagation victory",
     }, errors)
     ids = [int(value) for value in re.findall(r"(?m)^## SP-(\d{2}) —", scenarios)]
-    if ids != list(range(1, 22)):
-        errors.append(f"stress scenarios must be exactly SP-01 through SP-21; found {ids}")
+    if ids != list(range(1, 23)):
+        errors.append(f"stress scenarios must be exactly SP-01 through SP-22; found {ids}")
     required_attacks = (
         "Collusion", "Sybils", "Reciprocal rings", "Captured anchors",
         "Patient infiltration", "Whitewashing", "Strategic edge deletion",
@@ -460,6 +537,15 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
         "Atomic attribution through dependency collapse and clipping": "atomic attribution scenario",
         "the evaluator derives exact `C_x`, deterministic top-`k` share and HHI": "trace-derived scenario measures",
         "makes the mandatory controller concentration result `unknown` and blocks advancement": "unknown control safe state",
+        "Anchor-origin and depth-positive denominator partition": "denominator partition scenario",
+        "F_L=A_L+D_L": "scenario terminal partition",
+        "use `A_L`": "scenario anchor denominator",
+        "use `D_L`": "scenario depth-positive denominator",
+        "Source-node, canonical-principal, dependency and every mandatory control/application/tenant/issuer/funding/appointment `C_x`, top-`k` and HHI group only equal-hop depth-positive attribution and use `D_L`": "SP-22 non-anchor denominator",
+        "never synthesizes a source principal or controller": "scenario anchor noninvention",
+        "substitute `F_L` for `D_L`": "scenario denominator-substitution mutation",
+        "attach the anchor node or any invented principal/controller/dependency to a depth-zero atom": "scenario anchor-invention mutation",
+        "reuse the output-node HHI denominator for the clip-sink query": "scenario per-ledger mutation",
         "Structural scenario presence or a textual check is not behavioral proof": "textual-evidence limitation",
     }, errors)
 
@@ -473,6 +559,12 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         if reconciliation_link not in text:
             errors.append(
                 f"named consumer {relative} lacks first-review reconciliation link {reconciliation_link}"
+            )
+        renewed_reconciliation_link = RENEWED_RECONCILIATION_LINKS[relative]
+        if renewed_reconciliation_link not in text:
+            errors.append(
+                f"named consumer {relative} lacks renewed-review reconciliation link "
+                f"{renewed_reconciliation_link}"
             )
         repair_phrase = CONSUMER_REPAIR_PHRASES[relative]
         if normalize(repair_phrase) not in normalize(text):
@@ -491,7 +583,9 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "Parameter set version", "Derivation run", "Experimental standing method",
         "Standing uncertainty envelope", "Propagation anomaly", "Standing-method governance",
         "Mode scope", "Canonical influence principal", "Canonical budget key",
-        "Computational node key", "Additive contribution trace",
+        "Raw semantic state coordinate", "Computational node key",
+        "Representational equivalence certificate", "Governed parameter state",
+        "Additive contribution trace", "Terminal contribution ledger",
         "Direct-experience transition policy", "Direct-experience transition sink",
         "Production-target disposition",
     ):
@@ -500,8 +594,16 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
     require(vocabulary, FILES["vocabulary"], {
         "not a production method": "experiment boundary",
         "not one of the 22 parameter families": "external mode boundary",
-        "graph node count never creates another principal": "principal identity boundary",
+        "graph node count and successor participation epochs never create another principal": "principal identity boundary",
+        "successor participation epochs never create another principal for one permanent human `SubjectId`": "successor-epoch principal boundary",
         "Unknown primary grouping refuses": "control-group refusal",
+        "defaults exactly to the raw semantic state coordinate": "default typed state coordinate",
+        "without the certificate no collapse occurs": "representation noncollapse boundary",
+        "nested, missing, duplicated or row-specific wrappers are schema-invalid": "single governed-state wrapper",
+        "F_L=A_L+D_L": "terminal ledger partition",
+        "anchor concentration uses `A_L`": "anchor denominator",
+        "uses `D_L`": "depth-positive denominator",
+        "anchor mass never receives an invented source, principal, controller or dependency": "anchor noninvention",
         "not causal responsibility": "additive/causal boundary",
         "Time or interaction count alone cannot establish sufficiency": "transition sufficiency boundary",
         "distinct from evidence that such a surface exists or is serving": "production-target claim boundary",
@@ -517,18 +619,26 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "Standing propagation experimental disposition": "decision log",
         "complete accounting covers the bounded inventory of 31 arXiv-screen records plus six direct": "research accounting log",
         "external non-tunable `ModeScope`": "mode-scope repair log",
-        "canonical principal/control allocation before `W`": "principal repair log",
+        "distinct `RawSemanticStateCoordinate`/`ComputationalStateCoordinate`": "semantic-state separation log",
+        "RepresentationalEquivalenceCertificate": "representation-certificate log",
+        "successor participation epochs": "successor-epoch budget log",
         "recipient-transition policy/sink": "recipient transition repair log",
-        "exactly 22 governed parameter families and only three experimental starting choices": "parameter accounting log",
-        "Monitoring and 21 scenarios": "scenario accounting log",
-        "mandatory source/principal/control concentration derives from sealed atomic trace postings": "trace repair log",
+        "Exactly 22 families each carry one global governed-state wrapper and only three experimental starting choices exist": "parameter accounting log",
+        "Monitoring and 22 scenarios": "scenario accounting log",
+        "every terminal ledger satisfies `F_L=A_L+D_L`": "trace partition log",
+        "anchor HHI uses `A_L`": "anchor denominator log",
+        "uses `D_L`": "depth-positive denominator log",
+        "no anchor principal is invented": "anchor noninvention log",
         "Common and recipient propagation remain disabled": "person-facing boundary log",
         REVIEW_COMMIT: "reviewed commit log",
         REVIEW_SHA256: "review digest log",
         "0 Blockers, 3 Majors, 3 Minors and 4 Notes": "review counts log",
-        "All three Majors and three Minors are accepted and repaired": "repair disposition log",
-        "all four Notes remain explicit ordered regression boundaries": "retained notes log",
-        "renewed exact-commit cold review": "pending renewed review log",
+        RENEWED_REVIEW_COMMIT: "renewed reviewed commit log",
+        RENEWED_REVIEW_SHA256: "renewed review digest log",
+        "0 Blockers, 2 Majors, 1 Minor and 4 Notes": "renewed review counts log",
+        "Both renewed Majors and the renewed Minor are accepted and repaired": "renewed repair disposition log",
+        "all four renewed Notes remain explicit ordered regression boundaries": "renewed retained notes log",
+        "final exact-commit cold review": "pending final review log",
         "not empirical, implementation or production evidence": "evidence boundary log",
     }, errors)
 
@@ -566,7 +676,66 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
     if reconciliation_rows != expected_rows:
         errors.append("first-review reconciliation must preserve all 10 findings in exact order/title/disposition")
 
-    status_texts = [cards[key] for key in FILES if key not in {"review", "reconciliation", "vocabulary", "index", "log"}]
+    renewed_review = cards["renewed_review"]
+    if len(renewed_review.splitlines()) != 245:
+        errors.append(
+            "renewed cold review must remain exactly 245 lines; "
+            f"found {len(renewed_review.splitlines())}"
+        )
+    if hashlib.sha256(renewed_review.encode("utf-8")).hexdigest() != RENEWED_REVIEW_SHA256:
+        errors.append("renewed cold review does not match its immutable SHA-256")
+    require(renewed_review, FILES["renewed_review"], {
+        f"Reviewed commit: `{RENEWED_REVIEW_COMMIT}`": "exact renewed reviewed commit",
+        "Review workspace: `/tmp/ratahq-stage11-cold-review-2pJVMSbs/repo`": "unique renewed review workspace",
+        "Finding counts: **0 Blocker, 2 Major, 1 Minor, 4 Note**.": "exact renewed review counts",
+        "Unresolved Major IDs: SP-MAJ-01, SP-MAJ-02": "renewed unresolved majors",
+        "Final verdict: **Not ready for Stage 11 completion; two load-bearing semantic contradictions remain.**": "renewed rejected verdict",
+    }, errors)
+    renewed_review_headings = re.findall(
+        r"(?m)^#### (SP-(?:MAJ|MIN|NOTE)-\d{2}) — (.+)$", renewed_review
+    )
+    expected_renewed_headings = [
+        (finding_id, title) for finding_id, title, _ in RENEWED_REVIEW_FINDINGS
+    ]
+    if renewed_review_headings != expected_renewed_headings:
+        errors.append("renewed cold review finding headings/order changed")
+
+    renewed_reconciliation = cards["renewed_reconciliation"]
+    require(renewed_reconciliation, FILES["renewed_reconciliation"], {
+        RENEWED_REVIEW_COMMIT: "renewed reviewed commit binding",
+        RENEWED_REVIEW_SHA256: "renewed review digest binding",
+        "verbatim 245-line renewed report": "renewed line-count/verbatim binding",
+        "0 Blocker, 2 Major, 1 Minor, 4 Note": "renewed review count binding",
+        "do not rewrite either report, make either report passing, or close the final-review gate": "rejected renewed-review preservation",
+        "no implementation, empirical validation or production surface is claimed": "renewed conceptual repair boundary",
+        "final exact-commit cold review": "final review requirement",
+        "RawSemanticStateCoordinate": "semantic-state repair",
+        "RepresentationalEquivalenceCertificate": "representation-certificate repair",
+        "x_t=0": "no-splice exact-zero repair",
+        "F_L=A_L+D_L": "terminal denominator repair",
+        "exactly one global `GovernedState<PayloadFor<Family>>` wrapper": "one-wrapper repair",
+        "successor participation epoch remains semantic provenance/invalidation and never creates another permanent human principal budget": "successor-epoch budget repair",
+    }, errors)
+    renewed_reconciliation_rows = re.findall(
+        r"(?m)^\| \*\*(SP-(?:MAJ|MIN|NOTE)-\d{2}) — (.+?)\*\* \| \*\*(Accepted — repaired\.|Retained — bounded finding\.)\*\* \|",
+        renewed_reconciliation,
+    )
+    expected_renewed_rows = [
+        (finding_id, title, disposition)
+        for finding_id, title, disposition in RENEWED_REVIEW_FINDINGS
+    ]
+    if renewed_reconciliation_rows != expected_renewed_rows:
+        errors.append(
+            "renewed-review reconciliation must preserve all 7 findings in exact order/title/disposition"
+        )
+
+    status_texts = [
+        cards[key] for key in FILES
+        if key not in {
+            "review", "reconciliation", "renewed_review", "renewed_reconciliation",
+            "vocabulary", "index", "log",
+        }
+    ]
     status_texts.extend(read(bundle, relative, errors) for relative in CONSUMER_LINKS)
     forbidden_status = re.compile(
         r"(?i)(production continues to serve|production continues to use|"
@@ -635,9 +804,10 @@ def main() -> int:
     print(f"STANDING PROPAGATION EXPERIMENT: {METHOD_ID}")
     print("PRODUCTION TARGET: direct evidence/no propagation; no implemented surface claimed")
     print("STANDING PARAMETER FAMILIES: 22; external ModeScope; experimental starting states: 3")
-    print("STANDING PROPAGATION SCENARIOS: 21")
+    print("STANDING PROPAGATION SCENARIOS: 22")
     print("FIRST COLD REVIEW: 0 Blocker, 3 Major, 3 Minor, 4 Note; 10 dispositions reconciled")
-    print("RENEWED COLD REVIEW: pending")
+    print("RENEWED COLD REVIEW: 0 Blocker, 2 Major, 1 Minor, 4 Note; 7 dispositions reconciled")
+    print("FINAL COLD REVIEW: pending")
     print("IMPLEMENTATION STATUS: not authorized")
     print("EMPIRICAL STATUS: unvalidated")
     print("STANDING PROPAGATION DECISION: complete")

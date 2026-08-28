@@ -41,3 +41,5 @@ The rows remain in exact report order. `Accepted — repaired` means the finding
 ## Renewed-review boundary
 
 The repair is eligible for a new exact-commit cold review only after all 17 named consumers, glossary, index, log, checker, destructive mutations and historical aggregates agree with these dispositions. The new reviewer must see this rejected report and register, examine every repaired Major/Minor and retained Note, and issue a new complete report outside the repository first. Until a renewed report has no unresolved Blocker or Major and every finding is reconciled, Stage 11 semantic review remains open.
+
+That required renewed review was subsequently completed against exact commit `46eaabbd4ff862b78f527d0d7ee0e85e852b4bc2` and is preserved verbatim; it rejected two still-incomplete semantic repairs and one schema defect. The [renewed reconciliation](standing-propagation-renewed-cold-review-reconciliation.md) is authoritative for those follow-up repairs without rewriting this first report or its ordered dispositions. A final new exact-commit cold review remains required before I7 may close.

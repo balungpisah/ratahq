@@ -19,9 +19,10 @@ python3 scripts/check_standing_propagation_decision.py "$bundle" --check all >"$
 grep -Fq 'STANDING PROPAGATION DECISION: complete' "$test_root/decision.out"
 grep -Fq 'PRODUCTION TARGET: direct evidence/no propagation; no implemented surface claimed' "$test_root/decision.out"
 grep -Fq 'STANDING PARAMETER FAMILIES: 22; external ModeScope; experimental starting states: 3' "$test_root/decision.out"
-grep -Fq 'STANDING PROPAGATION SCENARIOS: 21' "$test_root/decision.out"
+grep -Fq 'STANDING PROPAGATION SCENARIOS: 22' "$test_root/decision.out"
 grep -Fq 'FIRST COLD REVIEW: 0 Blocker, 3 Major, 3 Minor, 4 Note; 10 dispositions reconciled' "$test_root/decision.out"
-grep -Fq 'RENEWED COLD REVIEW: pending' "$test_root/decision.out"
+grep -Fq 'RENEWED COLD REVIEW: 0 Blocker, 2 Major, 1 Minor, 4 Note; 7 dispositions reconciled' "$test_root/decision.out"
+grep -Fq 'FINAL COLD REVIEW: pending' "$test_root/decision.out"
 grep -Fq 'IMPLEMENTATION STATUS: not authorized' "$test_root/decision.out"
 grep -Fq 'EMPIRICAL STATUS: unvalidated' "$test_root/decision.out"
 
