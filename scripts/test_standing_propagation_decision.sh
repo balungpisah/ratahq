@@ -17,7 +17,11 @@ python3 -m json.tool standing-propagation-review-evidence.schema.json >/dev/null
 
 python3 scripts/check_standing_propagation_decision.py "$bundle" --check all >"$test_root/decision.out"
 grep -Fq 'STANDING PROPAGATION DECISION: complete' "$test_root/decision.out"
-grep -Fq 'PRODUCTION PROPAGATION: disabled; direct evidence/no propagation' "$test_root/decision.out"
+grep -Fq 'PRODUCTION TARGET: direct evidence/no propagation; no implemented surface claimed' "$test_root/decision.out"
+grep -Fq 'STANDING PARAMETER FAMILIES: 22; external ModeScope; experimental starting states: 3' "$test_root/decision.out"
+grep -Fq 'STANDING PROPAGATION SCENARIOS: 21' "$test_root/decision.out"
+grep -Fq 'FIRST COLD REVIEW: 0 Blocker, 3 Major, 3 Minor, 4 Note; 10 dispositions reconciled' "$test_root/decision.out"
+grep -Fq 'RENEWED COLD REVIEW: pending' "$test_root/decision.out"
 grep -Fq 'IMPLEMENTATION STATUS: not authorized' "$test_root/decision.out"
 grep -Fq 'EMPIRICAL STATUS: unvalidated' "$test_root/decision.out"
 
@@ -35,6 +39,16 @@ node "$gate_check" --status \
   gates/standing-propagation/leaf-release-governance.md \
   gates/standing-propagation/leaf-monitoring-simulation.md >"$test_root/leaves.out"
 grep -Fq 'ALL MET (' "$test_root/leaves.out"
+
+# The integration node is intentionally usable before the renewed cold review:
+# I1-I6 must be evidenced, while driver-owned I7 must remain the sole open gate.
+if node "$gate_check" --status \
+  gates/standing-propagation/node-integration-review.md >"$test_root/integration-node.out"; then
+  echo "standing-propagation integration node unexpectedly fully closed before renewed review" >&2
+  exit 1
+fi
+grep -Fq 'UNMET I7 (unchecked)' "$test_root/integration-node.out"
+grep -Fq 'UNMET: 1 (met: 6)' "$test_root/integration-node.out"
 
 python3 scripts/okf_lint.py "$bundle" --check-index-coverage >"$test_root/lint.out"
 grep -Fq 'OKF 0.2 VALID' "$test_root/lint.out"

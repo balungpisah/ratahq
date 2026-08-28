@@ -45,6 +45,7 @@ RETENTION_EXIT = "passport/retention-erasure-and-exit.md"
 LIVING_PASSPORT = "passport/living-passport.md"
 DERIVATION = "architecture/derivation-view-and-rebuild.md"
 PROJECTION = "architecture/projection-and-selective-disclosure.md"
+STANDING_COMPUTATION = "trust/standing-propagation-computation-contract.md"
 CONTROL_BOOTSTRAP = "architecture/control-metadata-bootstrap-and-recovery.md"
 AUTHORIZATION = "architecture/authorization-and-policy-enforcement.md"
 INFO_FLOW = "architecture/information-flow-and-disclosure-enforcement.md"
@@ -126,6 +127,7 @@ NORMATIVE_CONSUMERS: dict[str, tuple[str, ...]] = {
         PERSON, IDENTITY, PARTICIPATION, SESSION, OAUTH, AUTHORITATIVE_STATE,
         AUTHORITY_PLANES, MODULE_CATALOG, SYSTEM_MAP, CONSISTENCY, DERIVATION,
         PROJECTION, SCENARIOS, VOCABULARY, "architecture/architecture-principles.md",
+        STANDING_COMPUTATION,
     ),
     "event-enrollment": (EVENT, EVOLUTION, CONTRACT, DECISION),
     "event-gap-and-cursor": (EVENT, EVOLUTION, CONTRACT, DECISION, PERSISTENCE),

@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: Standing propagation method selection
-description: RataHQ selects one clipped restart propagation family for falsification only while production remains direct evidence and no propagation.
+description: RataHQ selects one clipped restart propagation family for falsification only while direct evidence/no propagation remains the sole authorized production-target disposition.
 tags:
   - trust
   - standing
@@ -22,7 +22,7 @@ RataHQ selects exactly one propagation path for offline and shadow falsification
 The disposition is exact:
 
 - **Experimental:** selected for preregistered offline simulation and non-person-affecting shadow evaluation only.
-- **Production:** no propagation method is selected. Direct evidence/no propagation remains the serving behavior.
+- **Production target:** no propagation method is selected. The only authorized production-target disposition is direct evidence/no propagation; this is a target-state constraint, not a claim that a production surface exists.
 - **Promotion:** unavailable until the complete [propagation falsification protocol](propagation-falsification-protocol.md) passes against the strongest safe baseline and a separately governed production release is approved.
 
 This decision selects a method family and evaluation target, not a service, dependency, schema, endpoint, deployment, numeric parameter set, rating form, or universal human rank.
@@ -109,4 +109,4 @@ If direct evidence/no propagation is as useful, safer, more stable or the only l
 
 **Avoid:** importing Solidago's numeric defaults or global scoring pipeline; calling clipping Sybil prevention; treating topology as personhood or guilt; turning missing/adverse states into negative mass; Common-informed consequential tuning; outcome self-validation; directory/bulk/ranking access; silent incremental divergence; or production promotion from simulation, documentation, convergence or one deployment elsewhere.
 
-**Open thread:** can lawful, exposure-aware independent outcomes demonstrate useful cold-start benefit across legitimate sparse and marginalized graph families while every complete safety ceiling holds? Until answered, production propagation stays disabled.
+**Open thread:** can lawful, exposure-aware independent outcomes demonstrate useful cold-start benefit across legitimate sparse and marginalized graph families while every complete safety ceiling holds? Until answered, propagation remains unauthorized for any production target.
