@@ -1,10 +1,10 @@
 # Standing successor v6 publication and audit gates
 
 - [ ] P1: Local staging/publication uses descriptor-relative no-follow operations on every supported platform with one unambiguous recoverable commit point.
-  EVIDENCE: pending
+  EVIDENCE: safe `rustix` `OwnedFd` traversal now opens every directory component with `openat(DIRECTORY|NOFOLLOW)`, creates/fsyncs a descriptor-relative 0600 stage, atomically no-clobber links, reopens/verifies exact final bytes, fsyncs the directory and removes the stage. Symlinked directory/final and conflicting bytes refuse on macOS; a second supported-platform execution remains required before closing the cross-platform wording.
 
-- [ ] P2: Wall-clock and monotonic lease validity are rechecked immediately before publication; custodian commit is idempotently recoverable after ambiguous transport failure.
-  EVIDENCE: pending
+- [x] P2: Wall-clock and monotonic lease validity are rechecked immediately before publication; custodian commit is idempotently recoverable after ambiguous transport failure.
+  EVIDENCE: `cargo test --lib successor_v6_publication -- --nocapture` passes 3/3. `VerifiedClaim::ensure_live` is adjacent to `linkat` and is checked again by terminal verification; expiry creates no final file. An injected commit-after-success/ambiguous-response is recovered through the external client's same-campaign/same-payload recovery call and the returned signed checkpoint transition is verified.
 
 - [x] P3: The final envelope embeds approval, claim and commit receipts, review identity, complete lineage and an independently authenticated digest.
   EVIDENCE: `successor_v6_audit.rs` embeds approval/claim/commit receipts plus genesis/claim/commit witnessed checkpoints, exact review/campaign lineage, the frozen interpretation bytes, a canonical envelope digest, and a noncircular committed-payload digest authenticated by the commit receipt; `verify_custody` reconstructs only historical read-only authority.
