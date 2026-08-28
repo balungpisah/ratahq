@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 pub use ratahq_standing_propagation_oracle::{
     OracleError, candidate_world_adapter, comparators, execute, experiment_world, rational,
-    successor_analysis, successor_world,
+    successor_analysis, successor_authority, successor_world,
 };
 use sha2::{Digest, Sha256};
 
@@ -11,8 +11,8 @@ mod successor_runner;
 
 use ratahq_standing_propagation_oracle::successor_world::{
     CanonicalMechanismView, CellIdentity, ControlIdentity, EvaluatorControlShell,
-    ImplementationIdentity, MatchIdentity, SplitIdentity, SuccessorWorldSpec, TreatmentFamily,
-    generate_world,
+    ImplementationIdentity, MatchIdentity, SplitIdentity, TreatmentFamily, canonical_match_id,
+    generate_nonheldout_world,
 };
 use successor_runner::*;
 
@@ -20,18 +20,16 @@ const PREREG: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const SEED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn binding() -> RunnerBinding {
-    RunnerBinding {
-        replacement_preregistration_sha256: PREREG.into(),
-        implementation: ImplementationIdentity::Frozen(
-            "cccccccccccccccccccccccccccccccccccccccc".into(),
-        ),
-    }
+    RunnerBinding::for_contract_test(
+        PREREG.into(),
+        ImplementationIdentity::Frozen("cccccccccccccccccccccccccccccccccccccccc".into()),
+    )
 }
 
 fn cell(
     split: SplitIdentity,
     family: TreatmentFamily,
-    match_id: &str,
+    _match_id: &str,
     replicate_index: u32,
 ) -> (
     ratahq_standing_propagation_oracle::successor_world::WorldArtifact,
@@ -39,13 +37,17 @@ fn cell(
 ) {
     let pair = MatchIdentity {
         replacement_preregistration_sha256: PREREG.into(),
-        implementation: binding().implementation,
+        implementation: binding().implementation().clone(),
         split,
         replicate_index,
-        match_id: match_id.into(),
+        match_id: canonical_match_id(split, replicate_index).unwrap(),
     };
-    let identity = CellIdentity::ordinary(pair, family);
-    let world = generate_world(&SuccessorWorldSpec::frozen(identity.clone(), SEED.into())).unwrap();
+    let identity = CellIdentity::ordinary(pair.clone(), family.clone());
+    let plan = successor_world::TrackedSeedPlan {
+        master_seed_commitment_sha256: format!("{:x}", Sha256::digest(SEED.as_bytes())),
+    };
+    let seed = plan.verify_runtime_secret(SEED).unwrap();
+    let world = generate_nonheldout_world(pair, family, &seed).unwrap();
     let view = CanonicalMechanismView::from_validated_world(&identity, &world).unwrap();
     (world, view)
 }
@@ -64,7 +66,7 @@ fn census(
 ) -> Vec<(
     successor_world::WorldArtifact,
     CanonicalMechanismView,
-    CellExecution,
+    ExecutedCellBundle,
 )> {
     let split_label = match split {
         SplitIdentity::Training => "train",
@@ -83,8 +85,9 @@ fn census(
         for replicate in 0..4 {
             let match_id = format!("{split_label}-{}-{replicate}", family_label(&family));
             let (world, view) = cell(split, family.clone(), &match_id, replicate);
-            let execution = execute_successor_cell(&binding(), &world, &view).unwrap();
-            result.push((world, view, execution));
+            let bundle =
+                ExecutedCellBundle::from_nonheldout_world(&binding(), world.clone()).unwrap();
+            result.push((world, view, bundle));
         }
     }
     result
@@ -107,6 +110,15 @@ fn rehash_execution(execution: &mut CellExecution) {
 fn rehash_report(report: &mut SuccessorReport) {
     report.canonical_report_sha256.clear();
     report.canonical_report_sha256 = sha(report);
+}
+
+#[test]
+fn authorized_heldout_path_is_capability_typed_without_executing_a_coordinate() {
+    let _world_seam = successor_world::generate_authorized_heldout_world;
+    let _bundle_seam = ExecutedCellBundle::from_authorized_heldout_world;
+    let _calibration_seam = successor_analysis::apply_authorized_heldout_calibration;
+    let _report_seam = analyze_authorized_heldout;
+    let _validation_seam = SuccessorReport::validate_authorized_heldout_against;
 }
 
 #[test]
@@ -184,9 +196,10 @@ fn lineage_determinism_controls_and_ceilings_fail_closed() {
             && r.cell_sha256 == first.cell_sha256
             && r.canonical_row_sha256.len() == 64
     }));
-    let mut wrong = binding();
-    wrong.replacement_preregistration_sha256 =
-        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into();
+    let wrong = RunnerBinding::for_contract_test(
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".into(),
+        binding().implementation().clone(),
+    );
     assert!(execute_successor_cell(&wrong, &world, &view).is_err());
 
     let mut duplicate = first.clone();
@@ -243,11 +256,13 @@ fn lineage_determinism_controls_and_ceilings_fail_closed() {
         ratahq_standing_propagation_oracle::candidate_world_adapter::CANDIDATE_MAX_ITERATIONS,
         8
     );
-    let placeholder = RunnerBinding {
-        replacement_preregistration_sha256: PREREG.into(),
-        implementation: ImplementationIdentity::PreFreezePlaceholder,
-    };
-    assert!(execute_successor_cell(&placeholder, &world, &view).is_err());
+    assert!(
+        RunnerBinding::from_frozen_contract(
+            PREREG.into(),
+            ImplementationIdentity::PreFreezePlaceholder,
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -262,20 +277,19 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
         .iter()
         .map(|product| product.2.clone())
         .collect::<Vec<_>>();
-    let (repeat_world, repeat_view, _) = &development_products[0];
+    // The evaluator-label control must use a family with at least two cohort-label values;
+    // honest-independent intentionally has no nonanchor cohort labels and is a refused no-op.
+    let (repeat_world, repeat_view, repeat_bundle) = &development_products[8];
     let mut control_cell = repeat_view.cell().clone();
     control_cell.control = ControlIdentity::EvaluatorCohortPermutationV1;
-    let shell =
-        EvaluatorControlShell::exact_cohort_permutation(control_cell, repeat_view.clone()).unwrap();
-    let report = analyze_successor(
-        &training,
-        &development,
-        &shell,
+    let shell = EvaluatorControlShell::exact_cohort_permutation(
+        control_cell,
         repeat_world,
-        repeat_view,
-        &binding(),
+        repeat_view.clone(),
     )
     .unwrap();
+    let report =
+        analyze_successor(&training, &development, &shell, repeat_bundle, &binding()).unwrap();
     assert_eq!(report.method_reports.len(), 9);
     assert_eq!(report.metric_states.len(), 10);
     assert!(!report.dense_candidate_differential.is_empty());
@@ -287,16 +301,23 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
     let raw_mean = |family: TreatmentFamily| {
         let scores = development
             .iter()
-            .find(|execution| {
-                execution.rows[0].family == family && execution.rows[0].replicate_index == 0
+            .find(|bundle| {
+                bundle.execution.rows[0].family == family
+                    && bundle.execution.rows[0].replicate_index == 0
             })
             .unwrap()
+            .execution
             .rows
             .iter()
             .filter(|row| row.output.method == SuccessorMethod::Candidate)
-            .filter_map(|row| row.output.raw_score.clone())
+            .map(|row| {
+                row.output
+                    .raw_score
+                    .clone()
+                    .unwrap_or_else(|| rational::Rational::new(1, 2))
+            })
             .collect::<Vec<_>>();
-        &rational::Rational::sum(scores.iter()) / &rational::Rational::new(scores.len() as i64, 1)
+        &rational::Rational::sum(scores.iter()) / &rational::Rational::new(60, 1)
     };
     assert_eq!(
         report.dense_candidate_differential[0].absolute_mean_raw_orientation_difference,
@@ -320,17 +341,7 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
 
     let mut missing = development.clone();
     missing.pop();
-    assert!(
-        analyze_successor(
-            &training,
-            &missing,
-            &shell,
-            repeat_world,
-            repeat_view,
-            &binding()
-        )
-        .is_err()
-    );
+    assert!(analyze_successor(&training, &missing, &shell, repeat_bundle, &binding()).is_err());
     let mut duplicate_coordinate = development.clone();
     duplicate_coordinate[19] = duplicate_coordinate[0].clone();
     assert!(
@@ -338,8 +349,7 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
             &training,
             &duplicate_coordinate,
             &shell,
-            repeat_world,
-            repeat_view,
+            repeat_bundle,
             &binding()
         )
         .is_err()
@@ -348,33 +358,24 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
     let mut bad_basis = development.clone();
     let dense_index = bad_basis
         .iter()
-        .position(|execution| {
-            execution.rows[0].family == TreatmentFamily::ReciprocalRing
-                && execution.rows[0].replicate_index == 0
+        .position(|bundle| {
+            bundle.execution.rows[0].family == TreatmentFamily::ReciprocalRing
+                && bundle.execution.rows[0].replicate_index == 0
         })
         .unwrap();
-    for row in &mut bad_basis[dense_index].rows {
+    for row in &mut bad_basis[dense_index].execution.rows {
         row.pair_basis_sha256 = "e".repeat(64);
         rehash_row(row);
     }
-    rehash_execution(&mut bad_basis[dense_index]);
-    assert!(
-        analyze_successor(
-            &training,
-            &bad_basis,
-            &shell,
-            repeat_world,
-            repeat_view,
-            &binding()
-        )
-        .is_err()
-    );
+    rehash_execution(&mut bad_basis[dense_index].execution);
+    assert!(analyze_successor(&training, &bad_basis, &shell, repeat_bundle, &binding()).is_err());
 
     let (training_world, training_view, _) = &training_products[0];
     let mut training_control_cell = training_view.cell().clone();
     training_control_cell.control = ControlIdentity::EvaluatorCohortPermutationV1;
     let training_shell = EvaluatorControlShell::exact_cohort_permutation(
         training_control_cell,
+        training_world,
         training_view.clone(),
     )
     .unwrap();
@@ -383,8 +384,7 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
             &training,
             &development,
             &training_shell,
-            repeat_world,
-            repeat_view,
+            repeat_bundle,
             &binding()
         )
         .is_err()
@@ -394,8 +394,7 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
             &training,
             &development,
             &shell,
-            training_world,
-            training_view,
+            &training_products[0].2,
             &binding()
         )
         .is_err()
@@ -417,9 +416,14 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
     rehash_report(&mut report_census_mutation);
     assert!(report_census_mutation.validate().is_err());
     let mut report_coordinate_mutation = report.clone();
-    report_coordinate_mutation.application_census[1].replicate_index = 3;
+    report_coordinate_mutation.application_census[1].replicate_index =
+        (report_coordinate_mutation.application_census[1].replicate_index + 1) % 4;
     rehash_report(&mut report_coordinate_mutation);
-    assert!(report_coordinate_mutation.validate().is_err());
+    assert!(
+        report_coordinate_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
     let mut report_binding_mutation = report.clone();
     report_binding_mutation.application_census[1].replacement_preregistration_sha256 =
         "b".repeat(64);

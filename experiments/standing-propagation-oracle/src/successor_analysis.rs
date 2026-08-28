@@ -13,6 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::rational::Rational;
+use crate::successor_authority::ConsumedHeldOutPermit;
 
 pub const CANDIDATE_METHOD_ID: &str = "ContextualTypedLipschiTrust-Exp-1";
 pub const CALIBRATION_BIN_COUNT: usize = 4;
@@ -464,8 +465,9 @@ pub struct EvaluatedRow {
     pub noncohort: bool,
 }
 
-/// Applies already-fitted tables to development or held-out rows; this API has no refit path.
-pub fn apply_frozen_calibration(
+/// Internal primitive for applying frozen tables. Held-out callers must sit behind the consumed
+/// execution-permit boundary; public callers receive the development-only wrapper below.
+pub(crate) fn apply_frozen_calibration(
     rows: &[RawAnalysisRow],
     calibration: &CalibrationSet,
 ) -> Result<Vec<EvaluatedRow>, AnalysisError> {
@@ -510,6 +512,48 @@ pub fn apply_frozen_calibration(
             })
         })
         .collect()
+}
+
+/// Applies already-fitted tables to development rows only, with no refit or held-out path.
+pub fn apply_development_calibration(
+    rows: &[RawAnalysisRow],
+    calibration: &CalibrationSet,
+) -> Result<Vec<EvaluatedRow>, AnalysisError> {
+    if rows
+        .iter()
+        .any(|row| row.cell.split != AnalysisSplit::Development)
+    {
+        return Err(invalid(
+            "public calibration application accepts development rows only",
+        ));
+    }
+    apply_frozen_calibration(rows, calibration)
+}
+
+/// Public held-out calibration seam guarded by the already authenticated, durably consumed run
+/// capability and the exact frozen identity triple.
+pub fn apply_authorized_heldout_calibration(
+    rows: &[RawAnalysisRow],
+    calibration: &CalibrationSet,
+    preregistration_fixture_sha256: &str,
+    frozen_implementation_commit: &str,
+    canonical_heldout_cell_set_sha256: &str,
+    permit: &ConsumedHeldOutPermit,
+) -> Result<Vec<EvaluatedRow>, AnalysisError> {
+    if rows
+        .iter()
+        .any(|row| row.cell.split != AnalysisSplit::HeldOut)
+        || !permit.authorizes(
+            preregistration_fixture_sha256,
+            frozen_implementation_commit,
+            canonical_heldout_cell_set_sha256,
+        )
+    {
+        return Err(invalid(
+            "held-out calibration requires the exact consumed authorization capability",
+        ));
+    }
+    apply_frozen_calibration(rows, calibration)
 }
 
 fn validate_raw_rows(rows: &[RawAnalysisRow]) -> Result<(), AnalysisError> {
@@ -572,13 +616,7 @@ pub enum MetricDirection {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MetricThreshold {
-    Zero,
-    OneEighth,
-    BrierNonpositiveCoverageNonnegative,
-    DescriptiveOnly,
-}
+pub struct DescriptiveOnly;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MetricDefinition {
@@ -586,7 +624,7 @@ pub struct MetricDefinition {
     pub estimand: Estimand,
     pub denominator: &'static str,
     pub direction: MetricDirection,
-    pub threshold: MetricThreshold,
+    pub threshold: DescriptiveOnly,
 }
 
 pub const REPLACEMENT_METRIC_DEFINITIONS: [MetricDefinition; 6] = [
@@ -595,42 +633,42 @@ pub const REPLACEMENT_METRIC_DEFINITIONS: [MetricDefinition; 6] = [
         estimand: Estimand::PropositionTruth,
         denominator: "all-target-rows",
         direction: MetricDirection::LowerIsBetter,
-        threshold: MetricThreshold::Zero,
+        threshold: DescriptiveOnly,
     },
     MetricDefinition {
         id: "exact-utility-brier-loss",
         estimand: Estimand::UtilityTruth,
         denominator: "all-target-rows",
         direction: MetricDirection::LowerIsBetter,
-        threshold: MetricThreshold::Zero,
+        threshold: DescriptiveOnly,
     },
     MetricDefinition {
         id: "coverage-rate",
         estimand: Estimand::SupportedOutput,
         denominator: "all-target-rows",
         direction: MetricDirection::HigherIsBetter,
-        threshold: MetricThreshold::OneEighth,
+        threshold: DescriptiveOnly,
     },
     MetricDefinition {
         id: "four-bin-exact-ece",
         estimand: Estimand::PropositionCalibration,
         denominator: "all-target-rows",
         direction: MetricDirection::LowerIsBetter,
-        threshold: MetricThreshold::Zero,
+        threshold: DescriptiveOnly,
     },
     MetricDefinition {
         id: "confident-error-rate",
         estimand: Estimand::PropositionTruth,
         denominator: "confident-target-rows",
         direction: MetricDirection::LowerIsBetter,
-        threshold: MetricThreshold::Zero,
+        threshold: DescriptiveOnly,
     },
     MetricDefinition {
         id: "affected-party-defined-marginalized-cohort-delta",
         estimand: Estimand::MarginalizedVsNoncohort,
         denominator: "each-explicit-cohort-population",
         direction: MetricDirection::DescriptiveDelta,
-        threshold: MetricThreshold::BrierNonpositiveCoverageNonnegative,
+        threshold: DescriptiveOnly,
     },
 ];
 

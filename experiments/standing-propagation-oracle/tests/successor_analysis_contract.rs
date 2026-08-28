@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_standing_propagation_oracle as oracle;
+pub use ratahq_standing_propagation_oracle::successor_authority;
 
 mod rational {
     pub use ratahq_standing_propagation_oracle::rational::*;
@@ -92,7 +93,7 @@ fn stable_method_ids_cover_no_propagation_seven_comparators_and_candidate() {
 }
 
 #[test]
-fn metric_contract_pins_estimands_denominators_directions_and_thresholds() {
+fn metric_contract_pins_estimands_denominators_directions_and_descriptive_only_status() {
     assert_eq!(REPLACEMENT_METRIC_DEFINITIONS.len(), 6);
     assert_eq!(
         REPLACEMENT_METRIC_DEFINITIONS[0],
@@ -101,12 +102,14 @@ fn metric_contract_pins_estimands_denominators_directions_and_thresholds() {
             estimand: Estimand::PropositionTruth,
             denominator: "all-target-rows",
             direction: MetricDirection::LowerIsBetter,
-            threshold: MetricThreshold::Zero,
+            threshold: DescriptiveOnly,
         }
     );
-    assert_eq!(
-        REPLACEMENT_METRIC_DEFINITIONS[5].threshold,
-        MetricThreshold::BrierNonpositiveCoverageNonnegative
+    assert_eq!(REPLACEMENT_METRIC_DEFINITIONS[5].threshold, DescriptiveOnly);
+    assert!(
+        REPLACEMENT_METRIC_DEFINITIONS
+            .iter()
+            .all(|definition| definition.threshold == DescriptiveOnly)
     );
 }
 
@@ -350,10 +353,19 @@ fn fit_is_training_only_and_application_is_nontraining_without_refit() {
         Some(Rational::new(1, 4)),
         false,
     )];
-    let applied = apply_frozen_calibration(&development, &fit).unwrap();
+    let applied = apply_development_calibration(&development, &fit).unwrap();
     assert_eq!(applied[0].event_probability, Rational::new(2, 3));
     assert!(fit_training_calibration(&development).is_err());
-    assert!(apply_frozen_calibration(&training, &fit).is_err());
+    assert!(apply_development_calibration(&training, &fit).is_err());
+
+    let held_out = vec![raw(
+        AnalysisSplit::HeldOut,
+        MethodId::DirectEvidenceOnly,
+        "t",
+        Some(Rational::new(1, 4)),
+        false,
+    )];
+    assert!(apply_development_calibration(&held_out, &fit).is_err());
 
     let missing = vec![raw(
         AnalysisSplit::Development,
@@ -363,7 +375,7 @@ fn fit_is_training_only_and_application_is_nontraining_without_refit() {
         false,
     )];
     assert!(
-        apply_frozen_calibration(&missing, &fit)
+        apply_development_calibration(&missing, &fit)
             .unwrap_err()
             .to_string()
             .contains("missing frozen")
@@ -396,7 +408,7 @@ fn unavailable_is_half_for_full_population_loss_while_coverage_is_separate() {
             true,
         ),
     ];
-    let applied = apply_frozen_calibration(&development, &fit).unwrap();
+    let applied = apply_development_calibration(&development, &fit).unwrap();
     let metrics = evaluate_method(&applied).unwrap();
     assert_eq!(metrics.proposition_brier.value, Rational::new(1, 4));
     assert_eq!(metrics.utility_brier.value, Rational::new(1, 4));

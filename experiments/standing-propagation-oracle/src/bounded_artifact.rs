@@ -1,0 +1,129 @@
+//! Size-bounded, strict JSON loading for every successor artifact class.
+
+use std::{
+    error::Error,
+    fmt,
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
+};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub const AUTHORIZATION_JSON_MAX_BYTES: usize = 64 * 1024;
+pub const PREREGISTRATION_JSON_MAX_BYTES: usize = 512 * 1024;
+pub const WORLD_JSON_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const EXECUTION_JSON_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// A 40-cell report may contain all bounded row lineage without approaching this ceiling.
+pub const REPORT_JSON_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArtifactClass {
+    Authorization,
+    Preregistration,
+    World,
+    Execution,
+    Report,
+}
+
+impl ArtifactClass {
+    pub const fn byte_cap(self) -> usize {
+        match self {
+            Self::Authorization => AUTHORIZATION_JSON_MAX_BYTES,
+            Self::Preregistration => PREREGISTRATION_JSON_MAX_BYTES,
+            Self::World => WORLD_JSON_MAX_BYTES,
+            Self::Execution => EXECUTION_JSON_MAX_BYTES,
+            Self::Report => REPORT_JSON_MAX_BYTES,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum BoundedArtifactError {
+    TooLarge { class: ArtifactClass, cap: usize },
+    Symlink,
+    NotRegularFile,
+    Io(io::Error),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for BoundedArtifactError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { class, cap } => {
+                write!(formatter, "{class:?} artifact exceeds exact {cap}-byte cap")
+            }
+            Self::Symlink => formatter.write_str("artifact path must not be a symbolic link"),
+            Self::NotRegularFile => formatter.write_str("artifact path must be a regular file"),
+            Self::Io(error) => write!(formatter, "artifact I/O failed: {error}"),
+            Self::Json(error) => write!(formatter, "artifact JSON failed strict decoding: {error}"),
+        }
+    }
+}
+
+impl Error for BoundedArtifactError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Decodes one complete JSON value after enforcing the frozen cap for its artifact class.
+pub fn parse_bounded_json<T: DeserializeOwned>(
+    bytes: &[u8],
+    class: ArtifactClass,
+) -> Result<T, BoundedArtifactError> {
+    if bytes.len() > class.byte_cap() {
+        return Err(BoundedArtifactError::TooLarge {
+            class,
+            cap: class.byte_cap(),
+        });
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value = T::deserialize(&mut deserializer).map_err(BoundedArtifactError::Json)?;
+    deserializer.end().map_err(BoundedArtifactError::Json)?;
+    Ok(value)
+}
+
+/// Reads at most `cap + 1` bytes from a non-symlink regular file, then strictly decodes it.
+pub fn load_bounded_json<T: DeserializeOwned>(
+    path: impl AsRef<Path>,
+    class: ArtifactClass,
+) -> Result<T, BoundedArtifactError> {
+    let path = path.as_ref();
+    let path_metadata = fs::symlink_metadata(path).map_err(BoundedArtifactError::Io)?;
+    if path_metadata.file_type().is_symlink() {
+        return Err(BoundedArtifactError::Symlink);
+    }
+    if !path_metadata.file_type().is_file() {
+        return Err(BoundedArtifactError::NotRegularFile);
+    }
+    if path_metadata.len() > class.byte_cap() as u64 {
+        return Err(BoundedArtifactError::TooLarge {
+            class,
+            cap: class.byte_cap(),
+        });
+    }
+
+    let file = File::open(path).map_err(BoundedArtifactError::Io)?;
+    if !file
+        .metadata()
+        .map_err(BoundedArtifactError::Io)?
+        .file_type()
+        .is_file()
+    {
+        return Err(BoundedArtifactError::NotRegularFile);
+    }
+    let read_limit = u64::try_from(class.byte_cap())
+        .expect("frozen artifact caps fit u64")
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(BoundedArtifactError::Io)?;
+    parse_bounded_json(&bytes, class)
+}
