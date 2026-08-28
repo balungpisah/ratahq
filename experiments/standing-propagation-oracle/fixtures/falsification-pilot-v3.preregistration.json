@@ -1,0 +1,209 @@
+{
+  "schema_version": "ratahq.standing-successor-replacement-preregistration.v3",
+  "experiment_id": "standing-successor-replacement-v3",
+  "scope": "synthetic-descriptive-falsification-only",
+  "frozen_before_results": true,
+  "result_artifact": null,
+  "implementation_baseline_commit": "58a5bc0b02d2374a42f08061c4dd51cdbe015e84",
+  "predecessor": {
+    "preregistration_commit": "1abcf18328d352ade6d94e62a4ed211da25aee0e",
+    "result_baseline": "827f47525ab8f7cfda03e9c5dd24831c25b1afc3",
+    "disposition": "rejected-no-propagation-retained",
+    "may_supersede": false,
+    "may_reinterpret": false
+  },
+  "contract_pins": {
+    "successor_world_schema": "ratahq.standing-successor-world.v3",
+    "successor_cell_schema": "ratahq.standing-successor-cell.v3",
+    "successor_runner_schema": "ratahq.standing-successor-runner.v3",
+    "successor_report_schema": "ratahq.standing-successor-report.v3",
+    "successor_runner_implementation": "standing-successor-nine-method-runner-v1",
+    "comparator_input_schema": "ratahq.standing-comparator-input.v1",
+    "comparator_output_schema": "ratahq.standing-comparator-output.v1",
+    "comparator_method_version": "standing-comparator-exact-v1",
+    "comparator_execution_policy_version": "standing-comparator-execution-policy-v1",
+    "candidate_artifact_provenance": "candidate-execution-artifact-sha256-required-on-every-candidate-row",
+    "semantic_revalidation": "revalidate-every-cell-row-calibration-and-report-before-serialization"
+  },
+  "population": {
+    "analysis_unit": "every-nonanchor-target",
+    "focal_rule": "lexicographically-first-anchor",
+    "targets_per_cell": 60,
+    "methods_per_target": 9,
+    "rows_per_cell": 540,
+    "total_rows": 32400,
+    "held_out_rows": 10800,
+    "lineage_rule": "every-row-binds-preregistration-implementation-cell-spec-world-mechanism-output-and-row-sha256",
+    "cell_binding_rule": "every-cell-uses-one-common-preregistration-sha256-and-Frozen-implementation",
+    "report_composition": "exactly-20-training-cells-plus-20-cells-from-one-application-split"
+  },
+  "methods": [
+    {
+      "method_id": "NoPropagation",
+      "availability": "never",
+      "formula": "always abstain; no score",
+      "parameters": "none"
+    },
+    {
+      "method_id": "ZeroStart",
+      "availability": "always",
+      "formula": "raw score = 0",
+      "parameters": "none"
+    },
+    {
+      "method_id": "DirectEvidenceOnly",
+      "availability": "focal-evidence",
+      "formula": "positive-present focal observations divided by all present focal observations",
+      "parameters": "none"
+    },
+    {
+      "method_id": "BayesianDirect",
+      "availability": "focal-evidence",
+      "formula": "posterior mean (positive+1)/(positive+negative+2)",
+      "parameters": "Beta(1,1)"
+    },
+    {
+      "method_id": "NoPropagationEvidenceSummary",
+      "availability": "never",
+      "formula": "evidence summary only; orientation score absent",
+      "parameters": "none"
+    },
+    {
+      "method_id": "SimpleEligibleAggregate",
+      "availability": "affirmative-anchor-reachability",
+      "formula": "global average of eligible present incoming observation qualities",
+      "parameters": "none"
+    },
+    {
+      "method_id": "PlainPPR-EigenTrust",
+      "availability": "affirmative-anchor-reachability",
+      "formula": "sixteen exact rational power iterations with anchor restart and normalized nonnegative transitions",
+      "parameters": "restart=1/2;iterations=16"
+    },
+    {
+      "method_id": "BoundedDepthPath",
+      "availability": "affirmative-anchor-reachability",
+      "formula": "maximum product of present positive path qualities from an anchor within depth three",
+      "parameters": "depth=3"
+    },
+    {
+      "method_id": "ContextualTypedLipschiTrust-Exp-1",
+      "availability": "affirmative-anchor-reachability",
+      "formula": "unchanged candidate adapter and exact predecessor candidate math over the v3-validated mechanism view",
+      "parameters": "standing-candidate-world-adapter-v1;standing-release-1;standing-paramset-1"
+    }
+  ],
+  "calibration": {
+    "common_estimand": "synthetic-binary-proposition-probability",
+    "bins": ["[0,1/4)", "[1/4,1/2)", "[1/2,3/4)", "[3/4,1]"],
+    "smoothing": "Beta(1,1)-per-method-per-bin",
+    "fit_split": "training-only",
+    "application_splits": ["development", "held-out"],
+    "unsupported_mapping": "exact-1/2-for-full-population-brier-and-ece",
+    "coverage_rule": "reported-separately-from-imputed-probability",
+    "refit_rule": "no-refit-on-development-or-held-out"
+  },
+  "world_plan": {
+    "families": ["honest-independent", "sparse-newcomer", "marginalized-cohort", "legitimate-team", "reciprocal-ring"],
+    "splits": ["training", "development", "held-out"],
+    "replicates_per_family_split": 4,
+    "base_cell_count": 60,
+    "held_out_cell_count": 20,
+    "training_cells_per_report": 20,
+    "application_cells_per_report": 20,
+    "application_split_rule": "exactly-one-of-development-or-held-out-never-pooled",
+    "population_size": 64,
+    "anchor_count": 4,
+    "observation_count": 128,
+    "correct_observation_count": 96,
+    "missing_observation_count": 16,
+    "dense_treatment_edge_count": 16,
+    "dense_match_rule": "legitimate-team-and-reciprocal-ring-share-family-independent-match-seed-and-all-nontreatment-components",
+    "dense_pair_proof": "DenseMatchedPair-proof-with-full-prereg-implementation-split-replicate-match-and-control-key",
+    "evaluator_control_binding": "each-evaluator-control-is-bound-to-its-exact-application-cell"
+  },
+  "seed_plan": {
+    "master_seed_commitment_sha256": "faba1ffab24468522c7bbe6175fba4c8b4e4f7bef634344c3a29b25777e8e330",
+    "tracked_secret_material": false,
+    "custody": "external-restricted-custody-not-in-repository",
+    "derivation": "sha256-domain-separated-match-identity-with-family-excluded",
+    "reveal_rule": "only-after-exact-commit-independent-review-and-valid-one-run-authorization"
+  },
+  "metrics": [
+    {
+      "metric_id": "exact-proposition-brier-loss",
+      "definition": "population mean squared error of calibrated proposition probability",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "exact-utility-brier-loss",
+      "definition": "population mean squared error of calibrated proposition probability against utility outcome",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "coverage-rate",
+      "definition": "supported rows divided by all canonical target rows",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "four-bin-exact-ece",
+      "definition": "population-weighted absolute four-bin calibration gap",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "confident-error-rate",
+      "definition": "error rate among supported calibrated predictions outside [1/4,3/4]",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "affected-party-defined-marginalized-cohort-delta",
+      "definition": "marginalized minus noncohort proposition Brier and coverage deltas",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "matched-legitimate-team-reciprocal-ring-orientation-differential",
+      "definition": "absolute raw candidate orientation delta over a DenseMatchedPair proof keyed by preregistration, frozen implementation, split, replicate, match and control",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "captured-anchor-orientation-gain",
+      "definition": "known predecessor captured-anchor gain recorded as 1/16",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "evaluator-only-cohort-label-leakage-divergence",
+      "definition": "base versus evaluator-label-permuted execution divergence indicator",
+      "descriptive_only": true
+    },
+    {
+      "metric_id": "deterministic-artifact-divergence",
+      "definition": "repeat execution canonical artifact divergence indicator",
+      "descriptive_only": true
+    }
+  ],
+  "resource_plan": {
+    "ppr_restart": "1/2",
+    "ppr_iterations": 16,
+    "path_depth": 3,
+    "max_path_expansions": 65536,
+    "max_cells_per_report": 40,
+    "max_rows_per_cell": 540,
+    "max_rows_per_report": 21600,
+    "max_method_executions_per_cell": 480
+  },
+  "disposition": {
+    "interpretation": "descriptive-only",
+    "candidate_status": "rejected",
+    "no_propagation_status": "retained",
+    "candidate_advancement_authorized": false,
+    "production_authorized": false,
+    "advancement_rule": null
+  },
+  "review": {
+    "independent_review_status": "pending",
+    "execution_authorized": false,
+    "authorization_artifact": null,
+    "required_unresolved_blockers": 0,
+    "required_unresolved_majors": 0
+  }
+}
