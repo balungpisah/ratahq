@@ -15,5 +15,5 @@
 - [x] I5: The complete historical standing-propagation aggregate passes unchanged.
   EVIDENCE: `bash scripts/test_standing_propagation_decision.sh` completes with `ALL_STANDING_PROPAGATION_GATES_OK`, recursively preserving the prior reviews, destructive checks, knowledge contracts and architecture integration chain.
 
-- [ ] I6: The exact readiness evidence and final clean closure commits are recorded.
-  EVIDENCE: pending commits after all checks
+- [x] I6: The exact pre-result freeze and readiness-evidence baseline are recorded before final clean-tree closure.
+  EVIDENCE: Pre-result freeze `89658b3797c4587da0fc0e6294c0e92ecfff7ab2` precedes evidence baseline `b290be1539e4bee138703095a7b873a59ab51a60`. The latter records the passing focused and historical aggregates, exact digest binding, no-result scan and bounded OKF consumers; neither contains a successor report.
