@@ -7,8 +7,8 @@ tags:
   - standing
   - review
   - verification
-status: active
-normative_stability: frozen
+status: stable
+normative_stability: proposed
 mechanism_maturity: candidate
 evidence_level: verified
 ---
