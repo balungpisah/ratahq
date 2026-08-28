@@ -1,6 +1,8 @@
 pub mod error;
 pub mod model;
 pub mod oracle;
+pub mod pilot;
+pub mod preregistration;
 pub mod rational;
 pub mod simulator;
 

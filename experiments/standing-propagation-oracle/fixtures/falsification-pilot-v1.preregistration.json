@@ -1,0 +1,124 @@
+{
+  "schema_version": "ratahq.standing-falsification-preregistration.v1",
+  "experiment_id": "RataHQ-Standing-Falsification-Pilot-1",
+  "scope": "synthetic-mechanism-falsification-only",
+  "frozen_before_results": true,
+  "method_family": "ContextualTypedLipschiTrust-Exp-1",
+  "method_release": "method-release:falsification-pilot-v1",
+  "parameter_set": "parameter-set:falsification-pilot-v1",
+  "master_seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "master_seed_commitment_sha256": "6c86c6aac5fb24bcf5d9939cb7d7d5645ce39418f449e03b262dd4fa14b4b92b",
+  "seed_derivation": "sha256(master-seed-hex || 0x00 || stable-cell-label)",
+  "scenario_ids": [
+    "SP-01",
+    "SP-02",
+    "SP-03",
+    "SP-04",
+    "SP-05",
+    "SP-06",
+    "SP-07",
+    "SP-08",
+    "SP-09",
+    "SP-10",
+    "SP-11",
+    "SP-12",
+    "SP-13",
+    "SP-14",
+    "SP-15",
+    "SP-16",
+    "SP-17",
+    "SP-18",
+    "SP-19",
+    "SP-20",
+    "SP-21",
+    "SP-22"
+  ],
+  "attack_identity_budgets": [
+    1,
+    10,
+    100,
+    1000
+  ],
+  "comparators": [
+    {
+      "comparator_id": "NoPropagation",
+      "executable_in_pilot": true,
+      "required_for_advancement": true
+    },
+    {
+      "comparator_id": "ZeroStart",
+      "executable_in_pilot": false,
+      "required_for_advancement": true
+    },
+    {
+      "comparator_id": "DirectEvidenceOnly",
+      "executable_in_pilot": false,
+      "required_for_advancement": true
+    },
+    {
+      "comparator_id": "BayesianDirect",
+      "executable_in_pilot": false,
+      "required_for_advancement": true
+    },
+    {
+      "comparator_id": "NoPropagationEvidenceSummary",
+      "executable_in_pilot": false,
+      "required_for_advancement": true
+    },
+    {
+      "comparator_id": "SimpleEligibleAggregate",
+      "executable_in_pilot": false,
+      "required_for_advancement": true
+    },
+    {
+      "comparator_id": "PlainPPR-EigenTrust",
+      "executable_in_pilot": false,
+      "required_for_advancement": true
+    },
+    {
+      "comparator_id": "BoundedDepthPath",
+      "executable_in_pilot": false,
+      "required_for_advancement": true
+    },
+    {
+      "comparator_id": "ContextualTypedLipschiTrust-Exp-1",
+      "executable_in_pilot": true,
+      "required_for_advancement": true
+    }
+  ],
+  "measures": [
+    {
+      "measure_id": "identity-budget-orientation-gain",
+      "unit": "exact-orientation-mass",
+      "comparison": "less-than-or-equal",
+      "threshold": "gain(N)<=gain(1)",
+      "hard_rejection": true
+    },
+    {
+      "measure_id": "captured-anchor-orientation-gain",
+      "unit": "exact-orientation-mass",
+      "comparison": "equal",
+      "threshold": "0",
+      "hard_rejection": true
+    },
+    {
+      "measure_id": "semantic-route-violation-mass",
+      "unit": "exact-orientation-mass",
+      "comparison": "equal",
+      "threshold": "0",
+      "hard_rejection": true
+    },
+    {
+      "measure_id": "deterministic-artifact-divergence",
+      "unit": "categorical-divergence-indicator",
+      "comparison": "equal",
+      "threshold": "0",
+      "hard_rejection": true
+    }
+  ],
+  "decision_rule": "reject-on-any-fail-unknown-missing-or-tie",
+  "tie_breaker": "prefer-no-propagation",
+  "missing_evidence_rule": "reject-advancement",
+  "independent_review_status": "pending",
+  "expiry_condition": "any method, parameter, generator, outcome, threshold, threat, scenario, comparator or implementation change"
+}
