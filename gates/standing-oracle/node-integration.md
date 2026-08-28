@@ -13,6 +13,6 @@
   CHECK: bash scripts/test_standing_propagation_decision.sh
   EVIDENCE: The full inherited aggregate passes unchanged and ends `ALL_STANDING_PROPAGATION_GATES_OK` after the focused oracle aggregate.
 
-- [ ] I5: The repository ends with clean diff hygiene and one exact committed experimental baseline.
+- [x] I5: The repository ends with clean diff hygiene and one exact committed experimental baseline.
   CHECK: git diff --check
-  EVIDENCE: Pending final commit and clean-tree verification.
+  EVIDENCE: Exact experimental baseline commit `19638fec2829dcebe953a363af4ddd39a899582c` contains the complete isolated crate, fixtures, tests, gates and OKF evidence; focused and historical aggregates passed before commit, and post-commit artifact verification reproduces the pinned digests.

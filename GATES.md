@@ -446,7 +446,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL_STANDING_PROPAGATION_ORACLE_GATES_OK/
   EVIDENCE: The aggregate passes formatting, Clippy `-D warnings`, 16 tests, byte-repeatability, exact fixture/report hashes, 22-scenario accounting, no-production assertions and diff hygiene.
 
-- [ ] G85: The complete historical conceptual aggregate passes unchanged and the exact offline-oracle baseline is committed from a clean tree.
+- [x] G85: The complete historical conceptual aggregate passes unchanged and the exact offline-oracle baseline is committed from a clean tree.
   CHECK: bash scripts/test_standing_propagation_decision.sh && git status --porcelain=v1
   EXPECT: /ALL_STANDING_PROPAGATION_GATES_OK/ and an empty status
-  EVIDENCE: pending final historical replay and commit
+  EVIDENCE: The complete historical aggregate ends `ALL_STANDING_PROPAGATION_GATES_OK`; exact baseline commit `19638fec2829dcebe953a363af4ddd39a899582c` records the isolated oracle after the focused aggregate passed. The five integration gates and all G81–G85 are closed without claiming behavioral or production validation.
