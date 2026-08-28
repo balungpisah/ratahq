@@ -1,7 +1,7 @@
 # Standing successor v6 publication and audit gates
 
-- [ ] P1: Local staging/publication uses descriptor-relative no-follow operations on every supported platform with one unambiguous recoverable commit point.
-  EVIDENCE: safe `rustix` `OwnedFd` traversal now opens every directory component with `openat(DIRECTORY|NOFOLLOW)`, creates/fsyncs a descriptor-relative 0600 stage, atomically no-clobber links, reopens/verifies exact final bytes, fsyncs the directory and removes the stage. Symlinked directory/final and conflicting bytes refuse on macOS; a second supported-platform execution remains required before closing the cross-platform wording.
+- [x] P1: Local staging/publication uses descriptor-relative no-follow operations on every supported platform with one unambiguous recoverable commit point.
+  EVIDENCE: safe `rustix` `OwnedFd` traversal opens every directory component with `openat(DIRECTORY|NOFOLLOW)`, creates/fsyncs a descriptor-relative 0600 stage, atomically no-clobber links, reopens/verifies exact final bytes, fsyncs the directory and removes the stage. The identical 3/3 publication contract passes on native macOS and disposable Linux/arm64 `rust:1.97.1-slim-bookworm`; symlinked directory/final, conflicting bytes and expiry refuse on both supported platform families.
 
 - [x] P2: Wall-clock and monotonic lease validity are rechecked immediately before publication; custodian commit is idempotently recoverable after ambiguous transport failure.
   EVIDENCE: `cargo test --lib successor_v6_publication -- --nocapture` passes 3/3. `VerifiedClaim::ensure_live` is adjacent to `linkat` and is checked again by terminal verification; expiry creates no final file. An injected commit-after-success/ambiguous-response is recovered through the external client's same-campaign/same-payload recovery call and the returned signed checkpoint transition is verified.
