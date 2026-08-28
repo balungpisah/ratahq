@@ -452,3 +452,28 @@ Depth: tree 11   Mode: unlazy orchestrated   Operating mode: NeuroArxiv brownfie
 - 2026-08-28: The renewed independent review of exact clean repair commit `46eaabbd4ff862b78f527d0d7ee0e85e852b4bc2` returned `Not ready for Stage 11 completion` with 0 Blockers, 2 Majors, 1 Minor and 4 Notes. Its complete 245-line external report is preserved verbatim with SHA-256 `a95aa5dcc666fefea0175711b9511ad0a8d14a1ee6ee3e2c07c45d2010f7302c`. G75/G77–G80 and affected computation, monitoring and integration gates are reopened: principal budgeting must not collapse distinct typed state coordinates; anchor and depth-positive concentration need disjoint exact denominators; and registry payloads need one governed-state wrapper.
 - 2026-08-28: All three actionable renewed-review findings and the driver-found successor-epoch budget risk are repaired; all four Notes remain bounded obligations. Semantic state no longer collapses into principal/control coordinates, one permanent human budget spans successor participation and historical source epochs, every parameter family has one governed-state wrapper, and each terminal ledger partitions exactly as `F_L=A_L+D_L`. Parent replay passes 27/27 leaf gates, 6/7 integration gates, 117 decision mutations, 14 review-verifier mutations, OKF/index coverage and the full historical aggregate. Only final exact-commit review I7/G80 remains open.
 - 2026-08-28: Final independent review of exact clean commit `33adfd913478701384a2f7e3e9d29e81c93679de` reports `Ready for Stage 11 conceptual completion with four bounded nonblocking evidence notes`, 0 Blockers, 0 Majors, 0 Minors, 4 Notes and zero unresolved Blocker/Major IDs. The complete 362-line external report is preserved verbatim at SHA-256 `2ca52faa7d72aabfbcbbb4c410947154ebc25b8b98f5edff242ceb1a51004ad1`; reconciliation commit `0d3eec196986faea0d2bae83502830df1bf56e49` retains all four Notes as downstream gates. Tracked evidence closes I7/G80 without authorizing implementation, empirical validation or production propagation.
+
+## Standing propagation offline oracle
+
+Depth: tree 12   Mode: isolated offline prototype
+
+### Decision packet
+
+- **Mechanism:** implement the Stage-11 exact rational computation as a synthetic-only correctness oracle and bounded structural falsification harness.
+- **Success:** deterministic executable manifests and artifacts; explicit semantic/principal/control separation; exact dependency and budget transforms; clipped-restart/sink/trace conservation; all 22 scenarios accounted for; no behavioral or production overclaim; historical gates preserved.
+- **Non-goals:** no service, HTTP API, worker, database, deployment, authoritative-state read, signed live activation, lawful replay, real-person data, person-facing result, empirical calibration, parameter search or production promotion.
+- **Safe state:** every result is quarantined, Common and recipient-relative modes refuse, and direct evidence/no propagation remains the sole production-target disposition.
+
+### Tree
+
+- 12 Execute the synthetic standing oracle ............................. G81–G85
+  - 12.1 Enforce the isolated executable boundary ...................... `gates/standing-oracle/leaf-executable-boundary.md` B1–B5
+  - 12.2 Execute exact rational computation and trace semantics ........ `gates/standing-oracle/leaf-exact-computation.md` C1–C7
+  - 12.3 Account for the governed structural simulator ................. `gates/standing-oracle/leaf-structural-simulator.md` S1–S5
+  - 12.4 Integrate documentation, tests and historical replay .......... `gates/standing-oracle/node-integration.md` I1–I5
+
+### Status log
+
+- 2026-08-28: Stage 12 opened from clean conceptual closure `e4119360ac6f35eae4ded114ec528a3c77ad66f6`. The user authorized the next bounded stage; production integration remains outside scope.
+- 2026-08-28: The isolated Rust oracle implements arbitrary-precision rational transforms, explicit control budgets, semantic no-splice, path authority, exact clipped restart, sinks, atomic traces and ledger conservation. The structural harness accounts for SP-01–SP-22, exercises seven, and reports zero behaviorally complete. The focused aggregate passes; historical replay and the final exact commit remain.
+- 2026-08-28: The complete historical standing-propagation aggregate passes unchanged after the new crate and OKF evidence card. G81–G84 and 21/22 leaf/integration gates are closed; only exact baseline commit binding and clean-tree verification I5/G85 remain.

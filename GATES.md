@@ -423,3 +423,30 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: python3 scripts/check_standing_propagation_review.py standing-propagation-review-evidence.json
   EXPECT: /STANDING PROPAGATION REVIEW: verified/ and /REVIEW BLOCKERS: 0/ and /REVIEW MAJORS: 0/
   EVIDENCE: The independent final review of exact clean commit `33adfd913478701384a2f7e3e9d29e81c93679de` was completed first in unique external Markdown, then preserved verbatim at 362 lines/SHA-256 `2ca52faa7d72aabfbcbbb4c410947154ebc25b8b98f5edff242ceb1a51004ad1`. It reports `Ready for Stage 11 conceptual completion with four bounded nonblocking evidence notes`, 0 Blocker/0 Major/0 Minor/4 Note and zero unresolved Blockers/Majors. Reconciliation commit `0d3eec196986faea0d2bae83502830df1bf56e49` retains all four Notes as downstream gates; the tracked verifier passes.
+
+## Standing propagation offline oracle
+
+- [x] G81: The first executable artifact is an isolated synthetic-only Internal-experiment oracle with no production-serving integration.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-oracle/leaf-executable-boundary.md
+  EXPECT: /ALL MET (5 met)/
+  EVIDENCE: The boundary leaf passes five gates covering mode/data refusal, release pins, explicit control, resource refusal and absence of service/persistence/runtime surfaces.
+
+- [x] G82: The exact rational dependency, budget, matrix, recurrence, sink, trace and ledger-partition contract is executable and mutation-tested.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-oracle/leaf-exact-computation.md
+  EXPECT: /ALL MET (7 met)/
+  EVIDENCE: Seven computation gates cover arbitrary precision, dependency collapse, shared budgets, semantic no-splice, exact clipped restart, path authority and atomic `F_L=A_L+D_L` lineage.
+
+- [x] G83: The structural harness accounts for all 22 scenarios while keeping behavioral completion and production authorization at zero.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-oracle/leaf-structural-simulator.md
+  EXPECT: /ALL MET (5 met)/
+  EVIDENCE: Seven scenarios have bounded structural fixtures, all 22 retain missing-evidence records, and the canonical report says zero behaviorally complete.
+
+- [x] G84: Formatting, warning-free lint, tests, repeated CLI/simulator runs, pinned digests, quarantine assertions and production-surface scans pass together.
+  CHECK: bash scripts/test_standing_propagation_oracle.sh
+  EXPECT: /ALL_STANDING_PROPAGATION_ORACLE_GATES_OK/
+  EVIDENCE: The aggregate passes formatting, Clippy `-D warnings`, 16 tests, byte-repeatability, exact fixture/report hashes, 22-scenario accounting, no-production assertions and diff hygiene.
+
+- [ ] G85: The complete historical conceptual aggregate passes unchanged and the exact offline-oracle baseline is committed from a clean tree.
+  CHECK: bash scripts/test_standing_propagation_decision.sh && git status --porcelain=v1
+  EXPECT: /ALL_STANDING_PROPAGATION_GATES_OK/ and an empty status
+  EVIDENCE: pending final historical replay and commit
