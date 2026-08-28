@@ -1,4 +1,4 @@
-pub use ratahq_standing_propagation_oracle::successor_authority;
+pub use ratahq_standing_propagation_oracle::{successor_authority, successor_v6_custody};
 
 #[path = "../src/successor_world.rs"]
 mod successor_world;

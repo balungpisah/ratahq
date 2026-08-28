@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::successor_authority::ActiveHeldOutSession;
+use crate::successor_v6_custody::VerifiedAuditAuthority;
 
 #[allow(dead_code)]
 pub const SUCCESSOR_WORLD_SCHEMA_V3: &str = "ratahq.standing-successor-world.v3";
@@ -400,6 +401,14 @@ enum RuntimeWorldProvenance {
         cell_sha256: String,
         match_seed_hex: String,
     },
+    #[allow(dead_code)]
+    CommittedAudit {
+        campaign_digest_sha256: String,
+        committed_payload_sha256: String,
+        seed_commitment_sha256: String,
+        cell_sha256: String,
+        match_seed_hex: String,
+    },
 }
 
 /// V5 artifact. `validate` regenerates the full synthetic object from its spec.
@@ -450,10 +459,40 @@ impl WorldArtifact {
                     );
                 }
             }
+            (
+                SplitIdentity::HeldOut,
+                RuntimeWorldProvenance::CommittedAudit {
+                    campaign_digest_sha256,
+                    committed_payload_sha256,
+                    seed_commitment_sha256,
+                    cell_sha256,
+                    match_seed_hex,
+                },
+            ) => {
+                require_hex("audit campaign digest", campaign_digest_sha256, 64)?;
+                require_hex(
+                    "committed audit payload digest",
+                    committed_payload_sha256,
+                    64,
+                )?;
+                require_hex("held-out seed commitment", seed_commitment_sha256, 64)?;
+                if cell_sha256 != &self.spec.cell.canonical_sha256()?
+                    || match_seed_hex != &self.spec.match_seed_hex
+                {
+                    return Err(
+                        "committed audit provenance does not bind this exact cell and match seed"
+                            .into(),
+                    );
+                }
+            }
             (SplitIdentity::HeldOut, RuntimeWorldProvenance::NonHeldOutOrUntrusted) => {
                 return Err("held-out world lacks opaque runtime authorization provenance".into());
             }
-            (_, RuntimeWorldProvenance::AuthorizedHeldOut { .. }) => {
+            (
+                _,
+                RuntimeWorldProvenance::AuthorizedHeldOut { .. }
+                | RuntimeWorldProvenance::CommittedAudit { .. },
+            ) => {
                 return Err("held-out runtime provenance attached to a non-held-out world".into());
             }
             (_, RuntimeWorldProvenance::NonHeldOutOrUntrusted) => {}
@@ -464,6 +503,59 @@ impl WorldArtifact {
             return Err("successor world content, ordering, or provenance was tampered".into());
         }
         Ok(())
+    }
+
+    /// Rehydrate only the provenance needed to recompute an already committed audit artifact.
+    /// This does not derive a seed, construct a world, or create a live run capability.
+    #[allow(dead_code)]
+    pub fn restore_committed_audit_provenance(
+        &mut self,
+        authority: &VerifiedAuditAuthority,
+    ) -> Result<(), String> {
+        if self.spec.cell.pair.split != SplitIdentity::HeldOut {
+            return Err("audit provenance accepts only held-out worlds".into());
+        }
+        let lineage = authority.lineage();
+        let implementation = match &self.spec.cell.pair.implementation {
+            ImplementationIdentity::Frozen(commit) => commit,
+            ImplementationIdentity::PreFreezePlaceholder => {
+                return Err("committed audit requires a frozen implementation".into());
+            }
+        };
+        let cell_set = canonical_heldout_cell_set_sha256(
+            &self.spec.cell.pair.replacement_preregistration_sha256,
+            &self.spec.cell.pair.implementation,
+        )?;
+        if self.spec.cell.pair.replacement_preregistration_sha256
+            != lineage.preregistration_fixture_sha256()
+            || implementation != lineage.frozen_implementation_commit()
+            || cell_set != lineage.canonical_heldout_cell_set_sha256()
+        {
+            return Err("committed audit authority does not bind this held-out cell set".into());
+        }
+        self.runtime_provenance = RuntimeWorldProvenance::CommittedAudit {
+            campaign_digest_sha256: authority.campaign_digest_sha256().to_owned(),
+            committed_payload_sha256: authority.committed_payload_sha256().to_owned(),
+            seed_commitment_sha256: lineage.seed_commitment_sha256().to_owned(),
+            cell_sha256: self.spec.cell.canonical_sha256()?,
+            match_seed_hex: self.spec.match_seed_hex.clone(),
+        };
+        self.validate()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_bound_to_committed_audit(&self, authority: &VerifiedAuditAuthority) -> bool {
+        matches!(
+            &self.runtime_provenance,
+            RuntimeWorldProvenance::CommittedAudit {
+                campaign_digest_sha256,
+                committed_payload_sha256,
+                seed_commitment_sha256,
+                ..
+            } if campaign_digest_sha256 == authority.campaign_digest_sha256()
+                && committed_payload_sha256 == authority.committed_payload_sha256()
+                && seed_commitment_sha256 == authority.lineage().seed_commitment_sha256()
+        )
     }
 }
 

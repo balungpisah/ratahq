@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 pub use ratahq_standing_propagation_oracle::{
     OracleError, candidate_world_adapter, comparators, execute, experiment_world, rational,
-    successor_analysis, successor_authority, successor_world,
+    successor_analysis, successor_authority, successor_v6_custody, successor_world,
 };
 use sha2::{Digest, Sha256};
 

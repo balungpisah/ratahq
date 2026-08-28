@@ -610,20 +610,20 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 
 ## Standing successor v6 independent custody and durable audit
 
-- [ ] G115: Exact approving review evidence and campaign-global single-use are enforced by independently verifiable custody rather than operator-owned local state.
+- [x] G115: Exact approving review evidence and campaign-global single-use are enforced by independently verifiable custody rather than operator-owned local state.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-approval-custody.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: the approval/custody leaf is 4/4 with a verification-only production surface and six passing conformance contracts; no signing, filesystem ledger or production custodian fallback exists in repository code.
 
 - [ ] G116: Descriptor-relative publication has a precise expiry-sensitive commit point and the saved result is self-contained, bounded and independently recomputable.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-publication-audit.md
   EXPECT: /ALL MET/
   EVIDENCE: pending
 
-- [ ] G117: A complete frozen interpretation manifest prevents selective descriptive overclaiming while retaining exact scientific semantics.
+- [x] G117: A complete frozen interpretation manifest prevents selective descriptive overclaiming while retaining exact scientific semantics.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-interpretation.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: the interpretation leaf is 3/3 and its five contracts bind all ten report metrics, exact estimands/denominators/pooling/roles, canonical digest and nine prohibited-claim families.
 
 - [ ] G118: V6 closes every v5 review finding and receives a fresh exact-target review without repository-owned approval/custody or protected-state access.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/node-integration.md

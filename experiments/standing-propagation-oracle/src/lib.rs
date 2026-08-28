@@ -17,6 +17,9 @@ pub mod successor_authority;
 pub mod successor_preregistration;
 pub mod successor_runner;
 pub mod successor_v5_run;
+pub mod successor_v6_audit;
+pub mod successor_v6_custody;
+pub mod successor_v6_interpretation;
 pub mod successor_world;
 
 pub use error::OracleError;
