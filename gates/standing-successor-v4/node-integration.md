@@ -15,5 +15,5 @@
 - [x] I5: Focused, mutation, Rust, OKF and historical regressions pass from the exact review target.
   EVIDENCE: the target tree passes `scripts/test_standing_propagation_oracle.sh` (fmt, locked all-target Clippy `-D warnings`, all current/historical Rust contracts, deterministic v1 artifacts and diff hygiene), the 21-mutation v3 verifier, 11 v4 preregistration mutations, nine authority tests, full 40-cell world-to-report recomputation, OKF/index validation, OKF mutations, rebase coverage and rebase mutations.
 
-- [ ] I6: Fresh isolated review of the exact v4 target either authorizes one descriptive run through the consumed-capability path or preserves refusal.
-  EVIDENCE: pending
+- [x] I6: Fresh isolated review of the exact v4 target either authorizes one descriptive run through the consumed-capability path or preserves refusal.
+  EVIDENCE: three isolated reviews of exact clean target `41e1694e588b5201e0d8f297f01be4ffdd65eb8e` unanimously refuse. Preserved code/protocol/integrity reports consolidate to 6 Blocker, 4 Major and 1 Note in `standing-successor-v4-review-reconciliation.md`. No reviewer accessed secrets or executed held-out; v4 expires without authorization or result.

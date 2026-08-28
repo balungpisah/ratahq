@@ -581,7 +581,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: all four bounded/history gates pass: class-specific predecode caps, pre-BigInt rational grammar limits, unchanged historical fixture/review bytes with 21 v3 verifier mutations, and v4-frozen resource/descriptive caps.
 
-- [ ] G110: A new additive v4 freeze disposes every rejected-v3 finding and receives a fresh exact-target review before seed access.
+- [x] G110: A new additive v4 freeze disposes every rejected-v3 finding and receives a fresh exact-target review before seed access.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/node-integration.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: freeze `6b58b7c…` disposes all v3 findings and exact target `41e1694e588b5201e0d8f297f01be4ffdd65eb8e` receives three unanimous refusal reviews. Strongest consolidation is 6 Blocker, 4 Major, 1 Note. V4 expires without seed access, held-out generation, nonce, authorization or result; repair must be additive v5.
