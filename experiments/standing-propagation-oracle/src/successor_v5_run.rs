@@ -55,6 +55,7 @@ pub(crate) struct FrozenRunPolicy {
     canonical_heldout_cell_set_sha256: String,
     seed_commitment_sha256: &'static str,
     authority_policy_sha256: &'static str,
+    expected_ledger_namespace_sha256: &'static str,
     ledger_directory: PathBuf,
     max_validity_window_seconds: u64,
     max_ledger_entries: usize,
@@ -70,6 +71,7 @@ impl FrozenRunPolicy {
         canonical_heldout_cell_set_sha256: String,
         seed_commitment_sha256: &'static str,
         authority_policy_sha256: &'static str,
+        expected_ledger_namespace_sha256: &'static str,
         ledger_directory: PathBuf,
         max_validity_window_seconds: u64,
         max_ledger_entries: usize,
@@ -81,6 +83,7 @@ impl FrozenRunPolicy {
             canonical_heldout_cell_set_sha256,
             seed_commitment_sha256,
             authority_policy_sha256,
+            expected_ledger_namespace_sha256,
             ledger_directory,
             max_validity_window_seconds,
             max_ledger_entries,
@@ -186,6 +189,11 @@ pub(crate) fn run_once(
         policy.max_ledger_entries,
     )
     .map_err(|error| refused(error.to_string()))?;
+    if trusted.ledger_namespace_sha256() != policy.expected_ledger_namespace_sha256 {
+        return Err(refused(
+            "opened ledger does not match the frozen namespace identity",
+        ));
+    }
     let permit =
         verify_and_consume(&authorization, &trusted).map_err(|error| refused(error.to_string()))?;
     let binding = policy.binding()?;
@@ -546,6 +554,13 @@ mod tests {
             cell_set,
             SEED_COMMITMENT,
             POLICY,
+            Box::leak(
+                authorization
+                    .claims
+                    .ledger_namespace_sha256
+                    .clone()
+                    .into_boxed_str(),
+            ),
             ledger.clone(),
             3_600,
             64,
