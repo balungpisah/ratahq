@@ -22,7 +22,8 @@ grep -Fq 'STANDING PARAMETER FAMILIES: 22; external ModeScope; experimental star
 grep -Fq 'STANDING PROPAGATION SCENARIOS: 22' "$test_root/decision.out"
 grep -Fq 'FIRST COLD REVIEW: 0 Blocker, 3 Major, 3 Minor, 4 Note; 10 dispositions reconciled' "$test_root/decision.out"
 grep -Fq 'RENEWED COLD REVIEW: 0 Blocker, 2 Major, 1 Minor, 4 Note; 7 dispositions reconciled' "$test_root/decision.out"
-grep -Fq 'FINAL COLD REVIEW: pending' "$test_root/decision.out"
+grep -Fq 'FINAL COLD REVIEW: 0 Blocker, 0 Major, 0 Minor, 4 Note; ready for Stage 11 conceptual completion; 4 dispositions reconciled' "$test_root/decision.out"
+grep -Fq 'FINAL REVIEW EVIDENCE: pending driver-owned reconciliation commit and tracked evidence JSON' "$test_root/decision.out"
 grep -Fq 'IMPLEMENTATION STATUS: not authorized' "$test_root/decision.out"
 grep -Fq 'EMPIRICAL STATUS: unvalidated' "$test_root/decision.out"
 
@@ -41,11 +42,11 @@ node "$gate_check" --status \
   gates/standing-propagation/leaf-monitoring-simulation.md >"$test_root/leaves.out"
 grep -Fq 'ALL MET (' "$test_root/leaves.out"
 
-# The integration node is intentionally usable before the renewed cold review:
-# I1-I6 must be evidenced, while driver-owned I7 must remain the sole open gate.
+# The passing final report and reconciliation are structurally covered here,
+# while driver-owned exact-commit evidence keeps I7 as the sole open gate.
 if node "$gate_check" --status \
   gates/standing-propagation/node-integration-review.md >"$test_root/integration-node.out"; then
-  echo "standing-propagation integration node unexpectedly fully closed before renewed review" >&2
+  echo "standing-propagation integration node unexpectedly fully closed before driver evidence" >&2
   exit 1
 fi
 grep -Fq 'UNMET I7 (unchecked)' "$test_root/integration-node.out"
