@@ -473,7 +473,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /OKF 0.2 VALID/ and /INDEX COVERAGE: complete/
   EVIDENCE: The pilot card, offline-oracle consumer, index and log preserve the narrow synthetic evidence boundary and name the next missing experiment inputs.
 
-- [ ] G90: Focused and historical aggregates pass, then the exact pilot report and evidence closure are committed from a clean tree.
+- [x] G90: Focused and historical aggregates pass, then the exact pilot report and evidence closure are committed from a clean tree.
   CHECK: bash scripts/test_standing_falsification_pilot.sh && bash scripts/test_standing_propagation_decision.sh
   EXPECT: /ALL_STANDING_FALSIFICATION_PILOT_GATES_OK/ and /ALL_STANDING_PROPAGATION_GATES_OK/
-  EVIDENCE: Both aggregates pass; exact report commit and clean-tree closure remain.
+  EVIDENCE: Both aggregates pass; exact result baseline `827f47525ab8f7cfda03e9c5dd24831c25b1afc3` preserves the report, reproducibility test, gate ledger and bounded OKF evidence before this clean-tree closure.
