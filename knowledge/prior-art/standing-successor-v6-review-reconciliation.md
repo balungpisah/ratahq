@@ -48,8 +48,8 @@ four-entry match-seed commitment manifest before audit provenance can be restore
 proof-bearing envelope, not the interpretation manifest alone, is the complete disclosure artifact.
 The Linux/arm64 publication replay is now digest-pinned and tracked.
 
-These repairs address V6R-BLK-03/04/05, V6R-MAJ-01/02/03/04/05/06 and V6R-MIN-02 at the repository
+These repairs address V6R-BLK-03/04/05, V6R-MAJ-01/02/03/04/05/06 and V6R-MIN-01/02 at the repository
 mechanism level, but do not constitute approval. V6R-BLK-01/02 still require independently
-administered identities and atomic one-time seed release; V6R-MIN-01 remains open; and there is no
-owning prepared-payload producer or positive externally committed full-envelope replay. The exact
-successor must therefore remain pre-result and unauthorized pending another isolated review.
+administered identities and atomic one-time seed release; there is no owning prepared-payload
+producer or positive externally committed full-envelope replay. The exact successor must therefore
+remain pre-result and unauthorized pending another isolated review.

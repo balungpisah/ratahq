@@ -1,7 +1,7 @@
 # Standing successor v6 publication and audit gates
 
-- [ ] P1: Local staging/publication uses descriptor-relative no-follow operations on every supported platform with one unambiguous recoverable commit point.
-  EVIDENCE: cleanup after the durable link is now best-effort, and the exact contract passes natively and under the tracked digest-pinned Linux/arm64 recipe `scripts/test_standing_successor_v6_publication_linux.sh`. P1 remains open because V6R-MIN-01 stage-path replacement is not yet bound to the originally opened inode.
+- [x] P1: Local staging/publication uses descriptor-relative no-follow operations on every supported platform with one unambiguous recoverable commit point.
+  EVIDENCE: cleanup after the durable link is best-effort; every new stage has an exclusive per-process name and the final hard link must match the still-open staged device/inode before byte verification and directory fsync. Same-byte stage replacement is mutation-tested. The exact 4/4 contract passes natively and under `scripts/test_standing_successor_v6_publication_linux.sh` pinned to Linux/arm64 and an exact image digest.
 
 - [ ] P2: Wall-clock and monotonic lease validity are rechecked immediately before publication; custodian commit is idempotently recoverable after ambiguous transport failure.
   EVIDENCE: external commit now samples fresh wall time before the request and again after the response, while monotonic expiry remains live; repeated ambiguity returns the same typed `PendingCommit` recovery capability. The gate remains open until the missing owning prepared-payload path permits positive end-to-end conformance of both branches.
