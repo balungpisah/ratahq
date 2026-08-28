@@ -1,0 +1,56 @@
+{
+  "schema_version": "ratahq.standing-successor-v3-review-evidence.v1",
+  "reviewed_commit": "ae3bf0ca9a9f2b7a60446cf5d5b486b0a09c5a4d",
+  "v3_preregistration_freeze_commit": "ec289b7fe082b2b0951083683e5a2427776bd190",
+  "review_artifact_commit": "1e64f5ac4dacf22c7f4811610e808ac9e77ebdd2",
+  "reports": [
+    {
+      "role": "code-review",
+      "path": "knowledge/references/ratahq-standing-successor-v3-code-review-ae3bf0c.md",
+      "sha256": "7b878813c0df9ea872453a596b5c5790e97b17a3bea7ee52be3624db16cf196d",
+      "line_count": 39
+    },
+    {
+      "role": "protocol-review",
+      "path": "knowledge/references/ratahq-standing-successor-v3-protocol-review-ae3bf0c.md",
+      "sha256": "6dee4ded474594bfc64edd2e48fb1e3d32c0b81d87b7f0c9c7554aff5b5a9175",
+      "line_count": 35
+    },
+    {
+      "role": "red-team",
+      "path": "knowledge/references/ratahq-standing-successor-v3-red-team-ae3bf0c.md",
+      "sha256": "01bba70234e569a1e88ca483457f720c4ddcaa7e38f4f16182c526e9d9c0eae5",
+      "line_count": 31
+    }
+  ],
+  "reconciliation_path": "knowledge/prior-art/standing-successor-v3-review-reconciliation.md",
+  "reconciliation_sha256": "03b70c5be1637e3735efddded944bcf6178bbb47d7e3c325b2ebbf2330a849fc",
+  "fixture_path": "experiments/standing-propagation-oracle/fixtures/falsification-pilot-v3.preregistration.json",
+  "fixture_sha256": "09f8a194853f2589099346afc0a771b6f691262056df292c64ae2455941695b1",
+  "verdict": "Not ready for held-out execution",
+  "blockers": 6,
+  "majors": 4,
+  "minors": 1,
+  "notes": 4,
+  "finding_ids": [
+    "V3R-BLK-01",
+    "V3R-BLK-02",
+    "V3R-BLK-03",
+    "V3R-BLK-04",
+    "V3R-BLK-05",
+    "V3R-BLK-06",
+    "V3R-MAJ-01",
+    "V3R-MAJ-02",
+    "V3R-MAJ-03",
+    "V3R-MAJ-04",
+    "V3R-MIN-01",
+    "V3R-NOTE-01",
+    "V3R-NOTE-02",
+    "V3R-NOTE-03",
+    "V3R-NOTE-04"
+  ],
+  "review_authority": "three-fresh-isolated-read-only-reviewers-without-seed-access",
+  "held_out_execution_authorized": false,
+  "production_authorized": false,
+  "seed_revealed": false
+}
