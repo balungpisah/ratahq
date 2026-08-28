@@ -509,3 +509,25 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: All six integration gates close. Focused aggregate `ALL_STANDING_COMPARATOR_READINESS_GATES_OK` and historical aggregate `ALL_STANDING_PROPAGATION_GATES_OK` pass. Pre-result freeze `89658b3797c4587da0fc0e6294c0e92ecfff7ab2` and readiness-evidence baseline `b290be1539e4bee138703095a7b873a59ab51a60` preserve exact chronology, digests, no-result scans, 41 tests and the no-production boundary.
+
+## Standing successor independent cold review
+
+- [x] G97: A bounded prior-art audit rechecks the load-bearing comparator and trust-propagation assumptions without widening the frozen experiment.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/leaf-prior-art-audit.md
+  EXPECT: /ALL MET/
+  EVIDENCE: Four prior-art gates close after 13 unique screened records and three isolated finalists (one abstract, two full text). The selected disposition preserves comparison roles but rejects algorithm-validity, expected-winner and production claims.
+
+- [x] G98: An independent code audit of exact baseline `ea527fcf2f92b37ceb5d5f130da2df97138fd276` examines generator, comparator, adapter, determinism and quarantine correctness.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/leaf-code-audit.md
+  EXPECT: /ALL MET/
+  EVIDENCE: All five code-audit gates close from an isolated archive. Component formula/quarantine strengths survive, but execution is rejected for missing runner/NoPropagation, unfrozen population/abstention, scale mismatch, dense-pair defects, public held-out material and canonical lineage gaps.
+
+- [x] G99: An independent protocol audit examines cell accounting, metric validity, multiplicity, missingness, leakage, predecessor immutability and decision authority.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/leaf-protocol-audit.md
+  EXPECT: /ALL MET/
+  EVIDENCE: All five protocol gates close. Independent recomputation confirms declared top-level counts/hashes and predecessor immutability while finding target-level counts and multiple metric/control semantics noncanonical. Verdict is `Not ready for held-out execution`.
+
+- [ ] G100: The complete cold-review report is preserved, every finding is dispositioned, and the review either authorizes the exact held-out runner or keeps execution blocked.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/node-integration.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending report, reconciliation and historical replay
