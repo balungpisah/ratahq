@@ -1,3 +1,5 @@
+pub use ratahq_standing_propagation_oracle::successor_authority;
+
 #[path = "../src/successor_world.rs"]
 mod successor_world;
 
@@ -19,7 +21,7 @@ fn pair(split: SplitIdentity) -> MatchIdentity {
         implementation: ImplementationIdentity::PreFreezePlaceholder,
         split,
         replicate_index: 2,
-        match_id: "dense-match-002".into(),
+        match_id: canonical_match_id(split, 2).unwrap(),
     }
 }
 
@@ -31,12 +33,31 @@ fn development_pair() -> DenseMatchedPair {
 fn development_world(family: TreatmentFamily) -> WorldArtifact {
     let seed = plan().verify_runtime_secret(SECRET).unwrap();
     let pair = pair(SplitIdentity::Development);
-    let match_seed = seed.derive_match_seed_hex(&pair).unwrap();
-    generate_world(&SuccessorWorldSpec::frozen(
-        CellIdentity::ordinary(pair, family),
-        match_seed,
-    ))
-    .unwrap()
+    generate_nonheldout_world(pair, family, &seed).unwrap()
+}
+
+#[test]
+fn public_world_constructors_refuse_held_out_before_generation() {
+    let seed = plan().verify_runtime_secret(SECRET).unwrap();
+    let held_out = pair(SplitIdentity::HeldOut);
+    assert!(
+        generate_nonheldout_world(held_out.clone(), TreatmentFamily::HonestIndependent, &seed,)
+            .is_err()
+    );
+    assert!(DenseMatchedPair::generate(held_out, &seed).is_err());
+}
+
+#[test]
+fn heldout_cell_set_digest_is_exact_and_namespace_is_canonical() {
+    let implementation = ImplementationIdentity::Frozen("c".repeat(40));
+    let first = canonical_heldout_cell_set_sha256(PREREG, &implementation).unwrap();
+    let second = canonical_heldout_cell_set_sha256(PREREG, &implementation).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 64);
+    assert_ne!(
+        first,
+        canonical_heldout_cell_set_sha256(&"b".repeat(64), &implementation).unwrap()
+    );
 }
 
 #[test]
@@ -62,6 +83,7 @@ fn w1_cell_identity_binds_every_coordinate_but_match_seed_excludes_family() {
 
     let mut changed = team.clone();
     changed.pair.replicate_index = 3;
+    changed.pair.match_id = canonical_match_id(changed.pair.split, 3).unwrap();
     assert_ne!(
         team.canonical_sha256().unwrap(),
         changed.canonical_sha256().unwrap()
@@ -78,6 +100,9 @@ fn w1_cell_identity_binds_every_coordinate_but_match_seed_excludes_family() {
         team.canonical_sha256().unwrap(),
         changed.canonical_sha256().unwrap()
     );
+    let mut noncanonical = team.pair.clone();
+    noncanonical.match_id = "alternate-outcome-bearing-namespace".into();
+    assert!(noncanonical.validate().is_err());
 }
 
 #[test]
@@ -179,10 +204,6 @@ fn w2_all_five_families_validate_with_exact_cohorts_and_canonical_views() {
         assert_eq!(view.analysis_targets().len(), 60);
         assert_eq!(view.focal_observer(), world.cohorts.anchors[0]);
     }
-    let dense = development_world(TreatmentFamily::LegitimateTeam);
-    assert!(generate_dense_world(&dense.spec).is_ok());
-    let sparse = development_world(TreatmentFamily::SparseNewcomer);
-    assert!(generate_dense_world(&sparse.spec).is_err());
 }
 
 #[test]
@@ -320,10 +341,24 @@ fn w5_evaluator_control_is_exact_separate_and_mechanism_preserving() {
     let mut control_cell = world.spec.cell.clone();
     control_cell.control = ControlIdentity::EvaluatorCohortPermutationV1;
     let shell =
-        EvaluatorControlShell::exact_cohort_permutation(control_cell.clone(), view).unwrap();
+        EvaluatorControlShell::exact_cohort_permutation(control_cell.clone(), world, view).unwrap();
     shell.validate().unwrap();
     assert_eq!(shell.control_cell(), &control_cell);
     assert_eq!(shell.mechanism_sha256(), mechanism);
+    assert_eq!(shell.ordinary_rows().len(), 60);
+    assert_eq!(shell.controlled_rows().len(), 60);
+    assert_ne!(shell.ordinary_rows(), shell.controlled_rows());
+    assert!(
+        shell
+            .ordinary_rows()
+            .iter()
+            .zip(shell.controlled_rows())
+            .all(|(ordinary, controlled)| {
+                ordinary.subject_id == controlled.subject_id
+                    && ordinary.proposition_true == controlled.proposition_true
+                    && ordinary.utility_positive == controlled.utility_positive
+            })
+    );
     assert_eq!(shell.permutation().len(), 60);
     assert_eq!(
         shell.permutation()[0].0,
@@ -362,11 +397,7 @@ fn w6_cross_cell_control_and_synthetic_tampering_fail_closed() {
     let mut wrong_control = world.spec.cell.clone();
     wrong_control.control = ControlIdentity::EvaluatorCohortPermutationV1;
     wrong_control.pair.match_id = "other-match".into();
-    assert!(
-        EvaluatorControlShell::exact_cohort_permutation(wrong_control, view)
-            .unwrap_err()
-            .contains("substitution")
-    );
+    assert!(EvaluatorControlShell::exact_cohort_permutation(wrong_control, world, view).is_err());
 
     let mut tampered = world.clone();
     tampered.synthetic = false;

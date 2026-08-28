@@ -609,3 +609,27 @@ Depth: tree 5   Mode: orchestrated brownfield implementation
 - 2026-08-28: Repaired runner baseline `58a5bc0b02d2374a42f08061c4dd51cdbe015e84` closes those gaps with exact 20+20 census enforcement, typed report validation, raw matched dense deltas, candidate provenance and unconditional public held-out refusal.
 - 2026-08-28: Replacement preregistration freeze `ec289b7fe082b2b0951083683e5a2427776bd190` binds the concealed commitment, exact runner baseline and descriptive-only census. Integrated tests and historical checks pass; a fresh exact-commit review remains the sole open gate before any authorization can exist.
 - 2026-08-28: Three isolated reviews of exact target `ae3bf0ca9a9f2b7a60446cf5d5b486b0a09c5a4d` all reject held-out execution. Strongest consolidation is 6 Blocker, 4 Major, 1 Minor and 4 Note. V3 expires before reveal; the next repair must close public bypasses, authenticate/consume authority, freeze canonical match IDs and recompute reports from bound worlds.
+
+## Standing successor v4 authorization and provenance repair
+
+Depth: tree 5   Mode: orchestrated brownfield implementation
+
+### Decision packet
+
+- **Problem:** v3 is structurally tested but not execution-authorizable because lower-level APIs bypass refusal, authority is forgeable/declarative, match namespaces are open and reports trust self-hashed claims.
+- **Success:** a signed trusted capability is verified with system time and atomically consumed before seed access; every held-out seam requires its nonforgeable runtime permit; one exact canonical cell set exists; executions/reports recompute from worlds; dense/control/decoding gaps close; v4 freezes before reveal and receives fresh review.
+- **Non-goals:** no seed access, held-out world/result, algorithm-winner claim, threshold-based advancement, external-validity claim or production authority during repair/review.
+- **Evidence boundary:** arXiv supports signed expiring nonce-bearing access patterns and pipeline provenance/reproducibility principles, not RataHQ's exact authorization format, filesystem ledger, dense mapping or empirical validity.
+
+### Tree
+
+- 17 Repair v3 authority/provenance and freeze v4 ......................... G106–G110
+  - 17.1 Signed consumed held-out capability ............................... `gates/standing-successor-v4/leaf-authority-boundary.md`
+  - 17.2 World-bearing recomputation and report validation ................ `gates/standing-successor-v4/leaf-provenance-recompute.md`
+  - 17.3 Canonical cells, dense population and applied control ............. `gates/standing-successor-v4/leaf-protocol-controls.md`
+  - 17.4 Bounded artifacts and preserved history .......................... `gates/standing-successor-v4/leaf-bounded-artifacts.md`
+  - 17.5 Additive freeze, evidence integration and fresh review ............ `gates/standing-successor-v4/node-integration.md`
+
+### Status log
+
+- 2026-08-28: Stage 17 opened from the rejected v3 review. No external seed, held-out coordinate, result or authorization artifact may be accessed or generated during implementation and review.

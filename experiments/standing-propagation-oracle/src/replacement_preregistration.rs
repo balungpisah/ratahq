@@ -15,13 +15,13 @@ use crate::{
     successor_analysis::CALIBRATION_BIN_COUNT,
     successor_runner::{
         MAX_METHOD_EXECUTIONS_PER_CELL, MAX_ROWS_PER_CELL, METHODS_PER_TARGET, PATH_DEPTH,
-        PPR_ITERATIONS, PPR_RESTART_DENOMINATOR, PPR_RESTART_NUMERATOR, SUCCESSOR_REPORT_SCHEMA,
-        SUCCESSOR_RUNNER_IMPLEMENTATION, SUCCESSOR_RUNNER_SCHEMA, TARGETS_PER_CELL,
+        PPR_ITERATIONS, PPR_RESTART_DENOMINATOR, PPR_RESTART_NUMERATOR, SUCCESSOR_REPORT_SCHEMA_V3,
+        SUCCESSOR_RUNNER_IMPLEMENTATION_V1, SUCCESSOR_RUNNER_SCHEMA_V3, TARGETS_PER_CELL,
     },
     successor_world::{
-        SUCCESSOR_ANCHOR_COUNT, SUCCESSOR_CELL_SCHEMA, SUCCESSOR_CORRECT_COUNT,
+        SUCCESSOR_ANCHOR_COUNT, SUCCESSOR_CELL_SCHEMA_V3, SUCCESSOR_CORRECT_COUNT,
         SUCCESSOR_MISSING_COUNT, SUCCESSOR_OBSERVATION_COUNT, SUCCESSOR_POPULATION_SIZE,
-        SUCCESSOR_TREATMENT_EDGE_COUNT, SUCCESSOR_WORLD_SCHEMA,
+        SUCCESSOR_TREATMENT_EDGE_COUNT, SUCCESSOR_WORLD_SCHEMA_V3,
     },
 };
 
@@ -317,11 +317,11 @@ impl ReplacementPreregistration {
 
     fn validate_contract_pins(&self) -> Result<(), OracleError> {
         let pins = &self.contract_pins;
-        if pins.successor_world_schema != SUCCESSOR_WORLD_SCHEMA
-            || pins.successor_cell_schema != SUCCESSOR_CELL_SCHEMA
-            || pins.successor_runner_schema != SUCCESSOR_RUNNER_SCHEMA
-            || pins.successor_report_schema != SUCCESSOR_REPORT_SCHEMA
-            || pins.successor_runner_implementation != SUCCESSOR_RUNNER_IMPLEMENTATION
+        if pins.successor_world_schema != SUCCESSOR_WORLD_SCHEMA_V3
+            || pins.successor_cell_schema != SUCCESSOR_CELL_SCHEMA_V3
+            || pins.successor_runner_schema != SUCCESSOR_RUNNER_SCHEMA_V3
+            || pins.successor_report_schema != SUCCESSOR_REPORT_SCHEMA_V3
+            || pins.successor_runner_implementation != SUCCESSOR_RUNNER_IMPLEMENTATION_V1
             || pins.comparator_input_schema != COMPARATOR_INPUT_SCHEMA
             || pins.comparator_output_schema != COMPARATOR_OUTPUT_SCHEMA
             || pins.comparator_method_version != COMPARATOR_METHOD_VERSION

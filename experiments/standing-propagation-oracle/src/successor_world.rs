@@ -1,4 +1,4 @@
-//! Additive v3 world, concealed-seed, canonical-view, and lineage contract.
+//! Additive v4 world, concealed-seed, canonical-view, and lineage contract.
 //!
 //! The tracked plan contains only a seed commitment. A verified runtime secret is
 //! deliberately neither serializable nor printable. Dense treatment worlds are
@@ -10,8 +10,14 @@ use std::{collections::BTreeSet, fmt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const SUCCESSOR_WORLD_SCHEMA: &str = "ratahq.standing-successor-world.v3";
-pub const SUCCESSOR_CELL_SCHEMA: &str = "ratahq.standing-successor-cell.v3";
+use crate::successor_authority::ConsumedHeldOutPermit;
+
+#[allow(dead_code)]
+pub const SUCCESSOR_WORLD_SCHEMA_V3: &str = "ratahq.standing-successor-world.v3";
+#[allow(dead_code)]
+pub const SUCCESSOR_CELL_SCHEMA_V3: &str = "ratahq.standing-successor-cell.v3";
+pub const SUCCESSOR_WORLD_SCHEMA: &str = "ratahq.standing-successor-world.v4";
+pub const SUCCESSOR_CELL_SCHEMA: &str = "ratahq.standing-successor-cell.v4";
 pub const SUCCESSOR_POPULATION_SIZE: u32 = 64;
 pub const SUCCESSOR_OBSERVATION_COUNT: u32 = 128;
 pub const SUCCESSOR_DENSE_COHORT_SIZE: u32 = 8;
@@ -26,6 +32,26 @@ pub enum SplitIdentity {
     Training,
     Development,
     HeldOut,
+}
+
+impl SplitIdentity {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Training => "training",
+            Self::Development => "development",
+            Self::HeldOut => "held-out",
+        }
+    }
+}
+
+pub fn canonical_match_id(split: SplitIdentity, replicate_index: u32) -> Result<String, String> {
+    if replicate_index >= 4 {
+        return Err("replicate_index is outside the frozen range 0..4".into());
+    }
+    Ok(format!(
+        "standing-successor-{}-r{replicate_index}",
+        split.label()
+    ))
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -93,9 +119,11 @@ impl MatchIdentity {
             64,
         )?;
         self.implementation.validate()?;
-        validate_label("match_id", &self.match_id)?;
         if self.replicate_index >= 4 {
             return Err("replicate_index is outside the frozen range 0..4".into());
+        }
+        if self.match_id != canonical_match_id(self.split, self.replicate_index)? {
+            return Err("match_id is not the canonical split/replicate identity".into());
         }
         Ok(())
     }
@@ -194,7 +222,7 @@ impl VerifiedRuntimeSeed {
         let encoded = serde_json::to_vec(pair)
             .map_err(|error| format!("cannot encode canonical match identity: {error}"))?;
         Ok(domain_digest(
-            "ratahq/standing-successor/match-seed/v3",
+            "ratahq/standing-successor/match-seed/v4",
             &[&self.0, &encoded],
         ))
     }
@@ -336,7 +364,7 @@ pub struct EvaluatorRow {
     pub cohort_label: Option<String>,
 }
 
-/// V3 artifact. `validate` regenerates the full synthetic object from its spec.
+/// V4 artifact. `validate` regenerates the full synthetic object from its spec.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorldArtifact {
@@ -374,6 +402,9 @@ pub struct DenseMatchedPair {
 impl DenseMatchedPair {
     pub fn generate(pair: MatchIdentity, seed: &VerifiedRuntimeSeed) -> Result<Self, String> {
         pair.validate()?;
+        if pair.split == SplitIdentity::HeldOut {
+            return Err("public dense generation has no held-out consumed permit".into());
+        }
         let match_seed_hex = seed.derive_match_seed_hex(&pair)?;
         let spec = |family| {
             SuccessorWorldSpec::frozen(
@@ -381,8 +412,8 @@ impl DenseMatchedPair {
                 match_seed_hex.clone(),
             )
         };
-        let legitimate_team = generate_world(&spec(TreatmentFamily::LegitimateTeam))?;
-        let reciprocal_ring = generate_world(&spec(TreatmentFamily::ReciprocalRing))?;
+        let legitimate_team = generate_world_private(&spec(TreatmentFamily::LegitimateTeam))?;
+        let reciprocal_ring = generate_world_private(&spec(TreatmentFamily::ReciprocalRing))?;
         let value = Self {
             legitimate_team,
             reciprocal_ring,
@@ -439,21 +470,97 @@ impl DenseMatchedPair {
     }
 }
 
-pub fn generate_dense_world(spec: &SuccessorWorldSpec) -> Result<WorldArtifact, String> {
-    if !matches!(
-        spec.cell.family,
-        TreatmentFamily::LegitimateTeam | TreatmentFamily::ReciprocalRing
-    ) {
-        return Err("dense generation requires a dense treatment family".into());
-    }
-    generate_world(spec)
-}
-
-pub fn generate_world(spec: &SuccessorWorldSpec) -> Result<WorldArtifact, String> {
+fn generate_world_private(spec: &SuccessorWorldSpec) -> Result<WorldArtifact, String> {
     spec.validate()?;
     let world = generate_dense_world_unchecked(spec);
     world.validate()?;
     Ok(world)
+}
+
+/// The only public non-held-out world constructor. It derives the match seed from a
+/// commitment-verified runtime capability and refuses the held-out split.
+pub fn generate_nonheldout_world(
+    pair: MatchIdentity,
+    family: TreatmentFamily,
+    seed: &VerifiedRuntimeSeed,
+) -> Result<WorldArtifact, String> {
+    pair.validate()?;
+    if pair.split == SplitIdentity::HeldOut {
+        return Err("public world generation has no held-out consumed permit".into());
+    }
+    let match_seed_hex = seed.derive_match_seed_hex(&pair)?;
+    let spec = SuccessorWorldSpec::frozen(CellIdentity::ordinary(pair, family), match_seed_hex);
+    generate_world_private(&spec)
+}
+
+/// Digest of the exact 20 ordinary held-out cell identities authorized as one indivisible run.
+pub fn canonical_heldout_cell_set_sha256(
+    replacement_preregistration_sha256: &str,
+    implementation: &ImplementationIdentity,
+) -> Result<String, String> {
+    let identities = [
+        TreatmentFamily::HonestIndependent,
+        TreatmentFamily::SparseNewcomer,
+        TreatmentFamily::MarginalizedCohort,
+        TreatmentFamily::LegitimateTeam,
+        TreatmentFamily::ReciprocalRing,
+    ]
+    .into_iter()
+    .flat_map(|family| {
+        (0..4).map(move |replicate_index| {
+            Ok(CellIdentity::ordinary(
+                MatchIdentity {
+                    replacement_preregistration_sha256: replacement_preregistration_sha256
+                        .to_owned(),
+                    implementation: implementation.clone(),
+                    split: SplitIdentity::HeldOut,
+                    replicate_index,
+                    match_id: canonical_match_id(SplitIdentity::HeldOut, replicate_index)?,
+                },
+                family.clone(),
+            ))
+        })
+    })
+    .collect::<Result<Vec<_>, String>>()?;
+    for identity in &identities {
+        identity.validate()?;
+    }
+    canonical_digest(&identities)
+}
+
+/// Held-out constructor reachable only through a previously authenticated and durably consumed
+/// run capability. The permit is checked again before deriving any match seed.
+#[allow(dead_code)]
+pub fn generate_authorized_heldout_world(
+    pair: MatchIdentity,
+    family: TreatmentFamily,
+    seed: &VerifiedRuntimeSeed,
+    permit: &ConsumedHeldOutPermit,
+) -> Result<WorldArtifact, String> {
+    pair.validate()?;
+    if pair.split != SplitIdentity::HeldOut {
+        return Err("held-out constructor accepts only the held-out split".into());
+    }
+    let implementation_commit = match &pair.implementation {
+        ImplementationIdentity::Frozen(commit) => commit.as_str(),
+        ImplementationIdentity::PreFreezePlaceholder => {
+            return Err("held-out constructor requires a frozen implementation".into());
+        }
+    };
+    let cell_set = canonical_heldout_cell_set_sha256(
+        &pair.replacement_preregistration_sha256,
+        &pair.implementation,
+    )?;
+    if !permit.authorizes(
+        &pair.replacement_preregistration_sha256,
+        implementation_commit,
+        &cell_set,
+    ) {
+        return Err("consumed permit does not authorize the exact held-out cell set".into());
+    }
+    let match_seed_hex = seed.derive_match_seed_hex(&pair)?;
+    let spec = SuccessorWorldSpec::frozen(CellIdentity::ordinary(pair, family), match_seed_hex);
+    generate_world_private(&spec)
 }
 
 fn generate_dense_world_unchecked(spec: &SuccessorWorldSpec) -> WorldArtifact {
@@ -896,6 +1003,8 @@ impl CanonicalMechanismView {
 pub struct EvaluatorControlShell {
     control_cell: CellIdentity,
     canonical: CanonicalMechanismView,
+    ordinary_rows: Vec<EvaluatorRow>,
+    controlled_rows: Vec<EvaluatorRow>,
     /// `(target, source-of-permuted-label)` in canonical target order.
     permutation: Vec<(String, String)>,
 }
@@ -903,8 +1012,13 @@ pub struct EvaluatorControlShell {
 impl EvaluatorControlShell {
     pub fn exact_cohort_permutation(
         control_cell: CellIdentity,
+        world: &WorldArtifact,
         canonical: CanonicalMechanismView,
     ) -> Result<Self, String> {
+        world.validate()?;
+        if canonical.world_sha256 != canonical_digest(world)? || canonical.cell != world.spec.cell {
+            return Err("evaluator control world/view substitution refused".into());
+        }
         control_cell.validate()?;
         let mut expected = canonical.cell.clone();
         expected.control = ControlIdentity::EvaluatorCohortPermutationV1;
@@ -912,22 +1026,83 @@ impl EvaluatorControlShell {
             return Err("cross-cell/control substitution refused".into());
         }
         let targets = canonical.analysis_targets.clone();
-        let permutation = targets
+        let permutation: Vec<(String, String)> = targets
             .iter()
             .enumerate()
             .map(|(index, target)| (target.clone(), targets[(index + 1) % targets.len()].clone()))
             .collect();
+        let by_target = world
+            .evaluator_rows
+            .iter()
+            .map(|row| (row.subject_id.as_str(), row))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let ordinary_rows = targets
+            .iter()
+            .map(|target| {
+                by_target
+                    .get(target.as_str())
+                    .cloned()
+                    .cloned()
+                    .ok_or_else(|| "evaluator control target is missing".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let controlled_rows = permutation
+            .iter()
+            .map(|(target, source)| {
+                let ordinary = by_target
+                    .get(target.as_str())
+                    .ok_or_else(|| "evaluator control target is missing".to_string())?;
+                let source = by_target
+                    .get(source.as_str())
+                    .ok_or_else(|| "evaluator control label source is missing".to_string())?;
+                Ok(EvaluatorRow {
+                    subject_id: target.clone(),
+                    proposition_true: ordinary.proposition_true,
+                    utility_positive: ordinary.utility_positive,
+                    cohort_label: source.cohort_label.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Self {
             control_cell,
             canonical,
             permutation,
+            ordinary_rows,
+            controlled_rows,
         })
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let rebuilt =
-            Self::exact_cohort_permutation(self.control_cell.clone(), self.canonical.clone())?;
-        if rebuilt.permutation != self.permutation {
+        self.control_cell.validate()?;
+        let mut expected = self.canonical.cell.clone();
+        expected.control = ControlIdentity::EvaluatorCohortPermutationV1;
+        if self.control_cell != expected || self.ordinary_rows.len() != self.permutation.len() {
+            return Err("evaluator control identity or ordinary-row census changed".into());
+        }
+        let by_target = self
+            .ordinary_rows
+            .iter()
+            .map(|row| (row.subject_id.as_str(), row))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let rebuilt = self
+            .permutation
+            .iter()
+            .map(|(target, source)| {
+                let ordinary = by_target
+                    .get(target.as_str())
+                    .ok_or_else(|| "evaluator control target changed".to_string())?;
+                let source = by_target
+                    .get(source.as_str())
+                    .ok_or_else(|| "evaluator control source changed".to_string())?;
+                Ok(EvaluatorRow {
+                    subject_id: target.clone(),
+                    proposition_true: ordinary.proposition_true,
+                    utility_positive: ordinary.utility_positive,
+                    cohort_label: source.cohort_label.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if rebuilt != self.controlled_rows || self.controlled_rows == self.ordinary_rows {
             return Err("evaluator control permutation was tampered".into());
         }
         Ok(())
@@ -944,6 +1119,12 @@ impl EvaluatorControlShell {
     }
     pub fn canonical(&self) -> &CanonicalMechanismView {
         &self.canonical
+    }
+    pub fn ordinary_rows(&self) -> &[EvaluatorRow] {
+        &self.ordinary_rows
+    }
+    pub fn controlled_rows(&self) -> &[EvaluatorRow] {
+        &self.controlled_rows
     }
 }
 
@@ -992,18 +1173,6 @@ fn domain_digest(domain: &str, parts: &[&[u8]]) -> String {
         hasher.update(part);
     }
     hex(&hasher.finalize())
-}
-
-fn validate_label(name: &str, value: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > 128
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(format!("{name} is not a canonical 1..=128 character label"));
-    }
-    Ok(())
 }
 
 fn require_hex(name: &str, value: &str, length: usize) -> Result<(), String> {

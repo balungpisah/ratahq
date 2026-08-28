@@ -1,3 +1,4 @@
+pub mod bounded_artifact;
 pub mod candidate_world_adapter;
 pub mod comparators;
 pub mod error;
@@ -10,6 +11,7 @@ pub mod rational;
 pub mod replacement_preregistration;
 pub mod simulator;
 pub mod successor_analysis;
+pub mod successor_authority;
 pub mod successor_preregistration;
 pub mod successor_runner;
 pub mod successor_world;
