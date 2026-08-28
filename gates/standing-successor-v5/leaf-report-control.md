@@ -1,7 +1,7 @@
 # Standing successor v5 report/control gates
 
-- [x] R1: Public held-out report validity exists only as authenticated exact recomputation against bound worlds and the owning session; structural self-hash validation is nonauthoritative/private.
-  EVIDENCE: structural validation is private; public held-out validity rebuilds all executions, calibration, metrics, control, repeat, census and report under `ActiveHeldOutSession`. The complete release-mode runner contract passes 4/4.
+- [ ] R1: Public held-out report validity exists only as authenticated exact recomputation against bound worlds and the owning session; structural self-hash validation is nonauthoritative/private.
+  EVIDENCE: live-session recomputation passes, but V5R-MAJ-04 proves the persisted result loses authorization provenance and cannot be independently recomputed after deserialization/session expiry.
 
 - [x] R2: Calibration/metric/control products are semantically rebuilt, not merely accepted through self-consistency or an arbitrary authorization digest.
   EVIDENCE: report generation and final envelope validation independently recompute from 20 training plus 20 world-bearing application bundles; coordinated row/execution/report rehash mutations refuse.
