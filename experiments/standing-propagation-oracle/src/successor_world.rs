@@ -23,6 +23,8 @@ pub const SUCCESSOR_WORLD_SCHEMA_V4: &str = "ratahq.standing-successor-world.v4"
 pub const SUCCESSOR_CELL_SCHEMA_V4: &str = "ratahq.standing-successor-cell.v4";
 pub const SUCCESSOR_WORLD_SCHEMA: &str = "ratahq.standing-successor-world.v5";
 pub const SUCCESSOR_CELL_SCHEMA: &str = "ratahq.standing-successor-cell.v5";
+pub const MATCH_SEED_COMMITMENT_MANIFEST_SCHEMA: &str =
+    "ratahq.standing-successor-match-seed-commitments.v6";
 pub const SUCCESSOR_POPULATION_SIZE: u32 = 64;
 pub const SUCCESSOR_OBSERVATION_COUNT: u32 = 128;
 pub const SUCCESSOR_DENSE_COHORT_SIZE: u32 = 8;
@@ -137,6 +139,108 @@ impl MatchIdentity {
         self.validate()?;
         canonical_digest(self)
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchSeedCommitment {
+    pub pair: MatchIdentity,
+    pub match_seed_commitment_sha256: String,
+}
+
+impl MatchSeedCommitment {
+    pub fn from_disclosed_seed(pair: MatchIdentity, match_seed_hex: &str) -> Result<Self, String> {
+        pair.validate()?;
+        if pair.split != SplitIdentity::HeldOut || !is_lower_hex(match_seed_hex, 64) {
+            return Err("match-seed commitment requires one held-out pair and 64-hex seed".into());
+        }
+        Ok(Self {
+            match_seed_commitment_sha256: match_seed_commitment(&pair, match_seed_hex)?,
+            pair,
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.pair.validate()?;
+        if self.pair.split != SplitIdentity::HeldOut
+            || !is_lower_hex(&self.match_seed_commitment_sha256, 64)
+        {
+            return Err("invalid held-out match-seed commitment entry".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchSeedCommitmentManifest {
+    pub schema_version: String,
+    pub entries: [MatchSeedCommitment; 4],
+}
+
+impl MatchSeedCommitmentManifest {
+    pub fn new(entries: [MatchSeedCommitment; 4]) -> Result<Self, String> {
+        let manifest = Self {
+            schema_version: MATCH_SEED_COMMITMENT_MANIFEST_SCHEMA.to_owned(),
+            entries,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != MATCH_SEED_COMMITMENT_MANIFEST_SCHEMA {
+            return Err("unsupported match-seed commitment manifest schema".into());
+        }
+        for (replicate, entry) in self.entries.iter().enumerate() {
+            entry.validate()?;
+            if entry.pair.replicate_index != replicate as u32
+                || entry.pair.match_id
+                    != canonical_match_id(SplitIdentity::HeldOut, replicate as u32)?
+            {
+                return Err("match-seed commitment census/order changed".into());
+            }
+        }
+        let first = &self.entries[0].pair;
+        if self.entries.iter().any(|entry| {
+            entry.pair.replacement_preregistration_sha256
+                != first.replacement_preregistration_sha256
+                || entry.pair.implementation != first.implementation
+        }) {
+            return Err("match-seed commitment lineage changed across replicates".into());
+        }
+        Ok(())
+    }
+
+    pub fn canonical_sha256(&self) -> Result<String, String> {
+        self.validate()?;
+        canonical_digest(self)
+    }
+
+    pub fn verify_world(&self, world: &WorldArtifact) -> Result<(), String> {
+        self.validate()?;
+        let pair = &world.spec.cell.pair;
+        let entry = self
+            .entries
+            .get(pair.replicate_index as usize)
+            .ok_or_else(|| "held-out world replicate is outside commitment census".to_string())?;
+        if &entry.pair != pair
+            || entry.match_seed_commitment_sha256
+                != match_seed_commitment(pair, &world.spec.match_seed_hex)?
+        {
+            return Err("held-out match seed does not match approved precommitment".into());
+        }
+        Ok(())
+    }
+}
+
+fn match_seed_commitment(pair: &MatchIdentity, match_seed_hex: &str) -> Result<String, String> {
+    let pair_bytes = serde_json::to_vec(pair)
+        .map_err(|error| format!("cannot encode match identity: {error}"))?;
+    Ok(domain_digest(
+        "ratahq/standing-successor/match-seed-commitment/v6",
+        &[&pair_bytes, match_seed_hex.as_bytes()],
+    ))
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -511,6 +615,7 @@ impl WorldArtifact {
     pub fn restore_committed_audit_provenance(
         &mut self,
         authority: &VerifiedAuditAuthority,
+        match_seed_manifest: &MatchSeedCommitmentManifest,
     ) -> Result<(), String> {
         if self.spec.cell.pair.split != SplitIdentity::HeldOut {
             return Err("audit provenance accepts only held-out worlds".into());
@@ -533,6 +638,12 @@ impl WorldArtifact {
         {
             return Err("committed audit authority does not bind this held-out cell set".into());
         }
+        if match_seed_manifest.canonical_sha256()?
+            != lineage.match_seed_commitment_manifest_sha256()
+        {
+            return Err("committed audit authority does not bind the match-seed manifest".into());
+        }
+        match_seed_manifest.verify_world(self)?;
         self.runtime_provenance = RuntimeWorldProvenance::CommittedAudit {
             campaign_digest_sha256: authority.campaign_digest_sha256().to_owned(),
             committed_payload_sha256: authority.committed_payload_sha256().to_owned(),

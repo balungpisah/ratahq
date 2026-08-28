@@ -1,3 +1,18 @@
+---
+type: Prior Art
+title: Standing successor v6 exact-review reconciliation
+description: Consolidated refusal findings and bounded post-review repair status for the exact v6 custody and audit target.
+tags:
+  - standing
+  - review
+  - custody
+  - audit
+status: draft
+normative_stability: proposed
+mechanism_maturity: candidate
+evidence_level: direct
+---
+
 # Standing successor v6 review 5a00ba1 reconciliation
 
 Three isolated read-only reviews examined exact target `5a00ba1d79abee82a1024c66a62a93b589bf1717`. All returned **REFUSE**. No reviewer accessed protected seed/private-key contents or created receipts, authorization, nonces, worlds, results or held-out coordinates.
@@ -21,3 +36,20 @@ The strongest consolidated register is **5 Blockers, 6 Majors, 2 Minors and 3 re
 | V6R-MIN-02 | Interpretation manifest does not enforce a complete disclosure artifact. | Add canonical all-metric disclosure or narrow claims to authenticated package semantics. |
 
 Retained strengths: descriptor-relative no-follow traversal is real; total-byte caps/private wrappers are useful; exact report semantics and post-expiry signed-history verification remain valuable conditional building blocks. V6 remains pre-result and authorizes nothing.
+
+## Post-review repair progress
+
+The working successor after `5a00ba1` now removes generic arbitrary-byte commitment and separates a
+typed scientific payload digest from its later proof-bearing canonical envelope. External ambiguity
+returns a resumable typed state, wall time is freshly sampled around the custodian response, a
+durable local replica is never mistaken for external authority, and cleanup cannot revoke a durable
+link. Exact nested caps are enforced before serde. Held-out worlds must match an approval-bound
+four-entry match-seed commitment manifest before audit provenance can be restored. The canonical
+proof-bearing envelope, not the interpretation manifest alone, is the complete disclosure artifact.
+The Linux/arm64 publication replay is now digest-pinned and tracked.
+
+These repairs address V6R-BLK-03/04/05, V6R-MAJ-01/02/03/04/05/06 and V6R-MIN-02 at the repository
+mechanism level, but do not constitute approval. V6R-BLK-01/02 still require independently
+administered identities and atomic one-time seed release; V6R-MIN-01 remains open; and there is no
+owning prepared-payload producer or positive externally committed full-envelope replay. The exact
+successor must therefore remain pre-result and unauthorized pending another isolated review.

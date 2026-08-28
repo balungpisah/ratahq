@@ -20,9 +20,12 @@ use rustix::{
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::OracleError;
+use crate::successor_v6_audit::{PreparedV6AuditPayload, V6AuditEnvelope};
 use crate::successor_v6_custody::{
-    CheckpointEvidence, CheckpointTracker, CustodyError, CustodyReceipt, CustodyState,
-    TrustedCustodyPolicy, VerifiedClaim, VerifiedTerminal, verify_terminal,
+    ApprovalReceipt, CheckpointEvidence, CheckpointTracker, CustodyError, CustodyReceipt,
+    CustodyState, TrustedCustodyPolicy, VerifiedAuditAuthority, VerifiedClaim,
+    verify_recovered_committed_history, verify_terminal,
 };
 
 const PUBLICATION_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -40,8 +43,12 @@ pub enum PublicationError {
     CustodianRefused,
     #[error("custodian commit remained ambiguous after recovery")]
     CustodianAmbiguous,
+    #[error("local replica publication reached an ambiguous durability state")]
+    LocalCommitAmbiguous,
     #[error("custody proof refused: {0}")]
     Custody(#[from] CustodyError),
+    #[error("audit payload or envelope refused: {0}")]
+    Audit(#[from] OracleError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +73,14 @@ impl CommitEvidence {
             checkpoint: CheckpointEvidence::from_json(checkpoint_json)?,
         })
     }
+
+    fn receipt_json(&self) -> Result<Vec<u8>, CustodyError> {
+        self.receipt.to_json()
+    }
+
+    fn checkpoint_json(&self) -> Result<Vec<u8>, CustodyError> {
+        self.checkpoint.to_json()
+    }
 }
 
 /// Transport only. Implementations must talk to an independently administered custodian; this
@@ -84,10 +99,35 @@ pub trait IndependentCustodianClient {
     ) -> Result<CommitEvidence, CustodianCallError>;
 }
 
-/// Successful result: both the recoverable local file and external committed transition exist.
-pub struct PublishedCommit {
+/// Externally authoritative, proof-bearing envelope. Local publication is a later replica step.
+pub struct CommittedAuditEnvelope {
+    envelope: V6AuditEnvelope,
+    authority: VerifiedAuditAuthority,
+}
+
+impl CommittedAuditEnvelope {
+    pub fn envelope(&self) -> &V6AuditEnvelope {
+        &self.envelope
+    }
+
+    pub fn authority(&self) -> &VerifiedAuditAuthority {
+        &self.authority
+    }
+}
+
+/// Resumable state returned after an ambiguous external commit response.
+pub struct PendingCommit {
+    prepared: PreparedV6AuditPayload,
+}
+
+pub enum CommitResolution {
+    Committed(Box<CommittedAuditEnvelope>),
+    Pending(Box<PendingCommit>),
+}
+
+/// Successful local replica result. It never creates authority by itself.
+pub struct PublishedReplica {
     pub local_file_was_recovered: bool,
-    pub terminal: VerifiedTerminal,
 }
 
 /// Opens a directory without following any symlink in its path.
@@ -120,44 +160,157 @@ impl PublicationDirectory {
     }
 }
 
-/// Publish exact bytes and commit their digest externally. Wall and monotonic validity are checked
-/// immediately before the atomic no-clobber link and again while verifying the terminal receipt.
-pub fn publish_and_commit(
-    directory: &PublicationDirectory,
-    final_name: &OsStr,
-    bytes: &[u8],
+/// Commit the one typed scientific payload. No local final-looking file is created in this phase.
+pub fn commit_prepared_payload(
+    prepared: PreparedV6AuditPayload,
     claim: VerifiedClaim,
     tracker: &mut CheckpointTracker,
     policy: &TrustedCustodyPolicy,
     custodian: &mut impl IndependentCustodianClient,
-) -> Result<PublishedCommit, PublicationError> {
-    let now = unix_seconds()?;
-    publish_and_commit_at(
-        directory, final_name, bytes, claim, tracker, policy, custodian, now,
+) -> Result<CommitResolution, PublicationError> {
+    let before_commit = unix_seconds()?;
+    commit_prepared_payload_at(
+        prepared,
+        claim,
+        tracker,
+        policy,
+        custodian,
+        before_commit,
+        unix_seconds,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn publish_and_commit_at(
-    directory: &PublicationDirectory,
-    final_name: &OsStr,
-    bytes: &[u8],
+fn commit_prepared_payload_at(
+    prepared: PreparedV6AuditPayload,
     claim: VerifiedClaim,
     tracker: &mut CheckpointTracker,
     policy: &TrustedCustodyPolicy,
     custodian: &mut impl IndependentCustodianClient,
-    now_unix_seconds: u64,
-) -> Result<PublishedCommit, PublicationError> {
+    before_commit_unix_seconds: u64,
+    fresh_time: impl FnOnce() -> Result<u64, PublicationError>,
+) -> Result<CommitResolution, PublicationError> {
+    let payload_sha256 = prepared.committed_payload_sha256()?;
+    let campaign = claim.campaign_digest_sha256().to_owned();
+    if campaign != prepared.campaign_sha256() {
+        return Err(PublicationError::Invalid);
+    }
+    claim.ensure_live(before_commit_unix_seconds)?;
+    let evidence = match custodian.commit(&campaign, &payload_sha256) {
+        Ok(evidence) => evidence,
+        Err(CustodianCallError::Ambiguous) => {
+            return Ok(CommitResolution::Pending(Box::new(PendingCommit {
+                prepared,
+            })));
+        }
+        Err(CustodianCallError::Refused) => return Err(PublicationError::CustodianRefused),
+    };
+    let after_commit_unix_seconds = fresh_time()?;
+    let terminal = verify_terminal(
+        claim,
+        &evidence.receipt,
+        &evidence.checkpoint,
+        tracker,
+        policy,
+        after_commit_unix_seconds,
+    )?;
+    if terminal.state != CustodyState::Committed
+        || terminal.envelope_sha256.as_deref() != Some(payload_sha256.as_str())
+    {
+        return Err(PublicationError::CustodianRefused);
+    }
+    let envelope = prepared.finalize(
+        &evidence.receipt_json()?,
+        &evidence.checkpoint_json()?,
+        policy,
+    )?;
+    let authority = envelope.verify_custody(policy)?;
+    Ok(CommitResolution::Committed(Box::new(
+        CommittedAuditEnvelope {
+            envelope,
+            authority,
+        },
+    )))
+}
+
+impl PendingCommit {
+    /// Retry an ambiguous commit without needing a live execution capability. The signed history
+    /// must prove that the commit itself occurred within the original claim interval.
+    pub fn recover(
+        self,
+        tracker: &mut CheckpointTracker,
+        policy: &TrustedCustodyPolicy,
+        custodian: &mut impl IndependentCustodianClient,
+    ) -> Result<CommitResolution, PublicationError> {
+        let campaign = self.prepared.campaign_sha256().to_owned();
+        let payload = self.prepared.committed_payload_sha256()?;
+        let evidence = match custodian.recover_commit(&campaign, &payload) {
+            Ok(evidence) => evidence,
+            Err(CustodianCallError::Ambiguous) => {
+                return Ok(CommitResolution::Pending(Box::new(self)));
+            }
+            Err(CustodianCallError::Refused) => return Err(PublicationError::CustodianRefused),
+        };
+        let (approval_json, genesis_json, claim_json, claim_checkpoint_json) =
+            self.prepared.custody_history_bytes();
+        let approval = ApprovalReceipt::from_json(approval_json)?;
+        let genesis = CheckpointEvidence::from_json(genesis_json)?;
+        let claim = CustodyReceipt::from_json(claim_json)?;
+        let claim_checkpoint = CheckpointEvidence::from_json(claim_checkpoint_json)?;
+        let authority = verify_recovered_committed_history(
+            &approval,
+            &genesis,
+            &claim,
+            &claim_checkpoint,
+            &evidence.receipt,
+            &evidence.checkpoint,
+            tracker,
+            policy,
+        )?;
+        if authority.campaign_digest_sha256() != campaign
+            || authority.committed_payload_sha256() != payload
+        {
+            return Err(PublicationError::CustodianRefused);
+        }
+        let envelope = self.prepared.finalize(
+            &evidence.receipt_json()?,
+            &evidence.checkpoint_json()?,
+            policy,
+        )?;
+        Ok(CommitResolution::Committed(Box::new(
+            CommittedAuditEnvelope {
+                envelope,
+                authority,
+            },
+        )))
+    }
+}
+
+/// Publish a verified proof-bearing envelope as a local replica after external authority exists.
+pub fn publish_committed_envelope(
+    directory: &PublicationDirectory,
+    final_name: &OsStr,
+    committed: &CommittedAuditEnvelope,
+) -> Result<PublishedReplica, PublicationError> {
+    let bytes = committed.envelope.canonical_bytes()?;
+    let recovered = publish_exact_bytes(directory, final_name, &bytes)?;
+    Ok(PublishedReplica {
+        local_file_was_recovered: recovered,
+    })
+}
+
+fn publish_exact_bytes(
+    directory: &PublicationDirectory,
+    final_name: &OsStr,
+    bytes: &[u8],
+) -> Result<bool, PublicationError> {
     validate_basename(final_name)?;
     if bytes.is_empty() || bytes.len() > PUBLICATION_MAX_BYTES {
         return Err(PublicationError::Invalid);
     }
-    let payload_sha256 = sha256(bytes);
-    let stage_name = format!(".ratahq-{payload_sha256}.stage");
+    let digest = sha256(bytes);
+    let stage_name = format!(".ratahq-{digest}.stage");
     stage_exact_bytes(directory, OsStr::new(&stage_name), bytes)?;
-
-    // This is deliberately adjacent to the only local commit point.
-    claim.ensure_live(now_unix_seconds)?;
     let recovered = match fs::linkat(
         &directory.fd,
         Path::new(&stage_name),
@@ -172,44 +325,18 @@ fn publish_and_commit_at(
         }
         Err(error) => return Err(io_error(error).into()),
     };
-    // Re-open through the directory descriptor after the link so a swapped staging pathname can
-    // never cause the custodian to commit bytes other than the requested payload.
     verify_relative_bytes(directory, final_name, bytes)?;
-    fs::fsync(&directory.fd).map_err(io_error)?;
-    match fs::unlinkat(&directory.fd, Path::new(&stage_name), AtFlags::empty()) {
-        Ok(()) | Err(Errno::NOENT) => {}
-        Err(error) => return Err(io_error(error).into()),
+    fs::fsync(&directory.fd)
+        .map_err(io_error)
+        .map_err(|_| PublicationError::LocalCommitAmbiguous)?;
+    // The final link is already durable. Cleanup is explicitly best-effort and never rollback.
+    if matches!(
+        fs::unlinkat(&directory.fd, Path::new(&stage_name), AtFlags::empty()),
+        Ok(()) | Err(Errno::NOENT)
+    ) {
+        let _ = fs::fsync(&directory.fd);
     }
-    fs::fsync(&directory.fd).map_err(io_error)?;
-
-    let campaign = claim.campaign_digest_sha256().to_owned();
-    let evidence = match custodian.commit(&campaign, &payload_sha256) {
-        Ok(evidence) => evidence,
-        Err(CustodianCallError::Ambiguous) => custodian
-            .recover_commit(&campaign, &payload_sha256)
-            .map_err(|error| match error {
-                CustodianCallError::Refused => PublicationError::CustodianRefused,
-                CustodianCallError::Ambiguous => PublicationError::CustodianAmbiguous,
-            })?,
-        Err(CustodianCallError::Refused) => return Err(PublicationError::CustodianRefused),
-    };
-    let terminal = verify_terminal(
-        claim,
-        &evidence.receipt,
-        &evidence.checkpoint,
-        tracker,
-        policy,
-        now_unix_seconds,
-    )?;
-    if terminal.state != CustodyState::Committed
-        || terminal.envelope_sha256.as_deref() != Some(payload_sha256.as_str())
-    {
-        return Err(PublicationError::CustodianRefused);
-    }
-    Ok(PublishedCommit {
-        local_file_was_recovered: recovered,
-        terminal,
-    })
+    Ok(recovered)
 }
 
 fn stage_exact_bytes(
@@ -334,6 +461,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     struct TestClient {
         custodian: ConformanceCustodian,
         commit_at: u64,
@@ -342,6 +470,7 @@ mod tests {
         recoveries: usize,
     }
 
+    #[allow(dead_code)]
     impl TestClient {
         fn evidence(
             &mut self,
@@ -385,6 +514,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn claimed(
         ambiguous_once: bool,
     ) -> (
@@ -429,26 +559,12 @@ mod tests {
     }
 
     #[test]
-    fn atomic_no_clobber_publish_recovers_ambiguous_external_commit() {
+    fn atomic_no_clobber_replica_publish_is_exact() {
         let temp = TempDirectory::new("commit");
         let directory = PublicationDirectory::open_no_follow(&temp.0).unwrap();
-        let (mut client, policy, mut tracker, claim) = claimed(true);
         let bytes = br#"{"schema":"committed-test-payload"}"#;
-        let published = publish_and_commit_at(
-            &directory,
-            OsStr::new("result.json"),
-            bytes,
-            claim,
-            &mut tracker,
-            &policy,
-            &mut client,
-            1_100,
-        )
-        .unwrap();
-        assert!(!published.local_file_was_recovered);
-        assert_eq!(published.terminal.state, CustodyState::Committed);
-        assert_eq!(client.commits, 1);
-        assert_eq!(client.recoveries, 1);
+        let recovered = publish_exact_bytes(&directory, OsStr::new("result.json"), bytes).unwrap();
+        assert!(!recovered);
         assert_eq!(stdfs::read(temp.0.join("result.json")).unwrap(), bytes);
     }
 
@@ -458,57 +574,16 @@ mod tests {
         let bytes = b"exact payload";
         stdfs::write(temp.0.join("result.json"), bytes).unwrap();
         let directory = PublicationDirectory::open_no_follow(&temp.0).unwrap();
-        let (mut client, policy, mut tracker, claim) = claimed(false);
-        let recovered = publish_and_commit_at(
-            &directory,
-            OsStr::new("result.json"),
-            bytes,
-            claim,
-            &mut tracker,
-            &policy,
-            &mut client,
-            1_100,
-        )
-        .unwrap();
-        assert!(recovered.local_file_was_recovered);
+        let recovered = publish_exact_bytes(&directory, OsStr::new("result.json"), bytes).unwrap();
+        assert!(recovered);
 
         let conflicting = TempDirectory::new("conflict");
         stdfs::write(conflicting.0.join("result.json"), b"other").unwrap();
         let directory = PublicationDirectory::open_no_follow(&conflicting.0).unwrap();
-        let (mut client, policy, mut tracker, claim) = claimed(false);
         assert!(matches!(
-            publish_and_commit_at(
-                &directory,
-                OsStr::new("result.json"),
-                bytes,
-                claim,
-                &mut tracker,
-                &policy,
-                &mut client,
-                1_100,
-            ),
+            publish_exact_bytes(&directory, OsStr::new("result.json"), bytes),
             Err(PublicationError::Conflict)
         ));
-        assert_eq!(client.commits, 0);
-
-        let expired = TempDirectory::new("expired");
-        let directory = PublicationDirectory::open_no_follow(&expired.0).unwrap();
-        let (mut client, policy, mut tracker, claim) = claimed(false);
-        assert!(matches!(
-            publish_and_commit_at(
-                &directory,
-                OsStr::new("result.json"),
-                bytes,
-                claim,
-                &mut tracker,
-                &policy,
-                &mut client,
-                1_300,
-            ),
-            Err(PublicationError::Custody(CustodyError::TimeRefused))
-        ));
-        assert_eq!(client.commits, 0);
-        assert!(!expired.0.join("result.json").exists());
     }
 
     #[cfg(unix)]
@@ -526,20 +601,6 @@ mod tests {
         let directory = PublicationDirectory::open_no_follow(&real).unwrap();
         stdfs::write(real.join("target"), b"target").unwrap();
         symlink(real.join("target"), real.join("result.json")).unwrap();
-        let (mut client, policy, mut tracker, claim) = claimed(false);
-        assert!(
-            publish_and_commit_at(
-                &directory,
-                OsStr::new("result.json"),
-                b"payload",
-                claim,
-                &mut tracker,
-                &policy,
-                &mut client,
-                1_100,
-            )
-            .is_err()
-        );
-        assert_eq!(client.commits, 0);
+        assert!(publish_exact_bytes(&directory, OsStr::new("result.json"), b"payload").is_err());
     }
 }

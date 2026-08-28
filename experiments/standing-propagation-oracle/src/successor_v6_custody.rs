@@ -64,6 +64,7 @@ pub struct CampaignLineage {
     tracked_review_report_sha256: String,
     canonical_heldout_cell_set_sha256: String,
     seed_commitment_sha256: String,
+    match_seed_commitment_manifest_sha256: String,
     interpretation_manifest_sha256: String,
     approver_key_sha256: String,
     custodian_key_sha256: String,
@@ -79,6 +80,7 @@ struct CampaignLineageWire {
     tracked_review_report_sha256: String,
     canonical_heldout_cell_set_sha256: String,
     seed_commitment_sha256: String,
+    match_seed_commitment_manifest_sha256: String,
     interpretation_manifest_sha256: String,
     approver_key_sha256: String,
     custodian_key_sha256: String,
@@ -94,6 +96,7 @@ impl CampaignLineage {
         tracked_review_report_sha256: &str,
         canonical_heldout_cell_set_sha256: &str,
         seed_commitment_sha256: &str,
+        match_seed_commitment_manifest_sha256: &str,
         interpretation_manifest_sha256: &str,
         approver_key_sha256: &str,
         custodian_key_sha256: &str,
@@ -106,6 +109,7 @@ impl CampaignLineage {
             tracked_review_report_sha256: tracked_review_report_sha256.to_owned(),
             canonical_heldout_cell_set_sha256: canonical_heldout_cell_set_sha256.to_owned(),
             seed_commitment_sha256: seed_commitment_sha256.to_owned(),
+            match_seed_commitment_manifest_sha256: match_seed_commitment_manifest_sha256.to_owned(),
             interpretation_manifest_sha256: interpretation_manifest_sha256.to_owned(),
             approver_key_sha256: approver_key_sha256.to_owned(),
             custodian_key_sha256: custodian_key_sha256.to_owned(),
@@ -139,6 +143,10 @@ impl CampaignLineage {
         &self.seed_commitment_sha256
     }
 
+    pub fn match_seed_commitment_manifest_sha256(&self) -> &str {
+        &self.match_seed_commitment_manifest_sha256
+    }
+
     pub fn interpretation_manifest_sha256(&self) -> &str {
         &self.interpretation_manifest_sha256
     }
@@ -150,6 +158,7 @@ impl CampaignLineage {
             && is_lower_hex(&self.tracked_review_report_sha256, 64)
             && is_lower_hex(&self.canonical_heldout_cell_set_sha256, 64)
             && is_lower_hex(&self.seed_commitment_sha256, 64)
+            && is_lower_hex(&self.match_seed_commitment_manifest_sha256, 64)
             && is_lower_hex(&self.interpretation_manifest_sha256, 64)
             && is_lower_hex(&self.approver_key_sha256, 64)
             && is_lower_hex(&self.custodian_key_sha256, 64)
@@ -167,6 +176,7 @@ impl From<CampaignLineageWire> for CampaignLineage {
             tracked_review_report_sha256: value.tracked_review_report_sha256,
             canonical_heldout_cell_set_sha256: value.canonical_heldout_cell_set_sha256,
             seed_commitment_sha256: value.seed_commitment_sha256,
+            match_seed_commitment_manifest_sha256: value.match_seed_commitment_manifest_sha256,
             interpretation_manifest_sha256: value.interpretation_manifest_sha256,
             approver_key_sha256: value.approver_key_sha256,
             custodian_key_sha256: value.custodian_key_sha256,
@@ -184,6 +194,9 @@ impl From<&CampaignLineage> for CampaignLineageWire {
             tracked_review_report_sha256: value.tracked_review_report_sha256.clone(),
             canonical_heldout_cell_set_sha256: value.canonical_heldout_cell_set_sha256.clone(),
             seed_commitment_sha256: value.seed_commitment_sha256.clone(),
+            match_seed_commitment_manifest_sha256: value
+                .match_seed_commitment_manifest_sha256
+                .clone(),
             interpretation_manifest_sha256: value.interpretation_manifest_sha256.clone(),
             approver_key_sha256: value.approver_key_sha256.clone(),
             custodian_key_sha256: value.custodian_key_sha256.clone(),
@@ -978,6 +991,33 @@ pub fn verify_committed_history(
     })
 }
 
+/// Recover a terminal commit after transport ambiguity while advancing a tracker that already
+/// verified the claim transition. The complete history is independently reverified first.
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub fn verify_recovered_committed_history(
+    approval_receipt: &ApprovalReceipt,
+    genesis_checkpoint: &CheckpointEvidence,
+    claim_receipt: &CustodyReceipt,
+    claim_checkpoint: &CheckpointEvidence,
+    commit_receipt: &CustodyReceipt,
+    commit_checkpoint: &CheckpointEvidence,
+    tracker: &mut CheckpointTracker,
+    policy: &TrustedCustodyPolicy,
+) -> Result<VerifiedAuditAuthority, CustodyError> {
+    let authority = verify_committed_history(
+        approval_receipt,
+        genesis_checkpoint,
+        claim_receipt,
+        claim_checkpoint,
+        commit_receipt,
+        commit_checkpoint,
+        policy,
+    )?;
+    tracker.advance(commit_receipt, commit_checkpoint, policy)?;
+    Ok(authority)
+}
+
 fn verify_receipt_signature(
     receipt: &CustodyReceipt,
     policy: &TrustedCustodyPolicy,
@@ -1040,10 +1080,91 @@ fn parse_bounded<T: DeserializeOwned>(bytes: &[u8], max: usize) -> Result<T, Cus
     if bytes.len() > max {
         return Err(CustodyError::TooLarge);
     }
+    preflight_custody_json(bytes)?;
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value = T::deserialize(&mut deserializer).map_err(|_| CustodyError::Malformed)?;
     deserializer.end().map_err(|_| CustodyError::Malformed)?;
     Ok(value)
+}
+
+fn preflight_custody_json(bytes: &[u8]) -> Result<(), CustodyError> {
+    const MAX_DEPTH: usize = 16;
+    const MAX_ENTRIES: u8 = 16;
+    const MAX_STRING_BYTES: usize = 8 * 1024;
+    const MAX_SCALAR_BYTES: usize = 512;
+
+    let mut delimiters = [0_u8; MAX_DEPTH];
+    let mut entries = [0_u8; MAX_DEPTH];
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut string_len = 0usize;
+    let mut scalar_len = 0usize;
+    for &byte in bytes {
+        if in_string {
+            string_len = string_len.saturating_add(1);
+            if string_len > MAX_STRING_BYTES {
+                return Err(CustodyError::TooLarge);
+            }
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+                string_len = 0;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => {
+                in_string = true;
+                scalar_len = 0;
+            }
+            b'[' | b'{' => {
+                if depth == MAX_DEPTH {
+                    return Err(CustodyError::TooLarge);
+                }
+                delimiters[depth] = byte;
+                entries[depth] = 1;
+                depth += 1;
+                scalar_len = 0;
+            }
+            b']' | b'}' => {
+                if depth == 0 {
+                    return Err(CustodyError::Malformed);
+                }
+                let expected = if byte == b']' { b'[' } else { b'{' };
+                depth -= 1;
+                if delimiters[depth] != expected {
+                    return Err(CustodyError::Malformed);
+                }
+                scalar_len = 0;
+            }
+            b',' => {
+                if depth == 0 {
+                    return Err(CustodyError::Malformed);
+                }
+                let index = depth - 1;
+                entries[index] = entries[index].saturating_add(1);
+                if entries[index] > MAX_ENTRIES {
+                    return Err(CustodyError::TooLarge);
+                }
+                scalar_len = 0;
+            }
+            b':' | b' ' | b'\n' | b'\r' | b'\t' => scalar_len = 0,
+            _ => {
+                scalar_len = scalar_len.saturating_add(1);
+                if scalar_len > MAX_SCALAR_BYTES {
+                    return Err(CustodyError::TooLarge);
+                }
+            }
+        }
+    }
+    if in_string || depth != 0 {
+        return Err(CustodyError::Malformed);
+    }
+    Ok(())
 }
 
 fn canonical_round_trip(input: &[u8], canonical: &[u8]) -> Result<(), CustodyError> {
@@ -1189,6 +1310,7 @@ pub mod conformance {
                 &"4".repeat(64),
                 &"5".repeat(64),
                 &"6".repeat(64),
+                &"8".repeat(64),
                 &"7".repeat(64),
                 &sha256_hex(self.approver.verifying_key().as_bytes()),
                 &sha256_hex(self.custodian.verifying_key().as_bytes()),
