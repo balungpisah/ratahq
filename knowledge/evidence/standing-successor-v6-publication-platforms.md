@@ -21,8 +21,8 @@ campaign, grant seed access, demonstrate an external custodian, or establish a s
 
 | Platform | Rust | Contract | Result |
 |---|---|---|---|
-| macOS arm64 (native) | repository toolchain | `successor_v6_publication` unit contract | 3/3 passed on 2026-08-29 |
-| Linux arm64 (Debian bookworm container) | Rust 1.97.1 | same source and contract | 3/3 passed on 2026-08-29 |
+| macOS arm64 (native) | repository toolchain | `successor_v6_publication` unit contract | 4/4 passed on 2026-08-29 |
+| Linux arm64 (Debian bookworm container) | Rust 1.97.1 | same source and contract | 4/4 passed on 2026-08-29 |
 
 The Linux run used image digest
 `sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3`.
@@ -34,5 +34,7 @@ scripts/test_standing_successor_v6_publication_linux.sh
 
 The script pins both `linux/arm64` and the image digest, copies the repository without `.git`,
 `.qoder`, or prior Cargo targets into a disposable directory, and runs only the publication unit
-contract. A successful rerun is necessary evidence for the declared matrix; it is not evidence for
-platforms absent from the table.
+contract. The contract includes a same-byte stage-path replacement mutation and refuses it when the
+linked device/inode differs from the staged file descriptor retained by the publisher. A successful
+rerun is necessary evidence for the declared matrix; it is not evidence for platforms absent from
+the table.

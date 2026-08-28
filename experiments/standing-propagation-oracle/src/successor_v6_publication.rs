@@ -8,7 +8,9 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{Read, Write},
+    os::unix::fs::MetadataExt,
     path::{Component, Path},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -30,6 +32,8 @@ use crate::successor_v6_custody::{
 
 const PUBLICATION_MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BASENAME_BYTES: usize = 255;
+const MAX_STAGE_CREATE_ATTEMPTS: usize = 16;
+static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum PublicationError {
@@ -309,8 +313,7 @@ fn publish_exact_bytes(
         return Err(PublicationError::Invalid);
     }
     let digest = sha256(bytes);
-    let stage_name = format!(".ratahq-{digest}.stage");
-    stage_exact_bytes(directory, OsStr::new(&stage_name), bytes)?;
+    let (stage_name, stage_file) = create_stage_exact_bytes(directory, &digest, bytes)?;
     let recovered = match fs::linkat(
         &directory.fd,
         Path::new(&stage_name),
@@ -325,6 +328,9 @@ fn publish_exact_bytes(
         }
         Err(error) => return Err(io_error(error).into()),
     };
+    if !recovered && !relative_name_matches_file(directory, final_name, &stage_file)? {
+        return Err(PublicationError::Conflict);
+    }
     verify_relative_bytes(directory, final_name, bytes)?;
     fs::fsync(&directory.fd)
         .map_err(io_error)
@@ -339,27 +345,49 @@ fn publish_exact_bytes(
     Ok(recovered)
 }
 
-fn stage_exact_bytes(
+fn create_stage_exact_bytes(
     directory: &PublicationDirectory,
-    stage_name: &OsStr,
+    digest: &str,
     bytes: &[u8],
-) -> Result<(), PublicationError> {
+) -> Result<(String, File), PublicationError> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match fs::openat(
-        &directory.fd,
-        Path::new(stage_name),
-        flags,
-        Mode::RUSR | Mode::WUSR,
-    ) {
-        Ok(fd) => {
-            let mut file = File::from(fd);
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            Ok(())
+    for _ in 0..MAX_STAGE_CREATE_ATTEMPTS {
+        let sequence = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let stage_name = format!(".ratahq-{digest}-{}-{sequence}.stage", std::process::id());
+        match fs::openat(
+            &directory.fd,
+            Path::new(&stage_name),
+            flags,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(fd) => {
+                let mut file = File::from(fd);
+                file.write_all(bytes)?;
+                file.sync_all()?;
+                return Ok((stage_name, file));
+            }
+            Err(Errno::EXIST) => continue,
+            Err(error) => return Err(io_error(error).into()),
         }
-        Err(Errno::EXIST) => verify_relative_bytes(directory, stage_name, bytes),
-        Err(error) => Err(io_error(error).into()),
     }
+    Err(PublicationError::Conflict)
+}
+
+fn relative_name_matches_file(
+    directory: &PublicationDirectory,
+    name: &OsStr,
+    expected_file: &File,
+) -> Result<bool, PublicationError> {
+    let fd = fs::openat(
+        &directory.fd,
+        Path::new(name),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io_error)?;
+    let actual = File::from(fd).metadata()?;
+    let expected = expected_file.metadata()?;
+    Ok(actual.dev() == expected.dev() && actual.ino() == expected.ino())
 }
 
 fn verify_relative_bytes(
@@ -602,5 +630,31 @@ mod tests {
         stdfs::write(real.join("target"), b"target").unwrap();
         symlink(real.join("target"), real.join("result.json")).unwrap();
         assert!(publish_exact_bytes(&directory, OsStr::new("result.json"), b"payload").is_err());
+    }
+
+    #[test]
+    fn replaced_stage_path_cannot_masquerade_as_the_opened_inode() {
+        let temp = TempDirectory::new("stage-replacement");
+        let directory = PublicationDirectory::open_no_follow(&temp.0).unwrap();
+        let bytes = b"same bytes do not imply same inode";
+        let digest = sha256(bytes);
+        let (stage_name, stage_file) =
+            create_stage_exact_bytes(&directory, &digest, bytes).unwrap();
+
+        stdfs::remove_file(temp.0.join(&stage_name)).unwrap();
+        stdfs::write(temp.0.join(&stage_name), bytes).unwrap();
+        fs::linkat(
+            &directory.fd,
+            Path::new(&stage_name),
+            &directory.fd,
+            Path::new("poisoned.json"),
+            AtFlags::empty(),
+        )
+        .unwrap();
+
+        assert!(
+            !relative_name_matches_file(&directory, OsStr::new("poisoned.json"), &stage_file)
+                .unwrap()
+        );
     }
 }
