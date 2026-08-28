@@ -500,10 +500,10 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay passes all six adapter gates and five focused tests. Stable adapter version `standing-candidate-world-adapter-v1` binds exact pilot-1 parameters, positive-only semantic mapping, canonical path authority, exclusion counts, evaluator-label noninterference and quarantine.
 
-- [ ] G95: A successor preregistration freezes exact generators, splits, metrics, comparator formulas, missingness, multiplicity and fail-closed decision rules before held-out execution.
+- [x] G95: A successor preregistration freezes exact generators, splits, metrics, comparator formulas, missingness, multiplicity and fail-closed decision rules before held-out execution.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-successor-preregistration.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending preregistration implementation and pre-result Git binding
+  EVIDENCE: All six preregistration gates pass. Exact pre-result commit `89658b3797c4587da0fc0e6294c0e92ecfff7ab2` binds the nine methods, five families, 60 base cells/20 held-out cells, ten fail-closed metrics and unchanged rejected candidate before any preregistered successor held-out execution. Canonical SHA-256 is `ae55ae1c60dc3be65a42bc57e65fec80bf3cb95115d88135eb3c9a9decb691ff`; raw fixture SHA-256 is `c17fb8b096b85900123d710525da441b8ab359bfb6188bc3d441e2650f8c9f67`.
 
 - [ ] G96: Focused and complete historical gates pass and the exact comparator-readiness baseline closes from a clean tree without running held-out evaluation.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/node-integration.md

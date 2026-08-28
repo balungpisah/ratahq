@@ -1,0 +1,37 @@
+---
+type: Experiment Design
+title: Standing comparator readiness
+description: Seven exact baselines, independent synthetic worlds and a frozen successor preregistration make the next standing experiment executable without supplying a result.
+tags:
+  - trust
+  - standing
+  - propagation
+  - experiment
+  - falsification
+status: draft
+normative_stability: proposed
+mechanism_maturity: candidate
+evidence_level: reasoned
+---
+
+# Standing comparator readiness
+
+Stage 14 closes the missing machinery exposed by [standing falsification pilot 1](standing-falsification-pilot-1.md). It does not find or validate an algorithm. The unchanged `ContextualTypedLipschiTrust-Exp-1` pair remains rejected, direct evidence/no propagation remains the only authorized production-target disposition, and no production surface exists.
+
+## Executable comparison boundary
+
+The isolated oracle now implements all seven previously missing exact-rational baselines: `ZeroStart`, `DirectEvidenceOnly`, `BayesianDirect`, `NoPropagationEvidenceSummary`, `SimpleEligibleAggregate`, fixed-iteration `PlainPPR-EigenTrust`, and bounded-depth max-product `BoundedDepthPath`. `NoPropagation` remains a separate first-class method and wins ties. Every method receives the same canonical synthetic world and emits a quarantined deterministic artifact.
+
+Five deterministic world families separate latent proposition truth and independently perturbed utility outcomes from topology, cohorts, missingness and observations: honest-independent, sparse-newcomer, marginalized-cohort, legitimate-team and reciprocal-ring. Matched dense controls share the declared common factors; newcomers remain reachable but sparse; marginalized missingness targets the declared cohort. Evaluator labels cannot enter the candidate adapter.
+
+## Frozen successor before results
+
+Exact pre-result commit `89658b3797c4587da0fc0e6294c0e92ecfff7ab2` freezes the implementation and `RataHQ-Standing-Falsification-Pilot-2` preregistration. Its canonical SHA-256 is `ae55ae1c60dc3be65a42bc57e65fec80bf3cb95115d88135eb3c9a9decb691ff`; its raw fixture SHA-256 is `c17fb8b096b85900123d710525da441b8ab359bfb6188bc3d441e2650f8c9f67`.
+
+The plan fixes nine methods, five families, four replicates and three domain-separated splits: 60 base cells total, exactly 20 held out. Ten conjunctive metrics cover proposition and independent-utility Brier loss, sparse-newcomer coverage, exact calibration and confident error, marginalized-cohort harm, matched dense orientation, the frozen pilot-1 captured-anchor obligation, evaluator-label leakage and deterministic divergence. A failure, missing or invalid required value, zero denominator, unknown result or candidate tie rejects advancement.
+
+No preregistered successor held-out cell has been executed and no successor result artifact exists. The next evidence step is an independent cold review of this exact commit. Only after that review resolves load-bearing defects may a separately authorized runner execute the frozen held-out plan. Passing that synthetic plan still could not authorize production or establish field utility, representative fairness, privacy sufficiency, attack resistance or valid judgments about people.
+
+## Verification
+
+`scripts/test_standing_comparator_readiness.sh` checks all 29 leaf gates, 41 Rust tests, warning-denied Clippy, the exact commit/fixture binding, both digests, absence of a successor report and production authorization, OKF/index coverage and diff hygiene. It validates the preregistration but contains no successor outcome execution path.
