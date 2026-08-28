@@ -15,7 +15,7 @@ evidence_level: source_verified
 
 # Standing propagation arXiv search ledger, 2026-08-28
 
-This is the durable ledger for the Stage 11 NeuroArxiv brownfield search. It records source facts and screening dispositions; it is not empirical evidence that any method works for RataHQ.
+This is the durable ledger for the Stage 11 NeuroArxiv brownfield search. It completely accounts for the bounded fetched inventory and the separately identified direct-source additions; it neither claims complete literature coverage nor provides empirical evidence that any method works for RataHQ.
 
 ## Search contract
 
@@ -126,7 +126,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.LG`, `cs.SI`
 - Abstract URL: https://arxiv.org/abs/2012.11400v2
 - PDF URL: https://arxiv.org/pdf/2012.11400v2
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Higher-order proximity (HOP) is fundamental for most network embedding methods due to its significant effects on the quality of node embedding and performance on downstream network analysis tasks. Most existing HOP definitions are based on either homophily to place close and highly interconnected nodes tightly in embedding space or heterophily to place distant but structurally similar nodes together after embedding. In real-world networks, both can co-exist, and thus considering only one could limit the prediction performance and interpretability. However, there is no general and universal solution that takes both into consideration. In this paper, we propose such a simple yet powerful framework called homophily and heterophliy preserving network transformation (H2NT) to capture HOP that flexibly unifies homophily and heterophily. Specifically, H2NT utilises motif representations to transform a network into a new network with a hybrid assumption via micro-level and macro-level walk paths. H2NT can be used as an enhancer to be integrated with any existing network embedding methods without requiring any changes to latter methods. Because H2NT can sparsify networks with motif structures, it can also improve the computational efficiency of existing network embedding methods when integrated. We conduct experiments on node classification, structural role classification and motif prediction to show the superior prediction performance and computational efficiency over state-of-the-art methods. In particular, DeepWalk-based H2 NT achieves 24% improvement in terms of precision on motif prediction, while reducing 46% computational time compared to the original DeepWalk.
 
 ### 2012.10151v2 — Structural Balance and Interpersonal Appraisals Dynamics: Beyond All-to-All and Two-Faction Networks
@@ -139,7 +139,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.DM`, `cs.SI`, `eess.SY`
 - Abstract URL: https://arxiv.org/abs/2012.10151v2
 - PDF URL: https://arxiv.org/pdf/2012.10151v2
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Structural balance theory describes stable configurations of topologies of signed interpersonal appraisal networks. Existing models explaining the convergence of appraisal networks to structural balance either diverge in finite time, or could get stuck in jammed states, or converge to only complete graphs. In this paper, we study the open problem how steady non-all-to-all structural balance emerges via local dynamics of interpersonal appraisals. We first compare two well-justified definitions of structural balance for general non-all-to-all graphs, i.e., the triad-wise structural balance and the two-faction structural balance, and thoroughly study their relations. Secondly, based on three widely adopted sociological mechanisms: the symmetry mechanism, the influence mechanism, and the homophily mechanism, we propose two simple models of gossip-like appraisal dynamics, the symmetry-influence-homophily (SIH) dynamics and the symmetry-influence-opinion-homophily (SIOH) dynamics. In these models, the appraisal network starting from any initial condition almost surely achieves non-all-to-all triad-wise and two-faction structural balance in finite time respectively. Moreover, the SIOH dynamics capture the co-evolution of interpersonal appraisals and individuals' opinions. Regarding the theoretical contributions, we show that the equilibrium set of the SIH (SIOH resp.) dynamics corresponds to the set of all the possible triad-wise (two-faction resp.) structural balance configurations of the appraisal networks. Moreover, we prove that, for any initial condition, the appraisal networks in the SIH (SIOH resp.) dynamics almost surely achieve triad-wise (two-faction resp.) structural balance in finite time. Numerical studies of the SIH dynamics also imply some insightful take-home messages on whether multilateral relations reduce or exacerbate conflicts.
 
 ### 2012.13296v1 — Characterizing the COVID-19 Transmission in South Korea Using the KCDC Patient Data
@@ -152,7 +152,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.SI`, `physics.soc-ph`, `q-bio.PE`
 - Abstract URL: https://arxiv.org/abs/2012.13296v1
 - PDF URL: https://arxiv.org/pdf/2012.13296v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): As the COVID-19 outbreak evolves around the world, the World Health Organization (WHO) and its Member States have been heavily relying on staying at home and lock down measures to control the spread of the virus. In the last months, various signs showed that the COVID-19 curve was flattening, but even the partial lifting of some containment measures (e.g., school closures and telecommuting) appear to favor a second wave of the disease. The accurate evaluation of possible countermeasures and their well-timed revocation are therefore crucial to avoid future waves or reduce their duration. In this paper, we analyze patient and route data of infected patients from January 20, 2020, to May 31, 2020, collected by the Korean Center for Disease Control & Prevention (KCDC). This data analysis helps us to characterize patient mobility patterns and then use this characterization to parameterize simulations to evaluate different what-if scenarios. Although this is not a definitive model of how COVID-19 spreads in a population, its usefulness and flexibility are illustrated using real-world data for exploring virus spread under a variety of circumstances.
 
 ### 2012.11004v1 — Fake news agenda in the era of COVID-19: Identifying trends through fact-checking content
@@ -165,7 +165,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.CY`, `cs.SI`
 - Abstract URL: https://arxiv.org/abs/2012.11004v1
 - PDF URL: https://arxiv.org/pdf/2012.11004v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): The rise of social media has ignited an unprecedented circulation of false information in our society. It is even more evident in times of crises, such as the COVID-19 pandemic. Fact-checking efforts have expanded greatly and have been touted as among the most promising solutions to fake news, especially in times like these. Several studies have reported the development of fact-checking organizations in Western societies, albeit little attention has been given to the Global South. Here, to fill this gap, we introduce a novel Markov-inspired computational method for identifying topics in tweets. In contrast to other topic modeling approaches, our method clusters topics and their current evolution in a predefined time window. Through these, we collected data from Twitter accounts of two Brazilian fact-checking outlets and presented the topics debunked by these initiatives in fortnights throughout the pandemic. By comparing these organizations, we could identify similarities and differences in what was shared by them. Our method resulted in an important technique to cluster topics in a wide range of scenarios, including an infodemic -- a period overabundance of the same information. In particular, the data clearly revealed a complex intertwining between politics and the health crisis during this period. We conclude by proposing a generic model which, in our opinion, is suitable for topic modeling and an agenda for future research.
 
 ### 2012.11541v1 — Privacy Interpretation of Behavioural-based Anomaly Detection Approaches
@@ -178,7 +178,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.CR`
 - Abstract URL: https://arxiv.org/abs/2012.11541v1
 - PDF URL: https://arxiv.org/pdf/2012.11541v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): This paper proposes the notion of 'Privacy-Anomaly Detection' and considers the question of whether behavioural-based anomaly detection approaches can have a privacy semantic interpretation and whether the detected anomalies can be related to the conventional (formal) definitions of privacy semantics such as k-anonymity. The idea is to learn the user's past querying behaviour in terms of privacy and then identifying deviations from past behaviour in order to detect privacy violations. Privacy attacks, violations of formal privacy definition, based on a sequence of SQL queries (query correlations) are also considered in the paper and it is shown that interactive querying settings are vulnerable to privacy attacks based on query sequences. Investigation on whether these types of privacy attacks can potentially manifest themselves as anomalies, specifically as privacy-anomalies was carried out. It is shown that in this paper that behavioural-based anomaly detection approaches have the potential to detect privacy attacks based on query sequences (violation of formal privacy definition) as privacy-anomalies.
 
 ### 2012.11325v1 — Detecting Botnet Attacks in IoT Environments: An Optimized Machine Learning Approach
@@ -191,7 +191,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.CR`, `cs.LG`, `cs.NI`
 - Abstract URL: https://arxiv.org/abs/2012.11325v1
 - PDF URL: https://arxiv.org/pdf/2012.11325v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): The increased reliance on the Internet and the corresponding surge in connectivity demand has led to a significant growth in Internet-of-Things (IoT) devices. The continued deployment of IoT devices has in turn led to an increase in network attacks due to the larger number of potential attack surfaces as illustrated by the recent reports that IoT malware attacks increased by 215.7% from 10.3 million in 2017 to 32.7 million in 2018. This illustrates the increased vulnerability and susceptibility of IoT devices and networks. Therefore, there is a need for proper effective and efficient attack detection and mitigation techniques in such environments. Machine learning (ML) has emerged as one potential solution due to the abundance of data generated and available for IoT devices and networks. Hence, they have significant potential to be adopted for intrusion detection for IoT environments. To that end, this paper proposes an optimized ML-based framework consisting of a combination of Bayesian optimization Gaussian Process (BO-GP) algorithm and decision tree (DT) classification model to detect attacks on IoT devices in an effective and efficient manner. The performance of the proposed framework is evaluated using the Bot-IoT-2018 dataset. Experimental results show that the proposed optimized framework has a high detection accuracy, precision, recall, and F-score, highlighting its effectiveness and robustness for the detection of botnet attacks in IoT environments.
 
 ### 2012.11375v1 — Effectiveness of SCADA System Security Used Within Critical Infrastructure
@@ -204,7 +204,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.CR`
 - Abstract URL: https://arxiv.org/abs/2012.11375v1
 - PDF URL: https://arxiv.org/pdf/2012.11375v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Since the 1960s Supervisory Control and Data Acquisition (SCADA) systems have been used within industry. Referred to as critical infrastructure (CI), key installations such as power stations, water treatment and energy grids are controlled using SCADA. Existing literature reveals inherent security risks to CI and suggests this stems from the rise of interconnected networks, leading to the hypothesis that the rise of interconnectivity between corporate networks and SCADA system networks pose security risks to CI. The results from studies into previous global attacks involving SCADA and CI, with focus on two highly serious incidents in Iran and Ukraine, reveal that although interconnectivity is a major factor, isolated CIs are still highly vulnerable to attack due to risks within the SCADA controllers and protocols.
 
 ### 2012.10049v1 — Privacy Enhanced DigiLocker using Ciphertext-Policy Attribute-Based Encryption
@@ -217,7 +217,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.CR`
 - Abstract URL: https://arxiv.org/abs/2012.10049v1
 - PDF URL: https://arxiv.org/pdf/2012.10049v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Recently, Government of India has taken several initiatives to make India digitally strong such as to provide each resident a unique digital identity, referred to as Aadhaar, and to provide several online e-Governance services based on Aadhaar such as DigiLocker. DigiLocker is an online service which provides a shareable private storage space on public cloud to its subscribers. Although DigiLocker ensures traditional security such as data integrity and secure data access, privacy of e-documents are yet to addressed. Ciphertext-Policy Attribute-Based Encryption (CP-ABE) can improve data privacy but the right implementation of it has always been a challenge. This paper presents a scheme to implement privacy enhanced DigiLocker using CP-ABE.
 
 ### 1905.03028v2 — Deep Landscape Forecasting for Real-time Bidding Advertising
@@ -230,7 +230,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.GT`, `cs.IR`, `cs.LG`
 - Abstract URL: https://arxiv.org/abs/1905.03028v2
 - PDF URL: https://arxiv.org/pdf/1905.03028v2
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): The emergence of real-time auction in online advertising has drawn huge attention of modeling the market competition, i.e., bid landscape forecasting. The problem is formulated as to forecast the probability distribution of market price for each ad auction. With the consideration of the censorship issue which is caused by the second-price auction mechanism, many researchers have devoted their efforts on bid landscape forecasting by incorporating survival analysis from medical research field. However, most existing solutions mainly focus on either counting-based statistics of the segmented sample clusters, or learning a parameterized model based on some heuristic assumptions of distribution forms. Moreover, they neither consider the sequential patterns of the feature over the price space. In order to capture more sophisticated yet flexible patterns at fine-grained level of the data, we propose a Deep Landscape Forecasting (DLF) model which combines deep learning for probability distribution forecasting and survival analysis for censorship handling. Specifically, we utilize a recurrent neural network to flexibly model the conditional winning probability w.r.t. each bid price. Then we conduct the bid landscape forecasting through probability chain rule with strict mathematical derivations. And, in an end-to-end manner, we optimize the model by minimizing two negative likelihood losses with comprehensive motivations. Without any specific assumption for the distribution form of bid landscape, our model shows great advantages over previous works on fitting various sophisticated market price distributions. In the experiments over two large-scale real-world datasets, our model significantly outperforms the state-of-the-art solutions under various metrics.
 
 ### 1905.02576v1 — Regression Equilibrium
@@ -243,7 +243,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.GT`, `cs.LG`
 - Abstract URL: https://arxiv.org/abs/1905.02576v1
 - PDF URL: https://arxiv.org/pdf/1905.02576v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Prediction is a well-studied machine learning task, and prediction algorithms are core ingredients in online products and services. Despite their centrality in the competition between online companies who offer prediction-based products, the \textit{strategic} use of prediction algorithms remains unexplored. The goal of this paper is to examine strategic use of prediction algorithms. We introduce a novel game-theoretic setting that is based on the PAC learning framework, where each player (aka a prediction algorithm aimed at competition) seeks to maximize the sum of points for which it produces an accurate prediction and the others do not. We show that algorithms aiming at generalization may wittingly mispredict some points to perform better than others on expectation. We analyze the empirical game, i.e., the game induced on a given sample, prove that it always possesses a pure Nash equilibrium, and show that every better-response learning process converges. Moreover, our learning-theoretic analysis suggests that players can, with high probability, learn an approximate pure Nash equilibrium for the whole population using a small number of samples.
 
 ### 2006.00581v1 — Shared value economics: an axiomatic approach
@@ -256,7 +256,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.GT`, `econ.TH`
 - Abstract URL: https://arxiv.org/abs/2006.00581v1
 - PDF URL: https://arxiv.org/pdf/2006.00581v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): The concept of shared value was introduced by Porter and Kramer as a new conception of capitalism. Shared value describes the strategy of organizations that simultaneously enhance their competitiveness and the social conditions of related stakeholders such as employees, suppliers and the natural environment. The idea has generated strong interest, but also some controversy due to a lack of a precise definition, measurement techniques and difficulties to connect theory to practice. We overcome these drawbacks by proposing an economic framework based on three key aspects: coalition formation, sustainability and consistency, meaning that conclusions can be tested by means of logical deductions and empirical applications. The presence of multiple agents to create shared value and the optimization of both social and economic criteria in decision making represent the core of our quantitative definition of shared value. We also show how economic models can be characterized as shared value models by means of logical deductions. Summarizing, our proposal builds on the foundations of shared value to improve its understanding and to facilitate the suggestion of economic hypotheses, hence accommodating the concept of shared value within modern economic theory.
 
 ### 2006.04280v1 — On forward invariance in Lyapunov stability theorem for local stability
@@ -269,7 +269,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.GT`, `econ.TH`, `eess.SY`, `math.DS`, `math.OC`
 - Abstract URL: https://arxiv.org/abs/2006.04280v1
 - PDF URL: https://arxiv.org/pdf/2006.04280v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Forward invariance of a basin of attraction is often overlooked when using a Lyapunov stability theorem to prove local stability; even if the Lyapunov function decreases monotonically in a neighborhood of an equilibrium, the dynamic may escape from this neighborhood. In this note, we fix this gap by finding a smaller neighborhood that is forward invariant. This helps us to prove local stability more naturally without tracking each solution path. Similarly, we prove a transitivity theorem about basins of attractions without requiring forward invariance. Keywords: Lyapunov function, local stability, forward invariance, evolutionary dynamics.
 
 ### 2012.11327v1 — Collaborative residual learners for automatic icd10 prediction using prescribed medications
@@ -282,7 +282,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.IR`, `cs.LG`
 - Abstract URL: https://arxiv.org/abs/2012.11327v1
 - PDF URL: https://arxiv.org/pdf/2012.11327v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Clinical coding is an administrative process that involves the translation of diagnostic data from episodes of care into a standard code format such as ICD10. It has many critical applications such as billing and aetiology research. The automation of clinical coding is very challenging due to data sparsity, low interoperability of digital health systems, complexity of real-life diagnosis coupled with the huge size of ICD10 code space. Related work suffer from low applicability due to reliance on many data sources, inefficient modelling and less generalizable solutions. We propose a novel collaborative residual learning based model to automatically predict ICD10 codes employing only prescriptions data. Extensive experiments were performed on two real-world clinical datasets (outpatient & inpatient) from Maharaj Nakorn Chiang Mai Hospital with real case-mix distributions. We obtain multi-label classification accuracy of 0.71 and 0.57 of average precision, 0.57 and 0.38 of F1-score and 0.73 and 0.44 of accuracy in predicting principal diagnosis for inpatient and outpatient datasets respectively.
 
 ### 2012.11333v1 — Ensemble model for pre-discharge icd10 coding prediction
@@ -295,7 +295,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.IR`, `cs.LG`
 - Abstract URL: https://arxiv.org/abs/2012.11333v1
 - PDF URL: https://arxiv.org/pdf/2012.11333v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): The translation of medical diagnosis to clinical coding has wide range of applications in billing, aetiology analysis, and auditing. Currently, coding is a manual effort while the automation of such task is not straight forward. Among the challenges are the messy and noisy clinical records, case complexities, along with the huge ICD10 code space. Previous work mainly relied on discharge notes for prediction and was applied to a very limited data scale. We propose an ensemble model incorporating multiple clinical data sources for accurate code predictions. We further propose an assessment mechanism to provide confidence rates in predicted outcomes. Extensive experiments were performed on two new real-world clinical datasets (inpatient & outpatient) with unaltered case-mix distributions from Maharaj Nakorn Chiang Mai Hospital. We obtain multi-label classification accuracies of 0.73 and 0.58 for average precision, 0.56 and 0.35 for F1-scores and 0.71 and 0.4 accuracy in predicting principal diagnosis for inpatient and outpatient datasets respectively.
 
 ### 2012.10226v1 — Should I visit this place? Inclusion and Exclusion Phrase Mining from Reviews
@@ -308,7 +308,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.CL`, `cs.IR`
 - Abstract URL: https://arxiv.org/abs/2012.10226v1
 - PDF URL: https://arxiv.org/pdf/2012.10226v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Although several automatic itinerary generation services have made travel planning easy, often times travellers find themselves in unique situations where they cannot make the best out of their trip. Visitors differ in terms of many factors such as suffering from a disability, being of a particular dietary preference, travelling with a toddler, etc. While most tourist spots are universal, others may not be inclusive for all. In this paper, we focus on the problem of mining inclusion and exclusion phrases associated with 11 such factors, from reviews related to a tourist spot. While existing work on tourism data mining mainly focuses on structured extraction of trip related information, personalized sentiment analysis, and automatic itinerary generation, to the best of our knowledge this is the first work on inclusion/exclusion phrase mining from tourism reviews. Using a dataset of 2000 reviews related to 1000 tourist spots, our broad level classifier provides a binary overlap F1 of $\sim$80 and $\sim$82 to classify a phrase as inclusion or exclusion respectively. Further, our inclusion/exclusion classifier provides an F1 of $\sim$98 and $\sim$97 for 11-class inclusion and exclusion classification respectively. We believe that our work can significantly improve the quality of an automatic itinerary generation service.
 
 ### 2012.11876v1 — Intelligent Vector-based Customer Segmentation in the Banking Industry
@@ -321,7 +321,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.IR`
 - Abstract URL: https://arxiv.org/abs/2012.11876v1
 - PDF URL: https://arxiv.org/pdf/2012.11876v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Customer Segmentation is the process of dividing customers into groups based on common characteristics. An intelligent Customer Segmentation will not only enable an organization to effectively allocate marketing resources (e.g., Recommender Systems in the Banking sector) but also it will enable identifying the customer cohorts that are most likely to benefit from a specific policy (e.g., to discover diverse patient groups in the Health sector). While there has been a significant improvement in approaches to Customer Segmentation, the main challenge remains to be the understanding of the reasons behind the segmentation need. This task is challenging as it is subjective and depends on the goal of segmentation as well as the analyst's perspective. To address this challenge, in this paper, we present an intelligent vector-based customer segmentation approach. The proposed approach will leverage feature engineering to enable analysts to identify important features (from a pool of features such as demographics, geography, psychographics, behavioral, and more) and feed them into a neural embedding framework named Customer2Vec. The Customer2Vec combines the neural network classification and clustering methods as supervised and unsupervised learning techniques to embed the customer vector. We adopt a typical scenario in the Banking Sector to highlight how Customer2Vec significantly improves the quality of the segmentation and detecting customer similarities.
 
 ### 2012.11510v1 — Design Rule Checking with a CNN Based Feature Extractor
@@ -334,7 +334,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.LG`
 - Abstract URL: https://arxiv.org/abs/2012.11510v1
 - PDF URL: https://arxiv.org/pdf/2012.11510v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Design rule checking (DRC) is getting increasingly complex in advanced nodes technologies. It would be highly desirable to have a fast interactive DRC engine that could be used during layout. In this work, we establish the proof of feasibility for such an engine. The proposed model consists of a convolutional neural network (CNN) trained to detect DRC violations. The model was trained with artificial data that was derived from a set of $50$ SRAM designs. The focus in this demonstration was metal 1 rules. Using this solution, we can detect multiple DRC violations 32x faster than Boolean checkers with an accuracy of up to 92. The proposed solution can be easily expanded to a complete rule set.
 
 ### 2012.11638v1 — Unsupervised in-distribution anomaly detection of new physics through conditional density estimation
@@ -347,7 +347,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 - Categories: `cs.LG`, `hep-ex`, `physics.data-an`
 - Abstract URL: https://arxiv.org/abs/2012.11638v1
 - PDF URL: https://arxiv.org/pdf/2012.11638v1
-- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for complete accounting**.
+- Disposition: **rejected after screening — thin-category widening returned an unrelated mechanism; retained for bounded fetched-inventory accounting**.
 - Abstract (verbatim API metadata): Anomaly detection is a key application of machine learning, but is generally focused on the detection of outlying samples in the low probability density regions of data. Here we instead present and motivate a method for unsupervised in-distribution anomaly detection using a conditional density estimator, designed to find unique, yet completely unknown, sets of samples residing in high probability density regions. We apply this method towards the detection of new physics in simulated Large Hadron Collider (LHC) particle collisions as part of the 2020 LHC Olympics blind challenge, and show how we detected a new particle appearing in only 0.08% of 1 million collision events. The results we present are our original blind submission to the 2020 LHC Olympics, where it achieved the state-of-the-art performance.
 
 ### 1012.1358v3 — Trust transitivity in social networks
@@ -536,4 +536,4 @@ The direct records' abstracts or source claims are retained in the companion [se
 
 ## Limits
 
-Search relevance was thin under exact multiword phrases, and the single widening rule intentionally returned unrelated category records. The screen therefore supports complete accounting, not literature completeness. arXiv is preprint infrastructure, not peer-review status; external primary sources are identified as such, and no citation upgrades a paper result into RataHQ validation.
+Search relevance was thin under exact multiword phrases, and the single widening rule intentionally returned unrelated category records. The screen therefore supports complete accounting of the bounded fetched inventory and the separately identified direct-source additions, never complete literature coverage. arXiv is preprint infrastructure, not peer-review status; external primary sources are identified as such, and no citation upgrades a paper result into RataHQ validation.

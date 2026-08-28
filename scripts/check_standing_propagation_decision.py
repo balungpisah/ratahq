@@ -9,6 +9,7 @@ attack resistance, implementation, or production readiness.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -26,6 +27,8 @@ FILES = {
     "monitoring": "operations/propagation-observability-and-attack-monitoring.md",
     "simulator": "trust/standing-simulator-and-falsification.md",
     "scenarios": "trust/standing-propagation-stress-scenarios.md",
+    "review": "references/ratahq-okf-0.2-standing-propagation-cold-review-7b7c1bc.md",
+    "reconciliation": "prior-art/standing-propagation-cold-review-reconciliation.md",
     "vocabulary": "vision/vocabulary.md",
     "index": "index.md",
     "log": "log.md",
@@ -34,8 +37,9 @@ FILES = {
 METHOD_ID = "ContextualTypedLipschiTrust-Exp-1"
 
 PARAMETER_FAMILIES = {
-    "standing_mode", "anchor_policy_ref", "recipient_root_policy_ref",
-    "recipient_root_mix", "edge_type_attenuation", "source_class_row_budget",
+    "anchor_policy_ref", "recipient_root_policy_ref", "recipient_root_mix",
+    "direct_experience_transition_policy_ref", "edge_type_attenuation",
+    "canonical_principal_budget",
     "dependency_discount", "time_decay_schedule", "restart_probability",
     "distance_decay", "max_contributing_depth", "node_clip_cap",
     "convergence_epsilon", "residual_acceptance_ceiling",
@@ -44,6 +48,21 @@ PARAMETER_FAMILIES = {
     "residual_influence_tolerance_ref", "trace_resource_budget",
     "execution_resource_budget", "incremental_execution_mode",
 }
+
+REVIEW_COMMIT = "7b7c1bcc97241b4909a5d5c8d85aa6f562a2dc39"
+REVIEW_SHA256 = "2b96bdadab75f20be4a545e03fdd2035846eb74571cd1f4086f86fcef4cd4097"
+REVIEW_FINDINGS = (
+    ("SP-MAJ-01", "Canonical-principal influence accounting is asserted but has no executable rule", "Accepted — repaired."),
+    ("SP-MAJ-02", "Mandatory source/control concentration cannot be derived from the declared trace", "Accepted — repaired."),
+    ("SP-MAJ-03", "Recipient direct-experience displacement is required but absent from parameter completeness", "Accepted — repaired."),
+    ("SP-MIN-01", "`standing_mode` is modeled both as an external invariant and as a governed parameter", "Accepted — repaired."),
+    ("SP-MIN-02", "The root research gate overstates what the bounded search established", "Accepted — repaired."),
+    ("SP-MIN-03", "“Serving behavior” implies a production system that the stage says does not exist", "Accepted — repaired."),
+    ("SP-NOTE-01", "The clipped-restart recurrence is internally coherent within its declared boundary", "Retained — bounded finding."),
+    ("SP-NOTE-02", "Release, activation, rollback, kill, and Common-independence rules otherwise fail closed", "Retained — bounded finding."),
+    ("SP-NOTE-03", "Monitoring and simulation are broad, privacy-bounded, and non-accusatory except for SP-MAJ-02", "Retained — bounded finding."),
+    ("SP-NOTE-04", "Direct evidence/no propagation can win and empirical claims remain bounded", "Retained — bounded finding."),
+)
 
 CONSUMER_LINKS = {
     "trust/markov-propagation-hypothesis.md": "standing-propagation-method-selection.md",
@@ -65,10 +84,40 @@ CONSUMER_LINKS = {
     "operations/abuse-safety-and-incident-response.md": "propagation-observability-and-attack-monitoring.md",
 }
 
+RECONCILIATION_LINKS = {
+    relative: (
+        "standing-propagation-cold-review-reconciliation.md"
+        if relative.startswith("prior-art/")
+        else "../prior-art/standing-propagation-cold-review-reconciliation.md"
+    )
+    for relative in CONSUMER_LINKS
+}
+
+CONSUMER_REPAIR_PHRASES = {
+    "trust/markov-propagation-hypothesis.md": "canonical principal/control budgeting",
+    "trust/network-standing.md": "direct-experience transition policy",
+    "trust/trust-model.md": "canonical-principal/control transform",
+    "trust/trust-outputs.md": "source/principal/control concentration",
+    "trust/typed-trust-graph.md": "non-tunable pre-`W` transform",
+    "trust/propagation-falsification-protocol.md": "SP-01 through SP-21",
+    "trust/residual-influence-contract.md": "canonical_principal_budget",
+    "trust/common-independence-and-design-lineage.md": "External `ModeScope`",
+    "trust/direct-experience-transition.md": "direct_experience_transition_policy_ref",
+    "trust/negative-and-conflicting-signals.md": "recipient transition policy",
+    "ontology/semantic-path-composition.md": "atomic trace hop",
+    "prior-art/trust-propagation-research.md": "complete accounting of its bounded fetched inventory",
+    "architecture/derivation-view-and-rebuild.md": "External Phase-1 `ModeScope`",
+    "architecture/ledger-graph-and-projection-runtime.md": "Atomic source/principal/control trace postings",
+    "operations/reliability-observability-and-capacity.md": "sealed atomic trace",
+    "operations/deployment-configuration-and-change.md": "External `ModeScope`",
+    "operations/abuse-safety-and-incident-response.md": "Additive trace concentration",
+}
+
 INDEX_LINKS = tuple(FILES[key] for key in (
     "ledger", "research", "selection", "computation", "parameters", "release",
     "governance", "monitoring", "simulator", "scenarios",
 ))
+REVIEW_INDEX_LINKS = (FILES["review"], FILES["reconciliation"])
 
 
 def normalize(text: str) -> str:
@@ -100,6 +149,8 @@ def check_research(bundle: Path, cards: dict[str, str], errors: list[str]) -> No
         "with them the verified source inventory is 37 unique records": "31 plus 6 equals 37 accounting",
         "Every unique record below has exactly one disposition": "one-disposition rule",
         "Search relevance was thin": "bounded literature-completeness limitation",
+        "completely accounts for the bounded fetched inventory and the separately identified direct-source additions": "bounded-inventory claim",
+        "neither claims complete literature coverage": "no literature-completeness claim",
     }, errors)
     candidate_ids = re.findall(r"(?m)^### (\d{4}\.\d{4,5})v\d+ —", ledger)
     if len(candidate_ids) != 31 or len(set(candidate_ids)) != 31:
@@ -121,7 +172,10 @@ def check_research(bundle: Path, cards: dict[str, str], errors: list[str]) -> No
         "Repository fact": "repository-fact label",
         "Synthesis": "synthesis label",
         "Untested intuition": "intuition label",
-        "Direct evidence/no propagation remains the serving default": "serving default",
+        "complete reproducible record of the bounded fetched inventory and the separately identified direct-source additions": "bounded-inventory research claim",
+        "It does not claim complete literature coverage": "literature-coverage limitation",
+        "only authorized production-target disposition is direct evidence/no propagation": "production-target default",
+        "target-state constraint, not a claim that a production surface exists": "no implemented-surface claim",
     }, errors)
     json_blocks = re.findall(r"```json\n(\{.*?\})\n```", research, re.DOTALL)
     reads: list[dict[str, object]] = []
@@ -159,14 +213,28 @@ def check_research(bundle: Path, cards: dict[str, str], errors: list[str]) -> No
         "SybilSCAR/community detection lost": "Sybil classifier disposition",
         "Direct/Bayesian/no propagation did not lose the empirical decision": "direct/no-propagation disposition",
     }, errors)
-    score_rows = re.findall(r"(?m)^\| [^\n]+ \| [^\n]+ \| (?:full-text|abstract) \| `\d / \d / \d / \d / \d` = \*\*\d+/50\*\* \|", research)
-    if len(score_rows) != 7:
-        errors.append(f"research evidence map must contain 7 five-dimension score rows; found {len(score_rows)}")
+    algorithm_section = research.split("### Algorithm-candidate ranking", 1)[-1].split(
+        "### Threat and monitoring evidence", 1
+    )[0]
+    algorithm_rows = re.findall(r"(?m)^\| [^\n]+ \| [^\n]+ \| (?:full-text|abstract) \| `\d / \d / \d / \d / \d` = \*\*\d+/50\*\* \|", algorithm_section)
+    if len(algorithm_rows) != 6:
+        errors.append(f"research algorithm ranking must contain exactly 6 candidate rows; found {len(algorithm_rows)}")
+    threat_section = research.split("### Threat and monitoring evidence — not algorithm-ranked", 1)[-1].split(
+        "## Architectural family comparison", 1
+    )[0]
+    threat_rows = re.findall(r"(?m)^\| [^\n]+ \| [^\n]+ \| (?:full-text|abstract) \| `\d / \d / \d / \d / \d` = \*\*\d+/50\*\* \|", threat_section)
+    if len(threat_rows) != 1:
+        errors.append(f"research threat/monitoring evidence must contain exactly 1 separately ranked row; found {len(threat_rows)}")
+    require(research, FILES["research"], {
+        "not placed in that algorithm ranking": "threat/algorithm ranking separation",
+        "not comparable evidence that a propagation algorithm should rank above or below an algorithm candidate": "score noncomparability",
+    }, errors)
 
     require(selection, FILES["selection"], {
         f"selects exactly one propagation path for offline and shadow falsification: **`{METHOD_ID}`**": "single selected experiment",
-        "Production: no propagation method is selected": "production nonselection",
-        "Direct evidence/no propagation remains the serving behavior": "serving default",
+        "Production target: no propagation method is selected": "production nonselection",
+        "only authorized production-target disposition is direct evidence/no propagation": "production-target disposition",
+        "target-state constraint, not a claim that a production surface exists": "no implemented-surface claim",
         "Internal experiment is the only active mode": "only active mode",
         "first authorized action is a preregistered offline experiment": "first step",
         "Promotion requires all of the following conjunctively": "conjunctive promotion",
@@ -180,16 +248,30 @@ def check_computation(bundle: Path, cards: dict[str, str], errors: list[str]) ->
     computation = cards["computation"]
     parameters = cards["parameters"]
     require(computation, FILES["computation"], {
-        "I = (S, M, P, A, T, N)": "exact input tuple",
+        "I = (Q, S, M, P, A, T, N)": "exact input tuple with external scope",
+        "immutable external `ModeScope` discriminator": "external mode scope",
+        "ModeScope is not a parameter": "mode nonparameter boundary",
+        "cross-mode set or successor is schema-invalid before graph construction": "cross-mode refusal",
         "The snapshot, not a live ledger query, is the complete computation input": "snapshot-only boundary",
         "No current `ContextualTypedLipschiTrust-Exp-1` Common release exists": "disabled Common mode",
         "No current person-facing release exists": "disabled recipient mode",
         "This is the only enabled mode": "experiment-only mode",
         "nonnegative reduced rational numbers": "exact arithmetic",
-        "Adding copies or routes cannot increase the dependency's total above `m`": "dependency budget",
-        "P_uv = b(class(u)) × W_uv / max(1, Σ_j W_uj)": "row-substochastic formula",
-        "Unused row budget": "sink semantics",
-        "L = (1 - ρ) × δ × b_max": "contraction constant",
+        "non-tunable pre-`W` transform": "principal-accounting transform",
+        "influence-key resolution, dependency collapse, dependency-class discount, canonical-budget allocation, and only then `W`/transition construction": "pre-W composition order",
+        "CanonicalInfluencePrincipalKey": "canonical principal key",
+        "ControlDisposition": "control disposition",
+        "`unknown-or-unavailable(reason_class)`." : "unknown primary grouping refusal",
+        "canonical_principal_budget(class)": "single class budget",
+        "Adding copies, aliases, memberships, source nodes or routes cannot increase the dependency total above `m_d`": "dependency budget",
+        "Σ_{i:q} p_i ≤ B_q ≤ 1": "principal total budget",
+        "principal_budget_sink_q": "principal budget sink",
+        "P_kl = W_kl": "principal-bounded transition",
+        "sum of all principal rows under one known control budget key": "control-key row bound",
+        "direct_experience_transition_policy_ref": "recipient transition policy",
+        "β(s)": "monotone borrowed-prior retention",
+        "removed mass goes to a named `direct-experience-transition` sink and is never redistributed": "recipient transition sink",
+        "L = (1 - ρ) × δ × B_max": "contraction constant",
         "x^(k) = clip_C(y^(k))": "clipped restart iteration",
         "No final renormalization occurs": "no mass laundering",
         "exact conservation check": "mass conservation",
@@ -197,10 +279,22 @@ def check_computation(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "R_k = L × Δ_k / (1 - L)": "residual bound",
         "structured uncertainty envelope": "uncertainty dimensions",
         "None becomes an edge weight, negative seed, subtractive mass, clip input or normalization term": "positive-only boundary",
-        "Tag sums must reconcile exactly": "trace reconciliation",
+        "TraceTag = (anchor_group, ordered_source_hops, depth)": "atomic trace schema",
+        "source_node_id, target_node_id, computational_source_key, computational_target_key, influence_principal_key": "source/principal trace lineage",
+        "control_dimensions": "control-dimension trace lineage",
+        "Each positive `y_l` clip scales all positive atomic tags at that coordinate by the same exact factor": "clipping attribution",
+        "Mandatory additive concentration uses only this sealed trace and one fixed attribution convention": "sealed trace concentration",
+        "each of its `d` ordered source hops receives exactly `m/d`": "fixed equal-hop attribution",
+        "This equal-hop additive convention is bookkeeping, not a causal influence claim": "additive/causal separation",
+        "Canonical-principal acceptance fixtures": "principal fixture suite",
+        "principal-alias-membership-fanout-N": "alias/membership invariance fixture",
+        "known-and-unresolved-control": "known/unresolved control fixture",
         "semantic equivalence tolerance is zero": "incremental/full rebuild equivalence",
-        "Direct evidence/no propagation remains available": "nonpropagation fallback",
+        "only authorized production-target disposition is direct evidence/no propagation": "production-target fallback",
+        "no implemented production surface is claimed": "no implemented-surface claim",
     }, errors)
+    if not re.search(r"(?m)^`P_kl = W_kl`$", computation):
+        errors.append("computation contract lacks the exact repaired transition equation `P_kl = W_kl`")
     family_rows = set(re.findall(r"(?m)^\| `([a-z_]+)` \|", parameters))
     if family_rows != PARAMETER_FAMILIES:
         missing = sorted(PARAMETER_FAMILIES - family_rows)
@@ -211,13 +305,21 @@ def check_computation(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "Missing keys, wildcard defaults, environment values, library defaults, operator overrides": "default/override refusal",
         "strictest controls": "strictest residual effect",
         "Any failed check invalidates the whole set": "conjunctive compatibility",
-        "Only four experimental starting choices exist here": "four starting-state boundary",
-        "standing_mode=internal-experiment": "experiment start state",
+        "Standing mode is not one of the governed families below": "external mode nonfamily",
+        "fixed external `ModeScope`": "mode equality compatibility",
+        "no mode value appears in the family map": "mode map exclusion",
+        "Only three experimental starting choices exist here": "three starting-state boundary",
+        "ModeScope=internal-experiment": "experiment scope binding",
         "time decay `disabled`": "time-decay start state",
         "convergence epsilon `disabled`": "epsilon start state",
         "incremental_execution_mode=full-rebuild-only": "full-rebuild start state",
+        "direct_experience_transition_policy_ref": "transition-policy family",
+        "DirectExperienceTransitionPolicy": "transition-policy schema",
+        "Portable propagated mass and `β` must never increase": "transition monotonicity fixture",
+        "canonical_principal_budget": "principal-budget family",
+        "byte-pinned alias/membership/control and direct-experience-transition fixtures pass": "repaired fixture compatibility",
         "Every other numeric or policy-bearing family is explicitly unset": "no imported calibration",
-        "production direct evidence/no propagation": "production invariant",
+        "direct-evidence/no-propagation production target": "production invariant",
     }, errors)
 
 
@@ -266,6 +368,20 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
     simulator = cards["simulator"]
     scenarios = cards["scenarios"]
     require(monitoring, FILES["monitoring"], {
+        "Sealed additive attribution contract": "sealed attribution contract",
+        "computed only by grouping the complete protected additive contribution trace bound to the run": "trace-only metrics",
+        "source_node_id, canonical_influence_principal, common_control_group, application_group, tenant_group, issuer_group, funding_group, appointment_group": "atomic source/control dimensions",
+        "known-public(group_id)": "public group state",
+        "known-protected(opaque_snapshot_group_ref)": "protected group state",
+        "unknown(reason_class)": "unknown group state",
+        "not-applicable(reviewed_disposition_id)": "reviewed nonapplicability",
+        "any applicable `unknown` makes that metric `unknown`": "unknown release block",
+        "Dependency collapse preserves postings rather than erasing their atomic source/principal/control tags": "collapse lineage preservation",
+        "At target clipping, every positive incoming tagged posting is scaled by the exact common clip factor": "clip lineage preservation",
+        "C_x(Q) = sum": "exact contribution algebra",
+        "grouping the same postings by source node, principal, controller, application, tenant, issuer, funding or appointment group must reconcile to that identical total": "group-by reconciliation",
+        "additive accounting attribution, not causation": "additive/causal distinction",
+        "separately sealed counterfactual perturbation specification": "sealed causal ablation",
         "Output distribution": "distribution monitoring",
         "Influence concentration": "influence concentration",
         "Anchor sensitivity": "anchor sensitivity",
@@ -290,6 +406,8 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
         "never automatically a fact about a person": "anomaly nonclaim",
         "Shadow passing": "shadow limit",
         "never authorizes canary, person-facing use or production": "nonproduction limit",
+        "only authorized production-target disposition is direct evidence/no propagation": "production-target disposition",
+        "claims no implemented production surface": "no implemented-surface claim",
     }, errors)
     require(simulator, FILES["simulator"], {
         "sole propagation candidate": "single candidate",
@@ -305,6 +423,10 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
         "Sybil/control budgets": "Sybil generator",
         "1, 10, 100 and 1,000": "four budgets",
         "Public-manifest adaptation": "adaptive attack",
+        "atomic contribution-trace schema/version": "trace manifest binding",
+        "source node, canonical influence principal": "source/principal trace coverage",
+        "common-control/application/tenant/issuer/funding/appointment": "control trace coverage",
+        "causal sensitivity is obtained solely by the separately sealed complete counterfactual rerun": "causal rerun separation",
         "NoPropagation": "no-propagation comparator",
         "BayesianDirect": "Bayesian comparator",
         "PlainPPR-EigenTrust": "PPR comparator",
@@ -317,11 +439,11 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
         "Pass B — honest worlds": "honest pass",
         "Pass C — attacks and perturbations": "attack pass",
         "Pass D — adversarial audit": "audit pass",
-        "Ties, safer baseline performance, missing evidence or an unknown dimension select no propagation": "no-propagation victory",
+        "Ties, safer baseline performance, missing evidence, `unknown`, `not-measurable` or an unbounded dimension select no propagation": "no-propagation victory",
     }, errors)
     ids = [int(value) for value in re.findall(r"(?m)^## SP-(\d{2}) —", scenarios)]
-    if ids != list(range(1, 21)):
-        errors.append(f"stress scenarios must be exactly SP-01 through SP-20; found {ids}")
+    if ids != list(range(1, 22)):
+        errors.append(f"stress scenarios must be exactly SP-01 through SP-21; found {ids}")
     required_attacks = (
         "Collusion", "Sybils", "Reciprocal rings", "Captured anchors",
         "Patient infiltration", "Whitewashing", "Strategic edge deletion",
@@ -333,8 +455,11 @@ def check_monitoring_simulation(bundle: Path, cards: dict[str, str], errors: lis
         if normalize(attack) not in joined:
             errors.append(f"stage cards lack named attack/issue coverage: {attack}")
     require(scenarios, FILES["scenarios"], {
-        "Production remains direct evidence/no propagation": "production fallback",
+        "only authorized production-target disposition is direct evidence/no propagation": "production fallback",
         "may never automatically create an adverse person fact": "scenario nonclaim",
+        "Atomic attribution through dependency collapse and clipping": "atomic attribution scenario",
+        "the evaluator derives exact `C_x`, deterministic top-`k` share and HHI": "trace-derived scenario measures",
+        "makes the mandatory controller concentration result `unknown` and blocks advancement": "unknown control safe state",
         "Structural scenario presence or a textual check is not behavioral proof": "textual-evidence limitation",
     }, errors)
 
@@ -344,10 +469,19 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         text = read(bundle, relative, errors)
         if link not in text:
             errors.append(f"named consumer {relative} lacks authoritative Stage 11 link {link}")
+        reconciliation_link = RECONCILIATION_LINKS[relative]
+        if reconciliation_link not in text:
+            errors.append(
+                f"named consumer {relative} lacks first-review reconciliation link {reconciliation_link}"
+            )
+        repair_phrase = CONSUMER_REPAIR_PHRASES[relative]
+        if normalize(repair_phrase) not in normalize(text):
+            errors.append(f"named consumer {relative} lacks repaired semantic boundary: {repair_phrase}")
     markov = read(bundle, "trust/markov-propagation-hypothesis.md", errors)
     require(markov, "trust/markov-propagation-hypothesis.md", {
         "Historical candidate, superseded for current experimentation": "historical/superseded label",
-        "Production remains direct evidence/no propagation": "production fallback",
+        "only authorized production-target disposition is direct evidence/no propagation": "production fallback",
+        "no implemented production surface is claimed": "no implemented-surface boundary",
         "Common and recipient-relative propagation remain disabled": "person-facing disablement",
     }, errors)
 
@@ -356,38 +490,106 @@ def check_integration(bundle: Path, cards: dict[str, str], errors: list[str]) ->
         "Standing propagation", "Standing method", "Method release",
         "Parameter set version", "Derivation run", "Experimental standing method",
         "Standing uncertainty envelope", "Propagation anomaly", "Standing-method governance",
+        "Mode scope", "Canonical influence principal", "Canonical budget key",
+        "Computational node key", "Additive contribution trace",
+        "Direct-experience transition policy", "Direct-experience transition sink",
+        "Production-target disposition",
     ):
         if not re.search(rf"(?m)^\| \*\*{re.escape(term)}\*\* \|", vocabulary):
             errors.append(f"canonical vocabulary lacks glossary row {term}")
     require(vocabulary, FILES["vocabulary"], {
         "not a production method": "experiment boundary",
+        "not one of the 22 parameter families": "external mode boundary",
+        "graph node count never creates another principal": "principal identity boundary",
+        "Unknown primary grouping refuses": "control-group refusal",
+        "not causal responsibility": "additive/causal boundary",
+        "Time or interaction count alone cannot establish sufficiency": "transition sufficiency boundary",
+        "distinct from evidence that such a surface exists or is serving": "production-target claim boundary",
         "never automatically an adverse fact": "anomaly nonclaim",
         "cannot tune constitutional invariants": "governance boundary",
     }, errors)
 
     index = cards["index"]
-    for relative in INDEX_LINKS:
+    for relative in INDEX_LINKS + REVIEW_INDEX_LINKS:
         if index.count(f"]({relative})") != 1:
             errors.append(f"knowledge index must link {relative} exactly once")
     require(cards["log"], FILES["log"], {
         "Standing propagation experimental disposition": "decision log",
-        "31 arXiv-screen records plus six direct": "research accounting log",
-        "22 immutable governed parameter families": "parameter accounting log",
+        "complete accounting covers the bounded inventory of 31 arXiv-screen records plus six direct": "research accounting log",
+        "external non-tunable `ModeScope`": "mode-scope repair log",
+        "canonical principal/control allocation before `W`": "principal repair log",
+        "recipient-transition policy/sink": "recipient transition repair log",
+        "exactly 22 governed parameter families and only three experimental starting choices": "parameter accounting log",
+        "Monitoring and 21 scenarios": "scenario accounting log",
+        "mandatory source/principal/control concentration derives from sealed atomic trace postings": "trace repair log",
         "Common and recipient propagation remain disabled": "person-facing boundary log",
-        "exact-commit cold review": "pending review log",
+        REVIEW_COMMIT: "reviewed commit log",
+        REVIEW_SHA256: "review digest log",
+        "0 Blockers, 3 Majors, 3 Minors and 4 Notes": "review counts log",
+        "All three Majors and three Minors are accepted and repaired": "repair disposition log",
+        "all four Notes remain explicit ordered regression boundaries": "retained notes log",
+        "renewed exact-commit cold review": "pending renewed review log",
         "not empirical, implementation or production evidence": "evidence boundary log",
     }, errors)
+
+    review = cards["review"]
+    if len(review.splitlines()) != 240:
+        errors.append(f"first cold review must remain exactly 240 lines; found {len(review.splitlines())}")
+    if hashlib.sha256(review.encode("utf-8")).hexdigest() != REVIEW_SHA256:
+        errors.append("first cold review does not match its immutable SHA-256")
+    require(review, FILES["review"], {
+        f"Reviewed commit: `{REVIEW_COMMIT}`": "exact reviewed commit",
+        "Finding counts: **0 Blocker, 3 Major, 3 Minor, 4 Note**.": "exact review counts",
+        "Unresolved Major IDs: SP-MAJ-01, SP-MAJ-02, SP-MAJ-03": "original unresolved majors",
+        "Final verdict: **Not ready for Stage 11 completion; three load-bearing conceptual gaps remain.**": "original rejected verdict",
+    }, errors)
+    review_headings = re.findall(r"(?m)^#### (SP-(?:MAJ|MIN|NOTE)-\d{2}) — (.+)$", review)
+    expected_headings = [(finding_id, title) for finding_id, title, _ in REVIEW_FINDINGS]
+    if review_headings != expected_headings:
+        errors.append("first cold review finding headings/order changed")
+
+    reconciliation = cards["reconciliation"]
+    require(reconciliation, FILES["reconciliation"], {
+        REVIEW_COMMIT: "reviewed commit binding",
+        REVIEW_SHA256: "review digest binding",
+        "verbatim 240-line report": "line-count/verbatim binding",
+        "0 Blocker, 3 Major, 3 Minor, 4 Note": "review count binding",
+        "do not rewrite the report, make it passing, or close the renewed-review gate": "rejected-review preservation",
+        "no implementation, empirical validation or production surface is claimed": "conceptual repair boundary",
+        "new exact-commit cold review": "renewed review requirement",
+    }, errors)
+    reconciliation_rows = re.findall(
+        r"(?m)^\| \*\*(SP-(?:MAJ|MIN|NOTE)-\d{2}) — (.+?)\*\* \| \*\*(Accepted — repaired\.|Retained — bounded finding\.)\*\* \|",
+        reconciliation,
+    )
+    expected_rows = [(finding_id, title, disposition) for finding_id, title, disposition in REVIEW_FINDINGS]
+    if reconciliation_rows != expected_rows:
+        errors.append("first-review reconciliation must preserve all 10 findings in exact order/title/disposition")
+
+    status_texts = [cards[key] for key in FILES if key not in {"review", "reconciliation", "vocabulary", "index", "log"}]
+    status_texts.extend(read(bundle, relative, errors) for relative in CONSUMER_LINKS)
+    forbidden_status = re.compile(
+        r"(?i)(production continues to serve|production continues to use|"
+        r"remains (?:the )?serving behavior|production remains direct(?: evidence|/no)?[^.\n]*propagation)"
+    )
+    for text in status_texts:
+        match = forbidden_status.search(text)
+        if match:
+            errors.append(f"present-tense implemented-service claim remains: {match.group(0)}")
+            break
 
 
 def check_boundary(bundle: Path, cards: dict[str, str], errors: list[str]) -> None:
     require(cards["selection"], FILES["selection"], {
         "not a service, dependency, schema, endpoint, deployment": "nonimplementation boundary",
-        "Production: no propagation method is selected": "nonproduction boundary",
+        "Production target: no propagation method is selected": "nonproduction boundary",
+        "target-state constraint, not a claim that a production surface exists": "no deployed-surface claim",
         "No mode is currently person-facing": "person-facing boundary",
     }, errors)
     require(cards["computation"], FILES["computation"], {
         "does not select production values, storage, graph engine, numerical library, service, schema, endpoint, dependency, deployment": "computation technology boundary",
         "does not select production values": "noncalibration boundary",
+        "no implemented production surface is claimed": "no implementation-status overclaim",
     }, errors)
     require(cards["release"], FILES["release"], {
         "conceptual release contract": "conceptual-only release",
@@ -395,7 +597,7 @@ def check_boundary(bundle: Path, cards: dict[str, str], errors: list[str]) -> No
     }, errors)
     require(cards["simulator"], FILES["simulator"], {
         "do not authorize a person-facing output, production release, schema, service, dependency, threshold value": "simulator nonauthorization",
-        "Production propagation remains unavailable": "production unavailable",
+        "No production propagation is authorized": "production unavailable",
     }, errors)
 
 
@@ -431,9 +633,11 @@ def main() -> int:
 
     print("STANDING PROPAGATION RESEARCH: 31 + 6 = 37; isolated reads 2 full-text + 5 abstract")
     print(f"STANDING PROPAGATION EXPERIMENT: {METHOD_ID}")
-    print("PRODUCTION PROPAGATION: disabled; direct evidence/no propagation")
-    print("STANDING PARAMETER FAMILIES: 22; experimental starting states: 4")
-    print("STANDING PROPAGATION SCENARIOS: 20")
+    print("PRODUCTION TARGET: direct evidence/no propagation; no implemented surface claimed")
+    print("STANDING PARAMETER FAMILIES: 22; external ModeScope; experimental starting states: 3")
+    print("STANDING PROPAGATION SCENARIOS: 21")
+    print("FIRST COLD REVIEW: 0 Blocker, 3 Major, 3 Minor, 4 Note; 10 dispositions reconciled")
+    print("RENEWED COLD REVIEW: pending")
     print("IMPLEMENTATION STATUS: not authorized")
     print("EMPIRICAL STATUS: unvalidated")
     print("STANDING PROPAGATION DECISION: complete")

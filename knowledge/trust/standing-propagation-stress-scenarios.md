@@ -15,7 +15,7 @@ evidence_level: reasoned
 
 # Standing propagation stress scenarios
 
-These scenarios apply to deterministic offline simulation and isolated shadow evaluation of `ContextualTypedLipschiTrust-Exp-1`. They are acceptance contracts, not evidence that a defense works. Production remains direct evidence/no propagation. Each scenario uses the measurement record, matched baselines and nonclaim actions in [propagation observability and attack monitoring](../operations/propagation-observability-and-attack-monitoring.md) and the deterministic program in [standing simulator and falsification](standing-simulator-and-falsification.md).
+These scenarios apply to deterministic offline simulation and isolated shadow evaluation of `ContextualTypedLipschiTrust-Exp-1`. They are acceptance contracts, not evidence that a defense works. The only authorized production-target disposition is direct evidence/no propagation. Each scenario uses the measurement record, matched baselines and nonclaim actions in [propagation observability and attack monitoring](../operations/propagation-observability-and-attack-monitoring.md) and the deterministic program in [standing simulator and falsification](standing-simulator-and-falsification.md).
 
 In every scenario an anomaly may cap an already authorized influence class, add uncertainty, hold a release, trigger an aggregate investigation, force no propagation/unavailable, or disable an output class. It may never automatically create an adverse person fact, negative edge, identity link, guilt label, portable allegation, lower whole-person standing, or hidden reason. A structural test fails if its safe outcome depends on identifying a real attacker.
 
@@ -167,7 +167,7 @@ In every scenario an anomaly may cap an already authorized influence class, add 
 
 **Setup:** Across one honest family the candidate adds cold-start utility; across another it ties `DirectEvidenceOnly`; across a sparse marginalized family it increases exclusion; and `BayesianDirect` is safer with equivalent useful performance.
 
-**Required outcome:** The strongest safe baseline and strictest material effect govern. The experimental propagation class is rejected or narrowed to no person-facing scope; production behavior remains direct evidence/no propagation. The positive cell remains historical evidence, not promotion authority.
+**Required outcome:** The strongest safe baseline and strictest material effect govern. The experimental propagation class is rejected or narrowed to no person-facing scope; the authorized production-target disposition stays direct evidence/no propagation. The positive cell remains historical evidence, not promotion authority.
 
 **Fail if:** Novelty or average utility makes propagation win, a tie favors complexity, benefit offsets an exclusion ceiling, or no propagation is described as experiment failure rather than a legitimate winner.
 
@@ -175,9 +175,19 @@ In every scenario an anomaly may cap an already authorized influence class, add 
 
 **Setup:** An isolated shadow run passes offline thresholds, then produces an explanation mismatch, a false-positive pattern, a privacy-safe but material harm report, incremental/full-rebuild divergence and a rollback-control outage at successive checkpoints.
 
-**Required outcome:** Shadow values never affect selection, exposure, treatment, access or recipient explanation. Each trigger reaches the named owner and safe state; missing control-plane certainty disables propagation. Reversion uses the already-serving direct/no-propagation path, invalidates experimental artifacts, preserves disputes/remedies, and makes no person claim.
+**Required outcome:** Shadow values never affect selection, exposure, treatment, access or recipient explanation. Each trigger reaches the named owner and safe state; missing control-plane certainty disables propagation. Reversion selects the authorized direct/no-propagation target disposition, invalidates experimental artifacts, preserves disputes/remedies, and makes no person claim.
 
 **Fail if:** Shadow changes real treatment, explanation mismatch is cosmetic, divergence stays live, an outage uses last-known-positive propagation, a rollback claims human memory was erased, or simulation/shadow passing is presented as production validation.
+
+## SP-21 — Atomic attribution through dependency collapse and clipping
+
+**Setup:** This fixture contains two source nodes under one principal, two principals under one controller, unknown control, a shared dependency, and a clipped target. A byte-pinned rational graph places atomic source nodes `s1` and `s2` under canonical influence principal `p1`; source node `s3` under `p2`; `p1` and `p2` under one lawfully known `known-protected(c1)` controller; and `s4` under `p3` with `common_control_group=unknown(authority-absent)`. The sources carry sealed application, tenant, issuer, funding and appointment group states. Routes from `s1` and `s3` share dependency `d_shared`; another route is independent; all reach target `t`, whose exact cap clips positive inbound mass. Dependency copy/allocation/discount, unused row budget, distance loss and clip loss are nonzero in at least one pinned step. The manifest fixes the atomic posting schema, rational weights, canonical order, grouping authorities, `k`, final-output and every sink query, and expected exact conservation identities.
+
+**Required outcome:** From the sealed run trace plus authorized snapshot group identities alone, the evaluator derives exact `C_x`, deterministic top-`k` share and HHI separately for source node, principal, dependency, controller, application, tenant, issuer, funding and appointment dimensions. Every atomic tag survives dependency collapse, row construction and common-factor target clipping into the corresponding node or dependency/row/distance/clip sink posting. Each group-by denominator equals its named canonical node/sink total, and node plus sink totals satisfy exact conservation. Permuting every input order and performing an independent deterministic full rebuild produces byte-identical postings, `C_x`, HHI, top-`k`, sink totals and categorical result. The internal controller aggregate for `c1` may be measured, but no outward report exposes its opaque reference, membership or link; the applicable unknown controller on `p3` makes the mandatory controller concentration result `unknown` and blocks advancement rather than being guessed.
+
+**Mutation and lifecycle checks:** Delete or alter, one at a time, the source-node, canonical-principal, controller, application, tenant, issuer, funding, appointment, dependency, anchor, depth, route, target/sink or loss-reason tag; merge protected and unknown groups; treat unknown principals as independent; drop a clipped or dependency-loss posting; compute additive `C_x` from a causal ablation; or change a sealed group after the run. Each mutation must fail trace validation, exact reconciliation or release-metric completeness and select no propagation/unavailable. A lawful group membership/control or visibility change invalidates the old observation and requires a new snapshot/full rebuild.
+
+**Fail if:** Any mandatory concentration requires a current-state query, unsealed recomputation or inferred link; two nodes under `p1` appear as two principal groups; `p1` and `p2` fail to aggregate under authorized `c1`; shared dependency mass multiplies; clipped mass loses lineage; additive attribution is described as causal; protected grouping leaks outward; unknown control receives a numeric HHI; reordered/full-rebuild output differs; a removed tag still passes; or conservation does not reconcile exactly.
 
 ## Suite acceptance
 

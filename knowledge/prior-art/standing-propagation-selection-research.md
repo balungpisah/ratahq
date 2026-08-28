@@ -24,7 +24,7 @@ Operating mode was **NeuroArxiv brownfield**. The decision seam is a replaceable
 - **Non-goals:** no service, schema, endpoint, dependency, deployment, production threshold, universal human rank, or reopening of the settled one-human/many-membership semantics.
 - **Open facts:** lawful replay data, graph topology and scale, independently assessed outcomes, acceptable utility/fairness measures, attack base rates, legitimate reviewers, and defensible numeric thresholds are unknown.
 
-**Decision:** select `ContextualTypedLipschiTrust-Exp-1`, a **typed, contextual, clipped, restartable and hard-depth-bounded LipschiTrust-family experiment**, as the single method to take into offline simulation and shadow comparison. It is **not selected for production**. Direct evidence/no propagation remains the serving default, the control, and a legitimate empirical winner.
+**Decision:** select `ContextualTypedLipschiTrust-Exp-1`, a **typed, contextual, clipped, restartable and hard-depth-bounded LipschiTrust-family experiment**, as the single method to take into offline simulation and shadow comparison. It is **not selected for production**. The only authorized production-target disposition is direct evidence/no propagation; that is a target-state constraint, not a claim that a production surface exists. Direct evidence/no propagation is also the experimental control and a legitimate empirical winner.
 
 ## Evidence labels
 
@@ -37,7 +37,7 @@ No paper tested RataHQ. A citation never converts a source result into field val
 
 ## Search and isolation accounting
 
-The complete reproducible record is the [standing-propagation search ledger](../references/standing-propagation-arxiv-search-ledger-2026-08-28.md).
+The [standing-propagation search ledger](../references/standing-propagation-arxiv-search-ledger-2026-08-28.md) is the complete reproducible record of the bounded fetched inventory and the separately identified direct-source additions. It does not claim complete literature coverage.
 
 - Four deterministic screens used the declared five categories and phrases, one permitted thin-category widening, targeted no-cutoff follow-ups, and a preserved zero-result Bayesian/direct-evidence screen.
 - The deterministic client returned 36 category hits and 31 unique records after unversioned-ID deduplication: 18 + 10 + 3 + 0 unique records by screen.
@@ -100,17 +100,26 @@ The JSON below is retained exactly as returned. Its `evidence` field controls th
 
 ## Evidence map and five-dimension scores
 
-Scores are 0–10 for **relevance / practicality / inspected-source evidence strength / RataHQ constraint fit / brownfield integration fit and reversibility**. They compare what was actually inspected, not prestige or citation count.
+Scores are 0–10 for **relevance / practicality / inspected-source evidence strength / RataHQ constraint fit / brownfield integration fit and reversibility**. They compare what was actually inspected, not prestige or citation count. Algorithm candidates are ranked only against other algorithm candidates; threat/monitoring evidence is scored for evidentiary utility but is not placed in that algorithm ranking.
+
+### Algorithm-candidate ranking
 
 | Approach | Valid isolated read | Level | Score | Strength | Source-specific trap |
 | --- | --- | --- | --- | --- | --- |
 | Clipped restart / bounded influence | Solidago `2211.01179v3` | full-text | `9 / 8 / 8 / 7 / 8` = **40/50** | Contraction, deterministic convergence, a single-user vouch-removal bound, modularity, synthetic/data evaluation, and an operating deployment make it the strongest mechanism prior. | The theorem bounds one user's removed vouches, not a coalition, captured anchor set, semantic laundering, whole pipeline, or RataHQ harm envelope; the deployed output is global video scoring and lacks displayed-score differential privacy. |
-| Reciprocity distortion | Livan et al. `1606.02597v2` | abstract | `6 / 8 / 6 / 8 / 9` = **37/50** | Supplies a concrete network-level reciprocal-ring confounder across several rating platforms. | Excess reciprocity is not proof of collusion; automatically penalizing low-activity people would reproduce newcomer and marginalized-group harm. |
 | Evidence flow with explicit uncertainty | Skoric et al. `1402.3319v2` | full-text | `8 / 6 / 7 / 8 / 7` = **36/50** | Preserves evidence and uncertainty and makes dependency/double-counting a first-class algebraic concern. | Consensus requires independent evidence; untracked shared ancestry invalidates the aggregation, and the paper does not supply governed field outcomes. |
 | Sybil-tolerant decay | MeritRank `2207.09950v2` | abstract | `8 / 7 / 5 / 7 / 8` = **35/50** | Explicitly aims to bound attack benefit rather than promise identity prevention and exposes transitivity/connectivity/time trade-offs. | MakerDAO/token-allocation results and abstract-level evidence do not establish RataHQ fairness, contextual meaning, or production safety; full-text detail was unavailable to the isolated reader. |
 | Path transitivity | Richters/Peixoto `1012.1358v3` | abstract | `7 / 7 / 5 / 6 / 8` = **33/50** | Shows anchor topology can change propagation viability and which structural populations benefit. | Scalar PGP-style trust and its percolation assumptions do not authorize typed human-standing transfer; efficient authority-centered anchors can systematically favor a fringe. |
 | PPR/EigenTrust transfer | Suzuki et al. `2303.13919v1` | abstract | `7 / 7 / 5 / 6 / 8` = **33/50** | Tests six fraud strategies in a new service context and exposes advanced-fraud oscillation rather than reliable low scores. | Oscillation is not a calibrated adverse fact; some advanced attacks remain undetected, and the simulated C2C model has no RataHQ semantic/privacy boundary. |
 | Sybil/community structural propagation | SybilSCAR `1803.04321v2` | abstract | `5 / 6 / 7 / 4 / 6` = **28/50** | Reports convergence, a parameter-conditional bound, large-graph experiments and robustness to noisy labels. | It classifies people/accounts as Sybil from graph structure; legitimate dense, sparse, pseudonymous, newcomer or marginalized communities may violate assumptions, so it cannot be the standing engine. |
+
+### Threat and monitoring evidence — not algorithm-ranked
+
+| Evidence role | Valid isolated read | Level | Five-dimension evidence-utility score | Strength | Source-specific trap |
+| --- | --- | --- | --- | --- | --- |
+| Reciprocity distortion | Livan et al. `1606.02597v2` | abstract | `6 / 8 / 6 / 8 / 9` = **37/50** | Supplies a concrete network-level reciprocal-ring confounder across several rating platforms. | Excess reciprocity is not proof of collusion; automatically penalizing low-activity people would reproduce newcomer and marginalized-group harm. |
+
+The reciprocity total is retained to satisfy uniform scoring of every valid isolated read. It is not comparable evidence that a propagation algorithm should rank above or below an algorithm candidate.
 
 ## Architectural family comparison
 
@@ -121,7 +130,7 @@ Scores are 0–10 for **relevance / practicality / inspected-source evidence str
 | Solidago / explicitly bounded influence | **Mechanism donor and winner.** Only the LipschiTrust-style trust stage is borrowed; Solidago's voting-rights, preference-learning, aggregation, global entity scores, numeric defaults, and deployment thresholds are not inherited. |
 | Path- or flow-based trust | **Runner-up.** Strong recipient-relative explanation and path-capacity intuition, but path dependence, exponential route accounting, shared-source double counting, public-key assumptions and absolute scalar reputations make it less reversible than the chosen clipped iteration. |
 | Sybil-resistant ranking / community detection | **Attack-analysis and monitoring comparator only.** Structure-based classification can be useful in simulation, but does not prove one human, guilt, or standing and risks punishing legitimate community topology. |
-| Direct-evidence / Bayesian / non-propagating | **Mandatory baseline and serving default.** The exact-phrase search returned zero arXiv records, but the repository's direct-experience contract and Evidence-Based Subjective Logic support explicit evidence/uncertainty. It may win empirically; it does not itself create cross-boundary cold-start ripple. |
+| Direct-evidence / Bayesian / non-propagating | **Mandatory baseline and production-target default.** The exact-phrase search returned zero arXiv records, but the repository's direct-experience contract and Evidence-Based Subjective Logic support explicit evidence/uncertainty. It may win empirically; it does not itself create cross-boundary cold-start ripple. This is a target-state disposition, not a deployment claim. |
 | Bounded-depth propagation | **Incorporated as a safety and explanation boundary.** The experiment cannot rely on an unbounded stationary interpretation alone; it records the maximum contributing depth and residual beyond the chosen truncation. |
 | No propagation | **First-class possible winner.** It remains available when outcome labels, lawful replay, semantic stability, fairness, privacy, attack bounds, calibration or incremental/full-rebuild equivalence are missing or fail. |
 
@@ -192,7 +201,7 @@ These are **Synthesis** requirements for the experiment; none is a source-proven
 3. **Affected surfaces:** method/parameter manifests, eligibility and run specifications, simulator, attack/fairness/calibration reports, explanation traces, monitoring, release governance and public method manifest. No source schema or external endpoint is authorized here.
 4. **Migration:** none in production. Offline and shadow runs use isolated result classes that cannot affect people. Any later trial requires a new reviewed method release and parameter set.
 5. **Verification:** deterministic fixtures, fixed ordering and numeric environment; incremental/full-rebuild equivalence; attack-budget envelopes; captured-anchor and topology sensitivity; dependency double-counting; fairness/exclusion; leakage; calibration; explanation fidelity; and independent outcome comparison.
-6. **Rollback:** current serving behavior remains direct evidence/no propagation. Suspending or rejecting the experiment emits no person-facing value; a later production rollback, if ever authorized, must be a new auditable successor and invalidate dependent projections without rewriting history.
+6. **Rollback:** no production surface is asserted. If one is ever authorized, its initial target-state disposition must be direct evidence/no propagation. Suspending or rejecting the experiment emits no person-facing value; a later production rollback, if ever authorized, must be a new auditable successor and invalidate dependent projections without rewriting history.
 
 ## Alternates considered
 
@@ -201,7 +210,7 @@ These are **Synthesis** requirements for the experiment; none is a source-proven
 - **Evidence-Based Subjective Logic lost** because explicit uncertainty is attractive, but valid fusion depends on proving evidence independence and the inspected paper provides weaker operational evidence.
 - **Pure path/max-flow lost** because it is explainable and recipient-relative, but path enumeration, capacity assumptions and shared-source composition create a larger correctness surface.
 - **SybilSCAR/community detection lost** because detecting a binary adversary class is not deriving contextual standing and structural errors could harm legitimate communities.
-- **Direct/Bayesian/no propagation did not lose the empirical decision.** It remains the serving default and control; the stage selects only which propagation candidate is worth falsifying first.
+- **Direct/Bayesian/no propagation did not lose the empirical decision.** It remains the production-target default and experimental control; the stage selects only which propagation candidate is worth falsifying first, without asserting that a production surface exists.
 
 ## Open thread
 

@@ -389,15 +389,15 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 
 ## Standing propagation and operational tuning selection
 
-- [x] G74: Current and foundational prior art is completely accounted for, independently read at its retained evidence level, compared across every required algorithm family and converged on one falsifiable experimental or production disposition.
+- [x] G74: The bounded fetched prior-art inventory and direct-source additions are completely accounted for, independently read at their retained evidence level, compared across every required algorithm family and converged on one falsifiable experimental or production disposition.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-research-selection.md
   EXPECT: /ALL MET/
-  EVIDENCE: Parent replay reports `ALL MET (6 met)`. The bounded ledger accounts for 31 unique arXiv records plus six direct primary sources; seven isolated reads retain two full-text and five abstract-only levels. Every required family and attack/fairness issue is dispositioned, and exactly one experiment-only path is selected while production remains direct evidence/no propagation.
+  EVIDENCE: Parent replay reports `ALL MET (6 met)`. The reproducible ledger accounts for 31 unique arXiv records plus six direct primary sources; seven isolated reads retain two full-text and five abstract-only levels. The cards and checker now state only complete accounting of that bounded inventory, keep threat/monitoring evidence separate from algorithm ranking, and mutation-reject literature-completeness overclaim.
 
 - [x] G75: The selected path has an exact deterministic computation contract and a complete typed parameter registry that keeps constitutional invariants outside ordinary tuning.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-computation-parameters.md
   EXPECT: /ALL MET/
-  EVIDENCE: Parent replay reports `ALL MET (7 met)`. The exact rational clipped-restart oracle preserves typed eligibility, row-substochastic support, sink conservation, hard depth, deterministic traces, nonpropagating adverse/conflict roles and zero-tolerance semantic rebuild equivalence. Twenty-two parameter families are complete; only four experiment-control starting states are set and every uncalibrated value remains unset/refuse.
+  EVIDENCE: Parent replay reports `ALL MET (7 met)`. The exact-rational contract now defines the non-tunable canonical-principal/control transform before `W`, one total budget across aliases/rows/dependencies, complete tagged sink conservation, and byte-pinned merge/split fixtures. Recipient mode requires a monotone digest-bound direct-experience transition policy and conserved displacement sink. External `ModeScope` is equality-bound outside the 22 families; only three experimental control states are selected and all uncalibrated values remain unset/refuse.
 
 - [x] G76: Immutable method/parameter release lifecycle, safe live activation, rollback, kill switch, multi-instance consistency and separated constitutional governance are explicit.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-release-governance.md
@@ -407,17 +407,17 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G77: Observability, balance/attack monitoring, simulator, calibration, falsification, shadow evaluation and no-propagation reversion criteria cover every named honest and adversarial obligation.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-monitoring-simulation.md
   EXPECT: /ALL MET/
-  EVIDENCE: Parent replay reports `ALL MET (7 met)`. Scoped denominators and privacy/nonclaim rules cover every named metric, attack family and 1/10/100/1,000 identity budget. The deterministic simulator includes direct/Bayesian/bounded/no-propagation comparators and twenty scenarios; any unknown or breach selects fail-closed reversion rather than a person allegation.
+  EVIDENCE: Parent replay reports `ALL MET (7 met)`. Sealed atomic postings now retain source, canonical principal, every authorized control dimension, dependency, anchor, route, depth, target/sink and loss through allocation and clipping. Exact additive concentration and separately sealed causal ablation are distinguished; unavailable lawful grouping becomes release-blocking unknown without outward leakage. The deterministic simulator now contains 21 scenarios including the repaired alias/control/unknown-group trace fixture.
 
 - [x] G78: New cards and all named consumers compose without contradicting settled identity, Common-independence, semantic eligibility, privacy, lifecycle, derivation, reliability or configuration contracts.
   CHECK: python3 scripts/check_standing_propagation_decision.py knowledge --check all
   EXPECT: /STANDING PROPAGATION DECISION: complete/
-  EVIDENCE: `check_standing_propagation_decision.py --check all` reports the 37-source/7-read evidence boundary, one experiment, production propagation disabled, 22 parameter families, 20 scenarios, implementation unauthorized, empirical status unvalidated and `STANDING PROPAGATION DECISION: complete` across all declared consumers.
+  EVIDENCE: `check_standing_propagation_decision.py --check all` passes all ten Stage-11 cards, the verbatim first review and ordered ten-finding reconciliation, all 17 named consumers, glossary/index/log, 37-source/7-read accounting, one experiment, 22 families, three starts, 21 scenarios and explicit nonimplementation/nonempirical boundaries.
 
 - [x] G79: Stage checks, destructive mutations, OKF/index coverage, placeholder scan and every historical gate pass from a clean conceptual tree without claiming empirical or implementation proof.
   CHECK: bash scripts/test_standing_propagation_decision.sh
   EXPECT: /ALL_STANDING_PROPAGATION_GATES_OK/
-  EVIDENCE: Parent replay passes 46 decision mutations, 14 review-checker mutations, all 32 currently satisfiable stage leaf/integration gates, OKF/index coverage, placeholder/diff hygiene and the complete historical aggregate, ending `ALL_STANDING_PROPAGATION_GATES_OK`. I6/I7 and G80 remain explicitly open for exact-commit review.
+  EVIDENCE: Parent replay passes 76 decision mutations, 14 review-verifier mutations, all 27 Stage-11 leaf gates, OKF/index coverage, placeholder and diff hygiene, and the complete historical aggregate, ending `ALL_STANDING_PROPAGATION_GATES_OK`. Integration I1–I6 are closed; I7 and G80 remain explicitly open for renewed exact-commit review.
 
 - [ ] G80: A fresh independent review of an exact clean commit reports no unresolved Blocker or Major, and every Blocker, Major, Minor and retained Note has an explicit preserved disposition.
   CHECK: python3 scripts/check_standing_propagation_review.py standing-propagation-review-evidence.json

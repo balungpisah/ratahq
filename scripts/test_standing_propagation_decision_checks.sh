@@ -67,8 +67,20 @@ expect_failure "single experiment renamed" \
   "lists several propagation paths"
 expect_failure "production fallback weakened" \
   "trust/standing-propagation-method-selection.md" \
-  "Direct evidence/no propagation remains the serving behavior" \
-  "Propagation becomes the serving behavior"
+  "only authorized production-target disposition is direct evidence/no propagation" \
+  "authorized production target is propagation"
+expect_failure "implemented production surface invented" \
+  "trust/standing-propagation-method-selection.md" \
+  "target-state constraint, not a claim that a production surface exists" \
+  "currently serving production behavior"
+expect_failure "bounded inventory overstated as literature complete" \
+  "references/standing-propagation-arxiv-search-ledger-2026-08-28.md" \
+  "neither claims complete literature coverage" \
+  "claims complete literature coverage"
+expect_failure "threat evidence merged into algorithm ranking" \
+  "prior-art/standing-propagation-selection-research.md" \
+  "### Threat and monitoring evidence — not algorithm-ranked" \
+  "### Algorithm-candidate ranking"
 
 expect_failure "snapshot-only input removed" \
   "trust/standing-propagation-computation-contract.md" \
@@ -84,12 +96,56 @@ expect_failure "recipient mode enabled" \
   "A current person-facing release exists."
 expect_failure "dependency budget weakened" \
   "trust/standing-propagation-computation-contract.md" \
-  'Adding copies or routes cannot increase the dependency'"'"'s total above `m`.' \
+  'Adding copies, aliases, memberships, source nodes or routes cannot increase the dependency total above `m_d`.' \
   "Adding routes may increase the dependency total."
 expect_failure "row-substochastic formula weakened" \
   "trust/standing-propagation-computation-contract.md" \
-  '`P_uv = b(class(u)) × W_uv / max(1, Σ_j W_uj)`' \
-  '`P_uv = W_uv / Σ_j W_uj`'
+  '`P_kl = W_kl`' \
+  '`P_kl = W_kl / Σ_j W_kj`'
+expect_failure "external mode scope removed" \
+  "trust/standing-propagation-computation-contract.md" \
+  'immutable external `ModeScope` discriminator' \
+  "mutable standing mode parameter"
+expect_failure "cross-mode schema refusal weakened" \
+  "trust/standing-propagation-computation-contract.md" \
+  "cross-mode set or successor is schema-invalid before graph construction" \
+  "cross-mode set can be selected at runtime"
+expect_failure "principal transform removed" \
+  "trust/standing-propagation-computation-contract.md" \
+  'non-tunable pre-`W` transform' \
+  "optional principal transform"
+expect_failure "principal transform order changed" \
+  "trust/standing-propagation-computation-contract.md" \
+  'influence-key resolution, dependency collapse, dependency-class discount, canonical-budget allocation, and only then `W`/transition construction' \
+  'dependency collapse, transition construction, and optional principal allocation'
+expect_failure "unknown primary control guessed independent" \
+  "trust/standing-propagation-computation-contract.md" \
+  '`unknown-or-unavailable(reason_class)`' \
+  '`unknown-assume-independent(reason_class)`'
+expect_failure "principal total budget weakened" \
+  "trust/standing-propagation-computation-contract.md" \
+  '`Σ_{i:q} p_i ≤ B_q ≤ 1`' \
+  '`p_i ≤ B_q per node`'
+expect_failure "alias membership fixture removed" \
+  "trust/standing-propagation-computation-contract.md" \
+  '`principal-alias-membership-fanout-N`' \
+  '`principal-fanout-optional`'
+expect_failure "recipient transition policy removed" \
+  "trust/standing-propagation-computation-contract.md" \
+  '`direct_experience_transition_policy_ref`' \
+  '`recipient_static_mix_only`'
+expect_failure "recipient transition sink removed" \
+  "trust/standing-propagation-computation-contract.md" \
+  '`direct-experience-transition` sink' \
+  "renormalized portable mass"
+expect_failure "recipient transition monotonicity weakened" \
+  "trust/standing-parameter-registry.md" \
+  'Portable propagated mass and `β` must never increase' \
+  "Portable propagated mass may increase"
+expect_failure "mode reintroduced as parameter family" \
+  "trust/standing-parameter-registry.md" \
+  "Standing mode is not one of the governed families below" \
+  "Standing mode is a governed parameter family below"
 expect_failure "clipping removed" \
   "trust/standing-propagation-computation-contract.md" \
   '`x^(k) = clip_C(y^(k))`' \
@@ -114,9 +170,9 @@ expect_failure "parameter family removed" \
   "trust/standing-parameter-registry.md" \
   '| `node_clip_cap` |' \
   '| `node_cap_removed` |'
-expect_failure "four-state boundary removed" \
+expect_failure "three-state boundary removed" \
   "trust/standing-parameter-registry.md" \
-  "Only four experimental starting choices exist here" \
+  "Only three experimental starting choices exist here" \
   "Many production defaults exist here"
 expect_failure "library default allowed" \
   "trust/standing-parameter-registry.md" \
@@ -168,6 +224,30 @@ expect_failure "identity budget monitoring removed" \
   "operations/propagation-observability-and-attack-monitoring.md" \
   "1, 10, 100, and 1,000" \
   "a few identity budgets"
+expect_failure "sealed trace-only attribution removed" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  "computed **only** by grouping the complete protected additive contribution trace bound to the run" \
+  "computed from the outward explanation or a live identity query"
+expect_failure "principal trace tag removed" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  "source_node_id, canonical_influence_principal, common_control_group" \
+  "source_node_id, common_control_group"
+expect_failure "protected group representation removed" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  '`known-protected(opaque_snapshot_group_ref)`' \
+  '`known-protected(public_person_id)`'
+expect_failure "unknown mandatory grouping allowed" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  'any applicable `unknown` makes that metric `unknown`' \
+  "unknown groupings are assumed independent"
+expect_failure "clipped trace lineage removed" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  "every positive incoming tagged posting is scaled by the exact common clip factor" \
+  "clipped contributions lose their source tags"
+expect_failure "additive attribution called causal" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  "additive accounting attribution**, not causation" \
+  "additive attribution is causal responsibility"
 expect_failure "newcomer monitoring removed" \
   "operations/propagation-observability-and-attack-monitoring.md" \
   "Newcomer and marginalized coverage" \
@@ -198,8 +278,12 @@ expect_failure "strongest safe baseline rule removed" \
   "The propagation candidate wins ties."
 expect_failure "scenario removed" \
   "trust/standing-propagation-stress-scenarios.md" \
-  "## SP-20 — Shadow quarantine, dispute and reversion rehearsal" \
-  "## Shadow rehearsal removed"
+  "## SP-21 — Atomic attribution through dependency collapse and clipping" \
+  "## Atomic attribution scenario removed"
+expect_failure "trace scenario unknown control block removed" \
+  "trust/standing-propagation-stress-scenarios.md" \
+  'makes the mandatory controller concentration result `unknown` and blocks advancement' \
+  "guesses every controller independent and advances"
 
 expect_failure "historical supersession removed" \
   "trust/markov-propagation-hypothesis.md" \
@@ -209,18 +293,54 @@ expect_failure "consumer link removed" \
   "architecture/derivation-view-and-rebuild.md" \
   "standing-propagation-computation-contract.md" \
   "standing-computation-link-removed.md"
+expect_failure "consumer reconciliation link removed" \
+  "trust/typed-trust-graph.md" \
+  "standing-propagation-cold-review-reconciliation.md" \
+  "standing-review-link-removed.md"
 expect_failure "glossary method release removed" \
   "vision/vocabulary.md" \
   "| **Method release** |" \
   "| **Release concept removed** |"
+expect_failure "glossary external mode removed" \
+  "vision/vocabulary.md" \
+  "| **Mode scope** |" \
+  "| **Mode parameter** |"
+expect_failure "glossary additive causal boundary removed" \
+  "vision/vocabulary.md" \
+  "it is not causal responsibility" \
+  "it establishes causal responsibility"
 expect_failure "index selection link removed" \
   "index.md" \
   "](trust/standing-propagation-method-selection.md)" \
   "](trust/selection-link-removed.md)"
+expect_failure "review reconciliation index link removed" \
+  "index.md" \
+  "](prior-art/standing-propagation-cold-review-reconciliation.md)" \
+  "](prior-art/reconciliation-link-removed.md)"
 expect_failure "log review boundary removed" \
   "log.md" \
   "exact-commit cold review" \
   "documentation review is unnecessary"
+expect_failure "verbatim review bytes changed" \
+  "references/ratahq-okf-0.2-standing-propagation-cold-review-7b7c1bc.md" \
+  "Canonical-principal influence accounting is asserted" \
+  "Canonical-principal accounting was always complete"
+expect_failure "reconciliation finding removed" \
+  "prior-art/standing-propagation-cold-review-reconciliation.md" \
+  "SP-MAJ-03 — Recipient direct-experience displacement is required but absent from parameter completeness" \
+  "SP-MAJ-03 — Removed finding"
+expect_failure "reconciliation accepted disposition weakened" \
+  "prior-art/standing-propagation-cold-review-reconciliation.md" \
+  '| **SP-MIN-01 — `standing_mode` is modeled both as an external invariant and as a governed parameter** | **Accepted — repaired.** |' \
+  '| **SP-MIN-01 — `standing_mode` is modeled both as an external invariant and as a governed parameter** | **Rejected as inapplicable.** |'
+expect_failure "reconciliation retained note weakened" \
+  "prior-art/standing-propagation-cold-review-reconciliation.md" \
+  "| **SP-NOTE-04 — Direct evidence/no propagation can win and empirical claims remain bounded** | **Retained — bounded finding.** |" \
+  "| **SP-NOTE-04 — Direct evidence/no propagation can win and empirical claims remain bounded** | **Dismissed.** |"
+expect_failure "production target changed to serving claim" \
+  "trust/trust-model.md" \
+  "The only authorized production-target disposition is direct evidence/no propagation, no implemented production surface is claimed" \
+  "Production continues to serve direct evidence/no propagation"
 expect_failure "nonimplementation boundary weakened" \
   "trust/standing-propagation-method-selection.md" \
   "not a service, dependency, schema, endpoint, deployment" \
