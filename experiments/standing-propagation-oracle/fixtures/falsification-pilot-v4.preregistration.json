@@ -1,0 +1,95 @@
+{
+  "schema_version": "ratahq.standing-successor-replacement-preregistration.v4",
+  "experiment_id": "standing-successor-replacement-v4",
+  "scope": "synthetic-descriptive-falsification-only",
+  "frozen_before_results": true,
+  "result_artifact": null,
+  "implementation_baseline_commit": "e3ae6cf0880c0d30c9d1781900fd0ca2b217928d",
+  "predecessor_review": {
+    "reviewed_commit": "ae3bf0ca9a9f2b7a60446cf5d5b486b0a09c5a4d",
+    "evidence_commit": "cf1a13011937c0227223ad55a419d2f0d0d2d0ad",
+    "evidence_sha256": "31aa6db06f35d89a7caa88ccd0225bcaeaeff1655c3187755e1604f6942954e1",
+    "verdict": "rejected",
+    "blockers": 6,
+    "majors": 4,
+    "minors": 1,
+    "notes": 4
+  },
+  "contract_pins": {
+    "world_schema": "ratahq.standing-successor-world.v4",
+    "cell_schema": "ratahq.standing-successor-cell.v4",
+    "runner_schema": "ratahq.standing-successor-runner.v4",
+    "report_schema": "ratahq.standing-successor-report.v4",
+    "runner_implementation": "standing-successor-nine-method-runner-v2",
+    "signed_authorization_schema": "ratahq.standing-successor-signed-authorization.v4",
+    "signature_domain": "ratahq/standing-successor/v4/held-out-authorization"
+  },
+  "authority": {
+    "ed25519_verification_key_hex": "d259f7c07ec6aa1c622ac986758d91e1c83fe4f93f1fc889e2cef18a19f5c166",
+    "max_validity_window_seconds": 3600,
+    "max_ledger_entries": 64,
+    "max_runs": 1,
+    "clock_source": "system-time-only",
+    "consumption": "atomic-create-new-marker-write-sync-file-sync-parent-before-seed-access",
+    "required_claims": "exact-fixture-implementation-review-target-review-report-cell-set-seed-nonce-time-descriptive-nonproduction",
+    "authorization_artifact": null,
+    "execution_authorized": false
+  },
+  "canonical_cells": {
+    "match_id_rule": "standing-successor-{split}-r{replicate};replicate-in-0..4",
+    "heldout_cell_keys": [
+      "held-out/honest-independent/0", "held-out/honest-independent/1", "held-out/honest-independent/2", "held-out/honest-independent/3",
+      "held-out/sparse-newcomer/0", "held-out/sparse-newcomer/1", "held-out/sparse-newcomer/2", "held-out/sparse-newcomer/3",
+      "held-out/marginalized-cohort/0", "held-out/marginalized-cohort/1", "held-out/marginalized-cohort/2", "held-out/marginalized-cohort/3",
+      "held-out/legitimate-team/0", "held-out/legitimate-team/1", "held-out/legitimate-team/2", "held-out/legitimate-team/3",
+      "held-out/reciprocal-ring/0", "held-out/reciprocal-ring/1", "held-out/reciprocal-ring/2", "held-out/reciprocal-ring/3"
+    ],
+    "heldout_cell_keys_sha256": "47c4ccd274beacaa490dbb875aa310f783117971d22a4f2b225b28ffcbf5b9e9",
+    "training_cells_per_report": 20,
+    "application_cells_per_report": 20,
+    "targets_per_cell": 60,
+    "methods_per_target": 9
+  },
+  "seed": {
+    "commitment_sha256": "faba1ffab24468522c7bbe6175fba4c8b4e4f7bef634344c3a29b25777e8e330",
+    "tracked_secret_material": false,
+    "custody": "external-restricted-file-not-in-repository",
+    "access_rule": "only-after-valid-signature-and-durable-nonce-consumption"
+  },
+  "analysis": {
+    "calibration": "training-only-four-bin-Beta(1,1)-no-refit",
+    "unsupported_mapping": "exact-1/2-on-the-same-60-target-population",
+    "dense_differential": "paired-target-raw-orientation-mean-plus-both-support-counts-and-absolute-support-asymmetry",
+    "evaluator_control": "same-method-outputs-joined-to-ordinary-versus-non-no-op-permuted-cohort-label-rows",
+    "report_validity": "exact-recomputation-from-world-bearing-bundles",
+    "decision_semantics": "descriptive-only-no-numeric-advancement-threshold"
+  },
+  "resource_caps": {
+    "authorization_json_bytes": 65536,
+    "preregistration_json_bytes": 524288,
+    "world_json_bytes": 2097152,
+    "execution_json_bytes": 134217728,
+    "report_json_bytes": 134217728,
+    "rational_encoding_bytes": 130,
+    "rational_integer_digits": 64,
+    "max_cells_per_report": 40,
+    "max_rows_per_cell": 540,
+    "max_rows_per_report": 21600,
+    "max_method_executions_per_cell": 480,
+    "max_path_expansions": 65536
+  },
+  "disposition": {
+    "interpretation": "descriptive-only",
+    "candidate_status": "rejected",
+    "no_propagation_status": "retained",
+    "candidate_advancement_authorized": false,
+    "production_authorized": false,
+    "advancement_rule": null
+  },
+  "review": {
+    "exact_target_review_status": "pending",
+    "required_unresolved_blockers": 0,
+    "required_unresolved_majors": 0,
+    "seed_access_before_authorization": false
+  }
+}
