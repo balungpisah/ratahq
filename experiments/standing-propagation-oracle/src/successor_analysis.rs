@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rational::Rational;
 use crate::successor_authority::ActiveHeldOutSession;
+use crate::successor_v6_custody::VerifiedAuditAuthority;
 
 pub const CANDIDATE_METHOD_ID: &str = "ContextualTypedLipschiTrust-Exp-1";
 pub const CALIBRATION_BIN_COUNT: usize = 4;
@@ -552,6 +553,31 @@ pub fn apply_authorized_heldout_calibration(
     {
         return Err(invalid(
             "held-out calibration requires the exact consumed authorization capability",
+        ));
+    }
+    apply_frozen_calibration(rows, calibration)
+}
+
+/// Replays frozen calibration only for rows inside an already committed audit payload.
+/// The historical authority cannot derive worlds or authorize a new run.
+pub fn apply_committed_audit_calibration(
+    rows: &[RawAnalysisRow],
+    calibration: &CalibrationSet,
+    preregistration_fixture_sha256: &str,
+    frozen_implementation_commit: &str,
+    canonical_heldout_cell_set_sha256: &str,
+    authority: &VerifiedAuditAuthority,
+) -> Result<Vec<EvaluatedRow>, AnalysisError> {
+    let lineage = authority.lineage();
+    if rows
+        .iter()
+        .any(|row| row.cell.split != AnalysisSplit::HeldOut)
+        || preregistration_fixture_sha256 != lineage.preregistration_fixture_sha256()
+        || frozen_implementation_commit != lineage.frozen_implementation_commit()
+        || canonical_heldout_cell_set_sha256 != lineage.canonical_heldout_cell_set_sha256()
+    {
+        return Err(invalid(
+            "held-out audit calibration requires the exact committed lineage",
         ));
     }
     apply_frozen_calibration(rows, calibration)

@@ -28,12 +28,20 @@ use crate::{
         MethodCalibration, MethodId, MethodMetrics, RawAnalysisRow,
     },
     successor_authority::ActiveHeldOutSession,
+    successor_v6_custody::VerifiedAuditAuthority,
     successor_world::{
         CanonicalMechanismView, CellIdentity, ControlIdentity, EdgeRole, EvaluatorControlShell,
         EvaluatorRow, ImplementationIdentity, MatchIdentity, SUCCESSOR_CELL_SCHEMA, SplitIdentity,
         SuccessorEvidence, TreatmentFamily, WorldArtifact,
     },
 };
+
+#[derive(Clone, Copy)]
+enum HeldOutExecutionAuthority<'a> {
+    Live(&'a ActiveHeldOutSession),
+    #[allow(dead_code)]
+    CommittedAudit(&'a VerifiedAuditAuthority),
+}
 
 #[allow(dead_code)]
 pub const SUCCESSOR_RUNNER_SCHEMA_V3: &str = "ratahq.standing-successor-runner.v3";
@@ -279,7 +287,12 @@ impl ExecutedCellBundle {
         validate_heldout_session(binding, session)?;
         let view = CanonicalMechanismView::from_validated_world(&world.spec.cell, &world)
             .map_err(invalid)?;
-        let execution = execute_successor_cell_inner(binding, &world, &view, Some(session))?;
+        let execution = execute_successor_cell_inner(
+            binding,
+            &world,
+            &view,
+            Some(HeldOutExecutionAuthority::Live(session)),
+        )?;
         Ok(Self { world, execution })
     }
 
@@ -290,12 +303,12 @@ impl ExecutedCellBundle {
     fn validate_recomputed_inner(
         &self,
         binding: &RunnerBinding,
-        session: Option<&ActiveHeldOutSession>,
+        authority: Option<HeldOutExecutionAuthority<'_>>,
     ) -> Result<(), OracleError> {
         self.world.validate().map_err(invalid)?;
         let view = CanonicalMechanismView::from_validated_world(&self.world.spec.cell, &self.world)
             .map_err(invalid)?;
-        let rebuilt = execute_successor_cell_inner(binding, &self.world, &view, session)?;
+        let rebuilt = execute_successor_cell_inner(binding, &self.world, &view, authority)?;
         if rebuilt != self.execution {
             return Err(invalid(
                 "execution does not exactly recompute from its bound world",
@@ -378,17 +391,17 @@ fn execute_successor_cell_inner(
     binding: &RunnerBinding,
     world: &WorldArtifact,
     view: &CanonicalMechanismView,
-    heldout_session: Option<&ActiveHeldOutSession>,
+    heldout_authority: Option<HeldOutExecutionAuthority<'_>>,
 ) -> Result<CellExecution, OracleError> {
     binding.validate()?;
     if world.spec.cell.pair.split == SplitIdentity::HeldOut {
-        let session = heldout_session.ok_or_else(|| {
+        let authority = heldout_authority.ok_or_else(|| {
             OracleError::Refused(
                 "public successor execution has no held-out authorization capability".into(),
             )
         })?;
-        validate_heldout_session(binding, session)?;
-    } else if heldout_session.is_some() {
+        validate_heldout_authority(binding, world, authority)?;
+    } else if heldout_authority.is_some() {
         return Err(invalid(
             "held-out session supplied to a non-held-out execution",
         ));
@@ -479,6 +492,41 @@ fn execute_successor_cell_inner(
         rows,
         canonical_execution_sha256,
     })
+}
+
+fn validate_heldout_authority(
+    binding: &RunnerBinding,
+    world: &WorldArtifact,
+    authority: HeldOutExecutionAuthority<'_>,
+) -> Result<(), OracleError> {
+    match authority {
+        HeldOutExecutionAuthority::Live(session) => validate_heldout_session(binding, session),
+        HeldOutExecutionAuthority::CommittedAudit(audit) => {
+            let lineage = audit.lineage();
+            let implementation = match &binding.implementation {
+                ImplementationIdentity::Frozen(commit) => commit.as_str(),
+                ImplementationIdentity::PreFreezePlaceholder => {
+                    return Err(invalid("audit authority requires frozen implementation"));
+                }
+            };
+            let cell_set = crate::successor_world::canonical_heldout_cell_set_sha256(
+                &binding.replacement_preregistration_sha256,
+                &binding.implementation,
+            )
+            .map_err(invalid)?;
+            if binding.replacement_preregistration_sha256
+                != lineage.preregistration_fixture_sha256()
+                || implementation != lineage.frozen_implementation_commit()
+                || cell_set != lineage.canonical_heldout_cell_set_sha256()
+                || !world.is_bound_to_committed_audit(audit)
+            {
+                return Err(OracleError::Refused(
+                    "committed audit authority does not bind this runner/world".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn validate_heldout_session(
@@ -1701,7 +1749,29 @@ pub fn analyze_authorized_heldout(
         repeated_bundle,
         binding,
         SplitIdentity::HeldOut,
-        Some(session),
+        Some(HeldOutExecutionAuthority::Live(session)),
+    )
+}
+
+/// Recompute a report from bytes that an independently witnessed history already committed.
+/// This path accepts no seed and cannot construct or publish a new held-out artifact.
+#[allow(dead_code)]
+pub(crate) fn analyze_committed_audit(
+    training_bundles: &[ExecutedCellBundle],
+    heldout_bundles: &[ExecutedCellBundle],
+    evaluator_shell: &EvaluatorControlShell,
+    repeated_bundle: &ExecutedCellBundle,
+    binding: &RunnerBinding,
+    authority: &VerifiedAuditAuthority,
+) -> Result<SuccessorReport, OracleError> {
+    analyze_successor_inner(
+        training_bundles,
+        heldout_bundles,
+        evaluator_shell,
+        repeated_bundle,
+        binding,
+        SplitIdentity::HeldOut,
+        Some(HeldOutExecutionAuthority::CommittedAudit(authority)),
     )
 }
 
@@ -1713,10 +1783,10 @@ fn analyze_successor_inner(
     repeated_bundle: &ExecutedCellBundle,
     binding: &RunnerBinding,
     application_split: SplitIdentity,
-    heldout_session: Option<&ActiveHeldOutSession>,
+    heldout_authority: Option<HeldOutExecutionAuthority<'_>>,
 ) -> Result<SuccessorReport, OracleError> {
     binding.validate()?;
-    if (application_split == SplitIdentity::HeldOut) != heldout_session.is_some() {
+    if (application_split == SplitIdentity::HeldOut) != heldout_authority.is_some() {
         return Err(OracleError::Refused(
             "held-out analysis requires exactly one active authorization session".into(),
         ));
@@ -1761,7 +1831,7 @@ fn analyze_successor_inner(
         bundle.validate_recomputed(binding)?;
     }
     for bundle in application_bundles {
-        bundle.validate_recomputed_inner(binding, heldout_session)?;
+        bundle.validate_recomputed_inner(binding, heldout_authority)?;
     }
     let training_rows = raw_rows(&training)?;
     if training_rows
@@ -1787,8 +1857,7 @@ fn analyze_successor_inner(
             successor_analysis::apply_development_calibration(&application_rows, &calibration)
         }
         SplitIdentity::HeldOut => {
-            let session = heldout_session.unwrap();
-            validate_heldout_session(binding, session)?;
+            let authority = heldout_authority.expect("held-out authority checked above");
             let implementation = match &binding.implementation {
                 ImplementationIdentity::Frozen(commit) => commit,
                 ImplementationIdentity::PreFreezePlaceholder => unreachable!(),
@@ -1798,14 +1867,29 @@ fn analyze_successor_inner(
                 &binding.implementation,
             )
             .map_err(invalid)?;
-            successor_analysis::apply_authorized_heldout_calibration(
-                &application_rows,
-                &calibration,
-                &binding.replacement_preregistration_sha256,
-                implementation,
-                &cell_set,
-                session,
-            )
+            match authority {
+                HeldOutExecutionAuthority::Live(session) => {
+                    validate_heldout_session(binding, session)?;
+                    successor_analysis::apply_authorized_heldout_calibration(
+                        &application_rows,
+                        &calibration,
+                        &binding.replacement_preregistration_sha256,
+                        implementation,
+                        &cell_set,
+                        session,
+                    )
+                }
+                HeldOutExecutionAuthority::CommittedAudit(audit) => {
+                    successor_analysis::apply_committed_audit_calibration(
+                        &application_rows,
+                        &calibration,
+                        &binding.replacement_preregistration_sha256,
+                        implementation,
+                        &cell_set,
+                        audit,
+                    )
+                }
+            }
         }
         SplitIdentity::Training => {
             return Err(invalid("application split cannot be training"));
@@ -1920,7 +2004,7 @@ fn analyze_successor_inner(
         absolute_statistic_difference: evaluator_control_divergence.clone(),
         control_artifact_sha256,
     };
-    repeated_bundle.validate_recomputed_inner(binding, heldout_session)?;
+    repeated_bundle.validate_recomputed_inner(binding, heldout_authority)?;
     let repeated_view = CanonicalMechanismView::from_validated_world(
         &repeated_bundle.world.spec.cell,
         &repeated_bundle.world,
@@ -1930,13 +2014,13 @@ fn analyze_successor_inner(
         binding,
         &repeated_bundle.world,
         &repeated_view,
-        heldout_session,
+        heldout_authority,
     )?;
     let second = execute_successor_cell_inner(
         binding,
         &repeated_bundle.world,
         &repeated_view,
-        heldout_session,
+        heldout_authority,
     )?;
     if !application
         .iter()
@@ -2040,8 +2124,14 @@ fn analyze_successor_inner(
         replacement_preregistration_sha256: binding.replacement_preregistration_sha256.clone(),
         implementation: binding.implementation.clone(),
         application_split,
-        authorization_digest_sha256: heldout_session
-            .map(|session| session.authorization_digest_sha256().to_owned()),
+        authorization_digest_sha256: heldout_authority.map(|authority| match authority {
+            HeldOutExecutionAuthority::Live(session) => {
+                session.authorization_digest_sha256().to_owned()
+            }
+            HeldOutExecutionAuthority::CommittedAudit(audit) => {
+                audit.campaign_digest_sha256().to_owned()
+            }
+        }),
         training_census,
         application_census,
         training_cell_sha256s,
@@ -2107,6 +2197,32 @@ impl SuccessorReport {
         if &rebuilt != self {
             return Err(invalid(
                 "held-out report does not recompute from its authorized exact inputs",
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn validate_committed_audit_against(
+        &self,
+        training: &[ExecutedCellBundle],
+        heldout: &[ExecutedCellBundle],
+        evaluator_shell: &EvaluatorControlShell,
+        repeated_bundle: &ExecutedCellBundle,
+        binding: &RunnerBinding,
+        authority: &VerifiedAuditAuthority,
+    ) -> Result<(), OracleError> {
+        let rebuilt = analyze_committed_audit(
+            training,
+            heldout,
+            evaluator_shell,
+            repeated_bundle,
+            binding,
+            authority,
+        )?;
+        if &rebuilt != self {
+            return Err(invalid(
+                "held-out report does not recompute from its committed exact inputs",
             ));
         }
         Ok(())
