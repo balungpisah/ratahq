@@ -12,6 +12,21 @@ pub const MAX_COMPARATOR_NODES: usize = 10_000;
 pub const MAX_COMPARATOR_OBSERVATIONS: usize = 100_000;
 pub const MAX_PPR_ITERATIONS: u32 = 64;
 pub const MAX_PATH_DEPTH: u32 = 8;
+/// Identifies the deterministic execution policy independently of the v1
+/// comparator input/output schemas and formula version.
+///
+/// Replacement-run lineage must bind this value together with
+/// [`MAX_PATH_EXPANSIONS`] so executions cannot silently use different work
+/// limits while claiming the same policy. Changing the ceiling or accounting
+/// rule requires a new policy version.
+pub const COMPARATOR_EXECUTION_POLICY_VERSION: &str = "standing-comparator-execution-policy-v1";
+/// Hard ceiling on BoundedDepthPath traversal expansions.
+///
+/// One expansion is charged immediately before inspecting an admitted
+/// outgoing edge from a reached DFS search state. Edges subsequently rejected
+/// by the simple-path or repeated-dependency guards still count. The search
+/// refuses before inspecting expansion `MAX_PATH_EXPANSIONS + 1`.
+pub const MAX_PATH_EXPANSIONS: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -585,6 +600,7 @@ fn bounded_depth_path(input: &CanonicalInput) -> Result<ComparatorOutput, Oracle
         .max_path_depth
         .ok_or_else(|| invalid("validated path depth is absent"))? as usize;
     let mut best = None;
+    let mut expansions = 0;
     for anchor in &input.anchors {
         let mut nodes = vec![anchor.node.clone()];
         let mut dependencies = Vec::new();
@@ -599,7 +615,9 @@ fn bounded_depth_path(input: &CanonicalInput) -> Result<ComparatorOutput, Oracle
             &mut dependencies,
             &mut path_observations,
             &mut best,
-        );
+            &mut expansions,
+            MAX_PATH_EXPANSIONS,
+        )?;
     }
 
     if let Some(path) = best {
@@ -649,14 +667,20 @@ fn search_paths(
     dependencies: &mut Vec<String>,
     observations: &mut Vec<DirectObservation>,
     best: &mut Option<PathChoice>,
-) {
+    expansions: &mut usize,
+    expansion_limit: usize,
+) -> Result<(), OracleError> {
     if remaining == 0 {
-        return;
+        return Ok(());
     }
     let Some(edges) = outgoing.get(current) else {
-        return;
+        return Ok(());
     };
     for edge in edges {
+        if *expansions == expansion_limit {
+            return Err(invalid("path expansion count exceeds the resource cap"));
+        }
+        *expansions += 1;
         if nodes.contains(&edge.observation.target)
             || dependencies.contains(&edge.observation.dependency_id)
         {
@@ -687,12 +711,15 @@ fn search_paths(
                 dependencies,
                 observations,
                 best,
-            );
+                expansions,
+                expansion_limit,
+            )?;
         }
         nodes.pop();
         dependencies.pop();
         observations.pop();
     }
+    Ok(())
 }
 
 fn better_path(candidate: &PathChoice, current: Option<&PathChoice>) -> bool {

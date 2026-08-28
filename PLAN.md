@@ -573,3 +573,35 @@ Depth: tree 4   Mode: orchestrated brownfield review
 - 2026-08-28: Rejected review baseline `1c47688843375fb113e6713d561e01f76f52d4bb` preserves the 195-line report at SHA-256 `eec08c10…`. The reconciliation accepts all 17 findings, retains execution refusal and orders a prospective replacement freeze; no successor result exists.
 - 2026-08-28: Evidence commit `c0b9e42f2040140d060946e690530376e0453292` binds the rejected report and reconciliation, and ten destructive mutations pass. Focused and full historical aggregates are green; those structural passes do not offset any open Blocker or Major.
 - 2026-08-28: Verified integration baseline `5b704dec87644f5af7028f457c0ab36fc19c0dc9` closes I1–I6. Stage 15 closes honestly in the refused state: all G97–G100 outcomes are satisfied, no held-out successor cell ran, and repair must begin under a new preregistration/version.
+
+## Standing successor replacement design and runner
+
+Depth: tree 5   Mode: orchestrated brownfield implementation
+
+### Decision packet and shared contract
+
+- **Problem:** repair all 6 Blockers, 6 Majors and the Minor from the rejected `ea527fc…` review without mutating Pilot 1 or the rejected v2 fixture and without observing a successor held-out outcome.
+- **Success:** one typed target-level analysis population; common event-probability estimand; explicit availability/selective-risk semantics; exact metric engine; truly matched dense counterfactuals; concealed-seed commitment/reveal interface; full cell/control lineage; executable NoPropagation and all nine methods; strict report; deterministic work ceilings; replacement preregistration frozen before any reveal/run.
+- **Non-goals:** no new production candidate, no algorithm-found claim, no held-out run, no field validity/fairness/privacy claim, no person data, no production integration. The unchanged candidate remains rejected and the replacement experiment is descriptive only.
+- **Stable interfaces:** preserve all v1/v2 fixtures and historical public schemas byte-for-byte. Add successor-v3 modules/types; do not reinterpret old artifacts. Exact rationals and canonical ordered serialization remain mandatory.
+- **Analysis unit:** one non-anchor target per base cell. The lexicographically first anchor is the sole frozen focal observer for direct baselines. All methods bind the same ordered target set and full cell identity.
+- **Common estimand:** event probability for the target's synthetic proposition truth. Each method's raw score is mapped through a fixed four-bin Beta(1,1) calibrator fitted on training cells only; abstention maps to exact `1/2` for full-population Brier/ECE while supported coverage is reported separately. Calibration algorithm/bin boundaries are frozen, not tuned.
+- **Availability:** NoPropagation always abstains; ZeroStart is an explicit always-available raw-zero control; direct methods require focal evidence; path/normalized/candidate methods require affirmative anchor reachability to the target. Unsupported numeric zero is not silently counted as coverage.
+- **World/seed:** the tracked replacement fixture stores only a SHA-256 commitment. A seed is supplied from an external file at run time, verified without logging, and never stored in the repository. Dense pairs derive one match seed and share every non-treatment component before topology intervention.
+- **Execution:** ordinary methods consume only a fully validated canonical world mechanism view. Evaluator-only controls use a separate typed shell and cannot bypass mechanism validation. Every row binds preregistration, implementation, spec/world, split/family/replicate/match, target/focal and control identities.
+- **Decision:** report is descriptive-only because Pilot 1's unchanged candidate already fails captured-anchor gain. No advancement or production authorization can be emitted.
+- **Ownership:** research owns only its synthesis; analysis leaf owns new `successor_analysis.rs` and tests; world leaf owns new v3 world/lineage module and tests without editing shared exports; resource leaf owns only `comparators.rs` path-work accounting and its focused tests; runner leaf owns new runner/report module and tests without editing shared exports; driver owns exports, replacement preregistration/fixture, binaries, docs, scripts, root gates and commits.
+
+### Tree
+
+- 16 Repair successor experiment and freeze replacement .................... G101–G105
+  - 16.1 Select common-estimand/selective-prediction design ................. `gates/standing-successor-replacement/leaf-research-semantics.md`
+  - 16.2 Implement typed analysis and exact metrics ........................ `gates/standing-successor-replacement/leaf-analysis-metrics.md`
+  - 16.3 Implement matched worlds, canonical views and lineage .............. `gates/standing-successor-replacement/leaf-world-lineage.md`
+  - 16.4 Bound path traversal work without changing valid comparator results  `gates/standing-successor-replacement/leaf-resource-hardening.md`
+  - 16.5 Implement nine-method runner and strict report ..................... `gates/standing-successor-replacement/leaf-runner-report.md`
+  - 16.6 Freeze replacement, re-audit findings and integrate evidence ....... `gates/standing-successor-replacement/node-integration.md`
+
+### Status log
+
+- 2026-08-28: Stage 16 opened after user approval. Work is prospective and additive; held-out execution, seed reveal and production remain unauthorized.
