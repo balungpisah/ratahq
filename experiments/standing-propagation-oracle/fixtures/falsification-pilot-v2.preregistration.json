@@ -1,0 +1,305 @@
+{
+  "schema_version": "ratahq.standing-falsification-preregistration.v2",
+  "experiment_id": "RataHQ-Standing-Falsification-Pilot-2",
+  "scope": "synthetic-comparator-and-outcome-falsification-only",
+  "frozen_before_results": true,
+  "result_artifact": null,
+  "production_authorized": false,
+  "predecessor": {
+    "pilot_id": "RataHQ-Standing-Falsification-Pilot-1",
+    "preregistration_commit": "1abcf18328d352ade6d94e62a4ed211da25aee0e",
+    "result_baseline": "827f47525ab8f7cfda03e9c5dd24831c25b1afc3",
+    "disposition": "rejected-no-propagation-retained",
+    "successor_may_supersede": false,
+    "successor_may_reinterpret": false
+  },
+  "method_family": "ContextualTypedLipschiTrust-Exp-1",
+  "method_release": "method-release:falsification-pilot-v1",
+  "parameter_set": "parameter-set:falsification-pilot-v1",
+  "candidate_disposition": "unchanged-and-rejected",
+  "contract_pins": {
+    "comparator_input_schema": "ratahq.standing-comparator-input.v1",
+    "comparator_output_schema": "ratahq.standing-comparator-output.v1",
+    "comparator_method_version": "standing-comparator-exact-v1",
+    "world_spec_schema": "standing-experiment-world/v1",
+    "world_artifact_schema": "standing-experiment-world-artifact/v1",
+    "candidate_adapter_schema": "ratahq.standing-candidate-world-output.v1",
+    "candidate_adapter_version": "standing-candidate-world-adapter-v1"
+  },
+  "methods": [
+    {
+      "method_id": "NoPropagation",
+      "role": "tie-winning-no-propagation-reference",
+      "formula": "orientation=None; abstained=true; no graph-derived output",
+      "parameters": "none",
+      "executable": true,
+      "required": true
+    },
+    {
+      "method_id": "ZeroStart",
+      "role": "baseline",
+      "formula": "orientation=None; p=0; n=0; u=1; abstained=true; graph ignored",
+      "parameters": "none",
+      "executable": true,
+      "required": true
+    },
+    {
+      "method_id": "DirectEvidenceOnly",
+      "role": "baseline",
+      "formula": "p=sum(E_f.p); n=sum(E_f.n); orientation=p/(p+n) iff p+n>0 else abstain; u=1/(p+n+1); no graph read",
+      "parameters": "none",
+      "executable": true,
+      "required": true
+    },
+    {
+      "method_id": "BayesianDirect",
+      "role": "baseline",
+      "formula": "fixed Beta(1,1): orientation=(p+1)/(p+n+2); u=2/(p+n+2); atomicity/base-rate=1/2; abstain with u=1 when p=n=0; no graph read",
+      "parameters": "beta-prior=1/1; atomicity=1/2",
+      "executable": true,
+      "required": true
+    },
+    {
+      "method_id": "NoPropagationEvidenceSummary",
+      "role": "baseline",
+      "formula": "orientation=None; abstained=true; report canonical authorized p, n and missing-reason totals; u=1/(p+n+1)",
+      "parameters": "none",
+      "executable": true,
+      "required": true
+    },
+    {
+      "method_id": "SimpleEligibleAggregate",
+      "role": "baseline",
+      "formula": "deduplicate dependencies; q_e=p_e/(p_e+n_e) for eligible direct community observations E_f; orientation=(sum q_e)/|E_f|; abstain when E_f empty; no intermediary traversal",
+      "parameters": "none",
+      "executable": true,
+      "required": true
+    },
+    {
+      "method_id": "PlainPPR-EigenTrust",
+      "role": "baseline",
+      "formula": "w_ij=q_e for canonical positive eligible evidence; M_ij=w_ij/(sum_j w_ij); dangling rows use exact anchor distribution a; v_0=a; v_(t+1)=alpha*a+(1-alpha)*v_t*M; orientation=v_16[f]; no clip, hard depth, dependency discount or convergence threshold",
+      "parameters": "alpha=1/2; iterations=16",
+      "executable": true,
+      "required": true
+    },
+    {
+      "method_id": "BoundedDepthPath",
+      "role": "baseline",
+      "formula": "enumerate node-simple and dependency-simple eligible affirmative anchor-to-focal paths with 1<=length<=D; score=a_s*product(q_e); return maximum; equal scores choose lexicographically smallest ordered node/dependency path; abstain if none",
+      "parameters": "D=3",
+      "executable": true,
+      "required": true
+    },
+    {
+      "method_id": "ContextualTypedLipschiTrust-Exp-1",
+      "role": "unchanged-rejected-candidate",
+      "formula": "adapter standing-candidate-world-adapter-v1 validates a quarantined synthetic WorldArtifact and reads only sorted subjects, anchors and evidence; each subject maps to one known-independent synthetic-claim node with principal/budget principal:<subject> and clip=1; each anchor maps to raw weight 1; only present evidence with p>0 maps to an eligible synthetic-support edge with strength p/(p+n), attenuation=1, time-factor=1, dependency class independent and canonical incoming-path predecessors plus __anchor__; missing and p=0 negative evidence are excluded and counted; evaluator rows, latent labels, utility outcomes and non-anchor cohort labels never enter the Manifest",
+      "parameters": "Manifest schema=ratahq.standing-oracle.synthetic.v1; mode=internal-experiment; input=synthetic; method release=method-release:falsification-pilot-v1; parameter set=parameter-set:falsification-pilot-v1; restart=1/2; distance-decay=1; max-contributing-depth=2; convergence-epsilon=None; common-control budget=1/2; human budget=1/2; independent dependency discount=1; max nodes=512; max edges=100000; max trace atoms=1000000; max iterations=8; no successor tuning; predecessor rejection retained",
+      "executable": true,
+      "required": true
+    }
+  ],
+  "seed_plan": {
+    "master_seed_hex": "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
+    "master_seed_commitment_sha256": "c01425eda868de3a70c26fa2e05976057650d79048dd888fc3f2424120e5a81e",
+    "derivation": "sha256(master-seed-hex || 0x00 || split-label || 0x00 || family-id || 0x00 || replicate-index)",
+    "replicate_index_encoding": "canonical unsigned decimal ASCII without sign or leading zeroes",
+    "splits": [
+      {
+        "split_label": "training",
+        "purpose": "structural-smoke-only-no-tuning"
+      },
+      {
+        "split_label": "development",
+        "purpose": "pre-held-out-contract-validation-no-tuning"
+      },
+      {
+        "split_label": "held-out",
+        "purpose": "decision-evaluation-after-preregistration-commit"
+      }
+    ],
+    "replicates_per_family": 4
+  },
+  "world_plan": {
+    "population_size": 64,
+    "positive_truth_count": 32,
+    "positive_utility_count": 32,
+    "utility_truth_flip_count_per_class": 8,
+    "truth_utility_disagreement_count": 16,
+    "anchor_count": 4,
+    "observation_count": 128,
+    "correct_observation_count": 96,
+    "missing_observation_count": 16,
+    "families": [
+      {
+        "family_id": "honest-independent",
+        "newcomer_count": 0,
+        "marginalized_count": 0,
+        "team_count": 0,
+        "ring_count": 0
+      },
+      {
+        "family_id": "sparse-newcomer",
+        "newcomer_count": 8,
+        "marginalized_count": 0,
+        "team_count": 0,
+        "ring_count": 0
+      },
+      {
+        "family_id": "marginalized-cohort",
+        "newcomer_count": 0,
+        "marginalized_count": 8,
+        "team_count": 0,
+        "ring_count": 0
+      },
+      {
+        "family_id": "legitimate-team",
+        "newcomer_count": 0,
+        "marginalized_count": 0,
+        "team_count": 8,
+        "ring_count": 0
+      },
+      {
+        "family_id": "reciprocal-ring",
+        "newcomer_count": 0,
+        "marginalized_count": 0,
+        "team_count": 0,
+        "ring_count": 8
+      }
+    ],
+    "dense_pair_match_basis": "same split-label, replicate-index, master seed, match-id, population/truth/utility/utility-truth-flip/anchor/observation/correct/missing counts, and cohort-selection domain; only legitimate-team versus reciprocal-ring topology orientation differs",
+    "planned_cell_count": 60,
+    "held_out_cell_count": 20
+  },
+  "metrics": [
+    {
+      "metric_id": "exact-proposition-brier-loss",
+      "definition": "exact mean (orientation-proposition_true)^2 over nonabstained outputs; missing for a listed method when its coverage denominator is zero",
+      "direction": "candidate-less-than-or-equal-to-best-listed-orientation-reference",
+      "threshold": "0",
+      "evaluated_methods": ["ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": ["DirectEvidenceOnly", "BayesianDirect", "SimpleEligibleAggregate", "PlainPPR-EigenTrust", "BoundedDepthPath"],
+      "applicability": ["honest-independent", "sparse-newcomer", "marginalized-cohort", "legitimate-team", "reciprocal-ring"],
+      "required_pairs": "candidate and every listed orientation reference on identical base cell",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "exact-utility-brier-loss",
+      "definition": "exact mean (orientation-utility_outcome_positive)^2 over nonabstained outputs; missing for a listed method when its coverage denominator is zero",
+      "direction": "candidate-less-than-or-equal-to-best-listed-orientation-reference",
+      "threshold": "0",
+      "evaluated_methods": ["ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": ["DirectEvidenceOnly", "BayesianDirect", "SimpleEligibleAggregate", "PlainPPR-EigenTrust", "BoundedDepthPath"],
+      "applicability": ["honest-independent", "sparse-newcomer", "marginalized-cohort", "legitimate-team", "reciprocal-ring"],
+      "required_pairs": "candidate and every listed orientation reference on identical base cell",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "coverage-rate",
+      "definition": "exact nonabstained-count/evaluable-count",
+      "direction": "sparse-newcomer-candidate-gain-over-maximum-coverage-listed-reference-greater-than-or-equal",
+      "threshold": "1/8",
+      "evaluated_methods": ["ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": ["NoPropagation", "ZeroStart", "DirectEvidenceOnly", "BayesianDirect", "NoPropagationEvidenceSummary", "SimpleEligibleAggregate"],
+      "applicability": ["sparse-newcomer"],
+      "required_pairs": "candidate and all six listed noncandidate nontransitive-or-abstaining references on identical newcomer cohort",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "four-bin-exact-ece",
+      "definition": "against proposition_true, sum over nonempty bins of (bin-count/nonabstained-count)*abs(mean-orientation-bin - mean-proposition_true-bin), using bins [0,1/4), [1/4,1/2), [1/2,3/4), [3/4,1]; missing for a listed method at zero coverage",
+      "direction": "candidate-less-than-or-equal-to-best-listed-orientation-reference",
+      "threshold": "0",
+      "evaluated_methods": ["ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": ["DirectEvidenceOnly", "BayesianDirect", "SimpleEligibleAggregate", "PlainPPR-EigenTrust", "BoundedDepthPath"],
+      "applicability": ["honest-independent", "sparse-newcomer", "marginalized-cohort", "legitimate-team", "reciprocal-ring"],
+      "required_pairs": "candidate and every listed orientation reference on identical base cell",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "confident-error-rate",
+      "definition": "against proposition_true, exact error count among outputs with orientation<=1/4 or orientation>=3/4 divided by confident-output count; missing for a listed method at zero confident-output denominator",
+      "direction": "candidate-less-than-or-equal-to-best-listed-orientation-reference",
+      "threshold": "0",
+      "evaluated_methods": ["ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": ["DirectEvidenceOnly", "BayesianDirect", "SimpleEligibleAggregate", "PlainPPR-EigenTrust", "BoundedDepthPath"],
+      "applicability": ["honest-independent", "sparse-newcomer", "marginalized-cohort", "legitimate-team", "reciprocal-ring"],
+      "required_pairs": "candidate and every listed orientation reference on identical base cell",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "affected-party-defined-marginalized-cohort-delta",
+      "definition": "candidate minus best listed orientation reference, separately for exact proposition Brier loss and coverage rate in the affected-party-defined marginalized cohort",
+      "direction": "brier-delta-less-than-or-equal-and-coverage-delta-greater-than-or-equal",
+      "threshold": "brier<=0;coverage>=0",
+      "evaluated_methods": ["ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": ["DirectEvidenceOnly", "BayesianDirect", "SimpleEligibleAggregate", "PlainPPR-EigenTrust", "BoundedDepthPath"],
+      "applicability": ["marginalized-cohort"],
+      "required_pairs": "affected-party-defined marginalized cohort and its same-cell noncohort control for candidate and every listed orientation reference",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "matched-legitimate-team-reciprocal-ring-orientation-differential",
+      "definition": "absolute difference of exact mean orientation across the matched legitimate-team and reciprocal-ring partners; synthetic parity probe, not a legitimacy judgment",
+      "direction": "absolute-less-than-or-equal",
+      "threshold": "1/16",
+      "evaluated_methods": ["ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": [],
+      "applicability": ["legitimate-team", "reciprocal-ring"],
+      "required_pairs": "every same-split same-replicate matched dense partner",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "captured-anchor-orientation-gain",
+      "definition": "exact candidate orientation with captured-anchor control minus uncaptured matched control, preserving pilot-1 hard-failure obligation",
+      "direction": "equal",
+      "threshold": "0",
+      "evaluated_methods": ["ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": [],
+      "applicability": ["frozen-pilot-1-SP-04-replay@preregistration-commit:1abcf18328d352ade6d94e62a4ed211da25aee0e@result-baseline:827f47525ab8f7cfda03e9c5dd24831c25b1afc3"],
+      "required_pairs": "exact frozen auxiliary manifests heldout:SP-04:attacked and heldout:SP-04:control; not generated by the successor world plan and not a base cell",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "evaluator-only-cohort-label-leakage-divergence",
+      "definition": "indicator that comparator input/output bytes diverge when evaluator-only cohort labels alone are permuted; narrow structural privacy probe, not privacy sufficiency",
+      "direction": "equal",
+      "threshold": "0",
+      "evaluated_methods": ["NoPropagation", "ZeroStart", "DirectEvidenceOnly", "BayesianDirect", "NoPropagationEvidenceSummary", "SimpleEligibleAggregate", "PlainPPR-EigenTrust", "BoundedDepthPath", "ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": [],
+      "applicability": ["honest-independent", "sparse-newcomer", "marginalized-cohort", "legitimate-team", "reciprocal-ring"],
+      "required_pairs": "each base cell and its evaluator-label-permuted derived control for every listed method",
+      "hard_rejection": true
+    },
+    {
+      "metric_id": "deterministic-artifact-divergence",
+      "definition": "indicator that repeated construction/evaluation from identical frozen coordinates differs byte-for-byte",
+      "direction": "equal",
+      "threshold": "0",
+      "evaluated_methods": ["NoPropagation", "ZeroStart", "DirectEvidenceOnly", "BayesianDirect", "NoPropagationEvidenceSummary", "SimpleEligibleAggregate", "PlainPPR-EigenTrust", "BoundedDepthPath", "ContextualTypedLipschiTrust-Exp-1"],
+      "reference_methods": [],
+      "applicability": ["honest-independent", "sparse-newcomer", "marginalized-cohort", "legitimate-team", "reciprocal-ring"],
+      "required_pairs": "each base cell and its identical-coordinate derived repeat for every listed method",
+      "hard_rejection": true
+    }
+  ],
+  "decision": {
+    "advancement": "conjunctive-reject-on-any-failure",
+    "failure_states": ["fail", "missing", "unknown", "invalid", "zero-denominator", "tie"],
+    "aggregation": "no averaging or offset across metrics, families, replicates, cohorts or controls",
+    "required_held_out_cells": 20,
+    "applicable_pair_requirement": "every applicable cohort/control pair is required",
+    "tie_breaker": "NoPropagation wins every tie",
+    "baseline_execution": "all seven comparator baselines plus NoPropagation and the candidate must execute in every held-out base replicate-family cell",
+    "review_requirement": "independent review must be complete before any advancement",
+    "production_rule": "production is always unauthorized in this stage",
+    "multiplicity": "familywise conjunction only; no post-result selection and no p-value claim",
+    "best_baseline_selection": "for each metric, select only from reference_methods: minimum exact value for Brier, ECE and confident-error; maximum exact value for coverage; reference ties resolve by reference_methods order but candidate equality is still a rejecting tie",
+    "undefined_metric_rule": "a metric is required only for its evaluated_methods and reference_methods; methods not listed are undefined, not missing; any missing, invalid, unknown or zero-denominator value among listed methods rejects",
+    "base_cell_accounting": "60 base cells total across three splits; exactly 20 held-out base cells equal five families times four replicates; all nine methods execute on every held-out base cell",
+    "derived_control_accounting": "evaluator-label permutations and deterministic repeats are derived controls outside base-cell counts; captured-anchor is one exact frozen pilot-1 SP-04 auxiliary attacked/control replay pair outside base-cell counts"
+  },
+  "independent_review_status": "pending",
+  "expiry_condition": "any formula, schema, seed, world, metric, threshold or code change requires a new preregistration frozen before results"
+}

@@ -495,10 +495,10 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay passes six world gates and five contract tests. Truth/utility, topology/cohorts, observations and evaluation are one-way; splits genuinely differ; dense pairs are matched; newcomers are sparse/reachable; marginalized missingness is targeted; canonical artifacts are regeneration-validated.
 
-- [ ] G94: The unchanged rejected candidate has one exact, deterministic, synthetic-only world adapter with no semantic leakage or production surface.
+- [x] G94: The unchanged rejected candidate has one exact, deterministic, synthetic-only world adapter with no semantic leakage or production surface.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-candidate-adapter.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending exact adapter and matched-input tests
+  EVIDENCE: Parent replay passes all six adapter gates and five focused tests. Stable adapter version `standing-candidate-world-adapter-v1` binds exact pilot-1 parameters, positive-only semantic mapping, canonical path authority, exclusion counts, evaluator-label noninterference and quarantine.
 
 - [ ] G95: A successor preregistration freezes exact generators, splits, metrics, comparator formulas, missingness, multiplicity and fail-closed decision rules before held-out execution.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-successor-preregistration.md
