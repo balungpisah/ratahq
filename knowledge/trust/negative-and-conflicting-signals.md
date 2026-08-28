@@ -56,3 +56,5 @@ An output manifest records the applicable role by reason class: excluded, blocke
 Lifecycle changes re-evaluate the role. A corrected contradiction may restore eligibility; an expired caution may cease to constrain new outputs; a resolved dispute may become favorable, unfavorable, mixed, or still irrelevant. Historical state remains distinct from current derivation effect under the [semantic object model](semantic-object-and-dependency-model.md).
 
 This policy selects no signed score, penalty, confidence arithmetic, or propagation formula.
+
+The Stage 11 [standing computation](standing-propagation-computation-contract.md) specializes this boundary as positive-only propagation: Negative, Cautionary, Contradicted, Disputed, Missing and Resolved-unfavorable material cannot become an edge weight, seed, subtractive mass, clip input or normalization term. The [monitoring contract](../operations/propagation-observability-and-attack-monitoring.md) likewise keeps an anomaly, flag, investigation or containment action out of person evidence and standing. These are experimental safety constraints, not proof of correctness.

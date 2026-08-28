@@ -16,6 +16,7 @@ okf_version: "0.2"
 
 * [Constitutional governance](governance/constitutional-governance.md) - RataHQ authority is delegated by a chartered constituency with separation, appeal, and amendment constraints.
 * [Decision rights](governance/decision-rights.md) - Admission, retention, derivation, disclosure, and explanation have explicit proposal, authorization, veto, operation, appeal, and refusal rights.
+* [Standing method governance](governance/standing-method-governance.md) - Separated roles, public manifests, dual control, renewed review, anti-targeting and narrowing-only emergency power govern exact standing releases.
 
 # Trust spine
 
@@ -38,8 +39,13 @@ okf_version: "0.2"
 * [Nonparticipant and post-exit behavior](trust/nonparticipant-and-post-exit.md) - Claim survival, identity resolution, graph eligibility, output eligibility, and discoverability change independently after exit.
 * [Re-entry after exit](trust/re-entry-after-exit.md) - A returning human starts a new participation epoch on the canonical Subject ID or enters provisional/duplicate resolution without automatic restoration.
 * [Trust anchors and governance](trust/trust-anchors-and-governance.md) - Pretrust allocation requires explicit scope, stewardship, transparency, contest, and capture resistance.
-* [Markov propagation hypothesis](trust/markov-propagation-hypothesis.md) - A typed restartable walk is a testable candidate, not a selected production formula.
+* [Markov propagation hypothesis](trust/markov-propagation-hypothesis.md) - Historical candidate lineage preserves the original typed-walk questions but is superseded as the current experimental target.
+* [Standing propagation method selection](trust/standing-propagation-method-selection.md) - One clipped-restart family is selected for falsification only while production remains direct evidence/no propagation.
+* [Standing propagation computation contract](trust/standing-propagation-computation-contract.md) - Exact rational positive-only clipped restart operates on one sealed typed eligibility snapshot with dependency collapse, sink conservation, hard depth and deterministic traces.
+* [Standing parameter registry](trust/standing-parameter-registry.md) - Twenty-two typed governed parameter families remain immutable, scoped, complete and unset where calibration is unknown.
 * [Propagation falsification protocol](trust/propagation-falsification-protocol.md) - Candidate propagation must beat declared baselines under graph, attacker, fairness, leakage, and no-propagation tests or be rejected.
+* [Standing simulator and falsification](trust/standing-simulator-and-falsification.md) - Deterministic honest/adversarial graph families and matched baselines can reject the sole propagation experiment without authorizing production.
+* [Standing propagation stress scenarios](trust/standing-propagation-stress-scenarios.md) - Twenty structured cases cover attacks, exclusion, calibration, privacy, immutable changes, drift, baseline victory and safe reversion.
 * [Transition from borrowed trust to direct experience](trust/direct-experience-transition.md) - Portable trust helps a relationship begin, then yields to sufficient relevant direct experience.
 * [Edge application contract](trust/edge-application-contract.md) - Applications declare reliance purpose, authorities, requested outputs, recipient duties, and update behavior.
 * [Recipient assurance and remedy](trust/recipient-assurance-and-remedy.md) - Technical, contractual, audit, and legal controls scale with consequence and bind downstream use, sanction, and remedy.
@@ -93,6 +99,8 @@ okf_version: "0.2"
 * [Compliance, accessibility, and assurance](operations/compliance-accessibility-and-assurance.md) - Jurisdiction-aware obligations, accessible journeys, contracts, vendors, rights, records, and bounded assurance govern release.
 * [Reliability, observability, and capacity](operations/reliability-observability-and-capacity.md) - Service levels, dependency budgets, telemetry, overload, time, capacity, and cost have measurable safe-failure contracts.
 * [Deployment, configuration, and change](operations/deployment-configuration-and-change.md) - Code, configuration, policy, schema, data, and model changes require progressive, compatible, reversible delivery evidence.
+* [Method release and live tuning](operations/method-release-and-live-tuning.md) - Immutable signed method/parameter pairs activate only at run boundaries with stale-instance refusal, successor rollback and a narrowing-only kill switch.
+* [Propagation observability and attack monitoring](operations/propagation-observability-and-attack-monitoring.md) - Version-pinned distributions, concentration, attacks, fairness, calibration, remedy and drift signals act on releases rather than people.
 * [Disaster recovery and continuity](operations/disaster-recovery-and-continuity.md) - Business impact, RPO/RTO, backup, clean restore, failover, provider exit, and safe shutdown require rehearsed evidence.
 * [Verification and test evidence](operations/verification-and-test-evidence.md) - Layered static, property, integration, contract, end-to-end, adversarial, performance, migration, restore, and production tests resist test theater.
 * [Software supply chain and delivery](operations/software-supply-chain-and-delivery.md) - Reviewed source, isolated builds, provenance, SBOM, signing, scanning, attestations, and controlled promotion bind releases to evidence.
@@ -151,6 +159,7 @@ okf_version: "0.2"
 * [Inheritance register](prior-art/inheritance-register.md) - Grid and Raya ideas are inherited, reopened, deferred, or rejected explicitly.
 * [Cold-review reconciliation](prior-art/cold-review-reconciliation.md) - Earlier passport-first reviews remain historically accurate and are not misrepresented as trust-model review.
 * [Trust propagation research](prior-art/trust-propagation-research.md) - Four verified papers constrain transitivity, credentials, formal attacks, pretrust, and bounded influence.
+* [Standing propagation selection research](prior-art/standing-propagation-selection-research.md) - Thirty-seven bounded sources and seven isolated reads select one experiment while preserving runner-up traps and no propagation.
 * [Reference architecture research](prior-art/reference-architecture-research.md) - Six verified finalists support selected architecture seams while leaving stack, propagation, rating, utility, and production fitness unproved.
 * [Primary production language research](prior-art/primary-language-research.md) - A greenfield Rust, Gleam, and Clojure comparison selects Rust while preserving ecosystem, maintainer, and executable validation boundaries.
 * [Persistence and transaction research](prior-art/persistence-and-transaction-research.md) - A 62-record Greenfield screen selects PostgreSQL current state plus lifecycle history and outbox over full event sourcing or premature distributed storage.
@@ -203,3 +212,4 @@ okf_version: "0.2"
 * [Rust authentication and cryptography ecosystem snapshot](references/rust-authentication-crypto-ecosystem-snapshot-2026-08-28.md) - Dated OIDC, OAuth, WebAuthn, session, rustls/provider, secret-handling, and password-hashing observations.
 * [Integration protocol arXiv search ledger](references/integration-protocol-arxiv-search-ledger-2026-08-28.md) - Complete accounting for 38 API evolution, GraphQL/gRPC, testing, and event-delivery records.
 * [Rust API and event ecosystem snapshot](references/rust-api-event-ecosystem-snapshot-2026-08-28.md) - Dated JSON/OpenAPI, CloudEvents/AsyncAPI, problem, signing, and OAuth candidate observations.
+* [Standing propagation arXiv search ledger](references/standing-propagation-arxiv-search-ledger-2026-08-28.md) - Reproducible accounting for 31 arXiv-screen records plus six separately verified primary/foundational sources.

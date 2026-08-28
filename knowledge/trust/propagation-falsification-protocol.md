@@ -47,3 +47,7 @@ Propagation may proceed to a bounded later trial only if it exceeds the preregis
 Evaluation is repeated when the method, eligible object classes, mapping policy, anchor policy, identity/influence rule, recipient population, consequence class, or threat environment materially changes. Previously passing evidence does not validate a new configuration. A failed or stale configuration is suspended while historical evaluation records remain inspectable under their retention authority.
 
 This protocol selects no propagation formula, graph representation, identity protocol, test framework, threshold value, architecture, or implementation language.
+
+## Stage 11 specialization
+
+The formula-selection question is now narrowed, not production-resolved: [`ContextualTypedLipschiTrust-Exp-1`](standing-propagation-method-selection.md) is the sole propagation candidate admitted to the [deterministic simulator](standing-simulator-and-falsification.md). The simulator freezes the complete comparator set, honest/adversarial families, 1/10/100/1,000 budgets, prospective measures and four-pass procedure; [propagation monitoring](../operations/propagation-observability-and-attack-monitoring.md) supplies denominator-bound observation and safe release reactions. Passing offline or shadow evidence cannot authorize production or person-facing use. Direct evidence/no propagation remains the serving behavior and a first-class winner.

@@ -14,6 +14,8 @@ evidence_level: reasoned
 
 # Markov propagation hypothesis
 
+> **Historical candidate, superseded for current experimentation.** This card preserves the lineage and safety questions of the original Markov proposal. Stage 11 did not select this equation for production. It selected only [`ContextualTypedLipschiTrust-Exp-1`](standing-propagation-method-selection.md), whose exact positive-only clipped-restart computation is defined in the [standing propagation computation contract](standing-propagation-computation-contract.md), for preregistered offline and non-person-affecting shadow falsification. Production remains direct evidence/no propagation; Common and recipient-relative propagation remain disabled.
+
 A Markov chain is useful because repeated local transitions can produce a system-wide view of how supported trust flows through one graph. The governing slogan is: **ontology determines where trust is allowed to travel; the Markov process estimates how far it travels.**
 
 ## Candidate form
@@ -24,7 +26,7 @@ For one declared bounded reliance proposition or charter-approved Common-standin
 
 where `P` is a normalized **typed transition** matrix built only from semantically eligible, active edges; `s` is the governed **seed** or pretrust distribution; and `α` controls continuation versus **restart**. Equivalent formulations, bounded-depth walks, signed models, multiplex walks, and non-Markov alternatives remain candidates. This equation is a hypothesis and is **not selected** as the production formula.
 
-The candidate notation does not establish that normalization is semantically safe or empirically useful. Eligibility comes from the [semantic object model](semantic-object-and-dependency-model.md), [path-composition policy](../ontology/semantic-path-composition.md), and declared [reliance proposition](reliance-proposition.md); a stochastic process cannot supply any missing authorization.
+The candidate notation does not establish that normalization is semantically safe or empirically useful. It is not the selected experimental formula; the exact successor contract uses row-substochastic normalization, canonical dependency collapse, clipping, hard depth and explicit sink mass. Eligibility comes from the [semantic object model](semantic-object-and-dependency-model.md), [path-composition policy](../ontology/semantic-path-composition.md), and declared [reliance proposition](reliance-proposition.md); a stochastic process cannot supply any missing authorization.
 
 ## Construction obligations
 
@@ -57,4 +59,4 @@ Every output records method **version**, parameter set, graph snapshot, semantic
 
 ## Evidence required before selection
 
-Selection requires the preregistered [propagation falsification protocol](propagation-falsification-protocol.md): independently assessed outcomes, honest and adversarial graph families, attacker budgets, seed and topology sensitivity, semantic-leak and explanation tests, minimum useful benefit, rejection thresholds, fairness and exclusion analysis, and comparison with simpler baselines including **no propagation**. Recipient-local updates are not independent validation labels. The [research synthesis](../prior-art/trust-propagation-research.md) supplies limited source-supported constraints, not a turnkey algorithm or evidence that this candidate works for RataHQ.
+Selection requires the preregistered [propagation falsification protocol](propagation-falsification-protocol.md): independently assessed outcomes, honest and adversarial graph families, attacker budgets, seed and topology sensitivity, semantic-leak and explanation tests, minimum useful benefit, rejection thresholds, fairness and exclusion analysis, and comparison with simpler baselines including **no propagation**. Recipient-local updates are not independent validation labels. The historical [research synthesis](../prior-art/trust-propagation-research.md) supplies limited source-supported constraints. The superseding [selection research](../prior-art/standing-propagation-selection-research.md) and [simulator/falsification contract](standing-simulator-and-falsification.md) still provide no empirical evidence that propagation works for RataHQ.

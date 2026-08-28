@@ -14,6 +14,8 @@ evidence_level: prior_art_supported
 
 # Trust propagation research
 
+> **Historical constraint study, superseded for current selection.** This 32-record/four-finalist study remains the lineage for early constraints but did not select a method. The newer [37-source Stage 11 research](standing-propagation-selection-research.md) is authoritative for the current experiment-only disposition and preserves 31 arXiv-screen records, six direct sources and seven isolated reads. Neither study is empirical RataHQ validation.
+
 This synthesis records a NeuroArxiv brownfield search performed before the trust-ledger rebase. Thirty-two candidate records were screened and four full texts were used as finalists. Every statement below carries one evidence label so a cited mechanism cannot silently become an inherited product decision:
 
 - **Source-supported:** the named paper directly supports the statement within the paper's own model, data, and scope.
@@ -61,3 +63,5 @@ This synthesis records a NeuroArxiv brownfield search performed before the trust
 **Untested intuition:** a global typed substrate, contextual projection, Markov walk, or any propagation method will produce useful and legitimate cold-start trust. The literature does not prove that PageRank, EigenTrust, blockchain credentials, one Markov formula, or a global human score is correct for RataHQ.
 
 Testing must follow the [propagation falsification protocol](../trust/propagation-falsification-protocol.md): preregister independent outcomes, baselines including **no propagation**, graph families, attacker budgets, minimum useful benefit, rejection thresholds, fairness and exclusion, semantic leakage, and explanation fidelity. Recipient-local direct experience is not automatically an independent validation label.
+
+The resulting decision selects only [`ContextualTypedLipschiTrust-Exp-1`](../trust/standing-propagation-method-selection.md) for offline and non-person-affecting shadow falsification. It does not select production propagation; direct evidence/no propagation remains serving behavior and may win the experiment.

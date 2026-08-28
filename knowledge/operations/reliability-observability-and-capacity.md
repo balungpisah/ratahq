@@ -86,3 +86,5 @@ Production-grounded fault models can expose weaknesses missed by synthetic assum
 - [Evidence sufficiency](../trust/evidence-sufficiency.md) prevents operational success from masking insufficient evidence.
 - [Trust outputs](../trust/trust-outputs.md) defines unavailable, no-propagation, and no-rating outcomes.
 - [Production-readiness checklist](production-readiness-checklist.md) records the current evidence lifecycle.
+
+The Stage 11 [propagation observability contract](propagation-observability-and-attack-monitoring.md) specializes these generic service rules for immutable experiment/shadow runs: denominators, missing telemetry, release-level anomaly responses, distribution/concentration/coverage, all named attacks and drift are version-pinned. A breach, unknown, expired or not-measurable required signal quarantines or disables propagation; it never becomes an adverse fact about a person. This monitoring design is not implemented or production-validated.

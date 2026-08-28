@@ -99,6 +99,8 @@ Failure rolls back the detector, automation, policy, or release to the last veri
 
 This contract chooses no abuse model, rule engine, case system, pager, forensic suite, communication platform, SIEM, hosting provider, or automated response tool. Architecture must prove safe reporting, bounded signals, human authority, isolation, reproducible evidence, accessible communication, vendor exit, and drills. Machine learning or graph anomaly detection may prioritize review but cannot establish fraud, personhood, linkage, or trustworthiness.
 
+The Stage 11 [propagation monitoring contract](propagation-observability-and-attack-monitoring.md) applies that nonclaim rule to reciprocal rings, dense clusters, captured anchors, patient infiltration, whitewashing, deletion/on-off behavior, source/control concentration and unresolved identity budgets 1/10/100/1,000. An anomaly may cap a preauthorized influence class, widen uncertainty, hold a release, trigger aggregate investigation or disable the experimental output class; it cannot write a person allegation into evidence, identity, eligibility or standing. The [standing release contract](method-release-and-live-tuning.md) supplies fail-closed quarantine, no-propagation and narrowing-only emergency behavior without authorizing an implementation.
+
 ## Primary references and limitations
 
 - [NIST SP 800-61 Rev. 3](https://csrc.nist.gov/pubs/sp/800/61/r3/final) integrates incident response into Cybersecurity Framework 2.0 risk management. It is general guidance and does not supply RataHQ's person-control, semantic, abuse-reporting, or remedy rules.

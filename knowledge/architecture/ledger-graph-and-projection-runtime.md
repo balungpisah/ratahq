@@ -89,6 +89,8 @@ Release is blocked by non-atomic idempotency; last-write-wins on governed state;
 
 This contract does not choose event sourcing, database type, transaction model, graph engine, queue, stream processor, cache, workflow system, consistency protocol, storage format, or language. A conventional transactional design is acceptable if it demonstrates the same authoritative ownership, idempotency, ordering, versioning, replay, backpressure, partial-failure, privacy and restore contracts. Technology cannot make an empirical trust heuristic valid by itself.
 
+The Stage 11 [standing-method decision](../trust/standing-propagation-method-selection.md) introduces no new authoritative writer. Its experimental result, protected trace, monitoring observation and release decisions remain derived/control artifacts keyed by the complete four-phase chain and immutable method/parameter/activation identities. The [release contract](../operations/method-release-and-live-tuning.md) invalidates caches and projections on activation, suspension, kill, supersession or retirement; historical runs retain their original lineage and never become current evidence. Common and recipient propagation remain disabled, production remains direct evidence/no propagation, and implementation is unauthorized.
+
 ## Standards used as mechanism references
 
 - [HTTP Semantics, RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html) distinguishes standardized idempotent request methods; application commands still need explicit idempotency and conflict semantics.

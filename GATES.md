@@ -386,3 +386,40 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: bash scripts/test_integration_protocol_repair.sh && python3 scripts/check_integration_protocol_repair_review.py integration-protocol-repair-review-evidence.json
   EXPECT: /ALL_INTEGRATION_PROTOCOL_REPAIR_GATES_OK/ and /INTEGRATION PROTOCOL REPAIR REVIEW: verified/
   EVIDENCE: Exact commit `e79bd4da65a3dfb950bf1e779e2a253b11296cae` received the verdict `Ready with bounded nonblocking corrections` with 0 Blockers and 0 Majors. The exact 448-line report and SHA-256 are immutable evidence; corrections at `cfb0448de7479bd85c80b475b5ab82085a65d846` address both Minors without changing authoritative semantics. The evidence checker, 118 mutations, all repair leaves, all historical suites, OKF/index validation and diff hygiene pass. This closes conceptual semantic review only; implementation and production remain unauthorized.
+
+## Standing propagation and operational tuning selection
+
+- [x] G74: Current and foundational prior art is completely accounted for, independently read at its retained evidence level, compared across every required algorithm family and converged on one falsifiable experimental or production disposition.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-research-selection.md
+  EXPECT: /ALL MET/
+  EVIDENCE: Parent replay reports `ALL MET (6 met)`. The bounded ledger accounts for 31 unique arXiv records plus six direct primary sources; seven isolated reads retain two full-text and five abstract-only levels. Every required family and attack/fairness issue is dispositioned, and exactly one experiment-only path is selected while production remains direct evidence/no propagation.
+
+- [x] G75: The selected path has an exact deterministic computation contract and a complete typed parameter registry that keeps constitutional invariants outside ordinary tuning.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-computation-parameters.md
+  EXPECT: /ALL MET/
+  EVIDENCE: Parent replay reports `ALL MET (7 met)`. The exact rational clipped-restart oracle preserves typed eligibility, row-substochastic support, sink conservation, hard depth, deterministic traces, nonpropagating adverse/conflict roles and zero-tolerance semantic rebuild equivalence. Twenty-two parameter families are complete; only four experiment-control starting states are set and every uncalibrated value remains unset/refuse.
+
+- [x] G76: Immutable method/parameter release lifecycle, safe live activation, rollback, kill switch, multi-instance consistency and separated constitutional governance are explicit.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-release-governance.md
+  EXPECT: /ALL MET/
+  EVIDENCE: Parent replay reports `ALL MET (7 met)`. Signed immutable releases activate atomically only at run boundaries, stale instances refuse, rollback creates an approved successor, emergency action can only narrow/disable, and separated roles, dual control, public manifests and anti-targeting rules forbid covert boosts or widened authority.
+
+- [x] G77: Observability, balance/attack monitoring, simulator, calibration, falsification, shadow evaluation and no-propagation reversion criteria cover every named honest and adversarial obligation.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-monitoring-simulation.md
+  EXPECT: /ALL MET/
+  EVIDENCE: Parent replay reports `ALL MET (7 met)`. Scoped denominators and privacy/nonclaim rules cover every named metric, attack family and 1/10/100/1,000 identity budget. The deterministic simulator includes direct/Bayesian/bounded/no-propagation comparators and twenty scenarios; any unknown or breach selects fail-closed reversion rather than a person allegation.
+
+- [x] G78: New cards and all named consumers compose without contradicting settled identity, Common-independence, semantic eligibility, privacy, lifecycle, derivation, reliability or configuration contracts.
+  CHECK: python3 scripts/check_standing_propagation_decision.py knowledge --check all
+  EXPECT: /STANDING PROPAGATION DECISION: complete/
+  EVIDENCE: `check_standing_propagation_decision.py --check all` reports the 37-source/7-read evidence boundary, one experiment, production propagation disabled, 22 parameter families, 20 scenarios, implementation unauthorized, empirical status unvalidated and `STANDING PROPAGATION DECISION: complete` across all declared consumers.
+
+- [x] G79: Stage checks, destructive mutations, OKF/index coverage, placeholder scan and every historical gate pass from a clean conceptual tree without claiming empirical or implementation proof.
+  CHECK: bash scripts/test_standing_propagation_decision.sh
+  EXPECT: /ALL_STANDING_PROPAGATION_GATES_OK/
+  EVIDENCE: Parent replay passes 46 decision mutations, 14 review-checker mutations, all 32 currently satisfiable stage leaf/integration gates, OKF/index coverage, placeholder/diff hygiene and the complete historical aggregate, ending `ALL_STANDING_PROPAGATION_GATES_OK`. I6/I7 and G80 remain explicitly open for exact-commit review.
+
+- [ ] G80: A fresh independent review of an exact clean commit reports no unresolved Blocker or Major, and every Blocker, Major, Minor and retained Note has an explicit preserved disposition.
+  CHECK: python3 scripts/check_standing_propagation_review.py standing-propagation-review-evidence.json
+  EXPECT: /STANDING PROPAGATION REVIEW: verified/ and /REVIEW BLOCKERS: 0/ and /REVIEW MAJORS: 0/
+  EVIDENCE: pending

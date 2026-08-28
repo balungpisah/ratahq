@@ -45,3 +45,7 @@ An assessment identifies its Question, Interpreter, Method, Evidence and canonic
 An interface may put the four outputs near each other, but it cannot combine them into one unlabeled number, color, or rank. A compact rating names exactly which output it presents. When it presents a substantive Conclusion, it points to the assessment that authored that conclusion; the rating is not a fifth interpretation. Comparison is admissible only across materially compatible questions, domains, purposes, graph and method versions, anchor policies, evidence standards, and time boundaries.
 
 The eventual numeric or categorical forms remain open in [rating form](../rating/rating-form-open-question.md).
+
+## Current propagation boundary
+
+[`ContextualTypedLipschiTrust-Exp-1`](standing-propagation-method-selection.md) is quarantined to offline and non-person-affecting shadow evaluation. It produces no Common standing, recipient-relative trust, evidence-sufficiency result or bounded substantive assessment for a person. Production remains direct evidence/no propagation, and both person-facing propagation modes stay disabled until a separately governed release passes the complete [simulator and falsification program](standing-simulator-and-falsification.md).
