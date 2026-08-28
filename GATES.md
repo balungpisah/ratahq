@@ -588,20 +588,20 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 
 ## Standing successor v5 sealed-session repair
 
-- [ ] G111: The authority root, stable ledger and expiring one-use session are sealed rather than caller-selected.
+- [x] G111: The authority root, stable ledger and expiring one-use session are sealed rather than caller-selected.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-sealed-authority.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: A1–A4 all close with a crate-private frozen policy, stable namespace-bound ledger handle, bounded signed claims, scoped one-shot session, replay/time/path mutation tests and one no-clobber final envelope.
 
-- [ ] G112: Exact seed-commitment lineage and capability checks close every held-out world/computation bypass.
+- [x] G112: Exact seed-commitment lineage and capability checks close every held-out world/computation bypass.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-seed-computation.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: S1–S4 all close: verified commitment is retained, held-out provenance is opaque and exact, public lower seams refuse, and adversarial mutations pass without external seed access or held-out instantiation.
 
-- [ ] G113: Held-out report validity is session-bound recomputation and evaluator permutation produces a real descriptive control statistic.
+- [x] G113: Held-out report validity is session-bound recomputation and evaluator permutation produces a real descriptive control statistic.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-report-control.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: R1–R4 all close after the complete optimized runner contract passes 4/4 in 146.12 s, including independent 40-cell recomputation, real joined evaluator statistic and coordinated mutation refusal.
 
 - [ ] G114: One end-to-end bounded session is frozen in v5 and freshly reviewed before any seed access or held-out execution.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/node-integration.md

@@ -10,7 +10,7 @@ tags:
 status: stable
 normative_stability: proposed
 mechanism_maturity: candidate
-evidence_level: verified
+evidence_level: reasoned
 ---
 
 # Standing successor v4 review 41e1694 reconciliation
