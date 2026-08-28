@@ -48,6 +48,10 @@ fn exact_approval_and_campaign_lineage_are_required() {
     );
     assert_eq!(verified.lineage().seed_commitment_sha256(), "6".repeat(64));
     assert_eq!(
+        verified.lineage().match_seed_commitment_manifest_sha256(),
+        "8".repeat(64)
+    );
+    assert_eq!(
         verified.lineage().interpretation_manifest_sha256(),
         "7".repeat(64)
     );
@@ -70,6 +74,7 @@ fn exact_approval_and_campaign_lineage_are_required() {
         &"8".repeat(64),
         &"5".repeat(64),
         &"6".repeat(64),
+        &"8".repeat(64),
         &"7".repeat(64),
         // Retain trusted role identities while mutating both review target and report.
         lineage_json["approver_key_sha256"].as_str().unwrap(),
@@ -368,6 +373,19 @@ fn parsers_are_capped_strict_and_do_not_grant_a_claim() {
     );
     assert_eq!(
         CheckpointEvidence::from_json(&vec![b' '; 64 * 1024 + 1]).err(),
+        Some(CustodyError::TooLarge)
+    );
+    let oversized_nested_string = format!("{{\"x\":\"{}\"}}", "a".repeat(8 * 1024 + 1));
+    assert_eq!(
+        ApprovalReceipt::from_json(oversized_nested_string.as_bytes()).err(),
+        Some(CustodyError::TooLarge)
+    );
+    let oversized_nested_array = format!(
+        "{{\"x\":[{}]}}",
+        std::iter::repeat_n("0", 17).collect::<Vec<_>>().join(",")
+    );
+    assert_eq!(
+        CheckpointEvidence::from_json(oversized_nested_array.as_bytes()).err(),
         Some(CustodyError::TooLarge)
     );
 

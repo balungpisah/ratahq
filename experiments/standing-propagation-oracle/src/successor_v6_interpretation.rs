@@ -3,6 +3,10 @@
 //! This module deliberately constructs the manifest in code. It exposes no deserializer and no
 //! caller-supplied narrative surface. A verifier may authenticate serialized manifest bytes only
 //! by comparing them with the bounded canonical bytes and digest produced here.
+//!
+//! The manifest is policy metadata, not a standalone results disclosure. The sole complete
+//! disclosure is the canonical proof-bearing `V6AuditEnvelope`, which embeds this manifest beside
+//! every report output and its custody history.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};

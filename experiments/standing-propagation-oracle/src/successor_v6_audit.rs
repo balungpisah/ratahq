@@ -19,7 +19,7 @@ use crate::{
     },
     successor_world::{
         CanonicalMechanismView, ControlIdentity, EvaluatorControlShell, ImplementationIdentity,
-        SplitIdentity,
+        MatchSeedCommitmentManifest, SplitIdentity,
     },
 };
 
@@ -42,6 +42,7 @@ struct AuditLineage {
     frozen_implementation_commit: String,
     canonical_heldout_cell_set_sha256: String,
     seed_commitment_sha256: String,
+    match_seed_commitment_manifest_sha256: String,
     interpretation_manifest_sha256: String,
 }
 
@@ -55,6 +56,7 @@ struct AuditPayload {
     signed_claim_receipt_json: String,
     claim_checkpoint_json: String,
     interpretation_manifest_json: String,
+    match_seed_commitment_manifest: MatchSeedCommitmentManifest,
     training_bundles: Vec<ExecutedCellBundle>,
     heldout_bundles: Vec<ExecutedCellBundle>,
     report: SuccessorReport,
@@ -82,9 +84,66 @@ struct WireAuditEnvelope {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct V6AuditEnvelope(WireAuditEnvelope);
 
+/// Opaque scientific payload eligible for external commitment.
+///
+/// It deliberately excludes terminal commit evidence, so its digest is noncircular. Construction
+/// remains crate-private and will belong to the single frozen v6 run owner.
+pub struct PreparedV6AuditPayload(AuditPayload);
+
+impl PreparedV6AuditPayload {
+    pub fn committed_payload_sha256(&self) -> Result<String, OracleError> {
+        committed_payload_digest(&self.0)
+    }
+
+    pub fn campaign_sha256(&self) -> &str {
+        &self.0.campaign_sha256
+    }
+
+    pub(crate) fn custody_history_bytes(&self) -> (&[u8], &[u8], &[u8], &[u8]) {
+        (
+            self.0.signed_approval_receipt_json.as_bytes(),
+            self.0.genesis_checkpoint_json.as_bytes(),
+            self.0.signed_claim_receipt_json.as_bytes(),
+            self.0.claim_checkpoint_json.as_bytes(),
+        )
+    }
+
+    /// Attach detached terminal proof and verify the resulting self-contained envelope.
+    pub fn finalize(
+        self,
+        signed_commit_receipt_json: &[u8],
+        commit_checkpoint_json: &[u8],
+        policy: &TrustedCustodyPolicy,
+    ) -> Result<V6AuditEnvelope, OracleError> {
+        let committed_payload_sha256 = committed_payload_digest(&self.0)?;
+        let mut wire = WireAuditEnvelope {
+            schema_version: V6_AUDIT_ENVELOPE_SCHEMA.to_owned(),
+            payload: self.0,
+            committed_payload_sha256,
+            commit_proof: CommitProof {
+                signed_commit_receipt_json: canonical_utf8(
+                    signed_commit_receipt_json,
+                    "v6 commit receipt is not UTF-8",
+                )?,
+                commit_checkpoint_json: canonical_utf8(
+                    commit_checkpoint_json,
+                    "v6 commit checkpoint is not UTF-8",
+                )?,
+            },
+            canonical_envelope_sha256: String::new(),
+        };
+        wire.canonical_envelope_sha256 = canonical_envelope_digest(&wire)?;
+        let envelope = V6AuditEnvelope(wire);
+        envelope.validate_structural()?;
+        envelope.verify_custody(policy)?;
+        Ok(envelope)
+    }
+}
+
 impl V6AuditEnvelope {
     pub fn parse_bounded(bytes: &[u8]) -> Result<Self, OracleError> {
         preflight_json(bytes)?;
+        preflight_exact_wire_caps(bytes)?;
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
         let wire = WireAuditEnvelope::deserialize(&mut deserializer)
             .map_err(|_| invalid("v6 audit envelope failed strict decoding"))?;
@@ -106,6 +165,12 @@ impl V6AuditEnvelope {
 
     pub fn committed_payload_sha256(&self) -> &str {
         &self.0.committed_payload_sha256
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, OracleError> {
+        // This proof-bearing envelope, not the interpretation manifest by itself, is the canonical
+        // disclosure artifact: it carries every report output plus its interpretation and custody.
+        Ok(serde_json::to_vec(&self.0)?)
     }
 
     pub fn signed_receipt_bytes(&self) -> (&[u8], &[u8], &[u8]) {
@@ -185,7 +250,10 @@ impl V6AuditEnvelope {
         for bundle in &mut heldout {
             bundle
                 .world
-                .restore_committed_audit_provenance(&authority)
+                .restore_committed_audit_provenance(
+                    &authority,
+                    &payload.match_seed_commitment_manifest,
+                )
                 .map_err(invalid)?;
         }
         let repeated = heldout
@@ -236,6 +304,7 @@ impl V6AuditEnvelope {
                 &payload.lineage.preregistration_fixture_sha256,
                 &payload.lineage.canonical_heldout_cell_set_sha256,
                 &payload.lineage.seed_commitment_sha256,
+                &payload.lineage.match_seed_commitment_manifest_sha256,
                 &payload.lineage.interpretation_manifest_sha256,
             ]
             .into_iter()
@@ -273,6 +342,16 @@ impl V6AuditEnvelope {
                 != FROZEN_INTERPRETATION_MANIFEST_SHA256
         {
             return Err(invalid("v6 interpretation manifest identity is not frozen"));
+        }
+        if payload
+            .match_seed_commitment_manifest
+            .canonical_sha256()
+            .map_err(invalid)?
+            != payload.lineage.match_seed_commitment_manifest_sha256
+        {
+            return Err(invalid(
+                "v6 match-seed commitment manifest identity changed",
+            ));
         }
         if payload.training_bundles.len() != 20 || payload.heldout_bundles.len() != 20 {
             return Err(invalid("v6 audit package requires exact 20+20 census"));
@@ -331,11 +410,19 @@ fn lineage_matches(
         && embedded.canonical_heldout_cell_set_sha256
             == approved.canonical_heldout_cell_set_sha256()
         && embedded.seed_commitment_sha256 == approved.seed_commitment_sha256()
+        && embedded.match_seed_commitment_manifest_sha256
+            == approved.match_seed_commitment_manifest_sha256()
         && embedded.interpretation_manifest_sha256 == approved.interpretation_manifest_sha256()
 }
 
 fn custody_refused(error: crate::successor_v6_custody::CustodyError) -> OracleError {
     OracleError::Refused(format!("v6 custody evidence refused: {error}"))
+}
+
+fn canonical_utf8(bytes: &[u8], message: &str) -> Result<String, OracleError> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| invalid(message))
 }
 
 /// Allocation-free lexical guard applied before serde sees an untrusted byte.
@@ -352,6 +439,142 @@ fn preflight_json(bytes: &[u8]) -> Result<(), OracleError> {
         V6_AUDIT_MAX_SCALAR_BYTES,
         V6_AUDIT_MAX_STRUCTURAL_TOKENS,
     )
+}
+
+fn preflight_exact_wire_caps(bytes: &[u8]) -> Result<(), OracleError> {
+    for (field, cap) in [
+        ("signed_approval_receipt_json", V6_RECEIPT_MAX_BYTES),
+        ("genesis_checkpoint_json", V6_CHECKPOINT_MAX_BYTES),
+        ("signed_claim_receipt_json", V6_RECEIPT_MAX_BYTES),
+        ("claim_checkpoint_json", V6_CHECKPOINT_MAX_BYTES),
+        (
+            "interpretation_manifest_json",
+            INTERPRETATION_MANIFEST_MAX_BYTES,
+        ),
+        ("signed_commit_receipt_json", V6_RECEIPT_MAX_BYTES),
+        ("commit_checkpoint_json", V6_CHECKPOINT_MAX_BYTES),
+    ] {
+        preflight_canonical_string_field(bytes, field, cap)?;
+    }
+    preflight_canonical_array_len(bytes, "training_bundles", 20)?;
+    preflight_canonical_array_len(bytes, "heldout_bundles", 20)?;
+    Ok(())
+}
+
+fn preflight_canonical_string_field(
+    bytes: &[u8],
+    field: &str,
+    cap: usize,
+) -> Result<(), OracleError> {
+    let marker = format!("\"{field}\":\"");
+    let start = unique_marker_start(bytes, marker.as_bytes(), marker.len())?;
+    let mut escaped = false;
+    let mut raw_len = 0usize;
+    for &byte in &bytes[start..] {
+        if escaped {
+            escaped = false;
+            raw_len += 1;
+        } else if byte == b'\\' {
+            escaped = true;
+            raw_len += 1;
+        } else if byte == b'"' {
+            return Ok(());
+        } else {
+            raw_len += 1;
+        }
+        if raw_len > cap {
+            return Err(OracleError::Resource(format!(
+                "v6 audit field {field} exceeds its predecode cap"
+            )));
+        }
+    }
+    Err(invalid("v6 audit bounded string is truncated"))
+}
+
+fn preflight_canonical_array_len(
+    bytes: &[u8],
+    field: &str,
+    exact_len: usize,
+) -> Result<(), OracleError> {
+    let marker = format!("\"{field}\":[");
+    let start = unique_marker_start(bytes, marker.as_bytes(), marker.len())?;
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut count = 0usize;
+    let mut element_open = false;
+    for &byte in &bytes[start..] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => {
+                in_string = true;
+                if depth == 1 {
+                    element_open = true;
+                }
+            }
+            b'[' | b'{' => {
+                if depth == 1 {
+                    element_open = true;
+                }
+                depth += 1;
+            }
+            b']' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid("v6 audit census nesting underflow"))?;
+                if depth == 0 {
+                    if element_open {
+                        count += 1;
+                    }
+                    return (count == exact_len)
+                        .then_some(())
+                        .ok_or_else(|| invalid("v6 audit census length changed before decode"));
+                }
+            }
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid("v6 audit census nesting underflow"))?;
+            }
+            b',' if depth == 1 => {
+                if !element_open {
+                    return Err(invalid("v6 audit census has an empty element"));
+                }
+                count += 1;
+                if count >= exact_len {
+                    return Err(invalid("v6 audit census exceeds exact predecode cap"));
+                }
+                element_open = false;
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => {}
+            _ if depth == 1 => element_open = true,
+            _ => {}
+        }
+    }
+    Err(invalid("v6 audit census is truncated"))
+}
+
+fn unique_marker_start(bytes: &[u8], marker: &[u8], offset: usize) -> Result<usize, OracleError> {
+    let mut matches = bytes
+        .windows(marker.len())
+        .enumerate()
+        .filter_map(|(index, window)| (window == marker).then_some(index + offset));
+    let first = matches
+        .next()
+        .ok_or_else(|| invalid("v6 audit wire omits a canonical bounded field"))?;
+    if matches.next().is_some() {
+        return Err(invalid("v6 audit wire repeats a canonical bounded field"));
+    }
+    Ok(first)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -465,6 +688,26 @@ fn invalid(message: impl Into<String>) -> OracleError {
 mod tests {
     use super::*;
 
+    fn exact_wire_preflight_fixture(training_len: usize, heldout_len: usize) -> Vec<u8> {
+        let array = |len: usize| std::iter::repeat_n("{}", len).collect::<Vec<_>>().join(",");
+        format!(
+            concat!(
+                "{{\"signed_approval_receipt_json\":\"a\",",
+                "\"genesis_checkpoint_json\":\"g\",",
+                "\"signed_claim_receipt_json\":\"c\",",
+                "\"claim_checkpoint_json\":\"q\",",
+                "\"interpretation_manifest_json\":\"i\",",
+                "\"signed_commit_receipt_json\":\"m\",",
+                "\"commit_checkpoint_json\":\"k\",",
+                "\"training_bundles\":[{}],",
+                "\"heldout_bundles\":[{}]}}"
+            ),
+            array(training_len),
+            array(heldout_len)
+        )
+        .into_bytes()
+    }
+
     #[test]
     fn lexical_preflight_refuses_each_cap_before_typed_decode() {
         assert!(preflight_json_with_limits(br#"{"a":1}"#, 6, 8, 8, 8, 8, 32).is_err());
@@ -472,6 +715,36 @@ mod tests {
         assert!(preflight_json_with_limits(br#"{"a":"1234"}"#, 64, 8, 3, 8, 8, 32).is_err());
         assert!(preflight_json_with_limits(br#"[0,1,2]"#, 64, 8, 8, 2, 8, 32).is_err());
         assert!(preflight_json_with_limits(br#"[12345]"#, 64, 8, 8, 8, 4, 32).is_err());
+    }
+
+    #[test]
+    fn exact_wire_preflight_enforces_nested_blob_and_census_caps() {
+        let canonical_shape = exact_wire_preflight_fixture(20, 20);
+        preflight_exact_wire_caps(&canonical_shape).unwrap();
+
+        let oversized = format!(
+            concat!(
+                "{{\"signed_approval_receipt_json\":\"{}\",",
+                "\"genesis_checkpoint_json\":\"g\",",
+                "\"signed_claim_receipt_json\":\"c\",",
+                "\"claim_checkpoint_json\":\"q\",",
+                "\"interpretation_manifest_json\":\"i\",",
+                "\"signed_commit_receipt_json\":\"m\",",
+                "\"commit_checkpoint_json\":\"k\",",
+                "\"training_bundles\":[{}],",
+                "\"heldout_bundles\":[{}]}}"
+            ),
+            "a".repeat(V6_RECEIPT_MAX_BYTES + 1),
+            std::iter::repeat_n("{}", 20).collect::<Vec<_>>().join(","),
+            std::iter::repeat_n("{}", 20).collect::<Vec<_>>().join(",")
+        );
+        assert!(matches!(
+            preflight_exact_wire_caps(oversized.as_bytes()),
+            Err(OracleError::Resource(_))
+        ));
+
+        assert!(preflight_exact_wire_caps(&exact_wire_preflight_fixture(21, 20)).is_err());
+        assert!(preflight_exact_wire_caps(&exact_wire_preflight_fixture(20, 19)).is_err());
     }
 
     #[test]

@@ -88,6 +88,27 @@ fn heldout_cell_set_digest_is_exact_and_namespace_is_canonical() {
 }
 
 #[test]
+fn heldout_match_seed_commitments_are_exact_four_pair_precommitments() {
+    let implementation = ImplementationIdentity::Frozen("c".repeat(40));
+    let entries = std::array::from_fn(|replicate| {
+        let pair = MatchIdentity {
+            replacement_preregistration_sha256: PREREG.into(),
+            implementation: implementation.clone(),
+            split: SplitIdentity::HeldOut,
+            replicate_index: replicate as u32,
+            match_id: canonical_match_id(SplitIdentity::HeldOut, replicate as u32).unwrap(),
+        };
+        MatchSeedCommitment::from_disclosed_seed(pair, &format!("{replicate:x}").repeat(64))
+            .unwrap()
+    });
+    let manifest = MatchSeedCommitmentManifest::new(entries).unwrap();
+    assert_eq!(manifest.canonical_sha256().unwrap().len(), 64);
+    let mut reordered = manifest.clone();
+    reordered.entries.swap(0, 1);
+    assert!(reordered.validate().is_err());
+}
+
+#[test]
 fn w1_cell_identity_binds_every_coordinate_but_match_seed_excludes_family() {
     let seed = plan().verify_runtime_secret(SECRET).unwrap();
     let pair = pair(SplitIdentity::Training);
