@@ -10,6 +10,7 @@ pub mod rational;
 pub mod simulator;
 pub mod successor_analysis;
 pub mod successor_preregistration;
+pub mod successor_runner;
 pub mod successor_world;
 
 pub use error::OracleError;
