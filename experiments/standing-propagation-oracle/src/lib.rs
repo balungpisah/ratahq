@@ -19,6 +19,7 @@ pub mod successor_runner;
 pub mod successor_v5_run;
 pub mod successor_v6_audit;
 pub mod successor_v6_custody;
+pub mod successor_v6_execution;
 pub mod successor_v6_interpretation;
 pub mod successor_v6_publication;
 pub mod successor_world;

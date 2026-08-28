@@ -667,6 +667,14 @@ Depth: tree 4   Mode: orchestrated protocol implementation
 - **Evidence boundary:** transparency-ledger and computational-provenance literature supports append-only verifiability and complete replication metadata, not RataHQ's exact protocol or empirical validity.
 - **Non-goals:** no seed access, authorization, ledger/custodian mutation, held-out world/result, algorithm-found claim, threshold promotion, external-validity/fairness/privacy sufficiency claim or production integration.
 
+### Independent execution boundary contract
+
+- **Ownership:** `successor_v6_execution.rs` owns provider-neutral, seed-free wire contracts only. A future separately administered execution provider owns attestation verification, seed provisioning, job execution and terminal signing; the repository operator owns none of those actions.
+- **Lease identity:** one bounded unverified lease binds schema, campaign digest, nonzero campaign epoch, lease digest, executor measurement digest, attestation format and evidence digest, distinct 32-byte X25519 HPKE and Ed25519 challenge public keys, issue/expiry times and a recomputable job-identity digest.
+- **Terminal identity:** one bounded unverified terminal record binds the same job identity to exactly one state: `committed` with a scientific-payload digest, or `burned` without one. Unknown fields, malformed hex, invalid time intervals, key reuse, digest mutation and inconsistent state/payload combinations refuse.
+- **Security boundary:** public wrappers expose inspection and canonical bytes but no public unchecked constructor, no seed/master-seed/match-seed field, no secret accessor, no network transport, no local executor and no type named or treated as verified. Parsing proves shape only. Existing v6 runtime gates remain open until a frozen fixture and real provider-specific verifier exist.
+- **Compatibility:** this additive module must not alter v5 historical fixtures, the fail-closed v5 executor, existing v6 custody/publication behavior or any protected-state path.
+
 ### Tree
 
 - 19 Move v5 authority to independent custody and durable audit .......... G115–G118
@@ -674,6 +682,7 @@ Depth: tree 4   Mode: orchestrated protocol implementation
   - 19.2 Implement safe publication and bounded offline verifier .......... `gates/standing-successor-v6/leaf-publication-audit.md`
   - 19.3 Freeze complete interpretation semantics ........................ `gates/standing-successor-v6/leaf-interpretation.md`
   - 19.4 Integrate findings, freeze and exact-target review ............... `gates/standing-successor-v6/node-integration.md`
+  - 19.5 Define the seed-free independent execution wire boundary ........ `gates/standing-successor-v6/leaf-execution-boundary.md`
 
 ### Status log
 
@@ -686,3 +695,4 @@ Depth: tree 4   Mode: orchestrated protocol implementation
 - 2026-08-29: Publication stages now use exclusive per-process names and retain the opened inode through hard-link verification; a same-byte pathname replacement cannot masquerade as the staged file. Native macOS and digest-pinned Linux/arm64 contracts pass 4/4, closing P1. P2–P4 and custody/integration remain open without an externally anchored owning flow.
 - 2026-08-29: The rejected v5 public held-out executor is permanently fail-closed before inspecting authorization, ledger, seed or output paths; its historical fixture remains intact for audit compatibility. The focused v5 contract passes 4/4 and strict clippy passes. This removes the obsolete seed-access escape hatch but does not close C4 until a frozen v6 owner proves external-service absence fails before one-time seed release.
 - 2026-08-29: An isolated architecture audit of exact target `677e3fa` confirms that stored approval, genesis, claim-receipt and checkpoint bytes can mint multiple live process-local claims. The executable custody contract now preserves that replay as a negative witness (7/7). HPKE delivery into an operator-controlled process is rejected as proof of one execution; the selected repair requires a separately administered execution authority that never exposes the seed to the operator. G115, G116 and G118 remain open, no `ABANDON` disposition hides live work, and no protected or held-out artifact was accessed or created.
+- 2026-08-29: The provider-neutral independent-execution wire leaf closes 4/4. Canonical capped unverified lease and terminal records bind campaign epoch, lease, executor measurement, attestation-evidence digest, distinct X25519/Ed25519 public keys, validity and terminal disposition; 3/3 contract tests, mutation filtering, a static authority-boundary check and all v5/v6 regressions pass. The complete locked crate suite also passes, including the exhaustive runner 4/4 in 1,483.70 s. No verifier, provider transport, seed field, local executor, authority or held-out path was added. G115/G118 remain open pending real independently administered identities and an exact reviewed integration.
