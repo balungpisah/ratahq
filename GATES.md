@@ -618,7 +618,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [ ] G116: Descriptor-relative publication has a precise expiry-sensitive commit point and the saved result is self-contained, bounded and independently recomputable.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-publication-audit.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: 2/5 met. P1 (descriptor-relative no-follow staging with one recoverable commit point, digest-pinned Linux/arm64 replay) and P5 (allocation-bounded cap+1 preflight before serde) are closed. P2, P3 and P4 stay open on one shared cause: `PreparedV6AuditPayload` has no constructor anywhere in the crate, so the owning v6 path that alone could produce a prepared payload does not exist. P4 additionally needs a real committed envelope from an authorized run, which no repository change can produce.
 
 - [x] G117: A complete frozen interpretation manifest prevents selective descriptive overclaiming while retaining exact scientific semantics.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-interpretation.md
@@ -628,4 +628,4 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [ ] G118: V6 closes every v5 review finding and receives a fresh exact-target review without repository-owned approval/custody or protected-state access.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/node-integration.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: 0/4 met, with real findings now recorded in place of `pending`. I1 is partial: V6R-BLK-03/04/05 and every Major and Minor are repaired at the mechanism level, but V6R-BLK-01 and V6R-BLK-02 remain, and the read-only audit of `677e3fa` confirms BLK-02 is reachable at this commit. I2 is partial: v6 custody 7/7 and interpretation 5/5 pass, but no positive end-to-end branch can exist without an owning path. I3 is absent: there is no v6 fixture and no pinned approver, custodian or witness key. I4 is absent for this target: the three unanimous refusals examined `5a00ba1`, and the architecture audit of `677e3fa` is a design input, not a review. Refusal is preserved; live v6 gates remain open rather than abandoned.
