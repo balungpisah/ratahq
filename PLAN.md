@@ -522,16 +522,18 @@ Depth: tree 14   Mode: orchestrated brownfield experiment construction
 - Comparator implementation owns `src/comparators.rs` and `tests/comparator_contract.rs`; the public input/output contract uses canonical IDs, exact rationals, explicit uncertainty/missingness and deterministic ordered artifacts.
 - World construction owns `src/experiment_world.rs` and `tests/experiment_world_contract.rs`; latent truth is generated first and observations derive through a separate deterministic channel with no reverse read.
 - Successor preregistration owns `src/successor_preregistration.rs`, its binary, fixture and contract tests; it may consume comparator/world schemas but cannot execute held-out cells.
+- Candidate adaptation owns `src/candidate_world_adapter.rs` and its contract tests; it maps only canonical synthetic world evidence into the unchanged pilot-1 oracle release and never changes candidate mathematics.
 - The driver alone owns shared exports, aggregate scripts, root documentation, integration gates and commits.
 
 ### Tree
 
-- 14 Build comparator readiness and freeze successor preregistration ..... G91–G95
+- 14 Build comparator readiness and freeze successor preregistration ..... G91–G96
   - 14.1 Refresh prior art and freeze the implementation contract ........ `gates/standing-comparator-readiness/leaf-research-contract.md` R1–R5
   - 14.2 Implement all seven exact comparator baselines ................. `gates/standing-comparator-readiness/leaf-comparators.md` C1–C6
   - 14.3 Implement honest worlds and independent outcomes ............... `gates/standing-comparator-readiness/leaf-worlds-outcomes.md` W1–W6
-  - 14.4 Freeze the successor preregistration before results ............ `gates/standing-comparator-readiness/leaf-successor-preregistration.md` P1–P6
-  - 14.5 Integrate gates, evidence, exact commits and historical replay .. `gates/standing-comparator-readiness/node-integration.md` I1–I6
+  - 14.4 Map worlds into the unchanged rejected candidate ............... `gates/standing-comparator-readiness/leaf-candidate-adapter.md` A1–A6
+  - 14.5 Freeze the successor preregistration before results ............ `gates/standing-comparator-readiness/leaf-successor-preregistration.md` P1–P6
+  - 14.6 Integrate gates, evidence, exact commits and historical replay .. `gates/standing-comparator-readiness/node-integration.md` I1–I6
 
 ### Status log
 

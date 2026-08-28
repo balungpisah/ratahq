@@ -58,6 +58,7 @@ pub struct WorldSpec {
     pub population_size: u32,
     pub positive_truth_count: u32,
     pub positive_utility_count: u32,
+    pub utility_truth_flip_count_per_class: u32,
     pub anchor_count: u32,
     pub newcomer_count: u32,
     pub marginalized_count: u32,
@@ -96,6 +97,22 @@ impl WorldSpec {
         }
         if self.positive_utility_count > self.population_size {
             return Err("positive_utility_count exceeds population_size".into());
+        }
+        let negative_truth_count = self.population_size - self.positive_truth_count;
+        if self.utility_truth_flip_count_per_class
+            > self.positive_truth_count.min(negative_truth_count)
+        {
+            return Err("utility_truth_flip_count_per_class exceeds a latent truth class".into());
+        }
+        let expected_positive_utility = self
+            .positive_truth_count
+            .checked_sub(self.utility_truth_flip_count_per_class)
+            .and_then(|count| count.checked_add(self.utility_truth_flip_count_per_class))
+            .ok_or_else(|| "positive utility count calculation overflowed".to_string())?;
+        if self.positive_utility_count != expected_positive_utility {
+            return Err(
+                "positive_utility_count must equal the symmetric-flip outcome count".into(),
+            );
         }
         if self.anchor_count == 0 || self.anchor_count >= self.population_size {
             return Err("anchor_count must be positive and smaller than population_size".into());
@@ -558,26 +575,46 @@ fn subject_ids(size: u32) -> Vec<String> {
 }
 
 fn generate_latent_labels(spec: &WorldSpec, subjects: &[String]) -> Vec<LatentLabel> {
-    let positive = select_matched(
+    let positive_truth = select_matched(
         subjects,
         spec.positive_truth_count as usize,
         spec,
         "latent-truth/select/v1",
     );
-    let positive_utility = select_matched(
-        subjects,
-        spec.positive_utility_count as usize,
+    let truth_positive_subjects: Vec<_> = subjects
+        .iter()
+        .filter(|subject| positive_truth.contains(*subject))
+        .cloned()
+        .collect();
+    let truth_negative_subjects: Vec<_> = subjects
+        .iter()
+        .filter(|subject| !positive_truth.contains(*subject))
+        .cloned()
+        .collect();
+    let positive_to_negative = select_matched(
+        &truth_positive_subjects,
+        spec.utility_truth_flip_count_per_class as usize,
         spec,
-        "latent-utility/select/v1",
+        "latent-utility/positive-to-negative/v1",
+    );
+    let negative_to_positive = select_matched(
+        &truth_negative_subjects,
+        spec.utility_truth_flip_count_per_class as usize,
+        spec,
+        "latent-utility/negative-to-positive/v1",
     );
     subjects
         .iter()
         .map(|subject_id| {
-            let proposition_true = positive.contains(subject_id);
+            let proposition_true = positive_truth.contains(subject_id);
             LatentLabel {
                 subject_id: subject_id.clone(),
                 proposition_true,
-                utility_outcome_positive: positive_utility.contains(subject_id),
+                utility_outcome_positive: if proposition_true {
+                    !positive_to_negative.contains(subject_id)
+                } else {
+                    negative_to_positive.contains(subject_id)
+                },
             }
         })
         .collect()

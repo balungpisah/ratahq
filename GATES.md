@@ -495,12 +495,17 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay passes six world gates and five contract tests. Truth/utility, topology/cohorts, observations and evaluation are one-way; splits genuinely differ; dense pairs are matched; newcomers are sparse/reachable; marginalized missingness is targeted; canonical artifacts are regeneration-validated.
 
-- [ ] G94: A successor preregistration freezes exact generators, splits, metrics, comparator formulas, missingness, multiplicity and fail-closed decision rules before held-out execution.
+- [ ] G94: The unchanged rejected candidate has one exact, deterministic, synthetic-only world adapter with no semantic leakage or production surface.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-candidate-adapter.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending exact adapter and matched-input tests
+
+- [ ] G95: A successor preregistration freezes exact generators, splits, metrics, comparator formulas, missingness, multiplicity and fail-closed decision rules before held-out execution.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-successor-preregistration.md
   EXPECT: /ALL MET/
   EVIDENCE: pending preregistration implementation and pre-result Git binding
 
-- [ ] G95: Focused and complete historical gates pass and the exact comparator-readiness baseline closes from a clean tree without running held-out evaluation.
+- [ ] G96: Focused and complete historical gates pass and the exact comparator-readiness baseline closes from a clean tree without running held-out evaluation.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: pending integration, replay and exact commits
