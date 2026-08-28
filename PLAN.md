@@ -544,3 +544,29 @@ Depth: tree 14   Mode: orchestrated brownfield experiment construction
 - 2026-08-28: Exact pre-result commit `89658b3797c4587da0fc0e6294c0e92ecfff7ab2` freezes the successor implementation and preregistration before any preregistered held-out cell. Its canonical/raw digests are `ae55ae1c…`/`c17fb8b0…`; nine methods, five families, 60 base cells (20 held out) and ten conjunctive rejection metrics are immutable. This is execution readiness, not a favorable result or production authorization.
 - 2026-08-28: The focused readiness aggregate and complete historical standing-propagation chain pass. OKF now records comparator readiness as pre-result evidence only: the next gate is independent cold review of the frozen commit, not held-out interpretation or production promotion.
 - 2026-08-28: Readiness-evidence baseline `b290be1539e4bee138703095a7b873a59ab51a60` closes I1–I6/G91–G96 after the earlier pre-result freeze. Stage 14 is complete with no successor report: independent cold review of exact freeze `89658b3…` is the next admissible action.
+
+## Standing successor independent cold review
+
+Depth: tree 4   Mode: orchestrated brownfield review
+
+### Review contract
+
+- Exact review target: clean commit `ea527fcf2f92b37ceb5d5f130da2df97138fd276`; the implementation/preregistration freeze inside it remains `89658b3797c4587da0fc0e6294c0e92ecfff7ab2`.
+- Review question: is the frozen successor experiment sufficiently coherent, nonleaking, deterministic, statistically fail-closed and faithfully implemented to permit one exact held-out execution?
+- Blockers/Majors prevent execution. Every finding must name evidence, consequence and a disposition; no average, documentation assertion or green unit suite can offset a load-bearing defect.
+- Independence boundary: isolated reviewers receive the target commit and review contract, not the driver’s preferred verdict. The driver verifies findings and integrates evidence but does not silently downgrade them.
+- Scope boundary: review and repairs may change prospective experiment machinery only by creating a new pre-result freeze. No successor held-out cell, outcome or report may execute in this stage. Production remains unauthorized.
+- File ownership: prior-art reader/synthesis owns only its returned analysis; code and protocol reviewers are read-only; the driver alone owns repository reports, reconciliation, gates, tests and commits.
+
+### Tree
+
+- 15 Review the frozen successor experiment ................................ G97–G100
+  - 15.1 Recheck load-bearing prior art with isolated reads ................. `gates/standing-successor-cold-review/leaf-prior-art-audit.md`
+  - 15.2 Audit code, invariants, leakage and quarantine ..................... `gates/standing-successor-cold-review/leaf-code-audit.md`
+  - 15.3 Audit preregistration, metrics and decision semantics .............. `gates/standing-successor-cold-review/leaf-protocol-audit.md`
+  - 15.4 Preserve report, reconcile findings and decide execution authority . `gates/standing-successor-cold-review/node-integration.md`
+
+### Status log
+
+- 2026-08-28: Stage 15 opened after user authorization against exact clean target `ea527fcf2f92b37ceb5d5f130da2df97138fd276`. No held-out successor execution is authorized during review.
+- 2026-08-28: Three isolated prior-art reads support the frozen families only as stress comparators. Three fresh exact-commit audits unanimously reject held-out execution. Consolidation preserves the strongest severities as 6 Blockers, 6 Majors, 1 Minor and 4 Notes; repair requires a new preregistration rather than reinterpretation.
