@@ -234,6 +234,16 @@ struct CanonicalMechanism<'a> {
 }
 
 fn validate_and_canonicalize(world: &WorldArtifact) -> Result<CanonicalMechanism<'_>, OracleError> {
+    // A held-out successor world may reach the rejected Pilot-1 candidate only through the
+    // crate-owned sealed run path. This public adapter intentionally has no authority parameter,
+    // so an artifact carrying the canonical held-out label must fail before any manifest or
+    // candidate output is computed. Training, development, and the runner's private quarantined
+    // projection remain available for deterministic synthetic testing.
+    if world.spec.split_label == "held-out" {
+        return Err(OracleError::Refused(
+            "public candidate-world adapter has no held-out run capability".into(),
+        ));
+    }
     if world.schema_version != WORLD_ARTIFACT_SCHEMA_VERSION {
         return Err(invalid("unsupported world artifact schema version"));
     }

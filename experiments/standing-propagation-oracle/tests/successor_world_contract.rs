@@ -40,11 +40,35 @@ fn development_world(family: TreatmentFamily) -> WorldArtifact {
 fn public_world_constructors_refuse_held_out_before_generation() {
     let seed = plan().verify_runtime_secret(SECRET).unwrap();
     let held_out = pair(SplitIdentity::HeldOut);
+    assert!(seed.derive_match_seed_hex(&held_out).is_err());
     assert!(
         generate_nonheldout_world(held_out.clone(), TreatmentFamily::HonestIndependent, &seed,)
             .is_err()
     );
     assert!(DenseMatchedPair::generate(held_out, &seed).is_err());
+
+    let mut forged = development_world(TreatmentFamily::HonestIndependent);
+    forged.spec.cell.pair.split = SplitIdentity::HeldOut;
+    forged.spec.cell.pair.match_id = canonical_match_id(
+        SplitIdentity::HeldOut,
+        forged.spec.cell.pair.replicate_index,
+    )
+    .unwrap();
+    assert!(
+        forged
+            .validate()
+            .unwrap_err()
+            .contains("lacks opaque runtime authorization provenance")
+    );
+
+    let encoded = serde_json::to_vec(&forged).unwrap();
+    let deserialized: WorldArtifact = serde_json::from_slice(&encoded).unwrap();
+    assert!(
+        deserialized
+            .validate()
+            .unwrap_err()
+            .contains("lacks opaque runtime authorization provenance")
+    );
 }
 
 #[test]
@@ -52,8 +76,11 @@ fn heldout_cell_set_digest_is_exact_and_namespace_is_canonical() {
     let implementation = ImplementationIdentity::Frozen("c".repeat(40));
     let first = canonical_heldout_cell_set_sha256(PREREG, &implementation).unwrap();
     let second = canonical_heldout_cell_set_sha256(PREREG, &implementation).unwrap();
+    let historical_v4 = canonical_heldout_cell_set_sha256_v4(PREREG, &implementation).unwrap();
     assert_eq!(first, second);
     assert_eq!(first.len(), 64);
+    assert_eq!(historical_v4.len(), 64);
+    assert_ne!(first, historical_v4);
     assert_ne!(
         first,
         canonical_heldout_cell_set_sha256(&"b".repeat(64), &implementation).unwrap()
@@ -284,6 +311,7 @@ fn w3_tracked_plan_only_commits_and_runtime_secret_is_redacted() {
     assert!(json.contains("master_seed_commitment_sha256"));
     assert!(!json.contains(SECRET));
     let seed = plan.verify_runtime_secret(SECRET).unwrap();
+    assert_eq!(seed.commitment_sha256(), plan.master_seed_commitment_sha256);
     assert_eq!(format!("{seed:?}"), "VerifiedRuntimeSeed([REDACTED])");
     assert!(!format!("{seed:?}").contains(SECRET));
     assert_eq!(
@@ -294,6 +322,12 @@ fn w3_tracked_plan_only_commits_and_runtime_secret_is_redacted() {
         plan.verify_runtime_secret("not-a-secret").unwrap_err(),
         "runtime seed must be exactly 64 lowercase hex characters"
     );
+
+    let development = development_world(TreatmentFamily::HonestIndependent);
+    let encoded = serde_json::to_vec(&development).unwrap();
+    let decoded: WorldArtifact = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, development);
+    decoded.validate().unwrap();
 }
 
 #[test]

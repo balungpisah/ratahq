@@ -12,14 +12,14 @@ use crate::{
         REPORT_JSON_MAX_BYTES, WORLD_JSON_MAX_BYTES,
     },
     rational::{MAX_RATIONAL_ENCODED_LEN, MAX_RATIONAL_INTEGER_DIGITS},
-    successor_authority::{SIGNATURE_DOMAIN, SIGNED_AUTHORIZATION_SCHEMA},
+    successor_authority::{SIGNATURE_DOMAIN_V4, SIGNED_AUTHORIZATION_SCHEMA_V4},
     successor_runner::{
-        MAX_METHOD_EXECUTIONS_PER_CELL, MAX_ROWS_PER_CELL, RunnerBinding, SUCCESSOR_REPORT_SCHEMA,
-        SUCCESSOR_RUNNER_IMPLEMENTATION, SUCCESSOR_RUNNER_SCHEMA,
+        MAX_METHOD_EXECUTIONS_PER_CELL, MAX_ROWS_PER_CELL, RunnerBinding,
+        SUCCESSOR_REPORT_SCHEMA_V4, SUCCESSOR_RUNNER_IMPLEMENTATION_V2, SUCCESSOR_RUNNER_SCHEMA_V4,
     },
     successor_world::{
-        ImplementationIdentity, SUCCESSOR_CELL_SCHEMA, SUCCESSOR_WORLD_SCHEMA,
-        canonical_heldout_cell_set_sha256,
+        ImplementationIdentity, SUCCESSOR_CELL_SCHEMA_V4, SUCCESSOR_WORLD_SCHEMA_V4,
+        canonical_heldout_cell_set_sha256_v4,
     },
 };
 
@@ -215,13 +215,13 @@ impl ReplacementPreregistrationV4 {
         {
             return Err(invalid("v3 rejected-review lineage changed"));
         }
-        if self.contract_pins.world_schema != SUCCESSOR_WORLD_SCHEMA
-            || self.contract_pins.cell_schema != SUCCESSOR_CELL_SCHEMA
-            || self.contract_pins.runner_schema != SUCCESSOR_RUNNER_SCHEMA
-            || self.contract_pins.report_schema != SUCCESSOR_REPORT_SCHEMA
-            || self.contract_pins.runner_implementation != SUCCESSOR_RUNNER_IMPLEMENTATION
-            || self.contract_pins.signed_authorization_schema != SIGNED_AUTHORIZATION_SCHEMA
-            || self.contract_pins.signature_domain != SIGNATURE_DOMAIN
+        if self.contract_pins.world_schema != SUCCESSOR_WORLD_SCHEMA_V4
+            || self.contract_pins.cell_schema != SUCCESSOR_CELL_SCHEMA_V4
+            || self.contract_pins.runner_schema != SUCCESSOR_RUNNER_SCHEMA_V4
+            || self.contract_pins.report_schema != SUCCESSOR_REPORT_SCHEMA_V4
+            || self.contract_pins.runner_implementation != SUCCESSOR_RUNNER_IMPLEMENTATION_V2
+            || self.contract_pins.signed_authorization_schema != SIGNED_AUTHORIZATION_SCHEMA_V4
+            || self.contract_pins.signature_domain != SIGNATURE_DOMAIN_V4
         {
             return Err(invalid("v4 schema or authorization contract pin changed"));
         }
@@ -282,7 +282,7 @@ impl ReplacementPreregistrationV4 {
             || self.canonical_cells.application_cells_per_report != 20
             || self.canonical_cells.targets_per_cell != 60
             || self.canonical_cells.methods_per_target != 9
-            || canonical_heldout_cell_set_sha256(
+            || canonical_heldout_cell_set_sha256_v4(
                 &Self::frozen_fixture_sha256(),
                 &ImplementationIdentity::Frozen(FROZEN_V4_IMPLEMENTATION_BASELINE.into()),
             )

@@ -585,3 +585,25 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: freeze `6b58b7c…` disposes all v3 findings and exact target `41e1694e588b5201e0d8f297f01be4ffdd65eb8e` receives three unanimous refusal reviews. Strongest consolidation is 6 Blocker, 4 Major, 1 Note. V4 expires without seed access, held-out generation, nonce, authorization or result; repair must be additive v5.
+
+## Standing successor v5 sealed-session repair
+
+- [ ] G111: The authority root, stable ledger and expiring one-use session are sealed rather than caller-selected.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-sealed-authority.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G112: Exact seed-commitment lineage and capability checks close every held-out world/computation bypass.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-seed-computation.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G113: Held-out report validity is session-bound recomputation and evaluator permutation produces a real descriptive control statistic.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-report-control.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G114: One end-to-end bounded session is frozen in v5 and freshly reviewed before any seed access or held-out execution.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/node-integration.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending

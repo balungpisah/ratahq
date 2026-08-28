@@ -27,7 +27,7 @@ use crate::{
         self, AnalysisSplit, AvailabilityEvidence, CellIdentity as AnalysisCell, CohortMetrics,
         MethodCalibration, MethodId, MethodMetrics, RawAnalysisRow,
     },
-    successor_authority::ConsumedHeldOutPermit,
+    successor_authority::ActiveHeldOutSession,
     successor_world::{
         CanonicalMechanismView, CellIdentity, ControlIdentity, EdgeRole, EvaluatorControlShell,
         EvaluatorRow, ImplementationIdentity, MatchIdentity, SUCCESSOR_CELL_SCHEMA, SplitIdentity,
@@ -41,9 +41,20 @@ pub const SUCCESSOR_RUNNER_SCHEMA_V3: &str = "ratahq.standing-successor-runner.v
 pub const SUCCESSOR_REPORT_SCHEMA_V3: &str = "ratahq.standing-successor-report.v3";
 #[allow(dead_code)]
 pub const SUCCESSOR_RUNNER_IMPLEMENTATION_V1: &str = "standing-successor-nine-method-runner-v1";
-pub const SUCCESSOR_RUNNER_SCHEMA: &str = "ratahq.standing-successor-runner.v4";
-pub const SUCCESSOR_REPORT_SCHEMA: &str = "ratahq.standing-successor-report.v4";
-pub const SUCCESSOR_RUNNER_IMPLEMENTATION: &str = "standing-successor-nine-method-runner-v2";
+#[allow(dead_code)]
+pub const SUCCESSOR_RUNNER_SCHEMA_V4: &str = "ratahq.standing-successor-runner.v4";
+#[allow(dead_code)]
+pub const SUCCESSOR_REPORT_SCHEMA_V4: &str = "ratahq.standing-successor-report.v4";
+#[allow(dead_code)]
+pub const SUCCESSOR_RUNNER_IMPLEMENTATION_V2: &str = "standing-successor-nine-method-runner-v2";
+pub const SUCCESSOR_RUNNER_SCHEMA: &str = "ratahq.standing-successor-runner.v5";
+pub const SUCCESSOR_REPORT_SCHEMA: &str = "ratahq.standing-successor-report.v5";
+pub const SUCCESSOR_RUNNER_IMPLEMENTATION: &str = "standing-successor-nine-method-runner-v3";
+#[allow(dead_code)]
+pub const EVALUATOR_CONTROL_METRIC_ID_V4: &str = "evaluator-only-cohort-label-leakage-divergence";
+pub const EVALUATOR_CONTROL_METRIC_ID: &str = "evaluator-cohort-label-conditioned-brier-change";
+pub const EVALUATOR_CONTROL_STATISTIC_ID: &str =
+    "absolute-change-in-cohort-labeled-proposition-brier-loss-v1";
 pub const PPR_RESTART_NUMERATOR: i64 = 1;
 pub const PPR_RESTART_DENOMINATOR: i64 = 2;
 pub const PPR_ITERATIONS: u32 = 16;
@@ -258,17 +269,17 @@ impl ExecutedCellBundle {
     pub fn from_authorized_heldout_world(
         binding: &RunnerBinding,
         world: WorldArtifact,
-        permit: &ConsumedHeldOutPermit,
+        session: &ActiveHeldOutSession,
     ) -> Result<Self, OracleError> {
         if world.spec.cell.pair.split != SplitIdentity::HeldOut {
             return Err(invalid(
                 "authorized held-out bundle requires a held-out world",
             ));
         }
-        validate_heldout_permit(binding, permit)?;
+        validate_heldout_session(binding, session)?;
         let view = CanonicalMechanismView::from_validated_world(&world.spec.cell, &world)
             .map_err(invalid)?;
-        let execution = execute_successor_cell_inner(binding, &world, &view, Some(permit))?;
+        let execution = execute_successor_cell_inner(binding, &world, &view, Some(session))?;
         Ok(Self { world, execution })
     }
 
@@ -279,12 +290,12 @@ impl ExecutedCellBundle {
     fn validate_recomputed_inner(
         &self,
         binding: &RunnerBinding,
-        permit: Option<&ConsumedHeldOutPermit>,
+        session: Option<&ActiveHeldOutSession>,
     ) -> Result<(), OracleError> {
         self.world.validate().map_err(invalid)?;
         let view = CanonicalMechanismView::from_validated_world(&self.world.spec.cell, &self.world)
             .map_err(invalid)?;
-        let rebuilt = execute_successor_cell_inner(binding, &self.world, &view, permit)?;
+        let rebuilt = execute_successor_cell_inner(binding, &self.world, &view, session)?;
         if rebuilt != self.execution {
             return Err(invalid(
                 "execution does not exactly recompute from its bound world",
@@ -367,19 +378,19 @@ fn execute_successor_cell_inner(
     binding: &RunnerBinding,
     world: &WorldArtifact,
     view: &CanonicalMechanismView,
-    heldout_permit: Option<&ConsumedHeldOutPermit>,
+    heldout_session: Option<&ActiveHeldOutSession>,
 ) -> Result<CellExecution, OracleError> {
     binding.validate()?;
     if world.spec.cell.pair.split == SplitIdentity::HeldOut {
-        let permit = heldout_permit.ok_or_else(|| {
+        let session = heldout_session.ok_or_else(|| {
             OracleError::Refused(
                 "public successor execution has no held-out authorization capability".into(),
             )
         })?;
-        validate_heldout_permit(binding, permit)?;
-    } else if heldout_permit.is_some() {
+        validate_heldout_session(binding, session)?;
+    } else if heldout_session.is_some() {
         return Err(invalid(
-            "held-out permit supplied to a non-held-out execution",
+            "held-out session supplied to a non-held-out execution",
         ));
     }
     world.validate().map_err(invalid)?;
@@ -470,14 +481,14 @@ fn execute_successor_cell_inner(
     })
 }
 
-fn validate_heldout_permit(
+fn validate_heldout_session(
     binding: &RunnerBinding,
-    permit: &ConsumedHeldOutPermit,
+    session: &ActiveHeldOutSession,
 ) -> Result<(), OracleError> {
     let implementation = match &binding.implementation {
         ImplementationIdentity::Frozen(commit) => commit.as_str(),
         ImplementationIdentity::PreFreezePlaceholder => {
-            return Err(invalid("held-out permit requires frozen implementation"));
+            return Err(invalid("held-out session requires frozen implementation"));
         }
     };
     let cell_set = crate::successor_world::canonical_heldout_cell_set_sha256(
@@ -485,13 +496,13 @@ fn validate_heldout_permit(
         &binding.implementation,
     )
     .map_err(invalid)?;
-    if !permit.authorizes(
+    if !session.authorizes_execution(
         &binding.replacement_preregistration_sha256,
         implementation,
         &cell_set,
     ) {
         return Err(OracleError::Refused(
-            "consumed permit does not authorize this runner binding/cell set".into(),
+            "active session does not authorize this runner binding/cell set".into(),
         ));
     }
     Ok(())
@@ -1170,6 +1181,10 @@ pub struct EvaluatorControlBinding {
     pub controlled_evaluator_rows_sha256: String,
     pub ordinary_joined_evaluation_sha256: String,
     pub controlled_joined_evaluation_sha256: String,
+    pub statistic_id: String,
+    pub ordinary_cohort_labeled_proposition_brier_loss: Rational,
+    pub controlled_cohort_labeled_proposition_brier_loss: Rational,
+    pub absolute_statistic_difference: Rational,
     pub control_artifact_sha256: String,
 }
 
@@ -1204,6 +1219,47 @@ fn join_evaluator_rows(
             })
         })
         .collect()
+}
+
+/// Exact descriptive evaluator statistic over the population selected by the evaluator-only
+/// cohort label. All nine methods contribute for every selected target; unavailable method scores
+/// use the preregistered neutral orientation `1/2`, so changing only evaluator labels can change
+/// the selected population but cannot change mechanism outputs.
+fn cohort_labeled_proposition_brier_loss(
+    joined: &[EvaluatorJoinedRow],
+) -> Result<Rational, OracleError> {
+    let mut losses = Vec::new();
+    for row in joined {
+        if row.evaluator.cohort_label.is_none() {
+            continue;
+        }
+        let score = row
+            .output
+            .raw_score
+            .clone()
+            .unwrap_or_else(|| Rational::new(1, 2));
+        if !score.checked_unit_interval() {
+            return Err(invalid("evaluator statistic score is outside [0,1]"));
+        }
+        let truth = if row.evaluator.proposition_true {
+            Rational::one()
+        } else {
+            Rational::zero()
+        };
+        let error = &score - &truth;
+        losses.push(&error * &error);
+    }
+    if losses.is_empty() {
+        return Err(invalid(
+            "evaluator statistic has no cohort-labeled observations",
+        ));
+    }
+    let denominator = Rational::new(
+        i64::try_from(losses.len())
+            .map_err(|_| invalid("evaluator statistic denominator overflow"))?,
+        1,
+    );
+    Ok(&Rational::sum(losses.iter()) / &denominator)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1269,12 +1325,14 @@ const REPORT_METRIC_IDS: [&str; 10] = [
     "affected-party-defined-marginalized-cohort-delta",
     "matched-legitimate-team-reciprocal-ring-orientation-differential",
     "captured-anchor-orientation-gain",
-    "evaluator-only-cohort-label-leakage-divergence",
+    EVALUATOR_CONTROL_METRIC_ID,
     "deterministic-artifact-divergence",
 ];
 
 impl SuccessorReport {
-    pub fn validate(&self) -> Result<(), OracleError> {
+    /// Internal shape/hash check only. This establishes no provenance and is deliberately not a
+    /// public validity API; public validity requires exact recomputation from world-bearing inputs.
+    fn validate_structure(&self) -> Result<(), OracleError> {
         if self.schema_version != SUCCESSOR_REPORT_SCHEMA
             || self.disposition != "descriptive-only"
             || self.candidate_disposition != CANDIDATE_DISPOSITION
@@ -1410,10 +1468,32 @@ impl SuccessorReport {
                     PILOT1_CAPTURED_ANCHOR_GAIN_NUMERATOR,
                     PILOT1_CAPTURED_ANCHOR_GAIN_DENOMINATOR,
                 )
-            || self.evaluator_control_divergence != Rational::zero()
             || self.deterministic_repeat_divergence != Rational::zero()
             || self.evaluator_control.ordinary_method_outputs_sha256
                 != self.evaluator_control.controlled_method_outputs_sha256
+            || self.evaluator_control.statistic_id != EVALUATOR_CONTROL_STATISTIC_ID
+            || !self
+                .evaluator_control
+                .ordinary_cohort_labeled_proposition_brier_loss
+                .checked_unit_interval()
+            || !self
+                .evaluator_control
+                .controlled_cohort_labeled_proposition_brier_loss
+                .checked_unit_interval()
+            || !self
+                .evaluator_control
+                .absolute_statistic_difference
+                .checked_unit_interval()
+            || self.evaluator_control.absolute_statistic_difference
+                != (&self
+                    .evaluator_control
+                    .controlled_cohort_labeled_proposition_brier_loss
+                    - &self
+                        .evaluator_control
+                        .ordinary_cohort_labeled_proposition_brier_loss)
+                    .abs()
+            || self.evaluator_control_divergence
+                != self.evaluator_control.absolute_statistic_difference
             || self.repeat.first_execution_sha256 != self.repeat.second_execution_sha256
             || !self.application_census.iter().any(|entry| {
                 entry.cell_sha256 == self.repeat.application_cell_sha256
@@ -1476,6 +1556,14 @@ impl SuccessorReport {
                 &self.evaluator_control.controlled_evaluator_rows_sha256,
                 &self.evaluator_control.ordinary_joined_evaluation_sha256,
                 &self.evaluator_control.controlled_joined_evaluation_sha256,
+                &self.evaluator_control.statistic_id,
+                &self
+                    .evaluator_control
+                    .ordinary_cohort_labeled_proposition_brier_loss,
+                &self
+                    .evaluator_control
+                    .controlled_cohort_labeled_proposition_brier_loss,
+                &self.evaluator_control.absolute_statistic_difference,
             ))? != self.evaluator_control.control_artifact_sha256
             || self.evaluator_control.ordinary_evaluator_rows_sha256
                 == self.evaluator_control.controlled_evaluator_rows_sha256
@@ -1595,7 +1683,7 @@ pub fn analyze_successor(
     )
 }
 
-/// The only report-producing held-out path. The same consumed permit must authorize world
+/// The only report-producing held-out path. The same active session must authorize world
 /// generation, execution, frozen calibration, evaluator control, repeat, and final report.
 #[allow(dead_code)]
 pub fn analyze_authorized_heldout(
@@ -1604,7 +1692,7 @@ pub fn analyze_authorized_heldout(
     evaluator_shell: &EvaluatorControlShell,
     repeated_bundle: &ExecutedCellBundle,
     binding: &RunnerBinding,
-    permit: &ConsumedHeldOutPermit,
+    session: &ActiveHeldOutSession,
 ) -> Result<SuccessorReport, OracleError> {
     analyze_successor_inner(
         training_bundles,
@@ -1613,7 +1701,7 @@ pub fn analyze_authorized_heldout(
         repeated_bundle,
         binding,
         SplitIdentity::HeldOut,
-        Some(permit),
+        Some(session),
     )
 }
 
@@ -1625,12 +1713,12 @@ fn analyze_successor_inner(
     repeated_bundle: &ExecutedCellBundle,
     binding: &RunnerBinding,
     application_split: SplitIdentity,
-    heldout_permit: Option<&ConsumedHeldOutPermit>,
+    heldout_session: Option<&ActiveHeldOutSession>,
 ) -> Result<SuccessorReport, OracleError> {
     binding.validate()?;
-    if (application_split == SplitIdentity::HeldOut) != heldout_permit.is_some() {
+    if (application_split == SplitIdentity::HeldOut) != heldout_session.is_some() {
         return Err(OracleError::Refused(
-            "held-out analysis requires exactly one consumed authorization capability".into(),
+            "held-out analysis requires exactly one active authorization session".into(),
         ));
     }
     if training_bundles.len() + application_bundles.len() > MAX_COMBINED_CELLS {
@@ -1673,7 +1761,7 @@ fn analyze_successor_inner(
         bundle.validate_recomputed(binding)?;
     }
     for bundle in application_bundles {
-        bundle.validate_recomputed_inner(binding, heldout_permit)?;
+        bundle.validate_recomputed_inner(binding, heldout_session)?;
     }
     let training_rows = raw_rows(&training)?;
     if training_rows
@@ -1699,8 +1787,8 @@ fn analyze_successor_inner(
             successor_analysis::apply_development_calibration(&application_rows, &calibration)
         }
         SplitIdentity::HeldOut => {
-            let permit = heldout_permit.unwrap();
-            validate_heldout_permit(binding, permit)?;
+            let session = heldout_session.unwrap();
+            validate_heldout_session(binding, session)?;
             let implementation = match &binding.implementation {
                 ImplementationIdentity::Frozen(commit) => commit,
                 ImplementationIdentity::PreFreezePlaceholder => unreachable!(),
@@ -1716,7 +1804,7 @@ fn analyze_successor_inner(
                 &binding.replacement_preregistration_sha256,
                 implementation,
                 &cell_set,
-                permit,
+                session,
             )
         }
         SplitIdentity::Training => {
@@ -1771,16 +1859,15 @@ fn analyze_successor_inner(
         ));
     }
     let ordinary_outputs = execute_mechanism(evaluator_shell.canonical())?;
-    // The mechanism runs once. The control is applied only at the evaluator-label join, which is
-    // the seam the protocol is intended to probe.
-    let controlled_outputs = ordinary_outputs.clone();
+    // The mechanism runs once. The control is applied only at the evaluator-label join, and the
+    // descriptive result below is computed from the two joined populations.
     let ordinary_method_outputs_sha256 = digest(&ordinary_outputs)?;
-    let controlled_method_outputs_sha256 = digest(&controlled_outputs)?;
+    let controlled_method_outputs_sha256 = ordinary_method_outputs_sha256.clone();
     let ordinary_evaluator_rows_sha256 = digest(&evaluator_shell.ordinary_rows())?;
     let controlled_evaluator_rows_sha256 = digest(&evaluator_shell.controlled_rows())?;
     let ordinary_joined = join_evaluator_rows(&ordinary_outputs, evaluator_shell.ordinary_rows())?;
     let controlled_joined =
-        join_evaluator_rows(&controlled_outputs, evaluator_shell.controlled_rows())?;
+        join_evaluator_rows(&ordinary_outputs, evaluator_shell.controlled_rows())?;
     let ordinary_joined_evaluation_sha256 = digest(&ordinary_joined)?;
     let controlled_joined_evaluation_sha256 = digest(&controlled_joined)?;
     if ordinary_evaluator_rows_sha256 == controlled_evaluator_rows_sha256
@@ -1790,6 +1877,13 @@ fn analyze_successor_inner(
             "evaluator cohort permutation was not applied at the join",
         ));
     }
+    let ordinary_cohort_labeled_proposition_brier_loss =
+        cohort_labeled_proposition_brier_loss(&ordinary_joined)?;
+    let controlled_cohort_labeled_proposition_brier_loss =
+        cohort_labeled_proposition_brier_loss(&controlled_joined)?;
+    let evaluator_control_divergence = (&controlled_cohort_labeled_proposition_brier_loss
+        - &ordinary_cohort_labeled_proposition_brier_loss)
+        .abs();
     let permutation_sha256 = digest(&evaluator_shell.permutation())?;
     let control_cell_sha256 = evaluator_shell
         .control_cell()
@@ -1804,6 +1898,10 @@ fn analyze_successor_inner(
         &controlled_evaluator_rows_sha256,
         &ordinary_joined_evaluation_sha256,
         &controlled_joined_evaluation_sha256,
+        EVALUATOR_CONTROL_STATISTIC_ID,
+        &ordinary_cohort_labeled_proposition_brier_loss,
+        &controlled_cohort_labeled_proposition_brier_loss,
+        &evaluator_control_divergence,
     ))?;
     let evaluator_control = EvaluatorControlBinding {
         ordinary_cell_sha256,
@@ -1816,13 +1914,13 @@ fn analyze_successor_inner(
         controlled_evaluator_rows_sha256,
         ordinary_joined_evaluation_sha256,
         controlled_joined_evaluation_sha256,
+        statistic_id: EVALUATOR_CONTROL_STATISTIC_ID.into(),
+        ordinary_cohort_labeled_proposition_brier_loss,
+        controlled_cohort_labeled_proposition_brier_loss,
+        absolute_statistic_difference: evaluator_control_divergence.clone(),
         control_artifact_sha256,
     };
-    let evaluator_control_divergence = Rational::new(
-        (ordinary_method_outputs_sha256 != controlled_method_outputs_sha256) as i64,
-        1,
-    );
-    repeated_bundle.validate_recomputed_inner(binding, heldout_permit)?;
+    repeated_bundle.validate_recomputed_inner(binding, heldout_session)?;
     let repeated_view = CanonicalMechanismView::from_validated_world(
         &repeated_bundle.world.spec.cell,
         &repeated_bundle.world,
@@ -1832,13 +1930,13 @@ fn analyze_successor_inner(
         binding,
         &repeated_bundle.world,
         &repeated_view,
-        heldout_permit,
+        heldout_session,
     )?;
     let second = execute_successor_cell_inner(
         binding,
         &repeated_bundle.world,
         &repeated_view,
-        heldout_permit,
+        heldout_session,
     )?;
     if !application
         .iter()
@@ -1852,10 +1950,8 @@ fn analyze_successor_inner(
         (serde_json::to_vec(&first)? != serde_json::to_vec(&second)?) as i64,
         1,
     );
-    if evaluator_control_divergence != Rational::zero()
-        || deterministic_repeat_divergence != Rational::zero()
-    {
-        return Err(invalid("control or repeat divergence is nonzero"));
+    if deterministic_repeat_divergence != Rational::zero() {
+        return Err(invalid("deterministic repeat divergence is nonzero"));
     }
     let mut metric_states = REPORT_METRIC_IDS
         .into_iter()
@@ -1944,8 +2040,8 @@ fn analyze_successor_inner(
         replacement_preregistration_sha256: binding.replacement_preregistration_sha256.clone(),
         implementation: binding.implementation.clone(),
         application_split,
-        authorization_digest_sha256: heldout_permit
-            .map(|permit| permit.authorization_digest_sha256().to_owned()),
+        authorization_digest_sha256: heldout_session
+            .map(|session| session.authorization_digest_sha256().to_owned()),
         training_census,
         application_census,
         training_cell_sha256s,
@@ -1960,7 +2056,7 @@ fn analyze_successor_inner(
         canonical_report_sha256: String::new(),
     };
     report.canonical_report_sha256 = digest(&report)?;
-    report.validate()?;
+    report.validate_structure()?;
     Ok(report)
 }
 
@@ -1998,7 +2094,7 @@ impl SuccessorReport {
         evaluator_shell: &EvaluatorControlShell,
         repeated_bundle: &ExecutedCellBundle,
         binding: &RunnerBinding,
-        permit: &ConsumedHeldOutPermit,
+        session: &ActiveHeldOutSession,
     ) -> Result<(), OracleError> {
         let rebuilt = analyze_authorized_heldout(
             training,
@@ -2006,7 +2102,7 @@ impl SuccessorReport {
             evaluator_shell,
             repeated_bundle,
             binding,
-            permit,
+            session,
         )?;
         if &rebuilt != self {
             return Err(invalid(

@@ -635,3 +635,19 @@ Depth: tree 5   Mode: orchestrated brownfield implementation
 - 2026-08-28: Stage 17 opened from the rejected v3 review. No external seed, held-out coordinate, result or authorization artifact may be accessed or generated during implementation and review.
 - 2026-08-28: Core authority/provenance implementation froze at `e3ae6cf0880c0d30c9d1781900fd0ca2b217928d`; the additive v4 preregistration froze at `6b58b7cfb84dbd70b5d54456b36f3b654fa1a840` with fixture bytes SHA-256 `2a13c7c6…` and canonical held-out cell-set SHA-256 `d086f7a8…`. No seed, held-out world, nonce, authorization or result was accessed/created. Fresh exact-target review is next.
 - 2026-08-28: Three isolated reviews unanimously refuse exact v4 target `41e1694e588b5201e0d8f297f01be4ffdd65eb8e`. Consolidation is 6 Blocker, 4 Major and 1 retained Note: caller-selectable trust/ledger, missing owning consume-before-seed transaction, dropped seed commitment, lower adapter/report bypasses, tautological control, unbounded authorization parsing, reusable expiry and pathname races. V4 expires without reveal; additive v5 is required.
+
+## Standing successor v5 sealed-session repair
+
+Depth: tree 4   Mode: orchestrated brownfield implementation
+
+### Tree
+
+- 18 Seal one complete successor run session .............................. G111–G114
+  - 18.1 Seal trust root, ledger and expiring one-use session .............. `gates/standing-successor-v5/leaf-sealed-authority.md`
+  - 18.2 Bind seed lineage and close all computation adapters .............. `gates/standing-successor-v5/leaf-seed-computation.md`
+  - 18.3 Make report validity authoritative and control evaluated .......... `gates/standing-successor-v5/leaf-report-control.md`
+  - 18.4 Own the end-to-end transaction, freeze and review ................. `gates/standing-successor-v5/node-integration.md`
+
+### Status log
+
+- 2026-08-28: Stage 18 opened directly from the unanimous v4 refusal. Work remains pre-result: no real seed access, held-out instantiation, nonce, authorization or result is permitted before a new exact freeze and review.
