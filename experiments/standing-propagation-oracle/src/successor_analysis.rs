@@ -13,7 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::rational::Rational;
-use crate::successor_authority::ConsumedHeldOutPermit;
+use crate::successor_authority::ActiveHeldOutSession;
 
 pub const CANDIDATE_METHOD_ID: &str = "ContextualTypedLipschiTrust-Exp-1";
 pub const CALIBRATION_BIN_COUNT: usize = 4;
@@ -538,15 +538,16 @@ pub fn apply_authorized_heldout_calibration(
     preregistration_fixture_sha256: &str,
     frozen_implementation_commit: &str,
     canonical_heldout_cell_set_sha256: &str,
-    permit: &ConsumedHeldOutPermit,
+    session: &ActiveHeldOutSession,
 ) -> Result<Vec<EvaluatedRow>, AnalysisError> {
     if rows
         .iter()
         .any(|row| row.cell.split != AnalysisSplit::HeldOut)
-        || !permit.authorizes(
+        || !session.authorizes_world(
             preregistration_fixture_sha256,
             frozen_implementation_commit,
             canonical_heldout_cell_set_sha256,
+            session.seed_commitment_sha256(),
         )
     {
         return Err(invalid(

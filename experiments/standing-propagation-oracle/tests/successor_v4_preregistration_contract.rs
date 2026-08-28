@@ -5,7 +5,7 @@ use ratahq_standing_propagation_oracle::{
         V4_AUTHORITY_VERIFICATION_KEY_HEX, V4_CANONICAL_HELDOUT_CELL_SET_SHA256,
         V4_SEED_COMMITMENT_SHA256,
     },
-    successor_world::{ImplementationIdentity, canonical_heldout_cell_set_sha256},
+    successor_world::{ImplementationIdentity, canonical_heldout_cell_set_sha256_v4},
 };
 use sha2::{Digest, Sha256};
 
@@ -42,7 +42,7 @@ fn frozen_v4_fixture_is_strict_bounded_pre_result_and_runner_bound() {
         &ImplementationIdentity::Frozen(FROZEN_V4_IMPLEMENTATION_BASELINE.into())
     );
     assert_eq!(
-        canonical_heldout_cell_set_sha256(
+        canonical_heldout_cell_set_sha256_v4(
             binding.replacement_preregistration_sha256(),
             binding.implementation()
         )

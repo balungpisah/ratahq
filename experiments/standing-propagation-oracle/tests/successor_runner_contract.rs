@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 mod successor_runner;
 
 use ratahq_standing_propagation_oracle::successor_world::{
-    CanonicalMechanismView, CellIdentity, ControlIdentity, EvaluatorControlShell,
+    CanonicalMechanismView, CellIdentity, ControlIdentity, EvaluatorControlShell, EvaluatorRow,
     ImplementationIdentity, MatchIdentity, SplitIdentity, TreatmentFamily, canonical_match_id,
     generate_nonheldout_world,
 };
@@ -110,6 +110,38 @@ fn rehash_execution(execution: &mut CellExecution) {
 fn rehash_report(report: &mut SuccessorReport) {
     report.canonical_report_sha256.clear();
     report.canonical_report_sha256 = sha(report);
+}
+
+fn expected_evaluator_statistic(
+    execution: &CellExecution,
+    evaluators: &[EvaluatorRow],
+) -> rational::Rational {
+    let by_target = evaluators
+        .iter()
+        .map(|row| (row.subject_id.as_str(), row))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let losses = execution
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let evaluator = by_target.get(row.output.target.as_str()).unwrap();
+            evaluator.cohort_label.as_ref()?;
+            let score = row
+                .output
+                .raw_score
+                .clone()
+                .unwrap_or_else(|| rational::Rational::new(1, 2));
+            let truth = if evaluator.proposition_true {
+                rational::Rational::one()
+            } else {
+                rational::Rational::zero()
+            };
+            let error = &score - &truth;
+            Some(&error * &error)
+        })
+        .collect::<Vec<_>>();
+    &rational::Rational::sum(losses.iter())
+        / &rational::Rational::new(i64::try_from(losses.len()).unwrap(), 1)
 }
 
 #[test]
@@ -292,6 +324,16 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
         analyze_successor(&training, &development, &shell, repeat_bundle, &binding()).unwrap();
     assert_eq!(report.method_reports.len(), 9);
     assert_eq!(report.metric_states.len(), 10);
+    assert!(
+        report
+            .metric_states
+            .contains_key(EVALUATOR_CONTROL_METRIC_ID)
+    );
+    assert!(
+        !report
+            .metric_states
+            .contains_key(EVALUATOR_CONTROL_METRIC_ID_V4)
+    );
     assert!(!report.dense_candidate_differential.is_empty());
     assert_eq!(report.dense_candidate_differential.len(), 4);
     assert!(report.dense_candidate_differential.iter().all(|row| {
@@ -325,7 +367,40 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
             .abs()
     );
     assert_eq!(report.pilot1_captured_anchor_gain.to_string(), "1/16");
-    assert_eq!(report.evaluator_control_divergence.to_string(), "0");
+    assert_eq!(
+        report.evaluator_control.statistic_id,
+        EVALUATOR_CONTROL_STATISTIC_ID
+    );
+    assert_eq!(
+        report.evaluator_control_divergence,
+        (&report
+            .evaluator_control
+            .controlled_cohort_labeled_proposition_brier_loss
+            - &report
+                .evaluator_control
+                .ordinary_cohort_labeled_proposition_brier_loss)
+            .abs()
+    );
+    assert_eq!(
+        report.evaluator_control.absolute_statistic_difference,
+        report.evaluator_control_divergence
+    );
+    let independently_recomputed_ordinary =
+        expected_evaluator_statistic(&repeat_bundle.execution, shell.ordinary_rows());
+    let independently_recomputed_controlled =
+        expected_evaluator_statistic(&repeat_bundle.execution, shell.controlled_rows());
+    assert_eq!(
+        report
+            .evaluator_control
+            .ordinary_cohort_labeled_proposition_brier_loss,
+        independently_recomputed_ordinary
+    );
+    assert_eq!(
+        report
+            .evaluator_control
+            .controlled_cohort_labeled_proposition_brier_loss,
+        independently_recomputed_controlled
+    );
     assert_eq!(report.deterministic_repeat_divergence.to_string(), "0");
     assert_eq!(report.disposition, "descriptive-only");
     assert_eq!(
@@ -333,7 +408,9 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
         "rejected-no-propagation-retained"
     );
     assert!(!report.advancement_authorized && !report.production_authorized);
-    report.validate().unwrap();
+    report
+        .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+        .unwrap();
     assert_eq!(
         serde_json::to_vec(&report).unwrap(),
         serde_json::to_vec(&report).unwrap()
@@ -403,18 +480,34 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
     let mut report_mutation = report.clone();
     report_mutation.advancement_authorized = true;
     rehash_report(&mut report_mutation);
-    assert!(report_mutation.validate().is_err());
+    assert!(
+        report_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
     let mut report_hash_mutation = report.clone();
     report_hash_mutation.canonical_report_sha256 = "0".repeat(64);
-    assert!(report_hash_mutation.validate().is_err());
+    assert!(
+        report_hash_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
     let mut report_method_mutation = report.clone();
     report_method_mutation.method_reports.swap(0, 1);
     rehash_report(&mut report_method_mutation);
-    assert!(report_method_mutation.validate().is_err());
+    assert!(
+        report_method_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
     let mut report_census_mutation = report.clone();
     report_census_mutation.exact_cell_artifact_hashes.pop();
     rehash_report(&mut report_census_mutation);
-    assert!(report_census_mutation.validate().is_err());
+    assert!(
+        report_census_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
     let mut report_coordinate_mutation = report.clone();
     report_coordinate_mutation.application_census[1].replicate_index =
         (report_coordinate_mutation.application_census[1].replicate_index + 1) % 4;
@@ -428,14 +521,37 @@ fn training_calibration_and_development_report_are_strict_and_descriptive() {
     report_binding_mutation.application_census[1].replacement_preregistration_sha256 =
         "b".repeat(64);
     rehash_report(&mut report_binding_mutation);
-    assert!(report_binding_mutation.validate().is_err());
+    assert!(
+        report_binding_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
     let mut report_control_mutation = report.clone();
     report_control_mutation.evaluator_control.permutation_sha256 = "a".repeat(64);
     rehash_report(&mut report_control_mutation);
-    assert!(report_control_mutation.validate().is_err());
+    assert!(
+        report_control_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
+    let mut report_statistic_mutation = report.clone();
+    report_statistic_mutation.evaluator_control_divergence = rational::Rational::one();
+    report_statistic_mutation
+        .evaluator_control
+        .absolute_statistic_difference = rational::Rational::one();
+    rehash_report(&mut report_statistic_mutation);
+    assert!(
+        report_statistic_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
     let mut report_dense_mutation = report.clone();
     report_dense_mutation.dense_candidate_differential[0]
         .absolute_mean_raw_orientation_difference = rational::Rational::one();
     rehash_report(&mut report_dense_mutation);
-    assert!(report_dense_mutation.validate().is_err());
+    assert!(
+        report_dense_mutation
+            .validate_against(&training, &development, &shell, repeat_bundle, &binding())
+            .is_err()
+    );
 }

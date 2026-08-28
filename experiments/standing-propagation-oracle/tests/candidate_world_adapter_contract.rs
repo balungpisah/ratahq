@@ -126,6 +126,23 @@ fn semantic_boundary() {
 }
 
 #[test]
+fn public_adapter_refuses_heldout_labeled_artifacts_before_computation() {
+    let mut heldout_labeled = generate_world(&spec(WorldFamily::HonestIndependent)).unwrap();
+    heldout_labeled.spec.split_label = "held-out".into();
+
+    assert!(matches!(
+        world_to_candidate_manifest(&heldout_labeled),
+        Err(OracleError::Refused(message))
+            if message.contains("no held-out run capability")
+    ));
+    assert!(matches!(
+        execute_candidate_world(&heldout_labeled, &heldout_labeled.subjects[0]),
+        Err(OracleError::Refused(message))
+            if message.contains("no held-out run capability")
+    ));
+}
+
+#[test]
 fn deterministic() {
     let world = generate_world(&spec(WorldFamily::LegitimateTeam)).unwrap();
     let first = world_to_candidate_manifest(&world).unwrap();

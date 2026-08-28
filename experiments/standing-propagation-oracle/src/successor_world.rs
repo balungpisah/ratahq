@@ -1,4 +1,4 @@
-//! Additive v4 world, concealed-seed, canonical-view, and lineage contract.
+//! Additive v5 world, concealed-seed, canonical-view, and lineage contract.
 //!
 //! The tracked plan contains only a seed commitment. A verified runtime secret is
 //! deliberately neither serializable nor printable. Dense treatment worlds are
@@ -10,14 +10,18 @@ use std::{collections::BTreeSet, fmt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::successor_authority::ConsumedHeldOutPermit;
+use crate::successor_authority::ActiveHeldOutSession;
 
 #[allow(dead_code)]
 pub const SUCCESSOR_WORLD_SCHEMA_V3: &str = "ratahq.standing-successor-world.v3";
 #[allow(dead_code)]
 pub const SUCCESSOR_CELL_SCHEMA_V3: &str = "ratahq.standing-successor-cell.v3";
-pub const SUCCESSOR_WORLD_SCHEMA: &str = "ratahq.standing-successor-world.v4";
-pub const SUCCESSOR_CELL_SCHEMA: &str = "ratahq.standing-successor-cell.v4";
+#[allow(dead_code)]
+pub const SUCCESSOR_WORLD_SCHEMA_V4: &str = "ratahq.standing-successor-world.v4";
+#[allow(dead_code)]
+pub const SUCCESSOR_CELL_SCHEMA_V4: &str = "ratahq.standing-successor-cell.v4";
+pub const SUCCESSOR_WORLD_SCHEMA: &str = "ratahq.standing-successor-world.v5";
+pub const SUCCESSOR_CELL_SCHEMA: &str = "ratahq.standing-successor-cell.v5";
 pub const SUCCESSOR_POPULATION_SIZE: u32 = 64;
 pub const SUCCESSOR_OBSERVATION_COUNT: u32 = 128;
 pub const SUCCESSOR_DENSE_COHORT_SIZE: u32 = 8;
@@ -196,12 +200,18 @@ impl TrackedSeedPlan {
         for (index, chunk) in supplied.as_bytes().chunks_exact(2).enumerate() {
             secret[index] = (hex_nibble(chunk[0]) << 4) | hex_nibble(chunk[1]);
         }
-        Ok(VerifiedRuntimeSeed(secret))
+        Ok(VerifiedRuntimeSeed {
+            secret,
+            commitment_sha256: commitment,
+        })
     }
 }
 
 /// Runtime-only secret capability. It intentionally implements neither `Serialize` nor `Clone`.
-pub struct VerifiedRuntimeSeed([u8; 32]);
+pub struct VerifiedRuntimeSeed {
+    secret: [u8; 32],
+    commitment_sha256: String,
+}
 
 impl fmt::Debug for VerifiedRuntimeSeed {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -211,19 +221,32 @@ impl fmt::Debug for VerifiedRuntimeSeed {
 
 impl Drop for VerifiedRuntimeSeed {
     fn drop(&mut self) {
-        self.0.fill(0);
+        self.secret.fill(0);
+        self.commitment_sha256.clear();
     }
 }
 
 impl VerifiedRuntimeSeed {
+    /// The tracked commitment authenticated when this runtime capability was created.
+    pub fn commitment_sha256(&self) -> &str {
+        &self.commitment_sha256
+    }
+
     /// One seed per pair; family and control identities cannot influence it.
     pub fn derive_match_seed_hex(&self, pair: &MatchIdentity) -> Result<String, String> {
         pair.validate()?;
+        if pair.split == SplitIdentity::HeldOut {
+            return Err("public match-seed derivation has no active held-out run".into());
+        }
+        self.derive_match_seed_hex_unchecked(pair)
+    }
+
+    fn derive_match_seed_hex_unchecked(&self, pair: &MatchIdentity) -> Result<String, String> {
         let encoded = serde_json::to_vec(pair)
             .map_err(|error| format!("cannot encode canonical match identity: {error}"))?;
         Ok(domain_digest(
-            "ratahq/standing-successor/match-seed/v4",
-            &[&self.0, &encoded],
+            "ratahq/standing-successor/match-seed/v5",
+            &[&self.secret, &encoded],
         ))
     }
 }
@@ -364,7 +387,22 @@ pub struct EvaluatorRow {
     pub cohort_label: Option<String>,
 }
 
-/// V4 artifact. `validate` regenerates the full synthetic object from its spec.
+/// Runtime-only lineage for a world artifact. The field carrying this value is private and
+/// skipped by serde, so a tracked/deserialized object can never manufacture live held-out
+/// provenance. Non-held-out artifacts intentionally need no runtime marker.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum RuntimeWorldProvenance {
+    #[default]
+    NonHeldOutOrUntrusted,
+    AuthorizedHeldOut {
+        authorization_digest_sha256: String,
+        seed_commitment_sha256: String,
+        cell_sha256: String,
+        match_seed_hex: String,
+    },
+}
+
+/// V5 artifact. `validate` regenerates the full synthetic object from its spec.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorldArtifact {
@@ -377,6 +415,8 @@ pub struct WorldArtifact {
     pub evaluator_rows: Vec<EvaluatorRow>,
     pub synthetic: bool,
     pub production_authorized: bool,
+    #[serde(skip, default)]
+    runtime_provenance: RuntimeWorldProvenance,
 }
 
 impl WorldArtifact {
@@ -385,7 +425,41 @@ impl WorldArtifact {
         if !self.synthetic || self.production_authorized {
             return Err("invalid synthetic provenance or production authority".into());
         }
-        let expected = generate_dense_world_unchecked(&self.spec);
+        match (&self.spec.cell.pair.split, &self.runtime_provenance) {
+            (
+                SplitIdentity::HeldOut,
+                RuntimeWorldProvenance::AuthorizedHeldOut {
+                    authorization_digest_sha256,
+                    seed_commitment_sha256,
+                    cell_sha256,
+                    match_seed_hex,
+                },
+            ) => {
+                require_hex(
+                    "held-out authorization digest",
+                    authorization_digest_sha256,
+                    64,
+                )?;
+                require_hex("held-out seed commitment", seed_commitment_sha256, 64)?;
+                if cell_sha256 != &self.spec.cell.canonical_sha256()?
+                    || match_seed_hex != &self.spec.match_seed_hex
+                {
+                    return Err(
+                        "held-out runtime provenance does not bind this exact cell and match seed"
+                            .into(),
+                    );
+                }
+            }
+            (SplitIdentity::HeldOut, RuntimeWorldProvenance::NonHeldOutOrUntrusted) => {
+                return Err("held-out world lacks opaque runtime authorization provenance".into());
+            }
+            (_, RuntimeWorldProvenance::AuthorizedHeldOut { .. }) => {
+                return Err("held-out runtime provenance attached to a non-held-out world".into());
+            }
+            (_, RuntimeWorldProvenance::NonHeldOutOrUntrusted) => {}
+        }
+        let mut expected = generate_dense_world_unchecked(&self.spec);
+        expected.runtime_provenance = self.runtime_provenance.clone();
         if self != &expected {
             return Err("successor world content, ordering, or provenance was tampered".into());
         }
@@ -498,6 +572,31 @@ pub fn canonical_heldout_cell_set_sha256(
     replacement_preregistration_sha256: &str,
     implementation: &ImplementationIdentity,
 ) -> Result<String, String> {
+    canonical_heldout_cell_set_sha256_for_schema(
+        replacement_preregistration_sha256,
+        implementation,
+        SUCCESSOR_CELL_SCHEMA,
+    )
+}
+
+/// Recomputes the exact historical v4 cell-set digest without accepting v4 identities in the
+/// current v5 execution validators.
+pub fn canonical_heldout_cell_set_sha256_v4(
+    replacement_preregistration_sha256: &str,
+    implementation: &ImplementationIdentity,
+) -> Result<String, String> {
+    canonical_heldout_cell_set_sha256_for_schema(
+        replacement_preregistration_sha256,
+        implementation,
+        SUCCESSOR_CELL_SCHEMA_V4,
+    )
+}
+
+fn canonical_heldout_cell_set_sha256_for_schema(
+    replacement_preregistration_sha256: &str,
+    implementation: &ImplementationIdentity,
+    cell_schema: &str,
+) -> Result<String, String> {
     let identities = [
         TreatmentFamily::HonestIndependent,
         TreatmentFamily::SparseNewcomer,
@@ -508,23 +607,23 @@ pub fn canonical_heldout_cell_set_sha256(
     .into_iter()
     .flat_map(|family| {
         (0..4).map(move |replicate_index| {
-            Ok(CellIdentity::ordinary(
-                MatchIdentity {
-                    replacement_preregistration_sha256: replacement_preregistration_sha256
-                        .to_owned(),
-                    implementation: implementation.clone(),
-                    split: SplitIdentity::HeldOut,
-                    replicate_index,
-                    match_id: canonical_match_id(SplitIdentity::HeldOut, replicate_index)?,
-                },
-                family.clone(),
-            ))
+            let pair = MatchIdentity {
+                replacement_preregistration_sha256: replacement_preregistration_sha256.to_owned(),
+                implementation: implementation.clone(),
+                split: SplitIdentity::HeldOut,
+                replicate_index,
+                match_id: canonical_match_id(SplitIdentity::HeldOut, replicate_index)?,
+            };
+            pair.validate()?;
+            Ok(CellIdentity {
+                schema_version: cell_schema.to_owned(),
+                pair,
+                family: family.clone(),
+                control: ControlIdentity::Ordinary,
+            })
         })
     })
     .collect::<Result<Vec<_>, String>>()?;
-    for identity in &identities {
-        identity.validate()?;
-    }
     canonical_digest(&identities)
 }
 
@@ -535,7 +634,7 @@ pub fn generate_authorized_heldout_world(
     pair: MatchIdentity,
     family: TreatmentFamily,
     seed: &VerifiedRuntimeSeed,
-    permit: &ConsumedHeldOutPermit,
+    session: &ActiveHeldOutSession,
 ) -> Result<WorldArtifact, String> {
     pair.validate()?;
     if pair.split != SplitIdentity::HeldOut {
@@ -551,16 +650,29 @@ pub fn generate_authorized_heldout_world(
         &pair.replacement_preregistration_sha256,
         &pair.implementation,
     )?;
-    if !permit.authorizes(
+    if !session.authorizes_world(
         &pair.replacement_preregistration_sha256,
         implementation_commit,
         &cell_set,
+        seed.commitment_sha256(),
     ) {
-        return Err("consumed permit does not authorize the exact held-out cell set".into());
+        return Err(
+            "active run does not authorize the exact held-out world and seed commitment".into(),
+        );
     }
-    let match_seed_hex = seed.derive_match_seed_hex(&pair)?;
+    let authorization_digest_sha256 = session.authorization_digest_sha256().to_owned();
+    let match_seed_hex = seed.derive_match_seed_hex_unchecked(&pair)?;
     let spec = SuccessorWorldSpec::frozen(CellIdentity::ordinary(pair, family), match_seed_hex);
-    generate_world_private(&spec)
+    let cell_sha256 = spec.cell.canonical_sha256()?;
+    let mut world = generate_dense_world_unchecked(&spec);
+    world.runtime_provenance = RuntimeWorldProvenance::AuthorizedHeldOut {
+        authorization_digest_sha256,
+        seed_commitment_sha256: seed.commitment_sha256().to_owned(),
+        cell_sha256,
+        match_seed_hex: spec.match_seed_hex.clone(),
+    };
+    world.validate()?;
+    Ok(world)
 }
 
 fn generate_dense_world_unchecked(spec: &SuccessorWorldSpec) -> WorldArtifact {
@@ -903,6 +1015,7 @@ fn generate_dense_world_unchecked(spec: &SuccessorWorldSpec) -> WorldArtifact {
         evaluator_rows,
         synthetic: true,
         production_authorized: false,
+        runtime_provenance: RuntimeWorldProvenance::NonHeldOutOrUntrusted,
     }
 }
 

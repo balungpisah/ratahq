@@ -3,10 +3,13 @@
 use std::{
     error::Error,
     fmt,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
     path::Path,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -109,14 +112,17 @@ pub fn load_bounded_json<T: DeserializeOwned>(
         });
     }
 
-    let file = File::open(path).map_err(BoundedArtifactError::Io)?;
-    if !file
-        .metadata()
-        .map_err(BoundedArtifactError::Io)?
-        .file_type()
-        .is_file()
-    {
+    let file = open_readonly_no_follow(path).map_err(BoundedArtifactError::Io)?;
+    let opened_metadata = file.metadata().map_err(BoundedArtifactError::Io)?;
+    if !opened_metadata.file_type().is_file() {
         return Err(BoundedArtifactError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    if path_metadata.dev() != opened_metadata.dev() || path_metadata.ino() != opened_metadata.ino()
+    {
+        return Err(BoundedArtifactError::Io(io::Error::other(
+            "artifact pathname changed while opening",
+        )));
     }
     let read_limit = u64::try_from(class.byte_cap())
         .expect("frozen artifact caps fit u64")
@@ -126,4 +132,16 @@ pub fn load_bounded_json<T: DeserializeOwned>(
         .read_to_end(&mut bytes)
         .map_err(BoundedArtifactError::Io)?;
     parse_bounded_json(&bytes, class)
+}
+
+fn open_readonly_no_follow(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // O_NOFOLLOW values from the target OS ABI. create/open is still followed by a descriptor
+    // identity comparison, which catches regular-file substitution between metadata and open.
+    #[cfg(target_os = "linux")]
+    options.custom_flags(0x20_000);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    options.custom_flags(0x100);
+    options.open(path)
 }
