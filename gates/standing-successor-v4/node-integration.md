@@ -12,8 +12,8 @@
 - [x] I4: Exact pre-reveal commit/digests and secret/key custody boundaries are recorded; no v4 result, held-out world, consumed nonce or authorization artifact exists.
   EVIDENCE: freeze commit is `6b58b7c…`; fixture canonical JSON SHA-256 is `26e78ec0301a88091e6823dc7118410c5fd13521b44e07b52869ffe2291c4ad6`. The unchanged seed remains only at its external restricted path and was not opened. The external Ed25519 private key is a 119-byte mode-0600 file; only public key `d259…c166` is tracked. No ledger, v4 authorization, result or held-out artifact exists.
 
-- [ ] I5: Focused, mutation, Rust, OKF and historical regressions pass from the exact review target.
-  EVIDENCE: pending
+- [x] I5: Focused, mutation, Rust, OKF and historical regressions pass from the exact review target.
+  EVIDENCE: the target tree passes `scripts/test_standing_propagation_oracle.sh` (fmt, locked all-target Clippy `-D warnings`, all current/historical Rust contracts, deterministic v1 artifacts and diff hygiene), the 21-mutation v3 verifier, 11 v4 preregistration mutations, nine authority tests, full 40-cell world-to-report recomputation, OKF/index validation, OKF mutations, rebase coverage and rebase mutations.
 
 - [ ] I6: Fresh isolated review of the exact v4 target either authorizes one descriptive run through the consumed-capability path or preserves refusal.
   EVIDENCE: pending
