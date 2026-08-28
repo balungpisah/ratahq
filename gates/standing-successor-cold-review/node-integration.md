@@ -9,11 +9,11 @@
 - [x] I3: Every finding has an explicit accepted, repaired, bounded or rejected-with-proof disposition; Blockers and Majors cannot remain unresolved if execution is permitted.
   EVIDENCE: The reconciliation contains one ordered row per finding. All 12 Blocker/Major findings are accepted-open, the Minor is accepted for successor repair, all Notes are retained, and execution is explicitly refused.
 
-- [ ] I4: A verifier binds the report bytes, target commit, verdict, counts and ordered finding identities.
-  EVIDENCE: pending
+- [x] I4: A verifier binds the report bytes, target commit, verdict, counts and ordered finding identities.
+  EVIDENCE: `check_standing_successor_review.py` verifies exact Git ancestry, report/reconciliation bytes at their commits, SHA/line count, verdict, counts, ordered IDs, unresolved lists, authorization flags and no result artifact. Ten destructive mutations are rejected; evidence commit is `c0b9e42f2040140d060946e690530376e0453292`.
 
-- [ ] I5: Focused and historical regressions pass after reconciliation, with no successor result artifact and no preregistered held-out execution.
-  EVIDENCE: pending
+- [x] I5: Focused and historical regressions pass after reconciliation, with no successor result artifact and no preregistered held-out execution.
+  EVIDENCE: Focused aggregate returns `ALL_STANDING_SUCCESSOR_COLD_REVIEW_GATES_OK`; the complete historical chain returns `ALL_STANDING_PROPAGATION_GATES_OK`. Both verify no pilot-v2 report artifact and never invoke a successor runner, which does not exist.
 
 - [ ] I6: The exact review evidence and final execution authority are committed from a clean tree.
   EVIDENCE: pending
