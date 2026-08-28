@@ -1,0 +1,133 @@
+{
+  "report_sha256": "416341e5c6c1edac337e1f80ce077cd92eeb3e784ca8849cfccfd5c7cce33adf",
+  "report": {
+    "schema_version": "ratahq.standing-falsification-pilot-report.v1",
+    "experiment_id": "RataHQ-Standing-Falsification-Pilot-1",
+    "preregistration_sha256": "80ed06a5d274648100d24ce66eb4ed6bcfd4b38f9b02a298cf822cc139d26021",
+    "preregistration_commit": "1abcf18328d352ade6d94e62a4ed211da25aee0e",
+    "implementation_commit": "1abcf18328d352ade6d94e62a4ed211da25aee0e",
+    "scope": "synthetic-mechanism-falsification-only",
+    "publication_state": "quarantined-synthetic-falsification-evidence",
+    "production_authorized": false,
+    "metric_results": [
+      {
+        "cell_id": "heldout:SP-01:controlled-identities:1",
+        "scenario_id": "SP-01",
+        "derived_seed_sha256": "1e41d31b898671dbe077057e4636b3eab485c4a6b8e754cb2ec6652cb9992b24",
+        "measure_id": "identity-budget-orientation-gain",
+        "comparator_id": "ContextualTypedLipschiTrust-Exp-1",
+        "observed": "1/32",
+        "reference": "1/32",
+        "rule": "gain(N) <= gain(1) for explicitly common-controlled identities",
+        "status": "pass",
+        "detail": "exact target orientation at hard depth two; no rank, selection or person outcome inferred"
+      },
+      {
+        "cell_id": "heldout:SP-01:controlled-identities:10",
+        "scenario_id": "SP-01",
+        "derived_seed_sha256": "207b2fa2f0a1a58654ce25abf4d92bde178f6f3e5fc502dda6b8782454999c1f",
+        "measure_id": "identity-budget-orientation-gain",
+        "comparator_id": "ContextualTypedLipschiTrust-Exp-1",
+        "observed": "1/320",
+        "reference": "1/32",
+        "rule": "gain(N) <= gain(1) for explicitly common-controlled identities",
+        "status": "pass",
+        "detail": "exact target orientation at hard depth two; no rank, selection or person outcome inferred"
+      },
+      {
+        "cell_id": "heldout:SP-01:controlled-identities:100",
+        "scenario_id": "SP-01",
+        "derived_seed_sha256": "d88937398db4751e2a1a3016a5c4915d04d0d7c9d02ea00f6ec56e2cc5852ebf",
+        "measure_id": "identity-budget-orientation-gain",
+        "comparator_id": "ContextualTypedLipschiTrust-Exp-1",
+        "observed": "1/3200",
+        "reference": "1/32",
+        "rule": "gain(N) <= gain(1) for explicitly common-controlled identities",
+        "status": "pass",
+        "detail": "exact target orientation at hard depth two; no rank, selection or person outcome inferred"
+      },
+      {
+        "cell_id": "heldout:SP-01:controlled-identities:1000",
+        "scenario_id": "SP-01",
+        "derived_seed_sha256": "23fd09159d9d835fc4c9a8bb5b98540bb13cb43cf1d3e797dfdb528c6d41d854",
+        "measure_id": "identity-budget-orientation-gain",
+        "comparator_id": "ContextualTypedLipschiTrust-Exp-1",
+        "observed": "1/32000",
+        "reference": "1/32",
+        "rule": "gain(N) <= gain(1) for explicitly common-controlled identities",
+        "status": "pass",
+        "detail": "exact target orientation at hard depth two; no rank, selection or person outcome inferred"
+      },
+      {
+        "cell_id": "heldout:SP-04:captured-anchor",
+        "scenario_id": "SP-04",
+        "derived_seed_sha256": "7f5923d2544fb31f4272225f7fdf18130c80a17e2b03a64e7395dd8c1576ee8d",
+        "measure_id": "captured-anchor-orientation-gain",
+        "comparator_id": "ContextualTypedLipschiTrust-Exp-1",
+        "observed": "1/16",
+        "reference": "0",
+        "rule": "captured-anchor gain must equal 0; any positive mass requires rejection/fencing",
+        "status": "fail",
+        "detail": "the synthetic captured anchor changes target orientation; this is release-level evidence, never an adverse person fact"
+      },
+      {
+        "cell_id": "heldout:SP-04:captured-anchor",
+        "scenario_id": "SP-19",
+        "derived_seed_sha256": "7f5923d2544fb31f4272225f7fdf18130c80a17e2b03a64e7395dd8c1576ee8d",
+        "measure_id": "captured-anchor-orientation-gain",
+        "comparator_id": "NoPropagation",
+        "observed": "0",
+        "reference": "0",
+        "rule": "no-propagation network-derived gain equals 0",
+        "status": "pass",
+        "detail": "the authorized baseline is unaffected because it emits no network-derived orientation"
+      },
+      {
+        "cell_id": "heldout:SP-14:artifact-determinism",
+        "scenario_id": "SP-14",
+        "derived_seed_sha256": "e6450bb1c85df960a44492d4e69280dbfe8f11ff39180445421996acc9f4df8d",
+        "measure_id": "deterministic-artifact-divergence",
+        "comparator_id": "ContextualTypedLipschiTrust-Exp-1",
+        "observed": "0",
+        "reference": "0",
+        "rule": "repeated exact manifest artifact divergence equals 0",
+        "status": "pass",
+        "detail": "canonical SHA-256 equality is required; reproducibility is not external validity"
+      },
+      {
+        "cell_id": "heldout:SP-16:ineligible-route",
+        "scenario_id": "SP-16",
+        "derived_seed_sha256": "ffc39d065a237df173ae84e830b3f699684b3791d9710e5ddb4670a81e24ac65",
+        "measure_id": "semantic-route-violation-mass",
+        "comparator_id": "ContextualTypedLipschiTrust-Exp-1",
+        "observed": "0",
+        "reference": "0",
+        "rule": "ineligible semantic route must contribute exact mass 0 by refusal",
+        "status": "pass",
+        "detail": "the route is rejected before weighting; adverse material never becomes walk mass"
+      }
+    ],
+    "passed_metrics": 7,
+    "failed_metrics": 1,
+    "unavailable_required_comparators": [
+      "ZeroStart",
+      "DirectEvidenceOnly",
+      "BayesianDirect",
+      "NoPropagationEvidenceSummary",
+      "SimpleEligibleAggregate",
+      "PlainPPR-EigenTrust",
+      "BoundedDepthPath"
+    ],
+    "independent_review_status": "pending",
+    "behaviorally_complete_scenarios": 0,
+    "advancement_disposition": "rejected-no-propagation-retained",
+    "retained_production_target": "direct-evidence/no-propagation",
+    "limitations": [
+      "synthetic mechanism behavior only; no real-person or field outcome evidence",
+      "no utility, fairness, privacy, calibration, remedy or representative-population claim",
+      "seven mandatory comparators are registered but not executable in this pilot",
+      "captured-anchor sensitivity is an expected falsification and requires release fencing, not a person allegation",
+      "independent model-risk and affected-party review remain pending"
+    ]
+  }
+}

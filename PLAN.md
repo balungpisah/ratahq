@@ -478,3 +478,27 @@ Depth: tree 12   Mode: isolated offline prototype
 - 2026-08-28: The isolated Rust oracle implements arbitrary-precision rational transforms, explicit control budgets, semantic no-splice, path authority, exact clipped restart, sinks, atomic traces and ledger conservation. The structural harness accounts for SP-01–SP-22, exercises seven, and reports zero behaviorally complete. The focused aggregate passes; historical replay and the final exact commit remain.
 - 2026-08-28: The complete historical standing-propagation aggregate passes unchanged after the new crate and OKF evidence card. G81–G84 and 21/22 leaf/integration gates are closed; only exact baseline commit binding and clean-tree verification I5/G85 remain.
 - 2026-08-28: Exact offline-oracle baseline `19638fec2829dcebe953a363af4ddd39a899582c` binds the crate, lockfile, fixtures, pinned digests, 16 tests, three gate leaves, integration ledger and OKF evidence. Post-commit verification closes I5/G85; behavioral completeness remains 0/22 and production propagation remains unauthorized.
+
+## Standing falsification pilot 1
+
+Depth: tree 13   Mode: frozen synthetic mechanism falsification
+
+### Decision packet
+
+- **Question:** does the exact experimental pair survive its first frozen invariant-level synthetic cells without changing the rules after results?
+- **Success:** immutable preregistration before held-out execution; exact matched candidate/no-propagation measurements; complete pass/fail/missing accounting; automatic rejection on any hard failure or evidence gap; reproducible preserved report.
+- **Non-goals:** no claim of complete scenario execution, behavioral completeness, real-world utility, calibration, fairness, privacy, representative outcomes, remedy, Sybil resistance, independent approval, shadow eligibility or production readiness.
+- **Safe state:** the frozen pair is rejected on any fail/unknown/missing/tie; no propagation wins ties and remains the production target.
+
+### Tree
+
+- 13 Run standing falsification pilot 1 ................................. G86–G90
+  - 13.1 Freeze the complete pilot preregistration ..................... `gates/standing-falsification-pilot/leaf-preregistration.md` P1–P5
+  - 13.2 Execute and preserve held-out mechanism cells ................. `gates/standing-falsification-pilot/leaf-execution.md` E1–E6
+  - 13.3 Bind evidence, OKF, historical checks and exact commits ....... `gates/standing-falsification-pilot/node-evidence.md` I1–I5
+
+### Status log
+
+- 2026-08-28: Stage 13 opened from clean offline-oracle closure `f3a2af3beb8d2cca06335d068c47f855a90917b4`. Production propagation remains outside scope.
+- 2026-08-28: Preregistration and implementation froze before held-out execution at exact commit `1abcf18328d352ade6d94e62a4ed211da25aee0e`; canonical preregistration SHA-256 is `80ed06a5d274648100d24ce66eb4ed6bcfd4b38f9b02a298cf822cc139d26021`.
+- 2026-08-28: The preserved pilot records seven invariant passes and one captured-anchor failure at exact gain `1/16`; no propagation remains `0`. Seven mandatory comparators and independent review remain missing, behaviorally complete scenarios remain zero and advancement disposition is `rejected-no-propagation-retained`. Focused and complete historical aggregates pass; exact evidence commit binding remains.

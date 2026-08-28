@@ -444,9 +444,36 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G84: Formatting, warning-free lint, tests, repeated CLI/simulator runs, pinned digests, quarantine assertions and production-surface scans pass together.
   CHECK: bash scripts/test_standing_propagation_oracle.sh
   EXPECT: /ALL_STANDING_PROPAGATION_ORACLE_GATES_OK/
-  EVIDENCE: The aggregate passes formatting, Clippy `-D warnings`, 16 tests, byte-repeatability, exact fixture/report hashes, 22-scenario accounting, no-production assertions and diff hygiene.
+  EVIDENCE: The aggregate passes formatting, Clippy `-D warnings`, 20 current tests, byte-repeatability, exact fixture/report hashes, 22-scenario accounting, no-production assertions and diff hygiene.
 
 - [x] G85: The complete historical conceptual aggregate passes unchanged and the exact offline-oracle baseline is committed from a clean tree.
   CHECK: bash scripts/test_standing_propagation_decision.sh && git status --porcelain=v1
   EXPECT: /ALL_STANDING_PROPAGATION_GATES_OK/ and an empty status
   EVIDENCE: The complete historical aggregate ends `ALL_STANDING_PROPAGATION_GATES_OK`; exact baseline commit `19638fec2829dcebe953a363af4ddd39a899582c` records the isolated oracle after the focused aggregate passed. The five integration gates and all G81–G85 are closed without claiming behavioral or production validation.
+
+## Standing falsification pilot 1
+
+- [x] G86: A complete canonical preregistration is frozen in Git before held-out execution.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-falsification-pilot/leaf-preregistration.md
+  EXPECT: /ALL MET (5 met)/
+  EVIDENCE: Five gates bind exact commit `1abcf18328d352ade6d94e62a4ed211da25aee0e`, 22 scenarios, nine comparators, four measures, fixed seeds and strict no-propagation missing/tie/change rules.
+
+- [x] G87: The held-out synthetic mechanism cells execute deterministically against the frozen pair and retain every exact result.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-falsification-pilot/leaf-execution.md
+  EXPECT: /ALL MET (6 met)/
+  EVIDENCE: Six execution gates cover repeatability, four identity budgets, captured-anchor candidate/baseline effects, semantic refusal, determinism and quarantine.
+
+- [x] G88: The candidate's captured-anchor failure and missing-comparator/review gaps force no-propagation retention.
+  CHECK: bash scripts/test_standing_falsification_pilot.sh
+  EXPECT: /ALL_STANDING_FALSIFICATION_PILOT_GATES_OK/
+  EVIDENCE: Canonical report SHA-256 `416341e5c6c1edac337e1f80ce077cd92eeb3e784ca8849cfccfd5c7cce33adf` records seven passes, one `1/16 > 0` failure, seven unavailable comparators, pending review, zero behaviorally complete scenarios and disposition `rejected-no-propagation-retained`.
+
+- [x] G89: The evidence is incorporated into OKF without claiming field utility, fairness, privacy, calibration, remedy, attack resistance or production readiness.
+  CHECK: python3 scripts/okf_lint.py knowledge --check-index-coverage
+  EXPECT: /OKF 0.2 VALID/ and /INDEX COVERAGE: complete/
+  EVIDENCE: The pilot card, offline-oracle consumer, index and log preserve the narrow synthetic evidence boundary and name the next missing experiment inputs.
+
+- [ ] G90: Focused and historical aggregates pass, then the exact pilot report and evidence closure are committed from a clean tree.
+  CHECK: bash scripts/test_standing_falsification_pilot.sh && bash scripts/test_standing_propagation_decision.sh
+  EXPECT: /ALL_STANDING_FALSIFICATION_PILOT_GATES_OK/ and /ALL_STANDING_PROPAGATION_GATES_OK/
+  EVIDENCE: Both aggregates pass; exact report commit and clean-tree closure remain.

@@ -48,6 +48,8 @@ Eligibility selection, ontology authority, identity resolution, group discovery,
 
 The next executable stage is not production integration. It is a prospective experiment manifest that supplies lawful synthetic generator ranges, matched control worlds, independent outcome construction, frozen thresholds, held-out seeds, complete harm units, privacy/fairness/calibration measures and an independent reviewer. Until that exists and its required cells run, `behaviorally_complete_count` must remain zero and no-propagation remains the winner.
 
+The first bounded successor is now preserved in [standing falsification pilot 1](standing-falsification-pilot-1.md). It freezes before results, executes four invariant measure families and rejects advancement after exact captured-anchor gain `1/16`, seven unavailable mandatory comparators and pending review. It does not satisfy the broader experimental requirements in this section.
+
 ## Verification
 
 `scripts/test_standing_propagation_oracle.sh` runs formatting, warning-free Clippy, unit/contract tests, repeated CLI execution, pinned artifact digests, 22-scenario accounting, quarantine assertions, a production-dependency/surface scan and repository diff hygiene. Success ends with `ALL_STANDING_PROPAGATION_ORACLE_GATES_OK`.
