@@ -1,16 +1,16 @@
 # Standing successor v6 publication and audit gates
 
-- [x] P1: Local staging/publication uses descriptor-relative no-follow operations on every supported platform with one unambiguous recoverable commit point.
-  EVIDENCE: safe `rustix` `OwnedFd` traversal opens every directory component with `openat(DIRECTORY|NOFOLLOW)`, creates/fsyncs a descriptor-relative 0600 stage, atomically no-clobber links, reopens/verifies exact final bytes, fsyncs the directory and removes the stage. The identical 3/3 publication contract passes on native macOS and disposable Linux/arm64 `rust:1.97.1-slim-bookworm`; symlinked directory/final, conflicting bytes and expiry refuse on both supported platform families.
+- [ ] P1: Local staging/publication uses descriptor-relative no-follow operations on every supported platform with one unambiguous recoverable commit point.
+  EVIDENCE: traversal and macOS/Linux tests are real, but V6R-MAJ-01/MIN-01 show cleanup can report failure after durable link and a stage replacement can poison the final name; the Linux run also lacks a tracked digest-pinned recipe.
 
-- [x] P2: Wall-clock and monotonic lease validity are rechecked immediately before publication; custodian commit is idempotently recoverable after ambiguous transport failure.
-  EVIDENCE: `cargo test --lib successor_v6_publication -- --nocapture` passes 3/3. `VerifiedClaim::ensure_live` is adjacent to `linkat` and is checked again by terminal verification; expiry creates no final file. An injected commit-after-success/ambiguous-response is recovered through the external client's same-campaign/same-payload recovery call and the returned signed checkpoint transition is verified.
+- [ ] P2: Wall-clock and monotonic lease validity are rechecked immediately before publication; custodian commit is idempotently recoverable after ambiguous transport failure.
+  EVIDENCE: V6R-MAJ-02/03 show one pre-staging wall timestamp is reused after I/O/network work and only one recovery attempt exists; a second ambiguity drops the recovery capability.
 
-- [x] P3: The final envelope embeds approval, claim and commit receipts, review identity, complete lineage and an independently authenticated digest.
-  EVIDENCE: `successor_v6_audit.rs` embeds approval/claim/commit receipts plus genesis/claim/commit witnessed checkpoints, exact review/campaign lineage, the frozen interpretation bytes, a canonical envelope digest, and a noncircular committed-payload digest authenticated by the commit receipt; `verify_custody` reconstructs only historical read-only authority.
+- [ ] P3: The final envelope embeds approval, claim and commit receipts, review identity, complete lineage and an independently authenticated digest.
+  EVIDENCE: fields exist, but V6R-BLK-03 proves no producer can commit the nested payload digest and then construct/publish the proof-bearing final bytes under the current one-byte-string publication API.
 
 - [ ] P4: A bounded read-only offline verifier can deserialize and exactly recompute the saved artifact without seed derivation or any execution capability.
   EVIDENCE: implementation now rehydrates committed provenance and shares the fully replayed report core without accepting or deriving a seed; positive complete-envelope conformance remains pending because no held-out coordinate or external custody receipt is authorized.
 
-- [x] P5: No public unbounded v6 deserialization surface exists; cap+1 strings/collections refuse during decoding before material allocation.
-  EVIDENCE: public audit/custody wrappers have no `Deserialize`; total bytes, depth, per-string, per-scalar, per-container and structural-token caps run before serde. Audit 3/3, custody 6/6 and interpretation 5/5 focused tests plus `cargo clippy --all-targets -- -D warnings` pass.
+- [ ] P5: No public unbounded v6 deserialization surface exists; cap+1 strings/collections refuse during decoding before material allocation.
+  EVIDENCE: total bounds/private wrappers hold, but V6R-MAJ-05 shows exact 64 KiB receipt/checkpoint and 20-cell census caps are checked after serde allocation under looser lexical limits.

@@ -610,10 +610,10 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 
 ## Standing successor v6 independent custody and durable audit
 
-- [x] G115: Exact approving review evidence and campaign-global single-use are enforced by independently verifiable custody rather than operator-owned local state.
+- [ ] G115: Exact approving review evidence and campaign-global single-use are enforced by independently verifiable custody rather than operator-owned local state.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-approval-custody.md
   EXPECT: /ALL MET/
-  EVIDENCE: the approval/custody leaf is 4/4 with a verification-only production surface and six passing conformance contracts; no signing, filesystem ledger or production custodian fallback exists in repository code.
+  EVIDENCE: exact target `5a00ba1…` is refused: trust roots remain caller-selected, claim artifacts are replayable capabilities, and v6 custody is not wired before seed access.
 
 - [ ] G116: Descriptor-relative publication has a precise expiry-sensitive commit point and the saved result is self-contained, bounded and independently recomputable.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-publication-audit.md
