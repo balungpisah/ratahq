@@ -11,7 +11,7 @@ tags:
 status: draft
 normative_stability: proposed
 mechanism_maturity: candidate
-evidence_level: tested
+evidence_level: reasoned
 ---
 
 # Standing successor replacement pre-reveal freeze

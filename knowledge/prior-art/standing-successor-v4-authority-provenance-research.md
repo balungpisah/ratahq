@@ -11,7 +11,7 @@ tags:
 status: draft
 normative_stability: proposed
 mechanism_maturity: candidate
-evidence_level: researched
+evidence_level: prior_art_supported
 ---
 
 # Standing successor v4 authority and provenance research
