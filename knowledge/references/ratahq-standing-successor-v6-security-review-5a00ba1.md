@@ -1,0 +1,13 @@
+# Standing successor v6 security review — 5a00ba1
+
+**Verdict: REFUSE. Counts: 4 Blockers, 2 Majors, 0 Minors, 1 Note.**
+
+1. **Blocker — v6 custody is not on the seed-access path.** The sole public held-out executor still invokes the rejected v5 runner and local ledger (`replacement_preregistration_v5.rs:401-418`, `successor_v5_run.rs:169-220`). No `VerifiedClaim` mediates protected seed access. Repair: one additive frozen v6 owner must consume externally rooted authority before any seed operation, and v5 must be unavailable for v6 authorization.
+2. **Blocker — trust roots are caller-selected.** Public lineage/policy constructors accept arbitrary approver, custodian and witness identities (`successor_v6_custody.rs:88-115,275-360`), and publication accepts any client implementation (`successor_v6_publication.rs:71-85`). Repair: freeze exact externally administered identities and bind construction/client authentication to that fixture.
+3. **Blocker — campaign singleton is a replayable bearer receipt.** A process can bootstrap the static genesis and recreate `VerifiedClaim` repeatedly from the same claim receipt/checkpoint (`successor_v6_custody.rs:678-710,815-861`). Repair: couple singleton custody atomically to one-time seed release/execution and require current external status, not replayable artifacts.
+4. **Blocker — no authoritative audit envelope can be constructed.** Publication commits the hash of all supplied bytes, while audit embeds the commit proof and expects that proof to bind only the nested payload digest (`successor_v6_publication.rs:155-205`, `successor_v6_audit.rs:50-77,148-160,303-320`). Repair: typed noncircular committed core, detached terminal proof, bounded finalizer, and one explicitly versioned digest contract.
+5. **Major — cleanup errors after durable local link are reported as transaction failure.** Stage unlink/second directory-sync failure prevents external commit after the final link exists (`successor_v6_publication.rs:161-183`). Repair: explicit published-recovery state; cleanup is idempotent and cannot report rollback.
+6. **Major — terminal verification reuses stale pre-publication wall time.** One time sample is used before staging, before link and after the custodian round trip (`successor_v6_publication.rs:134-203`). Repair: fresh wall readings at each critical check while retaining monotonic expiry.
+7. **Note.** Commit `5a00ba1` closed P1 through evidence prose but did not add a tracked deterministic cross-platform recipe.
+
+Review was read-only. No protected seed/key material, receipts, authorization, nonce, world, result or held-out coordinate was accessed or created.
