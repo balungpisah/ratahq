@@ -34,3 +34,15 @@ cargo run --locked --bin standing-simulate
 ```
 
 The harness currently exercises structural portions of seven scenarios. It deliberately records zero behaviorally complete scenarios and marks all 22 as still requiring prospective manifests, thresholds, matched outcomes, uncertainty/harm ceilings, and independent review.
+
+## Falsification pilot 1
+
+The first held-out synthetic mechanism pilot was frozen before execution at Git commit `1abcf18328d352ade6d94e62a4ed211da25aee0e`. Its canonical preregistration SHA-256 is `80ed06a5d274648100d24ce66eb4ed6bcfd4b38f9b02a298cf822cc139d26021`.
+
+The preserved report SHA-256 is `416341e5c6c1edac337e1f80ce077cd92eeb3e784ca8849cfccfd5c7cce33adf`. Seven invariant metrics passed and one failed: an admitted synthetic captured anchor changed target orientation by exact mass `1/16` against the preregistered zero-tolerance rule. Seven mandatory comparators and independent review remain unavailable. The resulting disposition is `rejected-no-propagation-retained`, with zero behaviorally complete scenarios and no production authorization.
+
+Verify the frozen preregistration and report:
+
+```sh
+bash ../../scripts/test_standing_falsification_pilot.sh
+```
