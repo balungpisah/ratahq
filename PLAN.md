@@ -605,3 +605,6 @@ Depth: tree 5   Mode: orchestrated brownfield implementation
 ### Status log
 
 - 2026-08-28: Stage 16 opened after user approval. Work is prospective and additive; held-out execution, seed reveal and production remain unauthorized.
+- 2026-08-28: Primitive research, analysis, world and resource leaves closed at implementation commit `835fa8c`; the first runner at `c661b29` passed tests but failed an adversarial protocol audit on dense semantics, census, lineage and held-out authorization.
+- 2026-08-28: Repaired runner baseline `58a5bc0b02d2374a42f08061c4dd51cdbe015e84` closes those gaps with exact 20+20 census enforcement, typed report validation, raw matched dense deltas, candidate provenance and unconditional public held-out refusal.
+- 2026-08-28: Replacement preregistration freeze `ec289b7fe082b2b0951083683e5a2427776bd190` binds the concealed commitment, exact runner baseline and descriptive-only census. Integrated tests and historical checks pass; a fresh exact-commit review remains the sole open gate before any authorization can exist.

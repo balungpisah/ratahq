@@ -534,25 +534,25 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 
 ## Standing successor replacement design and runner
 
-- [ ] G101: A bounded prior-art/design contract selects one common-estimand and selective-prediction repair without claiming external validity.
+- [x] G101: A bounded prior-art/design contract selects one common-estimand and selective-prediction repair without claiming external validity.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-research-semantics.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: all four research/semantics gates pass. Ten unique papers were screened, three isolated reads were synthesized at their actual evidence levels, and the selected fixed-bin Beta mapping is explicitly labelled an unvalidated RataHQ synthesis.
 
-- [ ] G102: Analysis units, calibration, abstention, all metric formulas and descriptive-only decision semantics are typed and executable.
+- [x] G102: Analysis units, calibration, abstention, all metric formulas and descriptive-only decision semantics are typed and executable.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-analysis-metrics.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: all five analysis gates pass with 16 focused tests: one common target/focal population, exact training-only calibration, unsupported=`1/2` full-population loss, separate coverage/cohort metrics, typed failures and permanently descriptive/no-authority output.
 
-- [ ] G103: Replacement worlds have exact matched counterfactuals, canonical execution views, concealed-seed commitment interfaces and full lineage.
+- [x] G103: Replacement worlds have exact matched counterfactuals, canonical execution views, concealed-seed commitment interfaces and full lineage.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-world-lineage.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: all six world/lineage gates pass with nine focused tests across all five families. Dense pairs prove identical nontreatment material, the tracked plan contains only a commitment, runtime seed material is redacted/nonserializable/zeroized, and ordinary/control tampering refuses.
 
-- [ ] G104: One typed nine-method runner and strict quarantined report execute training/development coordinates only in tests and enforce exact work/resource limits.
+- [x] G104: One typed nine-method runner and strict quarantined report execute training/development coordinates only in tests and enforce exact work/resource limits.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-runner-report.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: all six runner gates and four resource-hardening gates pass. The exact 20 Training + 20 Development census emits 21,600 rows through one nine-method path, report/cell mutations refuse, path work is capped, and public/test held-out execution refuses.
 
 - [ ] G105: A replacement preregistration binds the complete implementation before secret reveal, all rejected-review findings are re-audited, and held-out execution stays blocked pending independent custody/review.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/node-integration.md
