@@ -527,7 +527,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: All five protocol gates close. Independent recomputation confirms declared top-level counts/hashes and predecessor immutability while finding target-level counts and multiple metric/control semantics noncanonical. Verdict is `Not ready for held-out execution`.
 
-- [ ] G100: The complete cold-review report is preserved, every finding is dispositioned, and the review either authorizes the exact held-out runner or keeps execution blocked.
+- [x] G100: The complete cold-review report is preserved, every finding is dispositioned, and the review either authorizes the exact held-out runner or keeps execution blocked.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/node-integration.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending report, reconciliation and historical replay
+  EVIDENCE: All six integration gates pass. The immutable 195-line report has SHA-256 `eec08c1089037060b8b140e3aecdea6085271a9c95ce771e9bc88f6cf5545bf7` and verdict `Not ready for held-out execution`; its 6 Blockers, 6 Majors, 1 Minor and 4 Notes are dispositioned in order. Ten verifier mutations plus focused and historical aggregates pass. Execution and production remain unauthorized.
