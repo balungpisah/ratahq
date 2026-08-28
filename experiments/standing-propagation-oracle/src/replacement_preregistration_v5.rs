@@ -2,8 +2,6 @@
 //!
 //! The fixture contains no result, signature, nonce, seed secret, or execution authority.
 
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -20,7 +18,7 @@ use crate::{
         MAX_COMBINED_CELLS, MAX_METHOD_EXECUTIONS_PER_CELL, MAX_ROWS_PER_CELL, MAX_TOTAL_ROWS,
         SUCCESSOR_REPORT_SCHEMA, SUCCESSOR_RUNNER_IMPLEMENTATION, SUCCESSOR_RUNNER_SCHEMA,
     },
-    successor_v5_run::{FrozenRunPolicy, HELDOUT_RUN_ENVELOPE_SCHEMA, HeldOutRunPaths, run_once},
+    successor_v5_run::{HELDOUT_RUN_ENVELOPE_SCHEMA, HeldOutRunPaths},
     successor_world::{
         ImplementationIdentity, SUCCESSOR_CELL_SCHEMA, SUCCESSOR_WORLD_SCHEMA,
         canonical_heldout_cell_set_sha256,
@@ -398,24 +396,15 @@ impl ReplacementPreregistrationV5 {
     }
 }
 
-/// Sole public held-out entry point. It remains unusable until the frozen ledger exists and an
-/// approving-review authorization signed by the frozen key is supplied.
-pub fn execute_one_descriptive_heldout(paths: &HeldOutRunPaths) -> Result<String, OracleError> {
-    let preregistration = ReplacementPreregistrationV5::from_frozen_fixture()?;
-    preregistration.validate()?;
-    let policy = FrozenRunPolicy::new(
-        V5_AUTHORITY_VERIFICATION_KEY_HEX,
-        ReplacementPreregistrationV5::frozen_fixture_sha256(),
-        FROZEN_V5_IMPLEMENTATION_BASELINE,
-        preregistration.canonical_heldout_cell_set_sha256()?,
-        V5_SEED_COMMITMENT_SHA256,
-        V5_AUTHORITY_POLICY_SHA256,
-        V5_LEDGER_NAMESPACE_SHA256,
-        PathBuf::from(V5_LEDGER_CANONICAL_PATH),
-        preregistration.authority.max_validity_window_seconds,
-        preregistration.authority.max_ledger_entries,
-    );
-    run_once(policy, paths)
+/// Historical v5 entry point retained for API/audit compatibility but permanently fail-closed.
+///
+/// Exact-target review rejected v5's operator-owned custody. The path argument is intentionally
+/// ignored: this function must refuse before opening authorization, seed, ledger, or output files.
+#[deprecated(note = "v5 custody was rejected; no held-out execution is authorized")]
+pub fn execute_one_descriptive_heldout(_paths: &HeldOutRunPaths) -> Result<String, OracleError> {
+    Err(OracleError::Refused(
+        "standing successor v5 is permanently disabled after exact-target custody refusal".into(),
+    ))
 }
 
 fn sha256(bytes: &[u8]) -> String {

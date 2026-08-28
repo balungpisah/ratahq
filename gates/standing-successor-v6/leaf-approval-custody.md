@@ -10,4 +10,4 @@
   EVIDENCE: `checkpoint_tracker_refuses_stale_forked_and_rollback_evidence` passes signed sibling-fork, old-checkpoint rollback, signature mutation and insufficient-quorum refusals; `committed_history_remains_audit_verifiable_after_claim_expiry` proves the complete witnessed chain remains auditable after expiry. Freshness remains relative to the latest externally supplied quorum checkpoint; quorum-wide withholding is outside the protocol's detectable view.
 
 - [ ] C4: Repository code has no operator-owned production custodian fallback; absence of the independently administered service fails before seed access.
-  EVIDENCE: no built-in signer/local custodian exists, but any caller can supply policy keys/client and v6 is not wired onto the seed-access path; independence and fail-before-seed are therefore not enforced end-to-end.
+  EVIDENCE: no built-in signer/local custodian exists, and the rejected v5 public executor is now permanently fail-closed before inspecting any supplied path. C4 remains open because v6 still lacks the frozen owning path whose externally pinned service dependency must be proven to fail before seed release.

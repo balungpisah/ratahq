@@ -53,3 +53,7 @@ mechanism level, but do not constitute approval. V6R-BLK-01/02 still require ind
 administered identities and atomic one-time seed release; there is no owning prepared-payload
 producer or positive externally committed full-envelope replay. The exact successor must therefore
 remain pre-result and unauthorized pending another isolated review.
+
+The historical v5 public executor is additionally deprecated and permanently refuses before
+opening authorization, ledger, seed, or output paths. This removes the rejected executor as an
+accidental escape hatch but does not substitute for the missing v6 external trust anchor or service.
