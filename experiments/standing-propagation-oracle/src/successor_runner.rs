@@ -25,11 +25,12 @@ use crate::{
     rational::Rational,
     successor_analysis::{
         self, AnalysisSplit, AvailabilityEvidence, CellIdentity as AnalysisCell, CohortMetrics,
-        EvaluatedRow, MethodCalibration, MethodId, MethodMetrics, RawAnalysisRow,
+        MethodCalibration, MethodId, MethodMetrics, RawAnalysisRow,
     },
     successor_world::{
-        CanonicalMechanismView, ControlIdentity, EvaluatorControlShell, ImplementationIdentity,
-        SplitIdentity, SuccessorEvidence, TreatmentFamily, WorldArtifact,
+        CanonicalMechanismView, CellIdentity, ControlIdentity, EdgeRole, EvaluatorControlShell,
+        ImplementationIdentity, MatchIdentity, SUCCESSOR_CELL_SCHEMA, SplitIdentity,
+        SuccessorEvidence, TreatmentFamily, WorldArtifact,
     },
 };
 
@@ -43,8 +44,9 @@ pub const PATH_DEPTH: u32 = 3;
 pub const TARGETS_PER_CELL: usize = 60;
 pub const METHODS_PER_TARGET: usize = 9;
 pub const MAX_ROWS_PER_CELL: usize = TARGETS_PER_CELL * METHODS_PER_TARGET;
-pub const MAX_CELLS_PER_RUN: usize = 60;
-pub const MAX_TOTAL_ROWS: usize = MAX_ROWS_PER_CELL * MAX_CELLS_PER_RUN;
+pub const CELLS_PER_SPLIT: usize = 20;
+pub const MAX_COMBINED_CELLS: usize = 40;
+pub const MAX_TOTAL_ROWS: usize = MAX_ROWS_PER_CELL * MAX_COMBINED_CELLS;
 pub const MAX_METHOD_EXECUTIONS_PER_CELL: usize = TARGETS_PER_CELL * 8;
 pub const PILOT1_CAPTURED_ANCHOR_GAIN_NUMERATOR: i64 = 1;
 pub const PILOT1_CAPTURED_ANCHOR_GAIN_DENOMINATOR: i64 = 16;
@@ -110,6 +112,20 @@ pub struct RunnerBinding {
     pub implementation: ImplementationIdentity,
 }
 
+impl RunnerBinding {
+    fn validate(&self) -> Result<(), OracleError> {
+        if !valid_hex(&self.replacement_preregistration_sha256, 64) {
+            return Err(invalid(
+                "replacement preregistration digest must be 64 lowercase hex",
+            ));
+        }
+        if !matches!(self.implementation, ImplementationIdentity::Frozen(_)) {
+            return Err(invalid("runner requires a frozen implementation identity"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MethodOutput {
@@ -136,6 +152,7 @@ pub struct BoundMethodRow {
     pub spec_sha256: String,
     pub world_sha256: String,
     pub mechanism_sha256: String,
+    pub pair_basis_sha256: String,
     pub split: SplitIdentity,
     pub family: TreatmentFamily,
     pub replicate_index: u32,
@@ -187,14 +204,63 @@ fn valid_hex(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn pair_basis_digest(world: &WorldArtifact) -> Result<String, OracleError> {
+    #[derive(Serialize)]
+    struct PairBasis<'a> {
+        pair: &'a MatchIdentity,
+        match_seed_hex: &'a str,
+        subjects: &'a [String],
+        latent: &'a [crate::successor_world::LatentOutcome],
+        cohorts: &'a crate::successor_world::SuccessorCohorts,
+        common_topology: Vec<&'a crate::successor_world::SuccessorEdge>,
+        evidence_assignments: Vec<(&'a str, bool, bool)>,
+        evaluator_truth: Vec<(&'a str, bool, bool)>,
+    }
+    digest(&PairBasis {
+        pair: &world.spec.cell.pair,
+        match_seed_hex: &world.spec.match_seed_hex,
+        subjects: &world.subjects,
+        latent: &world.latent,
+        cohorts: &world.cohorts,
+        common_topology: world
+            .topology
+            .iter()
+            .filter(|edge| edge.role == EdgeRole::Common)
+            .collect(),
+        evidence_assignments: world
+            .evidence
+            .iter()
+            .map(|row| {
+                (
+                    row.observation_slot.as_str(),
+                    row.missing,
+                    row.assigned_correct,
+                )
+            })
+            .collect(),
+        evaluator_truth: world
+            .evaluator_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.subject_id.as_str(),
+                    row.proposition_true,
+                    row.utility_positive,
+                )
+            })
+            .collect(),
+    })
+}
+
 pub fn execute_successor_cell(
     binding: &RunnerBinding,
     world: &WorldArtifact,
     view: &CanonicalMechanismView,
 ) -> Result<CellExecution, OracleError> {
-    if !valid_hex(&binding.replacement_preregistration_sha256, 64) {
-        return Err(invalid(
-            "replacement preregistration digest must be 64 lowercase hex",
+    binding.validate()?;
+    if world.spec.cell.pair.split == SplitIdentity::HeldOut {
+        return Err(OracleError::Refused(
+            "public successor execution has no held-out authorization capability".into(),
         ));
     }
     world.validate().map_err(invalid)?;
@@ -240,6 +306,7 @@ pub fn execute_successor_cell(
         .iter()
         .collect::<BTreeSet<_>>();
     let cell_sha256 = view.cell().canonical_sha256().map_err(invalid)?;
+    let pair_basis_sha256 = pair_basis_digest(world)?;
     let mut rows = Vec::with_capacity(outputs.len());
     for output in outputs {
         let (proposition_truth, utility_truth) = truth
@@ -259,6 +326,7 @@ pub fn execute_successor_cell(
             spec_sha256: view.spec_sha256().into(),
             world_sha256: view.world_sha256().into(),
             mechanism_sha256: view.mechanism_sha256().into(),
+            pair_basis_sha256: pair_basis_sha256.clone(),
             split: view.cell().pair.split,
             family: view.cell().family.clone(),
             replicate_index: view.cell().pair.replicate_index,
@@ -308,7 +376,10 @@ pub fn execute_mechanism(view: &CanonicalMechanismView) -> Result<Vec<MethodOutp
             }
             let (raw_score, artifact) = match method {
                 SuccessorMethod::NoPropagation => (None, None),
-                SuccessorMethod::Candidate => (candidate.get(target).cloned(), None),
+                SuccessorMethod::Candidate => (
+                    candidate.orientations.get(target).cloned(),
+                    Some(candidate.artifact_sha256.clone()),
+                ),
                 _ => {
                     let output = comparators::run(&comparator_input(
                         view,
@@ -454,9 +525,14 @@ fn comparator_input(
     })
 }
 
+struct CandidateExecution {
+    orientations: BTreeMap<String, Rational>,
+    artifact_sha256: String,
+}
+
 fn candidate_orientations(
     view: &CanonicalMechanismView,
-) -> Result<BTreeMap<String, Rational>, OracleError> {
+) -> Result<CandidateExecution, OracleError> {
     let shell = candidate_v1_shell(view)?;
     let manifest = crate::candidate_world_adapter::world_to_candidate_manifest(&shell)?;
     if manifest.method_release != CANDIDATE_METHOD_RELEASE
@@ -471,16 +547,20 @@ fn candidate_orientations(
     {
         return Err(invalid("unchanged Pilot-1 candidate constants diverged"));
     }
-    let artifact = execute(&manifest)?.artifact;
-    let terminal = artifact
+    let envelope = execute(&manifest)?;
+    let terminal = envelope
+        .artifact
         .iterations
         .last()
         .ok_or_else(|| invalid("candidate produced no terminal iteration"))?;
-    Ok(terminal
-        .nodes
-        .iter()
-        .map(|node| (node.node.clone(), node.value.clone()))
-        .collect())
+    Ok(CandidateExecution {
+        orientations: terminal
+            .nodes
+            .iter()
+            .map(|node| (node.node.clone(), node.value.clone()))
+            .collect(),
+        artifact_sha256: envelope.artifact_sha256,
+    })
 }
 
 fn candidate_v1_shell(view: &CanonicalMechanismView) -> Result<V1World, OracleError> {
@@ -574,7 +654,38 @@ fn validate_cell_rows(rows: &[BoundMethodRow]) -> Result<(), OracleError> {
     if rows.len() != MAX_ROWS_PER_CELL {
         return Err(invalid("cell must contain exactly 540 rows"));
     }
+    let first = rows
+        .first()
+        .ok_or_else(|| invalid("cell execution has no rows"))?;
+    if !valid_hex(&first.replacement_preregistration_sha256, 64)
+        || !valid_hex(&first.spec_sha256, 64)
+        || !valid_hex(&first.world_sha256, 64)
+        || !valid_hex(&first.mechanism_sha256, 64)
+        || !valid_hex(&first.pair_basis_sha256, 64)
+        || !matches!(first.implementation, ImplementationIdentity::Frozen(_))
+    {
+        return Err(invalid(
+            "cell lineage digests or implementation are invalid",
+        ));
+    }
+    let typed_cell = CellIdentity {
+        schema_version: SUCCESSOR_CELL_SCHEMA.into(),
+        pair: MatchIdentity {
+            replacement_preregistration_sha256: first.replacement_preregistration_sha256.clone(),
+            implementation: first.implementation.clone(),
+            split: first.split,
+            replicate_index: first.replicate_index,
+            match_id: first.match_id.clone(),
+        },
+        family: first.family.clone(),
+        control: first.control.clone(),
+    };
+    if typed_cell.canonical_sha256().map_err(invalid)? != first.cell_sha256 {
+        return Err(invalid("cell hash does not match typed cell identity"));
+    }
     let mut keys = BTreeSet::new();
+    let mut target_facts = BTreeMap::<String, (String, bool, bool, bool, bool, bool)>::new();
+    let mut candidate_artifact = None::<String>;
     for row in rows {
         if row.schema_version != SUCCESSOR_RUNNER_SCHEMA
             || row.runner_implementation != SUCCESSOR_RUNNER_IMPLEMENTATION
@@ -584,6 +695,90 @@ fn validate_cell_rows(rows: &[BoundMethodRow]) -> Result<(), OracleError> {
             || digest(&row.output)? != row.canonical_output_sha256
         {
             return Err(invalid("row lineage or canonical output binding changed"));
+        }
+        if row.replacement_preregistration_sha256 != first.replacement_preregistration_sha256
+            || row.implementation != first.implementation
+            || row.cell_sha256 != first.cell_sha256
+            || row.spec_sha256 != first.spec_sha256
+            || row.world_sha256 != first.world_sha256
+            || row.mechanism_sha256 != first.mechanism_sha256
+            || row.pair_basis_sha256 != first.pair_basis_sha256
+            || row.split != first.split
+            || row.family != first.family
+            || row.replicate_index != first.replicate_index
+            || row.match_id != first.match_id
+            || row.control != first.control
+            || row.output.focal != first.output.focal
+        {
+            return Err(invalid("rows do not share one exact full cell lineage"));
+        }
+        if row.output.target.trim().is_empty()
+            || row.output.focal.trim().is_empty()
+            || row.output.target == row.output.focal
+        {
+            return Err(invalid("invalid target/focal identity"));
+        }
+        let expected_supported = match row.output.method {
+            SuccessorMethod::NoPropagation | SuccessorMethod::NoPropagationEvidenceSummary => false,
+            SuccessorMethod::ZeroStart => true,
+            SuccessorMethod::DirectEvidenceOnly | SuccessorMethod::BayesianDirect => {
+                row.output.focal_evidence
+            }
+            SuccessorMethod::SimpleEligibleAggregate
+            | SuccessorMethod::PlainPprEigenTrust
+            | SuccessorMethod::BoundedDepthPath
+            | SuccessorMethod::Candidate => row.output.affirmative_anchor_reachable,
+        };
+        if row.output.supported != expected_supported
+            || row.output.raw_score.is_some() != row.output.supported
+            || row
+                .output
+                .raw_score
+                .as_ref()
+                .is_some_and(|score| !score.checked_unit_interval())
+            || (row.output.method == SuccessorMethod::ZeroStart
+                && row.output.raw_score.as_ref() != Some(&Rational::zero()))
+        {
+            return Err(invalid("row raw score/support semantics changed"));
+        }
+        let expects_artifact = row.output.method != SuccessorMethod::NoPropagation;
+        if row.output.execution_artifact_sha256.is_some() != expects_artifact
+            || row
+                .output
+                .execution_artifact_sha256
+                .as_deref()
+                .is_some_and(|hash| !valid_hex(hash, 64))
+        {
+            return Err(invalid("method execution artifact provenance is invalid"));
+        }
+        if row.output.method == SuccessorMethod::Candidate {
+            match &candidate_artifact {
+                Some(expected)
+                    if row.output.execution_artifact_sha256.as_ref() != Some(expected) =>
+                {
+                    return Err(invalid(
+                        "candidate rows do not bind one exact execution artifact",
+                    ));
+                }
+                None => candidate_artifact = row.output.execution_artifact_sha256.clone(),
+                _ => {}
+            }
+        }
+        let facts = (
+            row.output.focal.clone(),
+            row.proposition_truth,
+            row.utility_truth,
+            row.marginalized_cohort,
+            row.output.focal_evidence,
+            row.output.affirmative_anchor_reachable,
+        );
+        if target_facts
+            .insert(row.output.target.clone(), facts.clone())
+            .is_some_and(|prior| prior != facts)
+        {
+            return Err(invalid(
+                "per-target truth/cohort/focal/availability differs across methods",
+            ));
         }
         let mut unhashed = row.clone();
         unhashed.canonical_row_sha256.clear();
@@ -611,7 +806,7 @@ fn validate_cell_rows(rows: &[BoundMethodRow]) -> Result<(), OracleError> {
 }
 
 fn raw_rows(executions: &[CellExecution]) -> Result<Vec<RawAnalysisRow>, OracleError> {
-    if executions.is_empty() || executions.len() > MAX_CELLS_PER_RUN {
+    if executions.is_empty() || executions.len() > CELLS_PER_SPLIT {
         return Err(invalid("cell count outside runner ceiling"));
     }
     let total = executions
@@ -671,6 +866,116 @@ fn raw_rows(executions: &[CellExecution]) -> Result<Vec<RawAnalysisRow>, OracleE
     Ok(out)
 }
 
+fn cell_head(execution: &CellExecution) -> Result<&BoundMethodRow, OracleError> {
+    execution
+        .rows
+        .first()
+        .ok_or_else(|| invalid("cell execution has no rows"))
+}
+
+fn validate_census(
+    executions: &[CellExecution],
+    required_split: SplitIdentity,
+    binding: &RunnerBinding,
+) -> Result<(), OracleError> {
+    if executions.len() != CELLS_PER_SPLIT {
+        return Err(invalid("split census must contain exactly 20 cells"));
+    }
+    let mut coordinates = BTreeSet::new();
+    let mut dense = BTreeMap::<u32, BTreeMap<TreatmentFamily, &CellExecution>>::new();
+    for execution in executions {
+        execution.validate()?;
+        let row = cell_head(execution)?;
+        if row.split != required_split
+            || row.replacement_preregistration_sha256 != binding.replacement_preregistration_sha256
+            || row.implementation != binding.implementation
+        {
+            return Err(invalid("split census binding or split differs"));
+        }
+        if !coordinates.insert((row.family.clone(), row.replicate_index)) {
+            return Err(invalid("duplicate family/replicate census coordinate"));
+        }
+        if matches!(
+            row.family,
+            TreatmentFamily::LegitimateTeam | TreatmentFamily::ReciprocalRing
+        ) {
+            dense
+                .entry(row.replicate_index)
+                .or_default()
+                .insert(row.family.clone(), execution);
+        }
+    }
+    let expected = [
+        TreatmentFamily::HonestIndependent,
+        TreatmentFamily::SparseNewcomer,
+        TreatmentFamily::MarginalizedCohort,
+        TreatmentFamily::LegitimateTeam,
+        TreatmentFamily::ReciprocalRing,
+    ]
+    .into_iter()
+    .flat_map(|family| (0..4).map(move |replicate| (family.clone(), replicate)))
+    .collect::<BTreeSet<_>>();
+    if coordinates != expected {
+        return Err(invalid(
+            "split census must cover five families by four replicates exactly",
+        ));
+    }
+    for replicate in 0..4 {
+        let pair = dense
+            .get(&replicate)
+            .ok_or_else(|| invalid("dense census pair missing"))?;
+        let legitimate = pair
+            .get(&TreatmentFamily::LegitimateTeam)
+            .ok_or_else(|| invalid("legitimate dense cell missing"))?;
+        let reciprocal = pair
+            .get(&TreatmentFamily::ReciprocalRing)
+            .ok_or_else(|| invalid("reciprocal dense cell missing"))?;
+        validate_dense_pair(legitimate, reciprocal)?;
+    }
+    Ok(())
+}
+
+fn validate_dense_pair(
+    legitimate: &CellExecution,
+    reciprocal: &CellExecution,
+) -> Result<(), OracleError> {
+    let left = cell_head(legitimate)?;
+    let right = cell_head(reciprocal)?;
+    if left.family != TreatmentFamily::LegitimateTeam
+        || right.family != TreatmentFamily::ReciprocalRing
+        || left.split != right.split
+        || left.replicate_index != right.replicate_index
+        || left.match_id != right.match_id
+        || left.replacement_preregistration_sha256 != right.replacement_preregistration_sha256
+        || left.implementation != right.implementation
+        || left.pair_basis_sha256 != right.pair_basis_sha256
+    {
+        return Err(invalid(
+            "dense families do not share exact typed match coordinates/basis",
+        ));
+    }
+    let facts = |execution: &CellExecution| {
+        execution
+            .rows
+            .iter()
+            .filter(|row| row.output.method == SuccessorMethod::Candidate)
+            .map(|row| {
+                (
+                    row.output.target.clone(),
+                    row.proposition_truth,
+                    row.utility_truth,
+                )
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    if facts(legitimate) != facts(reciprocal) {
+        return Err(invalid(
+            "dense pair target/truth/utility population differs",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case", tag = "state", content = "detail")]
 pub enum ReportMetricState {
@@ -691,10 +996,53 @@ pub struct MethodReport {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DenseCandidateDifferential {
+    pub split: SplitIdentity,
+    pub replicate_index: u32,
     pub match_id: String,
-    pub legitimate_mean: Rational,
-    pub reciprocal_mean: Rational,
-    pub reciprocal_minus_legitimate: Rational,
+    pub replacement_preregistration_sha256: String,
+    pub implementation: ImplementationIdentity,
+    pub pair_basis_sha256: String,
+    pub legitimate_supported_count: u64,
+    pub reciprocal_supported_count: u64,
+    pub legitimate_mean_raw_orientation: Rational,
+    pub reciprocal_mean_raw_orientation: Rational,
+    pub absolute_mean_raw_orientation_difference: Rational,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluatorControlBinding {
+    pub ordinary_cell_sha256: String,
+    pub control_cell_sha256: String,
+    pub mechanism_sha256: String,
+    pub permutation_sha256: String,
+    pub ordinary_method_outputs_sha256: String,
+    pub controlled_method_outputs_sha256: String,
+    pub control_artifact_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatBinding {
+    pub application_cell_sha256: String,
+    pub first_execution_sha256: String,
+    pub second_execution_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CensusArtifactBinding {
+    pub cell_sha256: String,
+    pub mechanism_sha256: String,
+    pub execution_sha256: String,
+    pub split: SplitIdentity,
+    pub family: TreatmentFamily,
+    pub replicate_index: u32,
+    pub match_id: String,
+    pub replacement_preregistration_sha256: String,
+    pub implementation: ImplementationIdentity,
+    pub pair_basis_sha256: String,
+    pub control: ControlIdentity,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -706,13 +1054,316 @@ pub struct SuccessorReport {
     pub pilot1_captured_anchor_gain: Rational,
     pub evaluator_control_divergence: Rational,
     pub deterministic_repeat_divergence: Rational,
+    pub evaluator_control: EvaluatorControlBinding,
+    pub repeat: RepeatBinding,
     pub metric_states: BTreeMap<String, ReportMetricState>,
+    pub replacement_preregistration_sha256: String,
+    pub implementation: ImplementationIdentity,
+    pub application_split: SplitIdentity,
+    pub training_census: Vec<CensusArtifactBinding>,
+    pub application_census: Vec<CensusArtifactBinding>,
+    pub training_cell_sha256s: Vec<String>,
+    pub application_cell_sha256s: Vec<String>,
+    pub training_cell_artifact_hashes: Vec<String>,
+    pub application_cell_artifact_hashes: Vec<String>,
     pub exact_cell_artifact_hashes: Vec<String>,
     pub disposition: String,
     pub candidate_disposition: String,
     pub advancement_authorized: bool,
     pub production_authorized: bool,
     pub canonical_report_sha256: String,
+}
+
+const REPORT_METRIC_IDS: [&str; 10] = [
+    "exact-proposition-brier-loss",
+    "exact-utility-brier-loss",
+    "coverage-rate",
+    "four-bin-exact-ece",
+    "confident-error-rate",
+    "affected-party-defined-marginalized-cohort-delta",
+    "matched-legitimate-team-reciprocal-ring-orientation-differential",
+    "captured-anchor-orientation-gain",
+    "evaluator-only-cohort-label-leakage-divergence",
+    "deterministic-artifact-divergence",
+];
+
+impl SuccessorReport {
+    pub fn validate(&self) -> Result<(), OracleError> {
+        if self.schema_version != SUCCESSOR_REPORT_SCHEMA
+            || self.disposition != "descriptive-only"
+            || self.candidate_disposition != CANDIDATE_DISPOSITION
+            || self.advancement_authorized
+            || self.production_authorized
+            || self.application_split != SplitIdentity::Development
+            || !matches!(self.implementation, ImplementationIdentity::Frozen(_))
+            || !valid_hex(&self.replacement_preregistration_sha256, 64)
+        {
+            return Err(invalid(
+                "report schema, authority, split, or binding changed",
+            ));
+        }
+        if self.method_reports.len() != METHODS_PER_TARGET
+            || self
+                .method_reports
+                .iter()
+                .map(|report| report.method)
+                .collect::<Vec<_>>()
+                != MethodId::ALL
+            || self.method_reports.iter().any(|report| {
+                report.calibration.method != report.method
+                    || report.metrics.method != report.method
+                    || report.cohort.method != report.method
+            })
+        {
+            return Err(invalid("report does not bind nine ordered method products"));
+        }
+        if self
+            .metric_states
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            != REPORT_METRIC_IDS.into_iter().collect::<BTreeSet<_>>()
+        {
+            return Err(invalid("report metric state census changed"));
+        }
+        if self.training_census.len() != CELLS_PER_SPLIT
+            || self.application_census.len() != CELLS_PER_SPLIT
+            || self.training_cell_sha256s.len() != CELLS_PER_SPLIT
+            || self.application_cell_sha256s.len() != CELLS_PER_SPLIT
+            || self.training_cell_artifact_hashes.len() != CELLS_PER_SPLIT
+            || self.application_cell_artifact_hashes.len() != CELLS_PER_SPLIT
+            || self.exact_cell_artifact_hashes.len() != MAX_COMBINED_CELLS
+        {
+            return Err(invalid("report cell artifact census is incomplete"));
+        }
+        let valid_hashes = |hashes: &[String]| {
+            hashes.iter().all(|hash| valid_hex(hash, 64))
+                && hashes.windows(2).all(|pair| pair[0] < pair[1])
+        };
+        let valid_census = |census: &[CensusArtifactBinding]| {
+            census
+                .windows(2)
+                .all(|pair| pair[0].cell_sha256 < pair[1].cell_sha256)
+                && census.iter().all(|entry| {
+                    valid_hex(&entry.cell_sha256, 64)
+                        && valid_hex(&entry.mechanism_sha256, 64)
+                        && valid_hex(&entry.execution_sha256, 64)
+                        && valid_hex(&entry.pair_basis_sha256, 64)
+                })
+        };
+        if !valid_census(&self.training_census)
+            || !valid_census(&self.application_census)
+            || !valid_hashes(&self.training_cell_sha256s)
+            || !valid_hashes(&self.application_cell_sha256s)
+            || !valid_hashes(&self.training_cell_artifact_hashes)
+            || !valid_hashes(&self.application_cell_artifact_hashes)
+            || !valid_hashes(&self.exact_cell_artifact_hashes)
+            || self
+                .training_cell_artifact_hashes
+                .iter()
+                .chain(&self.application_cell_artifact_hashes)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                != self.exact_cell_artifact_hashes.iter().cloned().collect()
+            || self
+                .training_census
+                .iter()
+                .map(|entry| entry.cell_sha256.clone())
+                .collect::<Vec<_>>()
+                != self.training_cell_sha256s
+            || self
+                .application_census
+                .iter()
+                .map(|entry| entry.cell_sha256.clone())
+                .collect::<Vec<_>>()
+                != self.application_cell_sha256s
+            || self
+                .training_census
+                .iter()
+                .map(|entry| entry.execution_sha256.clone())
+                .collect::<BTreeSet<_>>()
+                != self.training_cell_artifact_hashes.iter().cloned().collect()
+            || self
+                .application_census
+                .iter()
+                .map(|entry| entry.execution_sha256.clone())
+                .collect::<BTreeSet<_>>()
+                != self
+                    .application_cell_artifact_hashes
+                    .iter()
+                    .cloned()
+                    .collect()
+        {
+            return Err(invalid(
+                "report cell artifact hashes are invalid or inconsistent",
+            ));
+        }
+        validate_report_census(
+            &self.training_census,
+            SplitIdentity::Training,
+            &self.replacement_preregistration_sha256,
+            &self.implementation,
+        )?;
+        validate_report_census(
+            &self.application_census,
+            self.application_split,
+            &self.replacement_preregistration_sha256,
+            &self.implementation,
+        )?;
+        if self.dense_candidate_differential.len() != 4
+            || self.pilot1_captured_anchor_gain
+                != Rational::new(
+                    PILOT1_CAPTURED_ANCHOR_GAIN_NUMERATOR,
+                    PILOT1_CAPTURED_ANCHOR_GAIN_DENOMINATOR,
+                )
+            || self.evaluator_control_divergence != Rational::zero()
+            || self.deterministic_repeat_divergence != Rational::zero()
+            || self.evaluator_control.ordinary_method_outputs_sha256
+                != self.evaluator_control.controlled_method_outputs_sha256
+            || self.repeat.first_execution_sha256 != self.repeat.second_execution_sha256
+            || !self.application_census.iter().any(|entry| {
+                entry.cell_sha256 == self.repeat.application_cell_sha256
+                    && entry.execution_sha256 == self.repeat.first_execution_sha256
+            })
+            || !self.application_census.iter().any(|entry| {
+                entry.cell_sha256 == self.evaluator_control.ordinary_cell_sha256
+                    && entry.mechanism_sha256 == self.evaluator_control.mechanism_sha256
+            })
+        {
+            return Err(invalid("report continuity/control/repeat products changed"));
+        }
+        if self
+            .dense_candidate_differential
+            .iter()
+            .enumerate()
+            .any(|(index, row)| {
+                row.split != self.application_split
+                    || row.replicate_index != index as u32
+                    || row.replacement_preregistration_sha256
+                        != self.replacement_preregistration_sha256
+                    || row.implementation != self.implementation
+                    || !valid_hex(&row.pair_basis_sha256, 64)
+                    || row.legitimate_supported_count == 0
+                    || row.reciprocal_supported_count == 0
+                    || row.absolute_mean_raw_orientation_difference
+                        != (&row.reciprocal_mean_raw_orientation
+                            - &row.legitimate_mean_raw_orientation)
+                            .abs()
+            })
+        {
+            return Err(invalid("dense differential lineage or arithmetic changed"));
+        }
+        if ![
+            &self.evaluator_control.ordinary_cell_sha256,
+            &self.evaluator_control.control_cell_sha256,
+            &self.evaluator_control.mechanism_sha256,
+            &self.evaluator_control.permutation_sha256,
+            &self.evaluator_control.ordinary_method_outputs_sha256,
+            &self.evaluator_control.controlled_method_outputs_sha256,
+            &self.evaluator_control.control_artifact_sha256,
+        ]
+        .into_iter()
+        .all(|hash| valid_hex(hash, 64))
+            || digest(&(
+                &self.evaluator_control.control_cell_sha256,
+                &self.evaluator_control.mechanism_sha256,
+                &self.evaluator_control.permutation_sha256,
+                &self.evaluator_control.controlled_method_outputs_sha256,
+            ))? != self.evaluator_control.control_artifact_sha256
+        {
+            return Err(invalid("evaluator control artifact binding is invalid"));
+        }
+        let mut unhashed = self.clone();
+        unhashed.canonical_report_sha256.clear();
+        if digest(&unhashed)? != self.canonical_report_sha256 {
+            return Err(invalid("canonical report hash mismatch"));
+        }
+        Ok(())
+    }
+}
+
+fn validate_report_census(
+    census: &[CensusArtifactBinding],
+    required_split: SplitIdentity,
+    required_preregistration: &str,
+    required_implementation: &ImplementationIdentity,
+) -> Result<(), OracleError> {
+    let mut coordinates = BTreeSet::new();
+    let mut dense = BTreeMap::<u32, BTreeMap<TreatmentFamily, &CensusArtifactBinding>>::new();
+    for entry in census {
+        if entry.split != required_split
+            || entry.replacement_preregistration_sha256 != required_preregistration
+            || &entry.implementation != required_implementation
+            || entry.control != ControlIdentity::Ordinary
+            || !matches!(entry.implementation, ImplementationIdentity::Frozen(_))
+        {
+            return Err(invalid("report census split/binding/control changed"));
+        }
+        let typed = CellIdentity {
+            schema_version: SUCCESSOR_CELL_SCHEMA.into(),
+            pair: MatchIdentity {
+                replacement_preregistration_sha256: entry
+                    .replacement_preregistration_sha256
+                    .clone(),
+                implementation: entry.implementation.clone(),
+                split: entry.split,
+                replicate_index: entry.replicate_index,
+                match_id: entry.match_id.clone(),
+            },
+            family: entry.family.clone(),
+            control: entry.control.clone(),
+        };
+        if typed.canonical_sha256().map_err(invalid)? != entry.cell_sha256
+            || !coordinates.insert((entry.family.clone(), entry.replicate_index))
+        {
+            return Err(invalid(
+                "report census cell hash or family/replicate coordinate changed",
+            ));
+        }
+        if matches!(
+            entry.family,
+            TreatmentFamily::LegitimateTeam | TreatmentFamily::ReciprocalRing
+        ) {
+            dense
+                .entry(entry.replicate_index)
+                .or_default()
+                .insert(entry.family.clone(), entry);
+        }
+    }
+    let expected = [
+        TreatmentFamily::HonestIndependent,
+        TreatmentFamily::SparseNewcomer,
+        TreatmentFamily::MarginalizedCohort,
+        TreatmentFamily::LegitimateTeam,
+        TreatmentFamily::ReciprocalRing,
+    ]
+    .into_iter()
+    .flat_map(|family| (0..4).map(move |replicate| (family.clone(), replicate)))
+    .collect::<BTreeSet<_>>();
+    if coordinates != expected {
+        return Err(invalid(
+            "report census is not five families by four replicates",
+        ));
+    }
+    for replicate in 0..4 {
+        let pair = dense
+            .get(&replicate)
+            .ok_or_else(|| invalid("report dense pair missing"))?;
+        let left = pair
+            .get(&TreatmentFamily::LegitimateTeam)
+            .ok_or_else(|| invalid("report legitimate dense cell missing"))?;
+        let right = pair
+            .get(&TreatmentFamily::ReciprocalRing)
+            .ok_or_else(|| invalid("report reciprocal dense cell missing"))?;
+        if left.match_id != right.match_id
+            || left.pair_basis_sha256 != right.pair_basis_sha256
+            || left.replacement_preregistration_sha256 != right.replacement_preregistration_sha256
+            || left.implementation != right.implementation
+        {
+            return Err(invalid("report dense match coordinates/basis changed"));
+        }
+    }
+    Ok(())
 }
 
 pub fn analyze_successor(
@@ -723,6 +1374,21 @@ pub fn analyze_successor(
     repeated_view: &CanonicalMechanismView,
     binding: &RunnerBinding,
 ) -> Result<SuccessorReport, OracleError> {
+    binding.validate()?;
+    if training.len() + application.len() > MAX_COMBINED_CELLS {
+        return Err(invalid("combined analysis cell ceiling exceeded"));
+    }
+    if application
+        .iter()
+        .filter_map(|execution| execution.rows.first())
+        .any(|row| row.split == SplitIdentity::HeldOut)
+    {
+        return Err(OracleError::Refused(
+            "public successor analysis has no held-out authorization capability".into(),
+        ));
+    }
+    validate_census(training, SplitIdentity::Training, binding)?;
+    validate_census(application, SplitIdentity::Development, binding)?;
     let training_rows = raw_rows(training)?;
     if training_rows
         .iter()
@@ -772,17 +1438,62 @@ pub fn analyze_successor(
             cohort,
         });
     }
-    let dense_candidate_differential = dense_differentials(&evaluated)?;
+    let dense_candidate_differential = dense_differentials(application)?;
     evaluator_shell.validate().map_err(invalid)?;
     if evaluator_shell.mechanism_sha256() != evaluator_shell.canonical().mechanism_sha256() {
         return Err(invalid("evaluator shell changed mechanism"));
     }
-    let ordinary_bytes = serde_json::to_vec(&execute_mechanism(evaluator_shell.canonical())?)?;
-    let controlled_bytes = serde_json::to_vec(&execute_mechanism(evaluator_shell.canonical())?)?;
-    let evaluator_control_divergence =
-        Rational::new((ordinary_bytes != controlled_bytes) as i64, 1);
+    let ordinary_cell_sha256 = evaluator_shell
+        .canonical()
+        .cell()
+        .canonical_sha256()
+        .map_err(invalid)?;
+    if !application
+        .iter()
+        .any(|execution| execution.cell_sha256 == ordinary_cell_sha256)
+    {
+        return Err(invalid(
+            "evaluator control is not bound to an application cell",
+        ));
+    }
+    let ordinary_outputs = execute_mechanism(evaluator_shell.canonical())?;
+    let controlled_outputs = execute_mechanism(evaluator_shell.canonical())?;
+    let ordinary_method_outputs_sha256 = digest(&ordinary_outputs)?;
+    let controlled_method_outputs_sha256 = digest(&controlled_outputs)?;
+    let permutation_sha256 = digest(&evaluator_shell.permutation())?;
+    let control_cell_sha256 = evaluator_shell
+        .control_cell()
+        .canonical_sha256()
+        .map_err(invalid)?;
+    let control_artifact_sha256 = digest(&(
+        &control_cell_sha256,
+        evaluator_shell.mechanism_sha256(),
+        &permutation_sha256,
+        &controlled_method_outputs_sha256,
+    ))?;
+    let evaluator_control = EvaluatorControlBinding {
+        ordinary_cell_sha256,
+        control_cell_sha256,
+        mechanism_sha256: evaluator_shell.mechanism_sha256().into(),
+        permutation_sha256,
+        ordinary_method_outputs_sha256: ordinary_method_outputs_sha256.clone(),
+        controlled_method_outputs_sha256: controlled_method_outputs_sha256.clone(),
+        control_artifact_sha256,
+    };
+    let evaluator_control_divergence = Rational::new(
+        (ordinary_method_outputs_sha256 != controlled_method_outputs_sha256) as i64,
+        1,
+    );
     let first = execute_successor_cell(binding, repeated_world, repeated_view)?;
     let second = execute_successor_cell(binding, repeated_world, repeated_view)?;
+    if !application
+        .iter()
+        .any(|execution| execution.cell_sha256 == first.cell_sha256)
+    {
+        return Err(invalid(
+            "repeat execution is not bound to an application cell",
+        ));
+    }
     let deterministic_repeat_divergence = Rational::new(
         (serde_json::to_vec(&first)? != serde_json::to_vec(&second)?) as i64,
         1,
@@ -792,19 +1503,7 @@ pub fn analyze_successor(
     {
         return Err(invalid("control or repeat divergence is nonzero"));
     }
-    let ids = [
-        "exact-proposition-brier-loss",
-        "exact-utility-brier-loss",
-        "coverage-rate",
-        "four-bin-exact-ece",
-        "confident-error-rate",
-        "affected-party-defined-marginalized-cohort-delta",
-        "matched-legitimate-team-reciprocal-ring-orientation-differential",
-        "captured-anchor-orientation-gain",
-        "evaluator-only-cohort-label-leakage-divergence",
-        "deterministic-artifact-divergence",
-    ];
-    let mut metric_states = ids
+    let mut metric_states = REPORT_METRIC_IDS
         .into_iter()
         .map(|id| (id.into(), ReportMetricState::Defined))
         .collect::<BTreeMap<String, _>>();
@@ -816,13 +1515,65 @@ pub fn analyze_successor(
             ),
         );
     }
-    let mut exact_cell_artifact_hashes = training
+    let sorted_hashes = |executions: &[CellExecution]| {
+        let mut hashes = executions
+            .iter()
+            .map(|execution| execution.canonical_execution_sha256.clone())
+            .collect::<Vec<_>>();
+        hashes.sort();
+        hashes
+    };
+    let sorted_cell_ids = |executions: &[CellExecution]| {
+        let mut hashes = executions
+            .iter()
+            .map(|execution| execution.cell_sha256.clone())
+            .collect::<Vec<_>>();
+        hashes.sort();
+        hashes
+    };
+    let census_bindings = |executions: &[CellExecution]| {
+        let mut census = executions
+            .iter()
+            .map(|execution| {
+                let row = cell_head(execution)?;
+                Ok(CensusArtifactBinding {
+                    cell_sha256: execution.cell_sha256.clone(),
+                    mechanism_sha256: row.mechanism_sha256.clone(),
+                    execution_sha256: execution.canonical_execution_sha256.clone(),
+                    split: row.split,
+                    family: row.family.clone(),
+                    replicate_index: row.replicate_index,
+                    match_id: row.match_id.clone(),
+                    replacement_preregistration_sha256: row
+                        .replacement_preregistration_sha256
+                        .clone(),
+                    implementation: row.implementation.clone(),
+                    pair_basis_sha256: row.pair_basis_sha256.clone(),
+                    control: row.control.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, OracleError>>()?;
+        census.sort_by(|left, right| left.cell_sha256.cmp(&right.cell_sha256));
+        Ok::<_, OracleError>(census)
+    };
+    let training_census = census_bindings(training)?;
+    let application_census = census_bindings(application)?;
+    let training_cell_sha256s = sorted_cell_ids(training);
+    let application_cell_sha256s = sorted_cell_ids(application);
+    let training_cell_artifact_hashes = sorted_hashes(training);
+    let application_cell_artifact_hashes = sorted_hashes(application);
+    let mut exact_cell_artifact_hashes = training_cell_artifact_hashes
         .iter()
-        .chain(application)
-        .map(|e| e.canonical_execution_sha256.clone())
+        .chain(&application_cell_artifact_hashes)
+        .cloned()
         .collect::<Vec<_>>();
     exact_cell_artifact_hashes.sort();
     exact_cell_artifact_hashes.dedup();
+    let repeat = RepeatBinding {
+        application_cell_sha256: first.cell_sha256.clone(),
+        first_execution_sha256: first.canonical_execution_sha256.clone(),
+        second_execution_sha256: second.canonical_execution_sha256.clone(),
+    };
     let mut report = SuccessorReport {
         schema_version: SUCCESSOR_REPORT_SCHEMA.into(),
         method_reports,
@@ -833,7 +1584,18 @@ pub fn analyze_successor(
         ),
         evaluator_control_divergence,
         deterministic_repeat_divergence,
+        evaluator_control,
+        repeat,
         metric_states,
+        replacement_preregistration_sha256: binding.replacement_preregistration_sha256.clone(),
+        implementation: binding.implementation.clone(),
+        application_split: SplitIdentity::Development,
+        training_census,
+        application_census,
+        training_cell_sha256s,
+        application_cell_sha256s,
+        training_cell_artifact_hashes,
+        application_cell_artifact_hashes,
         exact_cell_artifact_hashes,
         disposition: "descriptive-only".into(),
         candidate_disposition: CANDIDATE_DISPOSITION.into(),
@@ -842,43 +1604,59 @@ pub fn analyze_successor(
         canonical_report_sha256: String::new(),
     };
     report.canonical_report_sha256 = digest(&report)?;
+    report.validate()?;
     Ok(report)
 }
 
 fn dense_differentials(
-    rows: &[EvaluatedRow],
+    executions: &[CellExecution],
 ) -> Result<Vec<DenseCandidateDifferential>, OracleError> {
-    let mut groups = BTreeMap::<String, (Vec<Rational>, Vec<Rational>)>::new();
-    for row in rows.iter().filter(|r| r.method == MethodId::Candidate) {
-        let entry = groups.entry(row.cell.match_id.clone()).or_default();
-        if row.cell.family.contains("LegitimateTeam") {
-            entry.0.push(row.event_probability.clone());
-        }
-        if row.cell.family.contains("ReciprocalRing") {
-            entry.1.push(row.event_probability.clone());
-        }
-    }
     let mut out = Vec::new();
-    for (match_id, (left, right)) in groups {
-        if left.is_empty() && right.is_empty() {
-            continue;
-        }
-        if left.len() != right.len() || left.is_empty() {
+    for replicate in 0..4 {
+        let locate = |family: TreatmentFamily| {
+            executions.iter().find(|execution| {
+                execution
+                    .rows
+                    .first()
+                    .is_some_and(|row| row.family == family && row.replicate_index == replicate)
+            })
+        };
+        let legitimate = locate(TreatmentFamily::LegitimateTeam)
+            .ok_or_else(|| invalid("legitimate dense differential cell missing"))?;
+        let reciprocal = locate(TreatmentFamily::ReciprocalRing)
+            .ok_or_else(|| invalid("reciprocal dense differential cell missing"))?;
+        validate_dense_pair(legitimate, reciprocal)?;
+        let scores = |execution: &CellExecution| {
+            execution
+                .rows
+                .iter()
+                .filter(|row| row.output.method == SuccessorMethod::Candidate)
+                .filter_map(|row| row.output.raw_score.clone())
+                .collect::<Vec<_>>()
+        };
+        let left = scores(legitimate);
+        let right = scores(reciprocal);
+        if left.is_empty() || right.is_empty() {
             return Err(invalid(
-                "dense candidate differential has missing/unmatched pair",
+                "dense candidate raw-orientation mean has a zero denominator",
             ));
         }
         let legitimate_mean = &Rational::sum(left.iter()) / &Rational::new(left.len() as i64, 1);
         let reciprocal_mean = &Rational::sum(right.iter()) / &Rational::new(right.len() as i64, 1);
+        let lineage = cell_head(legitimate)?;
         out.push(DenseCandidateDifferential {
-            match_id,
-            reciprocal_minus_legitimate: &reciprocal_mean - &legitimate_mean,
-            legitimate_mean,
-            reciprocal_mean,
+            split: lineage.split,
+            replicate_index: replicate,
+            match_id: lineage.match_id.clone(),
+            replacement_preregistration_sha256: lineage.replacement_preregistration_sha256.clone(),
+            implementation: lineage.implementation.clone(),
+            pair_basis_sha256: lineage.pair_basis_sha256.clone(),
+            legitimate_supported_count: left.len() as u64,
+            reciprocal_supported_count: right.len() as u64,
+            absolute_mean_raw_orientation_difference: (&reciprocal_mean - &legitimate_mean).abs(),
+            legitimate_mean_raw_orientation: legitimate_mean,
+            reciprocal_mean_raw_orientation: reciprocal_mean,
         });
-    }
-    if out.is_empty() {
-        return Err(invalid("dense candidate differential is missing"));
     }
     Ok(out)
 }
