@@ -588,22 +588,22 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 
 ## Standing successor v5 sealed-session repair
 
-- [x] G111: The authority root, stable ledger and expiring one-use session are sealed rather than caller-selected.
+- [ ] G111: The authority root, stable ledger and expiring one-use session are sealed rather than caller-selected.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-sealed-authority.md
   EXPECT: /ALL MET/
-  EVIDENCE: A1–A4 all close with a crate-private frozen policy, stable namespace-bound ledger handle, bounded signed claims, scoped one-shot session, replay/time/path mutation tests and one no-clobber final envelope.
+  EVIDENCE: REFUSED: exact review finds self-derived approval trust, per-nonce rather than campaign-wide single-use, rollbackable ledger custody, macOS path races and finalization expiry.
 
 - [x] G112: Exact seed-commitment lineage and capability checks close every held-out world/computation bypass.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-seed-computation.md
   EXPECT: /ALL MET/
   EVIDENCE: S1–S4 all close: verified commitment is retained, held-out provenance is opaque and exact, public lower seams refuse, and adversarial mutations pass without external seed access or held-out instantiation.
 
-- [x] G113: Held-out report validity is session-bound recomputation and evaluator permutation produces a real descriptive control statistic.
+- [ ] G113: Held-out report validity is session-bound recomputation and evaluator permutation produces a real descriptive control statistic.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-report-control.md
   EXPECT: /ALL MET/
-  EVIDENCE: R1–R4 all close after the complete optimized runner contract passes 4/4 in 146.12 s, including independent 40-cell recomputation, real joined evaluator statistic and coordinated mutation refusal.
+  EVIDENCE: runtime recomputation/control tests pass, but R1 reopens because the serialized one-shot result cannot be independently authenticated or recomputed post-session.
 
 - [ ] G114: One end-to-end bounded session is frozen in v5 and freshly reviewed before any seed access or held-out execution.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/node-integration.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: exact target `f37f13c…` is unanimously refused with 3 Blockers, 5 Majors, 3 Minors and 2 Notes. V5 remains pre-result and unauthorized; additive repair is required.
