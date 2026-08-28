@@ -654,3 +654,27 @@ Depth: tree 4   Mode: orchestrated brownfield implementation
 - 2026-08-28: Sealed-session core froze at `b19d47b64154f3732d23fba21fd3165e22deda5b`. The additive v5 fixture has bytes SHA-256 `e04a58b8…` and exact held-out cell-set SHA-256 `13fb5c9b…`; authority, seed and execution remain absent. Focused authority/world/adapter/v4/v5 and lint checks pass. The exhaustive development-only report mutation test remains pending after exceeding ten minutes without failure output.
 - 2026-08-28: The exhaustive runner contract completes 4/4 under optimized exact arithmetic in 146.12 s, and the reproducible v5 core aggregate closes all 12 leaf gates. Historical decision/review replay, 21 v3 mutations, v4 fixture compatibility and OKF/index coverage pass. I1–I4 are satisfied; fresh isolated exact-target review remains the only open integration gate.
 - 2026-08-28: Three isolated reviews unanimously REFUSE exact v5 target `f37f13ce33be3e7a5ea4ffda0d54f49a0635809a`. Strongest consolidation is 3 Blockers, 5 Majors, 3 Minors and 2 Notes. Approval identity is self-derived, single-use is per nonce rather than campaign, local replay state is rollbackable, macOS/publication races and expiry remain, and the saved result is not independently bounded/auditable. V5 authorizes nothing and no protected state was touched.
+
+## Standing successor v6 independent custody and durable audit
+
+Depth: tree 4   Mode: orchestrated protocol implementation
+
+### Decision packet
+
+- **Problem:** v5 cannot honestly enforce global one-run custody with operator-owned files and cannot independently verify its serialized one-shot result.
+- **Selected path:** separate signed approval from run authorization; require an independently administered append-only campaign custodian with atomic singleton claim and signed transition proofs; publish a self-contained authenticated envelope with a bounded non-executing offline verifier.
+- **Repository boundary:** implement protocol types, canonicalization, signature/proof verification, in-memory conformance tests, descriptor-relative local staging and offline audit. Do not implement an operator-owned production custodian fallback. Missing external custody must refuse before seed access.
+- **Evidence boundary:** transparency-ledger and computational-provenance literature supports append-only verifiability and complete replication metadata, not RataHQ's exact protocol or empirical validity.
+- **Non-goals:** no seed access, authorization, ledger/custodian mutation, held-out world/result, algorithm-found claim, threshold promotion, external-validity/fairness/privacy sufficiency claim or production integration.
+
+### Tree
+
+- 19 Move v5 authority to independent custody and durable audit .......... G115–G118
+  - 19.1 Freeze approval receipt and campaign custodian protocol .......... `gates/standing-successor-v6/leaf-approval-custody.md`
+  - 19.2 Implement safe publication and bounded offline verifier .......... `gates/standing-successor-v6/leaf-publication-audit.md`
+  - 19.3 Freeze complete interpretation semantics ........................ `gates/standing-successor-v6/leaf-interpretation.md`
+  - 19.4 Integrate findings, freeze and exact-target review ............... `gates/standing-successor-v6/node-integration.md`
+
+### Status log
+
+- 2026-08-28: Stage 19 opens from v5 refusal. Fresh arXiv review selects independently verifiable append-only custody plus a complete offline replication package. Repository-local self-custody is now an explicit forbidden fallback; v6 cannot execute without external independently administered receipts.
