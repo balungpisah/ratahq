@@ -55,3 +55,5 @@ The positive case is useful because evidence crosses a boundary without semantic
 An unmapped, over-limit, cyclic, incompatible, unapproved, expired, or purpose-empty route returns no semantic eligibility. That result means “no justified path,” not falsehood, low quality, or distrust. The reason trace identifies the stopping relation without exposing protected source content.
 
 This policy selects no ontology language, mapping algorithm, attenuation schedule, graph database, protocol, or implementation language.
+
+The Stage 11 [standing computation contract](../trust/standing-propagation-computation-contract.md) consumes only paths already admitted by this policy in an immutable eligibility snapshot. Its edge attenuation, restart, clipping, depth and dependency values may reduce eligible positive mass but can never convert terminal discovery, broader-to-narrower, cyclic, incompatible, unapproved or purpose-empty routes into propagating edges. [`ContextualTypedLipschiTrust-Exp-1`](../trust/standing-propagation-method-selection.md) is experimental only; production remains direct evidence/no propagation.

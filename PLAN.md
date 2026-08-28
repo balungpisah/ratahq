@@ -395,3 +395,55 @@ Depth: tree 10   Operating mode: unlazy orchestrated repair
 - 2026-08-28: All five rejected reviews and reconciliations are exact/complete and 116 destructive mutations pass. N6/G73 remain open for another independent exact-commit review; implementation remains unauthorized.
 - 2026-08-28: The independent cold review of exact clean commit `e79bd4d…` returned `Ready with bounded nonblocking corrections`, zero Blockers, zero Majors, two Minors and five Notes. Its exact 448-line report is preserved and SHA-bound; the two bounded wording/chronology Minors are repaired and protected by mutations 117–118. N6/G73 await only immutable passing-review evidence and final aggregate replay; implementation remains unauthorized.
 - 2026-08-28: Immutable evidence binds the passing report to reviewed commit `e79bd4d…` and its two bounded corrections to descendant commit `cfb0448…`. The evidence checker, 118 mutations, all repair leaves, historical suites, OKF/index validation and diff hygiene pass; N6/G73 are closed for conceptual semantic review only. No implementation or production authorization follows.
+
+## Standing propagation and operational tuning selection
+
+Depth: tree 11   Mode: unlazy orchestrated   Operating mode: NeuroArxiv brownfield
+
+### Decision packet
+
+- **Mechanism:** select one falsifiable algorithmic system for contextual standing and trust ripple over the already-governed typed eligible graph, or retain direct evidence/no propagation if propagation cannot beat it safely.
+- **Success:** one exact experimental or production disposition; a deterministic computation contract; typed governed parameters; safe immutable live releases; attack, balance, calibration and drift monitoring; an offline simulator; constitutional governance; complete candidate accounting; and an exact-commit independent review with no unresolved Blocker or Major.
+- **Non-goals:** no production service, schema, endpoint, dependency, deployment or numeric production calibration; no reopening the stage-10 identity/integration semantic gate without a demonstrated contradiction; no universal human rank.
+- **Existing seams:** authoritative evidence and lifecycle state remain separate from policy/ontology eligibility, derived graph snapshots, method specifications, run records, explanations and presentations. Deterministic full rebuild remains the correctness oracle; incremental computation is only an equivalent optimization.
+- **Constitutional constraints:** semantic policy decides where trust may travel; algorithms only decide how far. Consent, privacy, noninterference, consequence limits, Common-independence for material/high derivations, and output authority are invariants rather than tunable parameters.
+- **Operational constraints:** Rust/PostgreSQL/Tokio/Axum remain conceptual selections; releases activate only at run boundaries; every run is pinned to immutable method and parameter versions; rollback is a new auditable successor; kill switches may narrow or disable but never widen authority.
+- **Evidence constraints:** the earlier 32-record/four-finalist study established constraints only. This stage must account for its new search candidates, distinguish full-text, abstract-only, source fact, repository fact, synthesis and intuition, and keep no propagation eligible to win.
+- **Search space:** `cs.SI`, `cs.CR`, `cs.GT`, `cs.IR`, and `cs.LG`; mechanism phrases: `trust propagation reputation systems`, `personalized PageRank trust`, `sybil-resistant reputation ranking`, `bounded influence reputation`, `flow-based trust networks`, and `collusion attack reputation systems`; current eight-year screen plus older verified foundational sources where load-bearing.
+- **Open facts:** lawful historical replay availability, real graph scale/topology, acceptable domain-specific utility/fairness measures, base rates for verified outcomes and attacks, institutional reviewers, and defensible numeric thresholds are unknown.
+
+### Ownership contract
+
+- Research/selection leaf owns `knowledge/references/standing-propagation-arxiv-search-ledger-2026-08-28.md`, `knowledge/prior-art/standing-propagation-selection-research.md`, and `knowledge/trust/standing-propagation-method-selection.md` only.
+- Computation/parameters leaf owns `knowledge/trust/standing-propagation-computation-contract.md` and `knowledge/trust/standing-parameter-registry.md` only.
+- Release/governance leaf owns `knowledge/operations/method-release-and-live-tuning.md` and `knowledge/governance/standing-method-governance.md` only.
+- Monitoring/simulation leaf owns `knowledge/operations/propagation-observability-and-attack-monitoring.md`, `knowledge/trust/standing-simulator-and-falsification.md`, and `knowledge/trust/standing-propagation-stress-scenarios.md` only.
+- Integration/review leaf owns cross-card repairs to the sixteen named existing consumers, `knowledge/vision/vocabulary.md`, `knowledge/index.md`, `knowledge/log.md`, stage scripts, mutation fixtures, review evidence metadata and verbatim review preservation. It may not weaken settled identity/integration semantics or claim empirical validation.
+- Driver owns `PLAN.md`, `GATES.md`, branch verification, exact commits, review dispatch, finding reconciliation and final audit. Leaves request cross-links rather than editing another leaf's files.
+
+### Tree
+
+- 11 Select and govern standing propagation and tuning ................ G74–G80
+  - 11.1 Research and select one experimental/production disposition ... `gates/standing-propagation/leaf-research-selection.md` R1–R6
+  - 11.2 Specify computation and every governed parameter family ....... `gates/standing-propagation/leaf-computation-parameters.md` C1–C7
+  - 11.3 Specify immutable live releases and constitutional governance . `gates/standing-propagation/leaf-release-governance.md` G1–G7
+  - 11.4 Specify observability, attacks, simulator and falsification .... `gates/standing-propagation/leaf-monitoring-simulation.md` M1–M7
+  - 11.5 Integrate consumers, glossary, checks and exact review ......... `gates/standing-propagation/node-integration-review.md` I1–I7
+
+### Validation sequence
+
+1. Preserve the exact search ledger and isolated paper reads; score and disposition every candidate.
+2. Re-run every leaf gate from the driver and adversarially inspect one passed gate per leaf.
+3. Integrate cross-card semantics, index/log/glossary, deterministic checks and destructive mutations.
+4. Replay all historical repository gates without converting textual checks into semantic proof.
+5. Commit a clean exact conceptual baseline and commission a cold adversarial review whose complete report is written first to a unique temporary Markdown file outside the repository.
+6. Preserve the completed report verbatim, reconcile every Blocker, Major, Minor and retained Note, repair and mutation-test accepted findings, and repeat exact-commit review if any unresolved Blocker or Major remains.
+
+### Status log
+
+- 2026-08-28: Stage 11 opened from clean `main` at `e9e38339412d480d226d5de73d3d7857fdf79678`. Research and conceptual design are authorized; application implementation is not.
+- 2026-08-28: Release/governance leaf completed 7/7 gates. Parent replay passed OKF validation and the leaf ledger; adversarial inspection confirmed exact run-boundary pinning, stale-instance refusal, narrowing-only emergency action, successor rollback, public manifests, separated roles and anti-targeting rules without implementation or empirical claims.
+- 2026-08-28: Research/selection leaf completed 6/6 gates with 31 uniquely accounted arXiv records plus six direct primary sources and seven isolated reads (two full-text, five abstract-only). Parent replay confirmed the experiment-only `ContextualTypedLipschiTrust-Exp-1` decision, production no-propagation/direct-evidence default, explicit runner-up losses, source-specific traps and the still-open empirical cold-start question.
+- 2026-08-28: Monitoring/simulation leaf completed 7/7 gates. Parent replay confirmed scoped denominators and privacy/nonclaim rules, all named attacks and 1/10/100/1,000 budgets, 20 structured scenarios, deterministic honest/adversarial families, direct/Bayesian/bounded/no-propagation comparators, prospective threshold forms without invented production values, shadow-only advancement and fail-closed reversion.
+- 2026-08-28: Computation/parameters leaf completed 7/7 gates. Parent replay confirmed one exact rational positive-only clipped-restart oracle with row-substochastic normalization, sink conservation, hard depth, deterministic trace and zero-tolerance semantic rebuild equivalence, plus 22 governed parameter families; only four experiment-control starting states are set and every uncalibrated value remains unset/refuse.
+- 2026-08-28: Integration closed I1–I5 and root G74–G79. Parent replay passes 46 decision mutations, 14 review-checker mutations, OKF/index coverage and the full historical aggregate (`ALL_STANDING_PROPAGATION_GATES_OK`); only the driver-owned exact-commit cold review and reconciliation gates I6–I7/G80 remain open.

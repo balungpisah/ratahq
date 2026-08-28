@@ -82,3 +82,5 @@ This contract does not select a CI service, orchestrator, feature-flag product, 
 - [Propagation falsification protocol](../trust/propagation-falsification-protocol.md) gates propagation methods independently of deployment.
 - [Projection lifecycle delivery](../trust/projection-lifecycle-delivery.md) governs invalidation and downstream notice.
 - [Software supply chain and delivery](software-supply-chain-and-delivery.md) establishes artifact provenance.
+
+For standing computation, the more specific [method release and live tuning contract](method-release-and-live-tuning.md) replaces mutable feature-flag or environment-value tuning with immutable signed `MethodRelease`/`ParameterSetVersion` pairs, atomic run-boundary activation, stale-instance refusal, narrowing-only kill actions and successor-only rollback. [Standing method governance](../governance/standing-method-governance.md) separates proposal, validation, independent review, approval, activation, suspension and retirement. No Common or recipient propagation release exists; production remains direct evidence/no propagation and no deployment is authorized.

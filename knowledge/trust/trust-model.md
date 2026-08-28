@@ -43,4 +43,8 @@ The graph may span the same RataHQ system so that trust can bridge disconnected 
 - Direct experience has a declared update relationship to portable prior trust.
 - Retraction or dispute changes eligible derivations without pretending the original event never existed.
 
-This is the current **conceptual model and knowledge foundation**, not a selected architecture. Conceptual architecture begins only after these object, authority, eligibility, lifecycle, and refusal contracts can be applied consistently to representative journeys. No storage, service, formula, protocol, or implementation language is selected here.
+## Standing-method disposition
+
+The current [standing-method decision](standing-propagation-method-selection.md) authorizes one clipped-restart family only as an offline and non-person-affecting shadow falsification target. Its [computation contract](standing-propagation-computation-contract.md) and [parameter registry](standing-parameter-registry.md) do not authorize a person-facing output, production calibration, service or deployment. Production continues to use direct evidence/no propagation; Common and recipient-relative propagation remain disabled.
+
+This is the current **conceptual model and knowledge foundation**, not an implementation authorization. The Stage 11 experimental formula is selected only as a falsifiable conceptual target; no production formula, storage, service, endpoint, deployment or numeric production calibration is selected here.

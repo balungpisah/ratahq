@@ -189,3 +189,7 @@ Release is blocked by a derived writer to authoritative state; substantive selec
 ## Technology-selection boundary
 
 This contract selects the acyclic selection/derivation phase semantics, immutable authorizations and observed records, dependency direction, freshness, invalidation, rebuild, replay, equivalence, and failure behavior. It does not select a graph database, relational engine, stream processor, batch system, cache, search engine, numerical library, cryptographic proof system, method, programming language, deployment topology, or blockchain. All such mechanisms are replaceable adapters or implementation choices and never truth.
+
+## Standing-method release specialization
+
+The Stage 11 [standing computation contract](../trust/standing-propagation-computation-contract.md) binds one immutable signed `MethodRelease`, one complete compatible `ParameterSetVersion` and one activation epoch into Phase 3, then repeats the actually loaded identities in Phase 4. The [live-tuning contract](../operations/method-release-and-live-tuning.md) permits activation only at a new run boundary, forbids mid-run substitution, makes stale or mixed instances fail closed, and treats rollback as a new auditable successor. This specializes the derived-view protocol without authorizing implementation or production propagation; direct evidence/no propagation remains serving behavior.
