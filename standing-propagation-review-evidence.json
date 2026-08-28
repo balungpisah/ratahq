@@ -1,0 +1,24 @@
+{
+  "reviewed_commit": "33adfd913478701384a2f7e3e9d29e81c93679de",
+  "reconciliation_commit": "0d3eec196986faea0d2bae83502830df1bf56e49",
+  "temporary_report_path": "/private/tmp/ratahq-stage11-coldreview-E7BQEa/ratahq-stage11-final-cold-review-33adfd9.md",
+  "report_path": "knowledge/references/ratahq-okf-0.2-standing-propagation-final-cold-review-33adfd9.md",
+  "report_sha256": "2ca52faa7d72aabfbcbbb4c410947154ebc25b8b98f5edff242ceb1a51004ad1",
+  "report_line_count": 362,
+  "reconciliation_path": "knowledge/prior-art/standing-propagation-final-cold-review-reconciliation.md",
+  "verdict": "Ready for Stage 11 conceptual completion with four bounded nonblocking evidence notes",
+  "blockers": 0,
+  "majors": 0,
+  "minors": 0,
+  "notes": 4,
+  "unresolved_blockers": [],
+  "unresolved_majors": [],
+  "finding_ids": [
+    "SP-NOTE-01",
+    "SP-NOTE-02",
+    "SP-NOTE-03",
+    "SP-NOTE-04"
+  ],
+  "reviewed_at": "2026-08-28",
+  "reviewer": "independent final cold-review agent final_cold_review_33adfd9"
+}

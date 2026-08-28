@@ -417,9 +417,9 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [x] G79: Stage checks, destructive mutations, OKF/index coverage, placeholder scan and every historical gate pass from a clean conceptual tree without claiming empirical or implementation proof.
   CHECK: bash scripts/test_standing_propagation_decision.sh
   EXPECT: /ALL_STANDING_PROPAGATION_GATES_OK/
-  EVIDENCE: Parent replay passes 117 decision mutations (76 retained plus 41 renewed/follow-up), 14 review-verifier mutations, all 27 leaf gates, OKF/index coverage, placeholder/diff hygiene and the complete historical aggregate, ending `ALL_STANDING_PROPAGATION_GATES_OK`. Integration I1–I6 are closed; I7/G80 alone remain open for final exact-commit review.
+  EVIDENCE: Final parent replay passes 134 decision mutations, 14 review-verifier mutations, all 27 leaf and seven integration gates, tracked final-review verification, OKF/index coverage, placeholder/diff hygiene and the complete historical aggregate, ending `ALL_STANDING_PROPAGATION_GATES_OK`.
 
-- [ ] G80: A fresh independent review of an exact clean commit reports no unresolved Blocker or Major, and every Blocker, Major, Minor and retained Note has an explicit preserved disposition.
+- [x] G80: A fresh independent review of an exact clean commit reports no unresolved Blocker or Major, and every Blocker, Major, Minor and retained Note has an explicit preserved disposition.
   CHECK: python3 scripts/check_standing_propagation_review.py standing-propagation-review-evidence.json
   EXPECT: /STANDING PROPAGATION REVIEW: verified/ and /REVIEW BLOCKERS: 0/ and /REVIEW MAJORS: 0/
-  EVIDENCE: pending
+  EVIDENCE: The independent final review of exact clean commit `33adfd913478701384a2f7e3e9d29e81c93679de` was completed first in unique external Markdown, then preserved verbatim at 362 lines/SHA-256 `2ca52faa7d72aabfbcbbb4c410947154ebc25b8b98f5edff242ceb1a51004ad1`. It reports `Ready for Stage 11 conceptual completion with four bounded nonblocking evidence notes`, 0 Blocker/0 Major/0 Minor/4 Note and zero unresolved Blockers/Majors. Reconciliation commit `0d3eec196986faea0d2bae83502830df1bf56e49` retains all four Notes as downstream gates; the tracked verifier passes.

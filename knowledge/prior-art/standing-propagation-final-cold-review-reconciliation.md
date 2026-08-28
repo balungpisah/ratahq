@@ -21,9 +21,9 @@ The [verbatim 362-line final report](../references/ratahq-okf-0.2-standing-propa
 
 Review verdict: **Ready for Stage 11 conceptual completion with four bounded nonblocking evidence notes**. Finding counts: **0 Blocker, 0 Major, 0 Minor, 4 Note**. The report records zero unresolved Blockers and zero unresolved Majors.
 
-Reconciliation commit: `PENDING_DRIVER_RECONCILIATION_COMMIT`
+Reconciliation commit: `0d3eec196986faea0d2bae83502830df1bf56e49`
 
-The token above is the only driver-owned value in this register. After this integration is committed, the driver must replace it with the full lowercase 40-character reconciliation commit named by `standing-propagation-review-evidence.json`; the reviewed commit, reconciliation commit, report digest, `362 lines`, verdict, counts and zero-unresolved statement must then agree exactly with the tracked evidence and `scripts/check_standing_propagation_review.py`.
+The tracked `standing-propagation-review-evidence.json` names that exact full reconciliation commit. The reviewed commit, reconciliation commit, report digest, `362 lines`, verdict, counts and zero-unresolved statement agree exactly with the tracked evidence and `scripts/check_standing_propagation_review.py`.
 
 ## Complete ordered disposition
 
@@ -38,4 +38,4 @@ The rows remain in exact final-report order. Each Note is retained, not dismisse
 
 ## Completion boundary
 
-This reconciliation records a passing conceptual review, not implementation, integration, empirical usefulness, calibrated attack resistance, production monitoring, fairness, privacy, remedy effectiveness, person-facing propagation or deployment. I7 remains open until the driver supplies a tracked evidence JSON file naming the final full reconciliation commit and `scripts/check_standing_propagation_review.py` verifies the immutable report, metadata, ordered rows and complete reconciliation against repository history.
+This reconciliation records a passing conceptual review, not implementation, integration, empirical usefulness, calibrated attack resistance, production monitoring, fairness, privacy, remedy effectiveness, person-facing propagation or deployment. I7 and G80 close only after tracked evidence names the final full reconciliation commit and `scripts/check_standing_propagation_review.py` verifies the immutable report, metadata, ordered rows and complete reconciliation against repository history. That verification is now tracked and passing.
