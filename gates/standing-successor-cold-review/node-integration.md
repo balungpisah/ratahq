@@ -15,5 +15,5 @@
 - [x] I5: Focused and historical regressions pass after reconciliation, with no successor result artifact and no preregistered held-out execution.
   EVIDENCE: Focused aggregate returns `ALL_STANDING_SUCCESSOR_COLD_REVIEW_GATES_OK`; the complete historical chain returns `ALL_STANDING_PROPAGATION_GATES_OK`. Both verify no pilot-v2 report artifact and never invoke a successor runner, which does not exist.
 
-- [ ] I6: The exact review evidence and final execution authority are committed from a clean tree.
-  EVIDENCE: pending
+- [x] I6: The exact review evidence and final execution authority are committed from a clean tree.
+  EVIDENCE: Review baseline `1c47688843375fb113e6713d561e01f76f52d4bb`, reconciliation baseline `b991e14b98dac7e6ea07da9b87c10d8c9911a3bd`, evidence commit `c0b9e42f2040140d060946e690530376e0453292` and verified integration baseline `5b704dec87644f5af7028f457c0ab36fc19c0dc9` preserve chronology. Final authority is held-out execution refused and production unauthorized.
