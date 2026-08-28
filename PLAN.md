@@ -503,3 +503,37 @@ Depth: tree 13   Mode: frozen synthetic mechanism falsification
 - 2026-08-28: Preregistration and implementation froze before held-out execution at exact commit `1abcf18328d352ade6d94e62a4ed211da25aee0e`; canonical preregistration SHA-256 is `80ed06a5d274648100d24ce66eb4ed6bcfd4b38f9b02a298cf822cc139d26021`.
 - 2026-08-28: The preserved pilot records seven invariant passes and one captured-anchor failure at exact gain `1/16`; no propagation remains `0`. Seven mandatory comparators and independent review remain missing, behaviorally complete scenarios remain zero and advancement disposition is `rejected-no-propagation-retained`. Focused and complete historical aggregates pass; exact evidence commit binding remains.
 - 2026-08-28: Exact result baseline `827f47525ab8f7cfda03e9c5dd24831c25b1afc3` binds the rejected report, deterministic replay test, gate ledger and bounded OKF evidence. G86–G90 and I1–I5 close without authorizing propagation or modifying the failed preregistration.
+
+## Standing comparator readiness and successor preregistration
+
+Depth: tree 14   Mode: orchestrated brownfield experiment construction
+
+### Decision packet
+
+- **Mechanism:** make the seven missing comparator families and independently generated honest-world outcomes executable through an exact, deterministic, synthetic-only experiment seam.
+- **Success:** bounded prior-art refresh; one frozen comparator/world contract; all seven baselines executable; latent truth separated from graph evidence; matched honest and adversarial families; exact successor preregistration committed before held-out execution; reproducible gates and historical compatibility.
+- **Constraints:** preserve pilot 1 byte-for-byte; reuse the Rust exact-rational/quarantine boundary; no real-person data; no network, service, persistence or production surface; no floating-point ambiguity; no learned/tuned parameters; missing evidence remains explicit; no held-out result may be observed before the preregistration commit.
+- **Non-goals:** no production algorithm selection, promotion, field validation, person ranking, fairness/privacy sufficiency claim, representative-population claim, independent approval or post-result tuning.
+- **Safe state:** every comparator and world remains synthetic and quarantined; successor evaluation is fail-closed and no propagation wins ties, missingness or unknowns.
+
+### Shared contract and ownership
+
+- Research owns `knowledge/prior-art/standing-comparator-execution-research.md` and its bounded search ledger; it recommends exact formulas but does not edit Rust.
+- Comparator implementation owns `src/comparators.rs` and `tests/comparator_contract.rs`; the public input/output contract uses canonical IDs, exact rationals, explicit uncertainty/missingness and deterministic ordered artifacts.
+- World construction owns `src/experiment_world.rs` and `tests/experiment_world_contract.rs`; latent truth is generated first and observations derive through a separate deterministic channel with no reverse read.
+- Successor preregistration owns `src/successor_preregistration.rs`, its binary, fixture and contract tests; it may consume comparator/world schemas but cannot execute held-out cells.
+- The driver alone owns shared exports, aggregate scripts, root documentation, integration gates and commits.
+
+### Tree
+
+- 14 Build comparator readiness and freeze successor preregistration ..... G91–G95
+  - 14.1 Refresh prior art and freeze the implementation contract ........ `gates/standing-comparator-readiness/leaf-research-contract.md` R1–R5
+  - 14.2 Implement all seven exact comparator baselines ................. `gates/standing-comparator-readiness/leaf-comparators.md` C1–C6
+  - 14.3 Implement honest worlds and independent outcomes ............... `gates/standing-comparator-readiness/leaf-worlds-outcomes.md` W1–W6
+  - 14.4 Freeze the successor preregistration before results ............ `gates/standing-comparator-readiness/leaf-successor-preregistration.md` P1–P6
+  - 14.5 Integrate gates, evidence, exact commits and historical replay .. `gates/standing-comparator-readiness/node-integration.md` I1–I6
+
+### Status log
+
+- 2026-08-28: Stage 14 opened from clean Stage-13 closure `6cccd42bd9f50f3b5d0dcd50df1e178f42d390f6` after user approval. Brownfield prior-art research, synthetic comparator/world implementation and a pre-result successor preregistration are authorized; held-out execution and production integration are not.
+- 2026-08-28: Research contract closes R1–R5 after three bounded fresh searches and three isolated full-text reads. The selected additive seam fixes seven exact comparator formulas, dependency/missingness semantics and a one-way truth → independent topology/cohort → observation → evaluation world boundary; implementation leaves may now proceed without changing pilot 1.
