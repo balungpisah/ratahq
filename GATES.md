@@ -485,15 +485,15 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay passes all five research gates. Three deterministic no-widen searches produced a bounded 17 category-record/14 unique-paper inventory; three isolated full-text reads ground exact evidence/Bayesian, bounded-path and topology-sensitive comparator choices without claiming exhaustive coverage.
 
-- [ ] G92: All seven previously unavailable comparators execute deterministically through one typed exact-rational interface without changing pilot 1.
+- [x] G92: All seven previously unavailable comparators execute deterministically through one typed exact-rational interface without changing pilot 1.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-comparators.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending comparator implementation and adversarial tests
+  EVIDENCE: Parent replay passes six comparator gates and five contract tests. Seven methods share canonical exact inputs, dependency/missingness rules, hard resource caps, same-world enforcement, ordered quarantined outputs and adversarial coverage.
 
-- [ ] G93: Honest-world construction separates latent outcomes from observed evidence and deterministically covers matched utility, sparse/newcomer and cohort cases.
+- [x] G93: Honest-world construction separates latent outcomes from observed evidence and deterministically covers matched utility, sparse/newcomer and cohort cases.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-worlds-outcomes.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending generator, outcome and leakage tests
+  EVIDENCE: Parent replay passes six world gates and five contract tests. Truth/utility, topology/cohorts, observations and evaluation are one-way; splits genuinely differ; dense pairs are matched; newcomers are sparse/reachable; marginalized missingness is targeted; canonical artifacts are regeneration-validated.
 
 - [ ] G94: A successor preregistration freezes exact generators, splits, metrics, comparator formulas, missingness, multiplicity and fail-closed decision rules before held-out execution.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-successor-preregistration.md

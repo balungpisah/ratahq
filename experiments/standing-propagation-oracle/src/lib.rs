@@ -1,4 +1,6 @@
+pub mod comparators;
 pub mod error;
+pub mod experiment_world;
 pub mod model;
 pub mod oracle;
 pub mod pilot;
