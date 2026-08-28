@@ -566,20 +566,20 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   EXPECT: /ALL MET/
   EVIDENCE: all four authority gates pass: strict Ed25519 claims, system-time expiry, atomic durable single-use nonce consumption, noncloneable permit checks at every held-out seam, unguarded refusal and a capability-typed full path compiled without seed access or held-out instantiation.
 
-- [ ] G107: Every execution and report is recomputed from exact world-bearing inputs and exact frozen bindings rather than accepted through self-hashes.
+- [x] G107: Every execution and report is recomputed from exact world-bearing inputs and exact frozen bindings rather than accepted through self-hashes.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/leaf-provenance-recompute.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: all four provenance gates pass. Analysis reruns every world/view/method before calibration, the v4 fixture supplies the sole exact binding, report validity rebuilds the entire report from exact bundles, and coordinated world/row/report rehash mutations refuse.
 
 - [x] G108: Canonical match IDs, full-population dense pairing, an applied evaluator control and descriptive-only thresholds remove the remaining protocol ambiguity.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/leaf-protocol-controls.md
   EXPECT: /ALL MET/
   EVIDENCE: all four protocol gates pass: canonical split/replicate IDs, 60-target dense means with unavailable=`1/2` and support asymmetry, typed non-no-op evaluator joins over unchanged method outputs, and zero-field descriptive-only decision semantics.
 
-- [ ] G109: Bounded decoding/rational work and immutable v1/v2/v3 evidence close artifact-resource gaps without rewriting history.
+- [x] G109: Bounded decoding/rational work and immutable v1/v2/v3 evidence close artifact-resource gaps without rewriting history.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/leaf-bounded-artifacts.md
   EXPECT: /ALL MET/
-  EVIDENCE: pending
+  EVIDENCE: all four bounded/history gates pass: class-specific predecode caps, pre-BigInt rational grammar limits, unchanged historical fixture/review bytes with 21 v3 verifier mutations, and v4-frozen resource/descriptive caps.
 
 - [ ] G110: A new additive v4 freeze disposes every rejected-v3 finding and receives a fresh exact-target review before seed access.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/node-integration.md

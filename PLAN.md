@@ -633,3 +633,4 @@ Depth: tree 5   Mode: orchestrated brownfield implementation
 ### Status log
 
 - 2026-08-28: Stage 17 opened from the rejected v3 review. No external seed, held-out coordinate, result or authorization artifact may be accessed or generated during implementation and review.
+- 2026-08-28: Core authority/provenance implementation froze at `e3ae6cf0880c0d30c9d1781900fd0ca2b217928d`; the additive v4 preregistration froze at `6b58b7cfb84dbd70b5d54456b36f3b654fa1a840` with fixture bytes SHA-256 `2a13c7c6…` and canonical held-out cell-set SHA-256 `d086f7a8…`. No seed, held-out world, nonce, authorization or result was accessed/created. Fresh exact-target review is next.
