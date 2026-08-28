@@ -14,6 +14,6 @@
   CHECK: python3 scripts/okf_lint.py knowledge --check-index-coverage && bash scripts/test_standing_falsification_pilot.sh
   EVIDENCE: OKF/index coverage is complete and the focused aggregate ends with `ALL_STANDING_FALSIFICATION_PILOT_GATES_OK`.
 
-- [ ] I5: Historical gates pass and the exact report/evidence closure is committed from a clean tree.
+- [x] I5: Historical gates pass and the exact report/evidence closure is committed from a clean tree.
   CHECK: bash scripts/test_standing_propagation_decision.sh && git status --porcelain=v1
-  EVIDENCE: Historical replay ends with `ALL_STANDING_PROPAGATION_GATES_OK`; exact report commit and clean-tree closure remain.
+  EVIDENCE: Historical replay ends with `ALL_STANDING_PROPAGATION_GATES_OK`; exact result baseline `827f47525ab8f7cfda03e9c5dd24831c25b1afc3` binds the preserved report and evidence before this clean-tree closure.
