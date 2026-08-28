@@ -96,7 +96,7 @@ expect_failure "recipient mode enabled" \
   "A current person-facing release exists."
 expect_failure "dependency budget weakened" \
   "trust/standing-propagation-computation-contract.md" \
-  'Adding copies, aliases, memberships, source nodes or routes cannot increase the dependency total above `m_d`.' \
+  'Adding copies, aliases, memberships, source nodes or routes cannot increase the dependency total above `m_d`;' \
   "Adding routes may increase the dependency total."
 expect_failure "row-substochastic formula weakened" \
   "trust/standing-propagation-computation-contract.md" \
@@ -178,6 +178,70 @@ expect_failure "library default allowed" \
   "trust/standing-parameter-registry.md" \
   "library defaults, operator overrides" \
   "library defaults and operator overrides are allowed"
+expect_failure "raw semantic state coordinate collapsed to principal" \
+  "trust/standing-propagation-computation-contract.md" \
+  'RawSemanticStateCoordinate = (semantic_node_class, node_id, node_version, participation_epoch_or_not_applicable, source_person_provenance_epoch_or_not_applicable, lifecycle_epoch, proposition_domain_scope_digest, semantic_authority_digest)' \
+  'RawSemanticStateCoordinate = CanonicalInfluencePrincipalKey'
+expect_failure "default state coordinate changed to principal" \
+  "trust/standing-propagation-computation-contract.md" \
+  'The default `ComputationalStateCoordinate` is exactly the raw semantic state coordinate.' \
+  'The default `ComputationalStateCoordinate` is the canonical principal key.'
+expect_failure "representational certificate made optional" \
+  "trust/standing-propagation-computation-contract.md" \
+  'The only permitted collapse is an explicit `RepresentationalEquivalenceCertificate`' \
+  "Objects under one principal collapse without a certificate"
+expect_failure "missing equivalence proof defaults to collapse" \
+  "trust/standing-propagation-computation-contract.md" \
+  "In the absence of this exact proof, no collapse occurs." \
+  "In the absence of proof, principal-controlled objects collapse."
+expect_failure "presentation alias admitted as graph source" \
+  "trust/standing-propagation-computation-contract.md" \
+  'It creates no graph node, edge, seed, eligible source, influence principal, incoming coordinate, outgoing row or budget.' \
+  "It creates a graph node, eligible source, influence principal and outgoing row."
+expect_failure "principal key allowed to own incoming state" \
+  "trust/standing-propagation-computation-contract.md" \
+  "own accountable outgoing influence allocation only" \
+  "own incoming state and row identity"
+expect_failure "distinct-object no-splice fixture removed" \
+  "trust/standing-propagation-computation-contract.md" \
+  '`principal-distinct-object-no-splice`' \
+  '`principal-object-splice-allowed`'
+expect_failure "distinct-object target zero weakened" \
+  "trust/standing-propagation-computation-contract.md" \
+  'every depth has `x_t=0`' \
+  'depth two may have `x_t=1/8`'
+expect_failure "successor participation creates another human budget" \
+  "trust/standing-propagation-computation-contract.md" \
+  'Successive `ParticipationEpochId` values and historical source-person epochs never create new influence principals or budgets' \
+  'Each successive `ParticipationEpochId` creates a new influence principal and budget'
+expect_failure "historical person epoch used as principal epoch" \
+  "trust/standing-propagation-computation-contract.md" \
+  "Using a source's historical person epoch as the principal-key epoch is a conflict and makes the snapshot unusable." \
+  "A source's historical person epoch defines a separate principal-key epoch."
+expect_failure "successor-epoch fixture removed" \
+  "trust/standing-propagation-computation-contract.md" \
+  '`principal-successor-participation-epochs`' \
+  '`principal-current-epoch-only`'
+expect_failure "successor-epoch split mutation no longer rejected" \
+  "trust/standing-propagation-computation-contract.md" \
+  "split one \`SubjectId\`'s human principal or budget by \`ParticipationEpochId\` or a stale artifact-local person epoch" \
+  "permit one SubjectId to receive a budget per ParticipationEpochId"
+expect_failure "global governed-state schema nested" \
+  "trust/standing-parameter-registry.md" \
+  'family_values: ExhaustiveMap<ParameterFamily, GovernedState<PayloadFor<ParameterFamily>>>' \
+  'family_values: ExhaustiveMap<ParameterFamily, GovernedState<GovernedState<PayloadFor<ParameterFamily>>>>'
+expect_failure "payload table reintroduces governed wrapper" \
+  "trust/standing-parameter-registry.md" \
+  '`DigestRef<RecipientRootPolicy>`; authorized recipient roots' \
+  '`GovernedState<DigestRef<RecipientRootPolicy>>`; authorized recipient roots'
+expect_failure "one discriminator per family weakened" \
+  "trust/standing-parameter-registry.md" \
+  "Each serialized family cell contains exactly one governed-state discriminator" \
+  "Each serialized family cell may contain nested or missing state discriminators"
+expect_failure "22-family schema fixture made partial" \
+  "trust/standing-parameter-registry.md" \
+  'for each of all 22 families, one valid `selected(T)` record' \
+  'for a sample of families, one valid selected record'
 
 expect_failure "immutable method release weakened" \
   "operations/method-release-and-live-tuning.md" \
@@ -230,19 +294,19 @@ expect_failure "sealed trace-only attribution removed" \
   "computed from the outward explanation or a live identity query"
 expect_failure "principal trace tag removed" \
   "operations/propagation-observability-and-attack-monitoring.md" \
-  "source_node_id, canonical_influence_principal, common_control_group" \
-  "source_node_id, common_control_group"
+  "atomic source node, canonical influence principal, primary budget/control dispositions and keys, every required control dimension, dependency identity/class, edge type and semantic path" \
+  "atomic source node, primary budget/control dispositions and keys, every required control dimension, dependency identity/class, edge type and semantic path"
 expect_failure "protected group representation removed" \
   "operations/propagation-observability-and-attack-monitoring.md" \
   '`known-protected(opaque_snapshot_group_ref)`' \
   '`known-protected(public_person_id)`'
 expect_failure "unknown mandatory grouping allowed" \
   "operations/propagation-observability-and-attack-monitoring.md" \
-  'any applicable `unknown` makes that metric `unknown`' \
+  'any applicable depth-positive `unknown` makes that metric `unknown`' \
   "unknown groupings are assumed independent"
 expect_failure "clipped trace lineage removed" \
   "operations/propagation-observability-and-attack-monitoring.md" \
-  "every positive incoming tagged posting is scaled by the exact common clip factor" \
+  "every positive incoming tagged posting—whether anchor-origin or depth-positive—is scaled by the exact common clip factor" \
   "clipped contributions lose their source tags"
 expect_failure "additive attribution called causal" \
   "operations/propagation-observability-and-attack-monitoring.md" \
@@ -284,6 +348,54 @@ expect_failure "trace scenario unknown control block removed" \
   "trust/standing-propagation-stress-scenarios.md" \
   'makes the mandatory controller concentration result `unknown` and blocks advancement' \
   "guesses every controller independent and advances"
+expect_failure "anchor-origin atom assigned source principal" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  'has no `SourceHop` and therefore no source-node, canonical-principal, controller, application, tenant, issuer, funding, appointment or dependency attribution' \
+  "inherits the anchor node as source, principal, controller and dependency"
+expect_failure "terminal ledger partition weakened" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  'The origin classes are disjoint and exhaustive, so every ledger must satisfy the exact identity `full_total(L) = anchor_origin_depth_zero(L) + depth_positive_attributed(L)`, equivalently `F_L = A_L + D_L`, without double counting.' \
+  'The origin classes may overlap, so `F_L` may differ from `A_L + D_L`.'
+expect_failure "depth-positive group-by reconciles to full total" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  'must sum exactly to `D_L`; then `q_x=C_x(L)/D_L`' \
+  'must sum exactly to `F_L`; then `q_x=C_x(L)/F_L`'
+expect_failure "anchor grouping uses full denominator" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  'Anchor grouping uses `A_L`; source/principal/control/dependency and path/edge concentration use `D_L`; full output/sink distribution and conservation use `F_L`.' \
+  'Every grouping uses `F_L` as one shared denominator.'
+expect_failure "anchor-only ledger invents principal" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  "it does not acquire an anchor-as-source principal or controller" \
+  "it assigns the anchor node as its source principal and controller"
+expect_failure "per-ledger denominator kinds removed" \
+  "operations/propagation-observability-and-attack-monitoring.md" \
+  'one denominator kind from `full-terminal(F_L)`, `anchor-origin-depth-zero(A_L)`, or `depth-positive-attributed(D_L)`' \
+  "one global denominator shared by every ledger and query"
+expect_failure "simulator assigns anchor source principal" \
+  "trust/standing-simulator-and-falsification.md" \
+  "assign the anchor an undeclared source principal/controller" \
+  "assign the anchor node as a source principal/controller"
+expect_failure "simulator allows denominator reuse" \
+  "trust/standing-simulator-and-falsification.md" \
+  "one ledger's denominator cannot be reused by another query" \
+  "one output denominator may be reused by every sink query"
+expect_failure "SP-22 removed" \
+  "trust/standing-propagation-stress-scenarios.md" \
+  "## SP-22 — Anchor-origin and depth-positive denominator partition" \
+  "## Denominator scenario removed"
+expect_failure "SP-22 substitutes full for depth-positive denominator" \
+  "trust/standing-propagation-stress-scenarios.md" \
+  'Source-node, canonical-principal, dependency and every mandatory control/application/tenant/issuer/funding/appointment `C_x`, top-`k` and HHI group only equal-hop depth-positive attribution and use `D_L`.' \
+  'Source-node, canonical-principal, dependency and every mandatory control/application/tenant/issuer/funding/appointment concentration uses `F_L`.'
+expect_failure "SP-22 allows invented anchor principal" \
+  "trust/standing-propagation-stress-scenarios.md" \
+  "attach the anchor node or any invented principal/controller/dependency to a depth-zero atom" \
+  "attach the anchor node as principal/controller/dependency to every depth-zero atom"
+expect_failure "SP-22 reuses node denominator for sink" \
+  "trust/standing-propagation-stress-scenarios.md" \
+  "reuse the output-node HHI denominator for the clip-sink query" \
+  "share the output-node HHI denominator with every clip-sink query"
 
 expect_failure "historical supersession removed" \
   "trust/markov-propagation-hypothesis.md" \
@@ -307,8 +419,8 @@ expect_failure "glossary external mode removed" \
   "| **Mode parameter** |"
 expect_failure "glossary additive causal boundary removed" \
   "vision/vocabulary.md" \
-  "it is not causal responsibility" \
-  "it establishes causal responsibility"
+  "The trace is not causal responsibility" \
+  "The trace establishes causal responsibility"
 expect_failure "index selection link removed" \
   "index.md" \
   "](trust/standing-propagation-method-selection.md)" \
@@ -317,6 +429,34 @@ expect_failure "review reconciliation index link removed" \
   "index.md" \
   "](prior-art/standing-propagation-cold-review-reconciliation.md)" \
   "](prior-art/reconciliation-link-removed.md)"
+expect_failure "renewed reconciliation consumer link removed" \
+  "trust/typed-trust-graph.md" \
+  "standing-propagation-renewed-cold-review-reconciliation.md" \
+  "standing-renewed-review-link-removed.md"
+expect_failure "glossary raw semantic coordinate removed" \
+  "vision/vocabulary.md" \
+  "| **Raw semantic state coordinate** |" \
+  "| **Principal state coordinate** |"
+expect_failure "glossary representational certificate removed" \
+  "vision/vocabulary.md" \
+  "| **Representational equivalence certificate** |" \
+  "| **Shared-principal collapse** |"
+expect_failure "glossary governed parameter state removed" \
+  "vision/vocabulary.md" \
+  "| **Governed parameter state** |" \
+  "| **Row-specific state wrapper** |"
+expect_failure "glossary terminal ledger removed" \
+  "vision/vocabulary.md" \
+  "| **Terminal contribution ledger** |" \
+  "| **Shared concentration denominator** |"
+expect_failure "renewed reconciliation index link removed" \
+  "index.md" \
+  "](prior-art/standing-propagation-renewed-cold-review-reconciliation.md)" \
+  "](prior-art/renewed-reconciliation-link-removed.md)"
+expect_failure "renewed report index link removed" \
+  "index.md" \
+  "](references/ratahq-okf-0.2-standing-propagation-renewed-cold-review-46eaabb.md)" \
+  "](references/renewed-report-link-removed.md)"
 expect_failure "log review boundary removed" \
   "log.md" \
   "exact-commit cold review" \
@@ -325,6 +465,10 @@ expect_failure "verbatim review bytes changed" \
   "references/ratahq-okf-0.2-standing-propagation-cold-review-7b7c1bc.md" \
   "Canonical-principal influence accounting is asserted" \
   "Canonical-principal accounting was always complete"
+expect_failure "verbatim renewed review bytes changed" \
+  "references/ratahq-okf-0.2-standing-propagation-renewed-cold-review-46eaabb.md" \
+  "Principal-coordinate collapse invents typed paths" \
+  "Principal-coordinate collapse was always impossible"
 expect_failure "reconciliation finding removed" \
   "prior-art/standing-propagation-cold-review-reconciliation.md" \
   "SP-MAJ-03 — Recipient direct-experience displacement is required but absent from parameter completeness" \
@@ -337,6 +481,26 @@ expect_failure "reconciliation retained note weakened" \
   "prior-art/standing-propagation-cold-review-reconciliation.md" \
   "| **SP-NOTE-04 — Direct evidence/no propagation can win and empirical claims remain bounded** | **Retained — bounded finding.** |" \
   "| **SP-NOTE-04 — Direct evidence/no propagation can win and empirical claims remain bounded** | **Dismissed.** |"
+expect_failure "renewed reconciliation semantic-state finding removed" \
+  "prior-art/standing-propagation-renewed-cold-review-reconciliation.md" \
+  "SP-MAJ-01 — Principal-coordinate collapse invents typed paths that are absent from the sealed graph" \
+  "SP-MAJ-01 — Removed semantic-state finding"
+expect_failure "renewed reconciliation denominator finding removed" \
+  "prior-art/standing-propagation-renewed-cold-review-reconciliation.md" \
+  "SP-MAJ-02 — Restart mass has contradictory mandatory concentration denominators" \
+  "SP-MAJ-02 — Removed denominator finding"
+expect_failure "renewed reconciliation wrapper disposition weakened" \
+  "prior-art/standing-propagation-renewed-cold-review-reconciliation.md" \
+  "| **SP-MIN-01 — Four registry rows double-wrap their governed state type** | **Accepted — repaired.** |" \
+  "| **SP-MIN-01 — Four registry rows double-wrap their governed state type** | **Rejected as inapplicable.** |"
+expect_failure "renewed reconciliation retained note weakened" \
+  "prior-art/standing-propagation-renewed-cold-review-reconciliation.md" \
+  "| **SP-NOTE-04 — Direct evidence and no propagation remain legitimate winners; empirical claims remain bounded** | **Retained — bounded finding.** |" \
+  "| **SP-NOTE-04 — Direct evidence and no propagation remain legitimate winners; empirical claims remain bounded** | **Dismissed.** |"
+expect_failure "successor epoch consumer invariant weakened" \
+  "trust/residual-influence-contract.md" \
+  'a successor `ParticipationEpochId` for the same permanent `SubjectId` does not create another human principal budget' \
+  "each successor epoch receives a new human principal budget"
 expect_failure "production target changed to serving claim" \
   "trust/trust-model.md" \
   "The only authorized production-target disposition is direct evidence/no propagation, no implemented production surface is claimed" \
