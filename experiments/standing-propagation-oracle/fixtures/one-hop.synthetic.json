@@ -1,0 +1,87 @@
+{
+  "schema_version": "ratahq.standing-oracle.synthetic.v1",
+  "mode": "internal-experiment",
+  "input_kind": "synthetic",
+  "scenario_id": "fixture:one-hop-cli",
+  "snapshot_digest": "sha256:synthetic-one-hop-v1",
+  "method_release": "method-release:offline-structural-v1",
+  "method_family": "ContextualTypedLipschiTrust-Exp-1",
+  "parameter_set": "parameter-set:synthetic-structural-v1",
+  "nodes": [
+    {
+      "coordinate": "a",
+      "semantic_class": "synthetic-claim",
+      "influence_principal": "principal:a",
+      "source_class": "human",
+      "budget_key": "principal:a",
+      "budget_class": "human",
+      "control_disposition": {
+        "kind": "known-independent"
+      },
+      "participation_epoch": "participation:a",
+      "source_person_provenance_epoch": "provenance:a",
+      "clip_cap": "1"
+    },
+    {
+      "coordinate": "t",
+      "semantic_class": "synthetic-claim",
+      "influence_principal": "principal:t",
+      "source_class": "human",
+      "budget_key": "principal:t",
+      "budget_class": "human",
+      "control_disposition": {
+        "kind": "known-independent"
+      },
+      "participation_epoch": "participation:t",
+      "source_person_provenance_epoch": "provenance:t",
+      "clip_cap": "1"
+    }
+  ],
+  "anchors": [
+    {
+      "node": "a",
+      "anchor_group": "synthetic-anchor",
+      "dependency_id": "anchor-dependency",
+      "raw_weight": "1"
+    }
+  ],
+  "edges": [
+    {
+      "edge_id": "edge:a:t",
+      "source": "a",
+      "target": "t",
+      "edge_type": "synthetic-support",
+      "semantic_path_id": "path:a:t",
+      "path_authority_digest": "path-authority:a:t",
+      "allowed_predecessor_path_ids": [
+        "__anchor__"
+      ],
+      "dependency_id": "dependency:a:t",
+      "dependency_class": "independent",
+      "affirmative_strength": "1",
+      "attenuation": "1",
+      "time_factor": "1",
+      "influence_principal": "principal:a",
+      "budget_key": "principal:a",
+      "eligible_affirmative": true
+    }
+  ],
+  "parameters": {
+    "restart_probability": "1/2",
+    "distance_decay": "1",
+    "max_contributing_depth": 2,
+    "convergence_epsilon": null,
+    "canonical_principal_budgets": {
+      "human": "1/2"
+    },
+    "dependency_discounts": {
+      "independent": "1"
+    }
+  },
+  "resource_budget": {
+    "max_nodes": 16,
+    "max_edges": 32,
+    "max_trace_atoms": 1024,
+    "max_iterations": 16
+  }
+}
