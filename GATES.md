@@ -607,3 +607,25 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: exact target `f37f13c…` is unanimously refused with 3 Blockers, 5 Majors, 3 Minors and 2 Notes. V5 remains pre-result and unauthorized; additive repair is required.
+
+## Standing successor v6 independent custody and durable audit
+
+- [ ] G115: Exact approving review evidence and campaign-global single-use are enforced by independently verifiable custody rather than operator-owned local state.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-approval-custody.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G116: Descriptor-relative publication has a precise expiry-sensitive commit point and the saved result is self-contained, bounded and independently recomputable.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-publication-audit.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G117: A complete frozen interpretation manifest prevents selective descriptive overclaiming while retaining exact scientific semantics.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-interpretation.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
+
+- [ ] G118: V6 closes every v5 review finding and receives a fresh exact-target review without repository-owned approval/custody or protected-state access.
+  CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/node-integration.md
+  EXPECT: /ALL MET/
+  EVIDENCE: pending
