@@ -7,6 +7,7 @@ pub mod oracle;
 pub mod pilot;
 pub mod preregistration;
 pub mod rational;
+pub mod replacement_preregistration;
 pub mod simulator;
 pub mod successor_analysis;
 pub mod successor_preregistration;
