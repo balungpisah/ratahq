@@ -17,7 +17,8 @@ fn spec(family: WorldFamily) -> WorldSpec {
         family: family.clone(),
         population_size: 16,
         positive_truth_count: 8,
-        positive_utility_count: 7,
+        positive_utility_count: 8,
+        utility_truth_flip_count_per_class: 2,
         anchor_count: 2,
         newcomer_count: 0,
         marginalized_count: 0,
@@ -50,6 +51,17 @@ fn validation_accepts_exact_specs_and_rejects_bounds_and_noncanonical_seed() {
     let mut invalid = spec(WorldFamily::SparseNewcomer);
     invalid.positive_utility_count = invalid.population_size + 1;
     assert!(invalid.validate().is_err());
+    let mut invalid = spec(WorldFamily::SparseNewcomer);
+    invalid.positive_utility_count -= 1;
+    assert!(invalid.validate().unwrap_err().contains("symmetric-flip"));
+    let mut invalid = spec(WorldFamily::SparseNewcomer);
+    invalid.utility_truth_flip_count_per_class = invalid.positive_truth_count + 1;
+    assert!(
+        invalid
+            .validate()
+            .unwrap_err()
+            .contains("latent truth class")
+    );
     let mut invalid = spec(WorldFamily::HonestIndependent);
     invalid.population_size = MAX_POPULATION_SIZE + 1;
     assert!(invalid.validate().is_err());
@@ -66,14 +78,24 @@ fn validation_accepts_exact_specs_and_rejects_bounds_and_noncanonical_seed() {
         .newcomers
         .push(artifact.cohorts.anchors[0].clone());
     assert!(artifact.validate().unwrap_err().contains("not disjoint"));
+    let mut artifact = generate_world(&spec(WorldFamily::SparseNewcomer)).unwrap();
+    artifact.latent_labels[0].utility_outcome_positive =
+        !artifact.latent_labels[0].utility_outcome_positive;
+    assert!(artifact.validate().unwrap_err().contains("tampered"));
+    let mut artifact = generate_world(&spec(WorldFamily::SparseNewcomer)).unwrap();
+    artifact.spec.positive_utility_count -= 1;
+    assert!(artifact.validate().unwrap_err().contains("symmetric-flip"));
 }
 
 #[test]
 fn no_leakage_topology_and_cohorts_do_not_change_with_truth_assignment() {
     let mut low = spec(WorldFamily::MarginalizedCohort);
     low.positive_truth_count = 0;
+    low.positive_utility_count = 0;
+    low.utility_truth_flip_count_per_class = 0;
     let mut high = low.clone();
     high.positive_truth_count = high.population_size;
+    high.positive_utility_count = high.population_size;
     let low_world = generate_world(&low).unwrap();
     let high_world = generate_world(&high).unwrap();
 
@@ -81,6 +103,16 @@ fn no_leakage_topology_and_cohorts_do_not_change_with_truth_assignment() {
     assert_eq!(low_world.cohorts, high_world.cohorts);
     assert_ne!(low_world.latent_labels, high_world.latent_labels);
     assert_ne!(low_world.evidence, high_world.evidence);
+    for world in [&low_world, &high_world] {
+        assert_eq!(
+            world
+                .latent_labels
+                .iter()
+                .filter(|label| label.proposition_true != label.utility_outcome_positive)
+                .count(),
+            2 * world.spec.utility_truth_flip_count_per_class as usize
+        );
+    }
 }
 
 #[test]
@@ -108,7 +140,15 @@ fn families_cover_every_preregistered_family_and_matched_dense_pair() {
                 .iter()
                 .filter(|label| label.utility_outcome_positive)
                 .count(),
-            7
+            8
+        );
+        assert_eq!(
+            world
+                .latent_labels
+                .iter()
+                .filter(|label| label.proposition_true != label.utility_outcome_positive)
+                .count(),
+            4
         );
         assert_eq!(world.topology.len(), 24);
         assert_eq!(world.evidence.len(), 24);
@@ -283,6 +323,7 @@ fn deterministic_bytes_and_domain_commitments_are_distinct() {
     assert_ne!(first.evidence, held_out.evidence);
 
     let mut changed_count = development.clone();
+    changed_count.positive_truth_count -= 1;
     changed_count.positive_utility_count -= 1;
     let changed_count = generate_world(&changed_count).unwrap();
     assert_ne!(
