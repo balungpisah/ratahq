@@ -1,0 +1,2110 @@
+//! Evidence admission for third-party assertions → control dispositions.
+//!
+//! This is the second decided algorithm of the register. Where control facts arrive as
+//! receipts rather than as a first-party roster, the disposition is *derived* from verified
+//! receipts under an explicit authority policy. The rule is reproduced from the closed
+//! ledger `gates/standing-anchor-assurance/leaf-control-evidence-admission.md` (9/9),
+//! in order:
+//!
+//! 1. a policy that requires no authority at all admits nothing — here a zero threshold is
+//!    refused at construction, so the vacuous policy is unrepresentable rather than merely
+//!    rejected on every call;
+//! 2. a receipt is applicable only if its issuer is configured as authorized, the issuer is
+//!    not the subject, and subject, evidence epoch and policy scope all match the policy
+//!    exactly;
+//! 3. applicable receipts collapse by derived evidence digest, so replay and reordering
+//!    cannot inflate anything;
+//! 4. no applicable receipt leaves the subject `UnknownOrUnavailable`;
+//! 5. any independence assertion alongside any common-control assertion, or two different
+//!    asserted controllers, is `ProvisionalOrContested`;
+//! 6. one asserted controller alone is `KnownCommonControl`, with no threshold;
+//! 7. independence requires the configured number of distinct *authority groups*, never
+//!    distinct issuers;
+//! 8. anything else stays `UnknownOrUnavailable`, and the run refuses.
+//!
+//! # Where authenticity ends and admission begins
+//!
+//! The experiment modelled admission as beginning *after* authenticity verification and
+//! performed no cryptography, because a test contract that simulates signatures claims
+//! authentication it does not perform. Production is exactly the place where that outside
+//! step lives, so this module supplies it: an [`AuthorityPolicy`] carries an ed25519
+//! verification key for every member issuer, and [`VerifiedControlReceipt`] has no public
+//! constructor. The only way to obtain one is [`AuthorityPolicy::verify_receipt`], which
+//! checks a domain-separated, length-prefixed ed25519 signature against the *policy's* key
+//! for that issuer. Verified-receipt entry is therefore the only path to an admitted
+//! assertion, enforced by the type system rather than by convention.
+//!
+//! The admission rule itself is unchanged by this: verification only decides which receipts
+//! exist, and every rule above is applied afterwards. In particular the issuer's authority
+//! group is supplied by the policy and never by the receipt, so an actor-supplied issuer
+//! can never authorize itself or name its own independence.
+//!
+//! # Recorded limitations — preserved, not solved
+//!
+//! - **Hidden collusion.** Two configured authority groups that are secretly one controller
+//!   are indistinguishable here from two genuinely separate authorities. Configured groups
+//!   are local *configuration*, never discovered evidence of real-world independence.
+//! - **Alias self-assertion.** Literal self-assertion is refused (issuer equal to subject),
+//!   but an authorized issuer that is secretly an alias of the subject produces evidence
+//!   byte-identical to genuine third-party evidence. Closing it needs a policy input naming
+//!   the subject's own authority group, which the decided contract does not have.
+//! - This module verifies receipt *authenticity* — origin and integrity — and never
+//!   real-world truth. An authenticated self-declaration remains a self-declaration.
+//! - The common-control branch deliberately has **no** threshold. Requiring a quorum before
+//!   believing an adverse assertion would be the fail-open choice; the accepted cost is that
+//!   one authorized issuer can conservatively suppress a subject. The contract is
+//!   fail-closed against over-crediting, not against under-crediting.
+//! - The minimum threshold of two is **not** hard-coded. It is a policy input, because
+//!   hard-coding two would introduce an untuned constant with no basis behind it.
+//!
+//! # Relationship to `domain::ControlDisposition`
+//!
+//! Admission has a strictly richer disposition lattice than the roster: it adds
+//! `ProvisionalOrContested`, and each state carries the epoch it was decided under. Rather
+//! than widen [`crate::domain::ControlDisposition`] — whose serialized form is already the
+//! roster's operator-facing contract — those states live here as [`AdmittedDisposition`].
+//! The three shared states use the same `state` tag values and the same
+//! `control-group:<operator>:<controller>` budget-key format as [`crate::roster`], so a
+//! consumer reading either module sees one vocabulary.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    domain::{
+        ControllerId, OperatorPrincipal, SubjectId, common_control_budget_key, influence_principal,
+    },
+    error::{
+        EngineError, REASON_ADMISSION_AMBIGUOUS_ISSUER, REASON_ADMISSION_MALFORMED_KEY,
+        REASON_ADMISSION_NO_ADMISSIBLE_EVIDENCE, REASON_ADMISSION_POLICY_ABSENT,
+        REASON_ADMISSION_POLICY_SUBJECT_MISMATCH, REASON_ADMISSION_THRESHOLD_UNMET,
+        REASON_ADMISSION_VACUOUS_THRESHOLD, REASON_OPERATOR_PRINCIPAL_DISAGREEMENT,
+    },
+};
+
+/// Domain separator for the receipt signing message. It is part of the signed bytes, so a
+/// signature produced for any other RataHQ message cannot be replayed as a control receipt.
+pub const RECEIPT_SIGNING_DOMAIN: &str = "ratahq:control-receipt:v1";
+
+/// Bytes of an ed25519 verification key, as a lowercase hex string of this length.
+const VERIFICATION_KEY_BYTES: usize = 32;
+/// Bytes of an ed25519 signature, as a lowercase hex string of twice this length.
+const SIGNATURE_BYTES: usize = 64;
+
+// ---------------------------------------------------------------------------
+// Canonical identifiers.
+//
+// Admission introduces no new identifier grammar: every identifier below is validated by
+// exactly the rule in `domain` (nonempty, at most 128 bytes, ASCII alphanumeric plus
+// `-`, `_`, `.`, never starting or ending with a separator). The check is delegated to
+// `SubjectId::new` rather than restated, so the two modules cannot drift apart.
+// ---------------------------------------------------------------------------
+
+fn validate_canonical(field: &'static str, value: &str) -> Result<(), EngineError> {
+    match SubjectId::new(value) {
+        Ok(_) => Ok(()),
+        Err(EngineError::InvalidIdentifier { reason, .. }) => {
+            Err(EngineError::InvalidIdentifier { field, reason })
+        }
+        Err(other) => Err(other),
+    }
+}
+
+macro_rules! admission_identifier {
+    ($(#[$doc:meta])* $name:ident, $field:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, EngineError> {
+                let value = value.into();
+                validate_canonical($field, &value)?;
+                Ok(Self(value))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let value = String::deserialize(deserializer)?;
+                Self::new(value).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+admission_identifier!(
+    /// An entity that issues control receipts. An issuer is an *asserted* identity; it
+    /// becomes an authority only by appearing in a policy's authority groups.
+    IssuerId,
+    "issuer_id"
+);
+admission_identifier!(
+    /// A configured authority group. Distinct groups are distinct *configuration*, never
+    /// evidence that the named authorities are actually separately controlled.
+    AuthorityGroupId,
+    "authority_group_id"
+);
+admission_identifier!(
+    /// The evidence epoch a receipt was issued under. Receipts bind it exactly.
+    EvidenceEpochId,
+    "evidence_epoch_id"
+);
+admission_identifier!(
+    /// The policy binding a receipt was issued under. Receipts bind it exactly.
+    PolicyScopeId,
+    "policy_scope_id"
+);
+
+/// The shared identity-resolution case for one policy scope:
+/// `identity-resolution-case:contested-admission:policy-scope:<scope>`.
+///
+/// It is derived from the policy scope rather than from the subject on purpose. A
+/// per-subject case would give every contested subject its own budget key, which is exactly
+/// the separate-budget treatment an independence upgrade buys. Sharing one case per scope
+/// keeps a contested outcome strictly weaker than independence.
+pub fn contested_case_key(scope: &PolicyScopeId) -> String {
+    format!("identity-resolution-case:contested-admission:policy-scope:{scope}")
+}
+
+/// The governed budget key every contested subject in one scope shares:
+/// `control-group:<operator>:identity-resolution-case:contested-admission:policy-scope:<scope>`.
+///
+/// The `control-group:<operator>:` prefix is the same namespace
+/// [`crate::domain::common_control_budget_key`] uses, so contested and common-control
+/// budgets are operator-scoped alike and cannot collide with an influence principal.
+pub fn contested_budget_key(operator: &OperatorPrincipal, scope: &PolicyScopeId) -> String {
+    format!("control-group:{operator}:{}", contested_case_key(scope))
+}
+
+// ---------------------------------------------------------------------------
+// Receipts.
+// ---------------------------------------------------------------------------
+
+/// What a receipt asserts about its subject. There is deliberately no
+/// "independent-and-also-grouped" state and no numeric confidence: admission admits
+/// assertions, it does not score them.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields, tag = "asserts", rename_all = "kebab-case")]
+pub enum AssertedControl {
+    /// The subject is asserted to be separately controlled.
+    Independent,
+    /// The subject is asserted to be controlled by the named controller, together with
+    /// everyone else that controller holds.
+    CommonControl { controller: ControllerId },
+}
+
+impl AssertedControl {
+    /// The two identity fields this assertion contributes to the digest and the signing
+    /// message: a kind tag and the controller, empty for independence.
+    fn identity_fields(&self) -> (&'static str, &str) {
+        match self {
+            Self::Independent => ("independent", ""),
+            Self::CommonControl { controller } => ("common-control", controller.as_str()),
+        }
+    }
+}
+
+/// The signed content of a control receipt. Every field is an assertion *by the issuer*.
+///
+/// The issuer's authority group is deliberately absent: it is supplied by the policy, never
+/// by the receipt, so an actor-supplied issuer can never authorize itself.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlReceiptContent {
+    /// Who issued the assertion.
+    pub issuer: IssuerId,
+    /// The subject the assertion binds.
+    pub subject: SubjectId,
+    /// The evidence epoch the assertion was issued under.
+    pub evidence_epoch: EvidenceEpochId,
+    /// The exact policy binding the assertion was issued under.
+    pub policy_scope: PolicyScopeId,
+    /// The asserted control.
+    pub asserted_control: AssertedControl,
+}
+
+impl ControlReceiptContent {
+    /// The canonical identity fields, in a fixed order.
+    fn identity_fields(&self) -> [&str; 6] {
+        let (kind, controller) = self.asserted_control.identity_fields();
+        [
+            self.issuer.as_str(),
+            self.subject.as_str(),
+            self.evidence_epoch.as_str(),
+            self.policy_scope.as_str(),
+            kind,
+            controller,
+        ]
+    }
+
+    /// The receipt's stable evidence digest, `sha256:<hex>`.
+    ///
+    /// The identity is *derived* from the content rather than carried alongside it, so a
+    /// receipt whose stated identity disagrees with its content is unrepresentable instead
+    /// of merely rejected. Each field is length-prefixed rather than separated by a byte,
+    /// so the encoding is injective for arbitrary field contents; a separator would need
+    /// the unstated assumption that no identifier contains it.
+    pub fn evidence_digest(&self) -> String {
+        let mut hasher = Sha256::new();
+        for field in self.identity_fields() {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field.as_bytes());
+        }
+        format!("sha256:{:x}", hasher.finalize())
+    }
+
+    /// The exact bytes an issuer signs: the domain separator followed by the same
+    /// length-prefixed identity encoding used for the digest.
+    pub fn signing_message(&self) -> Vec<u8> {
+        let mut message = Vec::new();
+        for field in std::iter::once(RECEIPT_SIGNING_DOMAIN).chain(self.identity_fields()) {
+            message.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            message.extend_from_slice(field.as_bytes());
+        }
+        message
+    }
+}
+
+/// A control receipt as it arrives from an actor: content plus a detached ed25519 signature
+/// as lowercase hex. Nothing about this type is trusted.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedControlReceipt {
+    pub content: ControlReceiptContent,
+    /// 128 lowercase hex characters over [`ControlReceiptContent::signing_message`].
+    pub signature_hex: String,
+}
+
+/// A receipt whose origin and integrity are established: the policy's own verification key
+/// for the named issuer validated the signature over the exact content below.
+///
+/// There is no public constructor and no `Deserialize`. The only way to obtain one is
+/// [`AuthorityPolicy::verify_receipt`], so a caller cannot hand admission an unverified
+/// assertion by building a struct literal or by parsing JSON.
+///
+/// Authenticity is not truth: a verified receipt says the named issuer really made this
+/// assertion, never that the assertion is correct.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct VerifiedControlReceipt(ControlReceiptContent);
+
+impl VerifiedControlReceipt {
+    /// The verified content.
+    pub fn content(&self) -> &ControlReceiptContent {
+        &self.0
+    }
+
+    /// The content-derived evidence digest that replay collapses on.
+    pub fn evidence_digest(&self) -> String {
+        self.0.evidence_digest()
+    }
+}
+
+/// Why one receipt did not become a [`VerifiedControlReceipt`].
+///
+/// A rejection is *not* an engine error: the decided rule skips an inapplicable or
+/// unauthenticated receipt and carries on, so that a subject surrounded by junk lands on a
+/// named `UnknownOrUnavailable` rather than on an exception whose class the operator cannot
+/// compare across runs.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReceiptRejection {
+    /// The issuer appears in no authority group of this policy. An actor-supplied identity
+    /// is not an authority, whatever it asserts.
+    IssuerNotAuthorized,
+    /// The signature field is not 128 lowercase hex characters.
+    MalformedSignature,
+    /// The signature does not verify under the policy's key for that issuer.
+    SignatureInvalid,
+}
+
+// ---------------------------------------------------------------------------
+// Authority policy.
+// ---------------------------------------------------------------------------
+
+/// One configured authority group: its member issuers, each with the ed25519 verification
+/// key the operator configured for it, as 64 lowercase hex characters.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityGroup {
+    pub members: BTreeMap<IssuerId, String>,
+}
+
+/// Serialized form of an [`AuthorityPolicy`]. Deserializing goes through
+/// [`AuthorityPolicy::new`], so an invalid policy cannot be parsed into existence.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityPolicyWire {
+    pub operator_principal: OperatorPrincipal,
+    pub subject: SubjectId,
+    pub evidence_epoch: EvidenceEpochId,
+    pub policy_scope: PolicyScopeId,
+    pub authority_groups: BTreeMap<AuthorityGroupId, AuthorityGroup>,
+    pub required_distinct_authority_groups: usize,
+}
+
+/// The explicit authority policy for exactly one subject. Every element is a configured
+/// local input: none of it is discovered, inferred, or supplied by an actor alongside the
+/// receipts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "AuthorityPolicyWire", into = "AuthorityPolicyWire")]
+pub struct AuthorityPolicy {
+    wire: AuthorityPolicyWire,
+    /// Derived index: issuer → (its configured group, its parsed verification key). Built
+    /// once at construction, which is where an ambiguous or malformed configuration is
+    /// refused.
+    issuers: BTreeMap<IssuerId, (AuthorityGroupId, VerifyingKey)>,
+}
+
+impl From<AuthorityPolicy> for AuthorityPolicyWire {
+    fn from(policy: AuthorityPolicy) -> Self {
+        policy.wire
+    }
+}
+
+impl TryFrom<AuthorityPolicyWire> for AuthorityPolicy {
+    type Error = EngineError;
+
+    fn try_from(wire: AuthorityPolicyWire) -> Result<Self, Self::Error> {
+        Self::new(
+            wire.operator_principal,
+            wire.subject,
+            wire.evidence_epoch,
+            wire.policy_scope,
+            wire.authority_groups,
+            wire.required_distinct_authority_groups,
+        )
+    }
+}
+
+impl AuthorityPolicy {
+    /// Build a policy, refusing every configuration that could not be applied honestly.
+    ///
+    /// - A `required_distinct_authority_groups` of zero is refused here rather than at
+    ///   every call: a threshold of zero would upgrade a subject that has no evidence at
+    ///   all, so the vacuous policy is made unrepresentable.
+    /// - An issuer appearing in two authority groups is refused: it would let one
+    ///   configured identity choose which authority it counts as.
+    /// - A verification key that is not 64 lowercase hex characters of a valid ed25519
+    ///   point is refused, because a key that cannot verify would silently drop every
+    ///   receipt from that issuer.
+    pub fn new(
+        operator_principal: OperatorPrincipal,
+        subject: SubjectId,
+        evidence_epoch: EvidenceEpochId,
+        policy_scope: PolicyScopeId,
+        authority_groups: BTreeMap<AuthorityGroupId, AuthorityGroup>,
+        required_distinct_authority_groups: usize,
+    ) -> Result<Self, EngineError> {
+        if required_distinct_authority_groups == 0 {
+            return Err(EngineError::AuthorityPolicyRefused {
+                subject: subject.to_string(),
+                reason_class: REASON_ADMISSION_VACUOUS_THRESHOLD,
+                detail: "required_distinct_authority_groups must be at least one".to_owned(),
+            });
+        }
+        let mut issuers = BTreeMap::new();
+        for (group, members) in &authority_groups {
+            for (issuer, key_hex) in &members.members {
+                let key_bytes = decode_hex::<VERIFICATION_KEY_BYTES>(key_hex).ok_or_else(|| {
+                    EngineError::AuthorityPolicyRefused {
+                        subject: subject.to_string(),
+                        reason_class: REASON_ADMISSION_MALFORMED_KEY,
+                        detail: format!("issuer {issuer} has a malformed verification key"),
+                    }
+                })?;
+                let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| {
+                    EngineError::AuthorityPolicyRefused {
+                        subject: subject.to_string(),
+                        reason_class: REASON_ADMISSION_MALFORMED_KEY,
+                        detail: format!("issuer {issuer} has a non-ed25519 verification key"),
+                    }
+                })?;
+                if issuers
+                    .insert(issuer.clone(), (group.clone(), key))
+                    .is_some()
+                {
+                    return Err(EngineError::AuthorityPolicyRefused {
+                        subject: subject.to_string(),
+                        reason_class: REASON_ADMISSION_AMBIGUOUS_ISSUER,
+                        detail: format!("issuer {issuer} is configured in two authority groups"),
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            wire: AuthorityPolicyWire {
+                operator_principal,
+                subject,
+                evidence_epoch,
+                policy_scope,
+                authority_groups,
+                required_distinct_authority_groups,
+            },
+            issuers,
+        })
+    }
+
+    pub fn operator_principal(&self) -> &OperatorPrincipal {
+        &self.wire.operator_principal
+    }
+
+    pub fn subject(&self) -> &SubjectId {
+        &self.wire.subject
+    }
+
+    pub fn evidence_epoch(&self) -> &EvidenceEpochId {
+        &self.wire.evidence_epoch
+    }
+
+    pub fn policy_scope(&self) -> &PolicyScopeId {
+        &self.wire.policy_scope
+    }
+
+    pub fn required_distinct_authority_groups(&self) -> usize {
+        self.wire.required_distinct_authority_groups
+    }
+
+    /// The configured authority group of an issuer, or `None` if it is not an authority.
+    pub fn authority_group_of(&self, issuer: &IssuerId) -> Option<&AuthorityGroupId> {
+        self.issuers.get(issuer).map(|(group, _)| group)
+    }
+
+    /// The only path from an actor-supplied receipt to a [`VerifiedControlReceipt`].
+    ///
+    /// The verification key comes from the policy, never from the receipt, so a receipt
+    /// cannot carry the key that authenticates it. `verify_strict` is used, which rejects
+    /// small-order and non-canonical keys and signatures, so a single signature cannot be
+    /// made to verify under two different configured issuers.
+    pub fn verify_receipt(
+        &self,
+        signed: &SignedControlReceipt,
+    ) -> Result<VerifiedControlReceipt, ReceiptRejection> {
+        let (_, key) = self
+            .issuers
+            .get(&signed.content.issuer)
+            .ok_or(ReceiptRejection::IssuerNotAuthorized)?;
+        let signature_bytes = decode_hex::<SIGNATURE_BYTES>(&signed.signature_hex)
+            .ok_or(ReceiptRejection::MalformedSignature)?;
+        let signature = Signature::from_bytes(&signature_bytes);
+        key.verify_strict(&signed.content.signing_message(), &signature)
+            .map_err(|_| ReceiptRejection::SignatureInvalid)?;
+        Ok(VerifiedControlReceipt(signed.content.clone()))
+    }
+
+    /// Verify then admit. Receipts that fail verification are skipped, exactly as an
+    /// inapplicable receipt is skipped; they are counted in
+    /// [`Admission::rejected_receipts`] so a silent drop is still observable.
+    pub fn admit(&self, signed: &[SignedControlReceipt]) -> Admission {
+        let mut verified = Vec::with_capacity(signed.len());
+        let mut rejected = BTreeMap::<ReceiptRejection, u64>::new();
+        for receipt in signed {
+            match self.verify_receipt(receipt) {
+                Ok(receipt) => verified.push(receipt),
+                Err(rejection) => *rejected.entry(rejection).or_default() += 1,
+            }
+        }
+        let mut admission = self.admit_verified(&verified);
+        admission.rejected_receipts = rejected;
+        admission
+    }
+
+    /// The decided admission rule, applied to already-verified receipts.
+    ///
+    /// Step (1) of the rule cannot be reached: a zero threshold is refused by
+    /// [`AuthorityPolicy::new`], so `required_distinct_authority_groups >= 1` holds by
+    /// construction.
+    pub fn admit_verified(&self, receipts: &[VerifiedControlReceipt]) -> Admission {
+        // (2) applicability, and (3) collapse by content-derived digest.
+        let mut admitted = BTreeMap::<String, AdmittedReceipt>::new();
+        for receipt in receipts {
+            let content = receipt.content();
+            let Some((authority_group, _)) = self.issuers.get(&content.issuer) else {
+                continue;
+            };
+            if content.issuer.as_str() == self.wire.subject.as_str()
+                || content.subject != self.wire.subject
+                || content.evidence_epoch != self.wire.evidence_epoch
+                || content.policy_scope != self.wire.policy_scope
+            {
+                continue;
+            }
+            admitted.insert(
+                receipt.evidence_digest(),
+                AdmittedReceipt {
+                    issuer: content.issuer.clone(),
+                    authority_group: authority_group.clone(),
+                    asserted_control: content.asserted_control.clone(),
+                },
+            );
+        }
+
+        // (4) no applicable receipt leaves the subject unknown.
+        if admitted.is_empty() {
+            return Admission::unknown(REASON_ADMISSION_NO_ADMISSIBLE_EVIDENCE);
+        }
+
+        let mut independent_authority_groups = BTreeSet::<AuthorityGroupId>::new();
+        let mut asserted_controllers = BTreeSet::<ControllerId>::new();
+        for entry in admitted.values() {
+            match &entry.asserted_control {
+                AssertedControl::Independent => {
+                    independent_authority_groups.insert(entry.authority_group.clone());
+                }
+                AssertedControl::CommonControl { controller } => {
+                    asserted_controllers.insert(controller.clone());
+                }
+            }
+        }
+
+        let disposition = if (!independent_authority_groups.is_empty()
+            && !asserted_controllers.is_empty())
+            || asserted_controllers.len() > 1
+        {
+            // (5) conflict never resolves toward independence.
+            AdmittedDisposition::ProvisionalOrContested {
+                identity_resolution_case: contested_case_key(&self.wire.policy_scope),
+                case_epoch: self.wire.evidence_epoch.clone(),
+            }
+        } else if let Some(controller) = asserted_controllers.iter().next() {
+            // (6) one asserted controller alone, with no threshold.
+            AdmittedDisposition::KnownCommonControl {
+                control_group: common_control_budget_key(&self.wire.operator_principal, controller),
+                control_epoch: self.wire.evidence_epoch.clone(),
+            }
+        } else if independent_authority_groups.len() >= self.wire.required_distinct_authority_groups
+        {
+            // (7) distinct configured authority groups, never distinct issuers.
+            AdmittedDisposition::KnownIndependent
+        } else {
+            // (8).
+            AdmittedDisposition::unknown(REASON_ADMISSION_THRESHOLD_UNMET)
+        };
+
+        Admission {
+            disposition,
+            admitted,
+            independent_authority_groups,
+            rejected_receipts: BTreeMap::new(),
+        }
+    }
+
+    /// Derive this subject's budget coordinates, fail-closed.
+    ///
+    /// An `UnknownOrUnavailable` admission refuses with the reason class named, exactly as
+    /// [`crate::roster::FirstPartyControlRoster::dispositions`] refuses an absent entry. A
+    /// caller therefore cannot mistake "no evidence" for a computed disposition: there is
+    /// no value to mistake.
+    pub fn subject_control(
+        &self,
+        signed: &[SignedControlReceipt],
+    ) -> Result<AdmittedSubjectControl, EngineError> {
+        self.admit(signed).into_subject_control(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admission results.
+// ---------------------------------------------------------------------------
+
+/// The disposition admission derives. Richer than the roster's: it adds
+/// `ProvisionalOrContested`, and the two known states carry the epoch decided under.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "state", rename_all = "kebab-case")]
+pub enum AdmittedDisposition {
+    /// The configured number of distinct authority groups asserted independence and nothing
+    /// contradicted them.
+    KnownIndependent,
+    /// Exactly one controller was asserted, by at least one authorized issuer. There is no
+    /// threshold on this branch by decision; see the module limitations.
+    KnownCommonControl {
+        control_group: String,
+        control_epoch: EvidenceEpochId,
+    },
+    /// Admissible evidence disagreed about this subject. Strictly weaker than independence:
+    /// every contested subject in one policy scope shares one governed budget.
+    ProvisionalOrContested {
+        identity_resolution_case: String,
+        case_epoch: EvidenceEpochId,
+    },
+    /// No admissible evidence, or not enough of it. The run that produced this refuses; it
+    /// never flows into a computation.
+    UnknownOrUnavailable { reason_class: String },
+}
+
+impl AdmittedDisposition {
+    fn unknown(reason_class: &str) -> Self {
+        Self::UnknownOrUnavailable {
+            reason_class: reason_class.to_owned(),
+        }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::UnknownOrUnavailable { .. })
+    }
+}
+
+/// One admitted receipt, paired with the authority group the *policy* assigns to its issuer.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmittedReceipt {
+    pub issuer: IssuerId,
+    pub authority_group: AuthorityGroupId,
+    pub asserted_control: AssertedControl,
+}
+
+/// The full, inspectable result of one admission decision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admission {
+    /// The derived disposition. Never stronger than the admitted evidence.
+    pub disposition: AdmittedDisposition,
+    /// Admitted receipts keyed by content-derived evidence digest. Replay and reordering
+    /// collapse here, before anything is counted.
+    pub admitted: BTreeMap<String, AdmittedReceipt>,
+    /// The distinct configured authority groups that asserted independence. This, not the
+    /// issuer count, is what the threshold is compared against.
+    pub independent_authority_groups: BTreeSet<AuthorityGroupId>,
+    /// How many supplied receipts failed verification, by cause. Present so a dropped
+    /// receipt is observable rather than silent.
+    pub rejected_receipts: BTreeMap<ReceiptRejection, u64>,
+}
+
+impl Admission {
+    fn unknown(reason_class: &str) -> Self {
+        Self {
+            disposition: AdmittedDisposition::unknown(reason_class),
+            admitted: BTreeMap::new(),
+            independent_authority_groups: BTreeSet::new(),
+            rejected_receipts: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.disposition.is_unknown()
+    }
+
+    /// Number of receipts that survived collapse. Sixteen replays of one receipt count once.
+    pub fn admitted_count(&self) -> usize {
+        self.admitted.len()
+    }
+
+    /// Number of distinct configured authority groups asserting independence.
+    pub fn authority_group_count(&self) -> usize {
+        self.independent_authority_groups.len()
+    }
+
+    /// Turn a decided admission into budget coordinates, refusing on unknown.
+    pub fn into_subject_control(
+        self,
+        policy: &AuthorityPolicy,
+    ) -> Result<AdmittedSubjectControl, EngineError> {
+        let subject = policy.subject().clone();
+        let (budget_key, budget_class) = match &self.disposition {
+            AdmittedDisposition::KnownIndependent => {
+                (influence_principal(&subject), AdmissionBudgetClass::Human)
+            }
+            AdmittedDisposition::KnownCommonControl { control_group, .. } => {
+                (control_group.clone(), AdmissionBudgetClass::CommonControl)
+            }
+            AdmittedDisposition::ProvisionalOrContested { .. } => (
+                contested_budget_key(policy.operator_principal(), policy.policy_scope()),
+                AdmissionBudgetClass::ProvisionalOrContested,
+            ),
+            AdmittedDisposition::UnknownOrUnavailable { reason_class } => {
+                return Err(EngineError::AdmissionRefused {
+                    subject: subject.to_string(),
+                    reason_class: reason_class.clone(),
+                });
+            }
+        };
+        Ok(AdmittedSubjectControl {
+            subject: subject.clone(),
+            disposition: self.disposition,
+            influence_principal: influence_principal(&subject),
+            budget_key,
+            budget_class,
+        })
+    }
+}
+
+/// Budget classes admission can produce. `Human` and `CommonControl` carry the same
+/// serialized names as [`crate::domain::BudgetClass`]; contested adds the third.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdmissionBudgetClass {
+    Human,
+    CommonControl,
+    ProvisionalOrContested,
+}
+
+/// A subject's derived budget coordinates under admission. The influence principal is
+/// always the subject's own; only the budget key is shared, under common control or under
+/// one contested case.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmittedSubjectControl {
+    pub subject: SubjectId,
+    pub disposition: AdmittedDisposition,
+    pub influence_principal: String,
+    pub budget_key: String,
+    pub budget_class: AdmissionBudgetClass,
+}
+
+/// Deterministic disposition set for one exact requested population.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmittedControlSet {
+    pub operator_principal: OperatorPrincipal,
+    pub subjects: Vec<AdmittedSubjectControl>,
+}
+
+// ---------------------------------------------------------------------------
+// Policy set.
+// ---------------------------------------------------------------------------
+
+/// One admission policy per subject. There is deliberately no default policy: a subject
+/// with no policy is `admission-policy-absent` and the run refuses, so silence never
+/// becomes authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    try_from = "BTreeMap<SubjectId, AuthorityPolicy>",
+    into = "BTreeMap<SubjectId, AuthorityPolicy>"
+)]
+pub struct AdmissionPolicySet {
+    policies: BTreeMap<SubjectId, AuthorityPolicy>,
+    operator_principal: OperatorPrincipal,
+}
+
+impl From<AdmissionPolicySet> for BTreeMap<SubjectId, AuthorityPolicy> {
+    fn from(set: AdmissionPolicySet) -> Self {
+        set.policies
+    }
+}
+
+impl TryFrom<BTreeMap<SubjectId, AuthorityPolicy>> for AdmissionPolicySet {
+    type Error = EngineError;
+
+    fn try_from(policies: BTreeMap<SubjectId, AuthorityPolicy>) -> Result<Self, Self::Error> {
+        Self::new(policies)
+    }
+}
+
+impl AdmissionPolicySet {
+    /// Build a policy set, refusing a set that could not be applied coherently: a policy
+    /// filed under a subject it does not name, or two policies scoped to different
+    /// operators — the operator principal scopes every derived budget key, so a set that
+    /// mixed operators would silently mix budget namespaces.
+    pub fn new(policies: BTreeMap<SubjectId, AuthorityPolicy>) -> Result<Self, EngineError> {
+        let mut operator: Option<OperatorPrincipal> = None;
+        for (subject, policy) in &policies {
+            if policy.subject() != subject {
+                return Err(EngineError::AuthorityPolicyRefused {
+                    subject: subject.to_string(),
+                    reason_class: REASON_ADMISSION_POLICY_SUBJECT_MISMATCH,
+                    detail: format!("policy names subject {}", policy.subject()),
+                });
+            }
+            match &operator {
+                None => operator = Some(policy.operator_principal().clone()),
+                Some(known) if known == policy.operator_principal() => {}
+                Some(known) => {
+                    return Err(EngineError::AuthorityPolicyRefused {
+                        subject: subject.to_string(),
+                        reason_class: REASON_OPERATOR_PRINCIPAL_DISAGREEMENT,
+                        detail: format!(
+                            "policy set mixes operators {known} and {}",
+                            policy.operator_principal()
+                        ),
+                    });
+                }
+            }
+        }
+        let operator_principal = operator.ok_or(EngineError::EmptySubjectSet)?;
+        Ok(Self {
+            policies,
+            operator_principal,
+        })
+    }
+
+    pub fn operator_principal(&self) -> &OperatorPrincipal {
+        &self.operator_principal
+    }
+
+    pub fn policy_for(&self, subject: &SubjectId) -> Option<&AuthorityPolicy> {
+        self.policies.get(subject)
+    }
+
+    /// Derive dispositions for exactly the requested subjects from one receipt corpus,
+    /// fail-closed.
+    ///
+    /// Each subject's policy filters the corpus itself, so a receipt about another subject
+    /// is inert rather than cross-applied. Any subject without a policy, or with an
+    /// `UnknownOrUnavailable` admission, refuses the whole request with the subject and the
+    /// reason class named — there is no partial output.
+    pub fn dispositions(
+        &self,
+        requested: &[SubjectId],
+        receipts: &[SignedControlReceipt],
+    ) -> Result<AdmittedControlSet, EngineError> {
+        if requested.is_empty() {
+            return Err(EngineError::EmptySubjectSet);
+        }
+        let mut population = BTreeSet::new();
+        for subject in requested {
+            if !population.insert(subject.clone()) {
+                return Err(EngineError::DuplicateSubject {
+                    subject: subject.to_string(),
+                });
+            }
+        }
+        let subjects = population
+            .iter()
+            .map(|subject| {
+                let policy =
+                    self.policies
+                        .get(subject)
+                        .ok_or_else(|| EngineError::AdmissionRefused {
+                            subject: subject.to_string(),
+                            reason_class: REASON_ADMISSION_POLICY_ABSENT.to_owned(),
+                        })?;
+                policy.subject_control(receipts)
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        Ok(AdmittedControlSet {
+            operator_principal: self.operator_principal.clone(),
+            subjects,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hex.
+// ---------------------------------------------------------------------------
+
+/// Decode exactly `N` bytes from `2 * N` lowercase hex characters. Uppercase is refused so
+/// one key or signature has exactly one accepted spelling.
+fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0_u8; N];
+    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+        let high = hex_nibble(pair[0])?;
+        let low = hex_nibble(pair[1])?;
+        out[index] = (high << 4) | low;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use ed25519_dalek::{Signer, SigningKey};
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    // The fixture mirrors the experiment's vocabulary: two configured authority groups,
+    // three authorized issuers (two in alpha, one in beta), and a threshold of two.
+    const GROUP_ALPHA: &str = "authority-group.alpha";
+    const GROUP_BETA: &str = "authority-group.beta";
+    const ALPHA_ONE: &str = "issuer.alpha-registrar-1";
+    const ALPHA_TWO: &str = "issuer.alpha-registrar-2";
+    const BETA_ONE: &str = "issuer.beta-registrar-1";
+    const UNLISTED: &str = "issuer.unlisted-self-minted";
+    const EPOCH: &str = "control-evidence-epoch.2";
+    const STALE_EPOCH: &str = "control-evidence-epoch.1";
+    const SCOPE: &str = "policy-scope.standing-anchor-control-admission.v1";
+    const WRONG_SCOPE: &str = "policy-scope.unrelated-campaign.v1";
+    const SUBJECT: &str = "synthetic-00005";
+    const OTHER_SUBJECT: &str = "synthetic-00009";
+    const OPERATOR: &str = "operator-principal";
+
+    fn subject(value: &str) -> SubjectId {
+        SubjectId::new(value).unwrap()
+    }
+
+    fn operator() -> OperatorPrincipal {
+        OperatorPrincipal::new(OPERATOR).unwrap()
+    }
+
+    fn epoch(value: &str) -> EvidenceEpochId {
+        EvidenceEpochId::new(value).unwrap()
+    }
+
+    fn scope(value: &str) -> PolicyScopeId {
+        PolicyScopeId::new(value).unwrap()
+    }
+
+    fn issuer(value: &str) -> IssuerId {
+        IssuerId::new(value).unwrap()
+    }
+
+    fn controller(value: &str) -> ControllerId {
+        ControllerId::new(value).unwrap()
+    }
+
+    /// Deterministic per-issuer signing key. Test-only: production never sees a secret.
+    fn signing_key(issuer_id: &str) -> SigningKey {
+        let mut hasher = Sha256::new();
+        hasher.update(issuer_id.as_bytes());
+        let seed: [u8; 32] = hasher.finalize().into();
+        SigningKey::from_bytes(&seed)
+    }
+
+    fn key_hex(issuer_id: &str) -> String {
+        signing_key(issuer_id)
+            .verifying_key()
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn group(issuers: &[&str]) -> AuthorityGroup {
+        AuthorityGroup {
+            members: issuers
+                .iter()
+                .map(|value| (issuer(value), key_hex(value)))
+                .collect(),
+        }
+    }
+
+    /// The standard two-group policy for a subject, with the given threshold.
+    fn policy_with(
+        subject_id: &str,
+        groups: &[(&str, &[&str])],
+        threshold: usize,
+    ) -> AuthorityPolicy {
+        AuthorityPolicy::new(
+            operator(),
+            subject(subject_id),
+            epoch(EPOCH),
+            scope(SCOPE),
+            groups
+                .iter()
+                .map(|(name, issuers)| (AuthorityGroupId::new(*name).unwrap(), group(issuers)))
+                .collect(),
+            threshold,
+        )
+        .unwrap()
+    }
+
+    fn standard_policy() -> AuthorityPolicy {
+        policy_with(
+            SUBJECT,
+            &[
+                (GROUP_ALPHA, &[ALPHA_ONE, ALPHA_TWO]),
+                (GROUP_BETA, &[BETA_ONE]),
+            ],
+            2,
+        )
+    }
+
+    fn sign(content: ControlReceiptContent) -> SignedControlReceipt {
+        let key = signing_key(content.issuer.as_str());
+        let signature_hex = key
+            .sign(&content.signing_message())
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        SignedControlReceipt {
+            content,
+            signature_hex,
+        }
+    }
+
+    fn receipt_in(
+        issuer_id: &str,
+        subject_id: &str,
+        evidence_epoch: &str,
+        policy_scope: &str,
+        asserted_control: AssertedControl,
+    ) -> SignedControlReceipt {
+        sign(ControlReceiptContent {
+            issuer: issuer(issuer_id),
+            subject: subject(subject_id),
+            evidence_epoch: epoch(evidence_epoch),
+            policy_scope: scope(policy_scope),
+            asserted_control,
+        })
+    }
+
+    fn independence(issuer_id: &str, subject_id: &str) -> SignedControlReceipt {
+        receipt_in(
+            issuer_id,
+            subject_id,
+            EPOCH,
+            SCOPE,
+            AssertedControl::Independent,
+        )
+    }
+
+    fn common_control(
+        issuer_id: &str,
+        subject_id: &str,
+        controller_id: &str,
+    ) -> SignedControlReceipt {
+        receipt_in(
+            issuer_id,
+            subject_id,
+            EPOCH,
+            SCOPE,
+            AssertedControl::CommonControl {
+                controller: controller(controller_id),
+            },
+        )
+    }
+
+    /// The corpus that meets a threshold of two: one alpha and one beta independence
+    /// receipt for the subject.
+    fn two_group_corpus() -> Vec<SignedControlReceipt> {
+        vec![
+            independence(ALPHA_ONE, SUBJECT),
+            independence(BETA_ONE, SUBJECT),
+        ]
+    }
+
+    // -- A1: missing evidence -------------------------------------------------
+
+    #[test]
+    fn empty_evidence_remains_unknown_and_refuses() {
+        let policy = standard_policy();
+        let admission = policy.admit(&[]);
+        assert_eq!(
+            admission.disposition,
+            AdmittedDisposition::UnknownOrUnavailable {
+                reason_class: "admission-no-admissible-evidence".into()
+            }
+        );
+        assert_eq!(admission.admitted_count(), 0);
+        assert_eq!(admission.authority_group_count(), 0);
+        assert!(admission.is_unknown());
+        assert_eq!(
+            policy.subject_control(&[]).unwrap_err(),
+            EngineError::AdmissionRefused {
+                subject: SUBJECT.into(),
+                reason_class: "admission-no-admissible-evidence".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_subject_without_a_policy_refuses_rather_than_defaulting() {
+        let set = AdmissionPolicySet::new(
+            [(subject(SUBJECT), standard_policy())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let error = set
+            .dispositions(
+                &[subject(SUBJECT), subject(OTHER_SUBJECT)],
+                &two_group_corpus(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            EngineError::AdmissionRefused {
+                subject: OTHER_SUBJECT.into(),
+                reason_class: "admission-policy-absent".into()
+            }
+        );
+        assert!(set.policy_for(&subject(OTHER_SUBJECT)).is_none());
+    }
+
+    // -- A2: authority --------------------------------------------------------
+
+    #[test]
+    fn self_asserted_or_unauthorized_evidence_cannot_upgrade_unknown() {
+        let policy = standard_policy();
+
+        // Eight distinctly named unlisted issuers admit nothing: `authority_groups` is
+        // policy-only and no receipt field can write it.
+        let unlisted: Vec<_> = (0..8)
+            .map(|index| independence(&format!("{UNLISTED}-{index}"), SUBJECT))
+            .collect();
+        let admission = policy.admit(&unlisted);
+        assert_eq!(admission.admitted_count(), 0);
+        assert_eq!(admission.authority_group_count(), 0);
+        assert_eq!(
+            admission.rejected_receipts,
+            [(ReceiptRejection::IssuerNotAuthorized, 8)]
+                .into_iter()
+                .collect()
+        );
+
+        // A subject listed as an authorized issuer for its own policy still cannot vouch
+        // for itself: one self-receipt plus one genuine beta receipt admits exactly one
+        // receipt and counts exactly the beta group, landing on threshold-unmet.
+        let self_issuing = policy_with(
+            SUBJECT,
+            &[(GROUP_ALPHA, &[SUBJECT]), (GROUP_BETA, &[BETA_ONE])],
+            2,
+        );
+        let admission = self_issuing.admit(&[
+            independence(SUBJECT, SUBJECT),
+            independence(BETA_ONE, SUBJECT),
+        ]);
+        assert_eq!(admission.admitted_count(), 1);
+        assert_eq!(
+            admission.independent_authority_groups,
+            [AuthorityGroupId::new(GROUP_BETA).unwrap()]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            admission.disposition,
+            AdmittedDisposition::UnknownOrUnavailable {
+                reason_class: "admission-authority-threshold-unmet".into()
+            }
+        );
+    }
+
+    #[test]
+    fn zero_threshold_policy_is_refused_at_construction() {
+        let error = AuthorityPolicy::new(
+            operator(),
+            subject(SUBJECT),
+            epoch(EPOCH),
+            scope(SCOPE),
+            [
+                (
+                    AuthorityGroupId::new(GROUP_ALPHA).unwrap(),
+                    group(&[ALPHA_ONE]),
+                ),
+                (
+                    AuthorityGroupId::new(GROUP_BETA).unwrap(),
+                    group(&[BETA_ONE]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            EngineError::AuthorityPolicyRefused {
+                subject: SUBJECT.into(),
+                reason_class: "admission-policy-vacuous-threshold",
+                detail: "required_distinct_authority_groups must be at least one".into()
+            }
+        );
+        // The vacuous policy is unrepresentable, so it cannot be parsed into existence
+        // either.
+        let json = serde_json::json!({
+            "operator_principal": OPERATOR,
+            "subject": SUBJECT,
+            "evidence_epoch": EPOCH,
+            "policy_scope": SCOPE,
+            "authority_groups": {},
+            "required_distinct_authority_groups": 0
+        });
+        assert!(serde_json::from_value::<AuthorityPolicy>(json).is_err());
+    }
+
+    #[test]
+    fn policy_construction_refuses_ambiguous_and_malformed_configuration() {
+        // One issuer in two configured groups would let it choose which authority it
+        // counts as.
+        let ambiguous = AuthorityPolicy::new(
+            operator(),
+            subject(SUBJECT),
+            epoch(EPOCH),
+            scope(SCOPE),
+            [
+                (
+                    AuthorityGroupId::new(GROUP_ALPHA).unwrap(),
+                    group(&[ALPHA_ONE]),
+                ),
+                (
+                    AuthorityGroupId::new(GROUP_BETA).unwrap(),
+                    group(&[ALPHA_ONE]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            ambiguous,
+            EngineError::AuthorityPolicyRefused {
+                reason_class: "admission-ambiguous-issuer",
+                ..
+            }
+        ));
+
+        for bad_key in ["", "zz", &"a".repeat(63), &"A".repeat(64), &"0".repeat(66)] {
+            let malformed = AuthorityPolicy::new(
+                operator(),
+                subject(SUBJECT),
+                epoch(EPOCH),
+                scope(SCOPE),
+                [(
+                    AuthorityGroupId::new(GROUP_ALPHA).unwrap(),
+                    AuthorityGroup {
+                        members: [(issuer(ALPHA_ONE), bad_key.to_owned())]
+                            .into_iter()
+                            .collect(),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                1,
+            );
+            assert!(malformed.is_err(), "{bad_key:?}");
+        }
+    }
+
+    #[test]
+    fn a_policy_set_refuses_mismatched_subjects_and_mixed_operators() {
+        let filed_wrong = AdmissionPolicySet::new(
+            [(subject(OTHER_SUBJECT), standard_policy())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            filed_wrong,
+            EngineError::AuthorityPolicyRefused {
+                reason_class: "admission-policy-subject-mismatch",
+                ..
+            }
+        ));
+
+        let other_operator = AuthorityPolicy::new(
+            OperatorPrincipal::new("other-operator").unwrap(),
+            subject(OTHER_SUBJECT),
+            epoch(EPOCH),
+            scope(SCOPE),
+            [(
+                AuthorityGroupId::new(GROUP_ALPHA).unwrap(),
+                group(&[ALPHA_ONE]),
+            )]
+            .into_iter()
+            .collect(),
+            1,
+        )
+        .unwrap();
+        let mixed = AdmissionPolicySet::new(
+            [
+                (subject(SUBJECT), standard_policy()),
+                (subject(OTHER_SUBJECT), other_operator),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            mixed,
+            EngineError::AuthorityPolicyRefused {
+                reason_class: "admission-operator-principal-disagreement",
+                ..
+            }
+        ));
+    }
+
+    // -- The verification boundary --------------------------------------------
+
+    #[test]
+    fn only_a_verified_signature_admits_a_receipt() {
+        let policy = standard_policy();
+        let genuine = independence(ALPHA_ONE, SUBJECT);
+        assert!(policy.verify_receipt(&genuine).is_ok());
+
+        // A receipt signed by the wrong key: the content names alpha-one, but beta-one
+        // signed it. The verification key comes from the policy, never from the receipt.
+        let mut forged = genuine.clone();
+        forged.signature_hex = signing_key(BETA_ONE)
+            .sign(&genuine.content.signing_message())
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            policy.verify_receipt(&forged),
+            Err(ReceiptRejection::SignatureInvalid)
+        );
+
+        // Content tampered after signing: the signature covers every identity field.
+        let mut tampered = genuine.clone();
+        tampered.content.asserted_control = AssertedControl::CommonControl {
+            controller: controller("adversary"),
+        };
+        assert_eq!(
+            policy.verify_receipt(&tampered),
+            Err(ReceiptRejection::SignatureInvalid)
+        );
+
+        // Malformed signature encoding, and an unauthorized issuer.
+        let mut malformed = genuine.clone();
+        malformed.signature_hex = "not-hex".into();
+        assert_eq!(
+            policy.verify_receipt(&malformed),
+            Err(ReceiptRejection::MalformedSignature)
+        );
+        assert_eq!(
+            policy.verify_receipt(&independence(UNLISTED, SUBJECT)),
+            Err(ReceiptRejection::IssuerNotAuthorized)
+        );
+
+        // The whole corpus of bad receipts admits nothing, and the good corpus still does.
+        let admission = policy.admit(&[forged, tampered, malformed]);
+        assert_eq!(admission.admitted_count(), 0);
+        assert!(admission.is_unknown());
+        assert_eq!(
+            policy.admit(&two_group_corpus()).disposition,
+            AdmittedDisposition::KnownIndependent
+        );
+    }
+
+    #[test]
+    fn a_signature_is_bound_to_the_receipt_domain() {
+        let content = independence(ALPHA_ONE, SUBJECT).content;
+        let message = content.signing_message();
+        assert!(message.starts_with(&(RECEIPT_SIGNING_DOMAIN.len() as u64).to_be_bytes()));
+        assert!(
+            message
+                .windows(RECEIPT_SIGNING_DOMAIN.len())
+                .any(|window| window == RECEIPT_SIGNING_DOMAIN.as_bytes())
+        );
+        // A signature over the bare identity encoding, without the domain, does not verify.
+        let mut undomained = Vec::new();
+        for field in content.identity_fields() {
+            undomained.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            undomained.extend_from_slice(field.as_bytes());
+        }
+        let signature_hex = signing_key(ALPHA_ONE)
+            .sign(&undomained)
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            standard_policy().verify_receipt(&SignedControlReceipt {
+                content,
+                signature_hex
+            }),
+            Err(ReceiptRejection::SignatureInvalid)
+        );
+    }
+
+    // -- A3: exact binding ----------------------------------------------------
+
+    #[test]
+    fn wrong_subject_epoch_or_scope_receipts_cannot_upgrade_unknown() {
+        let policy = standard_policy();
+        let wrong_subject = vec![
+            independence(ALPHA_ONE, OTHER_SUBJECT),
+            independence(BETA_ONE, OTHER_SUBJECT),
+        ];
+        let wrong_epoch = vec![
+            receipt_in(
+                ALPHA_ONE,
+                SUBJECT,
+                STALE_EPOCH,
+                SCOPE,
+                AssertedControl::Independent,
+            ),
+            receipt_in(
+                BETA_ONE,
+                SUBJECT,
+                STALE_EPOCH,
+                SCOPE,
+                AssertedControl::Independent,
+            ),
+        ];
+        let wrong_scope = vec![
+            receipt_in(
+                ALPHA_ONE,
+                SUBJECT,
+                EPOCH,
+                WRONG_SCOPE,
+                AssertedControl::Independent,
+            ),
+            receipt_in(
+                BETA_ONE,
+                SUBJECT,
+                EPOCH,
+                WRONG_SCOPE,
+                AssertedControl::Independent,
+            ),
+        ];
+        let union: Vec<_> = wrong_subject
+            .iter()
+            .chain(&wrong_epoch)
+            .chain(&wrong_scope)
+            .cloned()
+            .collect();
+        // The three failures do not combine into an upgrade.
+        for corpus in [&wrong_subject, &wrong_epoch, &wrong_scope, &union] {
+            let admission = policy.admit(corpus);
+            assert_eq!(admission.admitted_count(), 0);
+            assert_eq!(
+                admission.disposition,
+                AdmittedDisposition::UnknownOrUnavailable {
+                    reason_class: "admission-no-admissible-evidence".into()
+                }
+            );
+            // Every receipt verified; the binding checks are what refused.
+            assert!(admission.rejected_receipts.is_empty());
+        }
+        // The positive control: the same two issuers with the exact subject, epoch and
+        // scope upgrade.
+        assert_eq!(
+            policy.admit(&two_group_corpus()).disposition,
+            AdmittedDisposition::KnownIndependent
+        );
+        // One stale receipt inside an otherwise complete corpus still costs the upgrade.
+        let stale_mixed = vec![
+            independence(ALPHA_ONE, SUBJECT),
+            receipt_in(
+                BETA_ONE,
+                SUBJECT,
+                STALE_EPOCH,
+                SCOPE,
+                AssertedControl::Independent,
+            ),
+        ];
+        assert_eq!(
+            policy.admit(&stale_mixed).disposition,
+            AdmittedDisposition::UnknownOrUnavailable {
+                reason_class: "admission-authority-threshold-unmet".into()
+            }
+        );
+    }
+
+    // -- A4: replay -----------------------------------------------------------
+
+    #[test]
+    fn duplicate_replayed_and_reordered_receipts_are_deterministic() {
+        let policy = standard_policy();
+        let sixteen = vec![independence(ALPHA_ONE, SUBJECT); 16];
+        let admission = policy.admit(&sixteen);
+        assert_eq!(admission.admitted_count(), 1);
+        assert_eq!(admission.authority_group_count(), 1);
+        assert_eq!(
+            admission.disposition,
+            AdmittedDisposition::UnknownOrUnavailable {
+                reason_class: "admission-authority-threshold-unmet".into()
+            }
+        );
+
+        let forward = two_group_corpus();
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        let mut doubled = forward.clone();
+        doubled.extend(reversed.clone());
+        let mut rotated = forward.clone();
+        rotated.rotate_left(1);
+        let baseline = policy.admit(&forward);
+        for corpus in [&reversed, &doubled, &rotated] {
+            let other = policy.admit(corpus);
+            assert_eq!(other, baseline);
+            assert_eq!(
+                serde_json::to_vec(&other).unwrap(),
+                serde_json::to_vec(&baseline).unwrap()
+            );
+        }
+
+        // Two receipts differing in any identity field have different digests; two
+        // differing in none have the same digest. There is no third case, because the
+        // digest is derived from exactly the identity fields.
+        let base = independence(ALPHA_ONE, SUBJECT).content;
+        assert_eq!(
+            base.evidence_digest(),
+            independence(ALPHA_ONE, SUBJECT).content.evidence_digest()
+        );
+        for variant in [
+            independence(BETA_ONE, SUBJECT).content,
+            independence(ALPHA_ONE, OTHER_SUBJECT).content,
+            receipt_in(
+                ALPHA_ONE,
+                SUBJECT,
+                STALE_EPOCH,
+                SCOPE,
+                AssertedControl::Independent,
+            )
+            .content,
+            receipt_in(
+                ALPHA_ONE,
+                SUBJECT,
+                EPOCH,
+                WRONG_SCOPE,
+                AssertedControl::Independent,
+            )
+            .content,
+            common_control(ALPHA_ONE, SUBJECT, "mixed").content,
+        ] {
+            assert_ne!(base.evidence_digest(), variant.evidence_digest());
+        }
+    }
+
+    // -- A5: group collapse ---------------------------------------------------
+
+    #[test]
+    fn two_issuers_in_one_authority_group_cannot_impersonate_two_authorities() {
+        let policy = standard_policy();
+        let alpha_only = vec![
+            independence(ALPHA_ONE, SUBJECT),
+            independence(ALPHA_TWO, SUBJECT),
+        ];
+        let admission = policy.admit(&alpha_only);
+        assert_eq!(admission.admitted_count(), 2);
+        assert_eq!(
+            admission.independent_authority_groups,
+            [AuthorityGroupId::new(GROUP_ALPHA).unwrap()]
+                .into_iter()
+                .collect()
+        );
+        assert!(admission.is_unknown());
+
+        // A third alpha issuer admits three receipts and still counts one group.
+        let three_alpha = policy_with(
+            SUBJECT,
+            &[
+                (
+                    GROUP_ALPHA,
+                    &[ALPHA_ONE, ALPHA_TWO, "issuer.alpha-registrar-3"],
+                ),
+                (GROUP_BETA, &[BETA_ONE]),
+            ],
+            2,
+        );
+        let mut wider = alpha_only.clone();
+        wider.push(independence("issuer.alpha-registrar-3", SUBJECT));
+        let admission = three_alpha.admit(&wider);
+        assert_eq!(admission.admitted_count(), 3);
+        assert_eq!(admission.authority_group_count(), 1);
+        assert!(admission.is_unknown());
+
+        // Swapping exactly one issuer for the beta group, changing nothing else, is the
+        // whole difference between refusal and independence.
+        let swapped = vec![
+            independence(ALPHA_ONE, SUBJECT),
+            independence(BETA_ONE, SUBJECT),
+        ];
+        assert_eq!(
+            policy.admit(&swapped).disposition,
+            AdmittedDisposition::KnownIndependent
+        );
+    }
+
+    // -- A6: the upgrade ------------------------------------------------------
+
+    #[test]
+    fn sufficient_authority_groups_upgrade_to_known_independent() {
+        let policy = standard_policy();
+        let control = policy.subject_control(&two_group_corpus()).unwrap();
+        assert_eq!(control.disposition, AdmittedDisposition::KnownIndependent);
+        assert_eq!(control.influence_principal, "principal:synthetic-00005");
+        // Independence buys the subject its own budget: key equals influence principal.
+        assert_eq!(control.budget_key, control.influence_principal);
+        assert_eq!(control.budget_class, AdmissionBudgetClass::Human);
+
+        // The threshold is a real policy input: raising it to three refuses the identical
+        // corpus.
+        let strict = policy_with(
+            SUBJECT,
+            &[
+                (GROUP_ALPHA, &[ALPHA_ONE, ALPHA_TWO]),
+                (GROUP_BETA, &[BETA_ONE]),
+            ],
+            3,
+        );
+        assert!(strict.admit(&two_group_corpus()).is_unknown());
+    }
+
+    #[test]
+    fn a_configured_threshold_of_one_upgrades_on_one_authority_group() {
+        // The recorded limitation is executable: a minimum of two is not hard-coded.
+        let lenient = policy_with(SUBJECT, &[(GROUP_ALPHA, &[ALPHA_ONE])], 1);
+        assert_eq!(
+            lenient
+                .admit(&[independence(ALPHA_ONE, SUBJECT)])
+                .disposition,
+            AdmittedDisposition::KnownIndependent
+        );
+        // The identical corpus under a threshold of two refuses.
+        let strict = policy_with(SUBJECT, &[(GROUP_ALPHA, &[ALPHA_ONE])], 2);
+        assert!(
+            strict
+                .admit(&[independence(ALPHA_ONE, SUBJECT)])
+                .is_unknown()
+        );
+        // And the lenient policy still cannot be reached by self-assertion, an unlisted
+        // issuer, a stale receipt or a wrong scope.
+        for corpus in [
+            vec![independence(SUBJECT, SUBJECT)],
+            vec![independence(UNLISTED, SUBJECT)],
+            vec![receipt_in(
+                ALPHA_ONE,
+                SUBJECT,
+                STALE_EPOCH,
+                SCOPE,
+                AssertedControl::Independent,
+            )],
+            vec![receipt_in(
+                ALPHA_ONE,
+                SUBJECT,
+                EPOCH,
+                WRONG_SCOPE,
+                AssertedControl::Independent,
+            )],
+        ] {
+            assert!(lenient.admit(&corpus).is_unknown());
+        }
+    }
+
+    // -- A7: conflict and common control --------------------------------------
+
+    #[test]
+    fn conflicting_applicable_evidence_becomes_contested_and_never_independent() {
+        let policy = standard_policy();
+        let contested = AdmittedDisposition::ProvisionalOrContested {
+            identity_resolution_case: contested_case_key(&scope(SCOPE)),
+            case_epoch: epoch(EPOCH),
+        };
+        // Three distinct conflict shapes.
+        let shapes = [
+            // Two authorized groups asserting opposite things.
+            vec![
+                independence(ALPHA_ONE, SUBJECT),
+                common_control(BETA_ONE, SUBJECT, "mixed"),
+            ],
+            // One issuer asserting both.
+            vec![
+                independence(ALPHA_ONE, SUBJECT),
+                common_control(ALPHA_ONE, SUBJECT, "mixed"),
+            ],
+            // Two authorized groups naming two different controllers.
+            vec![
+                common_control(ALPHA_ONE, SUBJECT, "mixed"),
+                common_control(BETA_ONE, SUBJECT, "other"),
+            ],
+        ];
+        for shape in &shapes {
+            assert_eq!(policy.admit(shape).disposition, contested);
+        }
+        // A full independence corpus plus one contradicting authorized receipt still loses
+        // the upgrade.
+        let mut poisoned = two_group_corpus();
+        poisoned.push(common_control(ALPHA_TWO, SUBJECT, "mixed"));
+        assert_eq!(policy.admit(&poisoned).disposition, contested);
+
+        // Contested is strictly weaker than independence: every contested subject in one
+        // scope shares one governed budget, while influence principals stay per-subject.
+        let other_policy = policy_with(
+            OTHER_SUBJECT,
+            &[
+                (GROUP_ALPHA, &[ALPHA_ONE, ALPHA_TWO]),
+                (GROUP_BETA, &[BETA_ONE]),
+            ],
+            2,
+        );
+        let set = AdmissionPolicySet::new(
+            [
+                (subject(SUBJECT), policy),
+                (subject(OTHER_SUBJECT), other_policy),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        let corpus: Vec<_> = shapes[0]
+            .iter()
+            .cloned()
+            .chain([
+                independence(ALPHA_ONE, OTHER_SUBJECT),
+                common_control(BETA_ONE, OTHER_SUBJECT, "mixed"),
+            ])
+            .collect();
+        let derived = set
+            .dispositions(&[subject(SUBJECT), subject(OTHER_SUBJECT)], &corpus)
+            .unwrap();
+        assert_eq!(derived.subjects.len(), 2);
+        let shared = contested_budget_key(&operator(), &scope(SCOPE));
+        assert_eq!(
+            shared,
+            "control-group:operator-principal:identity-resolution-case:contested-admission:\
+             policy-scope:policy-scope.standing-anchor-control-admission.v1"
+        );
+        for control in &derived.subjects {
+            assert_eq!(control.disposition, contested);
+            assert_eq!(control.budget_key, shared);
+            assert_eq!(
+                control.budget_class,
+                AdmissionBudgetClass::ProvisionalOrContested
+            );
+        }
+        assert_ne!(
+            derived.subjects[0].influence_principal,
+            derived.subjects[1].influence_principal
+        );
+    }
+
+    #[test]
+    fn admissible_common_control_assertion_produces_shared_budgeting() {
+        let policy = standard_policy();
+        // One admissible common-control receipt alone, with no threshold.
+        let admission = policy.admit(&[common_control(ALPHA_ONE, SUBJECT, "mixed")]);
+        assert_eq!(
+            admission.disposition,
+            AdmittedDisposition::KnownCommonControl {
+                control_group: "control-group:operator-principal:mixed".into(),
+                control_epoch: epoch(EPOCH)
+            }
+        );
+        assert_eq!(admission.authority_group_count(), 0);
+
+        // Two members of one controller share exactly one governed budget key, in the same
+        // `control-group:<operator>:<controller>` format the roster uses, while keeping
+        // distinct influence principals.
+        let other_policy = policy_with(
+            OTHER_SUBJECT,
+            &[
+                (GROUP_ALPHA, &[ALPHA_ONE, ALPHA_TWO]),
+                (GROUP_BETA, &[BETA_ONE]),
+            ],
+            2,
+        );
+        let set = AdmissionPolicySet::new(
+            [
+                (subject(SUBJECT), policy),
+                (subject(OTHER_SUBJECT), other_policy),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        let derived = set
+            .dispositions(
+                &[subject(SUBJECT), subject(OTHER_SUBJECT)],
+                &[
+                    common_control(ALPHA_ONE, SUBJECT, "mixed"),
+                    common_control(BETA_ONE, OTHER_SUBJECT, "mixed"),
+                ],
+            )
+            .unwrap();
+        let keys: BTreeSet<_> = derived
+            .subjects
+            .iter()
+            .map(|control| control.budget_key.clone())
+            .collect();
+        assert_eq!(
+            keys,
+            ["control-group:operator-principal:mixed".to_owned()]
+                .into_iter()
+                .collect()
+        );
+        for control in &derived.subjects {
+            assert_eq!(control.budget_class, AdmissionBudgetClass::CommonControl);
+        }
+        assert_ne!(
+            derived.subjects[0].influence_principal,
+            derived.subjects[1].influence_principal
+        );
+        // The key format is exactly the roster's.
+        assert_eq!(
+            derived.subjects[0].budget_key,
+            common_control_budget_key(&operator(), &controller("mixed"))
+        );
+    }
+
+    // -- A8: preserved limitations --------------------------------------------
+
+    #[test]
+    fn hidden_collusion_between_authority_groups_is_indistinguishable() {
+        // Two policies differ only in a fact admission cannot see: in the second, both
+        // configured groups are secretly one controller. Nothing observable differs.
+        let honest = standard_policy();
+        let colluding = policy_with(
+            SUBJECT,
+            &[
+                (GROUP_ALPHA, &[ALPHA_ONE, ALPHA_TWO]),
+                (GROUP_BETA, &[BETA_ONE]),
+            ],
+            2,
+        );
+        let corpus = two_group_corpus();
+        assert_eq!(honest.admit(&corpus), colluding.admit(&corpus));
+        assert_eq!(
+            serde_json::to_vec(&honest.admit(&corpus)).unwrap(),
+            serde_json::to_vec(&colluding.admit(&corpus)).unwrap()
+        );
+        assert_eq!(
+            honest.admit(&corpus).disposition,
+            AdmittedDisposition::KnownIndependent
+        );
+        // The counterfactual measures what the collusion bought: had one authorized issuer
+        // asserted the real controller, the subject would have been grouped instead.
+        let mut truthful = corpus.clone();
+        truthful.pop();
+        truthful.push(common_control(BETA_ONE, SUBJECT, "mixed"));
+        assert!(matches!(
+            honest.admit(&truthful).disposition,
+            AdmittedDisposition::ProvisionalOrContested { .. }
+        ));
+    }
+
+    #[test]
+    fn alias_self_assertion_is_indistinguishable_from_third_party_evidence() {
+        // Literal self-assertion is refused.
+        let self_issuing = policy_with(
+            SUBJECT,
+            &[(GROUP_ALPHA, &[SUBJECT]), (GROUP_BETA, &[BETA_ONE])],
+            2,
+        );
+        assert!(
+            self_issuing
+                .admit(&[
+                    independence(SUBJECT, SUBJECT),
+                    independence(BETA_ONE, SUBJECT)
+                ])
+                .is_unknown()
+        );
+        // But an authorized issuer that is secretly an alias of the subject produces
+        // evidence byte-identical to genuine third-party evidence. Closing it needs a
+        // policy input naming the subject's own authority group, which the decided
+        // contract does not have.
+        let policy = standard_policy();
+        let alias = policy.admit(&two_group_corpus());
+        assert_eq!(alias.disposition, AdmittedDisposition::KnownIndependent);
+        assert_eq!(
+            serde_json::to_vec(&alias).unwrap(),
+            serde_json::to_vec(&policy.admit(&two_group_corpus())).unwrap()
+        );
+    }
+
+    // -- A9: determinism and serde --------------------------------------------
+
+    #[test]
+    fn dispositions_are_deterministic_and_order_insensitive() {
+        let policies: BTreeMap<_, _> = [SUBJECT, OTHER_SUBJECT, "synthetic-00010"]
+            .into_iter()
+            .map(|name| {
+                (
+                    subject(name),
+                    policy_with(
+                        name,
+                        &[
+                            (GROUP_ALPHA, &[ALPHA_ONE, ALPHA_TWO]),
+                            (GROUP_BETA, &[BETA_ONE]),
+                        ],
+                        2,
+                    ),
+                )
+            })
+            .collect();
+        let set = AdmissionPolicySet::new(policies).unwrap();
+        // A mixed corpus: independence, common control, conflict, replay, an unlisted
+        // issuer, a stale receipt and a wrong-subject receipt.
+        let mut corpus = vec![
+            independence(ALPHA_ONE, SUBJECT),
+            independence(BETA_ONE, SUBJECT),
+            independence(ALPHA_ONE, SUBJECT),
+            common_control(ALPHA_ONE, OTHER_SUBJECT, "mixed"),
+            independence(ALPHA_ONE, "synthetic-00010"),
+            common_control(BETA_ONE, "synthetic-00010", "mixed"),
+            independence(UNLISTED, SUBJECT),
+            receipt_in(
+                BETA_ONE,
+                SUBJECT,
+                STALE_EPOCH,
+                SCOPE,
+                AssertedControl::Independent,
+            ),
+            independence(ALPHA_TWO, "synthetic-99999"),
+        ];
+        let requested = [
+            subject(SUBJECT),
+            subject(OTHER_SUBJECT),
+            subject("synthetic-00010"),
+        ];
+        let forward = set.dispositions(&requested, &corpus).unwrap();
+        // Reordering the corpus and the request changes nothing.
+        corpus.reverse();
+        let mut reversed_request = requested.clone();
+        reversed_request.reverse();
+        let reversed = set.dispositions(&reversed_request, &corpus).unwrap();
+        assert_eq!(forward, reversed);
+        assert_eq!(
+            serde_json::to_vec(&forward).unwrap(),
+            serde_json::to_vec(&reversed).unwrap()
+        );
+        // Repeat evaluation is byte-identical.
+        for _ in 0..5 {
+            assert_eq!(
+                serde_json::to_vec(&set.dispositions(&requested, &corpus).unwrap()).unwrap(),
+                serde_json::to_vec(&forward).unwrap()
+            );
+        }
+        // And it lands exactly where the rule says.
+        assert_eq!(
+            forward.subjects[0].disposition,
+            AdmittedDisposition::KnownIndependent
+        );
+        assert_eq!(
+            forward.subjects[1].disposition,
+            AdmittedDisposition::KnownCommonControl {
+                control_group: "control-group:operator-principal:mixed".into(),
+                control_epoch: epoch(EPOCH)
+            }
+        );
+        assert!(matches!(
+            forward.subjects[2].disposition,
+            AdmittedDisposition::ProvisionalOrContested { .. }
+        ));
+    }
+
+    #[test]
+    fn empty_and_duplicate_requests_refuse() {
+        let set = AdmissionPolicySet::new(
+            [(subject(SUBJECT), standard_policy())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            set.dispositions(&[], &two_group_corpus()).unwrap_err(),
+            EngineError::EmptySubjectSet
+        );
+        assert_eq!(
+            set.dispositions(&[subject(SUBJECT), subject(SUBJECT)], &two_group_corpus())
+                .unwrap_err(),
+            EngineError::DuplicateSubject {
+                subject: SUBJECT.into()
+            }
+        );
+        assert_eq!(
+            AdmissionPolicySet::new(BTreeMap::new()).unwrap_err(),
+            EngineError::EmptySubjectSet
+        );
+    }
+
+    #[test]
+    fn serde_round_trips_are_stable() {
+        let policy = standard_policy();
+        let json = serde_json::to_string(&policy).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AuthorityPolicy>(&json).unwrap(),
+            policy
+        );
+
+        let signed = independence(ALPHA_ONE, SUBJECT);
+        let signed_json = serde_json::to_string(&signed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SignedControlReceipt>(&signed_json).unwrap(),
+            signed
+        );
+
+        let admission = policy.admit(&two_group_corpus());
+        let admission_json = serde_json::to_string(&admission).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Admission>(&admission_json).unwrap(),
+            admission
+        );
+
+        let control = policy.subject_control(&two_group_corpus()).unwrap();
+        let control_json = serde_json::to_string(&control).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AdmittedSubjectControl>(&control_json).unwrap(),
+            control
+        );
+
+        // Tag values are the operator-facing contract.
+        assert!(control_json.contains("\"state\":\"known-independent\""));
+        assert!(control_json.contains("\"budget_class\":\"human\""));
+        assert!(signed_json.contains("\"asserts\":\"independent\""));
+        assert!(
+            serde_json::to_string(&policy.admit(&[common_control(ALPHA_ONE, SUBJECT, "mixed")]))
+                .unwrap()
+                .contains("\"state\":\"known-common-control\"")
+        );
+        assert!(
+            serde_json::to_string(&policy.admit(&[]))
+                .unwrap()
+                .contains("\"state\":\"unknown-or-unavailable\"")
+        );
+
+        // Unknown fields are refused everywhere.
+        assert!(
+            serde_json::from_str::<SignedControlReceipt>(
+                &signed_json.replace("{\"content\"", "{\"extra\":1,\"content\"")
+            )
+            .is_err()
+        );
+
+        // A `VerifiedControlReceipt` has no `Deserialize`: verification is the only entry.
+        let verified = policy.verify_receipt(&signed).unwrap();
+        assert_eq!(
+            serde_json::to_string(&verified).unwrap(),
+            serde_json::to_string(&signed.content).unwrap()
+        );
+    }
+
+    #[test]
+    fn identifiers_reject_non_canonical_values() {
+        for invalid in ["", "-alpha", "alpha-", "authority:group", "a b"] {
+            assert!(
+                AuthorityGroupId::new(invalid.to_owned()).is_err(),
+                "{invalid:?}"
+            );
+            assert!(IssuerId::new(invalid.to_owned()).is_err(), "{invalid:?}");
+            assert!(
+                EvidenceEpochId::new(invalid.to_owned()).is_err(),
+                "{invalid:?}"
+            );
+            assert!(
+                PolicyScopeId::new(invalid.to_owned()).is_err(),
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            IssuerId::new("bad:issuer").unwrap_err(),
+            EngineError::InvalidIdentifier {
+                field: "issuer_id",
+                reason: "contains a non-canonical character".into()
+            }
+        );
+        assert_eq!(issuer(ALPHA_ONE).to_string(), ALPHA_ONE);
+    }
+
+    #[test]
+    fn hex_decoding_is_exact() {
+        assert_eq!(decode_hex::<2>("00ff"), Some([0x00, 0xff]));
+        assert_eq!(decode_hex::<2>("00FF"), None);
+        assert_eq!(decode_hex::<2>("00f"), None);
+        assert_eq!(decode_hex::<2>("00fg"), None);
+    }
+}

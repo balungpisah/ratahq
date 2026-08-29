@@ -16,18 +16,36 @@
 //!   are operator inputs, and their known indistinguishable counterexamples (insider
 //!   intent, hidden collusion, alias self-assertion) are recorded, not solved.
 //!
-//! Increment 1 implements the domain vocabulary, the exact rational core, and the
-//! first-party control roster → disposition algorithm. Evidence admission, the
-//! snapshot→manifest pipeline, attribution, and revocation follow as further increments.
+//! Increment 1 implemented the domain vocabulary, the exact rational core, and the
+//! first-party control roster → disposition algorithm. Increment 2 adds [`admission`]:
+//! where control facts arrive as receipts rather than as a roster, the disposition is
+//! derived from verified receipts under an explicit authority policy. Increment 3 adds
+//! [`pipeline`]: the deterministic snapshot → mechanism-manifest head of the pipeline,
+//! stopping at the executor boundary, which it models as data. Attribution and revocation
+//! follow as further increments.
 
+pub mod admission;
 pub mod domain;
 pub mod error;
+pub mod pipeline;
 pub mod rational;
 pub mod roster;
 
+pub use admission::{
+    Admission, AdmissionBudgetClass, AdmissionPolicySet, AdmittedControlSet, AdmittedDisposition,
+    AdmittedReceipt, AdmittedSubjectControl, AssertedControl, AuthorityGroup, AuthorityGroupId,
+    AuthorityPolicy, ControlReceiptContent, EvidenceEpochId, IssuerId, PolicyScopeId,
+    ReceiptRejection, SignedControlReceipt, VerifiedControlReceipt,
+};
 pub use domain::{
     BudgetClass, ControlDisposition, ControllerId, OperatorPrincipal, SubjectControl, SubjectId,
 };
 pub use error::EngineError;
+pub use pipeline::{
+    AnchorDesignation, ConsumerId, DependencyId, DisplayAnnex, ExcludedObservation,
+    ExclusionAccounting, ExclusionReason, ExecutionAuthorization, MECHANISM_SCHEMA_VERSION,
+    ManifestAnchor, MechanismContent, MechanismManifest, Observation, ObservationSnapshot,
+    SnapshotEpoch, SupportEdge,
+};
 pub use rational::Rational;
 pub use roster::{ControlDispositionSet, FirstPartyControlRoster};
