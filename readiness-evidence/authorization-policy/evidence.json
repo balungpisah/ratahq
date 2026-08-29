@@ -15,7 +15,7 @@
   },
   "source_identity": {
     "repository": "ratahq",
-    "git_commit": "c9634407afdb04ee2ffcf2f540233277317f1566",
+    "git_commit": "e1d8ca0ca85a8e2f10909954780e9657f363f79a",
     "branch": "main",
     "scope_of_change": "engine/ratahq-authz/ only (src/, tests/, Cargo.toml), plus engine/Cargo.lock reflecting the removal of this crate's unused ratahq-engine dependency, plus the two artifacts this row adds",
     "working_tree": "clean except for the readiness-evidence/authorization-policy/ and scripts/readiness/authorization_policy.sh artifacts this row adds, and pre-existing untracked files unrelated to this row"
@@ -128,7 +128,7 @@
   },
   "captured_at": "2026-08-30",
   "expiry": "next material change to engine/ratahq-authz, or the first enforcement-point integration",
-  "expiry_detail": "This object is bound to commit c9634407afdb04ee2ffcf2f540233277317f1566 and to the exact test set named in scripts/readiness/authorization_policy.sh. It expires the moment any file under engine/ratahq-authz/ changes. It also expires, and must be superseded rather than annotated, the moment any caller begins routing a protected operation through this crate, because at that point the row's evidence must cover mediation and bypass, which this object explicitly does not.",
+  "expiry_detail": "This object is bound to commit e1d8ca0ca85a8e2f10909954780e9657f363f79a and to the exact test set named in scripts/readiness/authorization_policy.sh. It expires the moment any file under engine/ratahq-authz/ changes. It also expires, and must be superseded rather than annotated, the moment any caller begins routing a protected operation through this crate, because at that point the row's evidence must cover mediation and bypass, which this object explicitly does not.",
   "re_review_triggers": [
     "a test function named by the gate is added, removed, or renamed",
     "any file under engine/ratahq-authz/ changes",

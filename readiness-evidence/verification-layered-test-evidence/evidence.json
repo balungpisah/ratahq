@@ -8,7 +8,7 @@
     "production-validated"
   ],
 
-  "claim": "At commit c9634407afdb04ee2ffcf2f540233277317f1566, the RataHQ engine workspace (ratahq-engine, ratahq-store, ratahq-store-postgres, ratahq-api, ratahq-cli) and the quarantined experiments crate (ratahq-standing-propagation-oracle) carry 320 executable test functions, every one of which is mapped in requirement-test-map.md to a named load-bearing requirement and to the threat or negative case it exercises. The engine workspace suite passes deterministically from a clean --locked invocation, and a representative subset of the experiments contract suites passes. This is a claim about static analysis, unit, integration (partial), and contract layers for the exact source at that commit. It is NOT a claim of correctness, safety, fairness, reliability, or production readiness, and it does not evidence property-based testing, end-to-end testing against a deployed system, performance, migration/restore, production verification, or systematic mutation testing — all of which are declared absent in section 19 of the map.",
+  "claim": "At commit e1d8ca0ca85a8e2f10909954780e9657f363f79a, the RataHQ engine workspace (ratahq-engine, ratahq-store, ratahq-store-postgres, ratahq-api, ratahq-cli) and the quarantined experiments crate (ratahq-standing-propagation-oracle) carry 320 executable test functions, every one of which is mapped in requirement-test-map.md to a named load-bearing requirement and to the threat or negative case it exercises. The engine workspace suite passes deterministically from a clean --locked invocation, and a representative subset of the experiments contract suites passes. This is a claim about static analysis, unit, integration (partial), and contract layers for the exact source at that commit. It is NOT a claim of correctness, safety, fairness, reliability, or production readiness, and it does not evidence property-based testing, end-to-end testing against a deployed system, performance, migration/restore, production verification, or systematic mutation testing — all of which are declared absent in section 19 of the map.",
 
   "owner": {
     "role": "Verification owner",
@@ -18,7 +18,7 @@
 
   "source_identity": {
     "repository": "ratahq",
-    "git_commit": "c9634407afdb04ee2ffcf2f540233277317f1566",
+    "git_commit": "e1d8ca0ca85a8e2f10909954780e9657f363f79a",
     "git_commit_subject": "align engine status with the readiness ledger vocabulary",
     "branch": "main",
     "working_tree": "clean except for the untracked readiness-evidence/ and scripts/readiness/ artifacts this row adds"
@@ -111,7 +111,7 @@
 
   "expiry": "next material change to any crate or suite",
 
-  "expiry_detail": "This object is bound to commit c9634407afdb04ee2ffcf2f540233277317f1566. It expires the moment any file under engine/ or experiments/standing-propagation-oracle/ changes, because the map's test-name assertions and the counts above are derived from that exact tree.",
+  "expiry_detail": "This object is bound to commit e1d8ca0ca85a8e2f10909954780e9657f363f79a. It expires the moment any file under engine/ or experiments/standing-propagation-oracle/ changes, because the map's test-name assertions and the counts above are derived from that exact tree.",
 
   "re_review_triggers": [
     "a test function is added, removed, or renamed in either workspace",
