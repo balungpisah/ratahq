@@ -137,4 +137,31 @@ pub enum EngineError {
         declared: String,
         recomputed: String,
     },
+    /// A terminal's per-anchor-group contributions do not sum to its own exact value.
+    /// Attribution is bookkeeping, not estimation: an unattributed remainder means the
+    /// artifact's atoms do not explain its value, so the whole attribution refuses rather
+    /// than reporting a partial decomposition.
+    #[error("attribution does not conserve for {terminal}: atoms sum to {attributed}, not {value}")]
+    AttributionUnconserved {
+        terminal: String,
+        value: String,
+        attributed: String,
+    },
+    /// A revocation named a subject that holds no anchor designation. Revocation is not
+    /// idempotent-by-silence: a caller must never believe it revoked something it did not.
+    #[error("subject {subject} is not a designated anchor and cannot be revoked")]
+    SubjectNotDesignatedAnchor { subject: String },
+    /// Revoking would leave the snapshot with no designated anchor at all. Propagation
+    /// without an anchor has no origin, so the revocation is refused at the decision rather
+    /// than later, at manifest construction.
+    #[error("revoking anchor {subject} would empty the anchor set")]
+    LastAnchorRevocation { subject: String },
+    /// A revoked anchor group still appears somewhere in an executed artifact. Revocation
+    /// must leave no residue, so the audit refuses and names where the trace was found.
+    #[error("revocation residue: anchor group {group} still appears in {location}")]
+    RevocationResidue { group: String, location: String },
+    /// A group compared across a revocation is missing from one side's anchor vector, so
+    /// no normalization ratio exists for it. A revoked group is not a rescaled one.
+    #[error("anchor group {group} is absent from the {side} artifact's anchor vector")]
+    AnchorGroupAbsent { group: String, side: &'static str },
 }

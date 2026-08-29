@@ -21,15 +21,24 @@
 //! where control facts arrive as receipts rather than as a roster, the disposition is
 //! derived from verified receipts under an explicit authority policy. Increment 3 adds
 //! [`pipeline`]: the deterministic snapshot → mechanism-manifest head of the pipeline,
-//! stopping at the executor boundary, which it models as data. Attribution and revocation
-//! follow as further increments.
+//! stopping at the executor boundary, which it models as data. Increment 4 completes the
+//! register: [`attribution`] does exact, fail-closed bookkeeping over an executed
+//! artifact's own terminal trace atoms, conserving per anchor group without inference or
+//! subtraction, and [`revocation`] withdraws an anchor designation so the revoked world is
+//! digest-identical to one that never designated it, audits artifacts for residue, and
+//! reports the revocation-stable anchor-relative score. Per the register's accepted
+//! limitations, absolute scores are NOT comparable across revocation events; the
+//! anchor-relative vector is the consumer-facing stable score, and its invariance is
+//! measured on the experiment's fixture families, not proven as a general theorem.
 
 pub mod admission;
+pub mod attribution;
 pub mod domain;
 pub mod error;
 pub mod execution;
 pub mod pipeline;
 pub mod rational;
+pub mod revocation;
 pub mod roster;
 
 pub use admission::{
@@ -38,6 +47,7 @@ pub use admission::{
     AuthorityPolicy, ControlReceiptContent, EvidenceEpochId, IssuerId, PolicyScopeId,
     ReceiptRejection, SignedControlReceipt, VerifiedControlReceipt,
 };
+pub use attribution::{AnchorContribution, AttributionSet, TerminalAttribution, attribute};
 pub use domain::{
     BudgetClass, ControlDisposition, ControllerId, OperatorPrincipal, SubjectControl, SubjectId,
 };
@@ -53,4 +63,8 @@ pub use pipeline::{
     SnapshotEpoch, SupportEdge,
 };
 pub use rational::Rational;
+pub use revocation::{
+    ANCHOR_GROUP_PREFIX, AnchorRelativeScores, anchor_group_of, anchor_relative_scores,
+    normalization_ratio, revoke_anchor, verify_residue_free,
+};
 pub use roster::{ControlDispositionSet, FirstPartyControlRoster};
