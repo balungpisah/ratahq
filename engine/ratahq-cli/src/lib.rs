@@ -1,2 +1,464 @@
-//! Operator command-line tool for the first-party engine. Increment pending: this
-//! stub exists so the workspace shape is frozen before the tool is built.
+//! The offline operator tool for the RataHQ first-party engine.
+//!
+//! This crate is an adapter and nothing else. It reads JSON files (or stdin), calls the
+//! five decided algorithms of [`ratahq_engine`] — roster dispositions, snapshot →
+//! mechanism manifest, attribution, revocation, and the anchor-relative score — and writes
+//! their serde forms back out. There is no domain logic here: every value this tool prints
+//! was computed by the engine, and every refusal it prints is the engine's own message,
+//! passed through verbatim rather than rephrased.
+//!
+//! What this tool is not:
+//!
+//! - it grants no authority. Nothing here designates an anchor, admits evidence, or
+//!   authorizes execution; a manifest it prints still carries
+//!   `execution_authorization: withheld`, exactly as the engine emits it;
+//! - it executes no propagation. The engine ships no propagation rule and this tool opens
+//!   no door to one. An `ExecutionArtifact` is an input to be read, never an output;
+//! - it is not the storage or service layer. Persistence lives in `ratahq-store` /
+//!   `ratahq-store-postgres` and the network surface in `ratahq-api`; this tool touches
+//!   neither, so an operator can run it on an air-gapped machine over files alone.
+//!
+//! Everything is fail-closed, including argument handling: an unknown command, an unknown
+//! flag, a flag given twice, a flag missing its value, or two inputs both asking to read
+//! stdin all refuse rather than being guessed at.
+//!
+//! Exit codes: `0` success, `1` an engine refusal (`refused: <engine message>` on stderr),
+//! `2` a usage error (`usage error: <message>` on stderr, followed by the usage text), and
+//! `3` an I/O or JSON failure (`error: <message>` on stderr).
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+};
+
+use ratahq_engine::{
+    AnchorRelativeScores, AttributionSet, ControlDispositionSet, EngineError, ExecutionArtifact,
+    FirstPartyControlRoster, MechanismManifest, ObservationSnapshot, SubjectId,
+    anchor_relative_scores, attribute, revoke_anchor, verify_residue_free,
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+/// Exit code for a successful run.
+pub const EXIT_SUCCESS: i32 = 0;
+/// Exit code for an engine or domain refusal.
+pub const EXIT_REFUSED: i32 = 1;
+/// Exit code for a usage error: unknown command or flag, or a missing argument.
+pub const EXIT_USAGE: i32 = 2;
+/// Exit code for an I/O or JSON parse failure.
+pub const EXIT_FAULT: i32 = 3;
+
+/// The operator-facing usage text, printed by `help` and alongside any usage error.
+pub const USAGE: &str = "\
+ratahq-cli - offline operator tool for the RataHQ first-party engine
+
+It grants no authority and executes no propagation: it reads JSON files and prints what
+the engine computes from them. Storage and the service surface are separate crates.
+
+usage:
+  ratahq-cli roster-dispositions --roster <file> --subjects <comma-list>
+  ratahq-cli manifest --snapshot <file> --roster <file>
+  ratahq-cli attribute --artifact <file>
+  ratahq-cli scores --artifact <file>
+  ratahq-cli revoke --snapshot <file> --subject <id>
+  ratahq-cli residue --artifact <file> --group <anchor-group>
+  ratahq-cli verify-manifest --manifest <file>
+  ratahq-cli help
+
+commands:
+  roster-dispositions  derive control dispositions for exactly the named subjects
+  manifest             build the mechanism manifest for a snapshot under a roster
+  attribute            decompose an executed artifact's terminals by anchor group
+  scores               report the revocation-stable anchor-relative scores
+  revoke               withdraw one anchor designation, printing the revoked snapshot
+  residue              audit an executed artifact for traces of a revoked anchor group
+  verify-manifest      recompute a manifest's digest and compare it to the declared one
+
+Any <file> may be \"-\" to read that input from stdin; at most one input may do so.
+Output is pretty-printed JSON in the engine types' own serde forms.
+
+exit codes:
+  0 success
+  1 engine refusal (stderr: refused: <message>)
+  2 usage error (stderr: usage error: <message>)
+  3 I/O or JSON failure (stderr: error: <message>)
+";
+
+/// Why a run did not produce output. Each variant maps to exactly one exit code and one
+/// stderr prefix, so the operator-facing vocabulary is fixed in one place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Failure {
+    /// The command line could not be understood. The usage text is printed with it.
+    Usage(String),
+    /// The engine refused. The string is the engine error's own `Display`, verbatim.
+    Refused(String),
+    /// An input could not be read or parsed.
+    Fault(String),
+}
+
+impl From<EngineError> for Failure {
+    fn from(error: EngineError) -> Self {
+        Self::Refused(error.to_string())
+    }
+}
+
+/// Run one command line. Nothing here touches the process environment, so tests exercise
+/// the whole tool in-process rather than by spawning it.
+///
+/// `args` excludes the program name. `stdin` is read only by an input given as `-`.
+pub fn run<R: Read, O: Write, E: Write>(
+    args: &[String],
+    stdin: &mut R,
+    stdout: &mut O,
+    stderr: &mut E,
+) -> i32 {
+    match dispatch(args, stdin) {
+        Ok(output) => match stdout.write_all(output.as_bytes()) {
+            Ok(()) => EXIT_SUCCESS,
+            Err(error) => {
+                let _ = writeln!(stderr, "error: {error}");
+                EXIT_FAULT
+            }
+        },
+        Err(Failure::Usage(message)) => {
+            let _ = writeln!(stderr, "usage error: {message}");
+            let _ = write!(stderr, "{USAGE}");
+            EXIT_USAGE
+        }
+        Err(Failure::Refused(message)) => {
+            let _ = writeln!(stderr, "refused: {message}");
+            EXIT_REFUSED
+        }
+        Err(Failure::Fault(message)) => {
+            let _ = writeln!(stderr, "error: {message}");
+            EXIT_FAULT
+        }
+    }
+}
+
+fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> {
+    let Some(command) = args.first() else {
+        return Ok(USAGE.to_owned());
+    };
+    let rest = &args[1..];
+    let mut inputs = Inputs::new(stdin);
+    match command.as_str() {
+        "help" => {
+            if let Some(extra) = rest.first() {
+                return Err(Failure::Usage(format!("help takes no arguments: {extra}")));
+            }
+            Ok(USAGE.to_owned())
+        }
+        "roster-dispositions" => roster_dispositions(rest, &mut inputs),
+        "manifest" => manifest(rest, &mut inputs),
+        "attribute" => attribute_command(rest, &mut inputs),
+        "scores" => scores(rest, &mut inputs),
+        "revoke" => revoke(rest, &mut inputs),
+        "residue" => residue(rest, &mut inputs),
+        "verify-manifest" => verify_manifest(rest, &mut inputs),
+        other => Err(Failure::Usage(format!("unknown command {other}"))),
+    }
+}
+
+// --------------------------------------------------------------------------
+// Commands. Each one reads its inputs, calls the engine once, and prints.
+// --------------------------------------------------------------------------
+
+fn roster_dispositions<R: Read>(
+    args: &[String],
+    inputs: &mut Inputs<'_, R>,
+) -> Result<String, Failure> {
+    let flags = parse_flags(args, &["roster", "subjects"])?;
+    let roster_path = require(&flags, "roster")?;
+    let subjects = subject_list(require(&flags, "subjects")?)?;
+    let roster: FirstPartyControlRoster = inputs.read_json(roster_path)?;
+    let set: ControlDispositionSet = roster.dispositions(&subjects)?;
+    emit(&set)
+}
+
+fn manifest<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let flags = parse_flags(args, &["snapshot", "roster"])?;
+    let snapshot_path = require(&flags, "snapshot")?;
+    let roster_path = require(&flags, "roster")?;
+    let snapshot: ObservationSnapshot = inputs.read_json(snapshot_path)?;
+    let roster: FirstPartyControlRoster = inputs.read_json(roster_path)?;
+    let manifest: MechanismManifest = snapshot.to_mechanism_manifest(&roster)?;
+    emit(&manifest)
+}
+
+fn attribute_command<R: Read>(
+    args: &[String],
+    inputs: &mut Inputs<'_, R>,
+) -> Result<String, Failure> {
+    let flags = parse_flags(args, &["artifact"])?;
+    let artifact: ExecutionArtifact = inputs.read_json(require(&flags, "artifact")?)?;
+    let attribution: AttributionSet = attribute(&artifact)?;
+    emit(&attribution)
+}
+
+fn scores<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let flags = parse_flags(args, &["artifact"])?;
+    let artifact: ExecutionArtifact = inputs.read_json(require(&flags, "artifact")?)?;
+    let scores: AnchorRelativeScores = anchor_relative_scores(&artifact)?;
+    emit(&scores)
+}
+
+fn revoke<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let flags = parse_flags(args, &["snapshot", "subject"])?;
+    let snapshot_path = require(&flags, "snapshot")?;
+    let subject = SubjectId::new(require(&flags, "subject")?)?;
+    let snapshot: ObservationSnapshot = inputs.read_json(snapshot_path)?;
+    let revoked = revoke_anchor(&snapshot, &subject)?;
+    emit(&revoked)
+}
+
+fn residue<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let flags = parse_flags(args, &["artifact", "group"])?;
+    let artifact_path = require(&flags, "artifact")?;
+    let group = require(&flags, "group")?.to_owned();
+    let artifact: ExecutionArtifact = inputs.read_json(artifact_path)?;
+    verify_residue_free(&artifact, &group)?;
+    emit(&ResidueReport { residue_free: true })
+}
+
+fn verify_manifest<R: Read>(
+    args: &[String],
+    inputs: &mut Inputs<'_, R>,
+) -> Result<String, Failure> {
+    let flags = parse_flags(args, &["manifest"])?;
+    let manifest: MechanismManifest = inputs.read_json(require(&flags, "manifest")?)?;
+    manifest.verify_digest()?;
+    emit(&DigestReport {
+        mechanism_sha256: manifest.mechanism_sha256,
+    })
+}
+
+/// The `residue` verdict. A refusal is the engine's residue error, never a `false` here:
+/// the only honest positive answer is that no trace of the group survives.
+#[derive(Serialize)]
+struct ResidueReport {
+    residue_free: bool,
+}
+
+/// The `verify-manifest` verdict: the digest that was recomputed and matched.
+#[derive(Serialize)]
+struct DigestReport {
+    mechanism_sha256: String,
+}
+
+// --------------------------------------------------------------------------
+// Input handling.
+// --------------------------------------------------------------------------
+
+/// The tool's input side. It owns the single readable stdin so that two inputs both given
+/// as `-` refuse instead of silently handing the second one an exhausted stream.
+struct Inputs<'a, R> {
+    stdin: &'a mut R,
+    stdin_consumed: bool,
+}
+
+impl<'a, R: Read> Inputs<'a, R> {
+    fn new(stdin: &'a mut R) -> Self {
+        Self {
+            stdin,
+            stdin_consumed: false,
+        }
+    }
+
+    fn read(&mut self, path: &str) -> Result<String, Failure> {
+        if path == "-" {
+            if self.stdin_consumed {
+                return Err(Failure::Usage(
+                    "at most one input may be read from stdin".to_owned(),
+                ));
+            }
+            self.stdin_consumed = true;
+            let mut text = String::new();
+            return self
+                .stdin
+                .read_to_string(&mut text)
+                .map(|_| text)
+                .map_err(|error| Failure::Fault(format!("stdin: {error}")));
+        }
+        fs::read_to_string(path).map_err(|error| Failure::Fault(format!("{path}: {error}")))
+    }
+
+    /// Read one input and parse it as the engine type's own serde form.
+    fn read_json<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, Failure> {
+        let text = self.read(path)?;
+        let label = if path == "-" { "stdin" } else { path };
+        serde_json::from_str(&text).map_err(|error| Failure::Fault(format!("{label}: {error}")))
+    }
+}
+
+/// Split a `--subjects` comma list into canonical subject identifiers. Nothing is trimmed
+/// or skipped: an empty or non-canonical element is the engine's own identifier refusal.
+fn subject_list(value: &str) -> Result<Vec<SubjectId>, Failure> {
+    value
+        .split(',')
+        .map(|element| SubjectId::new(element).map_err(Failure::from))
+        .collect()
+}
+
+fn emit<T: Serialize>(value: &T) -> Result<String, Failure> {
+    serde_json::to_string_pretty(value)
+        .map(|json| format!("{json}\n"))
+        .map_err(|error| Failure::Fault(error.to_string()))
+}
+
+// --------------------------------------------------------------------------
+// Argument parsing. std only: no CLI framework has a decision record here.
+// --------------------------------------------------------------------------
+
+/// Parse `--name value` / `--name=value` pairs against the exact flag set a command
+/// accepts. Fail-closed throughout: an unknown flag, a bare positional argument, a
+/// repeated flag, and a flag whose value is missing (or is itself another flag) all refuse
+/// rather than being interpreted.
+fn parse_flags(
+    args: &[String],
+    allowed: &[&'static str],
+) -> Result<BTreeMap<&'static str, String>, Failure> {
+    let mut found: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+        let Some(body) = token.strip_prefix("--") else {
+            return Err(Failure::Usage(format!("unexpected argument {token}")));
+        };
+        let (name, inline) = match body.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (body, None),
+        };
+        let Some(flag) = allowed.iter().find(|candidate| **candidate == name) else {
+            return Err(Failure::Usage(format!("unknown flag --{name}")));
+        };
+        let value = match inline {
+            Some(value) => value,
+            None => {
+                let Some(next) = args.get(index + 1) else {
+                    return Err(Failure::Usage(format!("flag --{name} requires a value")));
+                };
+                if next.starts_with("--") {
+                    return Err(Failure::Usage(format!(
+                        "flag --{name} requires a value, found {next}"
+                    )));
+                }
+                index += 1;
+                next.clone()
+            }
+        };
+        if found.insert(flag, value).is_some() {
+            return Err(Failure::Usage(format!(
+                "flag --{name} given more than once"
+            )));
+        }
+        index += 1;
+    }
+    Ok(found)
+}
+
+fn require<'a>(flags: &'a BTreeMap<&'static str, String>, name: &str) -> Result<&'a str, Failure> {
+    flags
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| Failure::Usage(format!("missing required flag --{name}")))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn flags_accept_both_spellings_of_a_value() {
+        let parsed = parse_flags(
+            &args(&["--roster", "r.json", "--subjects=a,b"]),
+            &["roster", "subjects"],
+        )
+        .unwrap();
+        assert_eq!(parsed.get("roster").map(String::as_str), Some("r.json"));
+        assert_eq!(parsed.get("subjects").map(String::as_str), Some("a,b"));
+    }
+
+    #[test]
+    fn flag_parsing_is_fail_closed() {
+        let allowed = ["roster"];
+        for (line, expected) in [
+            (vec!["r.json"], "unexpected argument r.json"),
+            (vec!["--ghost", "x"], "unknown flag --ghost"),
+            (vec!["--roster"], "flag --roster requires a value"),
+            (
+                vec!["--roster", "--roster"],
+                "flag --roster requires a value, found --roster",
+            ),
+            (
+                vec!["--roster", "a", "--roster", "b"],
+                "flag --roster given more than once",
+            ),
+        ] {
+            assert_eq!(
+                parse_flags(&args(&line), &allowed).unwrap_err(),
+                Failure::Usage(expected.to_owned()),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_required_flag_is_a_usage_error() {
+        let empty = BTreeMap::new();
+        assert_eq!(
+            require(&empty, "roster").unwrap_err(),
+            Failure::Usage("missing required flag --roster".to_owned())
+        );
+    }
+
+    #[test]
+    fn subject_lists_split_without_trimming_and_refuse_non_canonical_elements() {
+        let parsed = subject_list("alice,bob").unwrap();
+        assert_eq!(
+            parsed.iter().map(SubjectId::as_str).collect::<Vec<_>>(),
+            ["alice", "bob"]
+        );
+        assert_eq!(
+            subject_list("alice, bob").unwrap_err(),
+            Failure::Refused(
+                EngineError::InvalidIdentifier {
+                    field: "subject_id",
+                    reason: "contains a non-canonical character".to_owned(),
+                }
+                .to_string()
+            )
+        );
+        assert!(subject_list("").is_err());
+    }
+
+    #[test]
+    fn an_engine_error_becomes_its_own_display_verbatim() {
+        let error = EngineError::SubjectNotDesignatedAnchor {
+            subject: "person-09".to_owned(),
+        };
+        assert_eq!(
+            Failure::from(error.clone()),
+            Failure::Refused(error.to_string())
+        );
+    }
+
+    #[test]
+    fn two_stdin_inputs_refuse_rather_than_reading_an_exhausted_stream() {
+        let mut stdin = "{}".as_bytes();
+        let mut inputs = Inputs::new(&mut stdin);
+        assert_eq!(inputs.read("-").unwrap(), "{}");
+        assert_eq!(
+            inputs.read("-").unwrap_err(),
+            Failure::Usage("at most one input may be read from stdin".to_owned())
+        );
+    }
+}
