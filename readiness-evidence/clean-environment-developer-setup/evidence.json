@@ -14,7 +14,7 @@
   },
   "source_identity": {
     "repository": "ratahq",
-    "commit": "2cc79c5f1184f1baec990e32f3d897716c2a118e",
+    "commit": "c9634407afdb04ee2ffcf2f540233277317f1566",
     "branch": "main",
     "artifacts": [
       "engine/rust-toolchain.toml",
@@ -54,7 +54,7 @@
     "regression_scope": "With the pin in place, `cargo test --quiet -p ratahq-engine` (engine root) and the standing-propagation-oracle successor_world_contract suite were run to confirm the pinned toolchain builds and tests the existing code, and `bash scripts/test_all_gates.sh` was re-run to confirm the repository's existing gate suite stays green."
   },
   "raw_results": {
-    "location": "recorded in the session transcript for commit 2cc79c5f1184f1baec990e32f3d897716c2a118e; both scripts are re-runnable from a checkout and are the authoritative reproduction path",
+    "location": "recorded in the session transcript for commit c9634407afdb04ee2ffcf2f540233277317f1566; both scripts are re-runnable from a checkout and are the authoritative reproduction path",
     "bootstrap_terminal_marker": "BOOTSTRAP_OK",
     "gate_terminal_marker": "CLEAN_ENVIRONMENT_OK",
     "existing_gate_suite_marker": "ALL_CURRENT_GATES_OK",
