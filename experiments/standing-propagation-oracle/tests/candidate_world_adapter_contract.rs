@@ -303,3 +303,54 @@ fn no_leakage() {
         assert!(world_to_candidate_manifest(&evidence_changed).is_err());
     }
 }
+
+#[test]
+fn captured_anchor_is_unidentifiable_without_visible_assurance() {
+    let world = generate_world(&spec(WorldFamily::HonestIndependent)).unwrap();
+    let target = world
+        .subjects
+        .iter()
+        .filter(|subject| !world.cohorts.anchors.contains(subject))
+        .find(|subject| {
+            execute_candidate_world(&world, subject)
+                .unwrap()
+                .exact_orientation
+                > Rational::zero()
+        })
+        .cloned()
+        .expect("fixture must contain a positively reached non-anchor target");
+    let anchor = world.cohorts.anchors[0].clone();
+
+    let mut honest_counterfactual = world.clone();
+    honest_counterfactual
+        .evaluator_rows
+        .iter_mut()
+        .find(|row| row.subject_id == anchor)
+        .unwrap()
+        .cohort_labels = vec!["evaluator-only:anchor-honest".into()];
+
+    let mut captured_counterfactual = world;
+    captured_counterfactual
+        .evaluator_rows
+        .iter_mut()
+        .find(|row| row.subject_id == anchor)
+        .unwrap()
+        .cohort_labels = vec!["evaluator-only:anchor-captured".into()];
+
+    let honest_manifest = world_to_candidate_manifest(&honest_counterfactual).unwrap();
+    let captured_manifest = world_to_candidate_manifest(&captured_counterfactual).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&honest_manifest).unwrap(),
+        serde_json::to_vec(&captured_manifest).unwrap(),
+        "evaluator-only anchor state must not leak into mechanism input"
+    );
+
+    let honest_output = execute_candidate_world(&honest_counterfactual, &target).unwrap();
+    let captured_output = execute_candidate_world(&captured_counterfactual, &target).unwrap();
+    assert_eq!(honest_output, captured_output);
+    assert!(honest_output.exact_orientation > Rational::zero());
+    assert!(
+        !captured_output.exact_orientation.is_zero(),
+        "the same visible input cannot both reward the honest counterfactual and meet a zero captured-anchor ceiling"
+    );
+}
