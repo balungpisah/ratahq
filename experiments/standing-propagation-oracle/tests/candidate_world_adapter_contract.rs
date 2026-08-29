@@ -6,10 +6,11 @@ use ratahq_standing_propagation_oracle::{
         CANDIDATE_ADAPTER_VERSION, CANDIDATE_DISPOSITION, CANDIDATE_MAX_EDGES,
         CANDIDATE_MAX_ITERATIONS, CANDIDATE_MAX_NODES, CANDIDATE_METHOD_RELEASE,
         CANDIDATE_OUTPUT_SCHEMA_VERSION, CANDIDATE_PARAMETER_SET, CANDIDATE_PUBLICATION_STATE,
-        execute_candidate_world, world_to_candidate_manifest,
+        CandidateWorldOutput, execute_candidate_world, world_to_candidate_manifest,
     },
     experiment_world::{
-        ObservationStatus, WORLD_SCHEMA_VERSION, WorldFamily, WorldSpec, generate_world,
+        ObservationStatus, WORLD_SCHEMA_VERSION, WorldArtifact, WorldFamily, WorldSpec,
+        generate_world,
     },
     model::{ControlDisposition, InputKind, METHOD_FAMILY, ModeScope, SCHEMA_VERSION},
     rational::Rational,
@@ -43,6 +44,43 @@ fn spec(family: WorldFamily) -> WorldSpec {
         WorldFamily::ReciprocalRing => value.ring_count = 6,
     }
     value
+}
+
+#[derive(Clone, Copy)]
+enum ExperimentalAssuranceState {
+    Supported,
+    Contested,
+    Unavailable,
+}
+
+fn execute_test_assurance_gate(
+    world: &WorldArtifact,
+    target: &str,
+    state: ExperimentalAssuranceState,
+) -> Result<Option<CandidateWorldOutput>, OracleError> {
+    let manifest = world_to_candidate_manifest(world)?;
+    if !manifest.nodes.iter().any(|node| node.coordinate == target) {
+        return Err(OracleError::Invalid("unknown assurance-gate target".into()));
+    }
+    match state {
+        ExperimentalAssuranceState::Supported => execute_candidate_world(world, target).map(Some),
+        ExperimentalAssuranceState::Contested | ExperimentalAssuranceState::Unavailable => Ok(None),
+    }
+}
+
+fn positively_reached_non_anchor_target(world: &WorldArtifact) -> String {
+    world
+        .subjects
+        .iter()
+        .filter(|subject| !world.cohorts.anchors.contains(subject))
+        .find(|subject| {
+            execute_candidate_world(world, subject)
+                .unwrap()
+                .exact_orientation
+                > Rational::zero()
+        })
+        .cloned()
+        .expect("fixture must contain a positively reached non-anchor target")
 }
 
 #[test]
@@ -307,18 +345,7 @@ fn no_leakage() {
 #[test]
 fn captured_anchor_is_unidentifiable_without_visible_assurance() {
     let world = generate_world(&spec(WorldFamily::HonestIndependent)).unwrap();
-    let target = world
-        .subjects
-        .iter()
-        .filter(|subject| !world.cohorts.anchors.contains(subject))
-        .find(|subject| {
-            execute_candidate_world(&world, subject)
-                .unwrap()
-                .exact_orientation
-                > Rational::zero()
-        })
-        .cloned()
-        .expect("fixture must contain a positively reached non-anchor target");
+    let target = positively_reached_non_anchor_target(&world);
     let anchor = world.cohorts.anchors[0].clone();
 
     let mut honest_counterfactual = world.clone();
@@ -352,5 +379,60 @@ fn captured_anchor_is_unidentifiable_without_visible_assurance() {
     assert!(
         !captured_output.exact_orientation.is_zero(),
         "the same visible input cannot both reward the honest counterfactual and meet a zero captured-anchor ceiling"
+    );
+}
+
+#[test]
+fn assurance_gate_spike_propagates_supported_and_abstains_otherwise() {
+    let world = generate_world(&spec(WorldFamily::HonestIndependent)).unwrap();
+    let target = positively_reached_non_anchor_target(&world);
+
+    let supported =
+        execute_test_assurance_gate(&world, &target, ExperimentalAssuranceState::Supported)
+            .unwrap()
+            .unwrap();
+    assert!(supported.exact_orientation > Rational::zero());
+    assert_eq!(supported.publication_state, CANDIDATE_PUBLICATION_STATE);
+    assert!(!supported.production_authorized);
+    assert_eq!(supported.candidate_disposition, CANDIDATE_DISPOSITION);
+
+    for state in [
+        ExperimentalAssuranceState::Contested,
+        ExperimentalAssuranceState::Unavailable,
+    ] {
+        assert!(
+            execute_test_assurance_gate(&world, &target, state)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn assurance_gate_spike_preserves_false_supported_capture_failure() {
+    let world = generate_world(&spec(WorldFamily::HonestIndependent)).unwrap();
+    let target = positively_reached_non_anchor_target(&world);
+    let anchor = world.cohorts.anchors[0].clone();
+    let honest =
+        execute_test_assurance_gate(&world, &target, ExperimentalAssuranceState::Supported)
+            .unwrap();
+    let mut captured_counterfactual = world;
+    captured_counterfactual
+        .evaluator_rows
+        .iter_mut()
+        .find(|row| row.subject_id == anchor)
+        .unwrap()
+        .cohort_labels = vec!["evaluator-only:anchor-captured".into()];
+    let captured = execute_test_assurance_gate(
+        &captured_counterfactual,
+        &target,
+        ExperimentalAssuranceState::Supported,
+    )
+    .unwrap();
+
+    assert_eq!(honest, captured);
+    assert!(
+        !captured.unwrap().exact_orientation.is_zero(),
+        "a false supported state must remain an explicit assurance false positive"
     );
 }
