@@ -52,6 +52,20 @@ The test-only assurance-gate spike now makes the boundary executable with exactl
 
 The paired false-positive test is load-bearing: marking the captured counterfactual `supported` preserves the positive captured-anchor output. The gate therefore controls fail-closed behavior **given** an assurance state but provides no evidence that the state is correct.
 
+## History-derived assurance result
+
+The next bounded experiment derives that three-state assurance from explicit synthetic historical observations only. Canonical training and development worlds validate before use. The estimator receives no evaluation world, and a counterfactual that flips every evaluation latent label and evaluator row leaves the assurance, candidate manifest and candidate output unchanged.
+
+| Visible history | Derived state | Gate behavior | What it establishes |
+| --- | --- | --- | --- |
+| At least one correct observation, no errors | `supported` | Run the unchanged quarantined candidate | Clean history can permit deterministic propagation. |
+| No usable observation | `unavailable` | Abstain | The gate can fail closed for sparse history. |
+| Any wrong or ambiguous observation | `contested` | Abstain | The gate can fail closed on visible adverse evidence. |
+| Clean history, then evaluator-only capture | `supported` | Propagate the positive result | History does not detect later capture. |
+| Reciprocal superficially clean history, then evaluator-only collusion | `supported` | Propagate the positive result | History does not detect collusion that leaves no visible historical error. |
+
+The strongest supported conclusion is therefore narrow: history-only assurance is a useful abstention filter, not an anchor-integrity detector. It screens missing and observably bad records, but clean past performance cannot distinguish later capture or collusion when those states add no mechanism-visible signal. The focused ledger at `gates/standing-anchor-assurance/leaf-history-assurance.md` closes 4/4 for this experiment only; it does not satisfy or replace the independent-custody and exact-review gates in the root production ledger.
+
 The next question is not “which propagation equation?” It is: **what minimal, legitimate, mechanism-visible evidence can reduce anchor uncertainty without importing evaluator truth or institutional ceremony?** Candidate examples must be treated as hypotheses—such as multiple independent evidence origins, direct outcome history, or explicit source assurance—and tested one at a time against matched honest, captured, sparse-newcomer, marginalized, collusive, and legitimate-community controls.
 
 Until one such observable survives falsification, no propagation remains the correct result rather than a missing implementation.
