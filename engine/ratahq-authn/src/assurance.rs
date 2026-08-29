@@ -249,6 +249,10 @@ pub(crate) mod fixture {
     pub(crate) const PROFILE_PASSKEY: &str = "assurance.passkey-verified.v1";
     pub(crate) const PROFILE_PROVIDER: &str = "assurance.external-provider.v1";
     pub(crate) const PROFILE_RECOVERY: &str = "assurance.recovery-bounded.v1";
+    /// The weakest declared profile: bounded recovery that requires only presence. It exists
+    /// so a recovery whose factors established no user verification has somewhere honest to
+    /// land, instead of being restored under a profile whose requirement it never met.
+    pub(crate) const PROFILE_RECOVERY_PRESENCE: &str = "assurance.recovery-presence.v1";
 
     pub(crate) fn namespace(value: &str) -> ProviderNamespaceId {
         ProviderNamespaceId::new(value).unwrap()
@@ -281,8 +285,9 @@ pub(crate) mod fixture {
         }
     }
 
-    /// Three declared profiles: a strong first-party passkey profile, a weaker federated
-    /// profile, and the weakest recovery-bounded profile, which is also the ceiling.
+    /// Four declared profiles: a strong first-party passkey profile, a weaker federated
+    /// profile, the recovery-bounded profile that is also the ceiling, and a weaker still
+    /// presence-only recovery profile.
     pub(crate) fn catalog() -> AssuranceCatalog {
         let profiles = BTreeMap::from([
             (
@@ -325,6 +330,28 @@ pub(crate) mod fixture {
                     10,
                     600,
                     300,
+                    &[
+                        StepUpBoundary::Export,
+                        StepUpBoundary::ExternalAccountBinding,
+                        StepUpBoundary::CredentialManagement,
+                        StepUpBoundary::RecoveryChange,
+                        StepUpBoundary::MembershipTransfer,
+                        StepUpBoundary::ConsequentialDisclosure,
+                        StepUpBoundary::OperatorImpersonation,
+                        StepUpBoundary::SecuritySettings,
+                    ],
+                ),
+            ),
+            (
+                profile_id(PROFILE_RECOVERY_PRESENCE),
+                profile(
+                    PROFILE_RECOVERY_PRESENCE,
+                    FactorClass::RecoveryCredential,
+                    NAMESPACE_RECOVERY,
+                    false,
+                    5,
+                    300,
+                    150,
                     &[
                         StepUpBoundary::Export,
                         StepUpBoundary::ExternalAccountBinding,

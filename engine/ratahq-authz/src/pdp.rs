@@ -27,8 +27,12 @@ use crate::{
     cache::{CacheStatistics, DecisionCache},
     decision::{
         AuthoritativePermit, Authorization, Decision, DecisionRequest, DecisionTrace, DenyReason,
+        PermitStaleness,
     },
-    delegation::{DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH},
+    delegation::{
+        DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH,
+        StoredDelegationLedger,
+    },
     digest::digest_of_value,
     domain::{
         ActionId, ActorId, ApplicationId, ContextEpoch, DelegationId, IdentityCertainty,
@@ -189,26 +193,95 @@ impl PolicyDecisionPoint {
     /// event log is an append-only record of what *this* decision point did. Restoring either
     /// would be claiming history that was not observed here.
     ///
-    /// Restored state is not trusted. Every activated policy set is re-verified against its
-    /// own content digest on every evaluation, so a set that arrives corrupt denies rather
-    /// than being evaluated. The policy registry's *placement* — that each set is filed under
-    /// the version it declares and that the active and retired pointers name versions the
-    /// registry actually holds — is deserialized structure that no per-evaluation check covers,
-    /// so it is re-verified here and a mismatch refuses the whole restore rather than being
-    /// evaluated under a forged version pointer.
+    /// Restored state is not trusted, and the delegation ledger is the sharpest case.
+    ///
+    /// A [`ContextRegistry`] and a [`PolicyRegistry`] can only exist at all by having passed
+    /// their own validating constructors — neither derives `Deserialize` — so by the time they
+    /// arrive here their internal invariants already hold. Placement is re-verified anyway,
+    /// because it costs nothing and this is the last point before they answer decisions.
+    ///
+    /// The ledger is different: whether a grant is admissible is not a property of the ledger,
+    /// it is a property of the ledger *together with* the fact source and the active policy,
+    /// which only this type holds. So a stored ledger arrives as an inert
+    /// [`StoredDelegationLedger`] and is **replayed** here. Every grant is re-derived through
+    /// exactly the admissibility path [`Self::grant_delegation`] runs — both parties registered,
+    /// the delegator canonical, the active policy present and integral, the delegator actually
+    /// holding the permission it passes on, no widening, depth within the limit, and a parent
+    /// named when the delegator's own authority is delegated rather than direct — and the
+    /// derived depth must equal the depth the stored grant declares. Grants are replayed
+    /// parent-before-child, so a child whose parent has not yet been admitted is refused rather
+    /// than admitted on trust.
+    ///
+    /// Any grant that would not be admitted today refuses the **whole** restore. That is
+    /// deliberate and it is strict: a ledger whose grants were legitimate under a policy version
+    /// that has since been retired will not restore. Refusing is the fail-closed side of that
+    /// trade, and the alternative — admitting the grants and letting the decision path collapse
+    /// them — is exactly the trust-what-is-written-down posture this design removes.
+    ///
+    /// The cache and the event log deliberately start empty (see above), and revocation state is
+    /// adopted only after every grant is admitted, through
+    /// [`DelegationLedger::restore_revocations`].
     pub fn restore(
         registry: ContextRegistry,
         policies: PolicyRegistry,
-        delegations: DelegationLedger,
+        delegations: StoredDelegationLedger,
     ) -> Result<Self, AuthzError> {
         policies.verify_placement()?;
-        Ok(Self {
+        let mut restored = Self {
             registry,
             policies,
-            delegations,
+            delegations: DelegationLedger::new(),
             cache: DecisionCache::new(),
             log: AuthzEventLog::new(),
-        })
+        };
+
+        // Parent-before-child. A grant declaring a depth lower than its true one sorts ahead of
+        // its parent and is refused for naming an unknown parent; one declaring a depth higher
+        // than its true one is refused by the depth comparison below. Neither can be admitted by
+        // choosing a convenient position in the file.
+        let mut pending = delegations.grants;
+        pending.sort_by(|left, right| {
+            left.depth
+                .cmp(&right.depth)
+                .then_with(|| left.delegation.cmp(&right.delegation))
+        });
+
+        for stored in pending {
+            let delegation = stored.delegation.clone();
+            let declared_depth = stored.depth;
+            let request = DelegationRequest {
+                delegation: stored.delegation,
+                delegator: stored.delegator,
+                delegate: stored.delegate,
+                application: stored.application,
+                resource_class: stored.resource_class,
+                resource_scope: stored.resource_scope,
+                action: stored.action,
+                purpose: stored.purpose,
+                parent: stored.parent,
+                obligations: stored.obligations,
+            };
+            let admitted = restored.admit_delegation(request).map_err(|source| {
+                AuthzError::DelegationRestoreRefused {
+                    delegation: delegation.to_string(),
+                    detail: source.to_string(),
+                }
+            })?;
+            if admitted.depth != declared_depth {
+                return Err(AuthzError::DelegationRestoreRefused {
+                    delegation: delegation.to_string(),
+                    detail: format!(
+                        "declares chain depth {declared_depth}, but its parent chain derives {}",
+                        admitted.depth
+                    ),
+                });
+            }
+        }
+
+        restored
+            .delegations
+            .restore_revocations(delegations.revoked, delegations.revocation_epoch)?;
+        Ok(restored)
     }
 
     pub fn registry(&self) -> &ContextRegistry {
@@ -286,6 +359,27 @@ impl PolicyDecisionPoint {
         &mut self,
         request: DelegationRequest,
     ) -> Result<DelegationGrant, AuthzError> {
+        let grant = self.admit_delegation(request)?;
+        self.log.append(AuthzEvent::DelegationGranted {
+            delegation: grant.delegation.clone(),
+            delegator: grant.delegator.clone(),
+            delegate: grant.delegate.clone(),
+            depth: grant.depth,
+            parent: grant.parent.clone(),
+        });
+        Ok(grant)
+    }
+
+    /// The complete admissibility derivation for one grant, with no event appended.
+    ///
+    /// This is the single definition of "may this grant exist", shared by
+    /// [`Self::grant_delegation`] and by [`Self::restore`]'s replay. Keeping it in one place is
+    /// the point: a restore path with its own, weaker copy of these checks is exactly the defect
+    /// this factoring removes, and a check added here is a check restore inherits.
+    fn admit_delegation(
+        &mut self,
+        request: DelegationRequest,
+    ) -> Result<DelegationGrant, AuthzError> {
         // Structural shape first: a widening or over-deep re-delegation is reported as what
         // it is, rather than as the missing permission that is only its consequence.
         self.delegations.validate_grant(&request)?;
@@ -336,15 +430,7 @@ impl PolicyDecisionPoint {
                 delegator: request.delegator.to_string(),
             });
         }
-        let grant = self.delegations.grant(request)?;
-        self.log.append(AuthzEvent::DelegationGranted {
-            delegation: grant.delegation.clone(),
-            delegator: grant.delegator.clone(),
-            delegate: grant.delegate.clone(),
-            depth: grant.depth,
-            parent: grant.parent.clone(),
-        });
-        Ok(grant)
+        self.delegations.grant(request)
     }
 
     /// Revoke a grant and its subtree. The revocation epoch advances, which makes every
@@ -374,6 +460,9 @@ impl PolicyDecisionPoint {
     /// anything that is not an authoritative permit: an ordinary deny, and — defensively — the
     /// impossible case of a permit whose active policy digest could not be read, which is
     /// refused rather than issued unbound.
+    ///
+    /// A permit is bound but not eternal. The enforcement side must call [`Self::revalidate`]
+    /// before acting on one; see [`AuthoritativePermit`].
     pub fn authorize(&mut self, request: &DecisionRequest) -> Authorization {
         let decision = self.decide(request);
         let (policy_version, obligations, trace) = match &decision {
@@ -384,10 +473,15 @@ impl PolicyDecisionPoint {
             } => (*policy_version, obligations.clone(), trace.clone()),
             Decision::Deny { .. } => return Authorization::Denied(decision),
         };
+        let revocation_epoch = self.delegations.revocation_epoch();
+        let context_epoch = self.registry.context_epoch();
         match self.policies.active_digest(&request.application) {
             Some(content_digest) => Authorization::Permit(AuthoritativePermit::seal(
+                request.application.clone(),
                 policy_version,
                 content_digest.to_owned(),
+                revocation_epoch,
+                context_epoch,
                 obligations,
                 trace,
             )),
@@ -396,6 +490,38 @@ impl PolicyDecisionPoint {
             // a permit not bound to any content would not be.
             None => Authorization::Denied(decision),
         }
+    }
+
+    /// Check a previously minted permit against the state that holds *now*.
+    ///
+    /// Minting a permit proves the decision point permitted a request at one instant. It cannot
+    /// prove anything about a later instant, and the gap between the two is where a replay
+    /// lives: a permit held across a policy retirement, a re-activation, a delegation
+    /// revocation, or an identity-certainty change still looks exactly as valid as the moment it
+    /// was issued. The permit records every position it was minted at precisely so this
+    /// comparison is possible, and this method is the operation the enforcement side must call
+    /// before acting on one.
+    ///
+    /// All four bindings are compared, and the order is deliberate: the policy identity first
+    /// (absent, then version, then content — so a retirement is reported as a retirement rather
+    /// than as a content change), then the two freshness epochs.
+    pub fn revalidate(&self, permit: &AuthoritativePermit) -> Result<(), PermitStaleness> {
+        let Some(active) = self.policies.active(permit.application()) else {
+            return Err(PermitStaleness::PolicyAbsent);
+        };
+        if active.version() != permit.policy_version() {
+            return Err(PermitStaleness::PolicyVersionMoved);
+        }
+        if active.content_digest != permit.content_digest() {
+            return Err(PermitStaleness::PolicyContentChanged);
+        }
+        if self.delegations.revocation_epoch() != permit.revocation_epoch() {
+            return Err(PermitStaleness::RevocationEpochMoved);
+        }
+        if self.registry.context_epoch() != permit.context_epoch() {
+            return Err(PermitStaleness::ContextEpochMoved);
+        }
+        Ok(())
     }
 
     /// Decide one protected action. Total: there is no error arm and no permit-on-failure.

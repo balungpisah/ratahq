@@ -38,6 +38,10 @@ pub const REASON_ROUTE_ZERO_MAX_AGE: &str = "provider-route-zero-max-assertion-a
 
 /// A configured session verification key is not a canonical ed25519 key in lowercase hex.
 pub const REASON_SESSION_MALFORMED_KEY: &str = "session-malformed-verification-key";
+/// A session authority was configured with a zero maximum authentication-fact age. Nothing
+/// would ever be fresh enough, so the unsatisfiable configuration is refused at construction
+/// rather than refusing every issue for a reason nobody declared.
+pub const REASON_SESSION_ZERO_MAX_FACT_AGE: &str = "session-authority-zero-max-fact-age";
 
 // --- session issue -----------------------------------------------------------------------
 
@@ -68,6 +72,24 @@ pub const REASON_SESSION_IDENTIFIER_REUSE: &str = "session-identifier-reuse";
 /// Issue was attempted at an epoch the live revocation state has already displaced, which
 /// would mint a session that can never verify.
 pub const REASON_SESSION_ISSUE_EPOCH_STALE: &str = "session-issue-epoch-stale";
+/// An authentication fact was presented for issue a second time. A fact is single-use: it is
+/// the value that mints sessions, so a reusable one would be a standing capability that
+/// survives every revocation of the sessions it produced.
+pub const REASON_SESSION_FACT_REPLAYED: &str = "session-authentication-fact-replayed";
+/// An authentication fact is older than the authority's declared maximum accepted age, or
+/// names an authentication instant in the future. A fact is evidence of a ceremony at an
+/// instant, not a durable credential.
+pub const REASON_SESSION_FACT_STALE: &str = "session-authentication-fact-stale";
+/// An authentication fact was minted below the live epoch of its application or subject
+/// binding family. A credential compromise, a logout-all, a recovery quarantine, or an
+/// application suspension therefore invalidates the fact itself, not merely the sessions it
+/// already produced.
+pub const REASON_SESSION_FACT_EPOCH_STALE: &str = "session-authentication-fact-epoch-stale";
+/// The provider route that admitted the fact's assertion is no longer registered with the
+/// exact configuration it was admitted under. A route that was disabled or tightened must
+/// stop issuing, not merely stop admitting new assertions.
+pub const REASON_SESSION_FACT_ROUTE_UNREGISTERED: &str =
+    "session-authentication-fact-route-unregistered";
 
 // --- recovery ---------------------------------------------------------------------------
 
@@ -87,6 +109,11 @@ pub const REASON_RECOVERY_POLICY_ZERO_FACTORS: &str = "recovery-policy-zero-requ
 /// The quarantine delay could not be added to the current instant without overflowing, so
 /// no bounded release time exists. Recovery fails closed rather than collapsing the delay.
 pub const REASON_RECOVERY_QUARANTINE_OVERFLOW: &str = "recovery-quarantine-delay-overflow";
+/// Recovery was asked to bound control to a profile that requires user verification, while
+/// none of the presented independent factors performed a user-verifying ceremony. Recovery
+/// refuses rather than restoring under a requirement it did not meet.
+pub const REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED: &str =
+    "recovery-user-verification-unsatisfied";
 
 /// Every way this crate refuses.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]

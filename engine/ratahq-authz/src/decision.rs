@@ -249,34 +249,106 @@ impl Decision {
 /// set it was decided under, so two deployments whose version-1 policies differ produce permits
 /// that differ. A permit is bound to policy content, never merely to a version number, so a
 /// version-1 permit minted against one policy set cannot be replayed against another.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+///
+/// ## Binding is not freshness
+///
+/// Content binding says *what* a permit was decided under; it says nothing about whether that
+/// state still holds. A permit held across a retirement, a revocation, or a certainty change is
+/// a replay, and no field on the permit alone can detect one. So the permit records every
+/// position it was minted at — application, policy version, policy content digest, revocation
+/// epoch, context epoch — and the enforcement side must call
+/// [`crate::pdp::PolicyDecisionPoint::revalidate`] against the live decision point before acting
+/// on it. That call is the freshness half of the contract; holding a permit is only the binding
+/// half.
+///
+/// It is deliberately **not** `Clone`: a permit authorizes one effect, and handing out copies of
+/// a capability is how one authorization becomes several.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct AuthoritativePermit {
+    application: ApplicationId,
     policy_version: PolicyVersion,
     content_digest: String,
+    revocation_epoch: RevocationEpoch,
+    context_epoch: ContextEpoch,
     obligations: BTreeSet<ObligationId>,
     trace: DecisionTrace,
+}
+
+/// Why a previously minted permit may no longer be acted on.
+///
+/// Every variant means the same thing operationally — mint a new decision — but they are kept
+/// distinct because an enforcement point that cannot say *which* position moved cannot explain
+/// a refusal to the operator whose change caused it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermitStaleness {
+    /// The application the permit names now has no active policy at all: it was retired.
+    PolicyAbsent,
+    /// A different policy version is active now.
+    PolicyVersionMoved,
+    /// The same version is active, but its content is not the content the permit was bound to.
+    PolicyContentChanged,
+    /// A delegation has been revoked since the permit was minted.
+    RevocationEpochMoved,
+    /// Identity certainty, session, root, or lifecycle facts have moved since the permit was
+    /// minted.
+    ContextEpochMoved,
+}
+
+impl PermitStaleness {
+    /// The stable class string, identical to the serde representation.
+    pub fn class(self) -> &'static str {
+        match self {
+            PermitStaleness::PolicyAbsent => "policy-absent",
+            PermitStaleness::PolicyVersionMoved => "policy-version-moved",
+            PermitStaleness::PolicyContentChanged => "policy-content-changed",
+            PermitStaleness::RevocationEpochMoved => "revocation-epoch-moved",
+            PermitStaleness::ContextEpochMoved => "context-epoch-moved",
+        }
+    }
 }
 
 impl AuthoritativePermit {
     /// The sole constructor, `pub(crate)` so that only this crate's decision point can mint an
     /// authoritative permit. Outside the crate there is no way to build one.
     pub(crate) fn seal(
+        application: ApplicationId,
         policy_version: PolicyVersion,
         content_digest: String,
+        revocation_epoch: RevocationEpoch,
+        context_epoch: ContextEpoch,
         obligations: BTreeSet<ObligationId>,
         trace: DecisionTrace,
     ) -> Self {
         Self {
+            application,
             policy_version,
             content_digest,
+            revocation_epoch,
+            context_epoch,
             obligations,
             trace,
         }
     }
 
+    /// The application this permit was decided for.
+    pub fn application(&self) -> &ApplicationId {
+        &self.application
+    }
+
     /// The exact version this permit was decided under.
     pub fn policy_version(&self) -> PolicyVersion {
         self.policy_version
+    }
+
+    /// The revocation position the permit was minted at.
+    pub fn revocation_epoch(&self) -> RevocationEpoch {
+        self.revocation_epoch
+    }
+
+    /// The context position the permit was minted at.
+    pub fn context_epoch(&self) -> ContextEpoch {
+        self.context_epoch
     }
 
     /// The `sha256:<hex>` content digest of the active policy set this permit is bound to.
@@ -301,8 +373,9 @@ impl AuthoritativePermit {
 /// The `Permit` arm carries an [`AuthoritativePermit`], which has no public constructor and no
 /// `Deserialize`, so an `Authorization::Permit` cannot be forged from outside this crate — the
 /// `Denied` arm, by contrast, carries an ordinary [`Decision`] report, which is freely
-/// constructible because a deny grants nothing. There is no `Deserialize` on this type either.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+/// constructible because a deny grants nothing. There is no `Deserialize` on this type either,
+/// and no `Clone`, because the permit it may carry is not copyable.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub enum Authorization {
     /// The request is authorized. The permit is unforgeable and bound to policy content.
     Permit(AuthoritativePermit),
@@ -322,5 +395,14 @@ impl Authorization {
     /// Whether this outcome authorizes the request.
     pub fn is_permit(&self) -> bool {
         matches!(self, Authorization::Permit(_))
+    }
+
+    /// Take the permit out, if this outcome is one. Consuming rather than borrowing keeps the
+    /// permit unique: there is no way to end up holding two.
+    pub fn into_permit(self) -> Option<AuthoritativePermit> {
+        match self {
+            Authorization::Permit(permit) => Some(permit),
+            Authorization::Denied(_) => None,
+        }
     }
 }

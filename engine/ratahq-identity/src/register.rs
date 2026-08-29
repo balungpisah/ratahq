@@ -33,9 +33,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     domain::{
-        ApplicationId, AuthenticatedPrincipal, BindingId, BindingKey, HandleDerivationKey,
-        MembershipHandle, MembershipId, ParticipationEpochId, ProofClass, ResolutionCaseId,
-        TenantId,
+        ApplicationAccountRef, ApplicationId, AuthenticatedPrincipal, BindingId, BindingKey,
+        HandleDerivationKey, MembershipHandle, MembershipId, NamespaceVersion,
+        ParticipationEpochId, ProofClass, ProviderAdapter, ProviderAdapterConfig, ProviderIssuer,
+        ProviderKind, ProviderSubject, ResolutionCaseId, StoredProviderAdapter, TenantId,
     },
     error::{IdentityError, REASON_INFLUENCE_SUBJECT_UNKNOWN},
     event::{DependencyFence, IdentityActor, IdentityActorRole, IdentityEvent, IdentityEventKind},
@@ -46,9 +47,20 @@ use crate::{
     },
     person::{
         ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
-        PersonRecord, PortableInfluenceEligibility, ResolutionState, UncertaintyState,
+        PersonRecord, PortableInfluenceEligibility, ResolutionState, StoredPersonRecord,
+        UncertaintyState,
     },
 };
+
+/// Every monotonic counter in this aggregate is bounded by `u64::MAX`. A counter parked at or
+/// near its ceiling is refused at restore and every advance is `checked_add`-guarded and
+/// pre-validated before any mutation, so no command can panic, wrap to a reused value, or
+/// leave a partial mutation behind on overflow.
+fn checked_advance(value: u64, counter: &'static str) -> Result<u64, IdentityError> {
+    value
+        .checked_add(1)
+        .ok_or(IdentityError::OrdinalCeilingReached { counter })
+}
 
 /// The recorded create-or-bind branch. Exactly one is chosen and journalled per ceremony.
 pub const BRANCH_BIND_EXISTING_PERSON: &str = "bind-existing-person";
@@ -251,13 +263,18 @@ pub struct SplitAuthorization {
 /// bytes to reconstruct the live aggregate, letting a crafted snapshot install duplicate or
 /// dangling reservations, a `next_membership_ordinal` of `u64::MAX`, or a live binding carrying
 /// a forged external key. Rehydration goes through [`IdentityRegister::restore`], which rebuilds
-/// the aggregate from the crate-private snapshot and rechecks every invariant before returning
-/// it. It keeps `Serialize` so a store adapter can still journal the register.
+/// the aggregate from the crate-private snapshot and rechecks the STRUCTURAL invariants listed
+/// on that method before returning it. That is not a proof of historical truth — see `restore`.
+/// It keeps `Serialize` so a store adapter can still journal the register.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct IdentityRegister {
     operator: OperatorPrincipal,
     handle_key: HandleDerivationKey,
     applications: BTreeMap<ApplicationId, TenantId>,
+    /// `provider_kind|canonical_issuer -> adapter`. Registered configuration: a login can only
+    /// name an adapter that a privileged actor put here, so the namespace scope kind, sector,
+    /// and canonicalization version are never a caller's choice.
+    provider_adapters: BTreeMap<String, ProviderAdapter>,
     persons: BTreeMap<SubjectId, PersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
     /// `subject|application -> membership`, holding the pair reservation.
@@ -276,8 +293,9 @@ pub struct IdentityRegister {
 
 /// The serialized form of an [`IdentityRegister`]. Deserializing goes through
 /// [`IdentityRegister::restore`], which maps the snapshot into the live aggregate and rechecks
-/// every invariant, so an invalid register cannot be parsed into existence. Its `bindings`
-/// carry [`StoredBindingRecord`], the only rehydration path for the unforgeable
+/// its structural invariants, so a structurally invalid register cannot be parsed into
+/// existence. Its `persons` carry [`StoredPersonRecord`] and its `bindings`
+/// [`StoredBindingRecord`], the only rehydration paths for the gated [`PersonRecord`] and
 /// [`BindingKey`].
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,7 +303,8 @@ struct RegisterSnapshot {
     operator: OperatorPrincipal,
     handle_key: HandleDerivationKey,
     applications: BTreeMap<ApplicationId, TenantId>,
-    persons: BTreeMap<SubjectId, PersonRecord>,
+    provider_adapters: BTreeMap<String, StoredProviderAdapter>,
+    persons: BTreeMap<SubjectId, StoredPersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
     pair_reservations: BTreeMap<String, MembershipId>,
     bindings: BTreeMap<BindingId, StoredBindingRecord>,
@@ -305,6 +324,7 @@ impl IdentityRegister {
             operator,
             handle_key,
             applications: BTreeMap::new(),
+            provider_adapters: BTreeMap::new(),
             persons: BTreeMap::new(),
             memberships: BTreeMap::new(),
             pair_reservations: BTreeMap::new(),
@@ -323,10 +343,19 @@ impl IdentityRegister {
     /// Rehydrate a register a store adapter previously journalled with `serde_json`.
     ///
     /// Deserialization is not trusted: the snapshot is mapped into the live aggregate and then
-    /// every invariant is rechecked by [`Self::validate_invariants`]. A snapshot that carries a
-    /// dangling reservation, a counter behind the state it must sit ahead of, a forged handle
-    /// set, or an ordinal at its ceiling is refused rather than installed. This is the only
-    /// path back into an [`IdentityRegister`] from bytes.
+    /// [`Self::validate_invariants`] rechecks every STRUCTURAL invariant the command methods
+    /// maintain — see that method for the exhaustive list. A snapshot with a dangling or
+    /// mismatched reservation, a counter behind the state it must sit ahead of, ANY counter or
+    /// per-record epoch at its ceiling, a handle the register's own deriver would not produce,
+    /// a handle shared by two memberships, an issued-handle set that is not exactly the set of
+    /// membership handles, or a misfiled provider adapter is refused rather than installed.
+    /// This is the only path back into an [`IdentityRegister`] from bytes.
+    ///
+    /// It is NOT a proof that the restored aggregate is the one that was written. It does not
+    /// replay the event log against the state, does not check that a record's epochs match the
+    /// events claiming to have advanced them, and does not validate lineage, merge/split
+    /// records, or creation routes. A snapshot that is structurally coherent but historically
+    /// false is accepted.
     pub fn restore(serialized: &[u8]) -> Result<Self, IdentityError> {
         let snapshot: RegisterSnapshot = serde_json::from_slice(serialized).map_err(|error| {
             IdentityError::RecordSerialization {
@@ -337,7 +366,16 @@ impl IdentityRegister {
             operator: snapshot.operator,
             handle_key: snapshot.handle_key,
             applications: snapshot.applications,
-            persons: snapshot.persons,
+            provider_adapters: snapshot
+                .provider_adapters
+                .into_iter()
+                .map(|(key, adapter)| (key, adapter.into_adapter()))
+                .collect(),
+            persons: snapshot
+                .persons
+                .into_iter()
+                .map(|(subject, record)| (subject, record.into_record()))
+                .collect(),
             memberships: snapshot.memberships,
             pair_reservations: snapshot.pair_reservations,
             bindings: snapshot
@@ -414,6 +452,80 @@ impl IdentityRegister {
                 return refuse(format!(
                     "event sequence {} is at or beyond next_sequence {}",
                     event.sequence, self.next_sequence
+                ));
+            }
+        }
+
+        // EVERY monotonic counter, not only the three allocators. A person epoch, participation
+        // ordinal, membership epoch, binding epoch, binding revision, or rejoin ordinal parked at
+        // `u64::MAX` would make the next advance of that counter overflow. Before this check a
+        // crafted snapshot could park a person epoch at the ceiling and then panic (debug) or
+        // wrap (release) inside `complete_recovery`, after that command had already mutated
+        // control state — a partial mutation reachable purely from bytes.
+        for person in self.persons.values() {
+            for (name, counter) in [
+                ("person_epoch", person.person_epoch),
+                ("participation ordinal", person.participation.ordinal),
+            ] {
+                if counter == u64::MAX {
+                    return refuse(format!(
+                        "person {}'s {name} is parked at its ceiling",
+                        person.subject
+                    ));
+                }
+            }
+        }
+        for membership in self.memberships.values() {
+            for (name, counter) in [
+                ("membership_epoch", membership.membership_epoch),
+                ("binding_epoch", membership.binding_epoch),
+                ("rejoin_ordinal", membership.rejoin_ordinal),
+            ] {
+                if counter == u64::MAX {
+                    return refuse(format!(
+                        "membership {}'s {name} is parked at its ceiling",
+                        membership.membership_id
+                    ));
+                }
+            }
+        }
+        for binding in self.bindings.values() {
+            for (name, counter) in [
+                ("binding_revision", binding.binding_revision),
+                ("binding_epoch", binding.binding_epoch),
+            ] {
+                if counter == u64::MAX {
+                    return refuse(format!(
+                        "binding {}'s {name} is parked at its ceiling",
+                        binding.binding_id
+                    ));
+                }
+            }
+        }
+
+        // Every registered adapter must be filed under its own identity, so a snapshot cannot
+        // present an adapter under a key that names a different provider and have a login for
+        // that provider mint keys in this one's namespace.
+        for (key, adapter) in &self.provider_adapters {
+            if &adapter.own_registry_key() != key {
+                return refuse(format!(
+                    "provider adapter filed under {key} identifies itself as {}",
+                    adapter.own_registry_key()
+                ));
+            }
+            // Re-run the registration validator: a snapshot cannot install a declaration the
+            // authorized registration command would have refused.
+            if ProviderAdapter::from_config(ProviderAdapterConfig {
+                provider_kind: adapter.provider_kind().clone(),
+                canonical_issuer: adapter.canonical_issuer().clone(),
+                namespace_scope_kind: adapter.namespace_scope_kind(),
+                namespace_version: adapter.namespace_version().clone(),
+                sector: adapter.sector().cloned(),
+            })
+            .is_err()
+            {
+                return refuse(format!(
+                    "provider adapter {key} would be refused by its own registration validator"
                 ));
             }
         }
@@ -508,13 +620,39 @@ impl IdentityRegister {
             }
         }
 
-        // Every membership names a known person, and its derived handle is recorded as issued,
-        // so no snapshot can present a membership whose non-reassignment record is missing.
+        // Every membership names a known person, its handle is exactly the one the register's
+        // own deriver would produce from its key, that handle is globally unique, and the
+        // issued-handle set is exactly the set of membership handles.
+        //
+        // Re-DERIVING is the load-bearing part. Checking only that a handle appears in
+        // `issued_handles` accepted any hand-crafted 32-hex string as long as the snapshot also
+        // listed it, and two memberships could carry the same one; a handle is supposed to be a
+        // never-reassigned per-application address, so both were non-reassignment defects that
+        // a snapshot could install without the command methods ever agreeing to them.
+        let mut seen_handles: BTreeSet<&MembershipHandle> = BTreeSet::new();
         for membership in self.memberships.values() {
             if !self.persons.contains_key(&membership.subject) {
                 return refuse(format!(
                     "membership {} names unknown subject {}",
                     membership.membership_id, membership.subject
+                ));
+            }
+            let expected = MembershipHandle::derive(
+                &self.handle_key,
+                &membership.application,
+                &membership.membership_id,
+                membership.rejoin_ordinal,
+            );
+            if membership.handle != expected {
+                return refuse(format!(
+                    "membership {}'s handle is not the one derived from its own key",
+                    membership.membership_id
+                ));
+            }
+            if !seen_handles.insert(&membership.handle) {
+                return refuse(format!(
+                    "membership {} shares its handle with another membership",
+                    membership.membership_id
                 ));
             }
             if !self.issued_handles.contains(&membership.handle) {
@@ -523,6 +661,14 @@ impl IdentityRegister {
                     membership.membership_id
                 ));
             }
+        }
+        if self.issued_handles.len() != seen_handles.len() {
+            return refuse(format!(
+                "the issued-handle set holds {} handles but {} memberships exist; a handle was \
+                 issued to no membership or withdrawn from one",
+                self.issued_handles.len(),
+                seen_handles.len()
+            ));
         }
 
         Ok(())
@@ -608,7 +754,7 @@ impl IdentityRegister {
             },
             "registry-fact-consumed",
             DependencyFence::NONE,
-        );
+        )?;
         Ok(())
     }
 
@@ -618,6 +764,165 @@ impl IdentityRegister {
                 application: application.to_string(),
             }
         })
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Provider adapters: registered, validated configuration
+    // -----------------------------------------------------------------------------------
+
+    /// Register one versioned provider adapter from a declared configuration.
+    ///
+    /// This is the ONLY way a [`ProviderAdapter`] comes into existence, and only the tenant
+    /// administrator or the constitutional policy authority may do it. A caller cannot declare
+    /// its own namespace scope kind, sector, canonical issuer, or canonicalization version and
+    /// then mint a key in it: it can only use an adapter someone with that authority already
+    /// put here. Re-registering the same (kind, issuer) is refused — a namespace change is a
+    /// version advance through [`Self::advance_provider_namespace_version`], never a silent
+    /// overwrite that would retarget every key minted under the old declaration.
+    pub fn register_provider_adapter(
+        &mut self,
+        actor: &IdentityActor,
+        config: ProviderAdapterConfig,
+    ) -> Result<(), IdentityError> {
+        require_role(
+            actor,
+            &[
+                IdentityActorRole::TenantAdministrator,
+                IdentityActorRole::ConstitutionalPolicyAuthority,
+            ],
+            "register-provider-adapter",
+        )?;
+        let adapter = ProviderAdapter::from_config(config)?;
+        let key = adapter.own_registry_key();
+        if self.provider_adapters.contains_key(&key) {
+            return Err(IdentityError::ProviderAdapterAlreadyRegistered {
+                provider_kind: adapter.provider_kind().to_string(),
+                canonical_issuer: adapter.canonical_issuer().to_string(),
+            });
+        }
+        self.provider_adapters.insert(key, adapter);
+        Ok(())
+    }
+
+    /// Advance a registered adapter's canonicalization version, as provider-subject recycling
+    /// or a namespace change requires. Keys minted before and after are different keys, so the
+    /// old reservation is never silently reused by a new controller.
+    pub fn advance_provider_namespace_version(
+        &mut self,
+        actor: &IdentityActor,
+        provider_kind: &ProviderKind,
+        canonical_issuer: &ProviderIssuer,
+        namespace_version: NamespaceVersion,
+    ) -> Result<(), IdentityError> {
+        require_role(
+            actor,
+            &[
+                IdentityActorRole::TenantAdministrator,
+                IdentityActorRole::ConstitutionalPolicyAuthority,
+            ],
+            "advance-provider-namespace-version",
+        )?;
+        let key = ProviderAdapter::registry_key(provider_kind, canonical_issuer);
+        let adapter = self.provider_adapters.get(&key).ok_or_else(|| {
+            IdentityError::ProviderAdapterNotRegistered {
+                provider_kind: provider_kind.to_string(),
+                canonical_issuer: canonical_issuer.to_string(),
+            }
+        })?;
+        let advanced = adapter.with_namespace_version(namespace_version);
+        self.provider_adapters.insert(key, advanced);
+        Ok(())
+    }
+
+    /// The registered adapter for one provider, if any. Read-only: a caller can look at the
+    /// declaration but cannot construct, mutate, or re-version one through this handle.
+    pub fn provider_adapter(
+        &self,
+        provider_kind: &ProviderKind,
+        canonical_issuer: &ProviderIssuer,
+    ) -> Option<&ProviderAdapter> {
+        self.provider_adapters.get(&ProviderAdapter::registry_key(
+            provider_kind,
+            canonical_issuer,
+        ))
+    }
+
+    fn require_provider_adapter(
+        &self,
+        provider_kind: &ProviderKind,
+        canonical_issuer: &ProviderIssuer,
+    ) -> Result<&ProviderAdapter, IdentityError> {
+        self.provider_adapter(provider_kind, canonical_issuer)
+            .ok_or_else(|| IdentityError::ProviderAdapterNotRegistered {
+                provider_kind: provider_kind.to_string(),
+                canonical_issuer: canonical_issuer.to_string(),
+            })
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Authentication mints: the only public way to obtain an AuthenticatedPrincipal
+    // -----------------------------------------------------------------------------------
+
+    /// Mint the login result of a provider assertion, in the namespace the REGISTERED adapter
+    /// chose.
+    ///
+    /// Every input the caller supplies is either checked against register-held state or is not
+    /// namespace-bearing: the adapter must be registered, the application must carry a
+    /// registry-consumed owning tenant, and the tenant used for a `tenant`-scoped namespace is
+    /// that resolved tenant rather than one the caller named. The caller therefore cannot pick
+    /// the issuer, the scope kind, the sector, or the version.
+    ///
+    /// What this does NOT establish is that the provider ever spoke: no signature, token,
+    /// nonce, or issuer metadata is verified anywhere in this crate. See the module docs — that
+    /// is the honest residual trust assumption at the true boundary, and it belongs to a
+    /// verifying authenticator that does not exist yet.
+    pub fn authenticate_provider_assertion(
+        &self,
+        actor: &IdentityActor,
+        provider_kind: &ProviderKind,
+        canonical_issuer: &ProviderIssuer,
+        application: &ApplicationId,
+        provider_subject: ProviderSubject,
+    ) -> Result<AuthenticatedPrincipal, IdentityError> {
+        require_role(
+            actor,
+            &[IdentityActorRole::SubjectController],
+            "authenticate-provider-assertion",
+        )?;
+        let tenant = self.owning_tenant(application)?;
+        let adapter = self.require_provider_adapter(provider_kind, canonical_issuer)?;
+        let principal = adapter.principal(&tenant, application, provider_subject)?;
+        Ok(AuthenticatedPrincipal::from_provider_assertion(
+            principal,
+            application.clone(),
+        ))
+    }
+
+    /// Mint the login result of an application-local credential, recovery, or invitation check
+    /// against one account key.
+    ///
+    /// The application must carry a registry-consumed owning tenant — a fact only the register
+    /// holds — the account must belong to that same application, and a provider-assertion proof
+    /// class is refused over an account key, so this mint cannot launder an application account
+    /// into a provider assertion.
+    ///
+    /// The residual trust assumption is the mirror of the provider one: this crate performs no
+    /// credential check, no recovery challenge, and no invitation redemption. It records the
+    /// class of check a caller asserts it performed.
+    pub fn authenticate_account_login(
+        &self,
+        actor: &IdentityActor,
+        account: ApplicationAccountRef,
+        application: &ApplicationId,
+        proof_class: ProofClass,
+    ) -> Result<AuthenticatedPrincipal, IdentityError> {
+        require_role(
+            actor,
+            &[IdentityActorRole::SubjectController],
+            "authenticate-account-login",
+        )?;
+        self.owning_tenant(application)?;
+        AuthenticatedPrincipal::from_account_login(account, application.clone(), proof_class)
     }
 
     // -----------------------------------------------------------------------------------
@@ -749,7 +1054,7 @@ impl IdentityRegister {
                     },
                     &reason_class,
                     DependencyFence::NONE,
-                );
+                )?;
                 Ok(CeremonyRecord {
                     branch: BRANCH_REJECT_OR_DEFER.to_owned(),
                     outcome: ResolutionOutcome::Unbound,
@@ -872,7 +1177,7 @@ impl IdentityRegister {
                 },
                 "pair-reservation-already-held",
                 DependencyFence::NONE,
-            );
+            )?;
             return Ok(CeremonyRecord {
                 branch: BRANCH_BIND_EXISTING_PERSON.to_owned(),
                 outcome,
@@ -920,7 +1225,7 @@ impl IdentityRegister {
             },
             "controller-proved-existing-person",
             DependencyFence::NONE,
-        );
+        )?;
         Ok(CeremonyRecord {
             branch: BRANCH_BIND_EXISTING_PERSON.to_owned(),
             outcome,
@@ -991,7 +1296,7 @@ impl IdentityRegister {
             },
             "provisional-person-created",
             DependencyFence::NONE,
-        );
+        )?;
         if let Some((case, decision)) = &risk {
             self.append(
                 &request.actor,
@@ -1010,7 +1315,7 @@ impl IdentityRegister {
                 },
                 "possible-existing-person",
                 DependencyFence::NONE,
-            );
+            )?;
         }
         let membership = self.open_membership(
             &request.actor,
@@ -1051,7 +1356,7 @@ impl IdentityRegister {
             },
             branch,
             DependencyFence::NONE,
-        );
+        )?;
         Ok(CeremonyRecord {
             branch: branch.to_owned(),
             outcome,
@@ -1152,9 +1457,9 @@ impl IdentityRegister {
                 status: before.as_token(),
             });
         }
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         person.participation.status = ParticipationEpochStatus::Active;
-        person.person_epoch += 1;
-        let person_epoch = person.person_epoch;
+        person.person_epoch = person_epoch;
         self.append(
             actor,
             IdentityEventKind::ParticipationEpochStatusChanged {
@@ -1168,7 +1473,7 @@ impl IdentityRegister {
             },
             "epoch-decision-manifest-complete",
             DependencyFence::NONE,
-        );
+        )?;
         Ok(())
     }
 
@@ -1202,9 +1507,9 @@ impl IdentityRegister {
                 subject: subject.to_string(),
             });
         }
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         person.disposition = PersonDisposition::Canonical;
-        person.person_epoch += 1;
-        let person_epoch = person.person_epoch;
+        person.person_epoch = person_epoch;
         self.append(
             actor,
             IdentityEventKind::PersonDispositionChanged {
@@ -1218,7 +1523,7 @@ impl IdentityRegister {
             },
             "duplicate-review-complete",
             DependencyFence::NONE,
-        );
+        )?;
         Ok(())
     }
 
@@ -1244,14 +1549,14 @@ impl IdentityRegister {
                 subject: subject.to_string(),
             });
         }
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         person.resolution = match decision {
             DuplicateRiskDecision::SuspectedDuplicate => {
                 ResolutionState::SuspectedDuplicate { case: case.clone() }
             }
             DuplicateRiskDecision::Contested => ResolutionState::Contested { case: case.clone() },
         };
-        person.person_epoch += 1;
-        let person_epoch = person.person_epoch;
+        person.person_epoch = person_epoch;
         let state = person.resolution.as_token();
         self.append(
             actor,
@@ -1266,7 +1571,7 @@ impl IdentityRegister {
             },
             "identity-resolution-case-opened",
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         Ok(())
     }
 
@@ -1290,10 +1595,10 @@ impl IdentityRegister {
                 subject: subject.to_string(),
             });
         }
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         let state = person.resolution.as_token();
         person.resolution = ResolutionState::Settled;
-        person.person_epoch += 1;
-        let person_epoch = person.person_epoch;
+        person.person_epoch = person_epoch;
         self.append(
             actor,
             IdentityEventKind::ResolutionCaseClosed {
@@ -1307,7 +1612,7 @@ impl IdentityRegister {
             },
             "identity-resolution-case-closed",
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         Ok(())
     }
 
@@ -1329,10 +1634,10 @@ impl IdentityRegister {
             "record-compromise",
         )?;
         let person = self.person_mut(subject)?;
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         let before = person.control;
         person.control = ControlState::Compromised;
-        person.person_epoch += 1;
-        let person_epoch = person.person_epoch;
+        person.person_epoch = person_epoch;
         self.append(
             actor,
             IdentityEventKind::PersonControlChanged {
@@ -1346,7 +1651,7 @@ impl IdentityRegister {
             },
             reason_class,
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         self.fence_subject(actor, subject, reason_class, true)
     }
 
@@ -1362,10 +1667,10 @@ impl IdentityRegister {
             "begin-recovery",
         )?;
         let person = self.person_mut(subject)?;
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         let before = person.control;
         person.control = ControlState::RecoveryHeld;
-        person.person_epoch += 1;
-        let person_epoch = person.person_epoch;
+        person.person_epoch = person_epoch;
         self.append(
             actor,
             IdentityEventKind::PersonControlChanged {
@@ -1379,7 +1684,7 @@ impl IdentityRegister {
             },
             "recovery-started",
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         Ok(())
     }
 
@@ -1387,7 +1692,27 @@ impl IdentityRegister {
     ///
     /// It creates no second person, revives no terminal membership, and reactivates nothing.
     /// A suspended membership stays suspended until a separately authorized reactivation.
+    ///
+    /// Recovery mutates one person and every one of its live relations, so it holds the same
+    /// all-or-nothing discipline as merge and split: EVERY counter it will advance — the person
+    /// epoch and each relation's binding epoch — is validated before the first write, and the
+    /// whole command runs on a working clone committed only on full success. Before this,
+    /// `binding_epoch += 1` on a snapshot-installed ceiling epoch panicked in debug and wrapped
+    /// in release, after person control had already been flipped to `controlled` and its event
+    /// journalled — a partial mutation that left the register asserting a control state its own
+    /// relations contradicted.
     pub fn complete_recovery(
+        &mut self,
+        actor: &IdentityActor,
+        subject: &SubjectId,
+    ) -> Result<(), IdentityError> {
+        let mut working = self.clone();
+        working.apply_complete_recovery(actor, subject)?;
+        *self = working;
+        Ok(())
+    }
+
+    fn apply_complete_recovery(
         &mut self,
         actor: &IdentityActor,
         subject: &SubjectId,
@@ -1405,9 +1730,28 @@ impl IdentityRegister {
                 action: "complete recovery",
             });
         }
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
+        // Pre-validate every relation's binding epoch BEFORE the first mutation. One relation at
+        // its ceiling refuses the whole recovery rather than fencing some relations and not
+        // others.
+        let live: Vec<MembershipId> = self
+            .memberships
+            .values()
+            .filter(|membership| {
+                &membership.subject == subject && membership.state.is_pair_reserving()
+            })
+            .map(|membership| membership.membership_id.clone())
+            .collect();
+        for membership_id in &live {
+            let Some(membership) = self.memberships.get(membership_id) else {
+                continue;
+            };
+            checked_advance(membership.binding_epoch, "binding-epoch")?;
+        }
+
+        let person = self.person_mut(subject)?;
         person.control = ControlState::Controlled;
-        person.person_epoch += 1;
-        let person_epoch = person.person_epoch;
+        person.person_epoch = person_epoch;
         self.append(
             actor,
             IdentityEventKind::PersonControlChanged {
@@ -1421,23 +1765,16 @@ impl IdentityRegister {
             },
             "recovery-completed",
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         // New binding epochs on every live relation: old authenticator state is not current.
         // Each mutation appends its own membership event so the log can reconstruct the binding
-        // epoch of every relation rather than inferring it from the person-control change.
-        let live: Vec<MembershipId> = self
-            .memberships
-            .values()
-            .filter(|membership| {
-                &membership.subject == subject && membership.state.is_pair_reserving()
-            })
-            .map(|membership| membership.membership_id.clone())
-            .collect();
+        // epoch of every relation rather than inferring it from the person-control change. Every
+        // advance below was already proved to fit above, so none of them can fail here.
         for membership_id in live {
             let Some(membership) = self.memberships.get_mut(&membership_id) else {
                 continue;
             };
-            membership.binding_epoch += 1;
+            membership.binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
             let state = membership.state;
             let binding_epoch = membership.binding_epoch;
             let membership_epoch = membership.membership_epoch;
@@ -1460,7 +1797,7 @@ impl IdentityRegister {
                 },
                 "recovery-binding-epoch-fenced",
                 DependencyFence::BINDING_ONLY,
-            );
+            )?;
         }
         Ok(())
     }
@@ -1521,13 +1858,16 @@ impl IdentityRegister {
         }
 
         let fence = fence_for(transition);
+        // Pre-validated: a ceiling refusal must not land after the state has been written.
+        let next_membership_epoch =
+            checked_advance(membership.membership_epoch, "membership-epoch")?;
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
             }
         })?;
         membership_mut.state = after;
-        membership_mut.membership_epoch += 1;
+        membership_mut.membership_epoch = next_membership_epoch;
         let membership_epoch = membership_mut.membership_epoch;
         let binding_epoch = membership_mut.binding_epoch;
         if after.is_terminal() {
@@ -1553,7 +1893,7 @@ impl IdentityRegister {
             },
             reason_class,
             fence,
-        );
+        )?;
         Ok(after)
     }
 
@@ -1700,6 +2040,18 @@ impl IdentityRegister {
     }
 
     /// Apply one named binding transition. Terminal binding state is never undone.
+    ///
+    /// The binding table alone is not the whole legality question. A binding is subordinate to
+    /// exactly one membership and can never be more alive than that relation, so a transition
+    /// whose result would resolve a login is additionally refused unless the parent membership
+    /// still holds its pair reservation and is not on its way out.
+    ///
+    /// This closes a concrete orphaning path the adversarial review found: `Restore` moved a
+    /// quarantined binding back to `active` with no reference to the membership at all, so a
+    /// binding under a membership the merge had already superseded could be restored to
+    /// `active`. Split then failed to release it — its repair looked only for `quarantined` —
+    /// and the key stayed reserved under a dead relation, making the legitimate relink fail
+    /// with `BindingKeyReserved`.
     pub fn transition_binding(
         &mut self,
         actor: &IdentityActor,
@@ -1733,6 +2085,25 @@ impl IdentityRegister {
                 membership: binding.membership_id.to_string(),
             })?
             .clone();
+        // A binding may only become (or stay) login-resolving under a membership that still
+        // holds its pair reservation and has not committed to departure. Quarantine and the
+        // terminal edges stay available in every membership state: fencing and releasing a
+        // binding must never be blocked by the state of the relation it hangs off.
+        if after == BindingState::Active
+            && (!membership.state.is_pair_reserving()
+                || membership.state == MembershipState::Leaving)
+        {
+            return Err(IdentityError::BindingMembershipStateIllegal {
+                binding: binding_id.to_string(),
+                membership: membership.membership_id.to_string(),
+                membership_state: membership.state.as_token(),
+                transition: transition.as_token(),
+            });
+        }
+        // Pre-validate every counter this transition will advance, so a ceiling refusal cannot
+        // land after the binding state has already been written.
+        let next_revision = checked_advance(binding.binding_revision, "binding-revision")?;
+        let next_binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
         if !after.holds_reservation() {
             self.key_reservations.remove(&binding.key.canonical());
         }
@@ -1743,14 +2114,14 @@ impl IdentityRegister {
                     binding: binding_id.to_string(),
                 })?;
         binding_mut.state = after;
-        binding_mut.binding_revision += 1;
+        binding_mut.binding_revision = next_revision;
         let membership_mut = self
             .memberships
             .get_mut(&binding.membership_id)
             .ok_or_else(|| IdentityError::UnknownMembership {
                 membership: binding.membership_id.to_string(),
             })?;
-        membership_mut.binding_epoch += 1;
+        membership_mut.binding_epoch = next_binding_epoch;
         let binding_epoch = membership_mut.binding_epoch;
         if let Some(binding_mut) = self.bindings.get_mut(binding_id) {
             binding_mut.binding_epoch = binding_epoch;
@@ -1773,7 +2144,7 @@ impl IdentityRegister {
             },
             reason_class,
             DependencyFence::BINDING_ONLY,
-        );
+        )?;
         Ok(())
     }
 
@@ -1999,16 +2370,31 @@ impl IdentityRegister {
             }
         }
 
-        if let Some(person) = self.persons.get_mut(&duplicate) {
+        // Both person epochs validated before either person is touched.
+        let next_duplicate_epoch = self
+            .persons
+            .get(&duplicate)
+            .map(|person| checked_advance(person.person_epoch, "person-epoch"))
+            .transpose()?;
+        let next_continuing_epoch = self
+            .persons
+            .get(&continuing)
+            .map(|person| checked_advance(person.person_epoch, "person-epoch"))
+            .transpose()?;
+        if let Some(person) = self.persons.get_mut(&duplicate)
+            && let Some(next) = next_duplicate_epoch
+        {
             person.disposition = PersonDisposition::Superseded {
                 continuing: continuing.clone(),
             };
             person.control = ControlState::Uncontrolled;
             person.resolution = ResolutionState::Settled;
-            person.person_epoch += 1;
+            person.person_epoch = next;
         }
-        if let Some(person) = self.persons.get_mut(&continuing) {
-            person.person_epoch += 1;
+        if let Some(person) = self.persons.get_mut(&continuing)
+            && let Some(next) = next_continuing_epoch
+        {
+            person.person_epoch = next;
             if person.resolution.case() == Some(&case) {
                 person.resolution = ResolutionState::Settled;
             }
@@ -2032,7 +2418,7 @@ impl IdentityRegister {
             },
             "adjudicated-same-human",
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         Ok(record)
     }
 
@@ -2247,6 +2633,12 @@ impl IdentityRegister {
                 // the restored human can prove the key again; leaving it reserved would fail a
                 // legitimate relink with BindingKeyReserved. An Ambiguous relation stays
                 // quarantined until its claimant is established.
+                //
+                // The release is keyed on "does it still hold a reservation", NOT on "is it
+                // exactly quarantined". Matching only `Quarantined` orphaned the reservation of
+                // any binding that had legitimately moved on since the merge, which is the
+                // second half of the same defect the membership-state guard in
+                // `transition_binding` closes.
                 MergeBindingOutcome::Quarantined => {
                     let definitively_reattributed = matches!(
                         assignments.get(&merged_binding.origin_membership),
@@ -2258,7 +2650,7 @@ impl IdentityRegister {
                         && self
                             .bindings
                             .get(&merged_binding.origin_binding)
-                            .is_some_and(|record| record.state == BindingState::Quarantined)
+                            .is_some_and(|record| record.state.holds_reservation())
                     {
                         self.transition_binding(
                             actor,
@@ -2284,7 +2676,7 @@ impl IdentityRegister {
             },
             "erroneous-merge-repaired",
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         Ok(())
     }
 
@@ -2298,14 +2690,14 @@ impl IdentityRegister {
         if person.restored_by_split.as_ref() == Some(case) {
             return Ok(());
         }
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         let before = person.disposition.as_token();
         person.disposition = PersonDisposition::Canonical;
         // A restored human needs a fresh controller and recovery grant: nothing about control
         // is inherited from the merged record.
         person.control = ControlState::Uncontrolled;
         person.restored_by_split = Some(case.clone());
-        person.person_epoch += 1;
-        let person_epoch = person.person_epoch;
+        person.person_epoch = person_epoch;
         self.append(
             actor,
             IdentityEventKind::PersonDispositionChanged {
@@ -2319,7 +2711,7 @@ impl IdentityRegister {
             },
             "restored-by-erroneous-merge-split",
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         Ok(())
     }
 
@@ -2361,8 +2753,11 @@ impl IdentityRegister {
                 membership: membership_id.to_string(),
             }
         })?;
-        record.membership_epoch += 1;
-        record.binding_epoch += 1;
+        // Both counters validated before either is written.
+        let next_membership_epoch = checked_advance(record.membership_epoch, "membership-epoch")?;
+        let next_binding_epoch = checked_advance(record.binding_epoch, "binding-epoch")?;
+        record.membership_epoch = next_membership_epoch;
+        record.binding_epoch = next_binding_epoch;
         let state = record.state;
         let membership_epoch = record.membership_epoch;
         let binding_epoch = record.binding_epoch;
@@ -2385,7 +2780,7 @@ impl IdentityRegister {
             },
             reason_class,
             DependencyFence::EXHAUSTIVE,
-        );
+        )?;
         Ok(state)
     }
 
@@ -2470,13 +2865,9 @@ impl IdentityRegister {
             .max_by_key(|membership| membership.rejoin_ordinal)
             .map(|membership| membership.membership_id.clone());
         let ordinal = self.next_membership_ordinal;
-        self.next_membership_ordinal =
-            ordinal
-                .checked_add(1)
-                .ok_or(IdentityError::OrdinalCeilingReached {
-                    counter: "membership",
-                })?;
+        let next_ordinal = checked_advance(ordinal, "membership")?;
         let membership_id = MembershipId::new(format!("mem-{ordinal:012}"))?;
+        self.next_membership_ordinal = next_ordinal;
         let handle = MembershipHandle::derive(
             &self.handle_key,
             application,
@@ -2525,7 +2916,7 @@ impl IdentityRegister {
             },
             route.as_token(),
             DependencyFence::NONE,
-        );
+        )?;
         Ok(membership_id)
     }
 
@@ -2556,17 +2947,18 @@ impl IdentityRegister {
                 transition: "attach-binding",
             });
         }
+        // Both counters this command advances are validated before either is written.
+        let next_binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
         let ordinal = self.next_binding_ordinal;
-        self.next_binding_ordinal = ordinal
-            .checked_add(1)
-            .ok_or(IdentityError::OrdinalCeilingReached { counter: "binding" })?;
+        let next_ordinal = checked_advance(ordinal, "binding")?;
         let binding_id = BindingId::new(format!("bnd-{ordinal:012}"))?;
+        self.next_binding_ordinal = next_ordinal;
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
             }
         })?;
-        membership_mut.binding_epoch += 1;
+        membership_mut.binding_epoch = next_binding_epoch;
         let binding_epoch = membership_mut.binding_epoch;
         self.bindings.insert(
             binding_id.clone(),
@@ -2601,7 +2993,7 @@ impl IdentityRegister {
             },
             cause.as_token(),
             DependencyFence::NONE,
-        );
+        )?;
         Ok(binding_id)
     }
 
@@ -2649,6 +3041,13 @@ impl IdentityRegister {
         Ok(())
     }
 
+    /// Journal one accepted fact.
+    ///
+    /// It is fallible for one reason only: the monotonic sequence counter is checked rather
+    /// than incremented blindly, so the log can never wrap to a reused sequence and make the
+    /// journal ambiguous. Every command that appends already returns a typed refusal, and the
+    /// multi-mutation commands (merge, split, recovery completion) run on a working clone, so a
+    /// ceiling refusal here is a refusal of the whole command rather than a partial write.
     fn append(
         &mut self,
         actor: &IdentityActor,
@@ -2656,9 +3055,9 @@ impl IdentityRegister {
         refs: EventRefs,
         reason_class: &str,
         dependency_fence: DependencyFence,
-    ) {
+    ) -> Result<(), IdentityError> {
         let sequence = self.next_sequence;
-        self.next_sequence += 1;
+        self.next_sequence = checked_advance(sequence, "sequence")?;
         self.events.push(IdentityEvent {
             sequence,
             actor: actor.clone(),
@@ -2675,6 +3074,7 @@ impl IdentityRegister {
             binding_epoch: refs.binding_epoch,
             dependency_fence,
         });
+        Ok(())
     }
 }
 
@@ -2797,9 +3197,7 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        AccountNamespace, ActorRef, AdapterScope, ApplicationAccountRef, ApplicationUserId,
-        NamespaceScopeKind, NamespaceVersion, ProviderAdapter, ProviderIssuer, ProviderKind,
-        ProviderSubject,
+        AccountNamespace, ActorRef, ApplicationUserId, NamespaceScopeKind, ProviderAdapterConfig,
     };
 
     const TENANT: &str = "tenant-one";
@@ -2848,51 +3246,69 @@ mod tests {
         actor(required_membership_roles(transition)[0])
     }
 
-    /// An application-local account key: the direct-signup route.
-    fn account_key(app: &str, user: &str) -> BindingKey {
-        BindingKey::ApplicationAccount(ApplicationAccountRef::new(
+    fn provider_kind() -> ProviderKind {
+        ProviderKind::new("oidc").unwrap()
+    }
+
+    fn provider_issuer() -> ProviderIssuer {
+        ProviderIssuer::new("issuer.example").unwrap()
+    }
+
+    fn account_ref(app: &str, user: &str) -> ApplicationAccountRef {
+        ApplicationAccountRef::new(
             application(app),
             AccountNamespace::new("local").unwrap(),
             ApplicationUserId::new(user).unwrap(),
             NamespaceVersion::new("v1").unwrap(),
-        ))
-    }
-
-    /// An adapter-minted external principal key: the OAuth route. The adapter chooses the
-    /// namespace tag; the test cannot.
-    fn oauth_key(app: &str, provider_subject: &str) -> BindingKey {
-        let adapter = ProviderAdapter {
-            provider_kind: ProviderKind::new("oidc").unwrap(),
-            canonical_issuer: ProviderIssuer::new("issuer.example").unwrap(),
-            namespace_scope_kind: NamespaceScopeKind::Application,
-            namespace_version: NamespaceVersion::new("v1").unwrap(),
-        };
-        let scope = AdapterScope {
-            tenant: TenantId::new(TENANT).unwrap(),
-            application: application(app),
-            sector: None,
-        };
-        BindingKey::ExternalPrincipal(
-            adapter
-                .principal(&scope, ProviderSubject::new(provider_subject).unwrap())
-                .unwrap(),
         )
     }
 
-    fn authenticated(key: BindingKey, app: &str, proof: ProofClass) -> AuthenticatedPrincipal {
-        // Route each key kind through its gated mint, mirroring the real login flow: an
-        // external key can only carry a provider assertion, an account key an application-local
-        // proof class.
-        match key {
-            BindingKey::ExternalPrincipal(principal) => {
-                assert_eq!(proof, ProofClass::ProviderAssertion);
-                AuthenticatedPrincipal::from_provider_assertion(principal, application(app))
-            }
-            BindingKey::ApplicationAccount(account) => {
-                AuthenticatedPrincipal::from_account_login(account, application(app), proof)
-                    .unwrap()
-            }
-        }
+    /// An application-local account key: the direct-signup route. A key on its own confers
+    /// nothing; only the register's login mint turns one into an `AuthenticatedPrincipal`.
+    fn account_key(app: &str, user: &str) -> BindingKey {
+        BindingKey::ApplicationAccount(account_ref(app, user))
+    }
+
+    /// The application-local login, minted by the register against its registry-consumed
+    /// `ApplicationId -> TenantId` fact.
+    fn account_login(
+        register: &IdentityRegister,
+        app: &str,
+        user: &str,
+        proof: ProofClass,
+    ) -> AuthenticatedPrincipal {
+        register
+            .authenticate_account_login(
+                &controller(),
+                account_ref(app, user),
+                &application(app),
+                proof,
+            )
+            .unwrap()
+    }
+
+    /// The OAuth login, minted by the register through the adapter an operator REGISTERED. The
+    /// test can no more choose the namespace tag, sector, issuer, or version than a caller can:
+    /// it names a provider and a subject, and the registered declaration decides the rest.
+    fn oauth_login(
+        register: &IdentityRegister,
+        app: &str,
+        provider_subject: &str,
+    ) -> AuthenticatedPrincipal {
+        register
+            .authenticate_provider_assertion(
+                &controller(),
+                &provider_kind(),
+                &provider_issuer(),
+                &application(app),
+                ProviderSubject::new(provider_subject).unwrap(),
+            )
+            .unwrap()
+    }
+
+    /// The key that login reserves, for the resolution-side assertions.
+    fn oauth_key(register: &IdentityRegister, app: &str, provider_subject: &str) -> BindingKey {
+        oauth_login(register, app, provider_subject).key().clone()
     }
 
     fn register() -> IdentityRegister {
@@ -2910,6 +3326,18 @@ mod tests {
                 .unwrap();
         }
         register
+            .register_provider_adapter(
+                &registry(),
+                ProviderAdapterConfig {
+                    provider_kind: provider_kind(),
+                    canonical_issuer: provider_issuer(),
+                    namespace_scope_kind: NamespaceScopeKind::Application,
+                    namespace_version: NamespaceVersion::new("v1").unwrap(),
+                    sector: None,
+                },
+            )
+            .unwrap();
+        register
     }
 
     /// Direct signup: create a provisional person plus its first provisional membership.
@@ -2919,14 +3347,11 @@ mod tests {
         app: &str,
         user: &str,
     ) -> CeremonyRecord {
+        let authenticated = account_login(register, app, user, ProofClass::ApplicationCredential);
         register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(app, user),
-                    app,
-                    ProofClass::ApplicationCredential,
-                ),
+                authenticated,
                 application: application(app),
                 route: CreationRoute::DirectSignup,
                 branch: CeremonyBranch::CreateProvisionalPerson {
@@ -3006,11 +3431,7 @@ mod tests {
         let record = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    oauth_key(APP_A, "provider-sub-1"),
-                    APP_A,
-                    ProofClass::ProviderAssertion,
-                ),
+                authenticated: oauth_login(&register, APP_A, "provider-sub-1"),
                 application: application(APP_A),
                 route: CreationRoute::Oauth,
                 branch: CeremonyBranch::CreateProvisionalPerson {
@@ -3031,7 +3452,10 @@ mod tests {
             .membership_view(&subject("alice"), &application(APP_A))
             .unwrap();
         assert_eq!(
-            register.resolve(&oauth_key(APP_A, "provider-sub-1"), &application(APP_A)),
+            register.resolve(
+                &oauth_key(&register, APP_A, "provider-sub-1"),
+                &application(APP_A)
+            ),
             Ok(ResolutionOutcome::Provisional { view })
         );
     }
@@ -3042,9 +3466,10 @@ mod tests {
         let record = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_A, "user-1"),
+                authenticated: account_login(
+                    &register,
                     APP_A,
+                    "user-1",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_A),
@@ -3072,9 +3497,10 @@ mod tests {
         let record = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_B, "user-99"),
+                authenticated: account_login(
+                    &register,
                     APP_B,
+                    "user-99",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_B),
@@ -3184,9 +3610,10 @@ mod tests {
         let record = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_A, "user-2"),
+                authenticated: account_login(
+                    &register,
                     APP_A,
+                    "user-2",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_A),
@@ -3222,9 +3649,10 @@ mod tests {
         let error = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_A, "user-1"),
+                authenticated: account_login(
+                    &register,
                     APP_A,
+                    "user-1",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_A),
@@ -3253,9 +3681,10 @@ mod tests {
         let error = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_B, "user-2"),
+                authenticated: account_login(
+                    &register,
                     APP_B,
+                    "user-2",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_B),
@@ -3308,9 +3737,10 @@ mod tests {
         let error = fresh
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_A, "user-1"),
+                authenticated: account_login(
+                    &register,
                     APP_A,
+                    "user-1",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_A),
@@ -3369,11 +3799,7 @@ mod tests {
         let record = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    oauth_key(APP_A, "provider-sub-2"),
-                    APP_A,
-                    ProofClass::ProviderAssertion,
-                ),
+                authenticated: oauth_login(&register, APP_A, "provider-sub-2"),
                 application: application(APP_A),
                 route: CreationRoute::Oauth,
                 branch: CeremonyBranch::QuarantinePossibleDuplicate {
@@ -3406,7 +3832,10 @@ mod tests {
         );
         // Resolution discloses the state and nothing about the possible existing record.
         assert_eq!(
-            register.resolve(&oauth_key(APP_A, "provider-sub-2"), &application(APP_A)),
+            register.resolve(
+                &oauth_key(&register, APP_A, "provider-sub-2"),
+                &application(APP_A)
+            ),
             Ok(ResolutionOutcome::SuspectedDuplicate)
         );
         // Exit is an adjudicated case closure, never a timeout or an activity signal.
@@ -3564,16 +3993,15 @@ mod tests {
                 &controller(),
                 &subject("alice"),
                 &application(APP_A),
-                &authenticated(
-                    oauth_key(APP_A, "provider-sub-1"),
-                    APP_A,
-                    ProofClass::ProviderAssertion,
-                ),
+                &oauth_login(&register, APP_A, "provider-sub-1"),
             )
             .unwrap();
         assert_eq!(register.binding(&linked).unwrap().cause, BindingCause::Link);
         assert!(matches!(
-            register.resolve(&oauth_key(APP_A, "provider-sub-1"), &application(APP_A)),
+            register.resolve(
+                &oauth_key(&register, APP_A, "provider-sub-1"),
+                &application(APP_A)
+            ),
             Ok(ResolutionOutcome::ResolvedMembership { .. })
         ));
         let epoch_before = register.membership(&membership).unwrap().binding_epoch;
@@ -3589,7 +4017,10 @@ mod tests {
         );
         assert!(register.membership(&membership).unwrap().binding_epoch > epoch_before);
         assert_eq!(
-            register.resolve(&oauth_key(APP_A, "provider-sub-1"), &application(APP_A)),
+            register.resolve(
+                &oauth_key(&register, APP_A, "provider-sub-1"),
+                &application(APP_A)
+            ),
             Ok(ResolutionOutcome::Unbound)
         );
         assert!(matches!(
@@ -3601,18 +4032,26 @@ mod tests {
     #[test]
     fn a_link_refuses_a_key_already_reserved_elsewhere() {
         let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        settled_person(&mut register, "bob", APP_B, "user-2");
+        settled_person(&mut register, "alice", APP_B, "user-1b");
+        settled_person(&mut register, "bob", APP_B, "user-2b");
+        // Alice holds the reservation for one exact adapter-minted external key.
+        register
+            .link_binding(
+                &controller(),
+                &subject("alice"),
+                &application(APP_B),
+                &oauth_login(&register, APP_B, "provider-sub-shared"),
+            )
+            .unwrap();
+        // Bob presents the same exact key in the same application. It is reserved to at most
+        // one subject, so the link refuses — and the refusal names only what bob presented,
+        // never the canonical subject that holds it.
         let error = register
             .link_binding(
                 &controller(),
                 &subject("bob"),
                 &application(APP_B),
-                &authenticated(
-                    account_key(APP_A, "user-1"),
-                    APP_B,
-                    ProofClass::ApplicationCredential,
-                ),
+                &oauth_login(&register, APP_B, "provider-sub-shared"),
             )
             .unwrap_err();
         assert!(matches!(error, IdentityError::BindingKeyReserved { .. }));
@@ -3626,9 +4065,10 @@ mod tests {
         register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_B, "user-9"),
+                authenticated: account_login(
+                    &register,
                     APP_B,
+                    "user-9",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_B),
@@ -3699,9 +4139,10 @@ mod tests {
         let record = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_A, "user-1"),
+                authenticated: account_login(
+                    &register,
                     APP_A,
+                    "user-1",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_A),
@@ -3741,11 +4182,7 @@ mod tests {
                 &controller(),
                 &subject("alice"),
                 &application(APP_A),
-                &authenticated(
-                    oauth_key(APP_A, "provider-sub-1"),
-                    APP_A,
-                    ProofClass::ProviderAssertion,
-                ),
+                &oauth_login(&register, APP_A, "provider-sub-1"),
             )
             .unwrap();
         register
@@ -3768,7 +4205,10 @@ mod tests {
             .membership_view(&subject("alice"), &application(APP_A))
             .unwrap();
         assert_eq!(
-            register.resolve(&oauth_key(APP_A, "provider-sub-1"), &application(APP_A)),
+            register.resolve(
+                &oauth_key(&register, APP_A, "provider-sub-1"),
+                &application(APP_A)
+            ),
             Ok(ResolutionOutcome::Suspended { view })
         );
         // Every compromise transition declares a dependency fence.
@@ -3871,9 +4311,10 @@ mod tests {
         let alice_b = register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_B, "user-1b"),
+                authenticated: account_login(
+                    &register,
                     APP_B,
+                    "user-1b",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_B),
@@ -4479,10 +4920,11 @@ mod tests {
                 register
                     .create_or_bind(CreateOrBindRequest {
                         actor: actor(role),
-                        authenticated: authenticated(
-                            account_key(APP_B, "user-x"),
+                        authenticated: account_login(
+                            &register,
                             APP_B,
-                            ProofClass::ApplicationCredential,
+                            "user-x",
+                            ProofClass::ApplicationCredential
                         ),
                         application: application(APP_B),
                         route: CreationRoute::DirectSignup,
@@ -4509,10 +4951,11 @@ mod tests {
             register
                 .create_or_bind(CreateOrBindRequest {
                     actor: controller(),
-                    authenticated: authenticated(
-                        account_key(APP_B, "user-9"),
+                    authenticated: account_login(
+                        &register,
                         APP_B,
-                        ProofClass::ApplicationCredential,
+                        "user-9",
+                        ProofClass::ApplicationCredential
                     ),
                     application: application(APP_A),
                     route: CreationRoute::DirectSignup,
@@ -4539,9 +4982,10 @@ mod tests {
         register
             .create_or_bind(CreateOrBindRequest {
                 actor: controller(),
-                authenticated: authenticated(
-                    account_key(APP_B, "user-9"),
+                authenticated: account_login(
+                    &register,
                     APP_B,
+                    "user-9",
                     ProofClass::ApplicationCredential,
                 ),
                 application: application(APP_B),
@@ -4648,6 +5092,90 @@ mod tests {
             .unwrap()
             .replace("{\"operator\"", "{\"smuggled\":1,\"operator\"");
         assert!(IdentityRegister::restore(tampered.as_bytes()).is_err());
+
+        // The unknown-field check above is `deny_unknown_fields` doing its job, and it would
+        // still pass with `validate_invariants` deleted entirely — the review called that out
+        // as vacuous. So tamper with REAL invariants instead, each of which serde is perfectly
+        // happy to parse and only the revalidation can catch.
+        let snapshot = serde_json::to_value(&register).unwrap();
+        let refuse = |value: &serde_json::Value, why: &str| {
+            let outcome = IdentityRegister::restore(&serde_json::to_vec(value).unwrap());
+            let Err(error) = outcome else {
+                panic!("{why}");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("restored identity register is invalid"),
+                "{error}"
+            );
+        };
+
+        // A key reservation pointing at a binding whose canonical key is something else. The
+        // reservation index and the binding it names must agree, or one exact external key is
+        // reserved to two different subjects.
+        let mut mismatched_key = snapshot.clone();
+        {
+            let reservations = mismatched_key["key_reservations"].as_object_mut().unwrap();
+            let held = reservations.keys().next().unwrap().clone();
+            let binding = reservations.remove(&held).unwrap();
+            reservations.insert(
+                "external|oidc|not.the.real.key|application|app-one|x|v1".to_owned(),
+                binding,
+            );
+        }
+        refuse(
+            &mismatched_key,
+            "a reservation must match its binding's canonical key",
+        );
+
+        // A hand-crafted membership handle. It is well-formed 32-char lowercase hex and the
+        // snapshot dutifully lists it as issued, so nothing but re-DERIVING it from the
+        // membership's own key can tell that the register never issued it.
+        let mut forged_handle = snapshot.clone();
+        {
+            let memberships = forged_handle["memberships"].as_object_mut().unwrap();
+            let id = memberships.keys().next().unwrap().clone();
+            let real = memberships[&id]["handle"].as_str().unwrap().to_owned();
+            let forged = "0123456789abcdef0123456789abcdef";
+            memberships[&id]["handle"] = serde_json::json!(forged);
+            let issued = forged_handle["issued_handles"].as_array_mut().unwrap();
+            for entry in issued.iter_mut() {
+                if entry.as_str() == Some(real.as_str()) {
+                    *entry = serde_json::json!(forged);
+                }
+            }
+        }
+        refuse(
+            &forged_handle,
+            "a handle must be the one derived from its own membership key",
+        );
+
+        // A pair-reserving membership whose reservation was quietly dropped. It would hold no
+        // reservation while still occupying the pair, so a second create would succeed.
+        let mut orphaned_pair = snapshot.clone();
+        {
+            let reservations = orphaned_pair["pair_reservations"].as_object_mut().unwrap();
+            let some = reservations.keys().next().unwrap().clone();
+            reservations.remove(&some);
+        }
+        refuse(
+            &orphaned_pair,
+            "a pair-reserving membership must hold its reservation",
+        );
+
+        // A person epoch parked at the ceiling: structurally fine, but the next advance of it
+        // would overflow mid-command.
+        let mut ceiling_epoch = snapshot;
+        {
+            let persons = ceiling_epoch["persons"].as_object_mut().unwrap();
+            let who = persons.keys().next().unwrap().clone();
+            persons[&who]["person_epoch"] = serde_json::json!(u64::MAX);
+        }
+        refuse(
+            &ceiling_epoch,
+            "a person epoch at its ceiling must be refused",
+        );
     }
 
     /// Whether a concrete type implements `DeserializeOwned`, decided at compile time. The
@@ -4671,9 +5199,12 @@ mod tests {
         }};
     }
 
-    // Findings 1 and 2: the capability/authority tokens must not be forgeable through
-    // `Deserialize`. Before the repair each derived it, so a caller could parse one out of JSON
-    // without ever passing the check that mints it.
+    /// The governing rule, checked at the type level for the WHOLE chain rather than only its
+    /// last link. The first review's repair removed `Deserialize` from the outer tokens while
+    /// every input to their mints stayed publicly constructible, which closed nothing: the
+    /// second review rebuilt the forgery by building the input instead. Every type below is
+    /// either a capability or an input to a capability's mint, so parsing any one of them out
+    /// of bytes reopens the hole.
     #[test]
     fn capability_and_authority_tokens_are_not_deserialize_forgeable() {
         assert!(
@@ -4681,12 +5212,25 @@ mod tests {
             "eligibility must be mintable only by a passing predicate"
         );
         assert!(
+            !implements_deserialize!(PersonRecord),
+            "the eligibility mint's ONLY input must not be parseable either, or the token's \
+             own gate is decorative"
+        );
+        assert!(
+            !implements_deserialize!(ParticipationEpochRecord),
+            "the active-epoch half of the eligibility predicate must not be parseable"
+        );
+        assert!(
             !implements_deserialize!(crate::domain::ExternalPrincipalRef),
             "an external key must be mintable only by the provider adapter"
         );
         assert!(
+            !implements_deserialize!(ProviderAdapter),
+            "the external key mint's own input — the adapter — must be registered, not parsed"
+        );
+        assert!(
             !implements_deserialize!(AuthenticatedPrincipal),
-            "a login result must be mintable only by the login flow"
+            "a login result must be mintable only by the register's login flow"
         );
         assert!(
             !implements_deserialize!(BindingKey),
@@ -4695,9 +5239,333 @@ mod tests {
         // The live aggregate and its request carry those tokens and must not be parseable either.
         assert!(!implements_deserialize!(IdentityRegister));
         assert!(!implements_deserialize!(CreateOrBindRequest));
-        // Control: ordinary value types still round-trip through serde.
+        // Control: plain value types and plain configuration still round-trip through serde.
+        // `ProviderAdapterConfig` is deliberately parseable BECAUSE it is not in a mint
+        // position: holding one mints nothing until a privileged actor registers it.
         assert!(implements_deserialize!(MembershipState));
-        assert!(implements_deserialize!(PersonRecord));
+        assert!(implements_deserialize!(ProviderAdapterConfig));
+    }
+
+    /// BLOCKER 1. `PortableInfluenceEligibility` was still trivially forgeable: a caller built
+    /// a canonical + controlled + settled + active `PersonRecord` — public fields, public
+    /// `Deserialize`, no constructor needed — and called the public `influence_eligibility()`
+    /// mint on it.
+    ///
+    /// The record is now the gate. It has no public constructor, `pub(crate)` fields, and no
+    /// `Deserialize`; the predicate is `pub(crate)`; and the sole public mint reads a person
+    /// the register itself holds. Reverting ANY of those three makes this test fail.
+    #[test]
+    fn influence_eligibility_can_only_come_from_a_register_held_person() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        // The register-held person passes, and the token names the epoch it was decided under.
+        let held = register.influence_eligibility(&subject("alice")).unwrap();
+        assert_eq!(held.subject(), &subject("alice"));
+        assert_eq!(
+            held.person_epoch(),
+            register.person(&subject("alice")).unwrap().person_epoch
+        );
+
+        // A caller cannot supply its own record: the serialized form of a PASSING record is
+        // exactly what a forger would present, and it does not parse back into anything the
+        // mint accepts. The public API exposes no `PersonRecord` constructor and no
+        // record-taking eligibility mint at all.
+        let passing = serde_json::to_string(register.person(&subject("alice")).unwrap()).unwrap();
+        assert!(passing.contains("canonical"), "{passing}");
+        assert!(!implements_deserialize!(PersonRecord));
+
+        // And the mint is a real check, not a formality: it refuses for a subject the register
+        // does not hold, and it stops passing the moment the held record stops qualifying.
+        assert_eq!(
+            register
+                .influence_eligibility(&subject("nobody-the-register-holds"))
+                .unwrap_err(),
+            IdentityError::InfluenceIneligible {
+                subject: "nobody-the-register-holds".into(),
+                reason_class: REASON_INFLUENCE_SUBJECT_UNKNOWN,
+            }
+        );
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        assert!(register.influence_eligibility(&subject("alice")).is_err());
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Suspended
+        );
+    }
+
+    /// BLOCKER 2. `ProviderAdapter` derived `Deserialize` with all fields public, so a caller
+    /// picked its own namespace scope kind, issuer, and version, called `principal`, and fed
+    /// the result to the public `from_provider_assertion` mint. `from_account_login` likewise
+    /// took a caller-chosen credential class over a caller-built key with no register-held
+    /// input at all.
+    ///
+    /// Both mints are now `pub(crate)` behind register methods that require register-held
+    /// state: a REGISTERED adapter, and the registry-consumed `ApplicationId -> TenantId` fact.
+    #[test]
+    fn both_login_mints_require_state_only_the_register_holds() {
+        let mut register = register();
+
+        // An unregistered provider mints nothing, however well-formed the request looks.
+        assert_eq!(
+            register
+                .authenticate_provider_assertion(
+                    &controller(),
+                    &ProviderKind::new("oidc").unwrap(),
+                    &ProviderIssuer::new("attacker.example").unwrap(),
+                    &application(APP_A),
+                    ProviderSubject::new("provider-sub-1").unwrap(),
+                )
+                .unwrap_err(),
+            IdentityError::ProviderAdapterNotRegistered {
+                provider_kind: "oidc".into(),
+                canonical_issuer: "attacker.example".into(),
+            }
+        );
+        // Nor does an unregistered application, on either route.
+        for error in [
+            register
+                .authenticate_provider_assertion(
+                    &controller(),
+                    &provider_kind(),
+                    &provider_issuer(),
+                    &application("app-three"),
+                    ProviderSubject::new("provider-sub-1").unwrap(),
+                )
+                .unwrap_err(),
+            register
+                .authenticate_account_login(
+                    &controller(),
+                    account_ref("app-three", "user-1"),
+                    &application("app-three"),
+                    ProofClass::ApplicationCredential,
+                )
+                .unwrap_err(),
+        ] {
+            assert!(matches!(
+                error,
+                IdentityError::ApplicationNotRegistered { .. }
+            ));
+        }
+
+        // Registration is privileged. An ordinary subject controller cannot declare a namespace
+        // into existence and then mint in it.
+        let attacker_config = ProviderAdapterConfig {
+            provider_kind: provider_kind(),
+            canonical_issuer: ProviderIssuer::new("attacker.example").unwrap(),
+            namespace_scope_kind: NamespaceScopeKind::ProviderPublic,
+            namespace_version: NamespaceVersion::new("v1").unwrap(),
+            sector: None,
+        };
+        assert!(matches!(
+            register
+                .register_provider_adapter(&controller(), attacker_config.clone())
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+
+        // The registered declaration — not the caller — decides the namespace. The caller named
+        // only a provider and a subject, yet the key is application-scoped at v1 because that is
+        // what the operator registered.
+        let key = oauth_login(&register, APP_A, "provider-sub-1")
+            .key()
+            .clone();
+        assert_eq!(
+            key.canonical(),
+            "external|oidc|issuer.example|application|app-one|provider-sub-1|v1"
+        );
+
+        // A registered adapter cannot be silently re-declared out from under the keys minted in
+        // its namespace; re-registration refuses and re-versioning is an explicit command.
+        assert!(matches!(
+            register
+                .register_provider_adapter(
+                    &registry(),
+                    ProviderAdapterConfig {
+                        provider_kind: provider_kind(),
+                        canonical_issuer: provider_issuer(),
+                        namespace_scope_kind: NamespaceScopeKind::ProviderPublic,
+                        namespace_version: NamespaceVersion::new("v9").unwrap(),
+                        sector: None,
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::ProviderAdapterAlreadyRegistered { .. }
+        ));
+        assert!(matches!(
+            register
+                .advance_provider_namespace_version(
+                    &controller(),
+                    &provider_kind(),
+                    &provider_issuer(),
+                    NamespaceVersion::new("v2").unwrap(),
+                )
+                .unwrap_err(),
+            IdentityError::AuthorityInsufficient { .. }
+        ));
+        register
+            .advance_provider_namespace_version(
+                &registry(),
+                &provider_kind(),
+                &provider_issuer(),
+                NamespaceVersion::new("v2").unwrap(),
+            )
+            .unwrap();
+        // The same provider subject after the advance is a DIFFERENT key, so the old
+        // reservation is never silently reused by a new controller.
+        let advanced = oauth_login(&register, APP_A, "provider-sub-1")
+            .key()
+            .clone();
+        assert_ne!(advanced.canonical(), key.canonical());
+        assert_eq!(
+            advanced.canonical(),
+            "external|oidc|issuer.example|application|app-one|provider-sub-1|v2"
+        );
+
+        // The account route's own register-held input: the account must belong to the
+        // application the login is scoped to, so one application's account is not another's.
+        assert!(matches!(
+            register
+                .authenticate_account_login(
+                    &controller(),
+                    account_ref(APP_A, "user-1"),
+                    &application(APP_B),
+                    ProofClass::ApplicationCredential,
+                )
+                .unwrap_err(),
+            IdentityError::ApplicationScopeMismatch { .. }
+        ));
+        // And a provider-assertion class still cannot be laundered over an account key.
+        assert!(
+            register
+                .authenticate_account_login(
+                    &controller(),
+                    account_ref(APP_A, "user-1"),
+                    &application(APP_A),
+                    ProofClass::ProviderAssertion,
+                )
+                .is_err()
+        );
+    }
+
+    /// A merge that refuses PARTWAY THROUGH must leave the register byte-identical.
+    ///
+    /// The old version of this test only walked the success path, so the review called it
+    /// vacuous: deleting the working-clone rollback would not have failed it. This one drives a
+    /// merge that supersedes its first source relation, advances the continuing relation's
+    /// epochs, and only then hits the "continuing pair reservation is leaving" refusal on the
+    /// second relation — exactly the shape that used to leave a relation superseded with its
+    /// pair reservation dropped and no `MergeRecord` to repair from.
+    #[test]
+    fn a_merge_that_refuses_partway_through_rolls_back_completely() {
+        let mut register = register();
+        // The continuing human holds a relation in both applications.
+        let alice_a = settled_person(&mut register, "alice", APP_A, "user-1a");
+        let alice_b = register
+            .create_or_bind(CreateOrBindRequest {
+                actor: controller(),
+                authenticated: account_login(
+                    &register,
+                    APP_B,
+                    "user-1b",
+                    ProofClass::ApplicationCredential,
+                ),
+                application: application(APP_B),
+                route: CreationRoute::DirectSignup,
+                branch: CeremonyBranch::BindExistingPerson {
+                    subject: subject("alice"),
+                },
+            })
+            .unwrap()
+            .membership
+            .unwrap();
+        // The duplicate holds one in each too. APP_A is created first, so the merge processes
+        // it first and the refusal lands on the SECOND relation, after real mutation.
+        let alias_a = settled_person(&mut register, "alias", APP_A, "user-2a");
+        let alias_b = register
+            .create_or_bind(CreateOrBindRequest {
+                actor: controller(),
+                authenticated: account_login(
+                    &register,
+                    APP_B,
+                    "user-2b",
+                    ProofClass::ApplicationCredential,
+                ),
+                application: application(APP_B),
+                route: CreationRoute::DirectSignup,
+                branch: CeremonyBranch::BindExistingPerson {
+                    subject: subject("alias"),
+                },
+            })
+            .unwrap()
+            .membership
+            .unwrap();
+        assert!(alias_a < alias_b, "APP_A relation must be processed first");
+        // The continuing human's APP_B relation commits to departure. The merge cannot fold a
+        // leaving relation, but it only discovers that on the second iteration.
+        register
+            .transition_membership(
+                &controller(),
+                &alice_b,
+                MembershipTransition::Leave,
+                "authorized-departure",
+            )
+            .unwrap();
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+            )
+            .unwrap();
+
+        let before = serde_json::to_vec(&register).unwrap();
+        let error = register
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("case-merge"),
+                    continuing: subject("alice"),
+                    duplicate: subject("alias"),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, IdentityError::MergeCaseRefused { .. }));
+
+        // Nothing moved: not the state it had already superseded, not the epochs it had already
+        // advanced, not the pair reservation it had already dropped, and not the event log.
+        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+        assert_eq!(
+            register.membership(&alias_a).unwrap().state,
+            MembershipState::Active
+        );
+        assert!(
+            register
+                .pair_reserving_membership(&subject("alias"), &application(APP_A))
+                .is_some()
+        );
+        assert_eq!(register.membership(&alice_a).unwrap().membership_epoch, 2);
+        assert!(register.merge_record(&case("case-merge")).is_none());
+
+        // And the same merge succeeds once the obstruction is gone, proving the refusal was the
+        // guard and not a broken fixture.
+        register.close_departure(&controller(), &alice_b).unwrap();
+        assert!(
+            register
+                .merge_persons(
+                    &adjudicator(),
+                    MergeAuthorization {
+                        case: case("case-merge"),
+                        continuing: subject("alice"),
+                        duplicate: subject("alias"),
+                        rebind: BTreeSet::new(),
+                    },
+                )
+                .is_ok()
+        );
     }
 
     // Finding 3: an already-quarantined source binding must not abort a merge midway. Before
@@ -4883,9 +5751,10 @@ mod tests {
                 &controller(),
                 &subject("alice"),
                 &application(APP_A),
-                &authenticated(
-                    account_key(APP_A, "user-ceiling-1"),
+                &account_login(
+                    &register,
                     APP_A,
+                    "user-ceiling-1",
                     ProofClass::ApplicationCredential,
                 ),
             )
@@ -4897,14 +5766,297 @@ mod tests {
                     &controller(),
                     &subject("alice"),
                     &application(APP_A),
-                    &authenticated(
-                        account_key(APP_A, "user-ceiling-2"),
+                    &account_login(
+                        &register,
                         APP_A,
-                        ProofClass::ApplicationCredential,
+                        "user-ceiling-2",
+                        ProofClass::ApplicationCredential
                     ),
                 )
                 .unwrap_err(),
             IdentityError::OrdinalCeilingReached { counter: "binding" }
         );
+    }
+
+    /// MAJOR 3. Split still orphaned a reservation. `transition_binding(Restore)` validated the
+    /// binding table and nothing else, so a binding whose membership the merge had already
+    /// superseded could be restored to `active`; split's repair then looked only for
+    /// `quarantined` and left the key reserved under a dead relation, so the legitimate relink
+    /// failed with `BindingKeyReserved`.
+    ///
+    /// Both halves are fixed: the restore is refused outright, and split releases whatever
+    /// still holds a reservation. Removing either guard makes this test fail.
+    #[test]
+    fn a_split_never_orphans_a_reservation_under_a_dead_relation() {
+        let (mut register, _alice_a, _alice_b, alias_b) = merge_fixture();
+        let source_binding = register
+            .events()
+            .iter()
+            .filter_map(|event| event.binding.clone())
+            .find(|id| {
+                register
+                    .binding(id)
+                    .is_some_and(|record| record.membership_id == alias_b)
+            })
+            .unwrap();
+        let reserved_key = register.binding(&source_binding).unwrap().key.clone();
+        merge(&mut register, BTreeSet::new());
+        // After the merge the relation is superseded and its binding is quarantined but still
+        // holds the reservation, which is the point of quarantine.
+        assert_eq!(
+            register.membership(&alias_b).unwrap().state,
+            MembershipState::Superseded
+        );
+        assert_eq!(
+            register.binding(&source_binding).unwrap().state,
+            BindingState::Quarantined
+        );
+
+        // Half one: the binding cannot be walked back to `active` under a superseded relation.
+        // A binding is subordinate to its membership and can never be more alive than it.
+        assert_eq!(
+            register
+                .transition_binding(
+                    &adjudicator(),
+                    &source_binding,
+                    BindingTransition::Restore,
+                    "review-cleared",
+                )
+                .unwrap_err(),
+            IdentityError::BindingMembershipStateIllegal {
+                binding: source_binding.to_string(),
+                membership: alias_b.to_string(),
+                membership_state: "superseded",
+                transition: "restore",
+            }
+        );
+
+        // Half two: the split releases it, so the restored human can prove the key again.
+        register
+            .split_merge(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments: BTreeMap::from([
+                        (
+                            alias_b.clone(),
+                            SplitAssignment::AssignTo {
+                                subject: subject("alias"),
+                            },
+                        ),
+                        (
+                            register
+                                .merge_record(&case("case-merge"))
+                                .unwrap()
+                                .memberships
+                                .iter()
+                                .find(|merged| merged.origin_subject == subject("alice"))
+                                .unwrap()
+                                .origin_membership
+                                .clone(),
+                            SplitAssignment::RemainsWith {
+                                subject: subject("alice"),
+                            },
+                        ),
+                    ]),
+                },
+            )
+            .unwrap();
+        assert!(
+            register
+                .binding(&source_binding)
+                .unwrap()
+                .state
+                .is_terminal(),
+            "the reattributed binding must not keep holding the reservation"
+        );
+        // The reservation is genuinely free: the key resolves as unbound and a fresh binding
+        // for it succeeds rather than refusing with BindingKeyReserved.
+        assert_eq!(
+            register.resolve(&reserved_key, &application(APP_B)),
+            Ok(ResolutionOutcome::Unbound)
+        );
+    }
+
+    /// MAJOR 4. `restore` did not re-derive handles or enforce their uniqueness, so a snapshot
+    /// could hand two memberships the same hand-crafted handle — and a handle is supposed to be
+    /// a never-reassigned per-application address.
+    #[test]
+    fn restore_re_derives_every_handle_and_refuses_a_shared_one() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        settled_person(&mut register, "bob", APP_A, "user-2");
+        let snapshot = serde_json::to_value(&register).unwrap();
+
+        // Two memberships, one handle. Serde parses this happily; only re-derivation catches it.
+        let mut shared = snapshot.clone();
+        {
+            let memberships = shared["memberships"].as_object_mut().unwrap();
+            let ids: Vec<String> = memberships.keys().cloned().collect();
+            assert_eq!(ids.len(), 2);
+            let first = memberships[&ids[0]]["handle"].clone();
+            memberships[&ids[1]]["handle"] = first;
+        }
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&shared).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // A handle derived under a DIFFERENT derivation key is refused too: the register must
+        // be able to reproduce every handle it claims to have issued.
+        let mut foreign = snapshot.clone();
+        {
+            let memberships = foreign["memberships"].as_object_mut().unwrap();
+            let id = memberships.keys().next().unwrap().clone();
+            let real = memberships[&id]["handle"].as_str().unwrap().to_owned();
+            let forged = MembershipHandle::derive(
+                &HandleDerivationKey::new("some-other-operators-key").unwrap(),
+                &application(APP_A),
+                &MembershipId::new(&id).unwrap(),
+                0,
+            );
+            memberships[&id]["handle"] = serde_json::json!(forged.as_str());
+            for entry in foreign["issued_handles"].as_array_mut().unwrap().iter_mut() {
+                if entry.as_str() == Some(real.as_str()) {
+                    *entry = serde_json::json!(forged.as_str());
+                }
+            }
+        }
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&foreign).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // And the issued-handle set must be exactly the set of membership handles: an extra
+        // entry means a handle was issued to no relation and could be handed out again.
+        let mut padded = snapshot;
+        padded["issued_handles"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("0123456789abcdef0123456789abcdef"));
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&padded).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+    }
+
+    /// MAJOR 5. `restore` admitted ceiling epochs, and `complete_recovery` then appended the
+    /// person event and flipped control to `controlled` before running `binding_epoch += 1`,
+    /// which panicked in debug and wrapped in release — a partial mutation reachable from bytes.
+    ///
+    /// Every counter is now validated at restore, and recovery pre-validates every advance it
+    /// will make before the first write and commits on a working clone.
+    #[test]
+    fn recovery_refuses_all_or_nothing_at_a_ceiling_binding_epoch() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        register
+            .begin_recovery(&controller(), &subject("alice"))
+            .unwrap();
+
+        // A ceiling binding epoch is refused at restore outright.
+        let mut snapshot = serde_json::to_value(&register).unwrap();
+        snapshot["memberships"][membership.as_str()]["binding_epoch"] = serde_json::json!(u64::MAX);
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // One below the ceiling is legitimate state, and recovery's FIRST completion consumes
+        // it. The second relation-fencing advance would overflow, so the whole command refuses.
+        snapshot["memberships"][membership.as_str()]["binding_epoch"] =
+            serde_json::json!(u64::MAX - 1);
+        let mut register =
+            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        register
+            .complete_recovery(&adjudicator(), &subject("alice"))
+            .unwrap();
+        assert_eq!(
+            register.membership(&membership).unwrap().binding_epoch,
+            u64::MAX
+        );
+
+        let before = serde_json::to_vec(&register).unwrap();
+        register
+            .begin_recovery(&controller(), &subject("alice"))
+            .unwrap();
+        let control_before = register.person(&subject("alice")).unwrap().control;
+        let staged = serde_json::to_vec(&register).unwrap();
+        assert_ne!(staged, before);
+        assert_eq!(
+            register
+                .complete_recovery(&adjudicator(), &subject("alice"))
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "binding-epoch"
+            }
+        );
+        // ALL of nothing: control was not flipped, no event was journalled, and the aggregate is
+        // byte-identical to the moment before the refused command.
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().control,
+            control_before
+        );
+        assert_eq!(serde_json::to_vec(&register).unwrap(), staged);
+    }
+
+    /// MAJOR 5, the person-epoch half: a ceiling person epoch is refused at restore, and every
+    /// person-mutating command pre-validates its advance rather than writing then overflowing.
+    #[test]
+    fn every_person_epoch_advance_is_checked_before_any_mutation() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let mut snapshot = serde_json::to_value(&register).unwrap();
+        snapshot["persons"]["alice"]["person_epoch"] = serde_json::json!(u64::MAX);
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        snapshot["persons"]["alice"]["person_epoch"] = serde_json::json!(u64::MAX - 1);
+        let mut register =
+            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        // One advance fits.
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                case("case-1"),
+                DuplicateRiskDecision::Contested,
+            )
+            .unwrap();
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().person_epoch,
+            u64::MAX
+        );
+        // The next does not, and refuses without touching the resolution state or the log.
+        let before = serde_json::to_vec(&register).unwrap();
+        assert_eq!(
+            register
+                .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-1"))
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "person-epoch"
+            }
+        );
+        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+        assert_eq!(
+            register
+                .person(&subject("alice"))
+                .unwrap()
+                .resolution
+                .as_token(),
+            "contested"
+        );
+        // Membership epochs are guarded the same way.
+        let mut membership_snapshot = serde_json::to_value(&register).unwrap();
+        membership_snapshot["memberships"][membership.as_str()]["membership_epoch"] =
+            serde_json::json!(u64::MAX);
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&membership_snapshot).unwrap())
+                .unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
     }
 }

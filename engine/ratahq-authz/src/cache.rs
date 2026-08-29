@@ -29,8 +29,14 @@ use crate::{
 };
 
 /// A cached decision together with the exact positions it was taken at.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Not `Deserialize`, and neither is [`DecisionCache`]. A stored cache entry holding a
+/// `Decision::Permit` is authority-shaped: anything that could install one would be handing the
+/// decision point a permit it never rendered, keyed to freshness positions it never observed.
+/// There is deliberately no restore path for a cache —
+/// [`crate::pdp::PolicyDecisionPoint::restore`] always starts cold — so the derive would create
+/// a construction path with no legitimate use. `Serialize` is kept for observability.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CacheEntry {
     pub decision: Decision,
     pub policy_version: PolicyVersion,
@@ -67,8 +73,7 @@ pub struct CacheStatistics {
     pub evictions: u64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct DecisionCache {
     entries: BTreeMap<String, CacheEntry>,
     statistics: CacheStatistics,

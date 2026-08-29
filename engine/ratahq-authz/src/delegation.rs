@@ -16,6 +16,22 @@
 //! cannot, because it does not hold the policy. That check lives in
 //! [`crate::pdp::PolicyDecisionPoint::grant_delegation`], and it is re-run at every decision,
 //! which is what makes a chain collapse when the underlying policy is retired.
+//!
+//! # One trusted construction path
+//!
+//! A grant confers authority: it is what lets an actor act on someone else's permission. So
+//! neither [`DelegationGrant`] nor [`DelegationLedger`] derives `Deserialize`. If they did,
+//! stored bytes would be a second construction path that reaches a live authority position
+//! having run *none* of the admissibility checks a real grant runs — a hand-written ledger
+//! could name any delegator and any scope, and the decision point would carry it.
+//!
+//! Stored bytes therefore decode into [`StoredDelegationLedger`], which is inert: it answers no
+//! query, and the only thing that can be done with it is to hand it to
+//! [`crate::pdp::PolicyDecisionPoint::restore`], which replays every grant through the *same*
+//! admissibility derivation [`crate::pdp::PolicyDecisionPoint::grant_delegation`] uses — the
+//! delegator's own current authority, non-widening scope and purpose, depth, the parent
+//! requirement for a delegated-only delegator — and refuses the whole restore if any grant
+//! would not be admitted today.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,14 +44,16 @@ use crate::{
     },
     error::AuthzError,
     policy::ResourceScope,
+    wire,
 };
 
 /// The declared maximum number of grants in one chain. A root grant is depth 1.
 pub const MAX_DELEGATION_DEPTH: usize = 3;
 
 /// One delegation grant.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Not `Deserialize`; see this module's "one trusted construction path".
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DelegationGrant {
     pub delegation: DelegationId,
     pub delegator: ActorId,
@@ -72,12 +90,89 @@ pub struct DelegationRequest {
 }
 
 /// Every grant ever made, which of them are revoked, and the revocation position.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Not `Deserialize`; see this module's "one trusted construction path".
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct DelegationLedger {
     grants: BTreeMap<DelegationId, DelegationGrant>,
     revoked: BTreeSet<DelegationId>,
     revocation_epoch: RevocationEpoch,
+}
+
+/// The wire form of one grant. Every field is carried across, including the declared `depth`,
+/// which restore re-derives from the parent and compares — a ledger cannot claim a shorter
+/// chain than it has.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DelegationGrantWire {
+    pub(crate) delegation: DelegationId,
+    pub(crate) delegator: ActorId,
+    pub(crate) delegate: ActorId,
+    pub(crate) application: ApplicationId,
+    pub(crate) resource_class: ResourceClass,
+    pub(crate) resource_scope: ResourceScope,
+    pub(crate) action: ActionId,
+    pub(crate) purpose: PurposeId,
+    pub(crate) parent: Option<DelegationId>,
+    pub(crate) obligations: BTreeSet<ObligationId>,
+    pub(crate) depth: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegationLedgerWire {
+    #[serde(deserialize_with = "wire::entries")]
+    grants: Vec<(DelegationId, DelegationGrantWire)>,
+    revoked: BTreeSet<DelegationId>,
+    revocation_epoch: RevocationEpoch,
+}
+
+/// A delegation ledger that has been decoded from storage but **not** proven admissible.
+///
+/// It deliberately exposes nothing: no lookup, no revocation check, no epoch. It is not a
+/// ledger, it is a proposal. The only thing that accepts one is
+/// [`crate::pdp::PolicyDecisionPoint::restore`], which re-derives every grant against the live
+/// fact source and the live policy before any of it can carry a decision.
+#[derive(Debug)]
+pub struct StoredDelegationLedger {
+    pub(crate) grants: Vec<DelegationGrantWire>,
+    pub(crate) revoked: BTreeSet<DelegationId>,
+    pub(crate) revocation_epoch: RevocationEpoch,
+}
+
+impl StoredDelegationLedger {
+    /// Decode the canonical JSON bytes of a stored ledger. This is decoding only: it refuses a
+    /// repeated or misfiled grant identifier, and nothing else. Admissibility is not decidable
+    /// here, because a ledger does not hold the policy that would decide it.
+    pub fn decode(stored: &str) -> Result<Self, AuthzError> {
+        let wire: DelegationLedgerWire =
+            serde_json::from_str(stored).map_err(|error| AuthzError::RestoreDecode {
+                artifact: "delegation ledger",
+                reason: error.to_string(),
+            })?;
+        let mut seen: BTreeSet<DelegationId> = BTreeSet::new();
+        let mut grants = Vec::with_capacity(wire.grants.len());
+        for (key, grant) in wire.grants {
+            if key != grant.delegation {
+                return Err(AuthzError::DelegationRestoreRefused {
+                    delegation: grant.delegation.to_string(),
+                    detail: format!("grant is filed under key {key}"),
+                });
+            }
+            if !seen.insert(key.clone()) {
+                return Err(AuthzError::DelegationRestoreRefused {
+                    delegation: key.to_string(),
+                    detail: "grant is declared more than once".to_owned(),
+                });
+            }
+            grants.push(grant);
+        }
+        Ok(Self {
+            grants,
+            revoked: wire.revoked,
+            revocation_epoch: wire.revocation_epoch,
+        })
+    }
 }
 
 impl DelegationLedger {
@@ -206,6 +301,57 @@ impl DelegationLedger {
         };
         self.grants.insert(grant.delegation.clone(), grant.clone());
         Ok(grant)
+    }
+
+    /// Adopt a stored ledger's revocation state, after every grant has already been replayed
+    /// and admitted.
+    ///
+    /// Revocation state is authority-shaped in the negative direction, so it gets the same
+    /// treatment: it is re-checked rather than trusted. Three invariants a live ledger cannot
+    /// violate are enforced here.
+    ///
+    /// - Every revoked identifier names a grant the ledger actually holds. A revocation of
+    ///   nothing is a claim that cannot be audited.
+    /// - Revocation is subtree-closed: [`Self::revoke`] always takes the whole re-delegation
+    ///   subtree, so a stored ledger that revokes a parent while leaving a child live is
+    ///   describing a state this crate never produces — and that state is precisely the escape
+    ///   the subtree rule exists to prevent.
+    /// - A ledger recording revocations at revocation epoch 0 never advanced its epoch, and an
+    ///   epoch that under-reports revocations is what lets a cache keep serving permits that a
+    ///   revocation should have invalidated. (An *over*-stated epoch is not refused: it can only
+    ///   cause recomputation, never a stale permit.)
+    pub(crate) fn restore_revocations(
+        &mut self,
+        revoked: BTreeSet<DelegationId>,
+        revocation_epoch: RevocationEpoch,
+    ) -> Result<(), AuthzError> {
+        let refuse = |detail: String| AuthzError::DelegationRevocationStateRefused { detail };
+        for delegation in &revoked {
+            if !self.grants.contains_key(delegation) {
+                return Err(refuse(format!(
+                    "revoked delegation {delegation} is not in the ledger"
+                )));
+            }
+        }
+        if !revoked.is_empty() && revocation_epoch.value() == 0 {
+            return Err(refuse(
+                "revocations are recorded at revocation epoch 0, which never advanced".to_owned(),
+            ));
+        }
+        for grant in self.grants.values() {
+            if let Some(parent) = &grant.parent
+                && revoked.contains(parent)
+                && !revoked.contains(&grant.delegation)
+            {
+                return Err(refuse(format!(
+                    "delegation {} re-delegates revoked {parent} but is not itself revoked",
+                    grant.delegation
+                )));
+            }
+        }
+        self.revoked = revoked;
+        self.revocation_epoch = revocation_epoch;
+        Ok(())
     }
 
     /// Revoke a grant and its whole re-delegation subtree, and advance the revocation epoch.

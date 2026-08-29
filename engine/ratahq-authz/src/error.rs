@@ -54,6 +54,46 @@ pub enum AuthzError {
     #[error("policy registry placement mismatch for application {application}: {detail}")]
     PolicyRegistryPlacementMismatch { application: String, detail: String },
 
+    /// Stored bytes could not be decoded into the wire form of an authority-carrying artifact.
+    /// Decoding is the *first* half of a restore; the artifact is not admitted until the
+    /// accepting constructor has also re-checked every invariant.
+    #[error("stored {artifact} could not be decoded: {reason}")]
+    RestoreDecode {
+        artifact: &'static str,
+        reason: String,
+    },
+
+    /// A stored context registry filed an actor record under a key that is not the record's own
+    /// actor identifier, repeated a key, or named a context epoch this crate never produces.
+    #[error("context registry restore refused: {detail}")]
+    ContextRegistryRestoreRefused { detail: String },
+
+    /// A stored delegation ledger's grant could not be re-derived as admissible. Restore
+    /// re-runs the *same* admissibility derivation a live grant goes through; a grant that
+    /// would not be admitted today refuses the whole restore rather than being trusted because
+    /// it is written down.
+    #[error("delegation ledger restore refused at {delegation}: {detail}")]
+    DelegationRestoreRefused { delegation: String, detail: String },
+
+    /// A stored delegation ledger's revocation state is incoherent: it revokes a grant it does
+    /// not hold, leaves a re-delegation of a revoked grant unrevoked, or records revocations at
+    /// a revocation epoch that never advanced.
+    #[error("delegation ledger revocation state refused: {detail}")]
+    DelegationRevocationStateRefused { detail: String },
+
+    /// Activation was attempted at or above the policy-version ceiling. A version there is a
+    /// self-inflicted denial of service: the cache treats a saturated axis as never-fresh, so
+    /// every lookup would evict, and activation is forward-only, so no successor could ever be
+    /// activated again. It is refused rather than accepted.
+    #[error(
+        "policy version {proposed} for application {application} is at or above the activation ceiling {ceiling}"
+    )]
+    PolicyVersionAtCeiling {
+        application: String,
+        proposed: u64,
+        ceiling: u64,
+    },
+
     /// A rule named an application other than the set's own. A set is scoped to exactly one
     /// application; a stray rule would be evaluated for traffic it was not written for.
     #[error("rule {rule} names application {found}, but its policy set is scoped to {expected}")]

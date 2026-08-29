@@ -59,6 +59,38 @@ pub enum IdentityError {
         owning_tenant: String,
         attempted_tenant: String,
     },
+    /// A login named a provider adapter that no privileged actor has registered. A caller
+    /// cannot declare its own adapter into existence, so an unregistered provider mints
+    /// nothing rather than falling back to a caller-supplied namespace declaration.
+    #[error("no registered provider adapter for {provider_kind} at issuer {canonical_issuer}")]
+    ProviderAdapterNotRegistered {
+        provider_kind: String,
+        canonical_issuer: String,
+    },
+    /// One (kind, canonical issuer) has exactly one registered adapter. Re-registering it would
+    /// silently retarget every key already minted under the previous declaration; a namespace
+    /// change is an explicit version advance instead.
+    #[error(
+        "a provider adapter for {provider_kind} at issuer {canonical_issuer} is already \
+         registered; advance its namespace version instead of re-registering it"
+    )]
+    ProviderAdapterAlreadyRegistered {
+        provider_kind: String,
+        canonical_issuer: String,
+    },
+    /// A binding transition is legal in the binding table but illegal for the state of the
+    /// membership the binding belongs to. A binding is subordinate to its membership: it can
+    /// never be more alive than the relation it hangs off.
+    #[error(
+        "binding {binding} cannot {transition} while its membership {membership} is \
+         {membership_state}"
+    )]
+    BindingMembershipStateIllegal {
+        binding: String,
+        membership: String,
+        membership_state: &'static str,
+        transition: &'static str,
+    },
     /// A command named a canonical subject with no person record.
     #[error("no person record for subject {subject}")]
     UnknownSubject { subject: String },

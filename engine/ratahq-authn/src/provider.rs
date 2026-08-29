@@ -35,7 +35,7 @@
 //!   fetches, stores, or re-verifies that record. That binding is a hook for a later wave,
 //!   not a completed control.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -344,6 +344,65 @@ impl VerifiedProviderAssertion {
     }
 }
 
+/// The set of provider routes an operator has **currently** registered.
+///
+/// A route fingerprint recorded on an authentication fact at ceremony time says which policy
+/// admitted the assertion *then*. It says nothing about now. Session issuance therefore
+/// consults this registry at the moment of use: a fact whose route has since been withdrawn,
+/// or edited in any field the fingerprint covers — issuer, namespace, application, tenant,
+/// audience, permitted factor classes, the user-verification requirement, the freshness bound
+/// or the accepted skew — no longer issues anything.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ProviderRouteRegistry {
+    routes: BTreeMap<String, ProviderRoute>,
+}
+
+impl ProviderRouteRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register one route under its own content fingerprint. Registering an edited route
+    /// adds a new fingerprint rather than updating an old one, so the previous configuration
+    /// stops being registered unless it is registered again explicitly.
+    pub fn register(&mut self, route: ProviderRoute) -> &mut Self {
+        self.routes.insert(route.fingerprint(), route);
+        self
+    }
+
+    /// Withdraw a route by its fingerprint. A fact admitted under it stops issuing.
+    pub fn withdraw(&mut self, fingerprint: &str) -> bool {
+        self.routes.remove(fingerprint).is_some()
+    }
+
+    /// Whether this exact route configuration is registered right now.
+    pub fn contains_fingerprint(&self, fingerprint: &str) -> bool {
+        self.routes.contains_key(fingerprint)
+    }
+
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    pub fn fingerprints(&self) -> impl Iterator<Item = &str> {
+        self.routes.keys().map(String::as_str)
+    }
+}
+
+impl FromIterator<ProviderRoute> for ProviderRouteRegistry {
+    fn from_iter<I: IntoIterator<Item = ProviderRoute>>(routes: I) -> Self {
+        let mut registry = Self::new();
+        for route in routes {
+            registry.register(route);
+        }
+        registry
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod fixture {
     #![allow(clippy::unwrap_used)]
@@ -378,6 +437,12 @@ pub(crate) mod fixture {
             accepted_clock_skew_seconds: 5,
         })
         .unwrap()
+    }
+
+    /// A registry holding exactly the fixture route, as an operator would have it while the
+    /// route is live.
+    pub(crate) fn registry() -> ProviderRouteRegistry {
+        ProviderRouteRegistry::from_iter([route()])
     }
 
     pub(crate) fn assertion() -> ProviderAssertion {
@@ -582,6 +647,39 @@ mod tests {
         assert_eq!(
             wide_route.accept(&overflowing, UnixSeconds::new(2_000)),
             Err(AssertionRejection::OutsideValidityWindow)
+        );
+    }
+
+    #[test]
+    fn a_route_registry_tracks_the_exact_registered_configuration() {
+        // Regression (finding 3): the registry is what session issuance re-consults at the
+        // moment of use. Editing a route changes its fingerprint, so the configuration a fact
+        // was admitted under stops being registered — it is not silently carried forward.
+        let route = route();
+        let mut registry = ProviderRouteRegistry::from_iter([route.clone()]);
+        assert!(registry.contains_fingerprint(&route.fingerprint()));
+        assert_eq!(registry.len(), 1);
+
+        let mut tightened: ProviderRouteWire = route.clone().into();
+        tightened.max_assertion_age_seconds = 30;
+        let tightened = ProviderRoute::new(tightened).unwrap();
+        assert_ne!(tightened.fingerprint(), route.fingerprint());
+        registry.register(tightened.clone());
+        assert_eq!(
+            registry.len(),
+            2,
+            "an edit is a new registration, not an update"
+        );
+
+        assert!(registry.withdraw(&route.fingerprint()));
+        assert!(!registry.contains_fingerprint(&route.fingerprint()));
+        assert!(registry.contains_fingerprint(&tightened.fingerprint()));
+        assert!(!registry.withdraw(&route.fingerprint()));
+        assert!(!ProviderRouteRegistry::new().contains_fingerprint(&route.fingerprint()));
+        assert!(ProviderRouteRegistry::new().is_empty());
+        assert_eq!(
+            registry.fingerprints().collect::<Vec<_>>(),
+            vec![tightened.fingerprint().as_str()]
         );
     }
 

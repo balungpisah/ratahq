@@ -15,14 +15,25 @@
 //! are or are not the same biological person; that epistemic limit is why these states exist,
 //! and it does not turn the referent into a persona.
 //!
-//! # Portable influence
+//! # Portable influence: the whole chain is gated, not just the token
 //!
-//! [`PortableInfluenceEligibility`] has no public constructor. The only way to obtain one is
-//! [`crate::register::IdentityRegister::influence_eligibility`], which refuses for every
-//! uncertain, non-canonical, uncontrolled, or non-active-epoch person. A trust-side caller
-//! therefore cannot hold an eligibility token it did not obtain from a passing check, and an
-//! uncertain identity cannot multiply portable influence by construction rather than by the
-//! caller remembering to ask.
+//! [`PortableInfluenceEligibility`] has no public constructor and no `Deserialize`. That alone
+//! would prove nothing: the predicate that mints it reads a [`PersonRecord`], so if a caller
+//! could build a `Canonical` + `Controlled` + `Settled` + active record of its own, it could
+//! mint eligibility for any subject it liked. An earlier revision of this crate could, and an
+//! adversarial review refused it for exactly that.
+//!
+//! So the record is gated too. [`PersonRecord`]'s authority-bearing fields are `pub(crate)`,
+//! it has no public constructor, and it does not derive `Deserialize` — store rehydration goes
+//! through the crate-private [`StoredPersonRecord`], which only
+//! [`crate::register::IdentityRegister::restore`] can reach and which is revalidated there.
+//! [`PersonRecord::influence_eligibility`] is itself `pub(crate)`. The single public mint is
+//! [`crate::register::IdentityRegister::influence_eligibility`], which looks the subject up in
+//! the register's own map and refuses for every uncertain, non-canonical, uncontrolled, or
+//! non-active-epoch person, and for an unknown subject.
+//!
+//! A trust-side caller therefore cannot hold an eligibility token it did not obtain from a
+//! passing check against a person the register actually holds.
 
 use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
@@ -157,34 +168,129 @@ impl ParticipationEpochStatus {
     }
 }
 
-/// One serializable current-epoch reservation per subject.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// One current-epoch reservation per subject.
+///
+/// Its fields are `pub(crate)` and it does not derive `Deserialize`: it is a component of the
+/// authority-bearing [`PersonRecord`], and leaving it publicly constructible would let a caller
+/// assemble the `active` epoch half of an eligibility mint.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ParticipationEpochRecord {
-    pub epoch: ParticipationEpochId,
-    pub status: ParticipationEpochStatus,
+    pub(crate) epoch: ParticipationEpochId,
+    pub(crate) status: ParticipationEpochStatus,
     /// Monotonic ordinal of this epoch in the person's history. Re-entry allocates a fresh
     /// epoch; it never reactivates an exited one.
-    pub ordinal: u64,
+    pub(crate) ordinal: u64,
+}
+
+impl ParticipationEpochRecord {
+    pub fn epoch(&self) -> &ParticipationEpochId {
+        &self.epoch
+    }
+
+    pub fn status(&self) -> ParticipationEpochStatus {
+        self.status
+    }
+
+    pub fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
 }
 
 /// The canonical person record owned by the Identity owner.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Every field is `pub(crate)` and there is no public constructor, because this record is the
+/// sole input to the portable-influence mint: a publicly constructible record is a forgeable
+/// eligibility token wearing a different hat. It does not derive `Deserialize` for the same
+/// reason; store rehydration goes through the crate-private [`StoredPersonRecord`], reachable
+/// only from [`crate::register::IdentityRegister::restore`], which revalidates it. `Serialize`
+/// is retained so a store adapter can journal what this crate wrote — a one-way projection,
+/// never a construction path back in.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PersonRecord {
-    pub subject: SubjectId,
-    pub disposition: PersonDisposition,
-    pub control: ControlState,
-    pub resolution: ResolutionState,
-    pub participation: ParticipationEpochRecord,
+    pub(crate) subject: SubjectId,
+    pub(crate) disposition: PersonDisposition,
+    pub(crate) control: ControlState,
+    pub(crate) resolution: ResolutionState,
+    pub(crate) participation: ParticipationEpochRecord,
     /// Monotonic person invalidation epoch. Every accepted material person transition
     /// advances it, so a dependent cache or projection can be fenced against it.
-    pub person_epoch: u64,
+    pub(crate) person_epoch: u64,
     /// Protected lineage: the erroneous-merge repair, if any, that restored this record.
-    pub restored_by_split: Option<ResolutionCaseId>,
+    pub(crate) restored_by_split: Option<ResolutionCaseId>,
+}
+
+/// Crate-private deserialization mirror of [`ParticipationEpochRecord`] for store rehydration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredParticipationEpochRecord {
+    epoch: ParticipationEpochId,
+    status: ParticipationEpochStatus,
+    ordinal: u64,
+}
+
+/// Crate-private deserialization mirror of [`PersonRecord`], used only when a store adapter
+/// rehydrates an [`crate::register::IdentityRegister`] this crate previously wrote. It is
+/// `pub(crate)`, so it is not a caller-facing construction path, and the register's `restore`
+/// revalidates every rehydrated person against the memberships and counters that reference it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredPersonRecord {
+    subject: SubjectId,
+    disposition: PersonDisposition,
+    control: ControlState,
+    resolution: ResolutionState,
+    participation: StoredParticipationEpochRecord,
+    person_epoch: u64,
+    restored_by_split: Option<ResolutionCaseId>,
+}
+
+impl StoredPersonRecord {
+    pub(crate) fn into_record(self) -> PersonRecord {
+        PersonRecord {
+            subject: self.subject,
+            disposition: self.disposition,
+            control: self.control,
+            resolution: self.resolution,
+            participation: ParticipationEpochRecord {
+                epoch: self.participation.epoch,
+                status: self.participation.status,
+                ordinal: self.participation.ordinal,
+            },
+            person_epoch: self.person_epoch,
+            restored_by_split: self.restored_by_split,
+        }
+    }
 }
 
 impl PersonRecord {
+    pub fn subject(&self) -> &SubjectId {
+        &self.subject
+    }
+
+    pub fn disposition(&self) -> &PersonDisposition {
+        &self.disposition
+    }
+
+    pub fn control(&self) -> ControlState {
+        self.control
+    }
+
+    pub fn resolution(&self) -> &ResolutionState {
+        &self.resolution
+    }
+
+    pub fn participation(&self) -> &ParticipationEpochRecord {
+        &self.participation
+    }
+
+    pub fn person_epoch(&self) -> u64 {
+        self.person_epoch
+    }
+
+    pub fn restored_by_split(&self) -> Option<&ResolutionCaseId> {
+        self.restored_by_split.as_ref()
+    }
+
     /// The explicit uncertainty state, if the person is in one. `None` means the record is a
     /// settled canonical root, not that uncertainty was skipped.
     pub fn uncertainty(&self) -> Option<UncertaintyState> {
@@ -206,7 +312,14 @@ impl PersonRecord {
     /// non-canonical disposition, every non-current control state, and every participation
     /// epoch that is not active. There is no partial or reduced eligibility: an uncertain
     /// identity yields a refusal, never a smaller amount of portable influence.
-    pub fn influence_eligibility(&self) -> Result<PortableInfluenceEligibility, IdentityError> {
+    ///
+    /// Crate-private on purpose. Public exposure would make the mint's input a
+    /// caller-controlled value, and the whole point of the gate is that the record must be one
+    /// the register itself holds. The public entry point is
+    /// [`crate::register::IdentityRegister::influence_eligibility`].
+    pub(crate) fn influence_eligibility(
+        &self,
+    ) -> Result<PortableInfluenceEligibility, IdentityError> {
         let refuse = |reason_class: &'static str| {
             Err(IdentityError::InfluenceIneligible {
                 subject: self.subject.to_string(),
@@ -278,6 +391,27 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    /// Whether a concrete type implements `DeserializeOwned`, decided at compile time. The
+    /// inherent associated const exists only when the type implements `DeserializeOwned` and
+    /// shadows the blanket trait default, so a type without `Deserialize` resolves to the
+    /// `false` fallback. It must be a macro expanded at a concrete type: a generic wrapper
+    /// would evaluate the bound in a context where it is unprovable and always answer `false`.
+    macro_rules! implements_deserialize {
+        ($ty:ty) => {{
+            #[allow(dead_code)]
+            trait ViaFallback {
+                const IMPLS: bool = false;
+            }
+            impl<T: ?Sized> ViaFallback for T {}
+            struct Wrapper<T: ?Sized>(::core::marker::PhantomData<T>);
+            #[allow(dead_code)]
+            impl<T: ?Sized + serde::de::DeserializeOwned> Wrapper<T> {
+                const IMPLS: bool = true;
+            }
+            <Wrapper<$ty>>::IMPLS
+        }};
+    }
 
     fn person(disposition: PersonDisposition, resolution: ResolutionState) -> PersonRecord {
         PersonRecord {
@@ -407,9 +541,52 @@ mod tests {
             ResolutionState::Contested { case: case() },
         );
         let encoded = serde_json::to_string(&record).unwrap();
-        let decoded: PersonRecord = serde_json::from_str(&encoded).unwrap();
+        // A person record is journalled one way. It is NOT publicly parseable: rehydration goes
+        // through the crate-private mirror, which only `IdentityRegister::restore` can reach.
+        let decoded = serde_json::from_str::<StoredPersonRecord>(&encoded)
+            .unwrap()
+            .into_record();
         assert_eq!(record, decoded);
         let tampered = encoded.replace("{\"subject\"", "{\"smuggled\":1,\"subject\"");
-        assert!(serde_json::from_str::<PersonRecord>(&tampered).is_err());
+        assert!(serde_json::from_str::<StoredPersonRecord>(&tampered).is_err());
+        // An unknown field inside the nested participation record is refused too, so a snapshot
+        // cannot smuggle state past the mirror at any depth.
+        let nested = encoded.replace("{\"epoch\"", "{\"smuggled\":1,\"epoch\"");
+        assert_ne!(nested, encoded);
+        assert!(serde_json::from_str::<StoredPersonRecord>(&nested).is_err());
+    }
+
+    /// The blocker the second adversarial review named: removing `Deserialize` from the
+    /// eligibility token changed nothing while its INPUT stayed publicly constructible. A
+    /// caller could assemble a canonical, controlled, settled, active `PersonRecord` and call
+    /// the public `influence_eligibility()` mint on it.
+    ///
+    /// Now the whole chain is gated: `PersonRecord` has no public constructor and no
+    /// `Deserialize`, its fields are `pub(crate)`, and the predicate is `pub(crate)` too, so
+    /// the only public mint is the register's, which reads a record the register itself holds.
+    /// Restoring `Deserialize` on `PersonRecord`, making its fields `pub`, or making
+    /// `influence_eligibility` public each makes this test fail.
+    #[test]
+    fn eligibility_is_mintable_only_from_a_register_held_person() {
+        // Compile-time: neither the token nor its sole input may be parsed out of bytes.
+        assert!(!implements_deserialize!(PortableInfluenceEligibility));
+        assert!(
+            !implements_deserialize!(PersonRecord),
+            "a publicly parseable person record IS a forgeable eligibility token"
+        );
+        assert!(!implements_deserialize!(ParticipationEpochRecord));
+
+        // Run-time: the serialized form of a passing record is exactly the shape a forger would
+        // present, and it still cannot be turned back into a record, so it cannot be minted from.
+        let passing = person(PersonDisposition::Canonical, ResolutionState::Settled);
+        assert!(passing.influence_eligibility().is_ok());
+        let encoded = serde_json::to_string(&passing).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&encoded).is_ok());
+
+        // And the token itself, once minted, is a one-way projection: its serialized form does
+        // not parse back into the token.
+        let token = passing.influence_eligibility().unwrap();
+        let serialized = serde_json::to_string(&token).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&serialized).is_ok());
     }
 }

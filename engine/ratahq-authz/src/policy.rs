@@ -5,6 +5,30 @@
 //! set that is read back from a store and no longer matches its own digest is refused rather
 //! than evaluated. Retirement leaves an application with no active policy, and no active
 //! policy denies everything — silence is never a permit.
+//!
+//! # One trusted construction path
+//!
+//! A policy set confers authority: a rule in it is what turns a request into a permit. Under
+//! this crate's governing rule, such a type has exactly one trusted construction path and does
+//! **not** derive public `Deserialize`, because deriving it would make untrusted bytes a second
+//! construction path that skips every check the first one performs.
+//!
+//! So [`PolicySet`], [`ActivatedPolicySet`], [`ApplicationPolicyHistory`] and [`PolicyRegistry`]
+//! are `Serialize`-only. Stored bytes come back through [`PolicyRegistry::restore`], which
+//! decodes into private wire structs and then re-checks every invariant the live constructors
+//! enforce before anything becomes usable:
+//!
+//! - keyed collections decode through [`crate::wire::entries`], so a repeated rule identifier,
+//!   version, or application survives decoding instead of silently collapsing to its last
+//!   occurrence (see that module for why decoding straight into a `BTreeMap` is unsafe here);
+//! - a repeated or misfiled rule identifier refuses the set, exactly as [`PolicySet::new`] does;
+//! - placement is re-verified by [`PolicyRegistry::verify_placement`].
+//!
+//! Content integrity is deliberately *not* a restore-time refusal: it is re-checked on every
+//! evaluation and every delegation grant instead, so a set whose bytes no longer match its
+//! digest produces an auditable per-decision deny naming the version that failed, rather than
+//! an unexplained refusal to start. Such a set can never confer authority, so it never reaches
+//! a live authority position either way.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +41,24 @@ use crate::{
         ResourceClass, ResourceInstance, RuleId,
     },
     error::AuthzError,
+    wire,
 };
+
+/// How much headroom the activation ceiling reserves below `u64::MAX`.
+///
+/// The reserve exists so that a version approaching the ceiling is refused while successors can
+/// still be activated, rather than at the last moment when nothing can follow it.
+pub const POLICY_VERSION_HEADROOM: u64 = 1024;
+
+/// The highest version this crate will activate.
+///
+/// Activating at `u64::MAX` is a self-inflicted denial of service on two axes at once: the
+/// decision cache treats a saturated freshness axis as never-fresh, so every lookup would evict
+/// and re-evaluate forever, and activation is forward-only, so no successor version could ever
+/// be activated again. Neither is recoverable, so the ceiling is refused with a typed error
+/// rather than accepted as an operator's prerogative.
+pub const MAX_ACTIVATABLE_POLICY_VERSION: PolicyVersion =
+    PolicyVersion(u64::MAX - POLICY_VERSION_HEADROOM);
 
 /// What a rule does when it matches.
 ///
@@ -84,8 +125,11 @@ pub struct PolicyRule {
 
 /// A drafted policy set, before activation. Construction validates internal consistency; a
 /// set that cannot be evaluated honestly never becomes activatable.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Deliberately **not** `Deserialize`: see this module's "one trusted construction path". The
+/// only ways to obtain one are [`PolicySet::new`] and, from stored bytes,
+/// [`PolicyRegistry::restore`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PolicySet {
     pub policy_set: PolicySetId,
     pub application: ApplicationId,
@@ -157,14 +201,56 @@ impl PolicySet {
     }
 }
 
+/// The wire form of a [`PolicySet`]. Private to the crate: it exists only so stored bytes have
+/// somewhere to land *before* they are checked, and it can never be handed out as a policy set.
+///
+/// `rules` decodes through [`wire::entries`], so a JSON object repeating a rule identifier
+/// arrives here with both occurrences intact. That is the whole point: decoding into a
+/// `BTreeMap` would keep only the last one, so a prohibition followed by a same-identifier
+/// permit would already have become a permit before any check could run.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PolicySetWire {
+    policy_set: PolicySetId,
+    application: ApplicationId,
+    version: PolicyVersion,
+    #[serde(deserialize_with = "wire::entries")]
+    rules: Vec<(RuleId, PolicyRule)>,
+}
+
+impl PolicySetWire {
+    /// Re-check every invariant [`PolicySet::new`] enforces, plus the key/identifier agreement
+    /// that only a stored set can violate, and only then produce a usable policy set.
+    pub(crate) fn accept(self) -> Result<PolicySet, AuthzError> {
+        let mut seen: BTreeSet<RuleId> = BTreeSet::new();
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for (key, rule) in self.rules {
+            if key != rule.rule {
+                return Err(AuthzError::PolicyRuleKeyMismatch {
+                    key: key.to_string(),
+                    rule: rule.rule.to_string(),
+                });
+            }
+            if !seen.insert(key.clone()) {
+                return Err(AuthzError::DuplicateRuleId {
+                    rule: key.to_string(),
+                });
+            }
+            rules.push(rule);
+        }
+        PolicySet::new(self.policy_set, self.application, self.version, rules)
+    }
+}
+
 /// An activated, immutable policy set together with the digest of its own content.
 ///
-/// The digest exists because this type is `Deserialize`: a set read back from a store, a
-/// queue, or a replica can arrive corrupted or tampered with. [`Self::verify_integrity`] is
-/// re-checked on *every* evaluation, not only at activation, and a mismatch produces a deny —
-/// never a panic, and never a fallback to some other version.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// The digest exists because a set read back from a store, a queue, or a replica can arrive
+/// corrupted or tampered with. [`Self::verify_integrity`] is re-checked on *every* evaluation,
+/// not only at activation, and a mismatch produces a deny — never a panic, and never a fallback
+/// to some other version.
+///
+/// Not `Deserialize`: stored bytes reach this type only through [`PolicyRegistry::restore`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ActivatedPolicySet {
     pub set: PolicySet,
     /// `sha256:<hex>` over the canonical JSON bytes of [`Self::set`].
@@ -204,14 +290,69 @@ impl ActivatedPolicySet {
     }
 }
 
+/// The wire form of an [`ActivatedPolicySet`].
+///
+/// The declared digest is carried through unverified *on purpose*: integrity is re-checked at
+/// every evaluation and every delegation grant, where a mismatch becomes an auditable deny that
+/// names the version it could not evaluate. Refusing here instead would replace that record
+/// with a process that will not start.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActivatedPolicySetWire {
+    set: PolicySetWire,
+    content_digest: String,
+}
+
+impl ActivatedPolicySetWire {
+    fn accept(self) -> Result<ActivatedPolicySet, AuthzError> {
+        Ok(ActivatedPolicySet {
+            set: self.set.accept()?,
+            content_digest: self.content_digest,
+        })
+    }
+}
+
 /// One application's policy history: every version ever activated, which one is active now,
 /// and which have been retired.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Not `Deserialize`: stored bytes reach it only through [`PolicyRegistry::restore`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ApplicationPolicyHistory {
     pub versions: BTreeMap<PolicyVersion, ActivatedPolicySet>,
     pub active: Option<PolicyVersion>,
     pub retired: BTreeSet<PolicyVersion>,
+}
+
+/// The wire form of an [`ApplicationPolicyHistory`]. `versions` preserves repeated keys so a
+/// stored history cannot file two different sets under one version number and have the second
+/// silently win.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplicationPolicyHistoryWire {
+    #[serde(deserialize_with = "wire::entries")]
+    versions: Vec<(PolicyVersion, ActivatedPolicySetWire)>,
+    active: Option<PolicyVersion>,
+    retired: BTreeSet<PolicyVersion>,
+}
+
+impl ApplicationPolicyHistoryWire {
+    fn accept(self, application: &ApplicationId) -> Result<ApplicationPolicyHistory, AuthzError> {
+        let mut versions = BTreeMap::new();
+        for (version, set) in self.versions {
+            if versions.contains_key(&version) {
+                return Err(AuthzError::PolicyRegistryPlacementMismatch {
+                    application: application.to_string(),
+                    detail: format!("version {} is declared more than once", version.value()),
+                });
+            }
+            versions.insert(version, set.accept()?);
+        }
+        Ok(ApplicationPolicyHistory {
+            versions,
+            active: self.active,
+            retired: self.retired,
+        })
+    }
 }
 
 /// The policy administration point.
@@ -219,15 +360,54 @@ pub struct ApplicationPolicyHistory {
 /// It holds activated versions per application. It performs no authorization of its own
 /// callers: who may activate or retire a policy is an administrative-access question that
 /// this wave does not answer (see the crate documentation's limitations).
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Not `Deserialize`. The only construction paths are [`PolicyRegistry::new`] plus
+/// [`PolicyRegistry::activate`], and [`PolicyRegistry::restore`] for stored bytes.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct PolicyRegistry {
     applications: BTreeMap<ApplicationId, ApplicationPolicyHistory>,
+}
+
+/// The wire form of a [`PolicyRegistry`]. `applications` preserves repeated keys so one
+/// application cannot appear twice with the second history silently winning.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyRegistryWire {
+    #[serde(deserialize_with = "wire::entries")]
+    applications: Vec<(ApplicationId, ApplicationPolicyHistoryWire)>,
 }
 
 impl PolicyRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Rebuild a registry from the canonical JSON bytes of a stored one.
+    ///
+    /// This is the *only* way stored bytes become a policy registry, and it is a validating
+    /// constructor, not a decode: it refuses a repeated application, a repeated version, a
+    /// repeated or misfiled rule identifier, an empty or cross-application rule set, and any
+    /// placement the live administration point could not have produced.
+    pub fn restore(stored: &str) -> Result<Self, AuthzError> {
+        let wire: PolicyRegistryWire =
+            serde_json::from_str(stored).map_err(|error| AuthzError::RestoreDecode {
+                artifact: "policy registry",
+                reason: error.to_string(),
+            })?;
+        let mut applications = BTreeMap::new();
+        for (application, history) in wire.applications {
+            if applications.contains_key(&application) {
+                return Err(AuthzError::PolicyRegistryPlacementMismatch {
+                    application: application.to_string(),
+                    detail: "application is declared more than once".to_owned(),
+                });
+            }
+            let history = history.accept(&application)?;
+            applications.insert(application, history);
+        }
+        let registry = Self { applications };
+        registry.verify_placement()?;
+        Ok(registry)
     }
 
     /// Activate a set. The version must exceed every version already activated for that
@@ -238,6 +418,17 @@ impl PolicyRegistry {
     pub fn activate(&mut self, set: PolicySet) -> Result<PolicyVersion, AuthzError> {
         let application = set.application.clone();
         let version = set.version;
+        // Refuse the ceiling before anything is recorded. A version there disables the decision
+        // cache permanently (a saturated axis is never fresh, so every lookup evicts) and, since
+        // activation is forward-only, leaves no version that could ever supersede it. Accepting
+        // it would be accepting an unrecoverable self-inflicted denial of service.
+        if version > MAX_ACTIVATABLE_POLICY_VERSION {
+            return Err(AuthzError::PolicyVersionAtCeiling {
+                application: application.to_string(),
+                proposed: version.value(),
+                ceiling: MAX_ACTIVATABLE_POLICY_VERSION.value(),
+            });
+        }
         let history = self.applications.entry(application.clone()).or_default();
         if history.versions.contains_key(&version) {
             return Err(AuthzError::PolicyVersionAlreadyActivated {
@@ -346,6 +537,15 @@ impl PolicyRegistry {
                         "set declaring version {} is filed under version {}",
                         set.version().value(),
                         key.value()
+                    ));
+                }
+                // The live administration point refuses the ceiling, so a stored registry that
+                // holds a version above it did not come from one.
+                if *key > MAX_ACTIVATABLE_POLICY_VERSION {
+                    return mismatch(format!(
+                        "version {} is at or above the activation ceiling {}",
+                        key.value(),
+                        MAX_ACTIVATABLE_POLICY_VERSION.value()
                     ));
                 }
             }

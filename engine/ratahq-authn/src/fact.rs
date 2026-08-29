@@ -26,7 +26,7 @@
 //! means the authenticator reported verification; it does not mean the human is honest,
 //! unique, or entitled to anything.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,14 +34,15 @@ use crate::{
     assurance::AssuranceCatalog,
     domain::{
         ApplicationId, AssuranceProfileId, CeremonyId, CredentialHandle, FactorClass,
-        ProviderNamespaceId, RecoveryAttemptId, SubjectBinding, SubjectBindingHandle, TenantId,
-        UnixSeconds, digest_of,
+        ProviderNamespaceId, RecoveryAttemptId, SessionEpoch, SubjectBinding, SubjectBindingHandle,
+        TenantId, UnixSeconds, digest_of,
     },
     error::{
         AuthnError, REASON_PROFILE_FACTOR_CLASS_MISMATCH, REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
         REASON_PROFILE_USER_VERIFICATION_MISSING, REASON_SESSION_BINDING_MISMATCH,
     },
     provider::VerifiedProviderAssertion,
+    session::RevocationState,
 };
 
 /// Domain separator for the authentication-fact digest.
@@ -111,7 +112,26 @@ pub enum FactOrigin {
 ///
 /// No public constructor and no `Deserialize`: the only paths in are
 /// [`AuthenticationFact::from_verified_assertion`] and the recovery state machine.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+///
+/// # A fact is single-use evidence, not a standing capability
+///
+/// A fact is the value that mints sessions, so it is governed by the same rule as a session
+/// identifier rather than by a weaker one:
+///
+/// - it is **not `Clone`**, so a holder cannot keep a copy while spending one;
+/// - it records the [`SessionEpoch`] of its application/subject-binding family **in force at
+///   the instant it was minted**, and [`issue`](crate::session::SessionAuthority::issue)
+///   compares that against the live epoch, so a compromise, logout-all, quarantine, or
+///   application suspension displaces the fact itself and not merely the sessions it already
+///   produced;
+/// - it is consumed at issue against a [`FactConsumptionLedger`], so the ceremony (and, for a
+///   recovery-origin fact, the recovery attempt) can mint at most one session ever;
+/// - it carries its authentication instant, and issuance refuses a fact older than the
+///   authority's declared maximum accepted age.
+///
+/// Recording agreement at mint time is not enough for any of these: every one of them is
+/// re-checked against live state at the moment the fact is used.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct AuthenticationFact {
     subject_binding: SubjectBindingHandle,
     application: ApplicationId,
@@ -128,6 +148,10 @@ pub struct AuthenticationFact {
     /// factor-class/namespace/user-verification agreement checked at construction cannot be
     /// laundered into a different catalog that merely reuses the profile name.
     catalog_fingerprint: String,
+    /// The effective session epoch of this fact's application and subject-binding family at
+    /// the instant the fact was minted. Session issuance refuses when the live effective
+    /// epoch has advanced past it, so revoking a family kills the minting evidence too.
+    binding_epoch: SessionEpoch,
 }
 
 impl AuthenticationFact {
@@ -142,11 +166,16 @@ impl AuthenticationFact {
     ///   password-equivalent ceremony can never be recorded under a passkey profile;
     /// - the profile must permit the assertion's provider namespace;
     /// - a profile requiring user verification refuses an assertion carrying only presence.
+    ///
+    /// The live [`RevocationState`] is a required parameter because the fact records the
+    /// epoch of its family at this instant. There is no constructor that omits it, so a fact
+    /// can never be minted without an epoch to be displaced by.
     pub fn from_verified_assertion(
         verified: &VerifiedProviderAssertion,
         binding: &SubjectBinding,
         catalog: &AssuranceCatalog,
         requested_profile: &AssuranceProfileId,
+        revocations: &RevocationState,
     ) -> Result<Self, AuthnError> {
         let assertion = verified.assertion();
         let refuse = |reason_class: &'static str, detail: String| {
@@ -207,6 +236,7 @@ impl AuthenticationFact {
             control_facts.insert(AccountControlFact::UserVerificationObserved);
         }
 
+        let binding_epoch = revocations.effective_epoch(&assertion.application, binding.handle());
         Ok(Self {
             subject_binding: binding.handle().clone(),
             application: assertion.application.clone(),
@@ -222,6 +252,7 @@ impl AuthenticationFact {
                 assertion_digest: assertion.assertion_digest(),
             },
             catalog_fingerprint: catalog.fingerprint(),
+            binding_epoch,
         })
     }
 
@@ -244,6 +275,7 @@ impl AuthenticationFact {
         established_at: UnixSeconds,
         user_verification_established: bool,
         catalog_fingerprint: String,
+        binding_epoch: SessionEpoch,
     ) -> Self {
         let mut control_facts =
             BTreeSet::from([AccountControlFact::BoundedRecoveryControlEstablished {
@@ -264,6 +296,7 @@ impl AuthenticationFact {
             control_facts,
             origin: FactOrigin::BoundedRecovery { recovery_attempt },
             catalog_fingerprint,
+            binding_epoch,
         }
     }
 
@@ -313,9 +346,41 @@ impl AuthenticationFact {
         &self.catalog_fingerprint
     }
 
+    /// The session epoch of this fact's family at the instant the fact was minted.
+    pub fn binding_epoch(&self) -> SessionEpoch {
+        self.binding_epoch
+    }
+
+    /// Whether the ceremony that produced this fact established user verification, as
+    /// distinct from mere presence. Issuance compares this against the requested profile's
+    /// `requires_user_verification`, so a profile's requirement is enforced at the moment a
+    /// session is minted and not only where the fact happened to be built.
+    pub fn establishes_user_verification(&self) -> bool {
+        self.control_facts
+            .contains(&AccountControlFact::UserVerificationObserved)
+    }
+
     /// Whether this fact was established by recovery rather than by an ordinary ceremony.
     pub fn is_recovery_established(&self) -> bool {
         matches!(self.origin, FactOrigin::BoundedRecovery { .. })
+    }
+
+    /// The keys under which this fact is spent in a [`FactConsumptionLedger`].
+    ///
+    /// The digest is the exact-fact key. The ceremony key is broader on purpose: it refuses
+    /// a *second* fact built from the same single-use ceremony even when some other field
+    /// differs, which is what a replay of an admitted assertion would look like. A
+    /// recovery-origin fact additionally spends its recovery attempt, so one attempt cannot
+    /// be made to mint two facts under two ceremony names.
+    fn consumption_keys(&self) -> Vec<String> {
+        let mut keys = vec![
+            format!("digest|{}|{}", self.application, self.digest()),
+            format!("ceremony|{}|{}", self.application, self.ceremony),
+        ];
+        if let FactOrigin::BoundedRecovery { recovery_attempt } = &self.origin {
+            keys.push(format!("recovery|{}|{recovery_attempt}", self.application));
+        }
+        keys
     }
 
     /// The fact's content-derived identity, `sha256:<hex>`. A session claim binds this
@@ -347,6 +412,7 @@ impl AuthenticationFact {
             origin_kind.to_owned(),
             origin_detail,
             self.catalog_fingerprint.clone(),
+            self.binding_epoch.to_string(),
         ];
         for fact in &self.control_facts {
             let (tag, detail) = fact.identity_fields();
@@ -357,6 +423,57 @@ impl AuthenticationFact {
             AUTHENTICATION_FACT_DIGEST_DOMAIN,
             fields.iter().map(String::as_str),
         )
+    }
+}
+
+/// The live record of which authentication facts have already been spent.
+///
+/// A fact is single-use. This is the state that makes that true across calls: session
+/// issuance consults it before minting and records the spend only once every other check has
+/// passed, so a refused issue never burns a fact and an accepted one can never be repeated.
+///
+/// # Limitation — preserved, not solved
+///
+/// Like the session store and the revocation state, this is an in-memory `BTreeMap` with no
+/// pruning and no persistence. A durable, bounded, replicated consumption record — and the
+/// question of how long a spent ceremony must be remembered — belongs to the persistence
+/// wave. Nothing here evidences it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct FactConsumptionLedger {
+    /// Key → the instant the fact was spent.
+    consumed: BTreeMap<String, UnixSeconds>,
+}
+
+impl FactConsumptionLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.consumed.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.consumed.is_empty()
+    }
+
+    /// The instant at which this fact was already spent, if it was.
+    pub(crate) fn spent_at(&self, fact: &AuthenticationFact) -> Option<UnixSeconds> {
+        fact.consumption_keys()
+            .into_iter()
+            .find_map(|key| self.consumed.get(&key).copied())
+    }
+
+    /// Whether this fact has already been spent.
+    pub fn is_spent(&self, fact: &AuthenticationFact) -> bool {
+        self.spent_at(fact).is_some()
+    }
+
+    /// Spend the fact under every key it occupies.
+    pub(crate) fn consume(&mut self, fact: &AuthenticationFact, at: UnixSeconds) {
+        for key in fact.consumption_keys() {
+            self.consumed.insert(key, at);
+        }
     }
 }
 
@@ -381,14 +498,24 @@ pub(crate) mod fixture {
         )
     }
 
+    /// A fact from the fixture ceremony, minted against an empty revocation state.
     pub(crate) fn fact() -> AuthenticationFact {
+        fact_from(&RevocationState::new(), "ceremony.0001")
+    }
+
+    /// A fact from a named ceremony, minted against the supplied live revocation state so a
+    /// test can express "this fact predates that epoch bump" honestly.
+    pub(crate) fn fact_from(revocations: &RevocationState, ceremony: &str) -> AuthenticationFact {
         let route = route();
-        let verified = route.accept(&assertion(), UnixSeconds::new(1_010)).unwrap();
+        let mut assertion = assertion();
+        assertion.ceremony = CeremonyId::new(ceremony).unwrap();
+        let verified = route.accept(&assertion, UnixSeconds::new(1_010)).unwrap();
         AuthenticationFact::from_verified_assertion(
             &verified,
             &binding(),
             &catalog(),
             &profile_id(PROFILE_PASSKEY),
+            revocations,
         )
         .unwrap()
     }
@@ -421,6 +548,7 @@ mod tests {
                 "application",
                 "assurance_profile",
                 "authenticated_at",
+                "binding_epoch",
                 "catalog_fingerprint",
                 "ceremony",
                 "control_facts",
@@ -432,7 +560,8 @@ mod tests {
             ],
             "the fact's field set is closed: no identity truth, uniqueness, authorization, \
              role, score, or provider-attribute field may appear here; catalog_fingerprint \
-             binds the fact to its validating catalog and is not any of those"
+             binds the fact to its validating catalog and binding_epoch binds it to the \
+             revocation state in force when it was minted, and neither is any of those"
         );
 
         // Every declared fact is a bounded observation about a credential or a ceremony.
@@ -469,6 +598,7 @@ mod tests {
                 &binding,
                 &catalog,
                 &profile_id(PROFILE_PROVIDER),
+                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -484,6 +614,7 @@ mod tests {
                 &binding,
                 &catalog,
                 &profile_id("assurance.undeclared.v1"),
+                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -503,6 +634,7 @@ mod tests {
                 &foreign,
                 &catalog,
                 &profile_id(crate::assurance::fixture::PROFILE_PASSKEY),
+                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -529,6 +661,7 @@ mod tests {
                 &binding(),
                 &catalog(),
                 &profile_id(crate::assurance::fixture::PROFILE_PASSKEY),
+                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -557,6 +690,7 @@ mod tests {
                 &binding(),
                 &catalog(),
                 &profile_id(PROFILE_PROVIDER),
+                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -583,6 +717,7 @@ mod tests {
             UnixSeconds::new(2_000),
             false,
             catalog().fingerprint(),
+            SessionEpoch::GENESIS,
         );
         assert!(recovery.is_recovery_established());
         assert_ne!(established.digest(), recovery.digest());
@@ -609,6 +744,7 @@ mod tests {
             UnixSeconds::new(2_000),
             false,
             catalog().fingerprint(),
+            SessionEpoch::GENESIS,
         );
         assert!(
             !without_uv
@@ -629,6 +765,7 @@ mod tests {
             UnixSeconds::new(2_000),
             true,
             catalog().fingerprint(),
+            SessionEpoch::GENESIS,
         );
         assert!(
             with_uv
