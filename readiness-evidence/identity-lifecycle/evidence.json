@@ -28,7 +28,7 @@
 
   "source_identity": {
     "repository": "ratahq",
-    "git_commit": "2cc79c5f1184f1baec990e32f3d897716c2a118e",
+    "git_commit": "c9634407afdb04ee2ffcf2f540233277317f1566",
     "branch": "main",
     "artifacts": [
       "engine/ratahq-identity/src/lib.rs",
@@ -169,7 +169,7 @@
 
   "expiry": "identity policy, person, or membership epoch — and immediately on any change to engine/ratahq-identity",
 
-  "expiry_detail": "This object is bound to commit 2cc79c5f1184f1baec990e32f3d897716c2a118e and to the exact contents of the seven files listed under source_identity.artifacts. It expires the moment any of them changes, because the test counts, the journey-to-test map in the gate, and every claim above are derived from that exact tree. It also expires on any change to the identity card or the tenant/application registry card, since the vocabulary and cardinalities are transcribed from them.",
+  "expiry_detail": "This object is bound to commit c9634407afdb04ee2ffcf2f540233277317f1566 and to the exact contents of the seven files listed under source_identity.artifacts. It expires the moment any of them changes, because the test counts, the journey-to-test map in the gate, and every claim above are derived from that exact tree. It also expires on any change to the identity card or the tenant/application registry card, since the vocabulary and cardinalities are transcribed from them.",
 
   "re_review_triggers": [
     "a signup route is added, removed, or changed (OAuth, direct signup, invitation, governed migration)",
