@@ -41,7 +41,8 @@ CREATE TABLE manifests (
 
 CREATE TABLE artifacts (
     artifact_sha256 TEXT PRIMARY KEY CHECK (artifact_sha256 LIKE 'sha256:%'),
-    manifest_sha256 TEXT NOT NULL CHECK (manifest_sha256 LIKE 'sha256:%'),
+    manifest_sha256 TEXT NOT NULL CHECK (manifest_sha256 LIKE 'sha256:%')
+        REFERENCES manifests (mechanism_sha256),
     content JSONB NOT NULL
 );
 

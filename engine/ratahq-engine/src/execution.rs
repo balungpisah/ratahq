@@ -28,6 +28,11 @@ use crate::{
 /// Schema version of the artifact this boundary accepts.
 pub const EXECUTION_ARTIFACT_SCHEMA_VERSION: &str = "ratahq-execution-artifact/1";
 
+/// The only publication state this boundary accepts. The register keeps every mode other
+/// than the internal experiment closed, so an artifact claiming any other state is refused
+/// even with `production_authorized: false`.
+pub const EXECUTION_PUBLICATION_STATE: &str = "quarantined-internal-experiment";
+
 /// One hop of one terminal trace atom: the complete receipt for how mass moved one step.
 ///
 /// Attribution's receipt rule (gate P4) requires every hop to name a nonempty source,
@@ -122,14 +127,23 @@ impl ExecutionArtifact {
                 reason: "artifact claims production authority".to_owned(),
             });
         }
-        if !self.manifest_sha256.starts_with("sha256:") || self.manifest_sha256.len() != 71 {
+        let digest_hex = self.manifest_sha256.strip_prefix("sha256:");
+        if !digest_hex.is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
             return Err(EngineError::ArtifactRefused {
                 reason: "artifact does not bind a canonical manifest digest".to_owned(),
             });
         }
-        if self.publication_state.trim().is_empty() {
+        if self.publication_state != EXECUTION_PUBLICATION_STATE {
             return Err(EngineError::ArtifactRefused {
-                reason: "artifact publication state is empty".to_owned(),
+                reason: format!(
+                    "artifact publication state {} is not the quarantined internal experiment",
+                    self.publication_state
+                ),
             });
         }
         if self.anchor_vector.is_empty() {
@@ -166,6 +180,17 @@ impl ExecutionArtifact {
             for atom in &node.atoms {
                 self.validate_atom(atom)?;
             }
+            // Conservation is a validity fact of the artifact itself, not a property one
+            // downstream question checks and another skips: every terminal's atoms must
+            // sum exactly to its value before any reader exists.
+            let attributed = Rational::sum(node.atoms.iter().map(|atom| &atom.mass));
+            if attributed != node.value {
+                return Err(EngineError::AttributionUnconserved {
+                    terminal: node.subject.to_string(),
+                    value: node.value.to_string(),
+                    attributed: attributed.to_string(),
+                });
+            }
         }
         let mut sinks = BTreeSet::new();
         for sink in &self.sinks {
@@ -176,6 +201,14 @@ impl ExecutionArtifact {
             }
             for atom in &sink.atoms {
                 self.validate_atom(atom)?;
+            }
+            let attributed = Rational::sum(sink.atoms.iter().map(|atom| &atom.mass));
+            if attributed != sink.value {
+                return Err(EngineError::AttributionUnconserved {
+                    terminal: format!("sink {}", sink.sink),
+                    value: sink.value.to_string(),
+                    attributed: attributed.to_string(),
+                });
             }
         }
         let mut budgets = BTreeSet::new();
@@ -190,6 +223,95 @@ impl ExecutionArtifact {
                         sink.budget_key
                     ),
                 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that this artifact is evidence about exactly the given manifest.
+    ///
+    /// This is the ingestion-time binding: the digests must match, the manifest must verify
+    /// its own digest, every node terminal must name a manifest subject, the anchor vector
+    /// must cover exactly the manifest's designated anchor groups, and every hop must
+    /// travel a manifest edge with that edge's exact influence principal and budget key.
+    /// It cannot prove the executor computed correctly — that is the offline-recomputation
+    /// question — but it makes "attribution read against a different mechanism" a refusal
+    /// instead of a caveat.
+    pub fn verify_binding(
+        &self,
+        manifest: &crate::pipeline::MechanismManifest,
+    ) -> Result<(), EngineError> {
+        self.validate()?;
+        manifest.verify_digest()?;
+        let refuse = |reason: String| Err(EngineError::ArtifactRefused { reason });
+        if self.manifest_sha256 != manifest.mechanism_sha256 {
+            return refuse(format!(
+                "artifact binds manifest {} but was checked against {}",
+                self.manifest_sha256, manifest.mechanism_sha256
+            ));
+        }
+        let subjects: BTreeSet<&SubjectId> = manifest
+            .mechanism
+            .subjects
+            .iter()
+            .map(|control| &control.subject)
+            .collect();
+        let anchor_groups: BTreeSet<&str> = manifest
+            .mechanism
+            .anchors
+            .iter()
+            .map(|anchor| anchor.anchor_group.as_str())
+            .collect();
+        let vector_groups: BTreeSet<&str> = self.anchor_vector.keys().map(String::as_str).collect();
+        if vector_groups != anchor_groups {
+            return refuse(
+                "artifact anchor vector does not cover exactly the manifest's designated anchor groups"
+                    .to_owned(),
+            );
+        }
+        let edges: BTreeSet<(&SubjectId, &SubjectId, &str)> = manifest
+            .mechanism
+            .edges
+            .iter()
+            .map(|edge| (&edge.source, &edge.target, edge.dependency.as_str()))
+            .collect();
+        let edge_identity: std::collections::BTreeMap<_, (&str, &str)> = manifest
+            .mechanism
+            .edges
+            .iter()
+            .map(|edge| {
+                (
+                    (&edge.source, &edge.target, edge.dependency.as_str()),
+                    (edge.influence_principal.as_str(), edge.budget_key.as_str()),
+                )
+            })
+            .collect();
+        for node in &self.nodes {
+            if !subjects.contains(&node.subject) {
+                return refuse(format!(
+                    "artifact terminal {} is not a manifest subject",
+                    node.subject
+                ));
+            }
+            for atom in &node.atoms {
+                for hop in &atom.hops {
+                    let key = (&hop.source, &hop.target, hop.dependency.as_str());
+                    if !edges.contains(&key) {
+                        return refuse(format!(
+                            "hop {}->{} ({}) travels no manifest edge",
+                            hop.source, hop.target, hop.dependency
+                        ));
+                    }
+                    if let Some((influence_principal, budget_key)) = edge_identity.get(&key)
+                        && (hop.influence_principal != *influence_principal
+                            || hop.budget_key != *budget_key)
+                    {
+                        return refuse(format!(
+                            "hop {}->{} carries an identity the manifest edge does not",
+                            hop.source, hop.target
+                        ));
+                    }
+                }
             }
         }
         Ok(())

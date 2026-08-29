@@ -80,13 +80,15 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, kind) = self.status_and_kind();
-        (
-            status,
-            Json(ProblemBody {
-                error: self.to_string(),
-                kind,
-            }),
-        )
-            .into_response()
+        // Backend failures are infrastructure detail (driver text, hosts, relation
+        // names), not the operator's refusal vocabulary: log the detail server-side and
+        // return a generic body. Every other error passes its exact text through.
+        let error = if matches!(self, Self::Store(StoreError::Backend { .. })) {
+            eprintln!("ratahq-api backend failure: {self}");
+            "storage backend unavailable".to_owned()
+        } else {
+            self.to_string()
+        };
+        (status, Json(ProblemBody { error, kind })).into_response()
     }
 }

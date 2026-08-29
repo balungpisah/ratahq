@@ -1,14 +1,30 @@
-//! Thin entry point: process arguments in, [`ratahq_cli::run`] does the work, exit code
-//! out. Everything testable lives in the library so tests never spawn a process.
+//! Thin binary: OS arguments in, [`ratahq_cli::run`] out, exit code through.
+//!
+//! Arguments are taken as `OsString` and converted explicitly: an argument that is not
+//! valid Unicode is a usage refusal (exit 2), never a panic.
 
-use std::{io, process};
+use std::io::{Write, stderr, stdin, stdout};
+use std::process;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
-    let mut output = io::stdout();
-    let mut errors = io::stderr();
-    let code = ratahq_cli::run(&args, &mut input, &mut output, &mut errors);
+    let mut arguments = Vec::new();
+    for argument in std::env::args_os().skip(1) {
+        match argument.into_string() {
+            Ok(argument) => arguments.push(argument),
+            Err(raw) => {
+                let _ = writeln!(
+                    stderr(),
+                    "usage error: argument {raw:?} is not valid Unicode"
+                );
+                process::exit(2);
+            }
+        }
+    }
+    let code = ratahq_cli::run(
+        &arguments,
+        &mut stdin().lock(),
+        &mut stdout().lock(),
+        &mut stderr().lock(),
+    );
     process::exit(code);
 }

@@ -1,22 +1,22 @@
 [package]
 name = "ratahq-engine"
 version = "0.1.0"
-edition = "2024"
-publish = false
+edition.workspace = true
+publish.workspace = true
 description = "First-party (Level A) trust engine implementing the decided algorithm register"
 
 [dependencies]
-ed25519-dalek = "3"
-num-bigint = "0.4"
-num-rational = "0.4"
-num-traits = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-thiserror = "2"
+ed25519-dalek.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-pretty_assertions = "1"
+pretty_assertions.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

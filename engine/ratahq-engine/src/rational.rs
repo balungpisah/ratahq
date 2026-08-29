@@ -27,9 +27,34 @@ impl Rational {
         Self(BigRational::one())
     }
 
+    /// Construct from small integer components. Intended for compile-time-known values;
+    /// panics on a zero denominator. Runtime-derived denominators must use
+    /// [`Rational::checked_new`].
     pub fn new(numerator: i64, denominator: i64) -> Self {
         assert_ne!(denominator, 0, "rational denominator must be nonzero");
         Self(BigRational::new(numerator.into(), denominator.into()))
+    }
+
+    /// Fail-closed construction: a zero denominator is `None`, never a panic.
+    pub fn checked_new(numerator: i64, denominator: i64) -> Option<Self> {
+        (denominator != 0).then(|| Self(BigRational::new(numerator.into(), denominator.into())))
+    }
+
+    /// Fail-closed division: a zero divisor is `None`, never a panic.
+    pub fn checked_div(&self, divisor: &Self) -> Option<Self> {
+        (!divisor.is_zero()).then(|| Self(&self.0 / &divisor.0))
+    }
+
+    /// Whether this value fits the crate's own canonical encoding: at most
+    /// [`MAX_RATIONAL_INTEGER_DIGITS`] decimal digits in the numerator magnitude and in the
+    /// denominator. Serialization is only closed under arithmetic when this holds, so any
+    /// engine-DERIVED value must be checked before it is emitted; a value that fails would
+    /// serialize into a document the crate's own parser refuses.
+    pub fn is_encodable(&self) -> bool {
+        let numerator_digits = self.0.numer().magnitude().to_string().len();
+        let denominator_digits = self.0.denom().magnitude().to_string().len();
+        numerator_digits <= MAX_RATIONAL_INTEGER_DIGITS
+            && denominator_digits <= MAX_RATIONAL_INTEGER_DIGITS
     }
 
     pub fn is_zero(&self) -> bool {

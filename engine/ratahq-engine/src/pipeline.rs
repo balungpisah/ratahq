@@ -171,10 +171,10 @@ pub struct AnchorDesignation {
 
 /// Display-only metadata. It is carried through the pipeline and never digested.
 ///
-/// Nothing in this annex is validated, on purpose. A validation refusal would be a way for
-/// display data to change whether a manifest exists at all, which is exactly the influence
-/// the register says display metadata must not have. It is opaque payload, kept beside the
-/// mechanism rather than inside it.
+/// The annex has a fixed parse shape (unknown fields refuse at decode time, like every
+/// other input), but its CONTENT is not validated: no label length, character or
+/// vocabulary rule exists, so no display value can decide whether a manifest exists. The
+/// annex is opaque payload kept beside the mechanism, never inside it.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisplayAnnex {
@@ -357,6 +357,17 @@ impl ObservationSnapshot {
     pub fn canonical_observations(&self) -> Result<Vec<Observation>, EngineError> {
         let population = self.population()?;
         self.canonicalize(&population)
+    }
+
+    /// Structural validation without a roster: population, anchor designations and
+    /// observation canonicalization, exactly the checks manifest construction performs
+    /// before control derivation. A store uses this so an invalid snapshot is refused at
+    /// ingestion rather than journalled as successful state and refused only later.
+    pub fn validate_structure(&self) -> Result<(), EngineError> {
+        let population = self.population()?;
+        self.canonical_anchors(&population)?;
+        self.canonicalize(&population)?;
+        Ok(())
     }
 
     /// Snapshot → manifest. One snapshot and one operator roster in, one deterministic

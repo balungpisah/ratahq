@@ -164,4 +164,9 @@ pub enum EngineError {
     /// no normalization ratio exists for it. A revoked group is not a rescaled one.
     #[error("anchor group {group} is absent from the {side} artifact's anchor vector")]
     AnchorGroupAbsent { group: String, side: &'static str },
+    /// An engine-derived exact value exceeds the crate's own 64-digit canonical encoding
+    /// bound. Emitting it would produce a document the crate's own parser refuses, so the
+    /// derivation refuses instead of serializing an unreadable result.
+    #[error("derived exact value is not canonically encodable: {context}")]
+    DerivedValueUnencodable { context: String },
 }

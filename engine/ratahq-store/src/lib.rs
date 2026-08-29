@@ -17,9 +17,12 @@
 //!   is in the journal, not in overwritten rows.
 //! - **The journal is append-only with a gapless sequence.** Events are assigned
 //!   consecutive sequence numbers starting at 1; readers page by `after_sequence`.
-//! - **Nothing is validated away.** The store refuses invalid input (an artifact that
-//!   fails its own `validate`, a manifest whose digest does not verify) rather than
-//!   storing it; a stored record is one the engine already accepted.
+//! - **Nothing is validated away.** The store refuses invalid input rather than storing
+//!   it: a snapshot that fails structural validation, a manifest whose digest does not
+//!   verify, an artifact that fails its own `validate`, an artifact whose manifest is not
+//!   already stored or whose binding to it does not verify, and any record containing
+//!   U+0000 (which no backend can represent) all refuse. A stored record is one the
+//!   engine already accepted.
 
 pub mod memory;
 
@@ -99,8 +102,8 @@ pub trait Store: Send + Sync {
         operator: &OperatorPrincipal,
     ) -> impl Future<Output = Result<Option<FirstPartyControlRoster>, StoreError>> + Send;
 
-    /// Store one snapshot immutably, keyed by (consumer, epoch). Identical content is
-    /// idempotent; different content under the same key refuses.
+    /// Store one structurally valid snapshot immutably, keyed by (consumer, epoch).
+    /// Identical content is idempotent; different content under the same key refuses.
     fn put_snapshot(
         &self,
         snapshot: &ObservationSnapshot,
@@ -124,7 +127,9 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = Result<Option<MechanismManifest>, StoreError>> + Send;
 
     /// Store one validated execution artifact immutably under its canonical content
-    /// digest, returning that digest.
+    /// digest, returning that digest. The manifest the artifact binds must already be
+    /// stored, and `ExecutionArtifact::verify_binding` against it must pass: an artifact
+    /// about a mechanism the store has never seen is refused, not archived.
     fn put_artifact(
         &self,
         artifact: &ExecutionArtifact,
@@ -147,8 +152,24 @@ pub trait Store: Send + Sync {
 /// Canonical content digest used for digest-keyed records: `sha256:<hex>` over the
 /// canonical serde bytes.
 pub fn content_sha256<T: Serialize>(value: &T) -> Result<String, StoreError> {
+    Ok(format!(
+        "sha256:{:x}",
+        Sha256::digest(canonical_bytes(value)?)
+    ))
+}
+
+/// Canonical serde bytes with the storability gate every implementation shares: content
+/// containing U+0000 is refused, because PostgreSQL `jsonb` cannot represent it and the
+/// reference must refuse exactly what any adapter must refuse. The refusal is a
+/// `RecordRefused`, never a backend failure.
+pub fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     let bytes = serde_json::to_vec(value).map_err(|error| StoreError::Serialization {
         reason: error.to_string(),
     })?;
-    Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+    if bytes.windows(6).any(|window| window == br"\u0000") {
+        return Err(StoreError::RecordRefused {
+            reason: "record contains U+0000, which no store backend can represent".to_owned(),
+        });
+    }
+    Ok(bytes)
 }

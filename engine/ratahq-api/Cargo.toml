@@ -16,14 +16,14 @@ path = "src/main.rs"
 [dependencies]
 ratahq-engine.workspace = true
 ratahq-store.workspace = true
-axum = "0.8"
+axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "signal"] }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+tower.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"
