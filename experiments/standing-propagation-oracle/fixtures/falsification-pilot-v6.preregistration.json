@@ -4,7 +4,7 @@
   "scope": "synthetic-descriptive-falsification-only",
   "frozen_before_results": true,
   "result_artifact": null,
-  "implementation_baseline_commit": "a6fe9d9500a5a46b3a15580954b47d60e813049d",
+  "implementation_baseline_commit": "5ecf2808450978b48585ba243a54b28df4d13b04",
   "predecessor_review": {
     "reviewed_commit": "5a00ba1d79abee82a1024c66a62a93b589bf1717",
     "evidence_commit": "677e3faa367d2417fc1d849096f7766f8f695fa2",

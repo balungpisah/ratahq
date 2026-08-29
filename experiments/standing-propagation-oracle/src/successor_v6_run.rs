@@ -6,8 +6,13 @@
 //! verified before the seed is touched, and the produced report is byte-identical to the
 //! committed-audit recomputation an offline verifier later performs.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crate::{
     OracleError,
+    replacement_preregistration_v6::{
+        FROZEN_V6_IMPLEMENTATION_BASELINE, ReplacementPreregistrationV6,
+    },
     successor_runner::{ExecutedCellBundle, RunnerBinding, analyze_claimed_campaign},
     successor_v6_audit::PreparedV6AuditPayload,
     successor_v6_custody::{
@@ -72,6 +77,18 @@ pub(crate) fn run_claimed_campaign(
         .map_err(custody_refused)?;
 
     let lineage = approval.lineage();
+    // The signed lineage must bind the exact frozen v6 preregistration and implementation this
+    // owning path was compiled from; an approval for any other preregistration refuses here.
+    let frozen_preregistration = ReplacementPreregistrationV6::from_frozen_fixture()?;
+    frozen_preregistration.validate()?;
+    if lineage.preregistration_fixture_sha256()
+        != ReplacementPreregistrationV6::frozen_fixture_sha256()
+        || lineage.frozen_implementation_commit() != FROZEN_V6_IMPLEMENTATION_BASELINE
+    {
+        return Err(refused(
+            "approved lineage does not bind the frozen v6 preregistration and implementation",
+        ));
+    }
     let implementation =
         ImplementationIdentity::Frozen(lineage.frozen_implementation_commit().to_owned());
     let binding = RunnerBinding::from_frozen_contract(
@@ -139,6 +156,12 @@ pub(crate) fn run_claimed_campaign(
         }
     }
 
+    // Long world generation and execution must not outlive the claim: recheck fresh wall time
+    // and the monotonic deadline before analysis and again before assembly.
+    claim
+        .ensure_live(fresh_unix_seconds()?)
+        .map_err(custody_refused)?;
+
     // Marginalized replicate zero contains both evaluator cohorts, so the frozen permutation is
     // non-no-op. The same exact bundle is also the deterministic repeat coordinate.
     let repeat = heldout
@@ -154,6 +177,9 @@ pub(crate) fn run_claimed_campaign(
         &training, &heldout, &shell, repeat, &binding, &claim, &approval,
     )?;
 
+    claim
+        .ensure_live(fresh_unix_seconds()?)
+        .map_err(custody_refused)?;
     let prepared = PreparedV6AuditPayload::assemble(
         &claim,
         &approval,
@@ -201,6 +227,13 @@ fn treatment_families() -> [TreatmentFamily; 5] {
     ]
 }
 
+fn fresh_unix_seconds() -> Result<u64, OracleError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| refused("system wall clock is before the Unix epoch"))
+}
+
 fn custody_refused(error: crate::successor_v6_custody::CustodyError) -> OracleError {
     OracleError::Refused(format!("v6 custody evidence refused: {error}"))
 }
@@ -234,9 +267,6 @@ mod tests {
     };
 
     const SEED_SECRET: &str = "4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a";
-    const PREREGISTRATION: &str =
-        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
-    const IMPLEMENTATION: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
     const REVIEW_COMMIT: &str = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
     const REVIEW_REPORT: &str = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
 
@@ -259,8 +289,13 @@ mod tests {
 
     fn conformance_campaign() -> Campaign {
         let custodian = ConformanceCustodian::new();
-        let implementation = ImplementationIdentity::Frozen(IMPLEMENTATION.to_owned());
-        let cell_set = canonical_heldout_cell_set_sha256(PREREGISTRATION, &implementation).unwrap();
+        // The lineage must name the exact frozen fixture and implementation baseline; only the
+        // custody keys and the seed are synthetic conformance material.
+        let preregistration = ReplacementPreregistrationV6::frozen_fixture_sha256();
+        let implementation =
+            ImplementationIdentity::Frozen(FROZEN_V6_IMPLEMENTATION_BASELINE.to_owned());
+        let cell_set =
+            canonical_heldout_cell_set_sha256(&preregistration, &implementation).unwrap();
         let seed_commitment = format!("{:x}", Sha256::digest(SEED_SECRET.as_bytes()));
         let seed = TrackedSeedPlan {
             master_seed_commitment_sha256: seed_commitment.clone(),
@@ -268,10 +303,10 @@ mod tests {
         .verify_runtime_secret(SEED_SECRET)
         .unwrap();
         let manifest =
-            claimed_campaign_match_seed_manifest(&seed, PREREGISTRATION, &implementation).unwrap();
+            claimed_campaign_match_seed_manifest(&seed, &preregistration, &implementation).unwrap();
         let lineage = custodian.lineage_with_science(
-            PREREGISTRATION,
-            IMPLEMENTATION,
+            &preregistration,
+            FROZEN_V6_IMPLEMENTATION_BASELINE,
             REVIEW_COMMIT,
             REVIEW_REPORT,
             &cell_set,
@@ -290,7 +325,7 @@ mod tests {
                 &approval,
                 &"a".repeat(64),
                 now.saturating_sub(10),
-                now + 300,
+                now + 580,
             )
             .unwrap();
         Campaign {
@@ -505,6 +540,59 @@ mod tests {
             Ok(_) => panic!("a non-matching seed must refuse"),
         };
         assert!(wrong_seed.contains("commitment mismatch"));
+
+        let foreign_preregistration = {
+            let custodian = ConformanceCustodian::new();
+            let foreign = "a1".repeat(32);
+            let implementation =
+                ImplementationIdentity::Frozen(FROZEN_V6_IMPLEMENTATION_BASELINE.to_owned());
+            let cell_set = canonical_heldout_cell_set_sha256(&foreign, &implementation).unwrap();
+            let seed_commitment = format!("{:x}", Sha256::digest(SEED_SECRET.as_bytes()));
+            let seed = TrackedSeedPlan {
+                master_seed_commitment_sha256: seed_commitment.clone(),
+            }
+            .verify_runtime_secret(SEED_SECRET)
+            .unwrap();
+            let manifest =
+                claimed_campaign_match_seed_manifest(&seed, &foreign, &implementation).unwrap();
+            let lineage = custodian.lineage_with_science(
+                &foreign,
+                FROZEN_V6_IMPLEMENTATION_BASELINE,
+                REVIEW_COMMIT,
+                REVIEW_REPORT,
+                &cell_set,
+                &seed_commitment,
+                &manifest.canonical_sha256().unwrap(),
+                FROZEN_INTERPRETATION_MANIFEST_SHA256,
+            );
+            let policy = custodian.policy(lineage.clone());
+            let approval_receipt = custodian.approval(lineage);
+            let approval = policy.verify_approval(&approval_receipt).unwrap();
+            let genesis = custodian.genesis(approval.campaign_digest_sha256());
+            let now = unix_now();
+            let mut custodian = custodian;
+            let (claim_receipt, claim_checkpoint) = custodian
+                .claim(
+                    &approval,
+                    &"a".repeat(64),
+                    now.saturating_sub(10),
+                    now + 580,
+                )
+                .unwrap();
+            match run_claimed_campaign(
+                &approval_receipt.to_json().unwrap(),
+                &genesis.to_json().unwrap(),
+                &claim_receipt.to_json().unwrap(),
+                &claim_checkpoint.to_json().unwrap(),
+                &policy,
+                SEED_SECRET,
+                now,
+            ) {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("a foreign preregistration lineage must refuse"),
+            }
+        };
+        assert!(foreign_preregistration.contains("frozen v6 preregistration"));
 
         let expired = match run_claimed_campaign(
             &campaign.approval_json,

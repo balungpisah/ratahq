@@ -92,9 +92,11 @@ pub struct PreparedV6AuditPayload(AuditPayload);
 
 impl PreparedV6AuditPayload {
     /// Assemble the one scientific payload of a claimed campaign. This is the frozen owning v6
-    /// construction path: every binding identity comes from the verified claim/approval pair, the
-    /// supplied custody bytes must hash to the receipts that verification consumed, and the
-    /// embedded interpretation manifest is always the exact frozen canonical byte sequence.
+    /// construction path: every binding identity comes from the verified claim/approval pair, and
+    /// the supplied receipt bytes must hash byte-exactly to the receipts that verification
+    /// consumed. Checkpoint blobs are canonical-parsed here and fully re-authenticated against
+    /// policy at finalize; the embedded interpretation manifest is always the exact frozen
+    /// canonical byte sequence.
     #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn assemble(
@@ -114,20 +116,19 @@ impl PreparedV6AuditPayload {
                 "v6 payload assembly requires one matching claim/approval pair".into(),
             ));
         }
-        let approval_receipt =
-            ApprovalReceipt::from_json(signed_approval_receipt_json).map_err(custody_refused)?;
-        let approval_receipt_json = approval_receipt.to_json().map_err(custody_refused)?;
-        if sha256(&approval_receipt_json) != approval.approval_receipt_sha256() {
+        // Hash the exact supplied bytes: a parse-equivalent but byte-different receipt variant
+        // must refuse, so the committed payload digest is a function of the verified bytes.
+        ApprovalReceipt::from_json(signed_approval_receipt_json).map_err(custody_refused)?;
+        if sha256(signed_approval_receipt_json) != approval.approval_receipt_sha256() {
             return Err(OracleError::Refused(
-                "supplied approval receipt is not the verified approval receipt".into(),
+                "supplied approval receipt bytes are not the verified approval receipt".into(),
             ));
         }
         CheckpointEvidence::from_json(genesis_checkpoint_json).map_err(custody_refused)?;
-        let claim_receipt =
-            CustodyReceipt::from_json(signed_claim_receipt_json).map_err(custody_refused)?;
-        if claim_receipt.digest_sha256().map_err(custody_refused)? != claim.claim_receipt_sha256() {
+        CustodyReceipt::from_json(signed_claim_receipt_json).map_err(custody_refused)?;
+        if sha256(signed_claim_receipt_json) != claim.claim_receipt_sha256() {
             return Err(OracleError::Refused(
-                "supplied claim receipt is not the verified claim receipt".into(),
+                "supplied claim receipt bytes are not the verified claim receipt".into(),
             ));
         }
         CheckpointEvidence::from_json(claim_checkpoint_json).map_err(custody_refused)?;
