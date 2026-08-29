@@ -1,0 +1,484 @@
+//! Exact attribution over an executed artifact (gates P4-P5).
+//!
+//! Attribution is **pure bookkeeping over recorded facts**. The executor already wrote,
+//! for every terminal, the trace atoms that compose its value, and every atom names the
+//! anchor group it originated from together with its complete hop-receipt chain. This
+//! module does exactly one thing with those facts: group each terminal's atoms by
+//! `anchor_group` and sum them exactly, in arbitrary-precision rationals.
+//!
+//! What this module deliberately does NOT do:
+//!
+//! - it never infers a contribution, and never subtracts one run from another. An insider
+//!   anchor's injection is read DIRECTLY from the artifact it was measured in
+//!   ([`AttributionSet::contribution_of`]), which is the P5 reading "the attributed
+//!   contribution equals the measured captured gain";
+//! - it never estimates, rounds, or absorbs a remainder. Conservation is exact and
+//!   fail-closed: if a terminal's per-group contributions do not sum to exactly that
+//!   terminal's own recorded `value`, the whole attribution refuses with
+//!   [`EngineError::AttributionUnconserved`]. There is no partial [`AttributionSet`];
+//! - it never validates the artifact's semantics itself. [`ExecutionArtifact::validate`] is
+//!   called first, so an artifact that claims production authority, binds no manifest
+//!   digest, or names an undesignated anchor group produces nothing at all. Every
+//!   contribution therefore names a designated anchor group only, and every hop receipt in
+//!   the exposed atoms is complete, because an artifact carrying an incomplete receipt does
+//!   not exist to this crate.
+//!
+//! Sinks are attributed exactly like nodes. Sinks absorb mass that reached no node, so a
+//! revocation-residue check (gate P6) that scanned nodes only would miss residue parked in
+//! a sink; both are therefore present in the same shape.
+//!
+//! Output is deterministic: terminals are keyed by `BTreeMap`, contributions by anchor
+//! group, and the atoms inside one contribution keep the artifact's own order, so the
+//! structure and its serde encoding are stable for a fixed artifact.
+//!
+//! Honest limit: attribution says which anchor group bought which part of a value, as the
+//! executor recorded it. It says nothing about whether that recording is truthful, whether
+//! an anchor deserved its designation, or whether an insider's injection was legitimate —
+//! those remain operator questions the register records rather than solves.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    domain::SubjectId,
+    error::EngineError,
+    execution::{ExecutionArtifact, TraceAtom},
+    rational::Rational,
+};
+
+/// One anchor group's exact contribution to one terminal, with the complete receipt
+/// evidence it rests on: the very atoms that were summed, each carrying its full hop chain.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnchorContribution {
+    /// The exact sum of `atoms`. Never rounded, never estimated.
+    pub total: Rational,
+    /// The atoms summed, in the artifact's own order. Each names its hop receipts.
+    pub atoms: Vec<TraceAtom>,
+}
+
+/// One terminal's decomposition: its recorded value and the per-anchor-group contributions
+/// that sum to exactly that value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalAttribution {
+    /// The terminal's own recorded value, copied from the artifact, not recomputed.
+    pub value: Rational,
+    /// Contributions keyed by anchor group. Empty when the terminal carries no atoms,
+    /// which a zero-valued terminal legitimately does.
+    pub contributions: BTreeMap<String, AnchorContribution>,
+}
+
+impl TerminalAttribution {
+    /// The exact contribution of one anchor group, or zero when the group contributed
+    /// nothing to this terminal. Zero and absent are the same fact here.
+    pub fn contribution(&self, anchor_group: &str) -> Rational {
+        self.contributions
+            .get(anchor_group)
+            .map_or_else(Rational::zero, |contribution| contribution.total.clone())
+    }
+}
+
+/// The complete attribution of one executed artifact: every node terminal and every sink
+/// terminal, decomposed by anchor group, bound to the manifest digest it was executed from.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributionSet {
+    /// The `sha256:<hex>` digest of the exact mechanism manifest this attribution describes.
+    /// Carried so an attribution can never be read against a different mechanism.
+    pub manifest_sha256: String,
+    pub subjects: BTreeMap<SubjectId, TerminalAttribution>,
+    pub sinks: BTreeMap<String, TerminalAttribution>,
+}
+
+impl AttributionSet {
+    /// The exact contribution one anchor group made to one subject, read directly from the
+    /// artifact's own atom mass. Zero when the subject is absent or the group contributed
+    /// nothing: attribution reports no influence rather than refusing, because "this anchor
+    /// bought none of this score" is itself an answer the artifact supports.
+    pub fn contribution_of(&self, subject: &SubjectId, anchor_group: &str) -> Rational {
+        self.subjects
+            .get(subject)
+            .map_or_else(Rational::zero, |attribution| {
+                attribution.contribution(anchor_group)
+            })
+    }
+
+    /// The same reading for a sink terminal.
+    pub fn sink_contribution_of(&self, sink: &str, anchor_group: &str) -> Rational {
+        self.sinks
+            .get(sink)
+            .map_or_else(Rational::zero, |attribution| {
+                attribution.contribution(anchor_group)
+            })
+    }
+
+    /// True when no node atom, sink atom or contribution anywhere names this anchor group.
+    /// This is the residue question gate P6 asks after a revocation, asked of both nodes
+    /// and sinks because mass that reached no node is parked in a sink.
+    pub fn names_anchor_group(&self, anchor_group: &str) -> bool {
+        self.subjects
+            .values()
+            .chain(self.sinks.values())
+            .any(|attribution| attribution.contributions.contains_key(anchor_group))
+    }
+}
+
+/// Attribute one executed artifact exactly.
+///
+/// The artifact is validated first, fail-closed: an artifact that fails
+/// [`ExecutionArtifact::validate`] produces no attribution at all. Then every node and sink
+/// terminal is decomposed by summing its own trace atoms per anchor group, and each
+/// decomposition must conserve exactly against the terminal's recorded value.
+pub fn attribute(artifact: &ExecutionArtifact) -> Result<AttributionSet, EngineError> {
+    artifact.validate()?;
+
+    let mut subjects = BTreeMap::new();
+    for node in &artifact.nodes {
+        let attribution = decompose(&node.value, &node.atoms, &node.subject.to_string())?;
+        subjects.insert(node.subject.clone(), attribution);
+    }
+
+    let mut sinks = BTreeMap::new();
+    for sink in &artifact.sinks {
+        let attribution = decompose(&sink.value, &sink.atoms, &format!("sink {}", sink.sink))?;
+        sinks.insert(sink.sink.clone(), attribution);
+    }
+
+    Ok(AttributionSet {
+        manifest_sha256: artifact.manifest_sha256.clone(),
+        subjects,
+        sinks,
+    })
+}
+
+/// Group atoms by anchor group, sum exactly, and refuse any unattributed remainder.
+fn decompose(
+    value: &Rational,
+    atoms: &[TraceAtom],
+    terminal: &str,
+) -> Result<TerminalAttribution, EngineError> {
+    let mut contributions: BTreeMap<String, AnchorContribution> = BTreeMap::new();
+    for atom in atoms {
+        let contribution = contributions
+            .entry(atom.anchor_group.clone())
+            .or_insert_with(|| AnchorContribution {
+                total: Rational::zero(),
+                atoms: Vec::new(),
+            });
+        contribution.total = &contribution.total + &atom.mass;
+        contribution.atoms.push(atom.clone());
+    }
+
+    let attributed = Rational::sum(contributions.values().map(|entry| &entry.total));
+    if &attributed != value {
+        return Err(EngineError::AttributionUnconserved {
+            terminal: terminal.to_owned(),
+            value: value.to_string(),
+            attributed: attributed.to_string(),
+        });
+    }
+
+    Ok(TerminalAttribution {
+        value: value.clone(),
+        contributions,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::{
+        domain::ControlDisposition,
+        execution::{
+            EXECUTION_ARTIFACT_SCHEMA_VERSION, NodeTerminal, SinkTerminal, SourceHopReceipt,
+        },
+        pipeline::DependencyId,
+    };
+
+    const ANCHOR_00: &str = "anchor-group:person-00";
+    const ANCHOR_01: &str = "anchor-group:person-01";
+
+    fn subject(value: &str) -> SubjectId {
+        SubjectId::new(value).unwrap()
+    }
+
+    fn hop(source: &str, target: &str, dependency: &str) -> SourceHopReceipt {
+        SourceHopReceipt {
+            source: subject(source),
+            target: subject(target),
+            influence_principal: format!("principal:{source}"),
+            control_disposition: ControlDisposition::KnownIndependent,
+            budget_key: format!("principal:{source}"),
+            source_participation_epoch: format!("participation.{source}"),
+            source_person_provenance_epoch: format!("provenance.{source}"),
+            dependency: DependencyId::new(dependency).unwrap(),
+        }
+    }
+
+    fn atom(mass: Rational, anchor_group: &str, hops: Vec<SourceHopReceipt>) -> TraceAtom {
+        TraceAtom {
+            mass,
+            anchor_group: anchor_group.to_owned(),
+            hops,
+        }
+    }
+
+    /// A two-anchor artifact reproducing the ledger's measured shape: person-02's value is
+    /// `3/112 + 1/32 = 13/224` across the two designated anchor groups, with one multi-hop
+    /// atom; person-07 is a zero-valued node with no atoms; one sink absorbs mass.
+    fn ledger_shaped_artifact() -> ExecutionArtifact {
+        ExecutionArtifact {
+            schema_version: EXECUTION_ARTIFACT_SCHEMA_VERSION.to_owned(),
+            manifest_sha256: format!("sha256:{}", "a".repeat(64)),
+            publication_state: "quarantined-internal-experiment".to_owned(),
+            production_authorized: false,
+            anchor_vector: [
+                (ANCHOR_00.to_owned(), Rational::new(1, 2)),
+                (ANCHOR_01.to_owned(), Rational::new(1, 2)),
+            ]
+            .into(),
+            nodes: vec![
+                NodeTerminal {
+                    subject: subject("person-02"),
+                    value: Rational::new(13, 224),
+                    atoms: vec![
+                        atom(
+                            Rational::new(1, 56),
+                            ANCHOR_00,
+                            vec![hop("person-00", "person-02", "review.00.02")],
+                        ),
+                        atom(
+                            Rational::new(1, 112),
+                            ANCHOR_00,
+                            vec![
+                                hop("person-00", "person-05", "review.00.05"),
+                                hop("person-05", "person-02", "review.05.02"),
+                            ],
+                        ),
+                        atom(
+                            Rational::new(1, 32),
+                            ANCHOR_01,
+                            vec![hop("person-01", "person-02", "review.01.02")],
+                        ),
+                    ],
+                },
+                NodeTerminal {
+                    subject: subject("person-07"),
+                    value: Rational::zero(),
+                    atoms: Vec::new(),
+                },
+            ],
+            sinks: vec![SinkTerminal {
+                sink: "sink:dangling".to_owned(),
+                value: Rational::new(1, 16),
+                atoms: vec![atom(
+                    Rational::new(1, 16),
+                    ANCHOR_01,
+                    vec![hop("person-01", "person-09", "review.01.09")],
+                )],
+            }],
+            principal_budget_sinks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn multi_atom_multi_group_nodes_conserve_exactly() {
+        let attribution = attribute(&ledger_shaped_artifact()).unwrap();
+
+        let person_02 = attribution.subjects.get(&subject("person-02")).unwrap();
+        assert_eq!(person_02.value, Rational::new(13, 224));
+        // 1/56 + 1/112 = 3/112, and 3/112 + 1/32 = 13/224.
+        assert_eq!(person_02.contribution(ANCHOR_00), Rational::new(3, 112));
+        assert_eq!(person_02.contribution(ANCHOR_01), Rational::new(1, 32));
+        assert_eq!(
+            Rational::sum(person_02.contributions.values().map(|entry| &entry.total)),
+            person_02.value
+        );
+
+        // Receipt completeness: the summed atoms are exposed with their whole hop chains,
+        // including the two-hop atom, so a contribution is a readable receipt chain.
+        let group_00 = person_02.contributions.get(ANCHOR_00).unwrap();
+        assert_eq!(group_00.atoms.len(), 2);
+        assert_eq!(
+            group_00
+                .atoms
+                .iter()
+                .map(|atom| atom.hops.len())
+                .sum::<usize>(),
+            3
+        );
+        for atom in &group_00.atoms {
+            for hop in &atom.hops {
+                assert!(!hop.influence_principal.is_empty());
+                assert!(!hop.budget_key.is_empty());
+                assert!(!hop.source_participation_epoch.is_empty());
+                assert!(!hop.source_person_provenance_epoch.is_empty());
+                assert!(!matches!(
+                    hop.control_disposition,
+                    ControlDisposition::UnknownOrUnavailable { .. }
+                ));
+            }
+        }
+
+        // Sinks are attributed in the same shape, so residue is checkable there too.
+        assert_eq!(
+            attribution.sink_contribution_of("sink:dangling", ANCHOR_01),
+            Rational::new(1, 16)
+        );
+        assert!(attribution.names_anchor_group(ANCHOR_01));
+        assert!(!attribution.names_anchor_group("anchor-group:person-02"));
+        assert_eq!(
+            attribution.manifest_sha256,
+            format!("sha256:{}", "a".repeat(64))
+        );
+    }
+
+    #[test]
+    fn a_zero_valued_node_has_an_empty_attribution() {
+        let attribution = attribute(&ledger_shaped_artifact()).unwrap();
+        let person_07 = attribution.subjects.get(&subject("person-07")).unwrap();
+        assert!(person_07.value.is_zero());
+        assert!(person_07.contributions.is_empty());
+        assert!(
+            attribution
+                .contribution_of(&subject("person-07"), ANCHOR_00)
+                .is_zero()
+        );
+        // An absent subject reads as no influence, not as a panic or a default.
+        assert!(
+            attribution
+                .contribution_of(&subject("person-99"), ANCHOR_00)
+                .is_zero()
+        );
+    }
+
+    #[test]
+    fn an_unattributed_remainder_refuses_the_whole_attribution() {
+        let mut short = ledger_shaped_artifact();
+        // Drop the multi-hop atom: the node's value no longer equals its atom mass.
+        short.nodes[0].atoms.remove(1);
+        let error = attribute(&short).unwrap_err();
+        assert!(
+            matches!(&error, EngineError::AttributionUnconserved { terminal, .. } if terminal == "person-02"),
+            "unexpected error {error}"
+        );
+
+        let mut sink_excess = ledger_shaped_artifact();
+        sink_excess.sinks[0].value = Rational::new(1, 8);
+        assert!(matches!(
+            attribute(&sink_excess).unwrap_err(),
+            EngineError::AttributionUnconserved { .. }
+        ));
+    }
+
+    #[test]
+    fn insider_injection_is_read_directly_from_the_artifact() {
+        // Baseline: two anchors, nothing attributes to the insider group.
+        let baseline = attribute(&ledger_shaped_artifact()).unwrap();
+        assert!(
+            baseline
+                .contribution_of(&subject("person-06"), "anchor-group:person-02")
+                .is_zero()
+        );
+
+        // Insider arm: person-02 is designated a third anchor and injects into person-06.
+        let mut insider = ledger_shaped_artifact();
+        insider.anchor_vector = [
+            (ANCHOR_00.to_owned(), Rational::new(1, 3)),
+            (ANCHOR_01.to_owned(), Rational::new(1, 3)),
+            ("anchor-group:person-02".to_owned(), Rational::new(1, 3)),
+        ]
+        .into();
+        insider.nodes.push(NodeTerminal {
+            subject: subject("person-06"),
+            value: Rational::new(1, 24),
+            atoms: vec![atom(
+                Rational::new(1, 24),
+                "anchor-group:person-02",
+                vec![hop("person-02", "person-06", "review.02.06")],
+            )],
+        });
+        let insider = attribute(&insider).unwrap();
+
+        // The injected mass is the artifact's own atom mass, read directly. Nothing is
+        // inferred by subtracting the baseline arm from the insider arm.
+        assert_eq!(
+            insider.contribution_of(&subject("person-06"), "anchor-group:person-02"),
+            Rational::new(1, 24)
+        );
+        let atoms = &insider
+            .subjects
+            .get(&subject("person-06"))
+            .unwrap()
+            .contributions
+            .get("anchor-group:person-02")
+            .unwrap()
+            .atoms;
+        assert_eq!(
+            Rational::sum(atoms.iter().map(|atom| &atom.mass)),
+            atoms[0].mass
+        );
+        assert_eq!(
+            insider.contribution_of(&subject("person-06"), "anchor-group:person-02"),
+            atoms[0].mass
+        );
+    }
+
+    #[test]
+    fn output_is_deterministic_and_round_trips_through_serde() {
+        let artifact = ledger_shaped_artifact();
+        let first = attribute(&artifact).unwrap();
+
+        // Reordering the artifact's node and atom lists cannot move the attribution's
+        // canonical keys or its per-group sums.
+        let mut reordered = artifact.clone();
+        reordered.nodes.reverse();
+        reordered.nodes[1].atoms.reverse();
+        let second = attribute(&reordered).unwrap();
+        assert_eq!(
+            first.subjects.keys().collect::<Vec<_>>(),
+            second.subjects.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            first.contribution_of(&subject("person-02"), ANCHOR_00),
+            second.contribution_of(&subject("person-02"), ANCHOR_00)
+        );
+
+        let encoded = serde_json::to_string(&first).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::to_string(&attribute(&artifact).unwrap()).unwrap()
+        );
+        let decoded: AttributionSet = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, first);
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), encoded);
+    }
+
+    #[test]
+    fn artifact_validation_failure_refuses_before_any_bookkeeping() {
+        let mut authorized = ledger_shaped_artifact();
+        authorized.production_authorized = true;
+        assert!(matches!(
+            attribute(&authorized).unwrap_err(),
+            EngineError::ArtifactRefused { .. }
+        ));
+
+        let mut undesignated = ledger_shaped_artifact();
+        undesignated.nodes[0].atoms[0].anchor_group = "anchor-group:ghost".to_owned();
+        assert!(matches!(
+            attribute(&undesignated).unwrap_err(),
+            EngineError::ArtifactRefused { .. }
+        ));
+
+        let mut incomplete_receipt = ledger_shaped_artifact();
+        incomplete_receipt.nodes[0].atoms[0].hops[0].source_person_provenance_epoch = String::new();
+        assert!(matches!(
+            attribute(&incomplete_receipt).unwrap_err(),
+            EngineError::ArtifactRefused { .. }
+        ));
+    }
+}
