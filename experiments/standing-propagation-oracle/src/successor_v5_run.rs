@@ -1,7 +1,7 @@
 //! Single owning transaction for one synthetic, descriptive v5 held-out run.
 //!
 //! The public frozen-preregistration wrapper is the only intended constructor of
-//! [`FrozenRunPolicy`]. This module deliberately consumes authority before opening the seed and
+//! `FrozenRunPolicy`. This module deliberately consumes authority before opening the seed and
 //! burns that authority on every later failure.
 
 use std::{

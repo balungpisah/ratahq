@@ -292,7 +292,10 @@ impl TrackedSeedPlan {
     }
 
     /// Verify the externally supplied 64-hex secret. Errors never include it.
-    pub fn verify_runtime_secret(&self, supplied: &str) -> Result<VerifiedRuntimeSeed, String> {
+    pub(crate) fn verify_runtime_secret(
+        &self,
+        supplied: &str,
+    ) -> Result<VerifiedRuntimeSeed, String> {
         self.validate()?;
         if !is_lower_hex(supplied, 64) {
             return Err("runtime seed must be exactly 64 lowercase hex characters".into());
@@ -833,7 +836,7 @@ fn canonical_heldout_cell_set_sha256_for_schema(
 /// Held-out constructor reachable only through a previously authenticated and durably consumed
 /// run capability. The permit is checked again before deriving any match seed.
 #[allow(dead_code)]
-pub fn generate_authorized_heldout_world(
+pub(crate) fn generate_authorized_heldout_world(
     pair: MatchIdentity,
     family: TreatmentFamily,
     seed: &VerifiedRuntimeSeed,

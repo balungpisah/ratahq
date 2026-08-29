@@ -9,10 +9,15 @@ use sha2::{Digest, Sha256};
 #[path = "../src/successor_runner.rs"]
 mod successor_runner;
 
+// Compile the world module in this test crate as well so the capability-only held-out seam can
+// remain crate-private. Production runner types continue to use the library's world module.
+#[allow(dead_code)]
+#[path = "../src/successor_world.rs"]
+mod successor_world_containment;
+
 use ratahq_standing_propagation_oracle::successor_world::{
     CanonicalMechanismView, CellIdentity, ControlIdentity, EvaluatorControlShell, EvaluatorRow,
     ImplementationIdentity, MatchIdentity, SplitIdentity, TreatmentFamily, canonical_match_id,
-    generate_nonheldout_world,
 };
 use successor_runner::*;
 
@@ -43,11 +48,16 @@ fn cell(
         match_id: canonical_match_id(split, replicate_index).unwrap(),
     };
     let identity = CellIdentity::ordinary(pair.clone(), family.clone());
-    let plan = successor_world::TrackedSeedPlan {
+    let local_pair = serde_json::from_value(serde_json::to_value(&pair).unwrap()).unwrap();
+    let local_family = serde_json::from_value(serde_json::to_value(&family).unwrap()).unwrap();
+    let plan = successor_world_containment::TrackedSeedPlan {
         master_seed_commitment_sha256: format!("{:x}", Sha256::digest(SEED.as_bytes())),
     };
     let seed = plan.verify_runtime_secret(SEED).unwrap();
-    let world = generate_nonheldout_world(pair, family, &seed).unwrap();
+    let local_world =
+        successor_world_containment::generate_nonheldout_world(local_pair, local_family, &seed)
+            .unwrap();
+    let world = serde_json::from_value(serde_json::to_value(local_world).unwrap()).unwrap();
     let view = CanonicalMechanismView::from_validated_world(&identity, &world).unwrap();
     (world, view)
 }
@@ -146,7 +156,7 @@ fn expected_evaluator_statistic(
 
 #[test]
 fn authorized_heldout_path_is_capability_typed_without_executing_a_coordinate() {
-    let _world_seam = successor_world::generate_authorized_heldout_world;
+    let _world_seam = successor_world_containment::generate_authorized_heldout_world;
     let _bundle_seam = ExecutedCellBundle::from_authorized_heldout_world;
     let _calibration_seam = successor_analysis::apply_authorized_heldout_calibration;
     let _report_seam = analyze_authorized_heldout;

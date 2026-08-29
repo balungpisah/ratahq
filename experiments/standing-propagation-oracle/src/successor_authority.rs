@@ -367,7 +367,7 @@ pub enum AuthorityError {
     ConsumptionFailed,
 }
 
-pub fn verify_and_consume(
+pub(crate) fn verify_and_consume(
     authorization: &SignedAuthorization,
     trusted: &TrustedAuthorityConfig,
 ) -> Result<ConsumedHeldOutPermit, AuthorityError> {

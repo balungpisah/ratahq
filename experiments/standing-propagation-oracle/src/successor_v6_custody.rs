@@ -88,8 +88,9 @@ struct CampaignLineageWire {
 }
 
 impl CampaignLineage {
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         preregistration_fixture_sha256: &str,
         frozen_implementation_commit: &str,
         review_target_commit: &str,
@@ -296,7 +297,8 @@ pub struct TrustedCustodyPolicy {
 }
 
 impl TrustedCustodyPolicy {
-    pub fn new(
+    #[allow(dead_code)]
+    pub(crate) fn new(
         approver_key_hex: &str,
         custodian_key_hex: &str,
         witness_key_hexes: &[String],
@@ -700,7 +702,7 @@ pub struct CheckpointTracker {
 }
 
 impl CheckpointTracker {
-    pub fn bootstrap(
+    pub(crate) fn bootstrap(
         evidence: &CheckpointEvidence,
         campaign_digest_sha256: &str,
         policy: &TrustedCustodyPolicy,
@@ -825,7 +827,8 @@ impl VerifiedAuditAuthority {
     }
 }
 
-pub fn verify_claim(
+#[allow(dead_code)]
+pub(crate) fn verify_claim(
     approval: &VerifiedApproval,
     receipt: &CustodyReceipt,
     checkpoint: &CheckpointEvidence,
@@ -1173,6 +1176,7 @@ fn canonical_round_trip(input: &[u8], canonical: &[u8]) -> Result<(), CustodyErr
         .ok_or(CustodyError::Malformed)
 }
 
+#[allow(dead_code)]
 fn parse_key(value: &str) -> Result<VerifyingKey, CustodyError> {
     let bytes = decode_array::<32>(value).ok_or(CustodyError::InvalidPolicy)?;
     VerifyingKey::from_bytes(&bytes).map_err(|_| CustodyError::InvalidPolicy)
@@ -1198,6 +1202,7 @@ fn signature_message(domain: &str, payload: &[u8]) -> Vec<u8> {
     message
 }
 
+#[allow(dead_code)]
 fn witness_policy_digest(keys: &[VerifyingKey], quorum: usize) -> String {
     let mut key_ids = keys
         .iter()
