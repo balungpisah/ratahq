@@ -10,7 +10,7 @@ tags:
 status: draft
 normative_stability: proposed
 mechanism_maturity: candidate
-evidence_level: direct
+evidence_level: reasoned
 ---
 
 # Standing successor v6 review 5a00ba1 reconciliation

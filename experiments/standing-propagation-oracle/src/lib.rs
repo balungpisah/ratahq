@@ -11,6 +11,7 @@ pub mod rational;
 pub mod replacement_preregistration;
 pub mod replacement_preregistration_v4;
 pub mod replacement_preregistration_v5;
+pub mod replacement_preregistration_v6;
 pub mod simulator;
 pub mod successor_analysis;
 pub mod successor_authority;
@@ -22,6 +23,7 @@ pub mod successor_v6_custody;
 pub mod successor_v6_execution;
 pub mod successor_v6_interpretation;
 pub mod successor_v6_publication;
+pub mod successor_v6_run;
 pub mod successor_v6_trust_anchor;
 pub mod successor_world;
 

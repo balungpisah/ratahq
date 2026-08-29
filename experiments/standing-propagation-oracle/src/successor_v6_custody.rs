@@ -393,6 +393,12 @@ impl VerifiedApproval {
     pub fn lineage(&self) -> &CampaignLineage {
         &self.lineage
     }
+
+    /// Canonical digest of the exact signed approval receipt this verification consumed.
+    #[allow(dead_code)]
+    pub fn approval_receipt_sha256(&self) -> &str {
+        &self.approval_receipt_sha256
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -1322,6 +1328,42 @@ pub mod conformance {
                 &witness_policy_digest(&witness_keys, 2),
             )
             .expect("fixed lineage is valid")
+        }
+
+        /// A lineage whose scientific identities are caller-supplied while the key digests stay
+        /// bound to this conformance authority set.
+        #[allow(dead_code)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn lineage_with_science(
+            &self,
+            preregistration_fixture_sha256: &str,
+            frozen_implementation_commit: &str,
+            review_target_commit: &str,
+            tracked_review_report_sha256: &str,
+            canonical_heldout_cell_set_sha256: &str,
+            seed_commitment_sha256: &str,
+            match_seed_commitment_manifest_sha256: &str,
+            interpretation_manifest_sha256: &str,
+        ) -> CampaignLineage {
+            let witness_keys = self
+                .witnesses
+                .iter()
+                .map(|key| key.verifying_key())
+                .collect::<Vec<_>>();
+            CampaignLineage::new(
+                preregistration_fixture_sha256,
+                frozen_implementation_commit,
+                review_target_commit,
+                tracked_review_report_sha256,
+                canonical_heldout_cell_set_sha256,
+                seed_commitment_sha256,
+                match_seed_commitment_manifest_sha256,
+                interpretation_manifest_sha256,
+                &sha256_hex(self.approver.verifying_key().as_bytes()),
+                &sha256_hex(self.custodian.verifying_key().as_bytes()),
+                &witness_policy_digest(&witness_keys, 2),
+            )
+            .expect("conformance lineage is valid")
         }
 
         pub fn policy(&self, lineage: CampaignLineage) -> TrustedCustodyPolicy {

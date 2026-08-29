@@ -28,7 +28,7 @@ use crate::{
         MethodCalibration, MethodId, MethodMetrics, RawAnalysisRow,
     },
     successor_authority::ActiveHeldOutSession,
-    successor_v6_custody::VerifiedAuditAuthority,
+    successor_v6_custody::{VerifiedApproval, VerifiedAuditAuthority, VerifiedClaim},
     successor_world::{
         CanonicalMechanismView, CellIdentity, ControlIdentity, EdgeRole, EvaluatorControlShell,
         EvaluatorRow, ImplementationIdentity, MatchIdentity, SUCCESSOR_CELL_SCHEMA, SplitIdentity,
@@ -41,6 +41,11 @@ enum HeldOutExecutionAuthority<'a> {
     Live(&'a ActiveHeldOutSession),
     #[allow(dead_code)]
     CommittedAudit(&'a VerifiedAuditAuthority),
+    #[allow(dead_code)]
+    ClaimedCampaign {
+        claim: &'a VerifiedClaim,
+        approval: &'a VerifiedApproval,
+    },
 }
 
 #[allow(dead_code)]
@@ -296,6 +301,28 @@ impl ExecutedCellBundle {
         Ok(Self { world, execution })
     }
 
+    /// Execute one held-out world whose provenance is bound to a live verified v6 claim.
+    #[allow(dead_code)]
+    pub(crate) fn from_claimed_campaign_world(
+        binding: &RunnerBinding,
+        world: WorldArtifact,
+        claim: &VerifiedClaim,
+        approval: &VerifiedApproval,
+    ) -> Result<Self, OracleError> {
+        if world.spec.cell.pair.split != SplitIdentity::HeldOut {
+            return Err(invalid("claimed-campaign bundle requires a held-out world"));
+        }
+        let view = CanonicalMechanismView::from_validated_world(&world.spec.cell, &world)
+            .map_err(invalid)?;
+        let execution = execute_successor_cell_inner(
+            binding,
+            &world,
+            &view,
+            Some(HeldOutExecutionAuthority::ClaimedCampaign { claim, approval }),
+        )?;
+        Ok(Self { world, execution })
+    }
+
     pub fn validate_recomputed(&self, binding: &RunnerBinding) -> Result<(), OracleError> {
         self.validate_recomputed_inner(binding, None)
     }
@@ -522,6 +549,34 @@ fn validate_heldout_authority(
             {
                 return Err(OracleError::Refused(
                     "committed audit authority does not bind this runner/world".into(),
+                ));
+            }
+            Ok(())
+        }
+        HeldOutExecutionAuthority::ClaimedCampaign { claim, approval } => {
+            let lineage = approval.lineage();
+            let implementation = match &binding.implementation {
+                ImplementationIdentity::Frozen(commit) => commit.as_str(),
+                ImplementationIdentity::PreFreezePlaceholder => {
+                    return Err(invalid(
+                        "claimed-campaign authority requires frozen implementation",
+                    ));
+                }
+            };
+            let cell_set = crate::successor_world::canonical_heldout_cell_set_sha256(
+                &binding.replacement_preregistration_sha256,
+                &binding.implementation,
+            )
+            .map_err(invalid)?;
+            if claim.campaign_digest_sha256() != approval.campaign_digest_sha256()
+                || binding.replacement_preregistration_sha256
+                    != lineage.preregistration_fixture_sha256()
+                || implementation != lineage.frozen_implementation_commit()
+                || cell_set != lineage.canonical_heldout_cell_set_sha256()
+                || !world.is_bound_to_claimed_campaign(claim, approval)
+            {
+                return Err(OracleError::Refused(
+                    "verified claim lineage does not bind this runner/world".into(),
                 ));
             }
             Ok(())
@@ -1753,6 +1808,30 @@ pub fn analyze_authorized_heldout(
     )
 }
 
+/// The only claimed-campaign report path. The same verified claim/approval pair must authorize
+/// world generation, execution, frozen calibration, evaluator control, repeat, and final report,
+/// and the produced report is byte-identical to its later committed-audit recomputation.
+#[allow(dead_code)]
+pub(crate) fn analyze_claimed_campaign(
+    training_bundles: &[ExecutedCellBundle],
+    heldout_bundles: &[ExecutedCellBundle],
+    evaluator_shell: &EvaluatorControlShell,
+    repeated_bundle: &ExecutedCellBundle,
+    binding: &RunnerBinding,
+    claim: &VerifiedClaim,
+    approval: &VerifiedApproval,
+) -> Result<SuccessorReport, OracleError> {
+    analyze_successor_inner(
+        training_bundles,
+        heldout_bundles,
+        evaluator_shell,
+        repeated_bundle,
+        binding,
+        SplitIdentity::HeldOut,
+        Some(HeldOutExecutionAuthority::ClaimedCampaign { claim, approval }),
+    )
+}
+
 /// Recompute a report from bytes that an independently witnessed history already committed.
 /// This path accepts no seed and cannot construct or publish a new held-out artifact.
 #[allow(dead_code)]
@@ -1887,6 +1966,17 @@ fn analyze_successor_inner(
                         implementation,
                         &cell_set,
                         audit,
+                    )
+                }
+                HeldOutExecutionAuthority::ClaimedCampaign { claim, approval } => {
+                    successor_analysis::apply_claimed_campaign_calibration(
+                        &application_rows,
+                        &calibration,
+                        &binding.replacement_preregistration_sha256,
+                        implementation,
+                        &cell_set,
+                        claim,
+                        approval,
                     )
                 }
             }
@@ -2130,6 +2220,11 @@ fn analyze_successor_inner(
             }
             HeldOutExecutionAuthority::CommittedAudit(audit) => {
                 audit.campaign_digest_sha256().to_owned()
+            }
+            // The claimed-campaign report must be byte-identical to its later committed-audit
+            // recomputation, so both modes bind the same campaign digest.
+            HeldOutExecutionAuthority::ClaimedCampaign { claim, .. } => {
+                claim.campaign_digest_sha256().to_owned()
             }
         }),
         training_census,

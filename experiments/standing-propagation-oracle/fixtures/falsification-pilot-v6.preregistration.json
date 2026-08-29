@@ -1,0 +1,114 @@
+{
+  "schema_version": "ratahq.standing-successor-replacement-preregistration.v6",
+  "experiment_id": "standing-successor-replacement-v6",
+  "scope": "synthetic-descriptive-falsification-only",
+  "frozen_before_results": true,
+  "result_artifact": null,
+  "implementation_baseline_commit": "a6fe9d9500a5a46b3a15580954b47d60e813049d",
+  "predecessor_review": {
+    "reviewed_commit": "5a00ba1d79abee82a1024c66a62a93b589bf1717",
+    "evidence_commit": "677e3faa367d2417fc1d849096f7766f8f695fa2",
+    "evidence_sha256": "414eeca5a18f5ed9f3aa4f5418a1e6519483a72bcb8169be4f0dc7d97b92b063",
+    "verdict": "rejected",
+    "blockers": 5,
+    "majors": 6,
+    "minors": 2,
+    "notes": 3
+  },
+  "contract_pins": {
+    "world_schema": "ratahq.standing-successor-world.v5",
+    "cell_schema": "ratahq.standing-successor-cell.v5",
+    "runner_schema": "ratahq.standing-successor-runner.v5",
+    "report_schema": "ratahq.standing-successor-report.v5",
+    "runner_implementation": "standing-successor-nine-method-runner-v3",
+    "match_seed_commitment_manifest_schema": "ratahq.standing-successor-match-seed-commitments.v6",
+    "match_seed_commitment_domain": "ratahq/standing-successor/match-seed-commitment/v6",
+    "interpretation_schema": "ratahq.standing-successor-interpretation.v6",
+    "interpretation_manifest_sha256": "67d5f71e26b3dc2a82b2927db4fc24e4721e880923e87c60ceeb14a8ebc7596f"
+  },
+  "custody_protocol": {
+    "approval_schema": "ratahq.standing-successor-v6.approval.v1",
+    "approval_signature_domain": "ratahq/standing-successor/v6/review-approval",
+    "custody_receipt_schema": "ratahq.standing-successor-v6.custody-receipt.v1",
+    "custody_signature_domain": "ratahq/standing-successor/v6/custody-transition",
+    "checkpoint_schema": "ratahq.standing-successor-v6.checkpoint.v1",
+    "checkpoint_signature_domain": "ratahq/standing-successor/v6/log-checkpoint",
+    "witness_signature_domain": "ratahq/standing-successor/v6/checkpoint-witness",
+    "witness_quorum_minimum": 2,
+    "custody_model": "independently-administered-append-only-campaign-log",
+    "single_use_rule": "campaign-global-open-claimed-then-committed-or-burned"
+  },
+  "execution_wire": {
+    "job_identity_schema": "ratahq.standing-successor-v6.execution-job-identity.v1",
+    "lease_schema": "ratahq.standing-successor-v6.execution-lease.v1",
+    "terminal_schema": "ratahq.standing-successor-v6.execution-terminal.v1",
+    "job_identity_digest_domain": "ratahq/standing-successor/v6/execution-job-identity",
+    "lease_max_bytes": 16384,
+    "terminal_max_bytes": 16384,
+    "verification_status": "unverified-until-external-provider-authority"
+  },
+  "trust_anchor": {
+    "candidate_schema": "ratahq.standing-successor-v6.trust-anchor-candidate.v1",
+    "payload_schema": "ratahq.standing-successor-v6.trust-anchor-candidate-payload.v1",
+    "payload_digest_domain": "ratahq/standing-successor/v6/trust-anchor-candidate-payload",
+    "proof_domain": "ratahq/standing-successor/v6/trust-anchor-candidate-proof",
+    "candidate_max_bytes": 65536,
+    "minimum_witnesses": 3,
+    "witness_quorum_minimum": 2,
+    "independence_status": "unverified-self-assertion"
+  },
+  "audit_package": {
+    "envelope_schema": "ratahq.standing-successor-audit-envelope.v6",
+    "envelope_max_bytes": 67108864,
+    "receipt_max_bytes": 65536,
+    "checkpoint_max_bytes": 65536,
+    "interpretation_manifest_max_bytes": 32768,
+    "heldout_cell_keys_sha256": "47c4ccd274beacaa490dbb875aa310f783117971d22a4f2b225b28ffcbf5b9e9",
+    "heldout_cell_set_derivation": "sha256-canonical-ordered-v5-cell-identities-from-fixture-digest-and-implementation",
+    "training_cells_per_report": 20,
+    "application_cells_per_report": 20,
+    "targets_per_cell": 60,
+    "methods_per_target": 9,
+    "evaluator_control_cell": "held-out/marginalized-cohort/0",
+    "deterministic_repeat_cell": "held-out/marginalized-cohort/0",
+    "offline_validity": "bounded-parse-plus-exact-committed-payload-recomputation-without-seed"
+  },
+  "orchestration": {
+    "owning_api": "successor_v6_run::run_claimed_campaign",
+    "order": "approval-verify->tracker-bootstrap->claim-verify->lineage-binding->seed-verify->match-seed-manifest-check->exact-20-training-plus-20-claimed-heldout->analyze->assemble-prepared-payload",
+    "commit_phase": "external-payload-digest-commit->verify-terminal->finalize-proof-bearing-envelope->local-replica",
+    "failure_semantics": "any-failure-refuses-without-partial-authority",
+    "recovery_semantics": "ambiguous-external-commit-idempotently-recoverable-without-live-claim",
+    "report_identity_rule": "claimed-campaign-report-byte-identical-to-committed-audit-recomputation"
+  },
+  "external_identities": {
+    "approver_ed25519_key_hex": null,
+    "custodian_ed25519_key_hex": null,
+    "witness_ed25519_keys_hex": [],
+    "custody_service_endpoint": null,
+    "execution_provider": null,
+    "execution_authorized": false,
+    "keys_status": "absent-until-independent-organizations-sign"
+  },
+  "seed": {
+    "commitment_source": "signed-approval-lineage-only",
+    "tracked_secret_material": false,
+    "access_rule": "only-inside-one-live-verified-claim-window",
+    "runtime_provenance": "claimed-campaign-provenance-then-committed-audit-provenance-on-verification"
+  },
+  "disposition": {
+    "interpretation": "descriptive-only",
+    "candidate_status": "rejected",
+    "no_propagation_status": "retained",
+    "candidate_advancement_authorized": false,
+    "production_authorized": false,
+    "advancement_rule": null
+  },
+  "review": {
+    "exact_target_review_status": "pending",
+    "required_unresolved_blockers": 0,
+    "required_unresolved_majors": 0,
+    "seed_access_before_authorization": false,
+    "authorization_before_approving_review": false
+  }
+}

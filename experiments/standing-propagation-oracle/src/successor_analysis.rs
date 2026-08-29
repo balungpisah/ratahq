@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rational::Rational;
 use crate::successor_authority::ActiveHeldOutSession;
-use crate::successor_v6_custody::VerifiedAuditAuthority;
+use crate::successor_v6_custody::{VerifiedApproval, VerifiedAuditAuthority, VerifiedClaim};
 
 pub const CANDIDATE_METHOD_ID: &str = "ContextualTypedLipschiTrust-Exp-1";
 pub const CALIBRATION_BIN_COUNT: usize = 4;
@@ -578,6 +578,33 @@ pub fn apply_committed_audit_calibration(
     {
         return Err(invalid(
             "held-out audit calibration requires the exact committed lineage",
+        ));
+    }
+    apply_frozen_calibration(rows, calibration)
+}
+
+/// Replays frozen calibration inside one live verified v6 claim window. The approved lineage,
+/// never the caller, supplies every binding identity.
+pub fn apply_claimed_campaign_calibration(
+    rows: &[RawAnalysisRow],
+    calibration: &CalibrationSet,
+    preregistration_fixture_sha256: &str,
+    frozen_implementation_commit: &str,
+    canonical_heldout_cell_set_sha256: &str,
+    claim: &VerifiedClaim,
+    approval: &VerifiedApproval,
+) -> Result<Vec<EvaluatedRow>, AnalysisError> {
+    let lineage = approval.lineage();
+    if rows
+        .iter()
+        .any(|row| row.cell.split != AnalysisSplit::HeldOut)
+        || claim.campaign_digest_sha256() != approval.campaign_digest_sha256()
+        || preregistration_fixture_sha256 != lineage.preregistration_fixture_sha256()
+        || frozen_implementation_commit != lineage.frozen_implementation_commit()
+        || canonical_heldout_cell_set_sha256 != lineage.canonical_heldout_cell_set_sha256()
+    {
+        return Err(invalid(
+            "held-out claimed-campaign calibration requires the exact approved lineage",
         ));
     }
     apply_frozen_calibration(rows, calibration)

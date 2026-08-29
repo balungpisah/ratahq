@@ -11,7 +11,7 @@ tags:
 status: draft
 normative_stability: proposed
 mechanism_maturity: candidate
-evidence_level: direct
+evidence_level: reasoned
 ---
 
 # Standing successor v6 independent custody and seed-release design

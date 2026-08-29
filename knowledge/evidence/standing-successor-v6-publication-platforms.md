@@ -9,7 +9,7 @@ tags:
 status: draft
 normative_stability: proposed
 mechanism_maturity: candidate
-evidence_level: tested
+evidence_level: simulated
 ---
 
 # Standing successor v6 publication platform evidence
