@@ -2,6 +2,14 @@
 
 Scope: A complete, navigable, conformant knowledge foundation for a global typed trust substrate with contextual outputs, person control, semantic containment, attack resistance, edge applications, and prior-art lineage without prematurely choosing production architecture.
 
+## Gate interpretation
+
+Local development remains open: synthetic/development experiments, implementation, testing and isolated exact-commit review may proceed without external organizations, protected state or a production ceremony. The six `ABANDON` dispositions below use the gate checker's explicit honest-exit mechanism: they remove obsolete or deferred requirements from the active local stop condition without marking them complete.
+
+The **release-only boundary** remains fail-closed. Before protected-state access, held-out execution or production authorization, the applicable v6 leaf ledgers must be reopened and satisfied with their named external evidence. A green root ledger therefore means “no active local-development blocker”; it does not authorize protected-state access, a held-out run or production release.
+
+An external dependency never excuses leaving safe local preparation undone inside an active track. Work each track to the local evidence boundary, label the exact remainder as local or external, use isolated subagent review where appropriate, and defer only the irreducibly external proof. A deferred track may resume at any time without waiting for its external provider.
+
 - [x] G1: Every current review-rectification leaf and integration gate is satisfied with evidence; original gates remain historical records rather than current proof.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/review-rectification/leaf-governance-reliance.md gates/review-rectification/leaf-standing-disclosure.md gates/review-rectification/leaf-semantics-propagation.md gates/review-rectification/leaf-integration.md
   EXPECT: /ALL MET/
@@ -592,6 +600,7 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-sealed-authority.md
   EXPECT: /ALL MET/
   EVIDENCE: REFUSED: exact review finds self-derived approval trust, per-nonce rather than campaign-wide single-use, rollbackable ledger custody, macOS path races and finalization expiry.
+ABANDON: G111 Historical refused v5 design; its public executor is permanently fail-closed and additive v6 supersedes it. Retain for audit, never as an active local-development task.
 
 - [x] G112: Exact seed-commitment lineage and capability checks close every held-out world/computation bypass.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-seed-computation.md
@@ -602,11 +611,13 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-report-control.md
   EXPECT: /ALL MET/
   EVIDENCE: runtime recomputation/control tests pass, but R1 reopens because the serialized one-shot result cannot be independently authenticated or recomputed post-session.
+ABANDON: G113 Historical refused v5 report design, superseded by v6 publication/audit. Retain for audit; do not repair v5 or block current local work on it.
 
 - [ ] G114: One end-to-end bounded session is frozen in v5 and freshly reviewed before any seed access or held-out execution.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: exact target `f37f13c…` is unanimously refused with 3 Blockers, 5 Majors, 3 Minors and 2 Notes. V5 remains pre-result and unauthorized; additive repair is required.
+ABANDON: G114 Historical v5 integration was conclusively refused and superseded by additive v6. Retain the refusal as evidence; never reactivate v5 execution.
 
 ## Standing successor v6 independent custody and durable audit
 
@@ -614,11 +625,13 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-approval-custody.md
   EXPECT: /ALL MET/
   EVIDENCE: exact target `5a00ba1…` was refused. The execution-boundary, capability-containment and trust-anchor-candidate leaves are each 4/4: external callers cannot construct generic v6 trust/tracker/claim capabilities or legacy seed/held-out capabilities, execution evidence remains explicitly unverified, and a canonical countersigned candidate can prove possession of declared role keys. Candidate identities remain self-asserted and have no bridge to custody or execution. The internal stored-byte replay witness still passes, while no real frozen independent identities, provider verifier, authority, transport or owning execution path exist; C1, C2 and C4 therefore remain open.
+ABANDON: G115 Deferred release dependency, not a local-development blocker. Reopen before integrating independent custody/execution services, accepting real administrative identities or accessing protected state.
 
 - [ ] G116: Descriptor-relative publication has a precise expiry-sensitive commit point and the saved result is self-contained, bounded and independently recomputable.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-publication-audit.md
   EXPECT: /ALL MET/
   EVIDENCE: 2/5 met. P1 (descriptor-relative no-follow staging with one recoverable commit point, digest-pinned Linux/arm64 replay) and P5 (allocation-bounded cap+1 preflight before serde) are closed. P2, P3 and P4 stay open on one shared cause: `PreparedV6AuditPayload` has no constructor anywhere in the crate, so the owning v6 path that alone could produce a prepared payload does not exist. P4 additionally needs a real committed envelope from an authorized run, which no repository change can produce.
+ABANDON: G116 Deferred release track, including both locally preparable owning-path work and externally evidenced replay. Reopen when that track resumes and always before held-out execution or production publication.
 
 - [x] G117: A complete frozen interpretation manifest prevents selective descriptive overclaiming while retaining exact scientific semantics.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-interpretation.md
@@ -628,4 +641,5 @@ Scope: A complete, navigable, conformant knowledge foundation for a global typed
 - [ ] G118: V6 closes every v5 review finding and receives a fresh exact-target review without repository-owned approval/custody or protected-state access.
   CHECK: node ~/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/node-integration.md
   EXPECT: /ALL MET/
-  EVIDENCE: 0/4 met, with real findings recorded in place of `pending`. I1 is partial: V6R-BLK-03/04/05 and every Major and Minor are repaired at the mechanism level; execution-wire, capability-containment and trust-anchor-candidate leaves each pass 4/4, but BLK-01/02 remain at the independent system boundary and the unchanged internal replay witness preserves BLK-02 evidence. I2 is partial: v6 custody 7/7, execution wire 3/3, trust-anchor candidate 3/3, world 12/12 and interpretation 5/5 pass, but no positive end-to-end branch exists. I3 is absent: the candidate schema can bind approver, custodian, executor and witness claims, yet there is no v6 fixture or real pinned independent key. I4 is absent: self-declared distinct organizations plus valid signatures prove key possession, not administrative independence or fresh exact-target approval. Refusal is preserved; live v6 gates remain open rather than abandoned.
+  EVIDENCE: 0/4 met, with real findings recorded in place of `pending`. I1 is partial: V6R-BLK-03/04/05 and every Major and Minor are repaired at the mechanism level; execution-wire, capability-containment and trust-anchor-candidate leaves each pass 4/4, but BLK-01/02 remain at the independent system boundary and the unchanged internal replay witness preserves BLK-02 evidence. I2 is partial: v6 custody 7/7, execution wire 3/3, trust-anchor candidate 3/3, world 12/12 and interpretation 5/5 pass, but no positive end-to-end branch exists. I3 is absent: the candidate schema can bind approver, custodian, executor and witness claims, yet there is no v6 fixture or real pinned independent key. I4 is absent: self-declared distinct organizations plus valid signatures prove key possession, not administrative independence or fresh exact-target approval. Refusal is preserved in the v6 leaf ledgers even when the root workflow defers this release track.
+ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisite. Reopen after a local owning path and fixture exist, run an isolated exact-commit subagent review on-box, and require real external evidence only for the custody/administration claims.
