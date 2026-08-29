@@ -1,0 +1,16 @@
+[package]
+name = "ratahq-cli"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Operator command-line tool for the RataHQ first-party engine (increment pending)"
+
+[dependencies]
+ratahq-engine.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
