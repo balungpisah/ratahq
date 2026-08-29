@@ -675,6 +675,13 @@ Depth: tree 4   Mode: orchestrated protocol implementation
 - **Security boundary:** public wrappers expose inspection and canonical bytes but no public unchecked constructor, no seed/master-seed/match-seed field, no secret accessor, no network transport, no local executor and no type named or treated as verified. Parsing proves shape only. Existing v6 runtime gates remain open until a frozen fixture and real provider-specific verifier exist.
 - **Compatibility:** this additive module must not alter v5 historical fixtures, the fail-closed v5 executor, existing v6 custody/publication behavior or any protected-state path.
 
+### Capability API containment contract
+
+- **V6 trust construction:** generic campaign-lineage and custody-policy construction, checkpoint bootstrap and live-claim verification become crate-private. Public receipt/checkpoint parsing and historical read-only audit remain available, but an external caller cannot assemble its own trust root or mint `VerifiedClaim` from replayed bytes.
+- **Legacy capability entry:** v5 authorization consumption, plaintext runtime-seed verification and the authorized held-out world constructor become crate-private. The frozen v5 public entry remains permanently fail-closed before path access; non-held-out tests retain internal source-level coverage.
+- **Evidence honesty:** the executable stored-claim replay witness remains unchanged because visibility is containment, not campaign-global one-run enforcement. C1/C2/C4 and G115/G118 remain open until a frozen fixture plus real independent custody/execution authority exist.
+- **Compatibility:** signed artifact parsing, read-only historical verification, public non-held-out data contracts and all existing focused scientific tests retain their semantics. No protected file, key, seed, world, authorization or held-out coordinate is accessed or created.
+
 ### Tree
 
 - 19 Move v5 authority to independent custody and durable audit .......... G115–G118
@@ -683,6 +690,7 @@ Depth: tree 4   Mode: orchestrated protocol implementation
   - 19.3 Freeze complete interpretation semantics ........................ `gates/standing-successor-v6/leaf-interpretation.md`
   - 19.4 Integrate findings, freeze and exact-target review ............... `gates/standing-successor-v6/node-integration.md`
   - 19.5 Define the seed-free independent execution wire boundary ........ `gates/standing-successor-v6/leaf-execution-boundary.md`
+  - 19.6 Contain live custody and legacy seed capabilities ............... `gates/standing-successor-v6/leaf-capability-containment.md`
 
 ### Status log
 
@@ -696,3 +704,4 @@ Depth: tree 4   Mode: orchestrated protocol implementation
 - 2026-08-29: The rejected v5 public held-out executor is permanently fail-closed before inspecting authorization, ledger, seed or output paths; its historical fixture remains intact for audit compatibility. The focused v5 contract passes 4/4 and strict clippy passes. This removes the obsolete seed-access escape hatch but does not close C4 until a frozen v6 owner proves external-service absence fails before one-time seed release.
 - 2026-08-29: An isolated architecture audit of exact target `677e3fa` confirms that stored approval, genesis, claim-receipt and checkpoint bytes can mint multiple live process-local claims. The executable custody contract now preserves that replay as a negative witness (7/7). HPKE delivery into an operator-controlled process is rejected as proof of one execution; the selected repair requires a separately administered execution authority that never exposes the seed to the operator. G115, G116 and G118 remain open, no `ABANDON` disposition hides live work, and no protected or held-out artifact was accessed or created.
 - 2026-08-29: The provider-neutral independent-execution wire leaf closes 4/4. Canonical capped unverified lease and terminal records bind campaign epoch, lease, executor measurement, attestation-evidence digest, distinct X25519/Ed25519 public keys, validity and terminal disposition; 3/3 contract tests, mutation filtering, a static authority-boundary check and all v5/v6 regressions pass. The complete locked crate suite also passes, including the exhaustive runner 4/4 in 1,483.70 s. No verifier, provider transport, seed field, local executor, authority or held-out path was added. G115/G118 remain open pending real independently administered identities and an exact reviewed integration.
+- 2026-08-29: Capability API containment closes 4/4. Generic v6 lineage/policy construction, tracker bootstrap and live-claim verification plus legacy authorization consumption, plaintext runtime-seed verification and authorized held-out world generation are crate-private and absent from public Rustdoc. Focused v5 4/4, custody 7/7, world 12/12, runner seam 1/1, audit 4/4, publication 4/4 and strict Clippy pass. The internal replay witness remains intentionally green: this removes external escape hatches but does not establish one-run custody, independent identity or authorization, so G115/G118 stay open.
