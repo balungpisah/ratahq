@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "ratahq-engine",
+    "ratahq-identity",
+    "ratahq-authn",
+    "ratahq-authz",
     "ratahq-store",
     "ratahq-store-postgres",
     "ratahq-api",
