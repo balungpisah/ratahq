@@ -66,8 +66,12 @@ same ledger (P6-P7).
 ## Accepted limitations, stated for the consumer
 
 - Absolute scores are not comparable across revocation events: an untouched
-  subject's value moves when an unrelated anchor is revoked. Relative
-  comparison under one fixed anchor set survives.
+  subject's value moves when an unrelated anchor is revoked. The remedy is to
+  report anchor-relative scores (each group's contribution divided by its
+  normalized restart weight), which are measured exactly revocation-invariant
+  even under binding clips, because clipping acts on the operator rather than
+  on per-anchor mass. Absolute values remain non-comparable; the
+  anchor-relative vector is the consumer-facing stable score.
 - The roster answers who controls a subject, never whether that controller is
   adversarial. A correctly declared single insider injects bounded, exactly
   attributable influence (`1/16` in the pinned fixture), identical with or

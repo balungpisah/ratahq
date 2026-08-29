@@ -918,3 +918,109 @@ fn revocation_redistributes_share_to_survivors_and_is_pinned() {
         assert!(terminal_value(run, &person(2)) > terminal_value(run, &person(7)));
     }
 }
+
+// --------------------------------------------------------------------------
+// P9: the revocation-stable score.
+//
+// The pinned normalization effect looked like a limitation to accept:
+// absolute scores move when an unrelated anchor is revoked. Probing the
+// hypothesis that contributions are linear in normalized anchor weight found
+// a remedy instead. Budget clipping acts on the operator, not on the flowing
+// per-anchor mass, so each anchor group's contribution divided by its
+// normalized weight is exactly invariant across revocation, including under
+// binding clips. Reporting that anchor-relative vector gives the consumer a
+// score that revocation cannot move.
+// --------------------------------------------------------------------------
+
+/// Per-anchor-group contribution divided by the group's normalized restart
+/// weight: the revocation-stable score.
+fn anchor_relative_scores(
+    envelope: &ArtifactEnvelope,
+    subject: &str,
+    anchor_count: i64,
+) -> BTreeMap<String, Rational> {
+    attribute(envelope, subject)
+        .unwrap()
+        .into_iter()
+        .map(|(group, contribution)| (group, &contribution * &Rational::new(anchor_count, 1)))
+        .collect()
+}
+
+#[test]
+fn anchor_relative_scores_are_exactly_revocation_invariant() {
+    // Arm pairs: the plain fixture, and a clip-heavy fixture where the
+    // manager's shared budget and three personal budgets all bind.
+    let plain = makeup_snapshot();
+    let mut clipped = makeup_snapshot();
+    let mut observe = |source: usize, target: usize, positive: u32, negative: u32| {
+        clipped.observations.push(ConsumerObservation {
+            source: person(source),
+            target: person(target),
+            dependency: format!("extra:{source:02}:{target:02}"),
+            positive,
+            negative,
+        });
+    };
+    observe(0, 3, 5, 0);
+    observe(0, 4, 5, 0);
+    observe(3, 6, 5, 0);
+    observe(4, 6, 5, 0);
+
+    for (label, two) in [("plain", plain), ("clipped", clipped)] {
+        let mut three = two.clone();
+        three.anchors.push(AnchorDesignation {
+            subject: person(2),
+            raw_weight: Rational::one(),
+        });
+        let two_run = run_pipeline(&two).unwrap();
+        let three_run = run_pipeline(&three).unwrap();
+
+        // The clip-heavy arm must actually clip, or it proves nothing.
+        if label == "clipped" {
+            let bound = two_run
+                .artifact
+                .principal_budget_sinks
+                .iter()
+                .filter(|sink| !sink.clipped_mass.is_zero())
+                .count();
+            assert!(
+                bound >= 4,
+                "the clip fixture must bind budgets, got {bound}"
+            );
+        }
+
+        // Clipping acts on the operator, not on the flowing per-anchor mass:
+        // the budget sinks are identical across the two anchor sets.
+        assert_eq!(
+            two_run.artifact.principal_budget_sinks, three_run.artifact.principal_budget_sinks,
+            "{label}: budget sinks must not depend on the anchor set"
+        );
+
+        for subject in &two.subjects {
+            let stable_two = anchor_relative_scores(&two_run, subject, 2);
+            let stable_three = anchor_relative_scores(&three_run, subject, 3);
+            for index in 0..2usize {
+                let group = format!("anchor-group:{}", person(index));
+                assert_eq!(
+                    stable_two
+                        .get(&group)
+                        .cloned()
+                        .unwrap_or_else(Rational::zero),
+                    stable_three
+                        .get(&group)
+                        .cloned()
+                        .unwrap_or_else(Rational::zero),
+                    "{label}: anchor-relative score must be revocation-invariant \
+                     for {subject} under {group}"
+                );
+            }
+        }
+
+        // The absolute value still moves, so the invariance is a property of
+        // the anchor-relative report, not an accident of an inert fixture.
+        assert_ne!(
+            terminal_value(&three_run, &person(5)),
+            terminal_value(&two_run, &person(5))
+        );
+    }
+}
