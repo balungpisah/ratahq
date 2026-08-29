@@ -3,11 +3,27 @@ name = "ratahq-api"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
-description = "Operator HTTP shell for the RataHQ first-party engine (increment pending)"
+description = "Operator HTTP shell for the RataHQ first-party engine"
+
+[lib]
+name = "ratahq_api"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ratahq-api"
+path = "src/main.rs"
 
 [dependencies]
 ratahq-engine.workspace = true
 ratahq-store.workspace = true
+axum = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
