@@ -1,7 +1,9 @@
 //! The Identity owner's aggregate: ceremonies, lifecycle, resolution, merge, and repair.
 //!
 //! [`IdentityRegister`] is the singular writer for person records, application memberships,
-//! and bindings. Every command validates authority, revalidates the registry-resolved tenant
+//! and bindings. Every command checks the role the caller ASSERTED (a model of separation of
+//! duties, not an access control — see the crate-level "THE IN-PROCESS TRUST BOUNDARY"
+//! section), revalidates the registry-resolved tenant
 //! and the exact current participation epoch, applies an explicit state-machine edge, and
 //! appends one [`crate::event::IdentityEvent`]. Nothing here patches state directly: there is
 //! no setter, no restore path, and no administrative override.
@@ -402,6 +404,52 @@ impl IdentityRegister {
     fn validate_invariants(&self) -> Result<(), IdentityError> {
         let refuse = |detail: String| Err(IdentityError::RestoreInvariantViolated { detail });
 
+        // EVERY keyed map must be filed under the identity the record carries.
+        //
+        // The command methods only ever insert `map[record.id] = record`, so key and record
+        // agree by construction. Nothing re-established that after deserialization: the
+        // validator iterated `values()` and never compared a key to its record's own
+        // identifier, so a snapshot could file `alice`'s person record under the key `mallory`
+        // and every subsequent lookup — `persons.get(&membership.subject)`,
+        // `memberships.get(id)`, `bindings.get(id)`, `merges.get(&case)` — would answer with a
+        // record that names a different subject, membership, binding, or case than the one
+        // asked for. That is a whole class of identity substitution reachable purely from
+        // bytes, so every keyed map is checked here, not only the ones whose keys happen to be
+        // derived strings (`pair_reservations`, `key_reservations`, `provider_adapters`,
+        // checked further down).
+        for (subject, person) in &self.persons {
+            if &person.subject != subject {
+                return refuse(format!(
+                    "person filed under {subject} carries subject {}",
+                    person.subject
+                ));
+            }
+        }
+        for (membership_id, membership) in &self.memberships {
+            if &membership.membership_id != membership_id {
+                return refuse(format!(
+                    "membership filed under {membership_id} carries membership {}",
+                    membership.membership_id
+                ));
+            }
+        }
+        for (binding_id, binding) in &self.bindings {
+            if &binding.binding_id != binding_id {
+                return refuse(format!(
+                    "binding filed under {binding_id} carries binding {}",
+                    binding.binding_id
+                ));
+            }
+        }
+        for (case, merge) in &self.merges {
+            if &merge.case != case {
+                return refuse(format!(
+                    "merge record filed under {case} carries case {}",
+                    merge.case
+                ));
+            }
+        }
+
         // Ordinal counters must sit strictly ahead of every value they have handed out, and
         // below their ceiling, so the next allocation can neither reuse an identifier nor
         // overflow. `u64::MAX` is refused outright: a counter parked there would panic or wrap
@@ -742,6 +790,9 @@ impl IdentityRegister {
             }
             return Ok(());
         }
+        // Journal budget proved BEFORE the registry fact is installed: a sequence-ceiling
+        // refusal must not leave an application registered that was never journalled.
+        self.require_sequence_headroom(1)?;
         self.applications
             .insert(application.clone(), tenant.clone());
         self.append(
@@ -1128,6 +1179,12 @@ impl IdentityRegister {
             });
         }
 
+        // The whole ceremony's journal budget, proved before its first mutation: at most one
+        // membership creation, one binding, and the ceremony record itself. Over-approximating
+        // is deliberate — it can only refuse marginally earlier at the ceiling, never leave a
+        // half-written ceremony behind.
+        self.require_sequence_headroom(3)?;
+
         // Create is disjoint: an existing pair-reserving membership is reported, and the
         // presented key is linked if it is free. Nothing is reactivated.
         if let Some(existing) = self
@@ -1284,6 +1341,10 @@ impl IdentityRegister {
             restored_by_split: None,
         };
         let uncertainty = person.uncertainty();
+        // Person creation, the optional resolution case, the membership, the binding, and the
+        // ceremony record — the whole budget proved before the person is installed, so a
+        // sequence-ceiling refusal cannot leave a person record behind with no journal.
+        self.require_sequence_headroom(if risk.is_some() { 5 } else { 4 })?;
         self.persons.insert(subject.clone(), person);
         self.append(
             &request.actor,
@@ -1449,6 +1510,7 @@ impl IdentityRegister {
             &[IdentityActorRole::ConstitutionalPolicyAuthority],
             "activate-participation-epoch",
         )?;
+        self.require_sequence_headroom(1)?;
         let person = self.person_mut(subject)?;
         let before = person.participation.status;
         if before != ParticipationEpochStatus::Proposed {
@@ -1489,6 +1551,7 @@ impl IdentityRegister {
             &[IdentityActorRole::IdentityAdjudicator],
             "canonicalize-person",
         )?;
+        self.require_sequence_headroom(1)?;
         let person = self.person_mut(subject)?;
         if !matches!(person.disposition, PersonDisposition::Provisional) {
             return Err(IdentityError::ControlNotCurrent {
@@ -1542,6 +1605,7 @@ impl IdentityRegister {
             &[IdentityActorRole::IdentityAdjudicator],
             "open-resolution-case",
         )?;
+        self.require_sequence_headroom(1)?;
         let person = self.person_mut(subject)?;
         if let Some(open) = person.resolution.case() {
             return Err(IdentityError::ResolutionCaseOpen {
@@ -1588,6 +1652,7 @@ impl IdentityRegister {
             &[IdentityActorRole::IdentityAdjudicator],
             "close-resolution-case",
         )?;
+        self.require_sequence_headroom(1)?;
         let person = self.person_mut(subject)?;
         if person.resolution.case() != Some(case) {
             return Err(IdentityError::ResolutionCaseAbsent {
@@ -1633,6 +1698,9 @@ impl IdentityRegister {
             ],
             "record-compromise",
         )?;
+        // One control event plus every event the exhaustive subject fence will journal.
+        let budget = 1 + self.fence_event_budget(subject, true);
+        self.require_sequence_headroom(budget)?;
         let person = self.person_mut(subject)?;
         let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         let before = person.control;
@@ -1666,6 +1734,7 @@ impl IdentityRegister {
             &[IdentityActorRole::SubjectController],
             "begin-recovery",
         )?;
+        self.require_sequence_headroom(1)?;
         let person = self.person_mut(subject)?;
         let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         let before = person.control;
@@ -1748,6 +1817,8 @@ impl IdentityRegister {
             };
             checked_advance(membership.binding_epoch, "binding-epoch")?;
         }
+        // One control event plus one binding-epoch fence per live relation.
+        self.require_sequence_headroom(1 + live.len() as u64)?;
 
         let person = self.person_mut(subject)?;
         person.control = ControlState::Controlled;
@@ -1858,9 +1929,11 @@ impl IdentityRegister {
         }
 
         let fence = fence_for(transition);
-        // Pre-validated: a ceiling refusal must not land after the state has been written.
+        // Pre-validated: neither an epoch ceiling nor the journal ceiling may be discovered
+        // after the state has been written.
         let next_membership_epoch =
             checked_advance(membership.membership_epoch, "membership-epoch")?;
+        self.require_sequence_headroom(1)?;
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
@@ -1950,6 +2023,8 @@ impl IdentityRegister {
             .ok_or_else(|| IdentityError::UnknownMembership {
                 membership: pair_key(subject, application),
             })?;
+        // One departure transition plus one revoke per binding the departure will fence.
+        self.require_sequence_headroom(1 + self.live_bindings_of(&membership_id).len() as u64)?;
         self.transition_membership(
             actor,
             &membership_id,
@@ -2104,6 +2179,7 @@ impl IdentityRegister {
         // land after the binding state has already been written.
         let next_revision = checked_advance(binding.binding_revision, "binding-revision")?;
         let next_binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
+        self.require_sequence_headroom(1)?;
         if !after.holds_reservation() {
             self.key_reservations.remove(&binding.key.canonical());
         }
@@ -2691,6 +2767,8 @@ impl IdentityRegister {
             return Ok(());
         }
         let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
+        self.require_sequence_headroom(1)?;
+        let person = self.person_mut(subject)?;
         let before = person.disposition.as_token();
         person.disposition = PersonDisposition::Canonical;
         // A restored human needs a fresh controller and recovery grant: nothing about control
@@ -2756,6 +2834,12 @@ impl IdentityRegister {
         // Both counters validated before either is written.
         let next_membership_epoch = checked_advance(record.membership_epoch, "membership-epoch")?;
         let next_binding_epoch = checked_advance(record.binding_epoch, "binding-epoch")?;
+        self.require_sequence_headroom(1)?;
+        let record = self.memberships.get_mut(membership_id).ok_or_else(|| {
+            IdentityError::UnknownMembership {
+                membership: membership_id.to_string(),
+            }
+        })?;
         record.membership_epoch = next_membership_epoch;
         record.binding_epoch = next_binding_epoch;
         let state = record.state;
@@ -2845,15 +2929,34 @@ impl IdentityRegister {
                 state,
             });
         }
-        let rejoin_ordinal = self
+        // The rejoin ordinal is a monotonic per-(subject, application) counter like any other,
+        // and it was the one advance in the crate that was still unchecked. `restore` admits a
+        // membership parked at `u64::MAX - 1`, so one legitimate rejoin took the successor to
+        // `u64::MAX` and the rejoin after that overflowed — a panic in debug, a wrap to a
+        // reused handle-derivation input in release. It is now checked, and the allocation
+        // additionally stops one short of the ceiling so the register it produces is still
+        // restorable: a membership parked at `u64::MAX` is refused by `validate_invariants`.
+        // Both checks run before any mutation, so a ceiling refusal leaves nothing behind.
+        let rejoin_ordinal = match self
             .memberships
             .values()
             .filter(|membership| {
                 &membership.subject == subject && &membership.application == application
             })
-            .map(|membership| membership.rejoin_ordinal + 1)
+            .map(|membership| membership.rejoin_ordinal)
             .max()
-            .unwrap_or(0);
+        {
+            None => 0,
+            Some(highest) => {
+                let next = checked_advance(highest, "rejoin-ordinal")?;
+                if next == u64::MAX {
+                    return Err(IdentityError::OrdinalCeilingReached {
+                        counter: "rejoin-ordinal",
+                    });
+                }
+                next
+            }
+        };
         let predecessor = self
             .memberships
             .values()
@@ -2866,6 +2969,7 @@ impl IdentityRegister {
             .map(|membership| membership.membership_id.clone());
         let ordinal = self.next_membership_ordinal;
         let next_ordinal = checked_advance(ordinal, "membership")?;
+        self.require_sequence_headroom(1)?;
         let membership_id = MembershipId::new(format!("mem-{ordinal:012}"))?;
         self.next_membership_ordinal = next_ordinal;
         let handle = MembershipHandle::derive(
@@ -2951,6 +3055,7 @@ impl IdentityRegister {
         let next_binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
         let ordinal = self.next_binding_ordinal;
         let next_ordinal = checked_advance(ordinal, "binding")?;
+        self.require_sequence_headroom(1)?;
         let binding_id = BindingId::new(format!("bnd-{ordinal:012}"))?;
         self.next_binding_ordinal = next_ordinal;
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
@@ -3041,13 +3146,60 @@ impl IdentityRegister {
         Ok(())
     }
 
+    /// Prove the journal can absorb `events` more appends BEFORE the command mutates anything.
+    ///
+    /// The event-sequence ceiling is the one refusal every command shares, and it used to be
+    /// discovered inside [`Self::append`] — that is, after the command had already written its
+    /// state change. `register_application` installed the `ApplicationId -> TenantId` fact,
+    /// then failed the sequence advance, then returned `Err` with the application installed and
+    /// nothing journalled; a retry answered `Ok` (the idempotent same-tenant branch) having
+    /// never journalled the registration at all. Every mutating command now proves its journal
+    /// budget here first, so a ceiling refusal mutates nothing and leaves nothing installed.
+    fn require_sequence_headroom(&self, events: u64) -> Result<(), IdentityError> {
+        self.next_sequence.checked_add(events).map(|_| ()).ok_or(
+            IdentityError::OrdinalCeilingReached {
+                counter: "sequence",
+            },
+        )
+    }
+
+    /// How many events [`Self::fence_subject`] will journal for this subject right now. It is
+    /// derived from current state rather than guessed, so a composite command can prove its
+    /// whole journal budget before its first write.
+    fn fence_event_budget(&self, subject: &SubjectId, quarantine_bindings: bool) -> u64 {
+        self.memberships
+            .values()
+            .filter(|membership| {
+                &membership.subject == subject
+                    && next_membership_state(membership.state, MembershipTransition::Suspend)
+                        .is_some()
+            })
+            .map(|membership| {
+                let bindings = if quarantine_bindings {
+                    self.bindings
+                        .values()
+                        .filter(|binding| {
+                            binding.membership_id == membership.membership_id
+                                && binding.state == BindingState::Active
+                        })
+                        .count() as u64
+                } else {
+                    0
+                };
+                1 + bindings
+            })
+            .sum()
+    }
+
     /// Journal one accepted fact.
     ///
     /// It is fallible for one reason only: the monotonic sequence counter is checked rather
     /// than incremented blindly, so the log can never wrap to a reused sequence and make the
-    /// journal ambiguous. Every command that appends already returns a typed refusal, and the
-    /// multi-mutation commands (merge, split, recovery completion) run on a working clone, so a
-    /// ceiling refusal here is a refusal of the whole command rather than a partial write.
+    /// journal ambiguous. Every command that appends already returns a typed refusal, every
+    /// command pre-validates its journal budget through [`Self::require_sequence_headroom`]
+    /// before its first mutation, and the multi-mutation commands (merge, split, recovery
+    /// completion) additionally run on a working clone, so a ceiling refusal here is a refusal
+    /// of the whole command rather than a partial write.
     fn append(
         &mut self,
         actor: &IdentityActor,
@@ -3156,6 +3308,13 @@ fn fence_for(transition: MembershipTransition) -> DependencyFence {
     }
 }
 
+/// Compare the role the caller ASSERTED against the roles a transition models as competent to
+/// apply it.
+///
+/// This is not an access control. [`IdentityActor`] is caller-constructed, so this function can
+/// only ever check that the caller declared a role the command models — never that the caller
+/// holds it. A refusal here means "the caller declared the wrong role", not "an unauthorized
+/// party was stopped". See the crate-level "THE IN-PROCESS TRUST BOUNDARY" section.
 fn require_role(
     actor: &IdentityActor,
     allowed: &'static [IdentityActorRole],
@@ -6058,5 +6217,257 @@ mod tests {
                 .unwrap_err(),
             IdentityError::RestoreInvariantViolated { .. }
         ));
+    }
+    /// A departed relation: the membership is `terminated` and its binding `revoked`, so
+    /// neither holds a reservation and neither is reachable through `pair_reservations` or
+    /// `key_reservations`. That is exactly the shape in which a key/record identity mismatch
+    /// escapes every OTHER structural check, which is why the map-key test uses it.
+    fn departed_fixture() -> (IdentityRegister, MembershipId, BindingId) {
+        let mut register = register();
+        let record = direct_signup(&mut register, "alice", APP_A, "user-1");
+        let membership = record.membership.clone().unwrap();
+        let binding = record.binding.clone().unwrap();
+        activate_person(&mut register, "alice", &membership);
+        register
+            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .unwrap();
+        register
+            .close_departure(&controller(), &membership)
+            .unwrap();
+        (register, membership, binding)
+    }
+
+    /// B4, the half of it that is a real validator gap rather than the trust boundary:
+    /// `validate_invariants` iterated every keyed map by `values()` and never compared a map KEY
+    /// to the identity the record under it carries. The command methods only ever write
+    /// `map[record.id] = record`, so a snapshot that files a record under a foreign key installs
+    /// state no command could produce, and every later lookup — `persons.get(&subject)`,
+    /// `memberships.get(id)`, `bindings.get(id)`, `merges.get(&case)` — answers with a record
+    /// naming something other than what was asked for.
+    ///
+    /// Every case below is deliberately chosen so no OTHER invariant catches it: the person
+    /// mismatch keeps both subjects present, and the membership and binding mismatches use a
+    /// departed relation that holds no reservation. Deleting the key/record identity checks
+    /// makes all four of these restores succeed.
+    #[test]
+    fn restore_refuses_every_map_key_that_disagrees_with_its_record() {
+        // A person record filed under one subject while carrying another.
+        let mut register = register();
+        let _ = settled_person(&mut register, "alice", APP_A, "user-1");
+        let _ = settled_person(&mut register, "alias", APP_B, "user-2b");
+        let mut persons = serde_json::to_value(&register).unwrap();
+        persons["persons"]["alias"]["subject"] = serde_json::json!("alice");
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&persons).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        let (departed, membership, binding) = departed_fixture();
+        let snapshot = serde_json::to_value(&departed).unwrap();
+
+        // A membership record filed under a key that is not its own membership identifier.
+        let mut memberships = snapshot.clone();
+        let record = memberships["memberships"]
+            .as_object_mut()
+            .unwrap()
+            .remove(membership.as_str())
+            .unwrap();
+        memberships["memberships"]["mem-000000000999"] = record;
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&memberships).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // A binding record filed under a key that is not its own binding identifier.
+        let mut bindings = snapshot;
+        let record = bindings["bindings"]
+            .as_object_mut()
+            .unwrap()
+            .remove(binding.as_str())
+            .unwrap();
+        bindings["bindings"]["bnd-000000000999"] = record;
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&bindings).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // A merge record filed under a case identifier other than the one it names.
+        let (mut merged, _a, _b, _c) = merge_fixture();
+        merge(&mut merged, BTreeSet::new());
+        let mut merges = serde_json::to_value(&merged).unwrap();
+        merges["merges"]["case-merge"]["case"] = serde_json::json!("case-other");
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&merges).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+    }
+
+    /// M5.1: the rejoin ordinal was the one counter advance left unchecked. `restore` admits a
+    /// membership parked at `u64::MAX - 1`, so a legitimate rejoin took the successor to
+    /// `u64::MAX` and the rejoin after that overflowed — a panic in debug, a wrap to a reused
+    /// handle-derivation input in release. The advance is checked now, and it stops one short of
+    /// the ceiling so the register it produces is still restorable.
+    #[test]
+    fn the_rejoin_ordinal_advance_refuses_at_its_ceiling() {
+        let (register, membership, _binding) = departed_fixture();
+        let mut snapshot = serde_json::to_value(&register).unwrap();
+
+        // A rejoin ordinal parked AT the ceiling is refused outright, like every other counter.
+        let mut parked = snapshot.clone();
+        parked["memberships"][membership.as_str()]["rejoin_ordinal"] = serde_json::json!(u64::MAX);
+        assert!(matches!(
+            IdentityRegister::restore(&serde_json::to_vec(&parked).unwrap()).unwrap_err(),
+            IdentityError::RestoreInvariantViolated { .. }
+        ));
+
+        // One below the ceiling is admissible, so the handle must be re-derived for it: the
+        // rejoin ordinal is a handle-derivation input and `restore` re-derives every handle.
+        let handle_key = HandleDerivationKey::new("operator-handle-key").unwrap();
+        let stale = register.membership(&membership).unwrap().handle.to_string();
+        let fresh =
+            MembershipHandle::derive(&handle_key, &application(APP_A), &membership, u64::MAX - 1)
+                .to_string();
+        snapshot["memberships"][membership.as_str()]["rejoin_ordinal"] =
+            serde_json::json!(u64::MAX - 1);
+        snapshot["memberships"][membership.as_str()]["handle"] = serde_json::json!(fresh);
+        for entry in snapshot["issued_handles"].as_array_mut().unwrap() {
+            if entry.as_str() == Some(stale.as_str()) {
+                *entry = serde_json::json!(fresh);
+            }
+        }
+        let mut register =
+            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        // The rejoin would have to allocate `u64::MAX`, so it refuses — and mutates nothing.
+        let before = serde_json::to_vec(&register).unwrap();
+        assert_eq!(
+            register
+                .create_or_bind(CreateOrBindRequest {
+                    actor: controller(),
+                    authenticated: account_login(
+                        &register,
+                        APP_A,
+                        "user-1",
+                        ProofClass::ApplicationCredential,
+                    ),
+                    application: application(APP_A),
+                    route: CreationRoute::DirectSignup,
+                    branch: CeremonyBranch::BindExistingPerson {
+                        subject: subject("alice"),
+                    },
+                })
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "rejoin-ordinal"
+            }
+        );
+        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+    }
+
+    /// M5.2: `register_application` inserted the registry fact and only THEN discovered the
+    /// event-sequence ceiling inside `append`, so it returned `Err` with the application
+    /// installed and nothing journalled — and a retry answered `Ok` through the idempotent
+    /// same-tenant branch, having never journalled the registration at all. Every mutating
+    /// command now proves its journal budget before its first write.
+    #[test]
+    fn register_application_refuses_atomically_at_the_sequence_ceiling() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let mut snapshot = serde_json::to_value(&register).unwrap();
+        snapshot["next_sequence"] = serde_json::json!(u64::MAX - 1);
+        let mut register =
+            IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        // The last journal slot is consumable.
+        register
+            .register_application(
+                &registry(),
+                application("app-three"),
+                TenantId::new(TENANT).unwrap(),
+            )
+            .unwrap();
+
+        // The next registration has no slot. It must refuse AND leave no application installed.
+        let before = serde_json::to_vec(&register).unwrap();
+        assert_eq!(
+            register
+                .register_application(
+                    &registry(),
+                    application("app-four"),
+                    TenantId::new(TENANT).unwrap(),
+                )
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "sequence"
+            }
+        );
+        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+        assert!(
+            serde_json::to_value(&register).unwrap()["applications"]
+                .get("app-four")
+                .is_none()
+        );
+        // And the retry does not launder the refusal into a success: with nothing installed,
+        // the idempotent same-tenant branch is unreachable and the ceiling refusal stands.
+        assert_eq!(
+            register
+                .register_application(
+                    &registry(),
+                    application("app-four"),
+                    TenantId::new(TENANT).unwrap(),
+                )
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "sequence"
+            }
+        );
+
+        // The same discipline holds for the other command classes at the same ceiling: each
+        // refuses on the journal budget rather than after writing its state change.
+        let refusals = [
+            register
+                .link_binding(
+                    &controller(),
+                    &subject("alice"),
+                    &application(APP_A),
+                    &account_login(
+                        &register,
+                        APP_A,
+                        "user-9",
+                        ProofClass::ApplicationCredential,
+                    ),
+                )
+                .map(|_| ())
+                .unwrap_err(),
+            register
+                .transition_membership(
+                    &authorized_for(MembershipTransition::Leave),
+                    &membership,
+                    MembershipTransition::Leave,
+                    "ceiling",
+                )
+                .map(|_| ())
+                .unwrap_err(),
+            register
+                .open_resolution_case(
+                    &adjudicator(),
+                    &subject("alice"),
+                    case("case-ceiling"),
+                    DuplicateRiskDecision::Contested,
+                )
+                .unwrap_err(),
+            register
+                .record_compromise(&adjudicator(), &subject("alice"), "ceiling")
+                .unwrap_err(),
+        ];
+        for refusal in refusals {
+            assert_eq!(
+                refusal,
+                IdentityError::OrdinalCeilingReached {
+                    counter: "sequence"
+                }
+            );
+        }
+        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
     }
 }

@@ -18,6 +18,26 @@
 //! records name their artifacts in the clear, because policy sets, rules, and grants are
 //! operator-authored control state rather than protected subject data, and an audit that
 //! could not say which policy was activated would not be an audit.
+//!
+//! ## The log is bounded, and running out of room denies
+//!
+//! Every decision appends a record and nothing removes one, so an in-memory log grows with
+//! request volume without limit. [`MAX_EVENT_LOG_RECORDS`] is a declared capacity, and the
+//! chosen failure mode at capacity is **fail-closed**: the log is never truncated, never
+//! rotated, and never allowed to drop a record silently.
+//!
+//! - An administrative operation (activation, retirement, grant, revocation) checks capacity
+//!   *before* it mutates anything and refuses with [`crate::error::AuthzError::EventLogFull`],
+//!   so the state change and its record are all-or-nothing.
+//! - A decision cannot refuse — [`crate::pdp::PolicyDecisionPoint::decide`] is total — so a full
+//!   log makes every subsequent decision deny with
+//!   [`crate::decision::DenyReason::EvaluationFailure`]. No permit is issued that could not be
+//!   recorded.
+//!
+//! Dropping records instead would mean an authorization whose audit trail is knowably
+//! incomplete, and an audit that silently stops is worse than one that stops loudly. The
+//! capacity is a in-memory-wave limit; a persisted, rotating journal is the later seam, and is
+//! recorded as a limitation.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +47,12 @@ use crate::{
         ActorId, ApplicationId, ContextEpoch, DelegationId, PolicySetId, PolicyVersion,
         RevocationEpoch,
     },
+    error::AuthzError,
 };
+
+/// The declared maximum number of records the in-memory log holds. Reaching it refuses
+/// administrative operations and denies every decision; see this module's "the log is bounded".
+pub const MAX_EVENT_LOG_RECORDS: usize = 262_144;
 
 /// One appended fact.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -88,22 +113,71 @@ pub struct AuthzEventRecord {
     pub event: AuthzEvent,
 }
 
+fn default_capacity() -> usize {
+    MAX_EVENT_LOG_RECORDS
+}
+
 /// Append-only, deterministic, in-memory. There is no removal method and no mutation method.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+///
+/// The declared capacity is not serialized: it is a property of the running decision point, not
+/// of the history it recorded, and a stored log that could name its own capacity would be
+/// choosing how much a restoring process may still record.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthzEventLog {
     records: Vec<AuthzEventRecord>,
+    #[serde(skip, default = "default_capacity")]
+    capacity: usize,
+}
+
+impl Default for AuthzEventLog {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AuthzEventLog {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(MAX_EVENT_LOG_RECORDS)
     }
 
-    pub(crate) fn append(&mut self, event: AuthzEvent) -> u64 {
+    /// A log with an explicitly declared capacity. Declaring one is an operator decision, so it
+    /// is made once, at construction, and never changes for a live log.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            records: Vec::new(),
+            capacity,
+        }
+    }
+
+    /// The declared maximum number of records this log will hold.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Whether the log has reached its declared capacity and can accept nothing further.
+    pub fn is_full(&self) -> bool {
+        self.records.len() >= self.capacity
+    }
+
+    /// Refuse *before* a caller mutates authority state it would then be unable to record.
+    pub(crate) fn ensure_capacity(&self) -> Result<(), AuthzError> {
+        if self.is_full() {
+            return Err(AuthzError::EventLogFull {
+                capacity: self.capacity,
+            });
+        }
+        Ok(())
+    }
+
+    /// Append one record, or refuse. There is no truncating, rotating, or dropping arm: a
+    /// record that cannot be kept means the operation that would have produced it must not
+    /// happen.
+    pub(crate) fn append(&mut self, event: AuthzEvent) -> Result<u64, AuthzError> {
+        self.ensure_capacity()?;
         let sequence = self.records.len() as u64 + 1;
         self.records.push(AuthzEventRecord { sequence, event });
-        sequence
+        Ok(sequence)
     }
 
     pub fn records(&self) -> &[AuthzEventRecord] {

@@ -3,8 +3,10 @@
 //! Every issue, verify, revoke, and recovery transition in this crate appends exactly one
 //! entry here. That is enforced structurally rather than by discipline: [`AuthnJournal`]
 //! has no public `append`, so the only code that can write an entry is a transition in this
-//! crate, and every transition takes `&mut AuthnJournal` in its signature — a caller cannot
-//! invoke one without supplying the log it will write to.
+//! crate, and the journal a transition writes to is not a parameter at all — it is a private
+//! field of the [`SessionAuthority`](crate::session::SessionAuthority) taking the transition,
+//! so a caller can neither skip it nor choose which log a transition is recorded in. A
+//! refusal taken by one authority is therefore in that authority's journal and no other's.
 //!
 //! The log is append-only, sequence-numbered from zero, and chained: each entry's digest
 //! covers the previous entry's digest, so a later journaling layer can commit one head

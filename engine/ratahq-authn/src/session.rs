@@ -15,12 +15,33 @@
 //! profile, factor class, the issuing authentication fact's digest, issue and absolute
 //! expiry, idle lifetime, session epoch, and signing-key identity. The signature is an
 //! integrity binding on the server's own record. It is deliberately **not** a self-contained
-//! authority artifact: [`SessionAuthority::verify`] cannot be called without the live
-//! [`SessionStore`] and the live [`RevocationState`], so there is no code path — not even a
+//! authority artifact: [`SessionAuthority::verify`] reads the live [`SessionStore`] and the
+//! live [`RevocationState`] the authority **owns**, so there is no code path — not even a
 //! mistaken one — that accepts a well-signed claim without consulting current revocation.
 //! A stale claim can therefore never outlive the state that governs it, which is exactly
 //! the "no self-contained JWT whose stale claims bypass current policy" refusal of the
 //! selected stack.
+//!
+//! # One authority owns all of its authoritative state
+//!
+//! The session store, the revocation state, the registered provider routes, the
+//! [`FactConsumptionLedger`], and the journal are **private fields of
+//! [`SessionAuthority`]**, not arguments. That is a correctness property and not tidiness:
+//! when they were parameters, "current state" was whatever the caller passed at that call, so
+//! two consumption ledgers (or one cloned before a spend) minted two sessions from one fact
+//! inside a single process, and a hand-built revocation state could stamp a fact with an epoch
+//! no revocation would ever displace. `SessionAuthority` is correspondingly **not `Clone`**:
+//! cloning it would fork exactly that state.
+//!
+//! # IN-PROCESS TRUST BOUNDARY
+//!
+//! What the paragraph above buys is bounded, and the bound must be stated: single use holds
+//! **per authority, and therefore per process**. Two processes, or one process restarted, hold
+//! two ledgers and two revocation states, so one authentication fact can mint **one session
+//! per process** and a restart forgets every spend. Nothing in this crate coordinates them.
+//! Closing that requires an owning service with shared authoritative state, which does not
+//! exist yet. See also [`crate::provider`]: a caller that constructs the provider assertion is
+//! asserting the ceremony happened, and no cryptographic proof of it is verified here.
 //!
 //! # Revocation propagates two ways
 //!
@@ -38,7 +59,7 @@
 //! Revoking sessions is not enough if the thing that mints them survives. An
 //! [`AuthenticationFact`] is therefore single-use and re-validated against live state at the
 //! moment of issue: it is not `Clone`, it records the epoch of its family at mint time and is
-//! refused when that epoch has since advanced, it is spent against a
+//! refused when that epoch has since advanced, it is spent against the authority's own
 //! [`FactConsumptionLedger`], it is refused past the authority's declared maximum fact age,
 //! its provider route must still be registered unchanged, and its profile's factor class,
 //! namespace, and user-verification requirement are re-derived rather than trusted. A
@@ -86,7 +107,7 @@ use crate::{
     },
     fact::{AuthenticationFact, FactConsumptionLedger, FactOrigin},
     journal::{AuthnEventKind, AuthnJournal},
-    provider::ProviderRouteRegistry,
+    provider::{ProviderRoute, ProviderRouteRegistry},
 };
 
 /// Domain separator for the session-claim signing message. It is inside the signed bytes,
@@ -353,14 +374,20 @@ pub struct SessionRecord {
 }
 
 /// The live session store.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+///
+/// Owned by exactly one [`SessionAuthority`] and readable through
+/// [`SessionAuthority::store`]. There is no public constructor and no API that accepts one,
+/// so a caller cannot present a store of its own choosing to a lifecycle transition.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct SessionStore {
     records: BTreeMap<SessionIdVerifier, SessionRecord>,
 }
 
 impl SessionStore {
-    pub fn new() -> Self {
-        Self::default()
+    pub(crate) fn new() -> Self {
+        Self {
+            records: BTreeMap::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -405,7 +432,13 @@ pub enum RevocationCause {
 /// - a per-session revocation list, keyed by verifier;
 /// - monotonic epochs per application and per subject binding. A claim recorded below the
 ///   effective epoch of its family is displaced without any record being touched.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+///
+/// Owned by exactly one [`SessionAuthority`] and readable through
+/// [`SessionAuthority::revocations`]. There is no public constructor and no API that accepts
+/// one: a caller-supplied "current state" is not current state, and a hand-built one whose
+/// family epoch sat *above* the live epoch used to let a fact be minted with an epoch that no
+/// later revocation could displace.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct RevocationState {
     application_epochs: BTreeMap<ApplicationId, SessionEpoch>,
     binding_epochs: BTreeMap<SubjectBindingHandle, SessionEpoch>,
@@ -413,8 +446,12 @@ pub struct RevocationState {
 }
 
 impl RevocationState {
-    pub fn new() -> Self {
-        Self::default()
+    pub(crate) fn new() -> Self {
+        Self {
+            application_epochs: BTreeMap::new(),
+            binding_epochs: BTreeMap::new(),
+            revoked_sessions: BTreeMap::new(),
+        }
     }
 
     /// The epoch a session for this application and binding must have been issued at or
@@ -550,6 +587,12 @@ pub struct IssuedSession {
 /// It carries the declared control facts of the session and no authority. A consumer that
 /// wants to know whether an action is permitted asks the authorization module with this in
 /// hand; it never reads permission out of this value, because there is none to read.
+///
+/// It **is** `Clone`, deliberately, and that is not a second right: it is the *result* of one
+/// verification at `verified_at`, it grants nothing, and it cannot be presented to anything —
+/// only a [`SessionId`] can, and only through [`SessionAuthority::verify`] against live state.
+/// A copy of it is as stale as the original, which is why a consumer re-verifies per use
+/// rather than retaining one of these.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedSession {
     claim: SessionClaim,
@@ -579,25 +622,46 @@ impl VerifiedSession {
 // ---------------------------------------------------------------------------
 
 /// The session authority: the configured verification key, the declared assurance catalog,
-/// and the declared maximum age of an authentication fact it will mint a session from. Every
-/// lifecycle transition goes through it, and every transition writes to the journal it is
-/// handed.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// the declared maximum age of an authentication fact it will mint a session from — and all
+/// of the live state those decisions are taken against.
+///
+/// # It owns its state, and is therefore not `Clone`
+///
+/// The registered provider routes, the session store, the revocation state, the fact
+/// consumption ledger, and the journal are private fields. Nothing accepts them as arguments,
+/// so there is no call at which a caller chooses which "current state" a decision is taken
+/// against, and no way to hold two ledgers for one fact. Cloning an authority would recreate
+/// exactly that, so `SessionAuthority` is not `Clone`.
+///
+/// **The bound on that guarantee:** it is per authority, and an authority lives in one
+/// process. See the module's *IN-PROCESS TRUST BOUNDARY* section.
+#[derive(Debug)]
 pub struct SessionAuthority {
     verification_key: SessionVerificationKey,
     catalog: AssuranceCatalog,
     max_authentication_fact_age_seconds: u64,
+    routes: ProviderRouteRegistry,
+    store: SessionStore,
+    revocations: RevocationState,
+    consumed: FactConsumptionLedger,
+    journal: AuthnJournal,
 }
 
 impl SessionAuthority {
-    /// Build an authority. `max_authentication_fact_age_seconds` is operator configuration,
-    /// not a constant invented here: it is the window inside which a ceremony's evidence may
-    /// still be spent for a session. Zero is refused, because a zero window would refuse
-    /// every issue for a reason no configuration named.
+    /// Build an authority, with the provider routes the operator has registered.
+    ///
+    /// `max_authentication_fact_age_seconds` is operator configuration, not a constant
+    /// invented here: it is the window inside which a ceremony's evidence may still be spent
+    /// for a session. Zero is refused, because a zero window would refuse every issue for a
+    /// reason no configuration named.
+    ///
+    /// The store, revocation state, consumption ledger and journal start empty and belong to
+    /// this authority for its lifetime.
     pub fn new(
         verification_key: SessionVerificationKey,
         catalog: AssuranceCatalog,
         max_authentication_fact_age_seconds: u64,
+        routes: ProviderRouteRegistry,
     ) -> Result<Self, AuthnError> {
         if max_authentication_fact_age_seconds == 0 {
             return Err(AuthnError::SessionAuthorityRefused {
@@ -609,6 +673,11 @@ impl SessionAuthority {
             verification_key,
             catalog,
             max_authentication_fact_age_seconds,
+            routes,
+            store: SessionStore::new(),
+            revocations: RevocationState::new(),
+            consumed: FactConsumptionLedger::new(),
+            journal: AuthnJournal::new(),
         })
     }
 
@@ -618,6 +687,57 @@ impl SessionAuthority {
 
     pub fn max_authentication_fact_age_seconds(&self) -> u64 {
         self.max_authentication_fact_age_seconds
+    }
+
+    /// This authority's live session store. Read-only to a caller.
+    pub fn store(&self) -> &SessionStore {
+        &self.store
+    }
+
+    /// This authority's live revocation state. Read-only to a caller: it is advanced only by
+    /// this authority's own revocation transitions.
+    pub fn revocations(&self) -> &RevocationState {
+        &self.revocations
+    }
+
+    /// The provider routes registered with this authority right now.
+    pub fn routes(&self) -> &ProviderRouteRegistry {
+        &self.routes
+    }
+
+    /// This authority's fact consumption ledger. Read-only: a fact is spent by
+    /// [`issue`](Self::issue) and by nothing else.
+    pub fn consumption_ledger(&self) -> &FactConsumptionLedger {
+        &self.consumed
+    }
+
+    /// The chained event log of every transition this authority has taken.
+    pub fn journal(&self) -> &AuthnJournal {
+        &self.journal
+    }
+
+    pub(crate) fn journal_mut(&mut self) -> &mut AuthnJournal {
+        &mut self.journal
+    }
+
+    /// Crate-private, test-only mutable access to the store, so a test can tamper with a
+    /// stored record the way a compromised database would. It is `pub(crate)` and behind
+    /// `cfg(test)`, so no caller of this crate can reach it.
+    #[cfg(test)]
+    pub(crate) fn store_mut(&mut self) -> &mut SessionStore {
+        &mut self.store
+    }
+
+    /// Register a provider route. Registering an edited route adds a new fingerprint rather
+    /// than updating an old one, so the previous configuration stops being registered.
+    pub fn register_route(&mut self, route: ProviderRoute) -> &mut Self {
+        self.routes.register(route);
+        self
+    }
+
+    /// Withdraw a route by fingerprint. A fact admitted under it stops issuing.
+    pub fn withdraw_route(&mut self, fingerprint: &str) -> bool {
+        self.routes.withdraw(fingerprint)
     }
 
     /// Issue a session from an authentication fact.
@@ -648,24 +768,29 @@ impl SessionAuthority {
     ///   one session ever. The spend is recorded only after every other check has passed, so
     ///   a refusal never burns a fact a caller could still legitimately use.
     ///
-    /// The argument list is long on purpose: every one of the signer, the live store, the
-    /// live revocation state, the live route registry, the live consumption ledger, the
-    /// instant, and the journal is a dependency this transition must not be able to skip.
-    /// Bundling them into a context struct would let a caller construct one with a stale or
-    /// empty revocation state, which is exactly the failure this signature makes impossible.
-    #[allow(clippy::too_many_arguments)]
+    /// Only the signer, the fact, the identifier and the instant are arguments. The live
+    /// store, revocation state, route registry, consumption ledger and journal are this
+    /// authority's own fields. An earlier version took each of them per call, which meant the
+    /// **caller** decided which consumption ledger a fact was spent against — so two ledgers,
+    /// or one cloned before the spend, minted two sessions from one fact in a single process.
+    /// One authority now has exactly one of each, and a fact cannot be spent twice against it.
     pub fn issue(
-        &self,
+        &mut self,
         signer: &SessionSigner,
         fact: &AuthenticationFact,
         session_id: SessionId,
-        store: &mut SessionStore,
-        revocations: &RevocationState,
-        routes: &ProviderRouteRegistry,
-        consumed: &mut FactConsumptionLedger,
         now: UnixSeconds,
-        journal: &mut AuthnJournal,
     ) -> Result<IssuedSession, AuthnError> {
+        let Self {
+            verification_key,
+            catalog,
+            max_authentication_fact_age_seconds,
+            routes,
+            store,
+            revocations,
+            consumed,
+            journal,
+        } = self;
         // Every refused issue transition appends exactly one journal entry before returning,
         // so the "complete" journal claim holds across issue as it does across verify,
         // revoke, and recovery. The fact names the application and subject binding even on a
@@ -681,13 +806,13 @@ impl SessionAuthority {
                     detail,
                 );
             };
-        if signer.key_id() != self.verification_key.key_id()
-            || signer.verification_key_hex() != encode_hex(self.verification_key.key.as_bytes())
+        if signer.key_id() != verification_key.key_id()
+            || signer.verification_key_hex() != encode_hex(verification_key.key.as_bytes())
         {
             let detail = format!(
                 "signer {} does not match the configured verification key {}",
                 signer.key_id(),
-                self.verification_key.key_id()
+                verification_key.key_id()
             );
             journal_refusal(
                 journal,
@@ -703,11 +828,11 @@ impl SessionAuthority {
         // validated under a different catalog — even one that declares a profile of the same
         // name — is refused, so factor-class/namespace/user-verification agreement cannot be
         // laundered across catalogs by resolving the profile name in a second catalog here.
-        if fact.catalog_fingerprint() != self.catalog.fingerprint() {
+        if fact.catalog_fingerprint() != catalog.fingerprint() {
             let detail = format!(
                 "fact was validated under catalog {} but this authority uses catalog {}",
                 fact.catalog_fingerprint(),
-                self.catalog.fingerprint()
+                catalog.fingerprint()
             );
             journal_refusal(
                 journal,
@@ -719,7 +844,7 @@ impl SessionAuthority {
                 detail,
             });
         }
-        let profile = match self.catalog.resolve(fact.assurance_profile()) {
+        let profile = match catalog.resolve(fact.assurance_profile()) {
             Ok(profile) => profile,
             Err(error) => {
                 journal_refusal(
@@ -816,7 +941,7 @@ impl SessionAuthority {
         let authenticated_at = fact.authenticated_at();
         let stale = now < authenticated_at
             || now.as_u64().saturating_sub(authenticated_at.as_u64())
-                > self.max_authentication_fact_age_seconds;
+                > *max_authentication_fact_age_seconds;
         if stale {
             return Err(refuse_issue(
                 journal,
@@ -824,7 +949,7 @@ impl SessionAuthority {
                 format!(
                     "fact authenticated at {authenticated_at} is outside the declared \
                      maximum age of {} seconds at {now}",
-                    self.max_authentication_fact_age_seconds
+                    *max_authentication_fact_age_seconds
                 ),
                 "authenticated_at",
                 authenticated_at.to_string(),
@@ -952,13 +1077,10 @@ impl SessionAuthority {
         })
     }
 
-    /// The lifecycle position of a stored record against live state, without side effects.
-    pub fn lifecycle(
-        &self,
-        record: &SessionRecord,
-        revocations: &RevocationState,
-        now: UnixSeconds,
-    ) -> SessionLifecycle {
+    /// The lifecycle position of a stored record against this authority's live state, without
+    /// side effects.
+    pub fn lifecycle(&self, record: &SessionRecord, now: UnixSeconds) -> SessionLifecycle {
+        let revocations = &self.revocations;
         if let Some(cause) = revocations.revocation_cause(&record.claim.session_id_verifier) {
             return SessionLifecycle::Revoked(cause);
         }
@@ -981,33 +1103,50 @@ impl SessionAuthority {
 
     /// Verify a presented session identifier.
     ///
-    /// The live [`SessionStore`] and [`RevocationState`] are required parameters. There is
-    /// no overload that omits them, so a well-signed but revoked or epoch-displaced claim
-    /// has no path to acceptance.
+    /// The live [`SessionStore`] and [`RevocationState`] this reads are the authority's own,
+    /// and [`check`](Self::check) — the whole of the decision — takes the live revocation
+    /// state as a required parameter. There is no path, and no overload, by which a
+    /// well-signed but revoked or epoch-displaced claim is accepted.
     ///
     /// Order of checks: existence, identifier binding, claim shape and key identity,
     /// signature, **revocation**, **epoch**, then time bounds. Revocation and epoch are
     /// checked before expiry so a revoked session is reported as revoked rather than as
     /// merely stale.
     pub fn verify(
-        &self,
+        &mut self,
         presented: &SessionId,
-        store: &mut SessionStore,
-        revocations: &RevocationState,
         now: UnixSeconds,
-        journal: &mut AuthnJournal,
     ) -> Result<VerifiedSession, SessionRejection> {
+        let Self {
+            verification_key,
+            catalog,
+            store,
+            revocations,
+            journal,
+            ..
+        } = self;
         let verifier = presented.verifier();
         let Some(record) = store.records.get(&verifier).cloned() else {
             // Nothing is journaled with a subject binding here: an unknown identifier names
             // no subject, and inventing one would leak whether an identifier exists.
-            return Err(self.refuse_unbound(journal, now, SessionRejection::UnknownSession));
+            return Err(Self::refuse_unbound(
+                journal,
+                now,
+                SessionRejection::UnknownSession,
+            ));
         };
         let claim = record.claim.clone();
         let application = claim.application.clone();
         let binding = claim.subject_binding.clone();
 
-        let outcome = self.check(&record, &verifier, revocations, now);
+        let outcome = Self::check(
+            verification_key,
+            catalog,
+            &record,
+            &verifier,
+            revocations,
+            now,
+        );
         match outcome {
             Err(rejection) => {
                 journal.append(
@@ -1048,7 +1187,6 @@ impl SessionAuthority {
     }
 
     fn refuse_unbound(
-        &self,
         journal: &mut AuthnJournal,
         now: UnixSeconds,
         rejection: SessionRejection,
@@ -1068,8 +1206,13 @@ impl SessionAuthority {
         rejection
     }
 
+    /// The whole verification decision, over one stored record and the **live revocation
+    /// state**. It is an associated function taking the state explicitly rather than reading
+    /// it from `&self`, so the dependency is visible in the signature: there is no way to
+    /// reach a verdict here without the revocation state being present.
     fn check(
-        &self,
+        verification_key: &SessionVerificationKey,
+        catalog: &AssuranceCatalog,
         record: &SessionRecord,
         presented_verifier: &SessionIdVerifier,
         revocations: &RevocationState,
@@ -1085,12 +1228,12 @@ impl SessionAuthority {
         if claim.schema_version != SESSION_CLAIM_SCHEMA_VERSION {
             return Err(SessionRejection::SchemaVersionUnknown);
         }
-        if &claim.signing_key_id != self.verification_key.key_id() {
+        if &claim.signing_key_id != verification_key.key_id() {
             return Err(SessionRejection::SigningKeyIdentityMismatch);
         }
         let signature_bytes = decode_hex::<SIGNATURE_BYTES>(&record.signature_hex)
             .ok_or(SessionRejection::MalformedSignature)?;
-        self.verification_key
+        verification_key
             .key
             .verify_strict(
                 &claim.signing_message(),
@@ -1107,7 +1250,7 @@ impl SessionAuthority {
             return Err(SessionRejection::EpochDisplaced);
         }
 
-        if self.catalog.resolve(&claim.assurance_profile).is_err() {
+        if catalog.resolve(&claim.assurance_profile).is_err() {
             return Err(SessionRejection::AssuranceProfileUndeclared);
         }
         if now < claim.issued_at {
@@ -1129,14 +1272,17 @@ impl SessionAuthority {
 
     /// Revoke exactly one session. Idempotent in effect: the first recorded cause stands.
     pub fn revoke_session(
-        &self,
+        &mut self,
         verifier: &SessionIdVerifier,
         cause: RevocationCause,
-        store: &SessionStore,
-        revocations: &mut RevocationState,
         now: UnixSeconds,
-        journal: &mut AuthnJournal,
     ) {
+        let Self {
+            store,
+            revocations,
+            journal,
+            ..
+        } = self;
         let record = store.get(verifier);
         let application = record.map(|record| record.claim.application.clone());
         let binding = record.map(|record| record.claim.subject_binding.clone());
@@ -1160,14 +1306,17 @@ impl SessionAuthority {
     /// Revoke every session of one subject binding by advancing its epoch. No record is
     /// read or written: every claim below the new epoch is displaced at once.
     pub fn revoke_binding_family(
-        &self,
+        &mut self,
         application: &ApplicationId,
         binding: &SubjectBindingHandle,
         cause: RevocationCause,
-        revocations: &mut RevocationState,
         now: UnixSeconds,
-        journal: &mut AuthnJournal,
     ) -> SessionEpoch {
+        let Self {
+            revocations,
+            journal,
+            ..
+        } = self;
         let epoch = revocations.advance_binding_epoch(binding);
         journal.append(
             AuthnEventKind::SessionFamilyRevoked,
@@ -1186,13 +1335,16 @@ impl SessionAuthority {
 
     /// Revoke every session of one application by advancing its epoch.
     pub fn revoke_application_family(
-        &self,
+        &mut self,
         application: &ApplicationId,
         cause: RevocationCause,
-        revocations: &mut RevocationState,
         now: UnixSeconds,
-        journal: &mut AuthnJournal,
     ) -> SessionEpoch {
+        let Self {
+            revocations,
+            journal,
+            ..
+        } = self;
         let epoch = revocations.advance_application_epoch(application);
         journal.append(
             AuthnEventKind::SessionFamilyRevoked,
@@ -1212,14 +1364,17 @@ impl SessionAuthority {
     /// Record a credential or session compromise: the subject's whole family is revoked,
     /// and the named session, if any, is additionally listed.
     pub fn record_compromise(
-        &self,
+        &mut self,
         application: &ApplicationId,
         binding: &SubjectBindingHandle,
         implicated: Option<&SessionIdVerifier>,
-        revocations: &mut RevocationState,
         now: UnixSeconds,
-        journal: &mut AuthnJournal,
     ) -> SessionEpoch {
+        let Self {
+            revocations,
+            journal,
+            ..
+        } = self;
         if let Some(verifier) = implicated {
             revocations
                 .record_session_revocation(verifier.clone(), RevocationCause::CredentialCompromise);
@@ -1270,13 +1425,20 @@ pub(crate) mod fixture {
     /// enough that a test can step past it deliberately.
     pub(crate) const MAX_FACT_AGE: u64 = 300;
 
+    /// An authority over the fixture catalog, with the fixture provider route registered.
     pub(crate) fn authority_for(signer: &SessionSigner) -> SessionAuthority {
         let key = SessionVerificationKey::from_configured_hex(
             &signer.verification_key_hex(),
             signer.key_id().clone(),
         )
         .unwrap();
-        SessionAuthority::new(key, catalog(), MAX_FACT_AGE).unwrap()
+        SessionAuthority::new(
+            key,
+            catalog(),
+            MAX_FACT_AGE,
+            crate::provider::fixture::registry(),
+        )
+        .unwrap()
     }
 
     pub(crate) fn session_id(byte: u8) -> SessionId {
@@ -1299,14 +1461,13 @@ mod tests {
 
     const ISSUE_AT: UnixSeconds = UnixSeconds::new(1_010);
 
+    /// One authority and the custody signer that matches it. Every piece of live state — the
+    /// store, the revocation state, the routes, the consumption ledger, the journal — lives
+    /// inside the authority now, so a test cannot hand a transition a state of its own
+    /// choosing any more than a caller can.
     struct World {
         authority: SessionAuthority,
         signer: SessionSigner,
-        store: SessionStore,
-        revocations: RevocationState,
-        routes: ProviderRouteRegistry,
-        consumed: FactConsumptionLedger,
-        journal: AuthnJournal,
     }
 
     fn world() -> World {
@@ -1314,18 +1475,13 @@ mod tests {
         World {
             authority: authority_for(&signer),
             signer,
-            store: SessionStore::new(),
-            revocations: RevocationState::new(),
-            routes: registry(),
-            consumed: FactConsumptionLedger::new(),
-            journal: AuthnJournal::new(),
         }
     }
 
     /// Issue from a fresh fact of a distinct ceremony. A fact is single-use, so every issue
     /// in a test needs its own ceremony exactly as every login would in production.
     fn issue(world: &mut World, byte: u8) -> IssuedSession {
-        let fact = fact_from(&world.revocations, &format!("ceremony.{byte:04x}"));
+        let fact = fact_from(&world.authority, &format!("ceremony.{byte:04x}"));
         issue_fact(world, &fact, byte, ISSUE_AT).unwrap()
     }
 
@@ -1335,24 +1491,26 @@ mod tests {
         byte: u8,
         at: UnixSeconds,
     ) -> Result<IssuedSession, AuthnError> {
-        world.authority.issue(
-            &world.signer,
-            fact,
-            session_id(byte),
-            &mut world.store,
-            &world.revocations,
-            &world.routes,
-            &mut world.consumed,
-            at,
-            &mut world.journal,
-        )
+        world
+            .authority
+            .issue(&world.signer, fact, session_id(byte), at)
     }
 
     /// The last journal entry must be exactly one attributed `SessionIssueRefused` carrying
     /// this reason class. Attribution matters: a refused issue that named no subject would be
     /// unusable to an operator investigating a replay.
     fn assert_refusal(world: &World, reason_class: &str, binding: &SubjectBindingHandle) {
-        let entry = world.journal.events().last().unwrap();
+        assert_refusal_on(&world.authority, reason_class, binding);
+    }
+
+    /// The same assertion against a named authority. Each authority keeps its own journal, so
+    /// a refusal taken by one is never visible in another's.
+    fn assert_refusal_on(
+        authority: &SessionAuthority,
+        reason_class: &str,
+        binding: &SubjectBindingHandle,
+    ) {
+        let entry = authority.journal().events().last().unwrap();
         assert_eq!(entry.kind, AuthnEventKind::SessionIssueRefused);
         assert_eq!(entry.outcome, reason_class);
         assert_eq!(
@@ -1386,7 +1544,7 @@ mod tests {
             key_id(KEY_ID),
         )
         .unwrap();
-        SessionAuthority::new(key, variant, MAX_FACT_AGE).unwrap()
+        SessionAuthority::new(key, variant, MAX_FACT_AGE, registry()).unwrap()
     }
 
     /// A recovery-origin fact built directly, so a session test can reach the `issue`
@@ -1419,9 +1577,9 @@ mod tests {
     #[test]
     fn a_session_issues_verifies_and_records_only_declared_facts() {
         let mut world = world();
-        let fact = fact_from(&world.revocations, "ceremony.0001");
+        let fact = fact_from(&world.authority, "ceremony.0001");
         let issued = issue_fact(&mut world, &fact, 0x11, ISSUE_AT).unwrap();
-        assert_eq!(world.store.len(), 1);
+        assert_eq!(world.authority.store().len(), 1);
         assert_eq!(
             issued.claim.session_id_verifier,
             issued.session_id.verifier()
@@ -1444,18 +1602,12 @@ mod tests {
 
         let verified = world
             .authority
-            .verify(
-                &issued.session_id,
-                &mut world.store,
-                &world.revocations,
-                UnixSeconds::new(1_100),
-                &mut world.journal,
-            )
+            .verify(&issued.session_id, UnixSeconds::new(1_100))
             .unwrap();
         assert_eq!(verified.claim(), &issued.claim);
         assert_eq!(verified.subject_binding(), fact.subject_binding());
         assert_eq!(
-            world.journal.kinds(),
+            world.authority.journal().kinds(),
             vec![
                 AuthnEventKind::SessionIssued,
                 AuthnEventKind::SessionVerified
@@ -1470,37 +1622,27 @@ mod tests {
         world.authority.revoke_session(
             &issued.verifier,
             RevocationCause::Logout,
-            &world.store,
-            &mut world.revocations,
             UnixSeconds::new(1_050),
-            &mut world.journal,
         );
         for at in [1_060_u64, 1_070, 1_500] {
             assert_eq!(
                 world
                     .authority
-                    .verify(
-                        &issued.session_id,
-                        &mut world.store,
-                        &world.revocations,
-                        UnixSeconds::new(at),
-                        &mut world.journal
-                    )
+                    .verify(&issued.session_id, UnixSeconds::new(at))
                     .unwrap_err(),
                 SessionRejection::Revoked(RevocationCause::Logout)
             );
         }
         assert_eq!(
             world.authority.lifecycle(
-                world.store.get(&issued.verifier).unwrap(),
-                &world.revocations,
+                world.authority.store().get(&issued.verifier).unwrap(),
                 UnixSeconds::new(1_060)
             ),
             SessionLifecycle::Revoked(RevocationCause::Logout)
         );
         // The record itself was never mutated; revocation lives in the state the verifier
         // must consult.
-        assert_eq!(world.store.len(), 1);
+        assert_eq!(world.authority.store().len(), 1);
     }
 
     #[test]
@@ -1514,9 +1656,7 @@ mod tests {
             fact.application(),
             fact.subject_binding(),
             RevocationCause::LogoutAll,
-            &mut world.revocations,
             UnixSeconds::new(1_050),
-            &mut world.journal,
         );
         assert_eq!(epoch, SessionEpoch::new(1));
 
@@ -1524,13 +1664,7 @@ mod tests {
             assert_eq!(
                 world
                     .authority
-                    .verify(
-                        &issued.session_id,
-                        &mut world.store,
-                        &world.revocations,
-                        UnixSeconds::new(1_060),
-                        &mut world.journal
-                    )
+                    .verify(&issued.session_id, UnixSeconds::new(1_060))
                     .unwrap_err(),
                 SessionRejection::EpochDisplaced
             );
@@ -1542,13 +1676,7 @@ mod tests {
         assert!(
             world
                 .authority
-                .verify(
-                    &fresh.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_060),
-                    &mut world.journal
-                )
+                .verify(&fresh.session_id, UnixSeconds::new(1_060))
                 .is_ok()
         );
     }
@@ -1561,20 +1689,12 @@ mod tests {
         world.authority.revoke_application_family(
             fact.application(),
             RevocationCause::ApplicationSuspension,
-            &mut world.revocations,
             UnixSeconds::new(1_050),
-            &mut world.journal,
         );
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_060),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_060))
                 .unwrap_err(),
             SessionRejection::EpochDisplaced
         );
@@ -1582,7 +1702,8 @@ mod tests {
         let other = ApplicationId::new("app.unrelated").unwrap();
         assert_eq!(
             world
-                .revocations
+                .authority
+                .revocations()
                 .effective_epoch(&other, fact.subject_binding()),
             SessionEpoch::GENESIS
         );
@@ -1597,13 +1718,7 @@ mod tests {
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_010 + 900),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_010 + 900))
                 .unwrap_err(),
             SessionRejection::IdleExpiry
         );
@@ -1616,13 +1731,7 @@ mod tests {
             assert!(
                 world
                     .authority
-                    .verify(
-                        &issued.session_id,
-                        &mut world.store,
-                        &world.revocations,
-                        UnixSeconds::new(at),
-                        &mut world.journal
-                    )
+                    .verify(&issued.session_id, UnixSeconds::new(at))
                     .is_ok(),
                 "use at {at} is inside both bounds"
             );
@@ -1630,13 +1739,7 @@ mod tests {
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(4_610),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(4_610))
                 .unwrap_err(),
             SessionRejection::AbsoluteExpiry,
             "the absolute bound is not extended by use"
@@ -1650,13 +1753,7 @@ mod tests {
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_000),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_000))
                 .unwrap_err(),
             SessionRejection::NotYetValid
         );
@@ -1669,17 +1766,11 @@ mod tests {
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &session_id(0x99),
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_020),
-                    &mut world.journal
-                )
+                .verify(&session_id(0x99), UnixSeconds::new(1_020))
                 .unwrap_err(),
             SessionRejection::UnknownSession
         );
-        let entry = world.journal.events().last().unwrap();
+        let entry = world.authority.journal().events().last().unwrap();
         assert_eq!(entry.kind, AuthnEventKind::SessionVerificationRefused);
         assert_eq!(
             entry.subject_binding, None,
@@ -1694,19 +1785,18 @@ mod tests {
         let issued = issue(&mut world, 0x81);
         // Re-sign the exact same claim with a different key under the same key identity.
         let impostor = signer("impostor", KEY_ID);
-        if let Some(record) = world.store.records.get_mut(&issued.verifier) {
+        if let Some(record) = world
+            .authority
+            .store_mut()
+            .records
+            .get_mut(&issued.verifier)
+        {
             record.signature_hex = impostor.sign(&record.claim);
         }
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_020),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_020))
                 .unwrap_err(),
             SessionRejection::SignatureInvalid
         );
@@ -1716,7 +1806,13 @@ mod tests {
     fn a_signature_over_the_wrong_domain_refuses() {
         let mut world = world();
         let issued = issue(&mut world, 0x82);
-        let record = world.store.records.get(&issued.verifier).unwrap().clone();
+        let record = world
+            .authority
+            .store()
+            .records
+            .get(&issued.verifier)
+            .unwrap()
+            .clone();
         // The same fields, signed without the session-claim domain separator.
         let fields = record.claim.identity_fields();
         let undomained = canonical_message(
@@ -1724,19 +1820,18 @@ mod tests {
             fields.iter().map(String::as_str),
         );
         let forged = encode_hex(&signer("primary", KEY_ID).key.sign(&undomained).to_bytes());
-        if let Some(stored) = world.store.records.get_mut(&issued.verifier) {
+        if let Some(stored) = world
+            .authority
+            .store_mut()
+            .records
+            .get_mut(&issued.verifier)
+        {
             stored.signature_hex = forged;
         }
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_020),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_020))
                 .unwrap_err(),
             SessionRejection::SignatureInvalid
         );
@@ -1754,7 +1849,13 @@ mod tests {
     fn every_mutated_claim_field_invalidates_the_signature() {
         let mut world = world();
         let issued = issue(&mut world, 0x83);
-        let original = world.store.records.get(&issued.verifier).unwrap().clone();
+        let original = world
+            .authority
+            .store()
+            .records
+            .get(&issued.verifier)
+            .unwrap()
+            .clone();
 
         // One mutated claim per signed field. The signing message covers all thirteen
         // fields, so mutating any one must make the record refuse — either directly as an
@@ -1809,19 +1910,18 @@ mod tests {
             ("session_epoch", session_epoch),
             ("signing_key_id", signing_key_id),
         ] {
-            if let Some(stored) = world.store.records.get_mut(&issued.verifier) {
+            if let Some(stored) = world
+                .authority
+                .store_mut()
+                .records
+                .get_mut(&issued.verifier)
+            {
                 stored.claim = mutated.clone();
                 stored.signature_hex = original.signature_hex.clone();
             }
             let rejection = world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_020),
-                    &mut world.journal,
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_020))
                 .unwrap_err();
             assert!(
                 matches!(
@@ -1840,19 +1940,18 @@ mod tests {
     fn a_malformed_signature_and_a_foreign_key_identity_refuse_before_verification() {
         let mut world = world();
         let issued = issue(&mut world, 0x84);
-        if let Some(stored) = world.store.records.get_mut(&issued.verifier) {
+        if let Some(stored) = world
+            .authority
+            .store_mut()
+            .records
+            .get_mut(&issued.verifier)
+        {
             stored.signature_hex = "not-hex".to_owned();
         }
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_020),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_020))
                 .unwrap_err(),
             SessionRejection::MalformedSignature
         );
@@ -1860,19 +1959,18 @@ mod tests {
         let mut second = self::world();
         let world = &mut second;
         let issued = issue(world, 0x85);
-        if let Some(stored) = world.store.records.get_mut(&issued.verifier) {
+        if let Some(stored) = world
+            .authority
+            .store_mut()
+            .records
+            .get_mut(&issued.verifier)
+        {
             stored.claim.signing_key_id = key_id("session-signing-key.v2");
         }
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_020),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_020))
                 .unwrap_err(),
             SessionRejection::SigningKeyIdentityMismatch
         );
@@ -1884,18 +1982,22 @@ mod tests {
         let first = issue(&mut world, 0x91);
         let second = issue(&mut world, 0x92);
         // Move the second record under the first identifier: the claim no longer binds it.
-        let stolen = world.store.records.get(&second.verifier).unwrap().clone();
-        world.store.records.insert(first.verifier.clone(), stolen);
+        let stolen = world
+            .authority
+            .store()
+            .records
+            .get(&second.verifier)
+            .unwrap()
+            .clone();
+        world
+            .authority
+            .store_mut()
+            .records
+            .insert(first.verifier.clone(), stolen);
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &first.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_020),
-                    &mut world.journal
-                )
+                .verify(&first.session_id, UnixSeconds::new(1_020))
                 .unwrap_err(),
             SessionRejection::IdentifierBindingMismatch
         );
@@ -1913,20 +2015,10 @@ mod tests {
 
         // --- signer identity ------------------------------------------------------------
         let foreign = signer("someone-else", KEY_ID);
-        let fact = fact_from(&world.revocations, "ceremony.signer");
+        let fact = fact_from(&world.authority, "ceremony.signer");
         let error = world
             .authority
-            .issue(
-                &foreign,
-                &fact,
-                session_id(0xa2),
-                &mut world.store,
-                &world.revocations,
-                &world.routes,
-                &mut world.consumed,
-                ISSUE_AT,
-                &mut world.journal,
-            )
+            .issue(&foreign, &fact, session_id(0xa2), ISSUE_AT)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -1937,25 +2029,14 @@ mod tests {
         ));
         assert_refusal(&world, REASON_SESSION_MALFORMED_KEY, fact.subject_binding());
         assert!(
-            !world.consumed.is_spent(&fact),
+            !world.authority.consumption_ledger().is_spent(&fact),
             "a refused issue must not burn the fact"
         );
 
         // --- catalog fingerprint --------------------------------------------------------
-        let variant = variant_authority(&world.signer);
-        let mut variant_store = SessionStore::new();
+        let mut variant = variant_authority(&world.signer);
         let error = variant
-            .issue(
-                &world.signer,
-                &fact,
-                session_id(0xa3),
-                &mut variant_store,
-                &world.revocations,
-                &world.routes,
-                &mut world.consumed,
-                ISSUE_AT,
-                &mut world.journal,
-            )
+            .issue(&world.signer, &fact, session_id(0xa3), ISSUE_AT)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -1964,9 +2045,11 @@ mod tests {
                 ..
             }
         ));
-        assert!(variant_store.is_empty(), "nothing partial is written");
-        assert_refusal(
-            &world,
+        assert!(variant.store().is_empty(), "nothing partial is written");
+        // The refusal is journaled by the authority that took it. The variant authority owns
+        // its own journal, exactly as it owns its own ledger and revocation state.
+        assert_refusal_on(
+            &variant,
             REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
             fact.subject_binding(),
         );
@@ -2094,7 +2177,7 @@ mod tests {
 
         // --- identifier reuse -------------------------------------------------------------
         issue(&mut world, 0xa1);
-        let again = fact_from(&world.revocations, "ceremony.reuse");
+        let again = fact_from(&world.authority, "ceremony.reuse");
         assert!(matches!(
             issue_fact(&mut world, &again, 0xa1, ISSUE_AT).unwrap_err(),
             AuthnError::SessionIssueRefused {
@@ -2108,7 +2191,7 @@ mod tests {
             again.subject_binding(),
         );
         assert!(
-            !world.consumed.is_spent(&again),
+            !world.authority.consumption_ledger().is_spent(&again),
             "a refused issue must not burn the fact"
         );
 
@@ -2116,12 +2199,9 @@ mod tests {
         world.authority.revoke_session(
             &session_id(0xa9).verifier(),
             RevocationCause::PolicyAction,
-            &world.store,
-            &mut world.revocations,
             ISSUE_AT,
-            &mut world.journal,
         );
-        let pre_revoked = fact_from(&world.revocations, "ceremony.pre-revoked");
+        let pre_revoked = fact_from(&world.authority, "ceremony.pre-revoked");
         assert!(matches!(
             issue_fact(&mut world, &pre_revoked, 0xa9, ISSUE_AT).unwrap_err(),
             AuthnError::SessionIssueRefused {
@@ -2138,9 +2218,8 @@ mod tests {
         // Every branch above journaled: one accepted issue, one revocation, and one refusal
         // per branch, in order.
         assert_eq!(
-            world.journal.kinds(),
+            world.authority.journal().kinds(),
             vec![
-                AuthnEventKind::SessionIssueRefused,
                 AuthnEventKind::SessionIssueRefused,
                 AuthnEventKind::SessionIssueRefused,
                 AuthnEventKind::SessionIssueRefused,
@@ -2151,10 +2230,12 @@ mod tests {
                 AuthnEventKind::SessionIssueRefused,
                 AuthnEventKind::SessionRevoked,
                 AuthnEventKind::SessionIssueRefused,
-            ]
+            ],
+            "the catalog-fingerprint refusal is missing here on purpose: it was taken by the \
+             variant authority and is in that authority's journal"
         );
         assert_eq!(
-            world.store.len(),
+            world.authority.store().len(),
             1,
             "only the accepted issue wrote a record"
         );
@@ -2167,25 +2248,11 @@ mod tests {
         // Without the fingerprint binding, the authority would re-resolve the profile in its
         // own catalog and issue lifetimes/factor-class agreement it never validated.
         let signer = signer("primary", KEY_ID);
-        let authority = variant_authority(&signer);
-        let mut store = SessionStore::new();
-        let revocations = RevocationState::new();
-        let mut consumed = FactConsumptionLedger::new();
-        let mut journal = AuthnJournal::new();
+        let mut authority = variant_authority(&signer);
 
         // `fact()` is validated under the standard catalog; the authority above is not it.
         let error = authority
-            .issue(
-                &signer,
-                &fact(),
-                session_id(0xf1),
-                &mut store,
-                &revocations,
-                &registry(),
-                &mut consumed,
-                ISSUE_AT,
-                &mut journal,
-            )
+            .issue(&signer, &fact(), session_id(0xf1), ISSUE_AT)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -2194,8 +2261,11 @@ mod tests {
                 ..
             }
         ));
-        assert!(store.is_empty(), "nothing partial is written on a refusal");
-        let entry = journal.events().last().unwrap();
+        assert!(
+            authority.store().is_empty(),
+            "nothing partial is written on a refusal"
+        );
+        let entry = authority.journal().events().last().unwrap();
         assert_eq!(entry.kind, AuthnEventKind::SessionIssueRefused);
         assert_eq!(entry.outcome, REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH);
 
@@ -2212,9 +2282,9 @@ mod tests {
         // and again — with a fresh session identifier each time — and `issue` would mint a
         // valid session every time. A fact is single-use now.
         let mut world = world();
-        let fact = fact_from(&world.revocations, "ceremony.single-use");
+        let fact = fact_from(&world.authority, "ceremony.single-use");
         assert!(issue_fact(&mut world, &fact, 0x01, ISSUE_AT).is_ok());
-        assert!(world.consumed.is_spent(&fact));
+        assert!(world.authority.consumption_ledger().is_spent(&fact));
 
         let error = issue_fact(&mut world, &fact, 0x02, ISSUE_AT).unwrap_err();
         assert!(
@@ -2228,12 +2298,16 @@ mod tests {
             "got {error:?}"
         );
         assert_refusal(&world, REASON_SESSION_FACT_REPLAYED, fact.subject_binding());
-        assert_eq!(world.store.len(), 1, "the replay minted nothing");
+        assert_eq!(
+            world.authority.store().len(),
+            1,
+            "the replay minted nothing"
+        );
 
         // A second, distinct fact rebuilt from the *same single-use ceremony* is refused too:
         // the ledger spends the ceremony, not only the exact digest, so re-admitting one
         // assertion cannot be laundered into a second fact.
-        let same_ceremony = fact_from(&world.revocations, "ceremony.single-use");
+        let same_ceremony = fact_from(&world.authority, "ceremony.single-use");
         assert!(matches!(
             issue_fact(&mut world, &same_ceremony, 0x03, ISSUE_AT).unwrap_err(),
             AuthnError::SessionIssueRefused {
@@ -2242,8 +2316,90 @@ mod tests {
             }
         ));
         // An unrelated ceremony is unaffected.
-        let other = fact_from(&world.revocations, "ceremony.other");
+        let other = fact_from(&world.authority, "ceremony.other");
         assert!(issue_fact(&mut world, &other, 0x04, ISSUE_AT).is_ok());
+    }
+
+    #[test]
+    fn one_fact_against_one_authority_mints_exactly_one_session() {
+        // Regression (third adversarial review, ledger arm): `issue` used to spend the fact
+        // against whichever `FactConsumptionLedger` the caller passed, and the ledger was
+        // public, `Clone` and `Default`. Two ledgers — or one cloned before the spend — minted
+        // two verifying sessions from one fact inside a single process. The ledger is now a
+        // private field of the authority, so there is no second ledger to present and no
+        // argument at which to present it.
+        let mut world = world();
+        let fact = fact_from(&world.authority, "ceremony.one-ledger");
+
+        let first = issue_fact(&mut world, &fact, 0x21, ISSUE_AT).unwrap();
+        assert_eq!(world.authority.consumption_ledger().len(), 2);
+        assert!(world.authority.consumption_ledger().is_spent(&fact));
+
+        // The second attempt against the same authority refuses, whatever identifier it
+        // brings and whenever it is made inside the fact's age window.
+        for (byte, at) in [(0x22_u8, ISSUE_AT), (0x23, UnixSeconds::new(1_100))] {
+            let error = issue_fact(&mut world, &fact, byte, at).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    AuthnError::SessionIssueRefused {
+                        reason_class: REASON_SESSION_FACT_REPLAYED,
+                        ..
+                    }
+                ),
+                "got {error:?}"
+            );
+        }
+        assert_eq!(
+            world.authority.store().len(),
+            1,
+            "exactly one session exists for this fact"
+        );
+        assert!(
+            world
+                .authority
+                .verify(&first.session_id, UnixSeconds::new(1_100))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_second_authority_is_a_second_ledger_which_is_the_documented_process_boundary() {
+        // This test records a LIMITATION rather than a guarantee, because pretending it is
+        // closed would be the dishonest half of the previous claim.
+        //
+        // Single use holds per authority. An authority is a process-local value, so a second
+        // process — or the same process after a restart — holds a second, empty consumption
+        // ledger, and the same fact mints one session there too. Closing this needs shared
+        // authoritative state owned by a service, which does not exist yet.
+        let mut world = world();
+        let fact = fact_from(&world.authority, "ceremony.two-processes");
+        assert!(issue_fact(&mut world, &fact, 0x31, ISSUE_AT).is_ok());
+        assert!(
+            matches!(
+                issue_fact(&mut world, &fact, 0x32, ISSUE_AT).unwrap_err(),
+                AuthnError::SessionIssueRefused {
+                    reason_class: REASON_SESSION_FACT_REPLAYED,
+                    ..
+                }
+            ),
+            "within one authority, the fact is spent"
+        );
+
+        // A second authority over the same configuration: its ledger has never seen the fact.
+        let mut elsewhere = self::world();
+        // The documented boundary: a second authority is a second ledger, so this succeeds.
+        let issued = issue_fact(&mut elsewhere, &fact, 0x31, ISSUE_AT).unwrap();
+        assert!(
+            elsewhere
+                .authority
+                .verify(&issued.session_id, UnixSeconds::new(1_100))
+                .is_ok(),
+            "and the session it minted verifies, which is exactly why this is stated as a \
+             limitation rather than left unsaid"
+        );
+        assert_eq!(world.authority.store().len(), 1);
+        assert_eq!(elsewhere.authority.store().len(), 1);
     }
 
     #[test]
@@ -2255,16 +2411,14 @@ mod tests {
         // which then verified. Revocation killed the sessions but not the thing that mints
         // them.
         let mut world = world();
-        let stale_fact = fact_from(&world.revocations, "ceremony.pre-compromise");
+        let stale_fact = fact_from(&world.authority, "ceremony.pre-compromise");
         assert_eq!(stale_fact.binding_epoch(), SessionEpoch::GENESIS);
 
         world.authority.record_compromise(
             fact().application(),
             fact().subject_binding(),
             None,
-            &mut world.revocations,
             UnixSeconds::new(1_020),
-            &mut world.journal,
         );
 
         let error = issue_fact(&mut world, &stale_fact, 0xe1, UnixSeconds::new(1_030)).unwrap_err();
@@ -2283,23 +2437,17 @@ mod tests {
             REASON_SESSION_FACT_EPOCH_STALE,
             stale_fact.subject_binding(),
         );
-        assert!(world.store.is_empty(), "no session was minted");
+        assert!(world.authority.store().is_empty(), "no session was minted");
 
         // A fact from a ceremony performed *after* the compromise carries the new epoch and
         // issues normally, so the refusal is the staleness and not a blanket lockout.
-        let fresh = fact_from(&world.revocations, "ceremony.post-compromise");
+        let fresh = fact_from(&world.authority, "ceremony.post-compromise");
         assert_eq!(fresh.binding_epoch(), SessionEpoch::new(1));
         let issued = issue_fact(&mut world, &fresh, 0xe2, UnixSeconds::new(1_030)).unwrap();
         assert!(
             world
                 .authority
-                .verify(
-                    &issued.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_040),
-                    &mut world.journal
-                )
+                .verify(&issued.session_id, UnixSeconds::new(1_040))
                 .is_ok()
         );
     }
@@ -2309,7 +2457,7 @@ mod tests {
         // Regression (blocker 1, age arm): with no age bound, a fact remained spendable for
         // as long as its holder kept it. It expires against declared configuration now.
         let mut world = world();
-        let fact = fact_from(&world.revocations, "ceremony.aging");
+        let fact = fact_from(&world.authority, "ceremony.aging");
         let authenticated_at = fact.authenticated_at();
 
         // Inside the declared window it issues.
@@ -2318,7 +2466,7 @@ mod tests {
 
         // One second past it, a fresh fact of the same shape does not.
         let mut later = self::world();
-        let fact = fact_from(&later.revocations, "ceremony.aging");
+        let fact = fact_from(&later.authority, "ceremony.aging");
         let outside = UnixSeconds::new(authenticated_at.as_u64() + MAX_FACT_AGE + 1);
         assert!(matches!(
             issue_fact(&mut later, &fact, 0xd2, outside).unwrap_err(),
@@ -2332,7 +2480,7 @@ mod tests {
         // A fact whose authentication instant is in the future is refused by the same bound,
         // so a disagreeing clock cannot buy an unbounded window.
         let mut ahead = self::world();
-        let fact = fact_from(&ahead.revocations, "ceremony.aging");
+        let fact = fact_from(&ahead.authority, "ceremony.aging");
         assert!(matches!(
             issue_fact(&mut ahead, &fact, 0xd3, UnixSeconds::new(1)).unwrap_err(),
             AuthnError::SessionIssueRefused {
@@ -2350,7 +2498,8 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            SessionAuthority::new(key, crate::assurance::fixture::catalog(), 0).unwrap_err(),
+            SessionAuthority::new(key, crate::assurance::fixture::catalog(), 0, registry())
+                .unwrap_err(),
             AuthnError::SessionAuthorityRefused {
                 reason_class: REASON_SESSION_ZERO_MAX_FACT_AGE,
                 ..
@@ -2365,11 +2514,11 @@ mod tests {
         // require user verification, or to accept a narrower freshness window — kept minting
         // sessions under the old policy.
         let mut world = world();
-        let fact = fact_from(&world.revocations, "ceremony.route");
+        let fact = fact_from(&world.authority, "ceremony.route");
 
         // The operator withdraws the route.
         let route = crate::provider::fixture::route();
-        assert!(world.routes.withdraw(&route.fingerprint()));
+        assert!(world.authority.withdraw_route(&route.fingerprint()));
         let error = issue_fact(&mut world, &fact, 0xc1, ISSUE_AT).unwrap_err();
         assert!(
             matches!(
@@ -2392,8 +2541,8 @@ mod tests {
         let mut tightened: crate::provider::ProviderRouteWire = route.clone().into();
         tightened.max_assertion_age_seconds = 30;
         world
-            .routes
-            .register(crate::provider::ProviderRoute::new(tightened).unwrap());
+            .authority
+            .register_route(crate::provider::ProviderRoute::new(tightened).unwrap());
         assert!(matches!(
             issue_fact(&mut world, &fact, 0xc2, ISSUE_AT).unwrap_err(),
             AuthnError::SessionIssueRefused {
@@ -2404,7 +2553,7 @@ mod tests {
 
         // Re-registering the exact configuration restores issuance, so the check is the
         // fingerprint and nothing coarser.
-        world.routes.register(route);
+        world.authority.register_route(route);
         assert!(issue_fact(&mut world, &fact, 0xc3, ISSUE_AT).is_ok());
     }
 
@@ -2418,33 +2567,19 @@ mod tests {
             fact.application(),
             fact.subject_binding(),
             Some(&implicated.verifier),
-            &mut world.revocations,
             UnixSeconds::new(1_050),
-            &mut world.journal,
         );
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &implicated.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_060),
-                    &mut world.journal
-                )
+                .verify(&implicated.session_id, UnixSeconds::new(1_060))
                 .unwrap_err(),
             SessionRejection::Revoked(RevocationCause::CredentialCompromise)
         );
         assert_eq!(
             world
                 .authority
-                .verify(
-                    &sibling.session_id,
-                    &mut world.store,
-                    &world.revocations,
-                    UnixSeconds::new(1_060),
-                    &mut world.journal
-                )
+                .verify(&sibling.session_id, UnixSeconds::new(1_060))
                 .unwrap_err(),
             SessionRejection::EpochDisplaced
         );
@@ -2461,9 +2596,9 @@ mod tests {
         // journal; only its digest appears.
         assert_eq!(format!("{:?}", issued.session_id), "SessionId(<redacted>)");
         for document in [
-            serde_json::to_string(&world.store).unwrap(),
+            serde_json::to_string(world.authority.store()).unwrap(),
             serde_json::to_string(&issued.claim).unwrap(),
-            serde_json::to_string(world.journal.events()).unwrap(),
+            serde_json::to_string(world.authority.journal().events()).unwrap(),
         ] {
             assert!(!document.contains(&raw), "a raw session identifier escaped");
             assert!(document.contains(issued.verifier.as_str()));

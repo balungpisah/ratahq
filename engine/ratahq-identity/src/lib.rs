@@ -77,9 +77,12 @@
 //!
 //! [`register::IdentityRegister`] has no `Deserialize`. Rehydration goes through
 //! [`register::IdentityRegister::restore`], which maps a crate-private snapshot into the live
-//! aggregate and then rechecks: every ordinal counter and every per-record epoch against its
-//! ceiling; every pair reservation and key reservation in both directions; that every
-//! membership names a known person; that every membership handle is exactly the one the
+//! aggregate and then rechecks: that every keyed map is filed under the identity its own record
+//! carries (a person under its own subject, a membership under its own membership ID, a binding
+//! under its own binding ID, a merge under its own case), so a lookup can never answer with a
+//! record naming something other than what was asked for; every ordinal counter and every
+//! per-record epoch against its ceiling; every pair reservation and key reservation in both
+//! directions; that every membership names a known person; that every membership handle is exactly the one the
 //! register's own deriver produces from that membership's key, that no two memberships share
 //! one, and that the issued-handle set is exactly the set of membership handles; and that every
 //! registered provider adapter is filed under its own identity and would still pass its
@@ -91,6 +94,28 @@
 //! not check predecessor/successor lineage, merge/split records, or creation routes. A snapshot
 //! that is structurally coherent but historically false is accepted. This crate has no store,
 //! so none of that is exercised against a real one either.
+//!
+//! # THE IN-PROCESS TRUST BOUNDARY
+//!
+//! State this plainly, because two of the crate's mechanisms read like access controls and are
+//! not:
+//!
+//! - **Every role gate here is an ASSERTION by the caller, not an authenticated fact.**
+//!   [`event::IdentityActor`] has public fields, a public constructor, and `Deserialize`, and
+//!   `require_role` compares nothing but the enum the caller put in it. Any in-process caller
+//!   can present `TenantAdministrator` or `IdentityAdjudicator` and pass every gate that role
+//!   opens. The role split is a MODEL of separation of duties and a record of who claimed to
+//!   act — it is not an enforcement of it, and it stops nobody.
+//! - **Whoever supplies the restore snapshot is the trusted party.**
+//!   [`register::IdentityRegister::restore`] rechecks structure, not history. A caller that can
+//!   hand it bytes can hand it any structurally coherent past.
+//!
+//! So the boundary this crate defends is *inside* the process, and a library cannot defend
+//! against its own caller. Closing this requires an owning service that holds the authoritative
+//! state and authenticates actors before they reach these methods — `ratahq-authn` for who is
+//! calling and `ratahq-authz` for what that principal may do. Neither is wired in. Until one
+//! is, the correct reading of every `require_role` refusal in this crate is "the caller
+//! declared the wrong role", never "an unauthorized party was stopped".
 //!
 //! # Cross-application non-correlation: the honest Level-A scope
 //!

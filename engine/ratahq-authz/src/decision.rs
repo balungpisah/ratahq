@@ -16,8 +16,26 @@
 //! been a challenge becomes a permit — but it is *less* useful than the card asks for,
 //! because a caller cannot tell "step up and try again" apart from "stop". Splitting the two
 //! out is a later wave, and is recorded as a limitation.
+//!
+//! ## What a caller must do to act on a permit
+//!
+//! Exactly three steps, and the type system permits no shortcut through any of them:
+//!
+//! 1. call [`crate::pdp::PolicyDecisionPoint::authorize`] and take the
+//!    [`AuthoritativePermit`] out of the [`Authorization`] (`into_permit`). A [`Decision`] is a
+//!    report and never authorizes anything;
+//! 2. immediately before the effect, hand that permit — by value — to
+//!    [`crate::pdp::PolicyDecisionPoint::admit`]. It consumes the permit, re-checks the policy
+//!    identity, the policy content, and both freshness epochs, and returns either a
+//!    [`PermitToAct`] or a [`PermitStaleness`];
+//! 3. perform the effect while holding the [`PermitToAct`], discharging the obligations it
+//!    names. The proof borrows the decision point, so nothing can change the state it was
+//!    checked against for as long as it is held.
+//!
+//! A caller cannot skip step 2, because a bare [`AuthoritativePermit`] exposes no obligations
+//! and confers nothing, and [`PermitToAct`] has no other constructor.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, marker::PhantomData};
 
 use serde::{Deserialize, Serialize};
 
@@ -250,16 +268,25 @@ impl Decision {
 /// that differ. A permit is bound to policy content, never merely to a version number, so a
 /// version-1 permit minted against one policy set cannot be replayed against another.
 ///
-/// ## Binding is not freshness
+/// ## Binding is not freshness, and a permit on its own confers nothing
 ///
 /// Content binding says *what* a permit was decided under; it says nothing about whether that
 /// state still holds. A permit held across a retirement, a revocation, or a certainty change is
-/// a replay, and no field on the permit alone can detect one. So the permit records every
-/// position it was minted at — application, policy version, policy content digest, revocation
-/// epoch, context epoch — and the enforcement side must call
-/// [`crate::pdp::PolicyDecisionPoint::revalidate`] against the live decision point before acting
-/// on it. That call is the freshness half of the contract; holding a permit is only the binding
-/// half.
+/// a replay, and no field on the permit alone can detect one.
+///
+/// So this type carries no capability. It records every position it was minted at —
+/// application, policy version, policy content digest, revocation epoch, context epoch — and it
+/// exposes those positions for audit, but it does **not** expose the obligations an enforcement
+/// point would have to discharge, and there is no method on it that says "you may act". The only
+/// thing that says so is [`PermitToAct`], and the only way to obtain one is
+/// [`crate::pdp::PolicyDecisionPoint::admit`], which **consumes** the permit, revalidates every
+/// binding against live state, and borrows the decision point for as long as the proof lives.
+///
+/// That is what makes acting on a stale permit unexpressible rather than merely discouraged:
+/// there is no revalidation the caller can forget, because the capability does not exist until
+/// the revalidating call has produced it, and it cannot outlive an unchanged decision point —
+/// activating, retiring, granting, revoking, or deciding all need `&mut` and are therefore
+/// refused by the borrow checker while a proof is outstanding.
 ///
 /// It is deliberately **not** `Clone`: a permit authorizes one effect, and handing out copies of
 /// a capability is how one authorization becomes several.
@@ -356,14 +383,60 @@ impl AuthoritativePermit {
         &self.content_digest
     }
 
-    /// The obligations the enforcement point must discharge.
-    pub fn obligations(&self) -> &BTreeSet<ObligationId> {
-        &self.obligations
-    }
-
     /// The audit trace of the underlying decision.
     pub fn trace(&self) -> &DecisionTrace {
         &self.trace
+    }
+}
+
+/// The short-lived proof that an authoritative permit was revalidated against live state, and
+/// the only value in this crate that confers the right to act.
+///
+/// It is produced solely by [`crate::pdp::PolicyDecisionPoint::admit`], which consumes an
+/// [`AuthoritativePermit`] and re-checks all five of its bindings. Two properties make it a
+/// proof rather than a label:
+///
+/// - it borrows the decision point, so it cannot coexist with any operation that could
+///   invalidate it — activation, retirement, granting, revocation, and even deciding all take
+///   `&mut` and are refused by the borrow checker while a proof is alive;
+/// - it is the only holder of the permit's obligations, so an enforcement point that needs to
+///   know what it must discharge cannot get that from an unrevalidated permit.
+///
+/// It is not `Clone` and not `Deserialize`. A serialized proof would be a capability crossing a
+/// process boundary having lost the borrow that makes it true, so it is not `Serialize` either.
+#[derive(Debug, Eq, PartialEq)]
+pub struct PermitToAct<'decision_point> {
+    permit: AuthoritativePermit,
+    /// Ties the proof to the borrow of the decision point that revalidated it.
+    bound_to: PhantomData<&'decision_point ()>,
+}
+
+impl<'decision_point> PermitToAct<'decision_point> {
+    /// `pub(crate)`, and reachable in practice only from the revalidating call: the lifetime is
+    /// fixed by that call's `&self` borrow of the decision point.
+    pub(crate) fn hold(permit: AuthoritativePermit) -> Self {
+        Self {
+            permit,
+            bound_to: PhantomData,
+        }
+    }
+
+    /// The obligations the enforcement point must discharge. They live here and nowhere else.
+    pub fn obligations(&self) -> &BTreeSet<ObligationId> {
+        &self.permit.obligations
+    }
+
+    /// The revalidated permit, for audit. Reading it grants nothing; the capability is this
+    /// proof, not the permit inside it.
+    pub fn permit(&self) -> &AuthoritativePermit {
+        &self.permit
+    }
+
+    /// Give the permit back, ending the proof. A caller that did not act can return the permit
+    /// and admit it again later — at which point it is revalidated again, against whatever state
+    /// holds then.
+    pub fn release(self) -> AuthoritativePermit {
+        self.permit
     }
 }
 

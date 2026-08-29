@@ -50,14 +50,21 @@ use crate::{
 /// still be activated, rather than at the last moment when nothing can follow it.
 pub const POLICY_VERSION_HEADROOM: u64 = 1024;
 
-/// The highest version this crate will activate.
+/// The activation ceiling: activation is refused **at or above** this version.
 ///
-/// Activating at `u64::MAX` is a self-inflicted denial of service on two axes at once: the
+/// The highest activatable version is therefore `POLICY_VERSION_ACTIVATION_CEILING - 1`. The
+/// boundary is deliberately exclusive: activation is forward-only, so a version *equal* to the
+/// ceiling would be admitted once and then permanently lock the application out of rotation —
+/// every successor would be at or above the ceiling and refused, leaving no version that could
+/// ever supersede it. An inclusive boundary would be the same permanent lockout the reserve
+/// exists to prevent, merely 1024 versions earlier.
+///
+/// Activating near `u64::MAX` is a self-inflicted denial of service on two axes at once: the
 /// decision cache treats a saturated freshness axis as never-fresh, so every lookup would evict
 /// and re-evaluate forever, and activation is forward-only, so no successor version could ever
 /// be activated again. Neither is recoverable, so the ceiling is refused with a typed error
 /// rather than accepted as an operator's prerogative.
-pub const MAX_ACTIVATABLE_POLICY_VERSION: PolicyVersion =
+pub const POLICY_VERSION_ACTIVATION_CEILING: PolicyVersion =
     PolicyVersion(u64::MAX - POLICY_VERSION_HEADROOM);
 
 /// What a rule does when it matches.
@@ -418,15 +425,16 @@ impl PolicyRegistry {
     pub fn activate(&mut self, set: PolicySet) -> Result<PolicyVersion, AuthzError> {
         let application = set.application.clone();
         let version = set.version;
-        // Refuse the ceiling before anything is recorded. A version there disables the decision
-        // cache permanently (a saturated axis is never fresh, so every lookup evicts) and, since
-        // activation is forward-only, leaves no version that could ever supersede it. Accepting
-        // it would be accepting an unrecoverable self-inflicted denial of service.
-        if version > MAX_ACTIVATABLE_POLICY_VERSION {
+        // Refuse the ceiling before anything is recorded, *at or above* it and not merely above
+        // it. A version there disables the decision cache permanently (a saturated axis is never
+        // fresh, so every lookup evicts) and, since activation is forward-only, leaves no version
+        // that could ever supersede it. Admitting the exact ceiling would itself be that lockout:
+        // the application could never activate again.
+        if version >= POLICY_VERSION_ACTIVATION_CEILING {
             return Err(AuthzError::PolicyVersionAtCeiling {
                 application: application.to_string(),
                 proposed: version.value(),
-                ceiling: MAX_ACTIVATABLE_POLICY_VERSION.value(),
+                ceiling: POLICY_VERSION_ACTIVATION_CEILING.value(),
             });
         }
         let history = self.applications.entry(application.clone()).or_default();
@@ -541,11 +549,11 @@ impl PolicyRegistry {
                 }
                 // The live administration point refuses the ceiling, so a stored registry that
                 // holds a version above it did not come from one.
-                if *key > MAX_ACTIVATABLE_POLICY_VERSION {
+                if *key >= POLICY_VERSION_ACTIVATION_CEILING {
                     return mismatch(format!(
                         "version {} is at or above the activation ceiling {}",
                         key.value(),
-                        MAX_ACTIVATABLE_POLICY_VERSION.value()
+                        POLICY_VERSION_ACTIVATION_CEILING.value()
                     ));
                 }
             }

@@ -18,6 +18,18 @@
 //! policy version — unknown actor, absent policy, stale epoch — is recomputed every time, so
 //! restoring an actor or activating a policy takes effect on the very next request rather
 //! than after a negative entry drains.
+//!
+//! ## The cache is bounded
+//!
+//! Every dimension of a request is part of the key, and a caller chooses those dimensions, so an
+//! unbounded cache is unbounded memory growth driven by request volume alone: a stream of
+//! requests that differ only in resource instance would retain one entry each, forever.
+//! [`MAX_CACHED_DECISIONS`] is a declared capacity, and an insertion at capacity evicts an
+//! existing entry rather than refusing. Eviction is the safe direction here and refusal is not:
+//! an evicted decision is recomputed from live state, which is exactly what this cache promises
+//! whenever it cannot prove an entry fresh, whereas refusing to cache would only make the cache
+//! useless. Eviction is deterministic (lowest key first) so two identically driven decision
+//! points hold identical caches.
 
 use std::collections::BTreeMap;
 
@@ -28,6 +40,10 @@ use crate::{
     domain::{ContextEpoch, PolicyVersion, RevocationEpoch},
 };
 
+/// The declared maximum number of entries the decision cache retains. An insertion at capacity
+/// evicts the lowest-keyed entry; see this module's "the cache is bounded".
+pub const MAX_CACHED_DECISIONS: usize = 4096;
+
 /// A cached decision together with the exact positions it was taken at.
 ///
 /// Not `Deserialize`, and neither is [`DecisionCache`]. A stored cache entry holding a
@@ -36,12 +52,17 @@ use crate::{
 /// There is deliberately no restore path for a cache —
 /// [`crate::pdp::PolicyDecisionPoint::restore`] always starts cold — so the derive would create
 /// a construction path with no legitimate use. `Serialize` is kept for observability.
+///
+/// The fields are `pub(crate)` for the same reason the type has no `Deserialize`: an entry pairs
+/// a decision with the freshness positions it was *observed* at, and letting a caller write
+/// either half would let it declare a permit fresh under positions the decision point never saw.
+/// Reading them from outside the crate is served by the serialized form.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CacheEntry {
-    pub decision: Decision,
-    pub policy_version: PolicyVersion,
-    pub revocation_epoch: RevocationEpoch,
-    pub context_epoch: ContextEpoch,
+    pub(crate) decision: Decision,
+    pub(crate) policy_version: PolicyVersion,
+    pub(crate) revocation_epoch: RevocationEpoch,
+    pub(crate) context_epoch: ContextEpoch,
 }
 
 /// Why a lookup did not return a decision. Recorded so tests — and operators — can tell a
@@ -73,21 +94,45 @@ pub struct CacheStatistics {
     pub evictions: u64,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DecisionCache {
     entries: BTreeMap<String, CacheEntry>,
     statistics: CacheStatistics,
+    capacity: usize,
+}
+
+impl Default for DecisionCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DecisionCache {
-    pub fn new() -> Self {
-        Self::default()
+    /// `pub(crate)`: a cache is a component of a decision point, not a standalone service. The
+    /// only cache that answers anything is the one [`crate::pdp::PolicyDecisionPoint`] owns, and
+    /// it starts cold.
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(MAX_CACHED_DECISIONS)
+    }
+
+    /// A cache with an explicitly declared capacity, chosen once at construction.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            statistics: CacheStatistics::default(),
+            capacity,
+        }
+    }
+
+    /// The declared maximum number of entries this cache retains.
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     /// The cache key. It contains every dimension of the request, in a fixed order, with a
     /// separator that cannot occur inside a canonical identifier — so no two different
     /// requests can collide by concatenation.
-    pub fn key(request: &DecisionRequest) -> String {
+    pub(crate) fn key(request: &DecisionRequest) -> String {
         let certainty = match serde_json::to_string(&request.actor_certainty) {
             Ok(value) => value,
             // Serializing a fieldless enum cannot fail; if it somehow did, a key that can
@@ -116,7 +161,7 @@ impl DecisionCache {
 
     /// Look up a decision, serving it only if all three freshness axes still hold. A stale
     /// entry is evicted here, so a later lookup cannot find it either.
-    pub fn get(
+    pub(crate) fn get(
         &mut self,
         request: &DecisionRequest,
         policy_version: Option<PolicyVersion>,
@@ -160,7 +205,12 @@ impl DecisionCache {
     /// Store a decision. Decisions that do not name a policy version are not cacheable and
     /// are silently not stored; the caller does not need to know, because the only effect is
     /// that the next identical request is recomputed.
-    pub fn insert(
+    ///
+    /// At [`MAX_CACHED_DECISIONS`] entries a new key evicts the lowest-keyed existing entry.
+    /// Evicting is safe in a way that retaining is not: the evicted decision is recomputed from
+    /// live state on its next request, which is the same thing this cache does whenever it cannot
+    /// prove an entry fresh.
+    pub(crate) fn insert(
         &mut self,
         request: &DecisionRequest,
         decision: &Decision,
@@ -170,8 +220,22 @@ impl DecisionCache {
         let Some(policy_version) = decision.policy_version() else {
             return;
         };
+        // A cache declared with no room caches nothing; every request is recomputed.
+        if self.capacity == 0 {
+            return;
+        }
+        let key = Self::key(request);
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= self.capacity {
+                let Some(oldest) = self.entries.keys().next().cloned() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+                self.statistics.evictions += 1;
+            }
+        }
         self.entries.insert(
-            Self::key(request),
+            key,
             CacheEntry {
                 decision: decision.clone(),
                 policy_version,

@@ -17,12 +17,38 @@
 //! public constructor; and the only subject identity anywhere in this crate is a
 //! per-application digest that cannot be reversed or correlated across applications.
 //!
-//! A fact is also **not a standing capability**. It is not `Clone`, it is spent exactly once
-//! against a [`FactConsumptionLedger`], it records the session epoch of its family at mint
-//! time and refuses to issue once that epoch has advanced, it expires against a declared
-//! maximum age, and its provider route and profile agreement are re-derived from live
+//! A fact is also **not a standing capability**. It is not `Clone`, it is minted by consuming
+//! a single-use admitted provider assertion, it is spent exactly once against the issuing
+//! [`SessionAuthority`]'s own [`FactConsumptionLedger`], it records the session epoch of its
+//! family at mint time and refuses to issue once that epoch has advanced, it expires against a
+//! declared maximum age, and its provider route and profile agreement are re-derived from live
 //! configuration at the moment a session is minted. Revoking a subject's sessions therefore
 //! also invalidates the evidence that would mint replacements.
+//!
+//! # IN-PROCESS TRUST BOUNDARY — what this crate does NOT establish
+//!
+//! Two statements that must be read together with everything else here.
+//!
+//! **1. A caller that constructs the evidence is asserting the ceremony happened.** A
+//! [`ProviderAssertion`] is a plain struct with public fields: any code in this process can
+//! write `verification_outcome: VerifiedByExternalVerifier` and invent a
+//! `verifier_evidence_digest`. A [`RecoveryFactor`](recovery::RecoveryFactor) is an enum
+//! variant: any code can name `AdditionalPasskey`, the one factor that establishes user
+//! verification. **This crate verifies no provider signature, no token, no PKCE verifier, no
+//! `state`/`nonce` challenge, and no attestation, and it verifies no recovery factor.** It
+//! bounds and shapes what such an assertion may yield; it does not establish that it is true.
+//! Closing this requires a real provider verifier and real factor verifiers, owned outside
+//! this crate. They do not exist yet.
+//!
+//! **2. Single use is per authority, and an authority is process-local.** The consumption
+//! ledger, revocation state, session store, route registry and journal are private fields of
+//! one [`SessionAuthority`], which is not `Clone`. Within one authority a fact mints at most
+//! one session. Across two processes — or one process before and after a restart — there are
+//! two ledgers, so **one fact can mint one session per process**, and each of those sessions
+//! verifies against the authority that minted it. Closing this requires an owning service with
+//! shared authoritative state (the selected stack's PostgreSQL record). It does not exist yet.
+//!
+//! Neither limitation is a formality, and neither is closed by anything below.
 //!
 //! # What a session is here
 //!
@@ -32,11 +58,12 @@
 //! digest, issue and absolute expiry, idle bound, session epoch and signing-key identity.
 //!
 //! The signature is an integrity binding on the server's own record, **not** a
-//! self-contained authority artifact: [`SessionAuthority::verify`] requires the live
-//! [`SessionStore`] and the live [`RevocationState`] as parameters, so no code path accepts
-//! a well-signed claim without consulting current revocation. Revocation propagates two
-//! ways — a per-session list and monotonic per-application and per-subject-binding epochs —
-//! and both are checked before expiry is considered.
+//! self-contained authority artifact: [`SessionAuthority::verify`] reads the live
+//! [`SessionStore`] and the live [`RevocationState`] the authority owns, and the whole
+//! verification decision takes the live revocation state as a required argument, so no code
+//! path accepts a well-signed claim without consulting current revocation. Revocation
+//! propagates two ways — a per-session list and monotonic per-application and
+//! per-subject-binding epochs — and both are checked before expiry is considered.
 //!
 //! # Module map
 //!

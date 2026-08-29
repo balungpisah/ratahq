@@ -20,6 +20,19 @@
 //! 8. a permit rule, or a live delegation chain terminating in one, is required.
 //!
 //! Anything left over is [`DenyReason::NoApplicableRule`].
+//!
+//! # What an enforcement point must do
+//!
+//! [`PolicyDecisionPoint::decide`] answers the question; it does not authorize anything. An
+//! enforcement point calls [`PolicyDecisionPoint::authorize`], takes the
+//! [`AuthoritativePermit`] out of the returned [`Authorization`], and then — immediately before
+//! the effect — hands that permit **by value** to [`PolicyDecisionPoint::admit`]. That call
+//! revalidates all five bindings and returns a [`PermitToAct`], which names the obligations to
+//! discharge and borrows this decision point for its whole life, so no activation, retirement,
+//! grant, revocation, or further decision can slip in between the check and the effect.
+//!
+//! There is no step to forget: a permit that has not been admitted exposes no obligations and
+//! carries no capability, and [`PermitToAct`] cannot be constructed any other way.
 
 use std::collections::BTreeSet;
 
@@ -27,7 +40,7 @@ use crate::{
     cache::{CacheStatistics, DecisionCache},
     decision::{
         AuthoritativePermit, Authorization, Decision, DecisionRequest, DecisionTrace, DenyReason,
-        PermitStaleness,
+        PermitStaleness, PermitToAct,
     },
     delegation::{
         DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH,
@@ -186,6 +199,25 @@ impl PolicyDecisionPoint {
         }
     }
 
+    /// A decision point whose two bounded in-memory collections are given explicitly declared
+    /// capacities rather than the crate defaults ([`crate::cache::MAX_CACHED_DECISIONS`] and
+    /// [`crate::event_log::MAX_EVENT_LOG_RECORDS`]).
+    ///
+    /// Both bounds exist because both collections grow with caller-driven volume. They fail in
+    /// opposite directions on purpose: the cache **evicts**, because a recomputed decision is
+    /// exactly as correct as a cached one, while the log **refuses**, because a decision whose
+    /// audit record could not be kept must not become a permit. Declaring a capacity is
+    /// therefore an operational choice about memory, never about strictness.
+    pub fn with_declared_capacities(cached_decisions: usize, event_log_records: usize) -> Self {
+        Self {
+            registry: ContextRegistry::new(),
+            policies: PolicyRegistry::new(),
+            delegations: DelegationLedger::new(),
+            cache: DecisionCache::with_capacity(cached_decisions),
+            log: AuthzEventLog::with_capacity(event_log_records),
+        }
+    }
+
     /// Rebuild a decision point from stored state.
     ///
     /// The cache and the event log deliberately start empty: a cached decision from another
@@ -212,15 +244,32 @@ impl PolicyDecisionPoint {
     /// parent-before-child, so a child whose parent has not yet been admitted is refused rather
     /// than admitted on trust.
     ///
-    /// Any grant that would not be admitted today refuses the **whole** restore. That is
-    /// deliberate and it is strict: a ledger whose grants were legitimate under a policy version
-    /// that has since been retired will not restore. Refusing is the fail-closed side of that
-    /// trade, and the alternative — admitting the grants and letting the decision path collapse
-    /// them — is exactly the trust-what-is-written-down posture this design removes.
+    /// Any **live** grant that would not be admitted today refuses the whole restore. That is
+    /// deliberate and it is strict: a ledger holding a live grant whose underlying policy has
+    /// since been retired will not restore, because admitting it and letting the decision path
+    /// collapse it is exactly the trust-what-is-written-down posture this design removes.
+    ///
+    /// # Grants the stored ledger already revoked
+    ///
+    /// A grant the stored ledger records as **revoked** is not replayed through current
+    /// admissibility, and that is a correctness requirement rather than a relaxation. Revocation
+    /// is permanent and a revoked grant confers nothing, ever; but a grant issued legitimately
+    /// under policy version 3, revoked, and then followed by the retirement of version 3 could
+    /// not be re-derived today — so replaying it would make an authorization service unable to
+    /// restart after an entirely ordinary policy lifecycle, on account of authority that has
+    /// already been taken away. Refusing there is not fail-closed, it is fail-stuck.
+    ///
+    /// Such a grant is still not trusted. It goes through the ledger's full *structural*
+    /// derivation — a parent that exists, no widening on any dimension, depth within the limit,
+    /// and its declared depth equal to the depth its parent chain derives — because those are
+    /// what make the revocation subtree meaningful. What it skips is only the part that asks
+    /// whether the grant could be *issued now*: the delegator's current authority under the
+    /// active policy. It is then marked revoked by
+    /// [`DelegationLedger::restore_revocations`], which additionally refuses a revocation set
+    /// that is not subtree-closed — so no live grant can descend from one of these.
     ///
     /// The cache and the event log deliberately start empty (see above), and revocation state is
-    /// adopted only after every grant is admitted, through
-    /// [`DelegationLedger::restore_revocations`].
+    /// adopted only after every grant is admitted.
     pub fn restore(
         registry: ContextRegistry,
         policies: PolicyRegistry,
@@ -249,6 +298,10 @@ impl PolicyDecisionPoint {
         for stored in pending {
             let delegation = stored.delegation.clone();
             let declared_depth = stored.depth;
+            // Decided before replay, from the stored revocation set, precisely so that the
+            // ordering defect this avoids cannot come back: a grant the ledger already revoked
+            // must not be asked to prove it could be issued under today's policy.
+            let already_revoked = delegations.revoked.contains(&delegation);
             let request = DelegationRequest {
                 delegation: stored.delegation,
                 delegator: stored.delegator,
@@ -261,18 +314,24 @@ impl PolicyDecisionPoint {
                 parent: stored.parent,
                 obligations: stored.obligations,
             };
-            let admitted = restored.admit_delegation(request).map_err(|source| {
-                AuthzError::DelegationRestoreRefused {
-                    delegation: delegation.to_string(),
-                    detail: source.to_string(),
-                }
+            let derived_depth = if already_revoked {
+                // Structural derivation only: parent exists, nothing widens, depth is within the
+                // limit. The grant is inert — `restore_revocations` marks it revoked below, and
+                // refuses the whole restore if the revocation set is not subtree-closed.
+                restored.delegations.record_revoked_history(request)
+            } else {
+                restored.admit_delegation(request).map(|grant| grant.depth)
+            }
+            .map_err(|source| AuthzError::DelegationRestoreRefused {
+                delegation: delegation.to_string(),
+                detail: source.to_string(),
             })?;
-            if admitted.depth != declared_depth {
+            if derived_depth != declared_depth {
                 return Err(AuthzError::DelegationRestoreRefused {
                     delegation: delegation.to_string(),
                     detail: format!(
-                        "declares chain depth {declared_depth}, but its parent chain derives {}",
-                        admitted.depth
+                        "declares chain depth {declared_depth}, but its parent chain derives \
+                         {derived_depth}"
                     ),
                 });
             }
@@ -317,6 +376,9 @@ impl PolicyDecisionPoint {
 
     /// Activate a policy set and append the activation event.
     pub fn activate_policy(&mut self, set: PolicySet) -> Result<PolicyVersion, AuthzError> {
+        // Before the state changes, not after: an activation that could not be recorded must not
+        // have happened at all.
+        self.log.ensure_capacity()?;
         let application = set.application.clone();
         let policy_set = set.policy_set.clone();
         let superseded = self.policies.active_version(&application);
@@ -332,7 +394,7 @@ impl PolicyDecisionPoint {
             version,
             content_digest,
             superseded,
-        });
+        })?;
         Ok(version)
     }
 
@@ -342,11 +404,12 @@ impl PolicyDecisionPoint {
         application: &ApplicationId,
         version: PolicyVersion,
     ) -> Result<(), AuthzError> {
+        self.log.ensure_capacity()?;
         self.policies.retire(application, version)?;
         self.log.append(AuthzEvent::PolicyRetired {
             application: application.clone(),
             version,
-        });
+        })?;
         Ok(())
     }
 
@@ -359,6 +422,7 @@ impl PolicyDecisionPoint {
         &mut self,
         request: DelegationRequest,
     ) -> Result<DelegationGrant, AuthzError> {
+        self.log.ensure_capacity()?;
         let grant = self.admit_delegation(request)?;
         self.log.append(AuthzEvent::DelegationGranted {
             delegation: grant.delegation.clone(),
@@ -366,7 +430,7 @@ impl PolicyDecisionPoint {
             delegate: grant.delegate.clone(),
             depth: grant.depth,
             parent: grant.parent.clone(),
-        });
+        })?;
         Ok(grant)
     }
 
@@ -439,12 +503,13 @@ impl PolicyDecisionPoint {
         &mut self,
         delegation: &DelegationId,
     ) -> Result<Vec<DelegationId>, AuthzError> {
+        self.log.ensure_capacity()?;
         let subtree = self.delegations.revoke(delegation)?;
         self.log.append(AuthzEvent::DelegationRevoked {
             delegation: delegation.clone(),
             subtree: subtree.clone(),
             revocation_epoch: self.delegations.revocation_epoch(),
-        });
+        })?;
         Ok(subtree)
     }
 
@@ -461,8 +526,10 @@ impl PolicyDecisionPoint {
     /// impossible case of a permit whose active policy digest could not be read, which is
     /// refused rather than issued unbound.
     ///
-    /// A permit is bound but not eternal. The enforcement side must call [`Self::revalidate`]
-    /// before acting on one; see [`AuthoritativePermit`].
+    /// A permit is bound but not eternal, and on its own it confers nothing at all: it names no
+    /// obligations and has no "act" operation. To act, the enforcement side must hand it to
+    /// [`Self::admit`], which revalidates it and returns the short-lived
+    /// [`PermitToAct`]. See [`AuthoritativePermit`].
     pub fn authorize(&mut self, request: &DecisionRequest) -> Authorization {
         let decision = self.decide(request);
         let (policy_version, obligations, trace) = match &decision {
@@ -492,7 +559,32 @@ impl PolicyDecisionPoint {
         }
     }
 
-    /// Check a previously minted permit against the state that holds *now*.
+    /// Consume a minted permit, revalidate it against the state that holds *now*, and return the
+    /// short-lived proof that is the only thing in this crate conferring the right to act.
+    ///
+    /// This is the operative call, and it is not optional: an [`AuthoritativePermit`] on its own
+    /// names no obligations and authorizes nothing, and [`PermitToAct`] has no other
+    /// constructor. Revalidation therefore cannot be forgotten — it is the step that produces
+    /// the capability, not a check placed beside it.
+    ///
+    /// The proof borrows `self`, so for as long as it is held nothing can activate, retire,
+    /// grant, revoke, or even decide (all of which take `&mut self`). The window between the
+    /// check and the effect is closed by the borrow checker rather than by convention.
+    ///
+    /// The permit is taken by value, and a refused admission **destroys** it: the state it was
+    /// minted under has moved, so there is nothing left to retry, and returning it would only
+    /// hand back a value whose single use has been spent. A caller that admits successfully but
+    /// then decides not to act can get the permit back with [`PermitToAct::release`] and admit it
+    /// again later, which revalidates again.
+    pub fn admit(&self, permit: AuthoritativePermit) -> Result<PermitToAct<'_>, PermitStaleness> {
+        self.revalidate(&permit)?;
+        Ok(PermitToAct::hold(permit))
+    }
+
+    /// Check a previously minted permit against the state that holds *now*, without consuming
+    /// it. This is the inspection form — an operator asking "would this still be admitted?".
+    /// Acting requires [`Self::admit`], which performs this same check and is the only source of
+    /// the capability.
     ///
     /// Minting a permit proves the decision point permitted a request at one instant. It cannot
     /// prove anything about a later instant, and the gap between the two is where a replay
@@ -525,10 +617,19 @@ impl PolicyDecisionPoint {
     }
 
     /// Decide one protected action. Total: there is no error arm and no permit-on-failure.
+    ///
+    /// A decision that cannot be recorded is not rendered. When the event log has reached its
+    /// declared capacity every decision denies with [`DenyReason::EvaluationFailure`], because
+    /// the alternative — permitting an effect whose audit record was silently dropped — is the
+    /// one outcome an authorization component must never produce.
     pub fn decide(&mut self, request: &DecisionRequest) -> Decision {
         let revocation_epoch = self.delegations.revocation_epoch();
         let context_epoch = self.registry.context_epoch();
         let active_version = self.policies.active_version(&request.application);
+
+        if self.log.is_full() {
+            return self.unrecordable(request, revocation_epoch, context_epoch);
+        }
 
         let (decision, from_cache) =
             match self
@@ -545,7 +646,7 @@ impl PolicyDecisionPoint {
             };
 
         let trace = decision.trace();
-        self.log.append(AuthzEvent::DecisionRendered {
+        let recorded = self.log.append(AuthzEvent::DecisionRendered {
             request_digest: trace.request_digest.clone(),
             outcome: if decision.is_permit() {
                 DecisionOutcome::Permit
@@ -558,7 +659,32 @@ impl PolicyDecisionPoint {
             context_epoch,
             from_cache,
         });
+        // Capacity was checked above and exactly one record is appended, so this cannot fail;
+        // if it ever did, the decision is still not allowed to escape unrecorded.
+        if recorded.is_err() {
+            return self.unrecordable(request, revocation_epoch, context_epoch);
+        }
         decision
+    }
+
+    /// The deny returned when a decision cannot be written to the event log.
+    fn unrecordable(
+        &self,
+        request: &DecisionRequest,
+        revocation_epoch: RevocationEpoch,
+        context_epoch: ContextEpoch,
+    ) -> Decision {
+        let request_digest =
+            digest_of_value(request).unwrap_or_else(|_| REQUEST_DIGEST_UNAVAILABLE.to_owned());
+        deny(
+            DenyReason::EvaluationFailure,
+            Trace {
+                request_digest,
+                revocation_epoch,
+                context_epoch,
+                ..Trace::default()
+            },
+        )
     }
 
     fn evaluate(
