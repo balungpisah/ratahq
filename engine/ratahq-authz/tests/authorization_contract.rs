@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 
 use pretty_assertions::assert_eq;
 use ratahq_authz::{
-    ActionId, ActorId, ApplicationId, AuthzError, Decision, DecisionRequest, DecisionTrace,
-    DelegationId, DelegationRequest, DenyReason, IdentityCertainty, MAX_DELEGATION_DEPTH,
-    ObligationId, PolicyDecisionPoint, PolicyRegistry, PolicyRule, PolicySet, PolicySetId,
-    PolicyVersion, PurposeId, ResourceClass, ResourceInstance, ResourceScope, RuleEffect, RuleId,
-    TenantId,
+    ActionId, ActorId, ApplicationId, Authorization, AuthzError, ContextEpoch, Decision,
+    DecisionRequest, DecisionTrace, DelegationId, DelegationLedger, DelegationRequest, DenyReason,
+    IdentityCertainty, MAX_DELEGATION_DEPTH, ObligationId, PolicyDecisionPoint, PolicyRegistry,
+    PolicyRule, PolicySet, PolicySetId, PolicyVersion, PurposeId, ResourceClass, ResourceInstance,
+    ResourceScope, RuleEffect, RuleId, TenantId,
     event_log::{AuthzEvent, DecisionOutcome},
 };
 
@@ -858,22 +858,82 @@ fn a_certainty_change_denies_an_actor_that_was_previously_permitted() {
 
 #[test]
 fn cache_keys_separate_requests_that_differ_on_any_dimension() {
+    // Every dimension of a request — and the deny it would produce — must be part of the cache
+    // key. If any one were dropped, a variant differing only on that dimension would collide
+    // with the base entry and be served the base's cached permit instead of its own decision.
+    // So the base permit is cached once, and each variant below (differing on exactly one
+    // dimension) must reach its own correct decision without ever being a cache hit.
     let mut pdp = fixture();
     let base = request_for(&pdp, OWNER);
-    let mut other_instance = base.clone();
-    other_instance.resource_instance = instance(OTHER_INSTANCE);
-    let mut other_purpose = base.clone();
-    other_purpose.purpose = purpose(OTHER_PURPOSE);
+    assert!(pdp.decide(&base).is_permit());
+
+    // Certainty. The registry holds `canonical`; a request asserting anything else is a
+    // different question and must not be served the canonical permit.
+    let mut wrong_certainty = base.clone();
+    wrong_certainty.actor_certainty = IdentityCertainty::Provisional;
+    assert_denied(
+        &pdp.decide(&wrong_certainty),
+        DenyReason::ActorCertaintyDisagreement,
+    );
+
+    // Actor.
     let mut other_actor = base.clone();
     other_actor.actor = actor(OUTSIDER);
+    assert_denied(&pdp.decide(&other_actor), DenyReason::NoApplicableRule);
 
-    pdp.decide(&base);
-    pdp.decide(&other_instance);
-    pdp.decide(&other_purpose);
-    pdp.decide(&other_actor);
-    // Four distinct questions, four distinct entries — no collision merged two of them.
-    assert_eq!(pdp.cached_decision_count(), 4);
+    // Tenant.
+    let mut other_tenant = base.clone();
+    other_tenant.tenant = TenantId::new("tenant-south").unwrap();
+    assert_denied(
+        &pdp.decide(&other_tenant),
+        DenyReason::TenantApplicationMismatch,
+    );
+
+    // Application.
+    let mut other_application = base.clone();
+    other_application.application = ApplicationId::new("app-never-registered").unwrap();
+    assert_denied(
+        &pdp.decide(&other_application),
+        DenyReason::UnknownApplication,
+    );
+
+    // Resource class.
+    let mut other_class = base.clone();
+    other_class.resource_class = ResourceClass::new("snapshot").unwrap();
+    assert_denied(&pdp.decide(&other_class), DenyReason::UnknownResourceClass);
+
+    // Action.
+    let mut other_action = base.clone();
+    other_action.action = ActionId::new("delete").unwrap();
+    assert_denied(&pdp.decide(&other_action), DenyReason::UnknownAction);
+
+    // Purpose.
+    let mut other_purpose = base.clone();
+    other_purpose.purpose = purpose(OTHER_PURPOSE);
+    assert_denied(&pdp.decide(&other_purpose), DenyReason::PurposeMismatch);
+
+    // Context epoch.
+    let mut stale_epoch = base.clone();
+    stale_epoch.context_epoch = ContextEpoch(pdp.registry().context_epoch().value() + 1);
+    assert_denied(&pdp.decide(&stale_epoch), DenyReason::StaleContextEpoch);
+
+    // Expected policy version pin.
+    let mut wrong_pin = base.clone();
+    wrong_pin.expected_policy_version = Some(PolicyVersion(99));
+    assert_denied(&pdp.decide(&wrong_pin), DenyReason::PolicyVersionUnknown);
+
+    // Resource instance. This one is a permit on a different instance; a dropped
+    // resource-instance key would have served the base permit as a hit instead.
+    let mut other_instance = base.clone();
+    other_instance.resource_instance = instance(OTHER_INSTANCE);
+    assert!(pdp.decide(&other_instance).is_permit());
+
+    // Not one of the eleven distinct questions was ever served another's cached entry.
     assert_eq!(pdp.cache_statistics().hits, 0);
+    // The five questions that reach a policy version are cached distinctly (base permit,
+    // no-applicable-rule, purpose-mismatch, version-unknown, other-instance permit); the six
+    // denies that never reach a version are not cacheable and leave no entry.
+    assert_eq!(pdp.cached_decision_count(), 5);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -919,7 +979,8 @@ fn a_poisoned_active_policy_set_makes_every_decision_deny() {
         healthy.registry().clone(),
         poison_stored_digest(healthy.policies()),
         healthy.delegations().clone(),
-    );
+    )
+    .expect("a poisoned content digest is valid placement; integrity is caught at evaluation");
     let decision = poisoned.decide(&request);
     assert_denied(&decision, DenyReason::EvaluationFailure);
     // The deny still names the version it could not evaluate, so the audit record points at
@@ -966,7 +1027,8 @@ fn a_poisoned_policy_set_cannot_be_used_to_grant_a_delegation_either() {
         healthy.registry().clone(),
         poison_stored_digest(healthy.policies()),
         healthy.delegations().clone(),
-    );
+    )
+    .expect("a poisoned content digest is valid placement; integrity is caught at grant time");
     assert!(matches!(
         poisoned.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None)),
         Err(AuthzError::PolicyIntegrityMismatch { .. })
@@ -1205,4 +1267,229 @@ fn a_noncanonical_identifier_is_rejected_at_the_deserialization_boundary() {
     assert!(serde_json::from_str::<PurposeId>("\"trust review\"").is_err());
     assert!(serde_json::from_str::<ActorId>("\"\"").is_err());
     assert!(ActorId::new("actor/../admin").is_err());
+}
+
+// ---------------------------------------------------------------------------------------
+// 12. Adversarial-review regressions.
+//
+// Each test below fails against the crate as it stood before the adversarial review and
+// passes after the repair. They are grouped here so the review's findings stay legible.
+// ---------------------------------------------------------------------------------------
+
+/// Blocker 1a. A saturated context epoch cannot advance, so a certainty change cannot move the
+/// freshness axis the cache keys on. The cache must refuse to serve an entry taken at a
+/// saturated axis rather than treat the frozen epoch as still-fresh and return a stale permit.
+#[test]
+fn a_saturated_context_epoch_still_invalidates_a_cached_permit_on_a_certainty_change() {
+    let base = fixture();
+    let encoded = serde_json::to_string(base.registry()).unwrap();
+    let saturated = encoded.replace(
+        "\"context_epoch\":1",
+        "\"context_epoch\":18446744073709551615",
+    );
+    assert_ne!(
+        saturated, encoded,
+        "the fixture context epoch was not found"
+    );
+    let registry: ratahq_authz::ContextRegistry = serde_json::from_str(&saturated).unwrap();
+
+    let mut pdp = PolicyDecisionPoint::restore(
+        registry,
+        base.policies().clone(),
+        base.delegations().clone(),
+    )
+    .expect("the fixture placement is valid");
+
+    let request = request_for(&pdp, OWNER);
+    assert_eq!(request.context_epoch, ContextEpoch(u64::MAX));
+    assert!(pdp.decide(&request).is_permit());
+    assert_eq!(pdp.cached_decision_count(), 1);
+
+    // The owner is downgraded. The epoch is already at its last position and cannot advance, but
+    // the change must still invalidate the cached permit: the same request (still asserting
+    // canonical) is now denied rather than served the stale permit.
+    pdp.registry_mut()
+        .set_certainty(&actor(OWNER), IdentityCertainty::Retired)
+        .unwrap();
+    assert_denied(
+        &pdp.decide(&request),
+        DenyReason::ActorCertaintyDisagreement,
+    );
+}
+
+/// Blocker 1b. The same failure on the revocation axis: a saturated revocation epoch cannot
+/// advance, so a revocation cannot move it, and a permit cached before the revocation must not
+/// be served.
+#[test]
+fn a_saturated_revocation_epoch_still_invalidates_a_cached_delegated_permit() {
+    let mut base = fixture();
+    base.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+
+    let encoded = serde_json::to_string(base.delegations()).unwrap();
+    let saturated = encoded.replace(
+        "\"revocation_epoch\":0",
+        "\"revocation_epoch\":18446744073709551615",
+    );
+    assert_ne!(
+        saturated, encoded,
+        "the fixture revocation epoch was not found"
+    );
+    let ledger: DelegationLedger = serde_json::from_str(&saturated).unwrap();
+
+    let mut pdp =
+        PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), ledger)
+            .expect("the fixture placement is valid");
+
+    let request = request_for(&pdp, DELEGATE);
+    assert!(pdp.decide(&request).is_permit());
+    assert_eq!(pdp.cached_decision_count(), 1);
+
+    pdp.revoke_delegation(&delegation_id("grant-1")).unwrap();
+    assert_denied(&pdp.decide(&request), DenyReason::DelegationRevoked);
+}
+
+/// Blocker 2. A duplicate rule identifier must refuse the whole set rather than let the last
+/// rule silently replace the first — here a permit erasing a prohibition.
+#[test]
+fn a_duplicate_rule_id_is_refused_rather_than_silently_replacing_a_rule() {
+    let prohibition = prohibit_rule("rule-collision", OWNER, RESOURCE_INSTANCE);
+    let permit = permit_rule("rule-collision", OWNER, PURPOSE, &[]);
+    let built = PolicySet::new(
+        PolicySetId::new("ledger-policy").unwrap(),
+        application(),
+        PolicyVersion(1),
+        vec![prohibition, permit],
+    );
+    assert!(matches!(built, Err(AuthzError::DuplicateRuleId { .. })));
+}
+
+/// Blocker 3. A restored registry that files a set under a version that is not its own, and
+/// points `active` at that forged placement, must be refused rather than evaluated.
+#[test]
+fn restoring_a_policy_registry_with_mismatched_version_placement_is_refused() {
+    let base = fixture();
+    let encoded = serde_json::to_string(base.policies()).unwrap();
+    let relocated = encoded
+        .replacen("\"versions\":{\"1\":", "\"versions\":{\"2\":", 1)
+        .replace("\"active\":1", "\"active\":2");
+    assert_ne!(relocated, encoded, "the fixture placement was not found");
+    let policies: PolicyRegistry = serde_json::from_str(&relocated).unwrap();
+
+    let restored = PolicyDecisionPoint::restore(
+        base.registry().clone(),
+        policies,
+        base.delegations().clone(),
+    );
+    assert!(matches!(
+        restored,
+        Err(AuthzError::PolicyRegistryPlacementMismatch { .. })
+    ));
+}
+
+/// Blocker 4. An authoritative permit is minted only by `authorize`, is bound to the active
+/// policy set's content digest, and a deny yields no permit at all.
+#[test]
+fn an_authoritative_permit_is_bound_to_policy_content_and_a_deny_yields_no_permit() {
+    let mut pdp = fixture();
+    let outcome = pdp.authorize(&request_for(&pdp, OWNER));
+    let Authorization::Permit(permit) = &outcome else {
+        panic!("the owner is permitted, got {outcome:?}");
+    };
+    assert_eq!(permit.policy_version(), PolicyVersion(1));
+    assert_eq!(permit.obligations(), &obligations(&["log-access"]));
+    assert_eq!(
+        permit.content_digest(),
+        pdp.policies().active_digest(&application()).unwrap()
+    );
+
+    let denied = pdp.authorize(&request_for(&pdp, OUTSIDER));
+    let Authorization::Denied(report) = &denied else {
+        panic!("the outsider is denied and gets no authoritative permit");
+    };
+    assert!(denied.permit().is_none());
+    assert_denied(report, DenyReason::NoApplicableRule);
+}
+
+/// Blocker 4, content binding. Two deployments whose version-1 policies differ produce permits
+/// that differ, because a permit binds the content digest and not merely the version integer.
+#[test]
+fn two_deployments_version_one_permits_differ_because_they_bind_policy_content() {
+    let mut left = fixture();
+
+    let mut right = PolicyDecisionPoint::new();
+    {
+        let registry = right.registry_mut();
+        registry
+            .register_actor(actor(OWNER), IdentityCertainty::Canonical)
+            .unwrap();
+        registry
+            .register_application(application(), tenant())
+            .unwrap();
+        registry
+            .register_resource(resource_class(), instance(RESOURCE_INSTANCE))
+            .unwrap();
+        registry.register_action(action());
+        registry.register_purpose(purpose(PURPOSE));
+    }
+    // Version 1, but a different rule set from the fixture's, so the content digest differs while
+    // the version integer is identical.
+    right
+        .activate_policy(policy_set(
+            1,
+            vec![
+                permit_rule("rule-owner-read", OWNER, PURPOSE, &["log-access"]),
+                permit_rule("rule-extra", OUTSIDER, PURPOSE, &[]),
+            ],
+        ))
+        .unwrap();
+
+    let left_outcome = left.authorize(&request_for(&left, OWNER));
+    let right_outcome = right.authorize(&request_for(&right, OWNER));
+    let left_permit = left_outcome
+        .permit()
+        .expect("permitted on the left deployment");
+    let right_permit = right_outcome
+        .permit()
+        .expect("permitted on the right deployment");
+    assert_eq!(left_permit.policy_version(), right_permit.policy_version());
+    assert_ne!(left_permit.content_digest(), right_permit.content_digest());
+}
+
+/// Major 5. A delegator that holds the permission only through a delegation must name a parent
+/// when re-delegating, so the child stays inside the revocation subtree. A parentless
+/// re-delegation from such a delegator is refused; a properly parented one is reached by
+/// revocation.
+#[test]
+fn a_parentless_redelegation_from_a_delegated_only_delegator_is_refused_and_revocation_reaches_the_child()
+ {
+    let mut pdp = fixture();
+    pdp.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+
+    // DELEGATE holds only through grant-1. A parentless re-delegation would escape revocation.
+    let escape = pdp.grant_delegation(delegation("grant-escape", DELEGATE, SUBDELEGATE, None));
+    assert!(matches!(
+        escape,
+        Err(AuthzError::DelegatedAuthorityRequiresParent { .. })
+    ));
+
+    // Named with its true parent it is accepted, and revoking grant-1 reaches it.
+    pdp.grant_delegation(delegation(
+        "grant-2",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-1"),
+    ))
+    .unwrap();
+    assert!(pdp.decide(&request_for(&pdp, SUBDELEGATE)).is_permit());
+    let subtree = pdp.revoke_delegation(&delegation_id("grant-1")).unwrap();
+    assert_eq!(
+        subtree,
+        vec![delegation_id("grant-1"), delegation_id("grant-2")]
+    );
+    assert_denied(
+        &pdp.decide(&request_for(&pdp, SUBDELEGATE)),
+        DenyReason::DelegationRevoked,
+    );
 }

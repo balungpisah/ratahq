@@ -182,6 +182,15 @@ pub enum IdentityError {
     /// exists and nothing is journalled.
     #[error("identity record could not be serialized: {reason}")]
     RecordSerialization { reason: String },
+    /// A monotonic ordinal counter reached its representable ceiling. The register refuses to
+    /// allocate rather than wrapping to a reused value or panicking on overflow.
+    #[error("the {counter} ordinal counter has reached its ceiling and cannot advance")]
+    OrdinalCeilingReached { counter: &'static str },
+    /// A rehydrated aggregate failed an invariant recheck during `restore`. Deserialization is
+    /// not trusted to preserve the register's invariants, so a snapshot that violates one is
+    /// refused rather than installed as live state.
+    #[error("restored identity register is invalid: {detail}")]
+    RestoreInvariantViolated { detail: String },
 }
 
 impl From<ratahq_engine::EngineError> for IdentityError {

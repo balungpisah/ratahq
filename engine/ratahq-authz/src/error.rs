@@ -43,6 +43,17 @@ pub enum AuthzError {
     #[error("policy rule filed under key {key} declares identifier {rule}")]
     PolicyRuleKeyMismatch { key: String, rule: String },
 
+    /// Two rules in one policy set declared the same identifier. Silently keeping the last one
+    /// would let a duplicate replace a prohibition with a permit; the set is refused instead.
+    #[error("policy set declares rule {rule} more than once")]
+    DuplicateRuleId { rule: String },
+
+    /// A stored policy registry filed an activated set under a version that is not the set's
+    /// own, or its active/retired pointer named a version it does not hold. Placement is not
+    /// trusted on restore: a mismatch is refused rather than evaluated.
+    #[error("policy registry placement mismatch for application {application}: {detail}")]
+    PolicyRegistryPlacementMismatch { application: String, detail: String },
+
     /// A rule named an application other than the set's own. A set is scoped to exactly one
     /// application; a stray rule would be evaluated for traffic it was not written for.
     #[error("rule {rule} names application {found}, but its policy set is scoped to {expected}")]
@@ -106,6 +117,18 @@ pub enum AuthzError {
     /// A delegation named a parent grant that does not exist.
     #[error("delegation {delegation} names unknown parent {parent}")]
     UnknownParentDelegation { delegation: String, parent: String },
+
+    /// A delegator that holds the permission only through a delegation (not directly) tried to
+    /// re-delegate it without naming a parent. A parentless grant is treated as a root and
+    /// escapes subtree revocation of the grant that actually carries the delegator's authority;
+    /// such a re-delegation must name that parent so revocation reaches it.
+    #[error(
+        "delegation {delegation} from delegated-only delegator {delegator} must name a parent grant"
+    )]
+    DelegatedAuthorityRequiresParent {
+        delegation: String,
+        delegator: String,
+    },
 
     /// A re-delegation's delegator is not the parent grant's delegate, so the chain does not
     /// actually connect and the child would not be bounded by the parent.

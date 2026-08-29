@@ -51,6 +51,10 @@ pub enum CacheMiss {
     StaleRevocationEpoch,
     /// An entry existed but was taken under a different context epoch.
     StaleContextEpoch,
+    /// An entry existed, but one of the freshness axes has reached its last representable
+    /// position and can no longer record a later change. A saturated axis cannot be proven
+    /// fresh, so the entry is evicted and the decision recomputed rather than served.
+    AxisSaturated,
 }
 
 /// Cache counters. Not load-bearing for correctness; they exist so staleness can be observed
@@ -119,7 +123,17 @@ impl DecisionCache {
             self.statistics.misses += 1;
             return Err(CacheMiss::Absent);
         };
-        let stale = if Some(entry.policy_version) != policy_version {
+        // Fail-closed on a saturated freshness axis. A counter at its last position can no
+        // longer advance, so a mutation that should invalidate this entry (a revocation, a
+        // certainty change, an activation) cannot move the axis it is keyed on, and equality
+        // would keep serving a decision that is no longer safe. A saturated axis can therefore
+        // never be proven fresh: the entry is evicted and the decision recomputed every time.
+        let saturated = policy_version.is_some_and(PolicyVersion::is_saturated)
+            || revocation_epoch.is_saturated()
+            || context_epoch.is_saturated();
+        let stale = if saturated {
+            Some(CacheMiss::AxisSaturated)
+        } else if Some(entry.policy_version) != policy_version {
             Some(CacheMiss::StalePolicyVersion)
         } else if entry.revocation_epoch != revocation_epoch {
             Some(CacheMiss::StaleRevocationEpoch)

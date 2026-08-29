@@ -89,7 +89,15 @@ impl ContextRegistry {
                 actor: actor.to_string(),
             })?;
         record.certainty = certainty;
-        self.context_epoch = self.context_epoch.next();
+        // The certainty change itself always takes effect. Advancing the epoch is how a
+        // cache learns of it; when the epoch is saturated and cannot advance, it stays at its
+        // last position, and the cache treats a saturated axis as never-fresh (see
+        // `DecisionCache::get`), so a decision cached under it is recomputed rather than
+        // served. Either way the change invalidates cached decisions for this actor.
+        self.context_epoch = self
+            .context_epoch
+            .checked_next()
+            .unwrap_or(self.context_epoch);
         Ok(())
     }
 
@@ -138,9 +146,14 @@ impl ContextRegistry {
         self.context_epoch
     }
 
-    /// Advance the context epoch: session, root, or lifecycle facts moved.
+    /// Advance the context epoch: session, root, or lifecycle facts moved. Fail-closed at
+    /// saturation: the epoch stays at its last position, which the cache treats as never-fresh
+    /// so decisions are recomputed rather than served stale.
     pub fn advance_context_epoch(&mut self) -> ContextEpoch {
-        self.context_epoch = self.context_epoch.next();
+        self.context_epoch = self
+            .context_epoch
+            .checked_next()
+            .unwrap_or(self.context_epoch);
         self.context_epoch
     }
 

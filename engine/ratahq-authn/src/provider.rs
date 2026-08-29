@@ -284,10 +284,27 @@ impl ProviderRoute {
         decode_hex::<32>(digest_hex).ok_or(AssertionRejection::EvidenceDigestMalformed)?;
 
         let skew = self.wire.accepted_clock_skew_seconds;
-        if now.as_u64().saturating_add(skew) < assertion.authenticated_at.as_u64() {
+        // The window must be well-formed: an assertion whose authentication instant is not
+        // strictly before its expiry has an empty or inverted validity window and is refused
+        // outright, rather than being rescued by saturating arithmetic.
+        if assertion.authenticated_at.as_u64() >= assertion.assertion_expiry.as_u64() {
             return Err(AssertionRejection::OutsideValidityWindow);
         }
-        if now.as_u64() >= assertion.assertion_expiry.as_u64().saturating_add(skew) {
+        // Both skewed bounds are computed with checked arithmetic; an overflow means no
+        // bounded window exists, so the assertion is refused rather than silently widened.
+        let now_plus_skew = now
+            .as_u64()
+            .checked_add(skew)
+            .ok_or(AssertionRejection::OutsideValidityWindow)?;
+        if now_plus_skew < assertion.authenticated_at.as_u64() {
+            return Err(AssertionRejection::OutsideValidityWindow);
+        }
+        let expiry_plus_skew = assertion
+            .assertion_expiry
+            .as_u64()
+            .checked_add(skew)
+            .ok_or(AssertionRejection::OutsideValidityWindow)?;
+        if now.as_u64() >= expiry_plus_skew {
             return Err(AssertionRejection::OutsideValidityWindow);
         }
         let age = now
@@ -522,6 +539,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn an_inverted_or_overflowing_validity_window_is_refused() {
+        let route = route();
+
+        // Regression (finding 4): authenticated_at=100, expiry=50, now=75, skew=100. Under
+        // saturating arithmetic the old code accepted this inverted window and saturated the
+        // age to zero. A window whose authentication instant is not strictly before its
+        // expiry must be refused outright.
+        let mut inverted = assertion();
+        inverted.authenticated_at = UnixSeconds::new(100);
+        inverted.assertion_expiry = UnixSeconds::new(50);
+        let mut skewed: ProviderRouteWire = route.clone().into();
+        skewed.accepted_clock_skew_seconds = 100;
+        skewed.max_assertion_age_seconds = 1_000;
+        let skewed_route = ProviderRoute::new(skewed).unwrap();
+        assert_eq!(
+            skewed_route.accept(&inverted, UnixSeconds::new(75)),
+            Err(AssertionRejection::OutsideValidityWindow),
+            "an inverted window is refused rather than rescued by saturation"
+        );
+
+        // Equal authentication and expiry instants are an empty window, also refused.
+        let mut degenerate = assertion();
+        degenerate.authenticated_at = UnixSeconds::new(1_000);
+        degenerate.assertion_expiry = UnixSeconds::new(1_000);
+        assert_eq!(
+            route.accept(&degenerate, UnixSeconds::new(1_000)),
+            Err(AssertionRejection::OutsideValidityWindow)
+        );
+
+        // An expiry that overflows when the skew is added yields no bounded window, so it is
+        // refused rather than silently widened.
+        let mut overflowing = assertion();
+        overflowing.authenticated_at = UnixSeconds::new(1_000);
+        overflowing.assertion_expiry = UnixSeconds::new(u64::MAX);
+        let mut wide: ProviderRouteWire = route.clone().into();
+        wide.accepted_clock_skew_seconds = 5;
+        let wide_route = ProviderRoute::new(wide).unwrap();
+        assert_eq!(
+            wide_route.accept(&overflowing, UnixSeconds::new(2_000)),
+            Err(AssertionRejection::OutsideValidityWindow)
+        );
     }
 
     #[test]

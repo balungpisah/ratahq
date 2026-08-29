@@ -253,13 +253,13 @@ impl NamespaceScopeKind {
 
 /// The versioned canonical external key.
 ///
-/// Its fields are private and it has no public constructor: the only in-process way to
-/// obtain one is [`ProviderAdapter::principal`], so the namespace tag and value are always
-/// the adapter's choice. `Deserialize` exists for store rehydration only — a store adapter
-/// reads back what this crate previously wrote — and is not a caller-facing construction
-/// path.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
+/// Its fields are private, it has no public constructor, and it deliberately does not derive
+/// `Deserialize`: the only in-process way to obtain one is [`ProviderAdapter::principal`], so
+/// the namespace tag and value are always the adapter's choice and a caller can neither build
+/// a struct literal nor parse one out of JSON. It keeps `Serialize` so a store adapter can
+/// journal what this crate wrote; rehydration goes back through the crate-private
+/// [`StoredExternalPrincipalRef`], which is not reachable outside this crate.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ExternalPrincipalRef {
     provider_kind: ProviderKind,
     canonical_issuer: ProviderIssuer,
@@ -267,6 +267,34 @@ pub struct ExternalPrincipalRef {
     namespace_scope_id: NamespaceScopeId,
     provider_subject: ProviderSubject,
     namespace_version: NamespaceVersion,
+}
+
+/// Crate-private deserialization mirror of [`ExternalPrincipalRef`], used only when a store
+/// adapter rehydrates an [`crate::register::IdentityRegister`] this crate previously wrote.
+/// It is `pub(crate)`, so it is not a caller-facing construction path, and the register's
+/// `restore` revalidates every rehydrated key against the reservations that reference it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredExternalPrincipalRef {
+    provider_kind: ProviderKind,
+    canonical_issuer: ProviderIssuer,
+    namespace_scope_kind: NamespaceScopeKind,
+    namespace_scope_id: NamespaceScopeId,
+    provider_subject: ProviderSubject,
+    namespace_version: NamespaceVersion,
+}
+
+impl StoredExternalPrincipalRef {
+    pub(crate) fn into_ref(self) -> ExternalPrincipalRef {
+        ExternalPrincipalRef {
+            provider_kind: self.provider_kind,
+            canonical_issuer: self.canonical_issuer,
+            namespace_scope_kind: self.namespace_scope_kind,
+            namespace_scope_id: self.namespace_scope_id,
+            provider_subject: self.provider_subject,
+            namespace_version: self.namespace_version,
+        }
+    }
 }
 
 impl ExternalPrincipalRef {
@@ -339,11 +367,37 @@ impl ApplicationAccountRef {
 }
 
 /// Either kind of key a binding may reserve. Reservation is exact per namespace.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
+///
+/// It does not derive `Deserialize`: its `ExternalPrincipal` variant carries the unforgeable
+/// [`ExternalPrincipalRef`], and deriving `Deserialize` here would reopen exactly the forgery
+/// that removing it from `ExternalPrincipalRef` closed. Rehydration goes through the
+/// crate-private [`StoredBindingKey`]. `ApplicationAccount` keys stay caller-constructible by
+/// design — direct signup binds one — so the enum variants remain public; only the external
+/// payload is gated.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum BindingKey {
     ExternalPrincipal(ExternalPrincipalRef),
     ApplicationAccount(ApplicationAccountRef),
+}
+
+/// Crate-private deserialization mirror of [`BindingKey`] for store rehydration only.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
+pub(crate) enum StoredBindingKey {
+    ExternalPrincipal(StoredExternalPrincipalRef),
+    ApplicationAccount(ApplicationAccountRef),
+}
+
+impl StoredBindingKey {
+    pub(crate) fn into_key(self) -> BindingKey {
+        match self {
+            Self::ExternalPrincipal(principal) => {
+                BindingKey::ExternalPrincipal(principal.into_ref())
+            }
+            Self::ApplicationAccount(account) => BindingKey::ApplicationAccount(account),
+        }
+    }
 }
 
 impl BindingKey {
@@ -474,8 +528,15 @@ impl ProofClass {
 /// This is the complete output of authentication. It carries no canonical subject, no
 /// membership, and no authority; there is no method on it that yields any of those. It is
 /// consumed by a create-or-bind ceremony or a link, which record which branch was taken.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// It is unforgeable outside the login flow, mirroring `ratahq_engine`'s
+/// `VerifiedControlReceipt`: it does not derive `Deserialize`, and it has no free-form
+/// constructor. The two mints below each pin the proof class to the evidence that could
+/// produce it — a provider assertion may only be minted from an adapter-minted
+/// [`ExternalPrincipalRef`], and an application-local login may only be minted with an
+/// application-local proof class over an [`ApplicationAccountRef`] — so a caller can neither
+/// pair a `ProviderAssertion` proof with a hand-built account key nor conjure an external key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AuthenticatedPrincipal {
     key: BindingKey,
     application: ApplicationId,
@@ -483,18 +544,41 @@ pub struct AuthenticatedPrincipal {
 }
 
 impl AuthenticatedPrincipal {
-    /// Record that an adapter or application credential check established bounded control of
-    /// this key for this application, and nothing else.
-    pub fn bounded_control(
-        key: BindingKey,
+    /// Mint the login result of a verified provider assertion. The only key is the
+    /// adapter-minted [`ExternalPrincipalRef`], which no caller can forge, and the proof class
+    /// is fixed to [`ProofClass::ProviderAssertion`].
+    pub fn from_provider_assertion(
+        principal: ExternalPrincipalRef,
         application: ApplicationId,
-        proof_class: ProofClass,
     ) -> Self {
         Self {
-            key,
+            key: BindingKey::ExternalPrincipal(principal),
+            application,
+            proof_class: ProofClass::ProviderAssertion,
+        }
+    }
+
+    /// Mint the login result of an application-local check against one account key. The proof
+    /// class must be an application-local one; pairing a provider-assertion class with a
+    /// caller-built account key is refused, so this mint cannot launder an account key into a
+    /// provider assertion.
+    pub fn from_account_login(
+        account: ApplicationAccountRef,
+        application: ApplicationId,
+        proof_class: ProofClass,
+    ) -> Result<Self, IdentityError> {
+        if matches!(proof_class, ProofClass::ProviderAssertion) {
+            return Err(IdentityError::NamespaceUnsupported {
+                detail: "a provider-assertion proof class cannot be minted over an \
+                         application account key"
+                    .to_owned(),
+            });
+        }
+        Ok(Self {
+            key: BindingKey::ApplicationAccount(account),
             application,
             proof_class,
-        }
+        })
     }
 
     pub fn key(&self) -> &BindingKey {
@@ -680,14 +764,29 @@ mod tests {
             ApplicationUserId::new("user-7").unwrap(),
             NamespaceVersion::new("v1").unwrap(),
         );
-        let authenticated = AuthenticatedPrincipal::bounded_control(
-            BindingKey::ApplicationAccount(account),
+        let authenticated = AuthenticatedPrincipal::from_account_login(
+            account,
             ApplicationId::new("app-one").unwrap(),
             ProofClass::ApplicationCredential,
-        );
+        )
+        .unwrap();
         assert_eq!(
             authenticated.proof_class(),
             ProofClass::ApplicationCredential
+        );
+        // A provider-assertion proof class cannot be minted over an account key.
+        assert!(
+            AuthenticatedPrincipal::from_account_login(
+                ApplicationAccountRef::new(
+                    ApplicationId::new("app-one").unwrap(),
+                    AccountNamespace::new("local").unwrap(),
+                    ApplicationUserId::new("user-7").unwrap(),
+                    NamespaceVersion::new("v1").unwrap(),
+                ),
+                ApplicationId::new("app-one").unwrap(),
+                ProofClass::ProviderAssertion,
+            )
+            .is_err()
         );
         assert!(
             authenticated

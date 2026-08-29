@@ -45,6 +45,9 @@ pub const AUTHN_JOURNAL_GENESIS: &str = "genesis";
 pub enum AuthnEventKind {
     /// A session record was created and signed.
     SessionIssued,
+    /// A session issue was refused. The reason class is in `outcome`; nothing was written to
+    /// the store.
+    SessionIssueRefused,
     /// A presented session verified against live revocation state.
     SessionVerified,
     /// A presented session did not verify. The reason class is in `outcome`.
@@ -69,6 +72,7 @@ impl AuthnEventKind {
     fn tag(self) -> &'static str {
         match self {
             Self::SessionIssued => "session-issued",
+            Self::SessionIssueRefused => "session-issue-refused",
             Self::SessionVerified => "session-verified",
             Self::SessionVerificationRefused => "session-verification-refused",
             Self::SessionRevoked => "session-revoked",

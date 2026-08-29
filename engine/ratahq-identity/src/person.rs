@@ -242,11 +242,13 @@ impl PersonRecord {
 
 /// Proof that one canonical human is currently eligible to carry portable influence.
 ///
-/// The fields are private and there is no public constructor, so this value cannot be forged
-/// by a trust-side caller: holding one is evidence that
-/// [`PersonRecord::influence_eligibility`] passed for the exact person epoch it names.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// The fields are private, there is no public constructor, and it deliberately does not derive
+/// `Deserialize`: the only way to obtain one is by-value from
+/// [`PersonRecord::influence_eligibility`], so a trust-side caller can neither build a struct
+/// literal nor parse one out of JSON. Holding one is evidence that the predicate passed for the
+/// exact person epoch it names. It keeps `Serialize` for audit and downstream fencing only;
+/// that is a one-way projection and is never a construction path back into this type.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PortableInfluenceEligibility {
     subject: SubjectId,
     participation_epoch: ParticipationEpochId,

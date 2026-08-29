@@ -82,7 +82,9 @@ pub mod policy;
 pub mod registry;
 
 pub use cache::{CacheEntry, CacheMiss, CacheStatistics, DecisionCache};
-pub use decision::{Decision, DecisionRequest, DecisionTrace, DenyReason};
+pub use decision::{
+    AuthoritativePermit, Authorization, Decision, DecisionRequest, DecisionTrace, DenyReason,
+};
 pub use delegation::{DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH};
 pub use digest::{digest_of, digest_of_value};
 pub use domain::{

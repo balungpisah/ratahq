@@ -171,6 +171,13 @@ pub enum IdentityEventKind {
     MembershipEpochsAdvanced {
         state: String,
     },
+    /// The membership kept its state but its binding epoch advanced because person-level
+    /// control was repaired (recovery completion), so every authenticator-derived artifact
+    /// resolved through it is fenced. One is appended per mutated membership, so the event log
+    /// can reconstruct the binding epoch of every relation without inferring it.
+    MembershipBindingEpochFenced {
+        state: String,
+    },
     MembershipTransitioned {
         transition: MembershipTransition,
         before: String,

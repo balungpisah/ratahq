@@ -111,6 +111,14 @@ impl PolicySet {
                     found: rule.application.to_string(),
                 });
             }
+            // A duplicate identifier must never silently win by insertion order: overwriting
+            // would let a second rule (say a permit) replace the first (say a prohibition). The
+            // set is refused instead.
+            if indexed.contains_key(&rule.rule) {
+                return Err(AuthzError::DuplicateRuleId {
+                    rule: rule.rule.to_string(),
+                });
+            }
             indexed.insert(rule.rule.clone(), rule);
         }
         let set = Self {
@@ -305,5 +313,65 @@ impl PolicyRegistry {
     pub fn active_digest(&self, application: &ApplicationId) -> Option<&str> {
         self.active(application)
             .map(|set| set.content_digest.as_str())
+    }
+
+    /// Re-verify that a restored registry's placement is internally consistent, before it is
+    /// trusted to answer decisions.
+    ///
+    /// A registry read back from a store is untrusted structure: the outer map keys, the active
+    /// pointer, and the retired set are all deserialized, and nothing outside this check binds
+    /// them to the versioned sets they index. For every application it verifies that
+    ///
+    /// - each activated set is filed under the version it declares (`set.version == key`), so a
+    ///   set cannot be relocated under another version number;
+    /// - the active pointer, if any, names a version the registry actually holds;
+    /// - every retired version names one the registry actually holds; and
+    /// - no version is both active and retired.
+    ///
+    /// Content integrity (a set whose bytes no longer match its declared digest) is a separate,
+    /// stronger check that [`ActivatedPolicySet::verify_integrity`] re-runs on every evaluation
+    /// and every delegation grant; this method is only about placement, the invariant the rest
+    /// of the crate assumes and that deserialization alone does not guarantee.
+    pub fn verify_placement(&self) -> Result<(), AuthzError> {
+        for (application, history) in &self.applications {
+            let mismatch = |detail: String| {
+                Err(AuthzError::PolicyRegistryPlacementMismatch {
+                    application: application.to_string(),
+                    detail,
+                })
+            };
+            for (key, set) in &history.versions {
+                if set.version() != *key {
+                    return mismatch(format!(
+                        "set declaring version {} is filed under version {}",
+                        set.version().value(),
+                        key.value()
+                    ));
+                }
+            }
+            if let Some(active) = history.active
+                && !history.versions.contains_key(&active)
+            {
+                return mismatch(format!(
+                    "active pointer names version {} the registry does not hold",
+                    active.value()
+                ));
+            }
+            for retired in &history.retired {
+                if !history.versions.contains_key(retired) {
+                    return mismatch(format!(
+                        "retired set names version {} the registry does not hold",
+                        retired.value()
+                    ));
+                }
+                if history.active == Some(*retired) {
+                    return mismatch(format!(
+                        "version {} is both active and retired",
+                        retired.value()
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
