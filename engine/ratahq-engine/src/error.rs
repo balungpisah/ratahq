@@ -51,6 +51,10 @@ pub enum EngineError {
     /// A request carried no subjects at all.
     #[error("a control-disposition request requires at least one subject")]
     EmptySubjectSet,
+    /// An executed artifact failed fail-closed structural validation and does not exist to
+    /// the rest of the crate.
+    #[error("execution artifact refused: {reason}")]
+    ArtifactRefused { reason: String },
     /// An authority policy could not be applied honestly and is refused before any receipt
     /// is read: a vacuous threshold, an issuer in two authority groups, a malformed
     /// verification key, or a policy set that is internally inconsistent.

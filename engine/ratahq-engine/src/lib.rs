@@ -27,6 +27,7 @@
 pub mod admission;
 pub mod domain;
 pub mod error;
+pub mod execution;
 pub mod pipeline;
 pub mod rational;
 pub mod roster;
@@ -41,6 +42,10 @@ pub use domain::{
     BudgetClass, ControlDisposition, ControllerId, OperatorPrincipal, SubjectControl, SubjectId,
 };
 pub use error::EngineError;
+pub use execution::{
+    EXECUTION_ARTIFACT_SCHEMA_VERSION, ExecutionArtifact, NodeTerminal, PrincipalBudgetSink,
+    SinkTerminal, SourceHopReceipt, TraceAtom,
+};
 pub use pipeline::{
     AnchorDesignation, ConsumerId, DependencyId, DisplayAnnex, ExcludedObservation,
     ExclusionAccounting, ExclusionReason, ExecutionAuthorization, MECHANISM_SCHEMA_VERSION,
