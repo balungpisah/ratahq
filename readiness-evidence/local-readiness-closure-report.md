@@ -29,15 +29,15 @@ unexplained. It is a closure of the LOCAL gap only. **RataHQ is not production-r
 - **Remaining 38 rows stay `documented`, each with its blocking dependency named** in
   `readiness-evidence/row-dispositions-draft.md` (one section per row, checklist order,
   with partial-evidence pointers into the repository and a concrete first local step).
-  Category counts: real deployment 14, implementation stage pending 13, external party 7,
-  governance decision 4.
-- **Disposition-closeable rows (4), pending operator approval:** rows for propagation and
-  rating enablement, import/export, API and webhook health, and dependency/provider exit
-  could each be closed by an owner-approved applicability disposition today, because their
-  Exception fields already contemplate the current state (no propagation or rating offered,
-  no import/export journey, no webhooks, no external service provider). Recording such an
-  exception requires the accountable owner's approval with expiry and re-review trigger;
-  this report does not self-approve any of them.
+  Category counts after the 2026-08-30 approvals: excepted 4, real deployment 12,
+  implementation stage pending 12, external party 7, governance decision 3 (the
+  propagation decision is made; charter and commercial model remain).
+- **Excepted (4 rows, operator-approved 2026-08-30, expiry 2027-08-30 or capability
+  launch):** propagation and rating enablement, import/export, API and webhook health, and
+  dependency/provider exit each carry an owner-approved applicability exception recorded in
+  the checklist's Exception column. The propagation exception rests on the operator's
+  decision of the same date to retain direct evidence/no propagation, now recorded in the
+  algorithm register.
 
 ## What "advanced" means here
 
