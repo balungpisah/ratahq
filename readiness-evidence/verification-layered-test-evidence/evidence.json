@@ -1,0 +1,127 @@
+{
+  "evidence_object_version": "1.0.0",
+  "ledger_row": "Verification / layered test evidence",
+  "canonical_card": "knowledge/operations/verification-and-test-evidence.md",
+  "lifecycle_state_claimed": "implemented",
+  "lifecycle_states_not_claimed": [
+    "integrated",
+    "production-validated"
+  ],
+
+  "claim": "At commit 8b9585f, the RataHQ engine workspace (ratahq-engine, ratahq-store, ratahq-store-postgres, ratahq-api, ratahq-cli) and the quarantined experiments crate (ratahq-standing-propagation-oracle) carry 320 executable test functions, every one of which is mapped in requirement-test-map.md to a named load-bearing requirement and to the threat or negative case it exercises. The engine workspace suite passes deterministically from a clean --locked invocation, and a representative subset of the experiments contract suites passes. This is a claim about static analysis, unit, integration (partial), and contract layers for the exact source at that commit. It is NOT a claim of correctness, safety, fairness, reliability, or production readiness, and it does not evidence property-based testing, end-to-end testing against a deployed system, performance, migration/restore, production verification, or systematic mutation testing — all of which are declared absent in section 19 of the map.",
+
+  "owner": {
+    "role": "Verification owner",
+    "holder": "operator (single-person project)",
+    "separation_of_duties": "none available; the author of the code, the author of this evidence, and its only reviewer are the same person"
+  },
+
+  "source_identity": {
+    "repository": "ratahq",
+    "git_commit": "8b9585f",
+    "git_commit_subject": "align engine status with the readiness ledger vocabulary",
+    "branch": "main",
+    "working_tree": "clean except for the untracked readiness-evidence/ and scripts/readiness/ artifacts this row adds"
+  },
+
+  "build_and_configuration_identity": {
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "edition": "2024",
+    "dependency_resolution": "cargo --locked (both workspaces; engine/Cargo.lock and experiments/standing-propagation-oracle/Cargo.lock are authoritative and were not regenerated)",
+    "profile": "test (unoptimized + debuginfo)",
+    "features": "default; no feature flags were toggled for this capture",
+    "platform": "darwin 25.5.0, aarch64",
+    "environment_variables_affecting_the_run": {
+      "RATAHQ_TEST_DATABASE_URL": "UNSET — the PostgreSQL parity suite therefore skipped rather than executed"
+    }
+  },
+
+  "method": {
+    "gate_script": "scripts/readiness/verification_layered.sh",
+    "steps": [
+      "record rustc and cargo versions",
+      "cargo test --locked --manifest-path engine/Cargo.toml (all five crates, unit + integration + doc targets)",
+      "cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml over a representative fast subset: oracle_contract, experiment_world_contract, first_party_control_roster_contract, control_evidence_admission_contract, consumer_pipeline_contract, successor_v6_preregistration_contract",
+      "extract every backticked all-lowercase snake_case token from requirement-test-map.md and require a matching 'fn <name>(' in the ten source directories of the two workspaces",
+      "refuse if the map names fewer than 200 test functions (truncation guard)",
+      "print VERIFICATION_LAYERED_OK only when every prior step succeeded"
+    ],
+    "static_analysis_delegation": "cargo fmt --check, cargo clippy -D warnings, and cargo doc are deliberately NOT re-run by this gate; they are owned by scripts/check_v6_capability_regressions.sh, scripts/check_v6_execution_regressions.sh, and scripts/check_v6_trust_anchor_regressions.sh. Duplicating them would let two gates disagree about the same evidence."
+  },
+
+  "results": {
+    "engine_workspace": {
+      "command": "cargo test --locked (from engine/)",
+      "outcome": "pass",
+      "wall_time_seconds": 43,
+      "test_functions_executed_or_skipped": 124,
+      "breakdown": {
+        "ratahq_engine units": 67,
+        "ratahq_store units": 4,
+        "ratahq_store_postgres units": 5,
+        "ratahq_store_postgres postgres_semantics (DB-gated)": 7,
+        "ratahq_api operator_shell": 14,
+        "ratahq_cli units": 6,
+        "ratahq_cli commands": 21,
+        "doc-tests": 0
+      }
+    },
+    "experiments_representative_subset": {
+      "command": "cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test oracle_contract --test experiment_world_contract --test first_party_control_roster_contract --test control_evidence_admission_contract --test consumer_pipeline_contract --test successor_v6_preregistration_contract",
+      "outcome": "pass",
+      "wall_time_seconds": 21,
+      "test_functions_executed": 48
+    },
+    "map_integrity": {
+      "unique_test_function_names_asserted_by_the_map": 301,
+      "names_absent_from_the_source_tree": 0
+    },
+    "total_test_functions_in_tree": 320
+  },
+
+  "raw_result_location": {
+    "requirement_threat_test_map": "readiness-evidence/verification-layered-test-evidence/requirement-test-map.md",
+    "reproducible_gate": "scripts/readiness/verification_layered.sh",
+    "raw_machine_output": "NOT RETAINED as a file. The card asks that raw machine output be retained or content-addressed; this evidence object instead relies on the gate being cheap to re-run (about 65 seconds warm). That is a weaker form of retention and is recorded as a limitation below.",
+    "how_to_reproduce": "sh scripts/readiness/verification_layered.sh"
+  },
+
+  "limitations": [
+    "DB-GATED TESTS SKIPPED. engine/ratahq-store-postgres/tests/postgres_semantics.rs passes WITHOUT EXECUTING when RATAHQ_TEST_DATABASE_URL is unset, which is how this evidence was captured. All 7 of its tests were skipped, not run. The real-dependency layer for PostgreSQL is therefore NOT evidenced here, and the store's adapter-parity claim rests only on the in-memory reference plus 5 non-DB adapter unit tests. A skipped run is not evidence of anything.",
+    "NO END-TO-END EVIDENCE AGAINST A DEPLOYED SYSTEM. The two full-chain tests (the_operator_path_runs_from_roster_to_anchor_relative_scores, makeup_snapshot_flows_through_the_whole_chain) run in-process. Nothing starts a deployed instance, drives it over a network, or observes audit/telemetry/downstream effects externally. There is no deployment to test against.",
+    "NO PROPERTY-BASED TESTING LAYER. No proptest, quickcheck, or arbitrary dependency exists in any manifest. Determinism, order-invariance, replay-invariance, and round-trip properties are covered by hand-written example-based tests at fixed inputs. There are no generators, seeds, shrink results, or retained counterexamples.",
+    "NO SYSTEMATIC MUTATION TESTING. No cargo-mutants or equivalent is configured. The card's alternative — deliberate negative controls — is met: twelve or more suites mutate frozen fixtures field-by-field and assert refusal. Those mutate data, not code, and so prove the fixtures are load-bearing rather than that the source is free of undetected defects.",
+    "NO PERFORMANCE, MIGRATION, RESTORE, OR PRODUCTION-VERIFICATION EVIDENCE. Those layers are absent entirely; bounded caps and resource-overrun refusals bound worst-case work but measure nothing.",
+    "THE GATE EXCLUDES TWO SLOW SUITES. successor_runner_contract exceeds 10 minutes on the capture machine and the experiments --lib suite takes about 385 seconds; neither is run by this gate. successor_v6_audit and successor_v6_publication lib tests are covered by scripts/check_v6_capability_regressions.sh instead. The remaining 20 experiments contract suites are enumerated in the map but not executed by this gate.",
+    "SINGLE-PERSON REVIEW. This is a single-operator project. The code author, the evidence author, and the reviewer are one person. The card's requirement that independent review sample claims back to raw evidence is NOT met.",
+    "RAW OUTPUT NOT CONTENT-ADDRESSED. See raw_result_location.raw_machine_output.",
+    "API BACKEND AND SERIALIZATION ERROR ARMS ARE UNTESTED. The 503 and 500 mappings in engine/ratahq-api/src/error.rs have no fault-injection test; no test forces a store backend failure through the HTTP path.",
+    "THE ENGINE VERIFIES NEITHER ROSTER TRUTHFULNESS NOR AUTHORITY-GROUP CONFIGURATION. This is a written limitation of the decided algorithm set, not a test gap. The counterexamples (insider intent, hidden collusion, alias self-assertion) are pinned as passing tests that assert indistinguishability."
+  ],
+
+  "reviewer": {
+    "status": "pending independent review",
+    "reviewed_by": null,
+    "reviewed_at": null,
+    "note": "No independent reviewer has sampled these claims back to raw evidence. Under the ledger's release-blocking rules, self-approval where separation is required blocks release; this row is recorded as implemented on local verification bound to exact artifacts, and cannot advance to integrated or production-validated on this evidence."
+  },
+
+  "capture_time": "2026-08-30",
+
+  "expiry": "next material change to any crate or suite",
+
+  "expiry_detail": "This object is bound to commit 8b9585f. It expires the moment any file under engine/ or experiments/standing-propagation-oracle/ changes, because the map's test-name assertions and the counts above are derived from that exact tree.",
+
+  "re_review_triggers": [
+    "a test function is added, removed, or renamed in either workspace",
+    "a crate is added to or removed from the engine workspace",
+    "a contract suite is added to or removed from the experiments crate",
+    "any requirement, invariant, or threat in the map changes",
+    "a dependency, Cargo.lock entry, or the rustc/cargo toolchain version changes",
+    "the DB-gated PostgreSQL parity suite is executed for the first time against a real database (this would strengthen the row and must be re-captured, not annotated)",
+    "any declared-absent layer (property-based, E2E, performance, migration/restore, production verification, mutation testing) is introduced",
+    "an independent reviewer becomes available, which would change the reviewer field and the separation-of-duties limitation",
+    "a deployment target exists, at which point this row's evidence is insufficient for integrated and must be superseded"
+  ]
+}

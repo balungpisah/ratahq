@@ -1,0 +1,13 @@
+# Pinned toolchain for the `experiments/standing-propagation-oracle` cargo root.
+#
+# Keep `channel` and `components` identical to `engine/rust-toolchain.toml`: the
+# clean-environment readiness gate (`scripts/readiness/clean_environment_setup.sh`)
+# fails if the two cargo roots disagree, or if the active toolchain does not
+# match the pinned channel.
+#
+# Changing `channel` is a re-review trigger for the
+# "Delivery / clean-environment developer setup" readiness row.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,96 @@
+{
+  "evidence_version": 1,
+  "readiness_row": "Delivery / clean-environment developer setup",
+  "readiness_ledger": "knowledge/operations/production-readiness-checklist.md",
+  "canonical_cards": [
+    "knowledge/operations/software-supply-chain-and-delivery.md",
+    "knowledge/operations/verification-and-test-evidence.md"
+  ],
+  "claim": "A developer environment for RataHQ is declared in version control rather than in workstation state: both cargo roots pin one exact Rust toolchain, both dependency graphs are locked, every repository Python script depends only on the Python standard library, and a versioned bootstrap script checks (never installs) the required tools and names the exact install command for anything missing. The reproducible gate scripts/readiness/clean_environment_setup.sh re-establishes all of this from a checkout.",
+  "claim_boundary": "This evidence supports the state `implemented`. It does not support `integrated` or `production-validated`: no independent clean machine, no second operating system, and no isolated build worker has reproduced it, and the reviewer field below is unsatisfied.",
+  "owner": {
+    "role": "Developer-experience owner",
+    "holder": "operator (single-person project)"
+  },
+  "source_identity": {
+    "repository": "ratahq",
+    "commit": "8b9585f",
+    "branch": "main",
+    "artifacts": [
+      "engine/rust-toolchain.toml",
+      "experiments/standing-propagation-oracle/rust-toolchain.toml",
+      "scripts/bootstrap-dev.sh",
+      "scripts/readiness/clean_environment_setup.sh",
+      "engine/Cargo.lock",
+      "experiments/standing-propagation-oracle/Cargo.lock"
+    ]
+  },
+  "toolchain_identity": {
+    "rust_channel_pinned": "1.97.1",
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "rust_components_pinned": ["rustfmt", "clippy"],
+    "rust_profile_pinned": "minimal",
+    "cargo_roots": [
+      "engine",
+      "experiments/standing-propagation-oracle"
+    ],
+    "python": "Python 3.13.13 (standard library only)",
+    "container_runtime": "docker (optional; database-gated suites skip when absent)",
+    "host": {
+      "os": "macOS 26.5 (build 25F71)",
+      "arch": "arm64 (aarch64-apple-darwin)"
+    }
+  },
+  "configuration_identity": {
+    "hidden_workstation_state": "none required — the gate derives the toolchain channel from the versioned rust-toolchain.toml files, resolves dependencies with --locked, and classifies Python imports against sys.stdlib_module_names plus this repository's own script modules",
+    "secrets_required_for_setup": "none — bootstrap and gate read no credentials, no environment secrets, and contact no authenticated service",
+    "network_required_for_gate": "bootstrap-dev.sh needs none (rustup is queried only against its local inventory); the gate's Cargo.lock step may reach crates.io on a machine whose registry cache is cold. --offline was tried and rejected because it fails on a cold cache even with a current lockfile, which would make the check report a stale lock that is not stale"
+  },
+  "method": {
+    "bootstrap": "scripts/bootstrap-dev.sh — versioned (BOOTSTRAP_VERSION=1), idempotent, check-and-guide only. Verifies both rust-toolchain.toml files exist and agree; requires rustup, the pinned toolchain, rustfmt and clippy for that toolchain, python3 and git; warns (does not fail) when docker is unavailable. Prints MISSING/WARNING lines with an exact install command, exits nonzero when any required item is absent, prints BOOTSTRAP_OK otherwise.",
+    "gate": "scripts/readiness/clean_environment_setup.sh — versioned (GATE_VERSION=1). Steps: (1) run bootstrap-dev.sh and require BOOTSTRAP_OK; (2) require both rust-toolchain.toml files, require identical pinned channels, and require the toolchain that rustup and rustc actually resolve to in each cargo root to equal the pinned channel; (3) require `cargo metadata --locked` to succeed from each cargo root, which fails when a Cargo.lock is absent, stale, or does not satisfy its manifests; (4) require every scripts/**/*.py import to resolve to sys.stdlib_module_names or a sibling repository script module. Prints CLEAN_ENVIRONMENT_OK on success, CLEAN_ENVIRONMENT_REFUSED plus the specific defect otherwise.",
+    "negative_control": "Both non-trivial checks were falsified before acceptance. Lockfile: adding an undeclared dependency (itoa = \"1\") to a scratch copy of experiments/standing-propagation-oracle/Cargo.toml made `cargo metadata --locked` exit 101 with 'cannot update the lock file ... because --locked was passed'. Python imports: a scratch script importing `requests` and `yaml` was reported as two hidden dependencies while the real repository reported none across 28 scripts. Neither check is vacuous.",
+    "regression_scope": "With the pin in place, `cargo test --quiet -p ratahq-engine` (engine root) and the standing-propagation-oracle successor_world_contract suite were run to confirm the pinned toolchain builds and tests the existing code, and `bash scripts/test_all_gates.sh` was re-run to confirm the repository's existing gate suite stays green."
+  },
+  "raw_results": {
+    "location": "recorded in the session transcript for commit 8b9585f; both scripts are re-runnable from a checkout and are the authoritative reproduction path",
+    "bootstrap_terminal_marker": "BOOTSTRAP_OK",
+    "gate_terminal_marker": "CLEAN_ENVIRONMENT_OK",
+    "existing_gate_suite_marker": "ALL_CURRENT_GATES_OK",
+    "observed": {
+      "bootstrap": "git 2.55.0; Python 3.13.13; rustup 1.29.0; rust toolchain 1.97.1 installed; rustfmt 1.9.0-stable (8bab26f4f6 2026-07-14); clippy 0.1.97 (8bab26f4f6 2026-07-14); Docker 29.7.2 present",
+      "gate": "active toolchain 1.97.1-aarch64-apple-darwin in both cargo roots; both Cargo.lock files satisfy their manifests under --locked; 28 Python scripts import stdlib + local modules only",
+      "engine_tests": "cargo test --quiet -p ratahq-engine: 67 passed, 0 failed",
+      "oracle_tests": "cargo test --locked --test successor_world_contract: 12 passed, 0 failed",
+      "formatting_and_lint": "cargo fmt --check clean at both roots; cargo clippy --all-targets -D warnings clean at the engine root",
+      "existing_gate_suite": "bash scripts/test_all_gates.sh -> ALL_CURRENT_GATES_OK"
+    }
+  },
+  "limitations": [
+    "No hermetic or offline vendoring: crates.io remains the dependency source. Cargo.lock pins versions and hashes, but a first build on a genuinely clean machine requires network access to the registry, and so may the gate's own lockfile step. The gate therefore proves the lock is current, not that the environment is self-contained.",
+    "No isolated build worker: bootstrap and gate were exercised on the developer workstation, which is exactly the 'no developer-workstation promotion' condition the supply-chain card forbids for release artifacts. This evidence covers developer setup only, not build provenance.",
+    "Single OS and architecture verified: macOS 26.5 on arm64. Linux, x86_64, and Windows/WSL are unverified; the pinned channel is platform-independent but the install commands printed by bootstrap-dev.sh are only spot-correct for macOS and Debian/Ubuntu.",
+    "Docker is optional and warn-only, so a passing gate does not mean the database-gated suites ran. Their skipping is silent from this gate's perspective. On the capture host Docker was present, so the warn-and-continue path was reasoned about but not exercised end to end.",
+    "The gate does not itself run the repository's build or test suites. `cargo test`, `cargo fmt --check` and `cargo clippy` were run separately under the pin and recorded above; a future revision should either fold a build/test step into the gate or point at the gate that owns it, otherwise 'clean build/test' rests on an adjacent manual step.",
+    "Toolchain identity is pinned by channel version (1.97.1), not by a component digest or checksum. A compromised or substituted rustup distribution would still satisfy this gate.",
+    "The Python check inspects static top-level import statements only. Dynamic imports (importlib with a computed name), subprocess invocations of external binaries, and imports inside function bodies with unusual indentation are outside its reach; the repository's use of importlib.util is by static import of a stdlib module.",
+    "The gate does not build from a pristine clone into an empty CARGO_HOME, so a 'no hidden workstation state' claim rests on the absence of undeclared inputs by construction rather than on an executed clean-room reproduction.",
+    "The rust-toolchain.toml pin was validated only after repairing a pre-existing broken partial 1.97.1 toolchain directory in the operator's rustup store; that repair is workstation state, not repository state, and a clean machine reaches the pin by a plain `rustup toolchain install`.",
+    "No secret scanning was performed as part of this row; the secret-free claim is limited to 'the setup path reads no secrets', not 'the repository contains none'."
+  ],
+  "reviewer": "pending independent review",
+  "review_separation": "not satisfied — author and owner are the same person; independent reproduction on a foreign clean environment is required before this row may exceed `implemented`",
+  "captured_at": "2026-08-30",
+  "expiry": "toolchain or dependency change — this evidence lapses the moment either rust-toolchain.toml channel, either Cargo.lock, the Python version floor, or the declared host baseline changes",
+  "re_review_triggers": [
+    "any change to engine/rust-toolchain.toml or experiments/standing-propagation-oracle/rust-toolchain.toml",
+    "any change to engine/Cargo.lock or experiments/standing-propagation-oracle/Cargo.lock, or to the manifests they lock",
+    "adding a third cargo root, or any new build root in another language",
+    "any repository script acquiring a dependency outside the Python standard library",
+    "a change to scripts/bootstrap-dev.sh or scripts/readiness/clean_environment_setup.sh, including their version constants",
+    "a change to the supported operating systems or architectures, or the first environment on a non-macOS host",
+    "making Docker mandatory rather than optional for any required gate",
+    "any change to the required-gate set that a developer environment must be able to run"
+  ]
+}
