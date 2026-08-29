@@ -1023,6 +1023,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratahq-authn"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "ratahq-engine",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
+name = "ratahq-authz"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "ratahq-engine",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "ratahq-cli"
 version = "0.1.0"
 dependencies = [
@@ -1041,6 +1065,18 @@ dependencies = [
  "num-rational",
  "num-traits",
  "pretty_assertions",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
+name = "ratahq-identity"
+version = "0.1.0"
+dependencies = [
+ "pretty_assertions",
+ "ratahq-engine",
  "serde",
  "serde_json",
  "sha2 0.10.9",

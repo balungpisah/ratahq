@@ -1,0 +1,23 @@
+[package]
+name = "ratahq-authn"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Authentication, session and recovery per the selected stack (wave 1 pending)"
+
+[dependencies]
+ratahq-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
