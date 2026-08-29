@@ -5,7 +5,7 @@
 //! fixture, written out longhand rather than recomputed here: a test that recomputed the
 //! expectation with the same code under test would assert nothing.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -145,7 +145,10 @@ fn artifact(manifest_sha256: &str) -> ExecutionArtifact {
 // --------------------------------------------------------------------------
 
 fn app() -> Router {
-    router(AppState::new(Arc::new(InMemoryStore::new()), TOKEN))
+    router(
+        AppState::new(Arc::new(InMemoryStore::new()), TOKEN)
+            .expect("test token satisfies the strength floor"),
+    )
 }
 
 async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
@@ -214,6 +217,43 @@ async fn seed_manifest(app: &Router) -> MechanismManifest {
 // --------------------------------------------------------------------------
 // Auth.
 // --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unmatched_routes_and_methods_answer_in_the_problem_shape() {
+    let app = app();
+    let missing = send(&app, build("GET", "/nonexistent", None, Some(TOKEN))).await;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    assert_eq!(missing.1["kind"], "not-found");
+    // axum pins the 405 status; the body is still this crate's problem shape.
+    let wrong_method = send(&app, build("POST", "/health", None, Some(TOKEN))).await;
+    assert_eq!(wrong_method.0, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(wrong_method.1["kind"], "method-not-allowed");
+}
+
+#[tokio::test]
+async fn the_bearer_scheme_is_case_insensitive_but_the_token_is_not() {
+    let app = app();
+    let mut lowercase = build("GET", "/journal", None, None);
+    lowercase.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("bearer {TOKEN}").parse().unwrap(),
+    );
+    assert_eq!(send(&app, lowercase).await.0, StatusCode::OK);
+    let mut wrong_case_token = build("GET", "/journal", None, None);
+    wrong_case_token.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", TOKEN.to_uppercase()).parse().unwrap(),
+    );
+    assert_eq!(
+        send(&app, wrong_case_token).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn a_weak_token_cannot_construct_the_state_at_all() {
+    assert!(AppState::new(Arc::new(InMemoryStore::new()), "short").is_err());
+}
 
 #[tokio::test]
 async fn health_is_served_without_a_token() {

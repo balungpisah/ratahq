@@ -88,11 +88,18 @@ pub struct AppState<S> {
 }
 
 impl<S> AppState<S> {
-    pub fn new(store: Arc<S>, operator_token: impl Into<Arc<str>>) -> Self {
-        Self {
-            store,
-            operator_token: operator_token.into(),
+    /// Construct the shared state. The token-strength floor lives here, not only in the
+    /// bundled binary, so a reuser of the router cannot accidentally deploy a one-byte
+    /// token: fewer than 16 bytes refuses.
+    pub fn new(store: Arc<S>, operator_token: impl Into<Arc<str>>) -> Result<Self, &'static str> {
+        let operator_token: Arc<str> = operator_token.into();
+        if operator_token.len() < 16 {
+            return Err("operator token must be at least 16 bytes");
         }
+        Ok(Self {
+            store,
+            operator_token,
+        })
     }
 
     pub fn store(&self) -> &S {
@@ -172,6 +179,20 @@ pub fn router<S: Store + 'static>(state: AppState<S>) -> Router {
         .route("/attribution", post(post_attribution::<S>))
         .route("/scores", post(post_scores::<S>))
         .route("/journal", get(get_journal::<S>))
+        .fallback(|| async {
+            ApiError::NotFound {
+                resource: "route".to_owned(),
+            }
+        })
+        .method_not_allowed_fallback(|| async {
+            (
+                axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                axum::Json(serde_json::json!({
+                    "error": "method not allowed for this route",
+                    "kind": "method-not-allowed",
+                })),
+            )
+        })
         .with_state(state)
 }
 

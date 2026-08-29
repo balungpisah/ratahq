@@ -398,6 +398,11 @@ impl Store for PostgresStore {
     }
 
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
+        snapshot
+            .validate_structure()
+            .map_err(|error| StoreError::RecordRefused {
+                reason: error.to_string(),
+            })?;
         let consumer_id = snapshot.consumer_id.to_string();
         let epoch = snapshot.snapshot_epoch.to_string();
         let digest = content_sha256(snapshot)?;
@@ -592,6 +597,29 @@ impl Store for PostgresStore {
                 artifact.clone(),
             );
             Box::pin(async move {
+                // The manifest the artifact binds must already be stored, and the binding
+                // must verify, read inside the same serializable transaction as the
+                // insert so the pair is judged against one consistent state.
+                let manifest_row: Option<Value> =
+                    sqlx::query_scalar("SELECT content FROM manifests WHERE mechanism_sha256 = $1")
+                        .bind(&manifest_sha256)
+                        .fetch_optional(&mut *connection)
+                        .await?;
+                let manifest: MechanismManifest = match manifest_row {
+                    Some(row) => from_json(row, "manifest")?,
+                    None => {
+                        return Err(AttemptError::Refused(StoreError::RecordRefused {
+                            reason: format!(
+                                "artifact references manifest {manifest_sha256} which is not stored"
+                            ),
+                        }));
+                    }
+                };
+                if let Err(error) = artifact.verify_binding(&manifest) {
+                    return Err(AttemptError::Refused(StoreError::RecordRefused {
+                        reason: error.to_string(),
+                    }));
+                }
                 let existing: Option<Value> =
                     sqlx::query_scalar("SELECT content FROM artifacts WHERE artifact_sha256 = $1")
                         .bind(&key)

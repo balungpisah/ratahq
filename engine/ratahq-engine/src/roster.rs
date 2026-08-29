@@ -5,10 +5,11 @@
 //! the smallest one that uses everything a roster knows and claims nothing it does not:
 //!
 //! - a subject with no roster entry is `UnknownOrUnavailable` and the whole run refuses;
-//! - a controller holding exactly one requested subject is `KnownIndependent`;
-//! - a controller holding two or more requested subjects is `KnownCommonControl`, and all
-//!   of them share exactly one governed `common-control` budget while every subject keeps
-//!   its own influence principal.
+//! - a controller holding exactly one roster subject is `KnownIndependent`;
+//! - a controller holding two or more roster subjects is `KnownCommonControl`, and all of
+//!   them share exactly one governed `common-control` budget while every subject keeps its
+//!   own influence principal. Holding is counted over the whole roster, never over one
+//!   request's subset.
 //!
 //! The roster answers who controls a subject, never whether that controller is
 //! adversarial. A correctly declared single insider remains `KnownIndependent`; bounding
@@ -47,10 +48,12 @@ pub struct ControlDispositionSet {
 impl FirstPartyControlRoster {
     /// Derive dispositions for exactly the requested subjects, fail-closed.
     ///
-    /// Grouping counts controllers over the requested population, not the whole roster:
-    /// a controller with several roster entries of which only one is requested holds one
-    /// subject in this run and is `KnownIndependent` for it, exactly as the experiment
-    /// measured. Any absent entry refuses the whole request with the subject named.
+    /// Grouping counts controllers over the WHOLE roster, exactly as the ledger's rule
+    /// reads: a controller holding two or more roster subjects is common control, even
+    /// when only one of them appears in this request. Counting only the requested subset
+    /// would let a controller recover separate independent budgets by splitting its
+    /// subjects across runs, and would misreport the disposition receipts downstream
+    /// consumers read. Any absent entry refuses the whole request with the subject named.
     pub fn dispositions(
         &self,
         requested: &[SubjectId],
@@ -67,15 +70,16 @@ impl FirstPartyControlRoster {
             }
         }
         let mut held_by_controller: BTreeMap<&ControllerId, u64> = BTreeMap::new();
-        for subject in &population {
-            let controller =
-                self.entries
-                    .get(subject)
-                    .ok_or_else(|| EngineError::RosterIncomplete {
-                        subject: subject.to_string(),
-                        reason_class: REASON_ROSTER_ENTRY_ABSENT,
-                    })?;
+        for controller in self.entries.values() {
             *held_by_controller.entry(controller).or_default() += 1;
+        }
+        for subject in &population {
+            if !self.entries.contains_key(subject) {
+                return Err(EngineError::RosterIncomplete {
+                    subject: subject.to_string(),
+                    reason_class: REASON_ROSTER_ENTRY_ABSENT,
+                });
+            }
         }
         let subjects = population
             .iter()
@@ -207,12 +211,21 @@ mod tests {
     }
 
     #[test]
-    fn grouping_counts_the_requested_population_not_the_whole_roster() {
+    fn grouping_counts_the_whole_roster_not_the_requested_subset() {
+        // The controller holds two roster subjects. Requesting only one of them must NOT
+        // hand it an independent budget: splitting subjects across runs is not a way out
+        // of common control.
         let roster = roster(&[("captured-0", "adversary"), ("captured-1", "adversary")]);
         let set = roster.dispositions(&[subject("captured-0")]).unwrap();
         assert_eq!(
             set.subjects[0].disposition,
-            ControlDisposition::KnownIndependent
+            ControlDisposition::KnownCommonControl {
+                control_group: "control-group:operator-principal:adversary".into()
+            }
+        );
+        assert_eq!(
+            set.subjects[0].budget_key,
+            "control-group:operator-principal:adversary"
         );
     }
 

@@ -47,7 +47,11 @@ where
             .headers
             .get(AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
+            .and_then(|value| {
+                // RFC 7235: the auth scheme is case-insensitive; the token is not.
+                let (scheme, token) = value.split_once(' ')?;
+                scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+            })
             .ok_or(ApiError::Unauthorized)?;
         if constant_time_eq(presented.as_bytes(), state.operator_token().as_bytes()) {
             Ok(Self)

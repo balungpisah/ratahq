@@ -92,6 +92,11 @@ impl Store for InMemoryStore {
     }
 
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
+        snapshot
+            .validate_structure()
+            .map_err(|error| StoreError::RecordRefused {
+                reason: error.to_string(),
+            })?;
         let digest = content_sha256(snapshot)?;
         let recorded_at = now_unix_seconds()?;
         let key = (
@@ -172,6 +177,19 @@ impl Store for InMemoryStore {
     async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
         artifact
             .validate()
+            .map_err(|error| StoreError::RecordRefused {
+                reason: error.to_string(),
+            })?;
+        let manifest = self
+            .with_state(|state| state.manifests.get(&artifact.manifest_sha256).cloned())?
+            .ok_or_else(|| StoreError::RecordRefused {
+                reason: format!(
+                    "artifact references manifest {} which is not stored",
+                    artifact.manifest_sha256
+                ),
+            })?;
+        artifact
+            .verify_binding(&manifest)
             .map_err(|error| StoreError::RecordRefused {
                 reason: error.to_string(),
             })?;
@@ -323,6 +341,57 @@ mod tests {
             .entries
             .insert(subject("bob"), ControllerId::new("dave").unwrap());
         value
+    }
+
+    #[tokio::test]
+    async fn artifacts_require_their_stored_manifest_and_nul_content_refuses() {
+        let store = InMemoryStore::new();
+        // An artifact whose manifest the store has never seen is refused, not archived.
+        let manifest = snapshot("epoch.1", 2)
+            .to_mechanism_manifest(&roster_with_bob())
+            .unwrap();
+        let mut artifact = ratahq_engine::ExecutionArtifact {
+            schema_version: ratahq_engine::EXECUTION_ARTIFACT_SCHEMA_VERSION.to_owned(),
+            manifest_sha256: manifest.mechanism_sha256.clone(),
+            publication_state: "quarantined-internal-experiment".to_owned(),
+            production_authorized: false,
+            anchor_vector: [("anchor-group:alice".to_owned(), Rational::one())].into(),
+            nodes: vec![],
+            sinks: vec![],
+            principal_budget_sinks: vec![],
+        };
+        assert!(matches!(
+            store.put_artifact(&artifact).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // With the manifest stored and the binding coherent, it is accepted.
+        store.put_manifest(&manifest).await.unwrap();
+        let digest = store.put_artifact(&artifact).await.unwrap();
+        assert!(digest.starts_with("sha256:"));
+        // A binding to a different digest refuses even when a manifest exists.
+        artifact.manifest_sha256 = format!("sha256:{}", "a".repeat(64));
+        assert!(matches!(
+            store.put_artifact(&artifact).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+
+        // U+0000 anywhere in a record refuses as unstorable, never as a backend failure.
+        let mut nul = snapshot("epoch.2", 2);
+        nul.display
+            .subject_labels
+            .insert("alice".into(), "nul\u{0}label".into());
+        assert!(matches!(
+            store.put_snapshot(&nul).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+
+        // A structurally invalid snapshot refuses at ingestion.
+        let mut invalid = snapshot("epoch.3", 2);
+        invalid.anchors.clear();
+        assert!(matches!(
+            store.put_snapshot(&invalid).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
     }
 
     #[tokio::test]

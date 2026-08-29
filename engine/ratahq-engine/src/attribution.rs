@@ -86,7 +86,10 @@ impl TerminalAttribution {
 #[serde(deny_unknown_fields)]
 pub struct AttributionSet {
     /// The `sha256:<hex>` digest of the exact mechanism manifest this attribution describes.
-    /// Carried so an attribution can never be read against a different mechanism.
+    /// The artifact→manifest binding itself is enforced at ingestion by
+    /// [`crate::execution::ExecutionArtifact::verify_binding`]; this field carries that
+    /// verified identity forward so a reader can tell which mechanism the numbers are
+    /// about.
     pub manifest_sha256: String,
     pub subjects: BTreeMap<SubjectId, TerminalAttribution>,
     pub sinks: BTreeMap<String, TerminalAttribution>,
@@ -94,24 +97,21 @@ pub struct AttributionSet {
 
 impl AttributionSet {
     /// The exact contribution one anchor group made to one subject, read directly from the
-    /// artifact's own atom mass. Zero when the subject is absent or the group contributed
-    /// nothing: attribution reports no influence rather than refusing, because "this anchor
-    /// bought none of this score" is itself an answer the artifact supports.
-    pub fn contribution_of(&self, subject: &SubjectId, anchor_group: &str) -> Rational {
+    /// artifact's own atom mass. `None` when the subject has no terminal in the artifact at
+    /// all — an absent subject and a subject measured at zero are different facts, and a
+    /// typo must not read as "no influence". `Some(zero)` means the terminal exists and
+    /// this group bought none of it, which is itself an answer the artifact supports.
+    pub fn contribution_of(&self, subject: &SubjectId, anchor_group: &str) -> Option<Rational> {
         self.subjects
             .get(subject)
-            .map_or_else(Rational::zero, |attribution| {
-                attribution.contribution(anchor_group)
-            })
+            .map(|attribution| attribution.contribution(anchor_group))
     }
 
     /// The same reading for a sink terminal.
-    pub fn sink_contribution_of(&self, sink: &str, anchor_group: &str) -> Rational {
+    pub fn sink_contribution_of(&self, sink: &str, anchor_group: &str) -> Option<Rational> {
         self.sinks
             .get(sink)
-            .map_or_else(Rational::zero, |attribution| {
-                attribution.contribution(anchor_group)
-            })
+            .map(|attribution| attribution.contribution(anchor_group))
     }
 
     /// True when no node atom, sink atom or contribution anywhere names this anchor group.
@@ -169,6 +169,23 @@ fn decompose(
             });
         contribution.total = &contribution.total + &atom.mass;
         contribution.atoms.push(atom.clone());
+    }
+
+    // Canonical output: atoms within one contribution are ordered by their serialized
+    // form, so two artifacts differing only in same-group atom order produce
+    // byte-identical attributions.
+    for contribution in contributions.values_mut() {
+        contribution
+            .atoms
+            .sort_by_cached_key(|atom| serde_json::to_vec(atom).unwrap_or_default());
+        // A derived per-group total must stay inside the crate's own encodable bound;
+        // a value that does not would serialize into a document the crate's parser
+        // refuses, so it refuses here instead.
+        if !contribution.total.is_encodable() {
+            return Err(EngineError::DerivedValueUnencodable {
+                context: format!("attribution total for {terminal}"),
+            });
+        }
     }
 
     let attributed = Rational::sum(contributions.values().map(|entry| &entry.total));
@@ -327,7 +344,11 @@ mod tests {
         // Sinks are attributed in the same shape, so residue is checkable there too.
         assert_eq!(
             attribution.sink_contribution_of("sink:dangling", ANCHOR_01),
-            Rational::new(1, 16)
+            Some(Rational::new(1, 16))
+        );
+        assert_eq!(
+            attribution.sink_contribution_of("sink:missing", ANCHOR_01),
+            None
         );
         assert!(attribution.names_anchor_group(ANCHOR_01));
         assert!(!attribution.names_anchor_group("anchor-group:person-02"));
@@ -343,16 +364,14 @@ mod tests {
         let person_07 = attribution.subjects.get(&subject("person-07")).unwrap();
         assert!(person_07.value.is_zero());
         assert!(person_07.contributions.is_empty());
-        assert!(
-            attribution
-                .contribution_of(&subject("person-07"), ANCHOR_00)
-                .is_zero()
+        assert_eq!(
+            attribution.contribution_of(&subject("person-07"), ANCHOR_00),
+            Some(Rational::zero())
         );
-        // An absent subject reads as no influence, not as a panic or a default.
-        assert!(
-            attribution
-                .contribution_of(&subject("person-99"), ANCHOR_00)
-                .is_zero()
+        // An absent subject is None: a typo cannot read as "no influence".
+        assert_eq!(
+            attribution.contribution_of(&subject("person-99"), ANCHOR_00),
+            None
         );
     }
 
@@ -379,10 +398,11 @@ mod tests {
     fn insider_injection_is_read_directly_from_the_artifact() {
         // Baseline: two anchors, nothing attributes to the insider group.
         let baseline = attribute(&ledger_shaped_artifact()).unwrap();
-        assert!(
-            baseline
-                .contribution_of(&subject("person-06"), "anchor-group:person-02")
-                .is_zero()
+        // person-06 has no terminal at all in the baseline arm, and an absent terminal
+        // is None — distinct from a present terminal the insider group bought none of.
+        assert_eq!(
+            baseline.contribution_of(&subject("person-06"), "anchor-group:person-02"),
+            None
         );
 
         // Insider arm: person-02 is designated a third anchor and injects into person-06.
@@ -408,7 +428,7 @@ mod tests {
         // inferred by subtracting the baseline arm from the insider arm.
         assert_eq!(
             insider.contribution_of(&subject("person-06"), "anchor-group:person-02"),
-            Rational::new(1, 24)
+            Some(Rational::new(1, 24))
         );
         let atoms = &insider
             .subjects
@@ -424,8 +444,45 @@ mod tests {
         );
         assert_eq!(
             insider.contribution_of(&subject("person-06"), "anchor-group:person-02"),
-            atoms[0].mass
+            Some(atoms[0].mass.clone())
         );
+    }
+
+    #[test]
+    fn an_unencodable_derived_total_refuses_instead_of_serializing() {
+        // Each atom mass is individually encodable (61-digit components), the node value
+        // is exactly 2, and conservation holds — but group-00's exact total has a
+        // ~120-digit denominator, past the crate's own 64-digit encoding bound. Emitting
+        // it would produce a document the crate's parser refuses, so attribution refuses.
+        let big_a = format!("1{}7", "0".repeat(58));
+        let big_a_minus_one = format!("1{}6", "0".repeat(58));
+        let big_b = format!("1{}9", "0".repeat(58));
+        let big_b_minus_one = format!("1{}8", "0".repeat(58));
+        let parse = |value: String| value.parse::<Rational>().unwrap();
+        let mut artifact = ledger_shaped_artifact();
+        artifact.nodes = vec![NodeTerminal {
+            subject: subject("person-02"),
+            value: parse("2".to_owned()),
+            atoms: vec![
+                atom(parse(format!("1/{big_a}")), ANCHOR_00, vec![]),
+                atom(parse(format!("1/{big_b}")), ANCHOR_00, vec![]),
+                atom(
+                    parse(format!("{big_a_minus_one}/{big_a}")),
+                    ANCHOR_01,
+                    vec![],
+                ),
+                atom(
+                    parse(format!("{big_b_minus_one}/{big_b}")),
+                    ANCHOR_01,
+                    vec![],
+                ),
+            ],
+        }];
+        artifact.sinks = Vec::new();
+        assert!(matches!(
+            attribute(&artifact),
+            Err(EngineError::DerivedValueUnencodable { .. })
+        ));
     }
 
     #[test]
@@ -439,13 +496,12 @@ mod tests {
         reordered.nodes.reverse();
         reordered.nodes[1].atoms.reverse();
         let second = attribute(&reordered).unwrap();
+        // Full structural and byte equality: canonical atom ordering makes reordered
+        // input produce the identical attribution, not merely identical totals.
+        assert_eq!(first, second);
         assert_eq!(
-            first.subjects.keys().collect::<Vec<_>>(),
-            second.subjects.keys().collect::<Vec<_>>()
-        );
-        assert_eq!(
-            first.contribution_of(&subject("person-02"), ANCHOR_00),
-            second.contribution_of(&subject("person-02"), ANCHOR_00)
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap()
         );
 
         let encoded = serde_json::to_string(&first).unwrap();

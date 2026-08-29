@@ -41,12 +41,18 @@ async fn serve() -> Result<(), String> {
     let token = operator_token()?;
     let port = port()?;
 
-    let state = AppState::new(Arc::new(InMemoryStore::new()), token);
+    let state = AppState::new(Arc::new(InMemoryStore::new()), token)
+        .map_err(|error| format!("refused to start: {error}"))?;
     let listener = tokio::net::TcpListener::bind((BIND_ADDRESS, port))
         .await
         .map_err(|error| format!("could not bind {BIND_ADDRESS}:{port}: {error}"))?;
     println!("ratahq-api listening on http://{BIND_ADDRESS}:{port} (in-memory store)");
     axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            // In-flight requests finish before the process exits; with a transactional
+            // backend this is what keeps a shutdown from becoming a commit-ambiguity.
+            let _ = tokio::signal::ctrl_c().await;
+        })
         .await
         .map_err(|error| format!("server stopped: {error}"))
 }

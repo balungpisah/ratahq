@@ -301,18 +301,23 @@ pub struct SignedControlReceipt {
 /// Authenticity is not truth: a verified receipt says the named issuer really made this
 /// assertion, never that the assertion is correct.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct VerifiedControlReceipt(ControlReceiptContent);
+pub struct VerifiedControlReceipt {
+    content: ControlReceiptContent,
+    /// Fingerprint of the exact policy whose key verified this receipt. Admission checks
+    /// it, so a receipt verified under one policy cannot be laundered into another that
+    /// happens to configure the same issuer identifier under a different key.
+    verifying_policy_fingerprint: String,
+}
 
 impl VerifiedControlReceipt {
     /// The verified content.
     pub fn content(&self) -> &ControlReceiptContent {
-        &self.0
+        &self.content
     }
 
     /// The content-derived evidence digest that replay collapses on.
     pub fn evidence_digest(&self) -> String {
-        self.0.evidence_digest()
+        self.content.evidence_digest()
     }
 }
 
@@ -332,6 +337,9 @@ pub enum ReceiptRejection {
     MalformedSignature,
     /// The signature does not verify under the policy's key for that issuer.
     SignatureInvalid,
+    /// The receipt was verified under a different policy's keys. Verification does not
+    /// transfer between policies, whatever identifiers they share.
+    ForeignPolicy,
 }
 
 // ---------------------------------------------------------------------------
@@ -505,7 +513,17 @@ impl AuthorityPolicy {
         let signature = Signature::from_bytes(&signature_bytes);
         key.verify_strict(&signed.content.signing_message(), &signature)
             .map_err(|_| ReceiptRejection::SignatureInvalid)?;
-        Ok(VerifiedControlReceipt(signed.content.clone()))
+        Ok(VerifiedControlReceipt {
+            content: signed.content.clone(),
+            verifying_policy_fingerprint: self.fingerprint(),
+        })
+    }
+
+    /// Content fingerprint of this exact policy configuration. Deterministic because the
+    /// wire form is built from `BTreeMap`s.
+    fn fingerprint(&self) -> String {
+        let bytes = serde_json::to_vec(&self.wire).unwrap_or_default();
+        format!("{:x}", Sha256::digest(bytes))
     }
 
     /// Verify then admit. Receipts that fail verification are skipped, exactly as an
@@ -521,7 +539,9 @@ impl AuthorityPolicy {
             }
         }
         let mut admission = self.admit_verified(&verified);
-        admission.rejected_receipts = rejected;
+        for (rejection, count) in rejected {
+            *admission.rejected_receipts.entry(rejection).or_default() += count;
+        }
         admission
     }
 
@@ -531,9 +551,17 @@ impl AuthorityPolicy {
     /// [`AuthorityPolicy::new`], so `required_distinct_authority_groups >= 1` holds by
     /// construction.
     pub fn admit_verified(&self, receipts: &[VerifiedControlReceipt]) -> Admission {
-        // (2) applicability, and (3) collapse by content-derived digest.
+        // (2) applicability, and (3) collapse by content-derived digest. A receipt
+        // verified under a different policy is not verified for THIS policy: it is
+        // rejected loudly, never re-interpreted under this policy's authority groups.
         let mut admitted = BTreeMap::<String, AdmittedReceipt>::new();
+        let mut foreign_policy = 0_u64;
+        let own_fingerprint = self.fingerprint();
         for receipt in receipts {
+            if receipt.verifying_policy_fingerprint != own_fingerprint {
+                foreign_policy += 1;
+                continue;
+            }
             let content = receipt.content();
             let Some((authority_group, _)) = self.issuers.get(&content.issuer) else {
                 continue;
@@ -557,7 +585,13 @@ impl AuthorityPolicy {
 
         // (4) no applicable receipt leaves the subject unknown.
         if admitted.is_empty() {
-            return Admission::unknown(REASON_ADMISSION_NO_ADMISSIBLE_EVIDENCE);
+            let mut admission = Admission::unknown(REASON_ADMISSION_NO_ADMISSIBLE_EVIDENCE);
+            if foreign_policy > 0 {
+                admission
+                    .rejected_receipts
+                    .insert(ReceiptRejection::ForeignPolicy, foreign_policy);
+            }
+            return admission;
         }
 
         let mut independent_authority_groups = BTreeSet::<AuthorityGroupId>::new();
@@ -597,11 +631,15 @@ impl AuthorityPolicy {
             AdmittedDisposition::unknown(REASON_ADMISSION_THRESHOLD_UNMET)
         };
 
+        let mut rejected_receipts = BTreeMap::new();
+        if foreign_policy > 0 {
+            rejected_receipts.insert(ReceiptRejection::ForeignPolicy, foreign_policy);
+        }
         Admission {
             disposition,
             admitted,
             independent_authority_groups,
-            rejected_receipts: BTreeMap::new(),
+            rejected_receipts,
         }
     }
 
@@ -836,7 +874,11 @@ impl AdmissionPolicySet {
                 }
             }
         }
-        let operator_principal = operator.ok_or(EngineError::EmptySubjectSet)?;
+        let operator_principal = operator.ok_or(EngineError::AuthorityPolicyRefused {
+            subject: "policy-set".to_owned(),
+            reason_class: REASON_ADMISSION_POLICY_ABSENT,
+            detail: "a policy set requires at least one authority policy".to_owned(),
+        })?;
         Ok(Self {
             policies,
             operator_principal,
@@ -1015,6 +1057,36 @@ mod tests {
             threshold,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_receipt_verified_under_one_policy_cannot_be_laundered_into_another() {
+        // Policy A is attacker-favorable: one group, threshold one. Policy B is the
+        // standard policy. A receipt verified under A must not admit under B, whatever
+        // identifiers the two policies share: verification does not transfer.
+        let policy_a = policy_with(SUBJECT, &[(GROUP_ALPHA, &[ALPHA_ONE])], 1);
+        let policy_b = standard_policy();
+        let verified_under_a = policy_a
+            .verify_receipt(&independence(ALPHA_ONE, SUBJECT))
+            .unwrap();
+
+        let admission = policy_b.admit_verified(std::slice::from_ref(&verified_under_a));
+        assert_eq!(
+            admission
+                .rejected_receipts
+                .get(&ReceiptRejection::ForeignPolicy),
+            Some(&1)
+        );
+        assert!(admission.admitted.is_empty());
+        assert_eq!(
+            admission.disposition,
+            AdmittedDisposition::unknown(REASON_ADMISSION_NO_ADMISSIBLE_EVIDENCE)
+        );
+
+        // Under its own policy the same receipt admits normally.
+        let own = policy_a.admit_verified(std::slice::from_ref(&verified_under_a));
+        assert!(own.rejected_receipts.is_empty());
+        assert_eq!(own.admitted.len(), 1);
     }
 
     fn standard_policy() -> AuthorityPolicy {
@@ -2008,7 +2080,11 @@ mod tests {
         );
         assert_eq!(
             AdmissionPolicySet::new(BTreeMap::new()).unwrap_err(),
-            EngineError::EmptySubjectSet
+            EngineError::AuthorityPolicyRefused {
+                subject: "policy-set".into(),
+                reason_class: REASON_ADMISSION_POLICY_ABSENT,
+                detail: "a policy set requires at least one authority policy".into(),
+            }
         );
     }
 
@@ -2066,10 +2142,24 @@ mod tests {
         );
 
         // A `VerifiedControlReceipt` has no `Deserialize`: verification is the only entry.
+        // Its serialized form carries the verified content plus the fingerprint of the
+        // exact policy that verified it.
         let verified = policy.verify_receipt(&signed).unwrap();
+        let emitted: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&verified).unwrap()).unwrap();
         assert_eq!(
-            serde_json::to_string(&verified).unwrap(),
-            serde_json::to_string(&signed.content).unwrap()
+            emitted["content"],
+            serde_json::from_str::<serde_json::Value>(
+                &serde_json::to_string(&signed.content).unwrap()
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            emitted["verifying_policy_fingerprint"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
         );
     }
 

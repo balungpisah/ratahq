@@ -14,7 +14,6 @@ sqlx.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-sqlx.workspace = true
 tokio.workspace = true
 
 [lints.rust]

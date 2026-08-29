@@ -88,6 +88,16 @@ pub fn revoke_anchor(
     snapshot: &ObservationSnapshot,
     subject: &SubjectId,
 ) -> Result<ObservationSnapshot, EngineError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for designation in &snapshot.anchors {
+        if !seen.insert(&designation.subject) {
+            // A duplicated designation is a malformed snapshot; revocation refuses it
+            // rather than silently deduplicating, exactly as manifest construction does.
+            return Err(EngineError::DuplicateAnchorDesignation {
+                subject: designation.subject.to_string(),
+            });
+        }
+    }
     let designated = snapshot
         .anchors
         .iter()
@@ -271,7 +281,19 @@ pub fn anchor_relative_scores(
                         reason: format!("anchor group {group} has no normalized weight"),
                     }
                 })?;
-                Ok((group.clone(), value / weight))
+                let score = value.checked_div(weight).ok_or_else(|| {
+                    // Unreachable after validation (weights are strictly positive); kept
+                    // as a refusal so the fail-closed contract is total, never a panic.
+                    EngineError::ArtifactRefused {
+                        reason: format!("anchor group {group} has a zero weight"),
+                    }
+                })?;
+                if !score.is_encodable() {
+                    return Err(EngineError::DerivedValueUnencodable {
+                        context: format!("anchor-relative score for group {group}"),
+                    });
+                }
+                Ok((group.clone(), score))
             })
             .collect::<Result<BTreeMap<String, Rational>, EngineError>>()?;
         scores.insert(node.subject.clone(), relative);
@@ -324,8 +346,21 @@ pub fn normalization_ratio(
                 group: group.to_owned(),
                 side: "after",
             })?;
-    // Validation guarantees strictly positive weights, so this division is total.
-    Ok(after_weight / before_weight)
+    // Validation guarantees strictly positive weights; checked division keeps the
+    // fail-closed contract total rather than resting on a panic path.
+    let ratio =
+        after_weight
+            .checked_div(before_weight)
+            .ok_or_else(|| EngineError::AnchorGroupAbsent {
+                group: group.to_owned(),
+                side: "before",
+            })?;
+    if !ratio.is_encodable() {
+        return Err(EngineError::DerivedValueUnencodable {
+            context: format!("normalization ratio for group {group}"),
+        });
+    }
+    Ok(ratio)
 }
 
 #[cfg(test)]
@@ -600,12 +635,14 @@ mod tests {
                 subject: person(0).to_string()
             }
         );
-        // Emptying is refused even by way of a duplicate designation of the same subject.
+        // A duplicated designation is a malformed snapshot: revocation refuses it
+        // outright rather than silently deduplicating, exactly as manifest construction
+        // does.
         let mut duplicated = single.clone();
         duplicated.anchors.push(designation(0));
         assert_eq!(
             revoke_anchor(&duplicated, &person(0)).unwrap_err(),
-            EngineError::LastAnchorRevocation {
+            EngineError::DuplicateAnchorDesignation {
                 subject: person(0).to_string()
             }
         );
