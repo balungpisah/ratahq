@@ -139,6 +139,18 @@ fn every_load_bearing_v6_section_refuses_mutation() {
             serde_json::json!("0".repeat(64)),
         ),
         (
+            &["external_identities", "custodian_ed25519_key_hex"],
+            serde_json::json!("0".repeat(64)),
+        ),
+        (
+            &["external_identities", "execution_provider"],
+            serde_json::json!("operator-owned"),
+        ),
+        (
+            &["external_identities", "keys_status"],
+            serde_json::json!("present"),
+        ),
+        (
             &["external_identities", "witness_ed25519_keys_hex"],
             serde_json::json!(["0".repeat(64)]),
         ),
