@@ -128,6 +128,7 @@ okf_version: "0.2"
 * [Verification and test evidence](operations/verification-and-test-evidence.md) - Layered static, property, integration, contract, end-to-end, adversarial, performance, migration, restore, and production tests resist test theater.
 * [Software supply chain and delivery](operations/software-supply-chain-and-delivery.md) - Reviewed source, isolated builds, provenance, SBOM, signing, scanning, attestations, and controlled promotion bind releases to evidence.
 * [Operational ownership and support](operations/operational-ownership-and-support.md) - Named owners, runbooks, on-call, support, vendor management, access review, maintenance, deprecation, and retirement keep operation accountable.
+* [Standing successor v6 external operator handbook](operations/standing-successor-v6-external-operator-handbook.md) - Approver, custodian, executor and witness roles receive exact schemas, signature domains, single-use lifecycle, returned bytes and offline envelope verification.
 
 # Semantic containment
 

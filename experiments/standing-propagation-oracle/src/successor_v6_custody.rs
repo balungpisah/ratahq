@@ -1602,3 +1602,339 @@ pub mod conformance {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }
+
+/// Golden custody vectors for external implementers.
+///
+/// The checked-in fixture is regenerated here from the deterministic conformance authority set and
+/// compared byte-for-byte, so an implementation in any language can reproduce the exact receipt,
+/// checkpoint and digest bytes. Every key in it is published test material: the vectors grant no
+/// approval, custody, execution or production authority to anyone.
+#[cfg(test)]
+mod conformance_vectors {
+    use ed25519_dalek::SigningKey;
+
+    use super::conformance::ConformanceCustodian;
+    use super::*;
+
+    const FIXTURE: &[u8] =
+        include_bytes!("../fixtures/standing-successor-v6-conformance-vectors.json");
+
+    const APPROVER_SEED: [u8; 32] = [11; 32];
+    const CUSTODIAN_SEED: [u8; 32] = [22; 32];
+    const WITNESS_SEEDS: [[u8; 32]; 3] = [[33; 32], [44; 32], [55; 32]];
+    const WITNESS_QUORUM: usize = 2;
+    const MAX_CLAIM_SECONDS: u64 = 600;
+    const CLAIM_ISSUED_AT: u64 = 1_000;
+    const CLAIM_EXPIRES_AT: u64 = 1_300;
+    const COMMIT_ISSUED_AT: u64 = 1_100;
+
+    #[derive(Serialize)]
+    struct ConformanceVectors {
+        _comment: Vec<&'static str>,
+        schema_version: &'static str,
+        protocol: Protocol,
+        test_only_keys: TestOnlyKeys,
+        campaign: Campaign,
+        artifacts: Artifacts,
+        digests: Digests,
+    }
+
+    #[derive(Serialize)]
+    struct Protocol {
+        approval_schema: &'static str,
+        approval_signature_domain: &'static str,
+        custody_receipt_schema: &'static str,
+        custody_signature_domain: &'static str,
+        checkpoint_schema: &'static str,
+        checkpoint_signature_domain: &'static str,
+        witness_signature_domain: &'static str,
+        canonical_encoding: &'static str,
+        signature_message_rule: &'static str,
+        witness_signature_message_rule: &'static str,
+        campaign_digest_rule: &'static str,
+        genesis_root_rule: &'static str,
+        extension_root_rule: &'static str,
+        checkpoint_chaining_digest_rule: &'static str,
+        state_machine: &'static str,
+    }
+
+    #[derive(Serialize)]
+    struct TestOnlyKeys {
+        authority_note: &'static str,
+        approver_ed25519_seed_hex: String,
+        approver_ed25519_public_key_hex: String,
+        custodian_ed25519_seed_hex: String,
+        custodian_ed25519_public_key_hex: String,
+        witness_ed25519_seeds_hex: Vec<String>,
+        witness_ed25519_public_keys_hex: Vec<String>,
+        witness_quorum: usize,
+        cosigning_witness_public_keys_hex: Vec<String>,
+    }
+
+    #[derive(Serialize)]
+    struct Campaign {
+        lineage: CampaignLineage,
+        campaign_digest_sha256: String,
+        max_claim_seconds: u64,
+        claim_nonce_sha256: String,
+        claim_issued_at_unix_seconds: u64,
+        claim_expires_at_unix_seconds: u64,
+        commit_issued_at_unix_seconds: u64,
+        committed_envelope_sha256: String,
+        terminal_state: &'static str,
+    }
+
+    #[derive(Serialize)]
+    struct Artifacts {
+        approval_receipt_json: String,
+        genesis_checkpoint_json: String,
+        claim_receipt_json: String,
+        claim_checkpoint_json: String,
+        commit_receipt_json: String,
+        commit_checkpoint_json: String,
+    }
+
+    #[derive(Serialize)]
+    struct Digests {
+        campaign_digest_sha256: String,
+        approval_receipt_sha256: String,
+        genesis_checkpoint_evidence_sha256: String,
+        genesis_signed_checkpoint_sha256: String,
+        claim_receipt_sha256: String,
+        claim_checkpoint_evidence_sha256: String,
+        claim_signed_checkpoint_sha256: String,
+        commit_receipt_sha256: String,
+        commit_checkpoint_evidence_sha256: String,
+        commit_signed_checkpoint_sha256: String,
+    }
+
+    fn hex_of(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn public_key_hex(seed: &[u8; 32]) -> String {
+        hex_of(SigningKey::from_bytes(seed).verifying_key().as_bytes())
+    }
+
+    fn utf8(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).expect("canonical custody JSON is UTF-8")
+    }
+
+    /// Rebuild every golden artifact from the fixed conformance authority set.
+    fn regenerate() -> Vec<u8> {
+        let mut custodian = ConformanceCustodian::new();
+        let lineage = custodian.lineage();
+        let policy = custodian.policy(lineage.clone());
+        let approval_receipt = custodian.approval(lineage.clone());
+        let approval = policy
+            .verify_approval(&approval_receipt)
+            .expect("conformance approval verifies");
+        let campaign_digest = approval.campaign_digest_sha256().to_owned();
+        let claim_nonce = "a".repeat(64);
+        let envelope_digest = "b".repeat(64);
+
+        let genesis = custodian.genesis(&campaign_digest);
+        let (claim_receipt, claim_checkpoint) = custodian
+            .claim(&approval, &claim_nonce, CLAIM_ISSUED_AT, CLAIM_EXPIRES_AT)
+            .expect("conformance claim succeeds");
+        let (commit_receipt, commit_checkpoint) = custodian
+            .commit(&campaign_digest, &envelope_digest, COMMIT_ISSUED_AT)
+            .expect("conformance commit succeeds");
+
+        // The published vectors must themselves satisfy the offline verifier.
+        let authority = verify_committed_history(
+            &approval_receipt,
+            &genesis,
+            &claim_receipt,
+            &claim_checkpoint,
+            &commit_receipt,
+            &commit_checkpoint,
+            &policy,
+        )
+        .expect("conformance history verifies");
+        assert_eq!(authority.campaign_digest_sha256(), campaign_digest);
+        assert_eq!(authority.committed_payload_sha256(), envelope_digest);
+
+        let approval_json = approval_receipt.to_json().expect("approval serializes");
+        let genesis_json = genesis.to_json().expect("genesis serializes");
+        let claim_receipt_json = claim_receipt.to_json().expect("claim receipt serializes");
+        let claim_checkpoint_json = claim_checkpoint
+            .to_json()
+            .expect("claim checkpoint serializes");
+        let commit_receipt_json = commit_receipt.to_json().expect("commit receipt serializes");
+        let commit_checkpoint_json = commit_checkpoint
+            .to_json()
+            .expect("commit checkpoint serializes");
+
+        let vectors = ConformanceVectors {
+            _comment: vec![
+                "Golden conformance vectors for the RataHQ standing successor v6 custody protocol.",
+                "Every private key below is published deterministic test material. This file is not \
+                 an approval, a custody authority, an execution authorization or a production \
+                 credential, and it cannot be read as granting any of them.",
+                "The campaign is synthetic: its lineage digests are fixed repeated-nibble values, \
+                 not real preregistration, review, cell-set, seed or manifest identities.",
+                "An external implementer regenerates these artifacts from the listed seeds and \
+                 campaign parameters and compares byte-for-byte and digest-for-digest.",
+                "Regenerated and byte-compared by the unit test \
+                 successor_v6_custody::conformance_vectors::conformance_vectors_fixture_is_byte_exact.",
+            ],
+            schema_version: "ratahq.standing-successor-v6.conformance-vectors.v1",
+            protocol: Protocol {
+                approval_schema: APPROVAL_SCHEMA,
+                approval_signature_domain: APPROVAL_SIGNATURE_DOMAIN,
+                custody_receipt_schema: CUSTODY_RECEIPT_SCHEMA,
+                custody_signature_domain: CUSTODY_SIGNATURE_DOMAIN,
+                checkpoint_schema: CHECKPOINT_SCHEMA,
+                checkpoint_signature_domain: CHECKPOINT_SIGNATURE_DOMAIN,
+                witness_signature_domain: WITNESS_SIGNATURE_DOMAIN,
+                canonical_encoding: "serde_json::to_vec of the declared wire struct: minified UTF-8 \
+                                     JSON with fields in declaration order; a parse-equivalent but \
+                                     byte-different encoding is refused",
+                signature_message_rule: "ed25519 over signature_domain_ascii || 0x00 || \
+                                         canonical_claims_json_bytes",
+                witness_signature_message_rule: "ed25519 over \
+                                                 \"ratahq/standing-successor/v6/checkpoint-witness\" \
+                                                 || 0x00 || signed_checkpoint_sha256_lowercase_hex_ascii",
+                campaign_digest_rule: "sha256 of the canonical approval claims bytes",
+                genesis_root_rule: "sha256 of \
+                                    \"ratahq/standing-successor/v6/log-genesis\\0<campaign_digest_hex>\"",
+                extension_root_rule: "sha256 of \
+                                      \"ratahq/standing-successor/v6/log-extension\\0<previous_root_hex>\\0<receipt_digest_hex>\"",
+                checkpoint_chaining_digest_rule: "sha256 of the canonical signed-checkpoint JSON \
+                                                  object only, excluding the witness signature array",
+                state_machine: "open -> claimed (sequence 1) -> committed or burned (sequence 2); \
+                                one campaign digest admits exactly one claim and exactly one \
+                                terminal transition",
+            },
+            test_only_keys: TestOnlyKeys {
+                authority_note: "test-only key material; no organization, service or authority is \
+                                 represented by these keys",
+                approver_ed25519_seed_hex: hex_of(&APPROVER_SEED),
+                approver_ed25519_public_key_hex: public_key_hex(&APPROVER_SEED),
+                custodian_ed25519_seed_hex: hex_of(&CUSTODIAN_SEED),
+                custodian_ed25519_public_key_hex: public_key_hex(&CUSTODIAN_SEED),
+                witness_ed25519_seeds_hex: WITNESS_SEEDS.iter().map(|seed| hex_of(seed)).collect(),
+                witness_ed25519_public_keys_hex: WITNESS_SEEDS.iter().map(public_key_hex).collect(),
+                witness_quorum: WITNESS_QUORUM,
+                cosigning_witness_public_keys_hex: WITNESS_SEEDS
+                    .iter()
+                    .take(WITNESS_QUORUM)
+                    .map(public_key_hex)
+                    .collect(),
+            },
+            campaign: Campaign {
+                lineage,
+                campaign_digest_sha256: campaign_digest.clone(),
+                max_claim_seconds: MAX_CLAIM_SECONDS,
+                claim_nonce_sha256: claim_nonce,
+                claim_issued_at_unix_seconds: CLAIM_ISSUED_AT,
+                claim_expires_at_unix_seconds: CLAIM_EXPIRES_AT,
+                commit_issued_at_unix_seconds: COMMIT_ISSUED_AT,
+                committed_envelope_sha256: envelope_digest,
+                terminal_state: "COMMITTED",
+            },
+            digests: Digests {
+                campaign_digest_sha256: campaign_digest,
+                approval_receipt_sha256: sha256_hex(&approval_json),
+                genesis_checkpoint_evidence_sha256: sha256_hex(&genesis_json),
+                genesis_signed_checkpoint_sha256: genesis
+                    .checkpoint_digest()
+                    .expect("genesis checkpoint digest"),
+                claim_receipt_sha256: sha256_hex(&claim_receipt_json),
+                claim_checkpoint_evidence_sha256: sha256_hex(&claim_checkpoint_json),
+                claim_signed_checkpoint_sha256: claim_checkpoint
+                    .checkpoint_digest()
+                    .expect("claim checkpoint digest"),
+                commit_receipt_sha256: sha256_hex(&commit_receipt_json),
+                commit_checkpoint_evidence_sha256: sha256_hex(&commit_checkpoint_json),
+                commit_signed_checkpoint_sha256: commit_checkpoint
+                    .checkpoint_digest()
+                    .expect("commit checkpoint digest"),
+            },
+            artifacts: Artifacts {
+                approval_receipt_json: utf8(approval_json),
+                genesis_checkpoint_json: utf8(genesis_json),
+                claim_receipt_json: utf8(claim_receipt_json),
+                claim_checkpoint_json: utf8(claim_checkpoint_json),
+                commit_receipt_json: utf8(commit_receipt_json),
+                commit_checkpoint_json: utf8(commit_checkpoint_json),
+            },
+        };
+        let mut bytes = serde_json::to_vec_pretty(&vectors).expect("vectors serialize");
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn conformance_vectors_fixture_is_byte_exact() {
+        assert_eq!(
+            regenerate().as_slice(),
+            FIXTURE,
+            "regenerated conformance vectors diverged from the checked-in fixture"
+        );
+
+        // The checked-in bytes must themselves reverify through the public offline verifier.
+        let value: serde_json::Value =
+            serde_json::from_slice(FIXTURE).expect("fixture is valid JSON");
+        let artifact = |name: &str| {
+            value["artifacts"][name]
+                .as_str()
+                .expect("artifact is a JSON string")
+                .as_bytes()
+                .to_vec()
+        };
+        let digest = |name: &str| {
+            value["digests"][name]
+                .as_str()
+                .expect("digest is a JSON string")
+                .to_owned()
+        };
+
+        let approval_json = artifact("approval_receipt_json");
+        let genesis_json = artifact("genesis_checkpoint_json");
+        let claim_receipt_json = artifact("claim_receipt_json");
+        let claim_checkpoint_json = artifact("claim_checkpoint_json");
+        let commit_receipt_json = artifact("commit_receipt_json");
+        let commit_checkpoint_json = artifact("commit_checkpoint_json");
+
+        for (bytes, name) in [
+            (&approval_json, "approval_receipt_sha256"),
+            (&genesis_json, "genesis_checkpoint_evidence_sha256"),
+            (&claim_receipt_json, "claim_receipt_sha256"),
+            (&claim_checkpoint_json, "claim_checkpoint_evidence_sha256"),
+            (&commit_receipt_json, "commit_receipt_sha256"),
+            (&commit_checkpoint_json, "commit_checkpoint_evidence_sha256"),
+        ] {
+            assert_eq!(
+                sha256_hex(bytes),
+                digest(name),
+                "digest mismatch for {name}"
+            );
+        }
+
+        let custodian = ConformanceCustodian::new();
+        let policy = custodian.policy(custodian.lineage());
+        let authority = verify_committed_history(
+            &ApprovalReceipt::from_json(&approval_json).expect("approval parses"),
+            &CheckpointEvidence::from_json(&genesis_json).expect("genesis parses"),
+            &CustodyReceipt::from_json(&claim_receipt_json).expect("claim receipt parses"),
+            &CheckpointEvidence::from_json(&claim_checkpoint_json)
+                .expect("claim checkpoint parses"),
+            &CustodyReceipt::from_json(&commit_receipt_json).expect("commit receipt parses"),
+            &CheckpointEvidence::from_json(&commit_checkpoint_json)
+                .expect("commit checkpoint parses"),
+            &policy,
+        )
+        .expect("checked-in vectors verify offline");
+        assert_eq!(
+            authority.campaign_digest_sha256(),
+            digest("campaign_digest_sha256")
+        );
+        assert_eq!(authority.committed_payload_sha256(), "b".repeat(64));
+        let (approval_sha256, claim_sha256, commit_sha256) = authority.receipt_sha256s();
+        assert_eq!(approval_sha256, digest("approval_receipt_sha256"));
+        assert_eq!(claim_sha256, digest("claim_receipt_sha256"));
+        assert_eq!(commit_sha256, digest("commit_receipt_sha256"));
+    }
+}
