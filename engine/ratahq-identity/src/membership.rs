@@ -1,0 +1,589 @@
+//! Application membership and binding: the two explicit state machines.
+//!
+//! A membership binds exactly one [`ratahq_engine::SubjectId`] and its exact current
+//! participation epoch to exactly one [`ApplicationId`], and therefore to that application's
+//! one immutable owning [`TenantId`]. A binding is subordinate to exactly one pair-reserving
+//! membership and its parent never changes.
+//!
+//! Both transition tables are transcribed from the card and are total functions from
+//! `(state, transition)` to `Option<state>`: an edge that is not in the table does not exist,
+//! so an invalid transition is refused by the table rather than by a scattered guard. There
+//! is deliberately no "nearest legal transition" fallback and no edge that leaves a terminal
+//! state.
+//!
+//! ```text
+//! create              -> provisional | active
+//! provisional         -> active | restricted | suspended | leaving
+//! active              -> restricted | suspended | leaving
+//! restricted          -> active | suspended | leaving
+//! suspended           -> active | restricted | leaving
+//! leaving             -> terminated
+//! provisional | active | restricted | suspended -> superseded
+//! terminated | superseded -> tombstoned
+//! ```
+//!
+//! `activate` is only `provisional -> active`, `unrestrict` is only `restricted -> active`,
+//! and `reactivate` is only `suspended -> active|restricted`. Create is disjoint from all
+//! three: [`crate::register::IdentityRegister`] refuses a create while a pair-reserving
+//! membership exists rather than folding it into a reactivation.
+
+use std::collections::BTreeSet;
+
+use ratahq_engine::SubjectId;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    domain::{
+        ApplicationId, ApplicationRole, BindingId, BindingKey, MembershipHandle, MembershipId,
+        ParticipationEpochId, PresentationAlias, ProofClass, TenantId,
+    },
+    person::ParticipationEpochStatus,
+};
+
+/// The complete membership state set.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MembershipState {
+    Provisional,
+    Active,
+    Restricted,
+    Suspended,
+    Leaving,
+    Terminated,
+    Superseded,
+    Tombstoned,
+}
+
+impl MembershipState {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::Provisional => "provisional",
+            Self::Active => "active",
+            Self::Restricted => "restricted",
+            Self::Suspended => "suspended",
+            Self::Leaving => "leaving",
+            Self::Terminated => "terminated",
+            Self::Superseded => "superseded",
+            Self::Tombstoned => "tombstoned",
+        }
+    }
+
+    /// The pair-reserving states. This is stronger and less ambiguous than counting `active`:
+    /// it also prevents a second creation while the first relation is provisional,
+    /// restricted, suspended, or leaving.
+    pub fn is_pair_reserving(&self) -> bool {
+        matches!(
+            self,
+            Self::Provisional | Self::Active | Self::Restricted | Self::Suspended | Self::Leaving
+        )
+    }
+
+    /// Terminal states can never become current again and their IDs and handles are never
+    /// reused.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Terminated | Self::Superseded | Self::Tombstoned)
+    }
+
+    /// Whether the state may authorize a new membership effect at all. `provisional` is
+    /// excluded: only explicitly bounded local effects are available before activation, and
+    /// this crate models none of them.
+    pub fn authorizes_effects(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+/// The named lifecycle transitions. The vocabulary is the card's, verbatim.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MembershipTransition {
+    /// `provisional -> active` only.
+    Activate,
+    /// `provisional | active -> restricted`.
+    Restrict,
+    /// `restricted -> active` only.
+    Unrestrict,
+    /// `provisional | active | restricted -> suspended`.
+    Suspend,
+    /// `suspended -> active` only, after fresh control, registry, application, person,
+    /// policy, incident, and remedy checks.
+    Reactivate,
+    /// `suspended -> restricted` only, the narrowed half of reactivation.
+    ReactivateRestricted,
+    /// `provisional | active | restricted | suspended -> leaving`. Terminal departure has
+    /// committed; this state cannot return to a live state.
+    Leave,
+    /// `leaving -> terminated`. Ordinary terminal end of the relation.
+    CloseTermination,
+    /// `provisional | active | restricted | suspended -> superseded`. Terminal replacement
+    /// caused by an authorized identity repair or successor application/membership.
+    Supersede,
+    /// `terminated | superseded -> tombstoned`, after authorized erasure or retention expiry.
+    Tombstone,
+}
+
+impl MembershipTransition {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::Activate => "activate",
+            Self::Restrict => "restrict",
+            Self::Unrestrict => "unrestrict",
+            Self::Suspend => "suspend",
+            Self::Reactivate => "reactivate",
+            Self::ReactivateRestricted => "reactivate-restricted",
+            Self::Leave => "leave",
+            Self::CloseTermination => "close-termination",
+            Self::Supersede => "supersede",
+            Self::Tombstone => "tombstone",
+        }
+    }
+}
+
+/// The whole membership transition table. `None` means the edge does not exist.
+pub fn next_membership_state(
+    from: MembershipState,
+    transition: MembershipTransition,
+) -> Option<MembershipState> {
+    use MembershipState as S;
+    use MembershipTransition as T;
+    match (from, transition) {
+        (S::Provisional, T::Activate) => Some(S::Active),
+        (S::Provisional | S::Active, T::Restrict) => Some(S::Restricted),
+        (S::Restricted, T::Unrestrict) => Some(S::Active),
+        (S::Provisional | S::Active | S::Restricted, T::Suspend) => Some(S::Suspended),
+        (S::Suspended, T::Reactivate) => Some(S::Active),
+        (S::Suspended, T::ReactivateRestricted) => Some(S::Restricted),
+        (S::Provisional | S::Active | S::Restricted | S::Suspended, T::Leave) => Some(S::Leaving),
+        (S::Leaving, T::CloseTermination) => Some(S::Terminated),
+        (S::Provisional | S::Active | S::Restricted | S::Suspended, T::Supersede) => {
+            Some(S::Superseded)
+        }
+        (S::Terminated | S::Superseded, T::Tombstone) => Some(S::Tombstoned),
+        _ => None,
+    }
+}
+
+/// The recorded route a membership was created through.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CreationRoute {
+    Oauth,
+    DirectSignup,
+    Invitation,
+    GovernedMigration,
+}
+
+impl CreationRoute {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::Oauth => "oauth",
+            Self::DirectSignup => "direct-signup",
+            Self::Invitation => "invitation",
+            Self::GovernedMigration => "governed-migration",
+        }
+    }
+}
+
+/// One application membership. Every field the card requires a membership to record and that
+/// this wave models is present; the fields it does not model are listed in the crate docs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipRecord {
+    pub membership_id: MembershipId,
+    pub subject: SubjectId,
+    pub participation_epoch: ParticipationEpochId,
+    pub application: ApplicationId,
+    /// Resolved from the registry fact at creation and revalidated at every authoritative
+    /// transition. Never a caller-supplied second owner.
+    pub tenant: TenantId,
+    pub handle: MembershipHandle,
+    pub state: MembershipState,
+    pub membership_epoch: u64,
+    pub binding_epoch: u64,
+    pub creation_route: CreationRoute,
+    pub controller_confirmed: bool,
+    pub application_asserted_roles: BTreeSet<ApplicationRole>,
+    pub presentation_aliases: BTreeSet<PresentationAlias>,
+    pub predecessor: Option<MembershipId>,
+    pub successor: Option<MembershipId>,
+    /// Ordinal of this relation in the (subject, application) history. Every post-terminal
+    /// rejoin or successor increments it, so no handle is ever derived twice.
+    pub rejoin_ordinal: u64,
+}
+
+impl MembershipRecord {
+    /// The only application-visible projection of this relation.
+    pub fn view(&self, participation: ParticipationEpochStatus) -> ApplicationMembershipView {
+        ApplicationMembershipView {
+            handle: self.handle.clone(),
+            state: self.state,
+            membership_epoch: self.membership_epoch,
+            binding_epoch: self.binding_epoch,
+            participation: BoundedParticipationStatus::from_epoch_status(participation),
+            presentation_aliases: self.presentation_aliases.clone(),
+        }
+    }
+}
+
+/// The bounded participation status an application may see. It is deliberately coarser than
+/// [`ParticipationEpochStatus`]: the exact epoch identifier is never disclosed, and exiting
+/// and exited collapse so an application cannot time a person's exit against another
+/// application's view.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoundedParticipationStatus {
+    NotYetActive,
+    Active,
+    Closing,
+}
+
+impl BoundedParticipationStatus {
+    pub fn from_epoch_status(status: ParticipationEpochStatus) -> Self {
+        match status {
+            ParticipationEpochStatus::Proposed => Self::NotYetActive,
+            ParticipationEpochStatus::Active => Self::Active,
+            ParticipationEpochStatus::Exiting | ParticipationEpochStatus::Exited => Self::Closing,
+        }
+    }
+}
+
+/// Everything one application may learn about one membership.
+///
+/// It carries no `SubjectId`, no `ParticipationEpochId`, no `MembershipId`, no tenant, and no
+/// alias belonging to another membership. Two applications holding views of the same human
+/// share no field value, so neither can correlate the person from what it was given. The
+/// residual channels this crate does not close are recorded in the crate docs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationMembershipView {
+    pub handle: MembershipHandle,
+    pub state: MembershipState,
+    pub membership_epoch: u64,
+    pub binding_epoch: u64,
+    pub participation: BoundedParticipationStatus,
+    pub presentation_aliases: BTreeSet<PresentationAlias>,
+}
+
+/// The binding state set.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindingState {
+    /// Resolves only under current membership, person, and application state.
+    Active,
+    /// Resolves no ordinary login but retains the exact uniqueness reservation while a
+    /// conflict, compromise, provider loss, namespace change, or recycling risk is reviewed.
+    Quarantined,
+    Revoked,
+    Transferred,
+    Tombstoned,
+}
+
+impl BindingState {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Quarantined => "quarantined",
+            Self::Revoked => "revoked",
+            Self::Transferred => "transferred",
+            Self::Tombstoned => "tombstoned",
+        }
+    }
+
+    /// A quarantined binding still holds its reservation: that is the point of the state.
+    pub fn holds_reservation(&self) -> bool {
+        matches!(self, Self::Active | Self::Quarantined)
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Revoked | Self::Transferred | Self::Tombstoned)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindingTransition {
+    Quarantine,
+    /// `quarantined -> active` after the reviewed condition clears.
+    Restore,
+    Revoke,
+    Transfer,
+    Tombstone,
+}
+
+impl BindingTransition {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::Quarantine => "quarantine",
+            Self::Restore => "restore",
+            Self::Revoke => "revoke",
+            Self::Transfer => "transfer",
+            Self::Tombstone => "tombstone",
+        }
+    }
+}
+
+/// The whole binding transition table. `None` means the edge does not exist.
+pub fn next_binding_state(
+    from: BindingState,
+    transition: BindingTransition,
+) -> Option<BindingState> {
+    use BindingState as S;
+    use BindingTransition as T;
+    match (from, transition) {
+        (S::Active, T::Quarantine) => Some(S::Quarantined),
+        (S::Quarantined, T::Restore) => Some(S::Active),
+        (S::Active | S::Quarantined, T::Revoke) => Some(S::Revoked),
+        (S::Active | S::Quarantined, T::Transfer) => Some(S::Transferred),
+        (S::Revoked | S::Transferred, T::Tombstone) => Some(S::Tombstoned),
+        _ => None,
+    }
+}
+
+/// Why a binding exists.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindingCause {
+    OauthSignup,
+    DirectSignup,
+    Link,
+    Recovery,
+    Transfer,
+    Rejoin,
+    /// Rebound by an authorized merge under explicit per-binding authorization.
+    MergeRebind,
+}
+
+impl BindingCause {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::OauthSignup => "oauth-signup",
+            Self::DirectSignup => "direct-signup",
+            Self::Link => "link",
+            Self::Recovery => "recovery",
+            Self::Transfer => "transfer",
+            Self::Rejoin => "rejoin",
+            Self::MergeRebind => "merge-rebind",
+        }
+    }
+}
+
+/// One external-principal or application-account binding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingRecord {
+    pub binding_id: BindingId,
+    /// The parent membership. It never changes for the lifetime of this binding.
+    pub membership_id: MembershipId,
+    pub key: BindingKey,
+    pub state: BindingState,
+    pub cause: BindingCause,
+    pub proof_class: ProofClass,
+    pub binding_revision: u64,
+    /// The parent membership's binding epoch at the last accepted transition of this binding.
+    pub binding_epoch: u64,
+    pub predecessor: Option<BindingId>,
+    pub successor: Option<BindingId>,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    const ALL_MEMBERSHIP_STATES: [MembershipState; 8] = [
+        MembershipState::Provisional,
+        MembershipState::Active,
+        MembershipState::Restricted,
+        MembershipState::Suspended,
+        MembershipState::Leaving,
+        MembershipState::Terminated,
+        MembershipState::Superseded,
+        MembershipState::Tombstoned,
+    ];
+
+    const ALL_MEMBERSHIP_TRANSITIONS: [MembershipTransition; 10] = [
+        MembershipTransition::Activate,
+        MembershipTransition::Restrict,
+        MembershipTransition::Unrestrict,
+        MembershipTransition::Suspend,
+        MembershipTransition::Reactivate,
+        MembershipTransition::ReactivateRestricted,
+        MembershipTransition::Leave,
+        MembershipTransition::CloseTermination,
+        MembershipTransition::Supersede,
+        MembershipTransition::Tombstone,
+    ];
+
+    #[test]
+    fn the_membership_table_contains_exactly_the_cards_legal_edges() {
+        let legal: Vec<(MembershipState, MembershipTransition, MembershipState)> =
+            ALL_MEMBERSHIP_STATES
+                .iter()
+                .flat_map(|from| {
+                    ALL_MEMBERSHIP_TRANSITIONS.iter().filter_map(move |t| {
+                        next_membership_state(*from, *t).map(|to| (*from, *t, to))
+                    })
+                })
+                .collect();
+        use MembershipState as S;
+        use MembershipTransition as T;
+        assert_eq!(
+            legal,
+            vec![
+                (S::Provisional, T::Activate, S::Active),
+                (S::Provisional, T::Restrict, S::Restricted),
+                (S::Provisional, T::Suspend, S::Suspended),
+                (S::Provisional, T::Leave, S::Leaving),
+                (S::Provisional, T::Supersede, S::Superseded),
+                (S::Active, T::Restrict, S::Restricted),
+                (S::Active, T::Suspend, S::Suspended),
+                (S::Active, T::Leave, S::Leaving),
+                (S::Active, T::Supersede, S::Superseded),
+                (S::Restricted, T::Unrestrict, S::Active),
+                (S::Restricted, T::Suspend, S::Suspended),
+                (S::Restricted, T::Leave, S::Leaving),
+                (S::Restricted, T::Supersede, S::Superseded),
+                (S::Suspended, T::Reactivate, S::Active),
+                (S::Suspended, T::ReactivateRestricted, S::Restricted),
+                (S::Suspended, T::Leave, S::Leaving),
+                (S::Suspended, T::Supersede, S::Superseded),
+                (S::Leaving, T::CloseTermination, S::Terminated),
+                (S::Terminated, T::Tombstone, S::Tombstoned),
+                (S::Superseded, T::Tombstone, S::Tombstoned),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_transition_leaves_a_terminal_membership_state_alive() {
+        for from in [
+            MembershipState::Terminated,
+            MembershipState::Superseded,
+            MembershipState::Tombstoned,
+        ] {
+            for transition in ALL_MEMBERSHIP_TRANSITIONS {
+                let next = next_membership_state(from, transition);
+                assert!(
+                    next.is_none_or(|state| state == MembershipState::Tombstoned),
+                    "{from:?} + {transition:?} produced {next:?}"
+                );
+            }
+        }
+        // A leaving membership cannot return to a live state either.
+        for transition in ALL_MEMBERSHIP_TRANSITIONS {
+            let next = next_membership_state(MembershipState::Leaving, transition);
+            assert!(
+                next.is_none_or(|state| state == MembershipState::Terminated),
+                "{transition:?} produced {next:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn activate_unrestrict_and_reactivate_are_each_one_edge_only() {
+        for from in ALL_MEMBERSHIP_STATES {
+            assert_eq!(
+                next_membership_state(from, MembershipTransition::Activate).is_some(),
+                from == MembershipState::Provisional
+            );
+            assert_eq!(
+                next_membership_state(from, MembershipTransition::Unrestrict).is_some(),
+                from == MembershipState::Restricted
+            );
+            assert_eq!(
+                next_membership_state(from, MembershipTransition::Reactivate).is_some(),
+                from == MembershipState::Suspended
+            );
+        }
+    }
+
+    #[test]
+    fn pair_reservation_covers_five_states_and_no_terminal_one() {
+        let reserving: Vec<_> = ALL_MEMBERSHIP_STATES
+            .iter()
+            .filter(|state| state.is_pair_reserving())
+            .copied()
+            .collect();
+        assert_eq!(
+            reserving,
+            vec![
+                MembershipState::Provisional,
+                MembershipState::Active,
+                MembershipState::Restricted,
+                MembershipState::Suspended,
+                MembershipState::Leaving,
+            ]
+        );
+        for state in ALL_MEMBERSHIP_STATES {
+            assert!(!(state.is_pair_reserving() && state.is_terminal()));
+        }
+        // Only `active` authorizes effects: reserving the pair is not permission to act.
+        let authorizing: Vec<_> = ALL_MEMBERSHIP_STATES
+            .iter()
+            .filter(|state| state.authorizes_effects())
+            .copied()
+            .collect();
+        assert_eq!(authorizing, vec![MembershipState::Active]);
+    }
+
+    #[test]
+    fn the_binding_table_contains_exactly_the_cards_legal_edges() {
+        let all_states = [
+            BindingState::Active,
+            BindingState::Quarantined,
+            BindingState::Revoked,
+            BindingState::Transferred,
+            BindingState::Tombstoned,
+        ];
+        let all_transitions = [
+            BindingTransition::Quarantine,
+            BindingTransition::Restore,
+            BindingTransition::Revoke,
+            BindingTransition::Transfer,
+            BindingTransition::Tombstone,
+        ];
+        let legal: Vec<_> = all_states
+            .iter()
+            .flat_map(|from| {
+                all_transitions
+                    .iter()
+                    .filter_map(move |t| next_binding_state(*from, *t).map(|to| (*from, *t, to)))
+            })
+            .collect();
+        use BindingState as S;
+        use BindingTransition as T;
+        assert_eq!(
+            legal,
+            vec![
+                (S::Active, T::Quarantine, S::Quarantined),
+                (S::Active, T::Revoke, S::Revoked),
+                (S::Active, T::Transfer, S::Transferred),
+                (S::Quarantined, T::Restore, S::Active),
+                (S::Quarantined, T::Revoke, S::Revoked),
+                (S::Quarantined, T::Transfer, S::Transferred),
+                (S::Revoked, T::Tombstone, S::Tombstoned),
+                (S::Transferred, T::Tombstone, S::Tombstoned),
+            ]
+        );
+        // A quarantined binding keeps its uniqueness reservation; a terminal one does not.
+        assert!(S::Quarantined.holds_reservation());
+        for state in [S::Revoked, S::Transferred, S::Tombstoned] {
+            assert!(!state.holds_reservation());
+            assert!(state.is_terminal());
+        }
+    }
+
+    #[test]
+    fn a_bounded_participation_status_hides_the_exact_epoch_phase() {
+        assert_eq!(
+            BoundedParticipationStatus::from_epoch_status(ParticipationEpochStatus::Exiting),
+            BoundedParticipationStatus::from_epoch_status(ParticipationEpochStatus::Exited)
+        );
+        assert_eq!(
+            BoundedParticipationStatus::from_epoch_status(ParticipationEpochStatus::Proposed),
+            BoundedParticipationStatus::NotYetActive
+        );
+    }
+}

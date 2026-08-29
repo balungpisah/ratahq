@@ -1,0 +1,144 @@
+{
+  "evidence_object_version": "1.0.0",
+  "ledger_row": "Architecture / authentication and sessions",
+  "canonical_card": "knowledge/architecture/authentication-session-and-recovery.md",
+  "supporting_decision_record": "knowledge/architecture/authentication-and-cryptographic-stack-decision.md",
+  "lifecycle_state_claimed": "implemented",
+  "lifecycle_states_not_claimed": [
+    "integrated",
+    "production-validated"
+  ],
+
+  "claim": "At commit 5c4877c plus this wave's changes, engine/ratahq-authn implements the local, in-process half of the authentication contract: a login yields a typed AuthenticationFact that is a closed set of declared account-control facts and carries no identity truth, uniqueness, authorization, role, score, or provider attribute; sessions are opaque 256-bit identifiers whose digest indexes an authoritative server-side record carrying a domain-separated ed25519-signed canonical claim; and verification structurally requires the live session store and the live revocation state, so a revoked or epoch-displaced session never verifies. Revocation propagates by a per-session list and by monotonic per-application and per-subject-binding epochs. Assurance profiles are declared configuration with per-profile lifetimes and step-up boundaries, and an unknown profile refuses. Recovery is an explicit state machine that must revoke the subject's session family before it can restore anything, and that refuses any assurance profile stronger than the pre-recovery profile or the declared recovery ceiling. Every issue, verify, revoke, and recovery transition appends to a deterministic chained in-crate event log. This is a claim about the local module and its 55 executable tests at this exact source. It is NOT a claim of correctness, safety, or production readiness, and it does NOT evidence any provider adapter conformance, any persistence, any deployment, any measured revocation-propagation bound, or replacement of the operator API's interim token.",
+
+  "owner": {
+    "role": "Authentication owner",
+    "holder": "operator (single-person project)",
+    "separation_of_duties": "none available; the author of the code, the author of this evidence, and its only reviewer are the same person"
+  },
+
+  "source_identity": {
+    "repository": "ratahq",
+    "git_commit": "5c4877c",
+    "branch": "main",
+    "working_tree": "engine/ratahq-authn (stub replaced), engine/Cargo.lock (two dependency edges made direct), readiness-evidence/authentication-sessions/, scripts/readiness/authentication_sessions.sh. No other crate, the workspace manifest, or the readiness checklist was modified."
+  },
+
+  "build_and_configuration_identity": {
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "edition": "2024",
+    "dependency_resolution": "cargo --locked against engine/Cargo.lock",
+    "profile": "test (unoptimized + debuginfo)",
+    "features": "default; no feature flags were toggled for this capture",
+    "platform": "darwin 25.5.0, aarch64",
+    "crate_dependencies": {
+      "ed25519-dalek": "3.0.0 (workspace pin; verify_strict only)",
+      "sha2": "0.10.9 (workspace pin)",
+      "subtle": "2.6.1 (constant-time equality; previously a transitive lock entry, now a direct edge)",
+      "serde": "1.x",
+      "serde_json": "1.x",
+      "thiserror": "2.x",
+      "ratahq-engine": "path (identifier grammar and canonical SubjectId only)"
+    },
+    "dependencies_deliberately_absent": [
+      "any generic JWT/JOSE crate",
+      "any KMS/HSM/vault SDK",
+      "any random-number generator (256-bit session identifiers are supplied by the caller's OS CSPRNG)",
+      "openidconnect, webauthn-rs, tower-sessions, sqlx, argon2 — none of the protocol or persistence libraries the stack decision names as later spike candidates"
+    ]
+  },
+
+  "method": {
+    "gate_script": "scripts/readiness/authentication_sessions.sh",
+    "steps": [
+      "record rustc and cargo versions",
+      "cargo test -p ratahq-authn --locked --manifest-path engine/Cargo.toml",
+      "assert the six end-to-end journeys exist by name in engine/ratahq-authn/tests/authentication_session_journey.rs",
+      "assert fifteen named refusal tests, each corresponding to one release-blocking failure of the contract or one avoid-list item of the stack decision, exist in engine/ratahq-authn/src",
+      "assert by absence that no generic JWT/JOSE dependency was admitted and that verification still takes live revocation state as a parameter",
+      "print AUTHENTICATION_SESSIONS_OK only when every prior step succeeded"
+    ],
+    "static_analysis_delegation": "cargo fmt --all -- --check and cargo clippy -p ratahq-authn --all-targets -- -D warnings were both run green during this wave but are deliberately NOT re-run by this gate; duplicating them would let two gates disagree about the same evidence."
+  },
+
+  "results": {
+    "command": "sh scripts/readiness/authentication_sessions.sh",
+    "outcome": "pass",
+    "terminal_line": "AUTHENTICATION_SESSIONS_OK",
+    "test_functions_executed": 55,
+    "breakdown": {
+      "domain units": 5,
+      "assurance units": 4,
+      "provider units": 6,
+      "fact units": 5,
+      "session units": 18,
+      "recovery units": 8,
+      "journal units": 3,
+      "authentication_session_journey integration": 6,
+      "doc-tests": 0
+    },
+    "static_analysis": {
+      "cargo fmt --all -- --check": "clean",
+      "cargo clippy -p ratahq-authn --all-targets -- -D warnings": "clean"
+    }
+  },
+
+  "contract_coverage": {
+    "login proves only declared account-control facts": "AuthenticationFact has no public constructor, no Deserialize, and a closed field set asserted by a_fact_declares_account_control_and_nothing_else; the only subject identity it carries is a per-application digest (subject_binding_handles_do_not_correlate_across_applications).",
+    "server-side revocation propagates": "a_revoked_session_never_verifies_again, advancing_a_binding_epoch_displaces_every_session_of_that_subject, advancing_an_application_epoch_displaces_the_whole_application_family, the_revocation_journey_propagates_to_one_session_and_to_a_whole_family.",
+    "sessions are not self-contained bearers of authority": "SessionAuthority::verify takes &mut SessionStore and &RevocationState as required parameters; there is no overload that omits them, and the gate asserts that signature by absence.",
+    "assurance profiles are declared configuration": "AssuranceCatalog::resolve has no default arm (an_unknown_assurance_profile_refuses_rather_than_defaulting); incoherent catalogs refuse at construction (incoherent_catalogs_are_refused_at_construction).",
+    "recovery revokes and cannot upgrade assurance": "recovery_revokes_every_existing_session_of_the_subject, recovery_cannot_upgrade_assurance_and_says_so_rather_than_clamping, a_recovery_bounded_by_a_stronger_pre_recovery_profile_still_stops_at_the_ceiling.",
+    "external provider verification is a boundary": "provider.rs models the adapter result as data with fail-closed route admission; the cryptography is stated as out of local scope (an_assertion_that_is_not_externally_verified_is_refused_by_name, every_route_binding_mismatch_refuses).",
+    "no secrets in logs or serialized forms": "session_identifiers_and_verifiers_keep_secrets_out_of_every_serialized_form; SessionId has no Serialize, no Display, and a redacted Debug."
+  },
+
+  "raw_result_location": {
+    "reproducible_gate": "scripts/readiness/authentication_sessions.sh",
+    "journey_suite": "engine/ratahq-authn/tests/authentication_session_journey.rs",
+    "raw_machine_output": "NOT RETAINED as a file. The gate is cheap to re-run (about 20 seconds warm), which is a weaker form of retention than content-addressed output and is recorded as a limitation below.",
+    "how_to_reproduce": "sh scripts/readiness/authentication_sessions.sh"
+  },
+
+  "limitations": [
+    "THE PROVIDER BOUNDARY IS NOT IMPLEMENTED. No OIDC or WebAuthn cryptography exists in this crate. Code exchange, ID-token signature and algorithm validation, JWKS freshness, issuer mix-up defense, state/nonce/PKCE replay defense, exact redirect matching, and WebAuthn signature/challenge/origin/relying-party checks are all outside it and are modelled as data (ProviderAssertion admitted by a pre-registered ProviderRoute). The row's evidence field asks for adapter conformance and negative tests against real providers; NONE of that is evidenced here. A compromised or buggy adapter produces bytes this crate cannot distinguish from a sound one.",
+    "THE OPERATOR API'S INTERIM TOKEN IS NOT REPLACED IN THIS WAVE. engine/ratahq-api still gates every endpoint except GET /health behind its single startup operator token, which its own author documents as explicitly not the selected authentication stack. Integration of this module with the API, the CLI, and the store is a later wave. Nothing in this wave changes what the API accepts.",
+    "NO PERSISTENCE. SessionStore, RevocationState, and AuthnJournal are in-memory BTreeMap/Vec structures. The selected stack requires authoritative PostgreSQL session state with an HMAC-SHA-256 lookup verifier under a rotating purpose-specific key; this wave uses an unkeyed domain-separated digest and no database. Database possession therefore cannot mint a valid identifier here only because there is no database.",
+    "NO MEASURED REVOCATION-PROPAGATION BOUND. Revocation propagates instantly because everything is one process. The contract's declared measured bound, cache invalidation, and multi-process ordering are untested and unevidenced.",
+    "NO ROOT-TRANSITION, MEMBERSHIP, PARTICIPATION, OR CANONICAL-PERSON SEMANTICS. RootSessionCompatibilityDecision, root issuance/revalidation epochs, the canonical-person current-effect predicate, membership state gating, binding lifecycle, and the genesis operator ceremony are contract requirements this wave does not implement. The epoch primitive is the general mechanism those rules would be expressed in; it is not those rules, and this row cannot claim them.",
+    "NO TRANSPORT, COOKIE, OR SENDER CONSTRAINT. There is no cookie handling (__Host- prefix, Secure, HttpOnly, SameSite), no TLS configuration, no device or channel binding, no mTLS or DPoP. A stolen session identifier is usable until revoked.",
+    "NO RATE LIMITING, NOTIFICATION, OR ENUMERATION HARDENING AT AN EDGE. Rejection variants are distinguishable internally by design so an operator can separate misconfiguration from attack; collapsing them into one non-enumerating outcome is the caller's obligation and is not implemented or tested here. Timing behaviour of the whole path is not measured.",
+    "NO KEY LIFECYCLE OR CUSTODY. The session signing key arrives as 32 bytes from configuration. Rotation, algorithm succession, provider migration, zeroization, and the CryptoCustody port are absent. Key identity is recorded in the claim, which supports a future rotation window but does not implement one.",
+    "NO RANDOMNESS IS GENERATED OR ASSESSED. Session identifiers are 256 bits supplied by the caller; this crate cannot attest to their quality, and the tests use fixed deterministic bytes.",
+    "NO PROPERTY-BASED OR MUTATION TESTING. All 55 tests are hand-written example-based tests at fixed inputs, consistent with the rest of the repository. Negative controls mutate fixtures, not code.",
+    "CONSTANT-TIME COMPARISON IS STRUCTURAL, NOT MEASURED. verifier_comparison_is_constant_time_and_still_exactly_equality proves that the subtle::ConstantTimeEq path agrees with structural equality; it does not measure timing. The preceding BTreeMap lookup is explicitly not constant time, which is documented rather than hidden: the looked-up verifier is a digest, not the secret.",
+    "SINGLE-PERSON REVIEW. The code author, the evidence author, and the reviewer are one person. The card's requirement for independent review sampling claims back to raw evidence is NOT met.",
+    "RAW OUTPUT NOT CONTENT-ADDRESSED. See raw_result_location.raw_machine_output."
+  ],
+
+  "reviewer": {
+    "status": "pending independent review",
+    "reviewed_by": null,
+    "reviewed_at": null,
+    "note": "No independent reviewer has sampled these claims back to raw evidence. Under the ledger's release-blocking rules, self-approval where separation is required blocks release; this row is recorded as implemented on local verification bound to exact artifacts and cannot advance to integrated or production-validated on this evidence."
+  },
+
+  "capture_time": "2026-08-30",
+
+  "expiry": "next material change to engine/ratahq-authn or to either governing card",
+
+  "expiry_detail": "This object is bound to the ratahq-authn source at commit 5c4877c plus this wave. It expires the moment any file under engine/ratahq-authn/ changes, because the test counts, test names, and coverage mapping above are derived from that exact tree.",
+
+  "re_review_triggers": [
+    "a test function is added, removed, or renamed in engine/ratahq-authn",
+    "a real provider adapter (OIDC or WebAuthn) is introduced, at which point the provider-boundary limitation changes and this object must be superseded rather than annotated",
+    "persistence is introduced for sessions, revocation, or the journal",
+    "the operator API's interim token is replaced by this module",
+    "root-transition, membership, participation, or canonical-person semantics are implemented",
+    "a dependency, Cargo.lock entry, or the rustc/cargo toolchain version changes",
+    "either governing card changes its normative content",
+    "an independent reviewer becomes available, which would change the reviewer field and the separation-of-duties limitation",
+    "a deployment target exists, at which point this row's evidence is insufficient for integrated"
+  ]
+}

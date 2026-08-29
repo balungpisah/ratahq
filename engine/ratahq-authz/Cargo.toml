@@ -3,10 +3,12 @@ name = "ratahq-authz"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
-description = "Deny-by-default authorization and policy enforcement (wave 1 pending)"
+description = "Deny-by-default authorization and policy enforcement"
 
+# No dependency on ratahq-engine: authorization decides whether an actor may act, which is a
+# different question from whether an evidence receipt is admissible. Sharing the engine's
+# vocabulary here would couple the two and invite one to be mistaken for the other.
 [dependencies]
-ratahq-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

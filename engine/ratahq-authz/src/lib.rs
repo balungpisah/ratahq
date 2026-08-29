@@ -1,2 +1,100 @@
-//! Deny-by-default authorization and policy enforcement (wave 1 pending).
-//! Stub: the workspace shape is frozen before the module is built.
+//! Deny-by-default authorization and policy enforcement.
+//!
+//! This crate is the wave-1 implementation of
+//! `knowledge/architecture/authorization-and-policy-enforcement.md` for the readiness row
+//! "Architecture / authorization and policy". It answers exactly one question, for exactly
+//! one protected action at a time: *may this actor, under this identity certainty, in this
+//! tenant and application, take this action on this resource instance, for this declared
+//! purpose, at this context epoch?*
+//!
+//! The answer is [`decision::Decision::Permit`] or [`decision::Decision::Deny`], and nothing
+//! else. [`pdp::PolicyDecisionPoint::decide`] has no error arm: absence of policy, an unknown
+//! actor, resource, action, or purpose, an uncertain identity, a retired policy version, a
+//! moved context epoch, a corrupt policy set, or any other evaluation failure all produce a
+//! deny with a fixed reason class. There is no allow-by-default anywhere in the crate and no
+//! code path that returns a permit on error.
+//!
+//! # Shape
+//!
+//! - [`domain`] — validated identifiers, the identity-certainty vocabulary, and the three
+//!   monotonic epochs (policy version, revocation, context).
+//! - [`registry`] — the policy information point: the authoritative facts a decision is built
+//!   from. Lookup only; it has no enumeration surface.
+//! - [`policy`] — versioned, immutable, content-addressed policy sets, and the policy
+//!   administration point that activates and retires them.
+//! - [`delegation`] — explicit, bounded, non-widening, revocable grants.
+//! - [`decision`] — the typed request, the typed decision, the closed deny vocabulary, and
+//!   the audit trace.
+//! - [`cache`] — decisions cached against three freshness axes, never served stale.
+//! - [`event_log`] — a deterministic, append-only record of every activation, retirement,
+//!   grant, revocation, and decision.
+//! - [`pdp`] — the decision point that composes all of the above.
+//!
+//! # What this wave deliberately does NOT do
+//!
+//! These are absences, not oversights. Each one is something the contract card requires of
+//! the finished module and this crate does not yet provide.
+//!
+//! - **There is no policy enforcement point, and no live enforcement integration.** Nothing
+//!   in `ratahq-api`, `ratahq-cli`, or the store calls this crate. The card's central
+//!   guarantee — that every protected operation is *mediated*, with no bypass through an
+//!   alternate API, worker, export, or direct storage path — is therefore unevidenced. This
+//!   crate can only prove that a decision it is *asked for* fails closed.
+//! - **Obligations are named, not discharged.** A permit carries obligation identifiers; the
+//!   enforcement point that would honour them does not exist yet.
+//! - **`challenge` and `unavailable` are folded into deny.** The card names four results;
+//!   this wave returns two. See [`decision`] for why that is fail-closed but lossy.
+//! - **No multi-tenant traffic.** Tenancy is checked (an application belongs to exactly one
+//!   tenant, and a mismatch denies), but nothing here has run against real concurrent
+//!   multi-tenant load, so cross-tenant isolation is a structural claim, not a measured one.
+//! - **No propagation bound is measured.** Revocation is immediate *within this process*
+//!   because the ledger and the cache are the same object. The card requires a measured
+//!   propagation bound across distributed enforcement points, caches, queues, and workers.
+//!   There are no distributed enforcement points here to measure.
+//! - **The event log is in memory.** It is deterministic and append-only, and it is the
+//!   material a journaling seam will carry, but it is not persisted, signed, replicated, or
+//!   tamper-evident, and nothing blocks an effect when logging fails.
+//! - **Administrative access to the policy administration point is unauthorized.** Who may
+//!   activate or retire a policy, or grant a delegation, is not itself decided by this crate.
+//! - **No control-metadata bootstrap, no root/genesis seam, no break-glass path.** The card's
+//!   preliminary `control-permit` contract and its root transition/genesis seam are separate
+//!   contracts and are entirely absent here.
+//! - **Policy composition is a conjunction over one application's rule set.** The card's full
+//!   precedence lattice — constitutional, platform, tenant, community, subject grant,
+//!   recipient assurance, incident controls — is represented only by prohibitions outranking
+//!   permissions within a single set.
+//!
+//! # Determinism
+//!
+//! Every collection is a `BTreeMap`/`BTreeSet`, rule evaluation walks rules in identifier
+//! order, delegation chains resolve in identifier order, and every digest is taken over
+//! canonical JSON. Two identical inputs produce byte-identical decisions, traces, and events.
+
+pub mod cache;
+pub mod decision;
+pub mod delegation;
+pub mod digest;
+pub mod domain;
+pub mod error;
+pub mod event_log;
+pub mod pdp;
+pub mod policy;
+pub mod registry;
+
+pub use cache::{CacheEntry, CacheMiss, CacheStatistics, DecisionCache};
+pub use decision::{Decision, DecisionRequest, DecisionTrace, DenyReason};
+pub use delegation::{DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH};
+pub use digest::{digest_of, digest_of_value};
+pub use domain::{
+    ActionId, ActorId, ApplicationId, ContextEpoch, DelegationId, IdentityCertainty,
+    MAX_IDENTIFIER_BYTES, ObligationId, PolicySetId, PolicyVersion, PurposeId, ResourceClass,
+    ResourceInstance, RevocationEpoch, RuleId, TenantId,
+};
+pub use error::AuthzError;
+pub use event_log::{AuthzEvent, AuthzEventLog, AuthzEventRecord, DecisionOutcome};
+pub use pdp::PolicyDecisionPoint;
+pub use policy::{
+    ActivatedPolicySet, ApplicationPolicyHistory, PolicyRegistry, PolicyRule, PolicySet,
+    ResourceScope, RuleEffect,
+};
+pub use registry::{ActorRecord, ContextRegistry};

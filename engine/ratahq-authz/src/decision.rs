@@ -1,0 +1,227 @@
+//! The typed decision request, the typed decision, and the audit trace that explains it.
+//!
+//! ## Deny reasons are a closed vocabulary
+//!
+//! [`DenyReason`] is a fixed enum. No caller-supplied string ever becomes a deny reason, so a
+//! denial cannot be made to echo attacker-controlled text back to an operator console, a log
+//! pipeline, or an explanation artifact.
+//!
+//! ## What this crate's decision is, and is not
+//!
+//! The contract card names four results: `permit`, `deny`, `challenge`, and `unavailable`.
+//! Wave 1 implements two. `challenge` (the caller must re-authenticate or confirm) and
+//! `unavailable` (facts or policy could not be established within their bound) are folded
+//! into [`Decision::Deny`] with the reason classes [`DenyReason::ChallengeRequired`] and
+//! [`DenyReason::EvaluationFailure`]. That is strictly fail-closed — nothing that should have
+//! been a challenge becomes a permit — but it is *less* useful than the card asks for,
+//! because a caller cannot tell "step up and try again" apart from "stop". Splitting the two
+//! out is a later wave, and is recorded as a limitation.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{
+    ActionId, ActorId, ApplicationId, ContextEpoch, DelegationId, IdentityCertainty, ObligationId,
+    PolicySetId, PolicyVersion, PurposeId, ResourceClass, ResourceInstance, RevocationEpoch,
+    RuleId, TenantId,
+};
+
+/// One complete request for one protected action.
+///
+/// Every field is required. There is no `Option` on any dimension of the question itself:
+/// an omitted actor, resource, action, or purpose is not a wildcard, so it is not
+/// representable. The single optional field, [`Self::expected_policy_version`], is not part
+/// of the question — it is the caller pinning the answer to a version it has already seen,
+/// and a pin that no longer matches the active version denies.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionRequest {
+    pub actor: ActorId,
+    /// The identity certainty the *caller* believes the actor has. The registry is
+    /// authoritative; a disagreement denies rather than being reconciled, because a caller
+    /// that is wrong about who it is talking to is not a caller whose request can be trusted.
+    pub actor_certainty: IdentityCertainty,
+    pub tenant: TenantId,
+    pub application: ApplicationId,
+    pub resource_class: ResourceClass,
+    pub resource_instance: ResourceInstance,
+    pub action: ActionId,
+    /// The governed purpose. Purpose-bound authorization is load-bearing: a permit for one
+    /// purpose never carries to another.
+    pub purpose: PurposeId,
+    /// The context epoch the caller believes is current.
+    pub context_epoch: ContextEpoch,
+    /// Optional version pin. `Some(v)` requires `v` to be the currently active version.
+    pub expected_policy_version: Option<PolicyVersion>,
+}
+
+/// The fixed deny vocabulary. Stable across versions; each variant serializes to its
+/// kebab-case class, which is what an audit record and an explanation artifact carry.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DenyReason {
+    /// The registry has no such actor.
+    UnknownActor,
+    /// The actor exists, but its identity is `provisional`, `suspected-duplicate`,
+    /// `contested`, `superseded`, `refused`, or `retired`. An open question about who someone
+    /// is does not become a permit.
+    ActorIdentityUncertain,
+    /// The request asserted an identity certainty the registry does not hold.
+    ActorCertaintyDisagreement,
+    /// The registry has no such application.
+    UnknownApplication,
+    /// The named tenant does not own the named application.
+    TenantApplicationMismatch,
+    /// The registry has no such resource class.
+    UnknownResourceClass,
+    /// The class exists, but not this instance in it.
+    UnknownResourceInstance,
+    /// The registry has no such governed action.
+    UnknownAction,
+    /// The registry has no such governed purpose. Free text is not a purpose.
+    UnknownPurpose,
+    /// The request named a context epoch other than the current one, so it is deciding
+    /// against session, root, or lifecycle facts that have since moved.
+    StaleContextEpoch,
+    /// The application has no active policy version. Silence is not a permit.
+    PolicyAbsent,
+    /// The request pinned a version this application never activated.
+    PolicyVersionUnknown,
+    /// The request pinned a version that has been retired.
+    PolicyVersionRetired,
+    /// A prohibition rule matched. Prohibitions outrank permissions.
+    ExplicitProhibition,
+    /// A rule matched every other dimension but was written for a different purpose.
+    PurposeMismatch,
+    /// No rule and no delegation chain reaches this request. This is the deny-by-default
+    /// floor: it is what happens when nothing has been said about a question.
+    NoApplicableRule,
+    /// The delegation that would have carried this request has been revoked.
+    DelegationRevoked,
+    /// The delegation chain is longer than the declared limit.
+    DelegationDepthExceeded,
+    /// The chain terminates in a delegator that does not currently hold the permission —
+    /// typically because the policy version that granted it was retired or replaced.
+    DelegationDelegatorLacksPermission,
+    /// Additional authentication or confirmation is required. Wave 1 never produces this; it
+    /// is reserved so that adding the card's `challenge` result later does not renumber the
+    /// vocabulary an audit record already carries.
+    ChallengeRequired,
+    /// Evaluation itself could not be completed: a policy set failed its integrity check, a
+    /// request could not be canonically encoded, or a bound was hit. It denies.
+    EvaluationFailure,
+}
+
+impl DenyReason {
+    /// The stable reason class string, identical to the serde representation.
+    pub fn class(self) -> &'static str {
+        match self {
+            DenyReason::UnknownActor => "unknown-actor",
+            DenyReason::ActorIdentityUncertain => "actor-identity-uncertain",
+            DenyReason::ActorCertaintyDisagreement => "actor-certainty-disagreement",
+            DenyReason::UnknownApplication => "unknown-application",
+            DenyReason::TenantApplicationMismatch => "tenant-application-mismatch",
+            DenyReason::UnknownResourceClass => "unknown-resource-class",
+            DenyReason::UnknownResourceInstance => "unknown-resource-instance",
+            DenyReason::UnknownAction => "unknown-action",
+            DenyReason::UnknownPurpose => "unknown-purpose",
+            DenyReason::StaleContextEpoch => "stale-context-epoch",
+            DenyReason::PolicyAbsent => "policy-absent",
+            DenyReason::PolicyVersionUnknown => "policy-version-unknown",
+            DenyReason::PolicyVersionRetired => "policy-version-retired",
+            DenyReason::ExplicitProhibition => "explicit-prohibition",
+            DenyReason::PurposeMismatch => "purpose-mismatch",
+            DenyReason::NoApplicableRule => "no-applicable-rule",
+            DenyReason::DelegationRevoked => "delegation-revoked",
+            DenyReason::DelegationDepthExceeded => "delegation-depth-exceeded",
+            DenyReason::DelegationDelegatorLacksPermission => {
+                "delegation-delegator-lacks-permission"
+            }
+            DenyReason::ChallengeRequired => "challenge-required",
+            DenyReason::EvaluationFailure => "evaluation-failure",
+        }
+    }
+}
+
+/// The audit trace of one decision. Every decision carries one, permits and denies alike.
+///
+/// ## Disclosure bound
+///
+/// The trace names the policy set, the exact version, the matched rule, the delegation chain,
+/// the deny reason, and the two freshness positions the decision was taken at. It carries the
+/// request only as a digest — never the actor, resource, or purpose in the clear. So the
+/// trace discloses exactly two families of fact: the decision's own outcome, and the *names*
+/// of the policy artifacts that produced it. A holder of a trace who did not make the request
+/// cannot recover who asked about what.
+///
+/// Rule and delegation identifiers are not protected state: they are operator-authored names
+/// for operator-authored artifacts, and an operator who can read an audit record is by
+/// construction someone who may know which of their own rules fired.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionTrace {
+    /// `sha256:<hex>` over the canonical bytes of the [`DecisionRequest`].
+    pub request_digest: String,
+    /// The policy set consulted, if evaluation got as far as one.
+    pub policy_set: Option<PolicySetId>,
+    /// The exact version the decision was taken under, if any. A decision that never reached
+    /// a policy version (unknown actor, absent policy) has `None` here, and is never cached.
+    pub policy_version: Option<PolicyVersion>,
+    /// The rule that decided this, permit or prohibition.
+    pub matched_rule: Option<RuleId>,
+    /// The complete delegation chain, delegate-first, that carried the permission. Empty when
+    /// the permission was held directly.
+    pub delegation_chain: Vec<DelegationId>,
+    /// The revocation position of the delegation ledger at decision time.
+    pub revocation_epoch: RevocationEpoch,
+    /// The context epoch at decision time.
+    pub context_epoch: ContextEpoch,
+    /// The deny reason, or `None` for a permit. Duplicated from [`Decision::Deny`] so the
+    /// trace alone is a complete audit record.
+    pub deny_reason: Option<DenyReason>,
+}
+
+/// The typed decision. There is no third arm, and no arm carries free text.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields, tag = "decision", rename_all = "kebab-case")]
+pub enum Decision {
+    Permit {
+        /// The exact version this permit was decided under. A permit that cannot name its
+        /// version is not representable.
+        policy_version: PolicyVersion,
+        /// Obligations the enforcement point must discharge. For a delegated permit this is
+        /// the union of the root rule's obligations and every obligation added along the
+        /// chain: obligations accumulate, because each link may add duties and none may drop
+        /// one.
+        obligations: BTreeSet<ObligationId>,
+        trace: DecisionTrace,
+    },
+    Deny {
+        reason: DenyReason,
+        trace: DecisionTrace,
+    },
+}
+
+impl Decision {
+    pub fn is_permit(&self) -> bool {
+        matches!(self, Decision::Permit { .. })
+    }
+
+    pub fn deny_reason(&self) -> Option<DenyReason> {
+        match self {
+            Decision::Permit { .. } => None,
+            Decision::Deny { reason, .. } => Some(*reason),
+        }
+    }
+
+    pub fn trace(&self) -> &DecisionTrace {
+        match self {
+            Decision::Permit { trace, .. } | Decision::Deny { trace, .. } => trace,
+        }
+    }
+
+    pub fn policy_version(&self) -> Option<PolicyVersion> {
+        self.trace().policy_version
+    }
+}

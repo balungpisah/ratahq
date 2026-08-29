@@ -1,0 +1,309 @@
+//! Versioned, immutable policy sets and the policy administration point.
+//!
+//! A policy set is scoped to exactly one application and to exactly one version. Activation
+//! is explicit and forward-only; content is frozen at activation and content-addressed, so a
+//! set that is read back from a store and no longer matches its own digest is refused rather
+//! than evaluated. Retirement leaves an application with no active policy, and no active
+//! policy denies everything — silence is never a permit.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    digest::digest_of_value,
+    domain::{
+        ActionId, ActorId, ApplicationId, ObligationId, PolicySetId, PolicyVersion, PurposeId,
+        ResourceClass, ResourceInstance, RuleId,
+    },
+    error::AuthzError,
+};
+
+/// What a rule does when it matches.
+///
+/// Prohibitions are evaluated before permissions and cannot be overridden, so a lower
+/// authority can narrow a higher one but never widen it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleEffect {
+    Permit,
+    Prohibit,
+}
+
+/// Which instances of a resource class a rule reaches.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields, tag = "scope", rename_all = "kebab-case")]
+pub enum ResourceScope {
+    /// Every instance of the rule's resource class, present and future.
+    AnyInstance,
+    /// Exactly one named instance.
+    Instance { instance: ResourceInstance },
+}
+
+impl ResourceScope {
+    /// Does this scope cover `instance`?
+    pub fn covers_instance(&self, instance: &ResourceInstance) -> bool {
+        match self {
+            ResourceScope::AnyInstance => true,
+            ResourceScope::Instance { instance: named } => named == instance,
+        }
+    }
+
+    /// Is `self` no broader than `other`? Used to prove a delegation narrows its parent.
+    pub fn is_within(&self, other: &ResourceScope) -> bool {
+        match (self, other) {
+            (_, ResourceScope::AnyInstance) => true,
+            (ResourceScope::AnyInstance, ResourceScope::Instance { .. }) => false,
+            (
+                ResourceScope::Instance { instance: mine },
+                ResourceScope::Instance { instance: theirs },
+            ) => mine == theirs,
+        }
+    }
+}
+
+/// One rule. Every dimension is required: an omitted dimension is not a wildcard, so there is
+/// no way to write a rule that matches "any purpose" or "any action" by leaving a field out.
+/// The only breadth a rule can express is [`ResourceScope::AnyInstance`], and that breadth is
+/// written down explicitly.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRule {
+    pub rule: RuleId,
+    pub effect: RuleEffect,
+    pub actor: ActorId,
+    pub application: ApplicationId,
+    pub resource_class: ResourceClass,
+    pub resource_scope: ResourceScope,
+    pub action: ActionId,
+    pub purpose: PurposeId,
+    /// Obligations the enforcement point must discharge. Empty is allowed and means the
+    /// permit carries none — not that obligations were unknown.
+    pub obligations: BTreeSet<ObligationId>,
+}
+
+/// A drafted policy set, before activation. Construction validates internal consistency; a
+/// set that cannot be evaluated honestly never becomes activatable.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySet {
+    pub policy_set: PolicySetId,
+    pub application: ApplicationId,
+    pub version: PolicyVersion,
+    pub rules: BTreeMap<RuleId, PolicyRule>,
+}
+
+impl PolicySet {
+    /// Build a set from its rules, refusing an empty set, a rule filed under the wrong key,
+    /// or a rule scoped to another application.
+    pub fn new(
+        policy_set: PolicySetId,
+        application: ApplicationId,
+        version: PolicyVersion,
+        rules: impl IntoIterator<Item = PolicyRule>,
+    ) -> Result<Self, AuthzError> {
+        let mut indexed = BTreeMap::new();
+        for rule in rules {
+            if rule.application != application {
+                return Err(AuthzError::PolicyRuleApplicationMismatch {
+                    rule: rule.rule.to_string(),
+                    expected: application.to_string(),
+                    found: rule.application.to_string(),
+                });
+            }
+            indexed.insert(rule.rule.clone(), rule);
+        }
+        let set = Self {
+            policy_set,
+            application,
+            version,
+            rules: indexed,
+        };
+        set.validate()?;
+        Ok(set)
+    }
+
+    fn validate(&self) -> Result<(), AuthzError> {
+        if self.rules.is_empty() {
+            return Err(AuthzError::EmptyPolicySet {
+                policy_set: self.policy_set.to_string(),
+                application: self.application.to_string(),
+            });
+        }
+        for (key, rule) in &self.rules {
+            if key != &rule.rule {
+                return Err(AuthzError::PolicyRuleKeyMismatch {
+                    key: key.to_string(),
+                    rule: rule.rule.to_string(),
+                });
+            }
+            if rule.application != self.application {
+                return Err(AuthzError::PolicyRuleApplicationMismatch {
+                    rule: rule.rule.to_string(),
+                    expected: self.application.to_string(),
+                    found: rule.application.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An activated, immutable policy set together with the digest of its own content.
+///
+/// The digest exists because this type is `Deserialize`: a set read back from a store, a
+/// queue, or a replica can arrive corrupted or tampered with. [`Self::verify_integrity`] is
+/// re-checked on *every* evaluation, not only at activation, and a mismatch produces a deny —
+/// never a panic, and never a fallback to some other version.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivatedPolicySet {
+    pub set: PolicySet,
+    /// `sha256:<hex>` over the canonical JSON bytes of [`Self::set`].
+    pub content_digest: String,
+}
+
+impl ActivatedPolicySet {
+    /// Freeze a validated set and content-address it.
+    pub fn activate(set: PolicySet) -> Result<Self, AuthzError> {
+        set.validate()?;
+        let content_digest = digest_of_value(&set)?;
+        Ok(Self {
+            set,
+            content_digest,
+        })
+    }
+
+    /// Recompute the digest and compare, then re-run structural validation. Any failure is
+    /// an integrity failure; the set is unusable.
+    pub fn verify_integrity(&self) -> Result<(), AuthzError> {
+        let recomputed = digest_of_value(&self.set)?;
+        if recomputed != self.content_digest {
+            return Err(AuthzError::PolicyIntegrityMismatch {
+                declared: self.content_digest.clone(),
+                recomputed,
+            });
+        }
+        self.set.validate()
+    }
+
+    pub fn version(&self) -> PolicyVersion {
+        self.set.version
+    }
+
+    pub fn policy_set(&self) -> &PolicySetId {
+        &self.set.policy_set
+    }
+}
+
+/// One application's policy history: every version ever activated, which one is active now,
+/// and which have been retired.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationPolicyHistory {
+    pub versions: BTreeMap<PolicyVersion, ActivatedPolicySet>,
+    pub active: Option<PolicyVersion>,
+    pub retired: BTreeSet<PolicyVersion>,
+}
+
+/// The policy administration point.
+///
+/// It holds activated versions per application. It performs no authorization of its own
+/// callers: who may activate or retire a policy is an administrative-access question that
+/// this wave does not answer (see the crate documentation's limitations).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRegistry {
+    applications: BTreeMap<ApplicationId, ApplicationPolicyHistory>,
+}
+
+impl PolicyRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Activate a set. The version must exceed every version already activated for that
+    /// application, which makes activation forward-only and makes a retired version
+    /// permanently retired: it can never become active again.
+    ///
+    /// The previously active version, if any, becomes retired in the same operation.
+    pub fn activate(&mut self, set: PolicySet) -> Result<PolicyVersion, AuthzError> {
+        let application = set.application.clone();
+        let version = set.version;
+        let history = self.applications.entry(application.clone()).or_default();
+        if history.versions.contains_key(&version) {
+            return Err(AuthzError::PolicyVersionAlreadyActivated {
+                application: application.to_string(),
+                version: version.value(),
+            });
+        }
+        if let Some(highest) = history.versions.keys().next_back().copied()
+            && version <= highest
+        {
+            return Err(AuthzError::PolicyVersionNotIncreasing {
+                application: application.to_string(),
+                proposed: version.value(),
+                highest: highest.value(),
+            });
+        }
+        let activated = ActivatedPolicySet::activate(set)?;
+        if let Some(previous) = history.active.replace(version) {
+            history.retired.insert(previous);
+        }
+        history.versions.insert(version, activated);
+        Ok(version)
+    }
+
+    /// Retire the application's active version. The application is then left with no active
+    /// policy, and every decision for it denies with `policy-absent` until a strictly higher
+    /// version is activated.
+    pub fn retire(
+        &mut self,
+        application: &ApplicationId,
+        version: PolicyVersion,
+    ) -> Result<(), AuthzError> {
+        let history = self.applications.get_mut(application).ok_or_else(|| {
+            AuthzError::UnknownApplication {
+                application: application.to_string(),
+            }
+        })?;
+        if history.active != Some(version) {
+            return Err(AuthzError::RetireVersionNotActive {
+                application: application.to_string(),
+                version: version.value(),
+            });
+        }
+        history.active = None;
+        history.retired.insert(version);
+        Ok(())
+    }
+
+    /// The application's currently active set, if it has one.
+    pub fn active(&self, application: &ApplicationId) -> Option<&ActivatedPolicySet> {
+        let history = self.applications.get(application)?;
+        let version = history.active?;
+        history.versions.get(&version)
+    }
+
+    pub fn active_version(&self, application: &ApplicationId) -> Option<PolicyVersion> {
+        self.applications.get(application)?.active
+    }
+
+    /// Has this application ever activated this version? Used to tell "retired" apart from
+    /// "never existed", which are different deny reasons.
+    pub fn is_known_version(&self, application: &ApplicationId, version: PolicyVersion) -> bool {
+        self.applications
+            .get(application)
+            .is_some_and(|history| history.versions.contains_key(&version))
+    }
+
+    pub fn history(&self, application: &ApplicationId) -> Option<&ApplicationPolicyHistory> {
+        self.applications.get(application)
+    }
+
+    /// The digest of the application's active set, for the event log.
+    pub fn active_digest(&self, application: &ApplicationId) -> Option<&str> {
+        self.active(application)
+            .map(|set| set.content_digest.as_str())
+    }
+}
