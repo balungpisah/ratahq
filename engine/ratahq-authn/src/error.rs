@@ -56,6 +56,12 @@ pub const REASON_PROFILE_USER_VERIFICATION_MISSING: &str =
 pub const REASON_SESSION_BINDING_MISMATCH: &str = "session-binding-mismatch";
 /// The session's absolute expiry would overflow, so no bounded lifetime exists.
 pub const REASON_SESSION_LIFETIME_OVERFLOW: &str = "session-lifetime-overflow";
+/// The issuing authority's assurance catalog is not the one the fact was validated under.
+/// A fact validated under one catalog is never issued under another, whatever profile names
+/// they happen to share, so factor-class/namespace/user-verification agreement cannot be
+/// laundered across catalogs.
+pub const REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH: &str =
+    "session-catalog-fingerprint-mismatch";
 /// A session identifier was presented twice for issue. A reused identifier would let one
 /// record be silently replaced by another.
 pub const REASON_SESSION_IDENTIFIER_REUSE: &str = "session-identifier-reuse";
@@ -74,6 +80,13 @@ pub const REASON_RECOVERY_STATE_TRANSITION: &str = "recovery-illegal-state-trans
 pub const REASON_RECOVERY_QUARANTINE_ACTIVE: &str = "recovery-quarantine-active";
 /// A terminal recovery attempt cannot be reopened, resumed, or reused.
 pub const REASON_RECOVERY_ATTEMPT_TERMINAL: &str = "recovery-attempt-terminal";
+/// A recovery policy declared zero required independent factors. A recovery that challenges
+/// nothing would establish control from nothing, so the vacuous policy is refused at
+/// construction rather than at every attempt.
+pub const REASON_RECOVERY_POLICY_ZERO_FACTORS: &str = "recovery-policy-zero-required-factors";
+/// The quarantine delay could not be added to the current instant without overflowing, so
+/// no bounded release time exists. Recovery fails closed rather than collapsing the delay.
+pub const REASON_RECOVERY_QUARANTINE_OVERFLOW: &str = "recovery-quarantine-delay-overflow";
 
 /// Every way this crate refuses.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]

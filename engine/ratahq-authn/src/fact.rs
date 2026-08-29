@@ -123,6 +123,11 @@ pub struct AuthenticationFact {
     authenticated_at: UnixSeconds,
     control_facts: BTreeSet<AccountControlFact>,
     origin: FactOrigin,
+    /// Fingerprint of the exact assurance catalog this fact was validated under. Session
+    /// issuance refuses when the issuing authority's catalog fingerprint differs, so the
+    /// factor-class/namespace/user-verification agreement checked at construction cannot be
+    /// laundered into a different catalog that merely reuses the profile name.
+    catalog_fingerprint: String,
 }
 
 impl AuthenticationFact {
@@ -216,11 +221,18 @@ impl AuthenticationFact {
                 route_fingerprint: verified.route_fingerprint().to_owned(),
                 assertion_digest: assertion.assertion_digest(),
             },
+            catalog_fingerprint: catalog.fingerprint(),
         })
     }
 
     /// The recovery state machine's constructor. Crate-private, so a caller cannot forge a
     /// recovery-origin fact without going through the recovery transitions.
+    ///
+    /// `user_verification_established` is derived by the recovery state machine from the
+    /// factors it actually challenged; recovery never manufactures a
+    /// [`AccountControlFact::UserVerificationObserved`] the presented factors did not
+    /// establish. `catalog_fingerprint` binds the fact to the catalog whose recovery ceiling
+    /// bounded it, exactly as a provider-origin fact is bound to its validating catalog.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_bounded_recovery(
         binding: &SubjectBinding,
@@ -230,13 +242,16 @@ impl AuthenticationFact {
         ceremony: CeremonyId,
         recovery_attempt: RecoveryAttemptId,
         established_at: UnixSeconds,
+        user_verification_established: bool,
+        catalog_fingerprint: String,
     ) -> Self {
-        let control_facts = BTreeSet::from([
-            AccountControlFact::BoundedRecoveryControlEstablished {
+        let mut control_facts =
+            BTreeSet::from([AccountControlFact::BoundedRecoveryControlEstablished {
                 recovery_attempt: recovery_attempt.clone(),
-            },
-            AccountControlFact::UserVerificationObserved,
-        ]);
+            }]);
+        if user_verification_established {
+            control_facts.insert(AccountControlFact::UserVerificationObserved);
+        }
         Self {
             subject_binding: binding.handle().clone(),
             application: binding.application().clone(),
@@ -248,6 +263,7 @@ impl AuthenticationFact {
             authenticated_at: established_at,
             control_facts,
             origin: FactOrigin::BoundedRecovery { recovery_attempt },
+            catalog_fingerprint,
         }
     }
 
@@ -292,6 +308,11 @@ impl AuthenticationFact {
         &self.origin
     }
 
+    /// Fingerprint of the assurance catalog this fact was validated under.
+    pub fn catalog_fingerprint(&self) -> &str {
+        &self.catalog_fingerprint
+    }
+
     /// Whether this fact was established by recovery rather than by an ordinary ceremony.
     pub fn is_recovery_established(&self) -> bool {
         matches!(self.origin, FactOrigin::BoundedRecovery { .. })
@@ -325,6 +346,7 @@ impl AuthenticationFact {
             authenticated_at,
             origin_kind.to_owned(),
             origin_detail,
+            self.catalog_fingerprint.clone(),
         ];
         for fact in &self.control_facts {
             let (tag, detail) = fact.identity_fields();
@@ -399,6 +421,7 @@ mod tests {
                 "application",
                 "assurance_profile",
                 "authenticated_at",
+                "catalog_fingerprint",
                 "ceremony",
                 "control_facts",
                 "factor_class",
@@ -408,7 +431,8 @@ mod tests {
                 "tenant",
             ],
             "the fact's field set is closed: no identity truth, uniqueness, authorization, \
-             role, score, or provider-attribute field may appear here"
+             role, score, or provider-attribute field may appear here; catalog_fingerprint \
+             binds the fact to its validating catalog and is not any of those"
         );
 
         // Every declared fact is a bounded observation about a credential or a ceremony.
@@ -557,6 +581,8 @@ mod tests {
             CeremonyId::new("ceremony.recovery-0001").unwrap(),
             RecoveryAttemptId::new("recovery.0001").unwrap(),
             UnixSeconds::new(2_000),
+            false,
+            catalog().fingerprint(),
         );
         assert!(recovery.is_recovery_established());
         assert_ne!(established.digest(), recovery.digest());
@@ -567,5 +593,48 @@ mod tests {
             )),
             "a recovered fact must be distinguishable from an ordinary one"
         );
+    }
+
+    #[test]
+    fn a_recovery_fact_asserts_user_verification_only_when_the_factors_established_it() {
+        // With no user-verifying factor presented, recovery does not manufacture a
+        // UserVerificationObserved control fact.
+        let without_uv = AuthenticationFact::from_bounded_recovery(
+            &binding(),
+            crate::provider::fixture::tenant(),
+            profile_id(PROFILE_RECOVERY),
+            crate::assurance::fixture::namespace(crate::assurance::fixture::NAMESPACE_RECOVERY),
+            CeremonyId::new("ceremony.recovery-0002").unwrap(),
+            RecoveryAttemptId::new("recovery.0002").unwrap(),
+            UnixSeconds::new(2_000),
+            false,
+            catalog().fingerprint(),
+        );
+        assert!(
+            !without_uv
+                .control_facts()
+                .contains(&AccountControlFact::UserVerificationObserved),
+            "recovery must never assert user verification the factors did not establish"
+        );
+
+        // When a user-verifying factor was established, the fact records it — and nothing
+        // else changes about its bounded, recovery-distinct shape.
+        let with_uv = AuthenticationFact::from_bounded_recovery(
+            &binding(),
+            crate::provider::fixture::tenant(),
+            profile_id(PROFILE_RECOVERY),
+            crate::assurance::fixture::namespace(crate::assurance::fixture::NAMESPACE_RECOVERY),
+            CeremonyId::new("ceremony.recovery-0002").unwrap(),
+            RecoveryAttemptId::new("recovery.0002").unwrap(),
+            UnixSeconds::new(2_000),
+            true,
+            catalog().fingerprint(),
+        );
+        assert!(
+            with_uv
+                .control_facts()
+                .contains(&AccountControlFact::UserVerificationObserved)
+        );
+        assert_ne!(without_uv.digest(), with_uv.digest());
     }
 }

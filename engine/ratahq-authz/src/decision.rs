@@ -183,6 +183,16 @@ pub struct DecisionTrace {
 }
 
 /// The typed decision. There is no third arm, and no arm carries free text.
+///
+/// ## A decision is a report, not a capability
+///
+/// `Decision` derives `Deserialize` and has public fields, so it round-trips through serde and
+/// can be rebuilt by anyone. That is deliberate: it is the **audit report** of what was
+/// decided. A `Decision::Permit` is therefore evidence, not authority — it must never be
+/// accepted by an enforcement point as proof that this decision point permitted anything,
+/// because nothing stops a caller from constructing or deserializing one. The unforgeable,
+/// content-bound capability an enforcement point requires is [`AuthoritativePermit`], produced
+/// only by [`crate::pdp::PolicyDecisionPoint::authorize`].
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields, tag = "decision", rename_all = "kebab-case")]
 pub enum Decision {
@@ -223,5 +233,94 @@ impl Decision {
 
     pub fn policy_version(&self) -> Option<PolicyVersion> {
         self.trace().policy_version
+    }
+}
+
+/// An authoritative permit: unforgeable proof that the policy decision point permitted one
+/// exact request, under one exact policy version, over one exact policy *content*.
+///
+/// This mirrors the gating of `ratahq-engine`'s admission `VerifiedControlReceipt`: there is
+/// **no public constructor and no `Deserialize`**, so an enforcement point cannot be handed a
+/// permit assembled from a struct literal or parsed from attacker-controlled JSON. The only
+/// way to obtain one is [`crate::pdp::PolicyDecisionPoint::authorize`]. It derives `Serialize`
+/// for audit and transport, which is one-directional and can never reconstruct one.
+///
+/// Beyond a bare [`Decision::Permit`] it carries the content digest of the exact active policy
+/// set it was decided under, so two deployments whose version-1 policies differ produce permits
+/// that differ. A permit is bound to policy content, never merely to a version number, so a
+/// version-1 permit minted against one policy set cannot be replayed against another.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AuthoritativePermit {
+    policy_version: PolicyVersion,
+    content_digest: String,
+    obligations: BTreeSet<ObligationId>,
+    trace: DecisionTrace,
+}
+
+impl AuthoritativePermit {
+    /// The sole constructor, `pub(crate)` so that only this crate's decision point can mint an
+    /// authoritative permit. Outside the crate there is no way to build one.
+    pub(crate) fn seal(
+        policy_version: PolicyVersion,
+        content_digest: String,
+        obligations: BTreeSet<ObligationId>,
+        trace: DecisionTrace,
+    ) -> Self {
+        Self {
+            policy_version,
+            content_digest,
+            obligations,
+            trace,
+        }
+    }
+
+    /// The exact version this permit was decided under.
+    pub fn policy_version(&self) -> PolicyVersion {
+        self.policy_version
+    }
+
+    /// The `sha256:<hex>` content digest of the active policy set this permit is bound to.
+    pub fn content_digest(&self) -> &str {
+        &self.content_digest
+    }
+
+    /// The obligations the enforcement point must discharge.
+    pub fn obligations(&self) -> &BTreeSet<ObligationId> {
+        &self.obligations
+    }
+
+    /// The audit trace of the underlying decision.
+    pub fn trace(&self) -> &DecisionTrace {
+        &self.trace
+    }
+}
+
+/// The outcome of [`crate::pdp::PolicyDecisionPoint::authorize`]: either an authoritative,
+/// content-bound permit, or the deny report explaining why no permit was issued.
+///
+/// The `Permit` arm carries an [`AuthoritativePermit`], which has no public constructor and no
+/// `Deserialize`, so an `Authorization::Permit` cannot be forged from outside this crate — the
+/// `Denied` arm, by contrast, carries an ordinary [`Decision`] report, which is freely
+/// constructible because a deny grants nothing. There is no `Deserialize` on this type either.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub enum Authorization {
+    /// The request is authorized. The permit is unforgeable and bound to policy content.
+    Permit(AuthoritativePermit),
+    /// The request is not authorized. The report explains why no permit was issued.
+    Denied(Decision),
+}
+
+impl Authorization {
+    /// The authoritative permit, if this outcome is a permit.
+    pub fn permit(&self) -> Option<&AuthoritativePermit> {
+        match self {
+            Authorization::Permit(permit) => Some(permit),
+            Authorization::Denied(_) => None,
+        }
+    }
+
+    /// Whether this outcome authorizes the request.
+    pub fn is_permit(&self) -> bool {
+        matches!(self, Authorization::Permit(_))
     }
 }

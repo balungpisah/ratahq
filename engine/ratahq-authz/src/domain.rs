@@ -164,10 +164,19 @@ macro_rules! canonical_counter {
                 self.0
             }
 
-            /// The next position. Saturating, so an exhausted counter freezes rather than
-            /// wrapping back onto a position that has already been decided against.
-            pub fn next(self) -> Self {
-                Self(self.0.saturating_add(1))
+            /// The next position, or `None` when the counter has no next position because it
+            /// would have to wrap onto a position already decided against. Advancing is
+            /// fail-closed: a caller that cannot advance must invalidate rather than serve,
+            /// never silently freeze onto a value it can no longer prove has moved.
+            pub fn checked_next(self) -> Option<Self> {
+                self.0.checked_add(1).map(Self)
+            }
+
+            /// True once the counter has reached its last representable position and can no
+            /// longer advance. A freshness axis at this position can never again record a
+            /// change, so any cache entry taken at it must be recomputed rather than served.
+            pub fn is_saturated(self) -> bool {
+                self.0 == u64::MAX
             }
         }
 

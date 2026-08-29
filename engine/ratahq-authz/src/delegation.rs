@@ -241,7 +241,15 @@ impl DelegationLedger {
         for id in &subtree {
             self.revoked.insert(id.clone());
         }
-        self.revocation_epoch = self.revocation_epoch.next();
+        // The revocation itself always takes effect: the subtree is marked revoked above, and
+        // a decision re-checks `is_revoked` regardless of the epoch. Advancing the epoch is how
+        // a cache learns of the revocation; when it is saturated and cannot advance, it stays
+        // at its last position, and the cache treats a saturated axis as never-fresh, so a
+        // permit cached before this revocation is recomputed rather than served.
+        self.revocation_epoch = self
+            .revocation_epoch
+            .checked_next()
+            .unwrap_or(self.revocation_epoch);
         Ok(subtree.into_iter().collect())
     }
 }

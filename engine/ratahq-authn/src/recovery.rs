@@ -51,7 +51,8 @@ use crate::{
     },
     error::{
         AuthnError, REASON_RECOVERY_ASSURANCE_UPGRADE, REASON_RECOVERY_ATTEMPT_TERMINAL,
-        REASON_RECOVERY_QUARANTINE_ACTIVE, REASON_RECOVERY_STATE_TRANSITION,
+        REASON_RECOVERY_POLICY_ZERO_FACTORS, REASON_RECOVERY_QUARANTINE_ACTIVE,
+        REASON_RECOVERY_QUARANTINE_OVERFLOW, REASON_RECOVERY_STATE_TRANSITION,
         REASON_SESSION_BINDING_MISMATCH,
     },
     fact::AuthenticationFact,
@@ -77,6 +78,20 @@ pub enum RecoveryFactor {
     TrustedContact,
     /// Delayed manual review by a reviewer who did not initiate the attempt.
     DelayedManualReview,
+}
+
+impl RecoveryFactor {
+    /// Whether presenting this factor establishes *user verification* in the authenticator
+    /// sense (not merely that some process occurred).
+    ///
+    /// Only a second, independently enrolled passkey performs a user-verifying ceremony.
+    /// A recovery code, an out-of-band organizational process, a trusted contact, and a
+    /// delayed manual review are all bounded control signals, but none of them is the
+    /// authenticator reporting user verification — so recovery does not let them manufacture
+    /// a [`AccountControlFact::UserVerificationObserved`](crate::fact::AccountControlFact).
+    fn establishes_user_verification(self) -> bool {
+        matches!(self, Self::AdditionalPasskey)
+    }
 }
 
 /// The explicit recovery states.
@@ -136,6 +151,10 @@ pub struct RecoveryAttempt {
     subject_binding: SubjectBindingHandle,
     /// The assurance the subject held before recovery. Restoration is bounded by it.
     pre_recovery_profile: AssuranceProfileId,
+    /// The independent factors actually challenged. Retained across the quarantine
+    /// transition so restoration derives the recovered fact's user-verification claim from
+    /// what was presented, never from a constant.
+    challenged_factors: BTreeSet<RecoveryFactor>,
     opened_at: UnixSeconds,
     state: RecoveryState,
 }
@@ -170,8 +189,18 @@ pub struct RecoveryCeremony {
 }
 
 impl RecoveryCeremony {
-    pub fn new(policy: RecoveryPolicy, catalog: AssuranceCatalog) -> Self {
-        Self { policy, catalog }
+    /// Build a recovery ceremony, refusing a vacuous policy at construction.
+    ///
+    /// A policy that requires zero independent factors would let a recovery challenge
+    /// nothing and still restore control, so it is refused here rather than at every attempt.
+    pub fn new(policy: RecoveryPolicy, catalog: AssuranceCatalog) -> Result<Self, AuthnError> {
+        if policy.required_independent_factors == 0 {
+            return Err(AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_POLICY_ZERO_FACTORS,
+                detail: "a recovery policy must require at least one independent factor".to_owned(),
+            });
+        }
+        Ok(Self { policy, catalog })
     }
 
     pub fn policy(&self) -> &RecoveryPolicy {
@@ -211,6 +240,7 @@ impl RecoveryCeremony {
             tenant,
             subject_binding: binding.handle().clone(),
             pre_recovery_profile,
+            challenged_factors: BTreeSet::new(),
             opened_at: now,
             state: RecoveryState::Opened,
         })
@@ -225,6 +255,10 @@ impl RecoveryCeremony {
         journal: &mut AuthnJournal,
     ) -> Result<(), AuthnError> {
         self.require_state(attempt, "opened", now, journal)?;
+        // The policy floor is at least one (refused at construction otherwise), so an empty
+        // factor set can never satisfy it. The set is a `BTreeSet` of distinct variants, so
+        // its cardinality is exactly the count of *independent* factors — there is no way to
+        // pad the count with a repeated factor.
         if factors.len() < self.policy.required_independent_factors {
             return Err(self.refuse_transition(
                 attempt,
@@ -238,6 +272,7 @@ impl RecoveryCeremony {
                 journal,
             ));
         }
+        attempt.challenged_factors = factors.clone();
         attempt.state = RecoveryState::FactorsChallenged { factors };
         Ok(())
     }
@@ -257,6 +292,22 @@ impl RecoveryCeremony {
         journal: &mut AuthnJournal,
     ) -> Result<SessionEpoch, AuthnError> {
         self.require_state(attempt, "factors-challenged", now, journal)?;
+        // Compute the release instant with checked arithmetic *before* any side effect. On
+        // overflow recovery fails closed — it never collapses the delay to `now`, which
+        // would let a quarantine with a real delay be released immediately.
+        let Some(until) = now.checked_add_seconds(self.policy.quarantine_delay_seconds) else {
+            return Err(self.refuse_transition(
+                attempt,
+                REASON_RECOVERY_QUARANTINE_OVERFLOW,
+                format!(
+                    "quarantine delay {} added to {now} overflows; refusing rather than \
+                     collapsing the delay",
+                    self.policy.quarantine_delay_seconds
+                ),
+                now,
+                journal,
+            ));
+        };
         let epoch = authority.revoke_binding_family(
             &attempt.application,
             &attempt.subject_binding,
@@ -265,9 +316,6 @@ impl RecoveryCeremony {
             now,
             journal,
         );
-        let until = now
-            .checked_add_seconds(self.policy.quarantine_delay_seconds)
-            .unwrap_or(now);
         attempt.state = RecoveryState::Quarantined { until };
         journal.append(
             AuthnEventKind::RecoveryQuarantined,
@@ -343,6 +391,14 @@ impl RecoveryCeremony {
             ));
         }
 
+        // The recovered fact's user-verification claim is derived from the factors actually
+        // challenged, never manufactured: recovery asserts user verification only if a
+        // presented factor established it. The catalog fingerprint binds the fact to the
+        // catalog whose recovery ceiling bounded it, so it cannot be issued elsewhere.
+        let user_verification_established = attempt
+            .challenged_factors
+            .iter()
+            .any(|factor| factor.establishes_user_verification());
         let fact = AuthenticationFact::from_bounded_recovery(
             binding,
             attempt.tenant.clone(),
@@ -351,6 +407,8 @@ impl RecoveryCeremony {
             ceremony,
             attempt.attempt.clone(),
             now,
+            user_verification_established,
+            self.catalog.fingerprint(),
         );
         attempt.state = RecoveryState::ControlRestored {
             established_profile: requested_profile.clone(),
@@ -474,6 +532,7 @@ mod tests {
             },
             catalog(),
         )
+        .unwrap()
     }
 
     fn attempt_id(value: &str) -> RecoveryAttemptId {
@@ -845,6 +904,157 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_recovery_policy_that_requires_zero_factors_is_refused_at_construction() {
+        // Regression (finding 1): a zero-factor policy would let recovery challenge nothing
+        // and still restore control. It is refused at construction, so the vacuous ceremony
+        // is unrepresentable rather than refused per attempt.
+        let error = RecoveryCeremony::new(
+            RecoveryPolicy {
+                quarantine_delay_seconds: 0,
+                required_independent_factors: 0,
+                recovery_namespace: namespace(NAMESPACE_RECOVERY),
+            },
+            catalog(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_POLICY_ZERO_FACTORS,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_recovery_never_manufactures_user_verification_the_factors_did_not_establish() {
+        // Regression (finding 1): with only non-user-verifying factors, the restored fact
+        // must not carry UserVerificationObserved, and the recovered session must still be
+        // issuable and bounded.
+        let mut world = world(0, 2);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        world
+            .ceremony
+            .challenge_factors(
+                &mut attempt,
+                BTreeSet::from([
+                    RecoveryFactor::PreEnrolledRecoveryCode,
+                    RecoveryFactor::DelayedManualReview,
+                ]),
+                OPEN_AT,
+                &mut world.journal,
+            )
+            .unwrap();
+        world
+            .ceremony
+            .quarantine(
+                &mut attempt,
+                &world.authority,
+                &mut world.revocations,
+                OPEN_AT,
+                &mut world.journal,
+            )
+            .unwrap();
+        let restored = world
+            .ceremony
+            .restore_control(
+                &mut attempt,
+                &binding(),
+                profile_id(PROFILE_RECOVERY),
+                CeremonyId::new("ceremony.recovery-uv").unwrap(),
+                OPEN_AT,
+                &mut world.journal,
+            )
+            .unwrap();
+        assert!(
+            !restored
+                .control_facts()
+                .contains(&crate::fact::AccountControlFact::UserVerificationObserved),
+            "no presented factor established user verification, so recovery must not assert it"
+        );
+
+        // A recovery that DID present a user-verifying factor (a second passkey) records it.
+        let mut world = self::world(0, 1);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        world
+            .ceremony
+            .challenge_factors(
+                &mut attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                OPEN_AT,
+                &mut world.journal,
+            )
+            .unwrap();
+        world
+            .ceremony
+            .quarantine(
+                &mut attempt,
+                &world.authority,
+                &mut world.revocations,
+                OPEN_AT,
+                &mut world.journal,
+            )
+            .unwrap();
+        let restored = world
+            .ceremony
+            .restore_control(
+                &mut attempt,
+                &binding(),
+                profile_id(PROFILE_RECOVERY),
+                CeremonyId::new("ceremony.recovery-uv2").unwrap(),
+                OPEN_AT,
+                &mut world.journal,
+            )
+            .unwrap();
+        assert!(
+            restored
+                .control_facts()
+                .contains(&crate::fact::AccountControlFact::UserVerificationObserved),
+            "a second passkey establishes user verification, so recovery records it"
+        );
+    }
+
+    #[test]
+    fn a_quarantine_delay_overflow_fails_closed_rather_than_collapsing_the_delay() {
+        // Regression (finding 3): now = u64::MAX - 5 with a delay of 10 overflows. The old
+        // code collapsed `until` to `now`, defeating the delay; it must fail closed instead,
+        // and it must not advance the attempt out of factors-challenged.
+        let mut world = world(10, 1);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        world
+            .ceremony
+            .challenge_factors(
+                &mut attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                UnixSeconds::new(u64::MAX - 5),
+                &mut world.journal,
+            )
+            .unwrap();
+        let error = world
+            .ceremony
+            .quarantine(
+                &mut attempt,
+                &world.authority,
+                &mut world.revocations,
+                UnixSeconds::new(u64::MAX - 5),
+                &mut world.journal,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_QUARANTINE_OVERFLOW,
+                ..
+            }
+        ));
+        assert_eq!(
+            attempt.state().tag(),
+            "factors-challenged",
+            "a failed-closed quarantine leaves the attempt where it was"
+        );
     }
 
     #[test]

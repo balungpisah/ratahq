@@ -25,7 +25,9 @@ use std::collections::BTreeSet;
 
 use crate::{
     cache::{CacheStatistics, DecisionCache},
-    decision::{Decision, DecisionRequest, DecisionTrace, DenyReason},
+    decision::{
+        AuthoritativePermit, Authorization, Decision, DecisionRequest, DecisionTrace, DenyReason,
+    },
     delegation::{DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH},
     digest::digest_of_value,
     domain::{
@@ -189,19 +191,24 @@ impl PolicyDecisionPoint {
     ///
     /// Restored state is not trusted. Every activated policy set is re-verified against its
     /// own content digest on every evaluation, so a set that arrives corrupt denies rather
-    /// than being evaluated.
+    /// than being evaluated. The policy registry's *placement* — that each set is filed under
+    /// the version it declares and that the active and retired pointers name versions the
+    /// registry actually holds — is deserialized structure that no per-evaluation check covers,
+    /// so it is re-verified here and a mismatch refuses the whole restore rather than being
+    /// evaluated under a forged version pointer.
     pub fn restore(
         registry: ContextRegistry,
         policies: PolicyRegistry,
         delegations: DelegationLedger,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, AuthzError> {
+        policies.verify_placement()?;
+        Ok(Self {
             registry,
             policies,
             delegations,
             cache: DecisionCache::new(),
             log: AuthzEventLog::new(),
-        }
+        })
     }
 
     pub fn registry(&self) -> &ContextRegistry {
@@ -308,12 +315,23 @@ impl PolicyDecisionPoint {
             action: request.action.clone(),
             purpose: request.purpose.clone(),
         };
-        let holds = matches!(
-            self.resolve(set, &request.delegator, &target),
-            Resolution::DirectPermit { .. } | Resolution::Delegated { .. }
-        );
+        let resolution = self.resolve(set, &request.delegator, &target);
+        let holds_directly = matches!(resolution, Resolution::DirectPermit { .. });
+        let holds = holds_directly || matches!(resolution, Resolution::Delegated { .. });
         if !holds {
             return Err(AuthzError::DelegatorLacksPermission {
+                delegation: request.delegation.to_string(),
+                delegator: request.delegator.to_string(),
+            });
+        }
+        // A delegator that holds the permission only through a delegation (not directly) is
+        // passing on borrowed authority. If it re-delegated with no parent, the new grant would
+        // be recorded as a root and would escape subtree revocation of the grant it actually
+        // depends on. Such a re-delegation must name a parent so that revoking the delegator's
+        // own grant reaches it. `validate_grant` has already checked that the named parent's
+        // delegate is this delegator and that the child does not widen it.
+        if !holds_directly && request.parent.is_none() {
+            return Err(AuthzError::DelegatedAuthorityRequiresParent {
                 delegation: request.delegation.to_string(),
                 delegator: request.delegator.to_string(),
             });
@@ -342,6 +360,42 @@ impl PolicyDecisionPoint {
             revocation_epoch: self.delegations.revocation_epoch(),
         });
         Ok(subtree)
+    }
+
+    /// Decide one protected action and, on a permit, return an *authoritative* permit.
+    ///
+    /// [`Self::decide`] returns a [`Decision`], which is a serializable **report**: it
+    /// round-trips through serde and can be rebuilt by anyone, so a `Decision::Permit` is
+    /// evidence of what was decided, not authority to act. An enforcement point must instead
+    /// require an [`AuthoritativePermit`], which has no public constructor and no `Deserialize`
+    /// and can only be minted here, bound to the exact content digest of the active policy set.
+    ///
+    /// [`Authorization::Permit`] is that permit. [`Authorization::Denied`] carries the report for
+    /// anything that is not an authoritative permit: an ordinary deny, and — defensively — the
+    /// impossible case of a permit whose active policy digest could not be read, which is
+    /// refused rather than issued unbound.
+    pub fn authorize(&mut self, request: &DecisionRequest) -> Authorization {
+        let decision = self.decide(request);
+        let (policy_version, obligations, trace) = match &decision {
+            Decision::Permit {
+                policy_version,
+                obligations,
+                trace,
+            } => (*policy_version, obligations.clone(), trace.clone()),
+            Decision::Deny { .. } => return Authorization::Denied(decision),
+        };
+        match self.policies.active_digest(&request.application) {
+            Some(content_digest) => Authorization::Permit(AuthoritativePermit::seal(
+                policy_version,
+                content_digest.to_owned(),
+                obligations,
+                trace,
+            )),
+            // A permit implies an active set existed at evaluation and still does here, so this
+            // arm cannot be reached; if it somehow were, refusing is fail-closed, where issuing
+            // a permit not bound to any content would not be.
+            None => Authorization::Denied(decision),
+        }
     }
 
     /// Decide one protected action. Total: there is no error arm and no permit-on-failure.

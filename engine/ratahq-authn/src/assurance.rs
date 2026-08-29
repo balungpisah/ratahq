@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     domain::{AssuranceProfileId, FactorClass, ProviderNamespaceId},
@@ -195,6 +196,18 @@ impl AssuranceCatalog {
 
     pub fn recovery_assurance_ceiling(&self) -> &AssuranceProfileId {
         &self.wire.recovery_assurance_ceiling
+    }
+
+    /// Content fingerprint of this exact catalog configuration, `sha256:<hex>`. Deterministic
+    /// because the wire form is built from ordered `BTreeMap`/`BTreeSet` collections.
+    ///
+    /// A fact validated under this catalog records this fingerprint, and session issuance
+    /// refuses when the issuing authority's catalog fingerprint differs, so a fact's
+    /// factor-class/namespace/user-verification agreement can never be laundered into a
+    /// different catalog that merely reuses a profile name.
+    pub fn fingerprint(&self) -> String {
+        let bytes = serde_json::to_vec(&self.wire).unwrap_or_default();
+        format!("sha256:{:x}", Sha256::digest(bytes))
     }
 
     pub fn profile_names(&self) -> impl Iterator<Item = &AssuranceProfileId> {

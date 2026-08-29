@@ -65,7 +65,8 @@ use crate::{
         encode_hex,
     },
     error::{
-        AuthnError, REASON_SESSION_IDENTIFIER_REUSE, REASON_SESSION_ISSUE_EPOCH_STALE,
+        AuthnError, REASON_ASSURANCE_PROFILE_UNKNOWN, REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+        REASON_SESSION_IDENTIFIER_REUSE, REASON_SESSION_ISSUE_EPOCH_STALE,
         REASON_SESSION_LIFETIME_OVERFLOW, REASON_SESSION_MALFORMED_KEY,
     },
     fact::AuthenticationFact,
@@ -604,44 +605,112 @@ impl SessionAuthority {
         now: UnixSeconds,
         journal: &mut AuthnJournal,
     ) -> Result<IssuedSession, AuthnError> {
-        let refuse = |reason_class: &'static str, detail: String| AuthnError::SessionIssueRefused {
-            reason_class,
-            detail,
-        };
+        // Every refused issue transition appends exactly one journal entry before returning,
+        // so the "complete" journal claim holds across issue as it does across verify,
+        // revoke, and recovery. The fact names the application and subject binding even on a
+        // refusal, so a refused issue is attributed rather than anonymous.
+        let journal_refusal =
+            |journal: &mut AuthnJournal, reason_class: &str, detail: BTreeMap<String, String>| {
+                journal.append(
+                    AuthnEventKind::SessionIssueRefused,
+                    now,
+                    fact.application(),
+                    Some(fact.subject_binding()),
+                    reason_class,
+                    detail,
+                );
+            };
         if signer.key_id() != self.verification_key.key_id()
             || signer.verification_key_hex() != encode_hex(self.verification_key.key.as_bytes())
         {
+            let detail = format!(
+                "signer {} does not match the configured verification key {}",
+                signer.key_id(),
+                self.verification_key.key_id()
+            );
+            journal_refusal(
+                journal,
+                REASON_SESSION_MALFORMED_KEY,
+                BTreeMap::from([("detail".to_owned(), detail.clone())]),
+            );
             return Err(AuthnError::SessionAuthorityRefused {
                 reason_class: REASON_SESSION_MALFORMED_KEY,
-                detail: format!(
-                    "signer {} does not match the configured verification key {}",
-                    signer.key_id(),
-                    self.verification_key.key_id()
-                ),
+                detail,
             });
         }
-        let profile = self.catalog.resolve(fact.assurance_profile())?;
-        let absolute_expiry = now
-            .checked_add_seconds(profile.absolute_session_lifetime_seconds)
-            .ok_or_else(|| {
-                refuse(
-                    REASON_SESSION_LIFETIME_OVERFLOW,
+        // The fact must have been validated under this authority's own catalog. A fact
+        // validated under a different catalog — even one that declares a profile of the same
+        // name — is refused, so factor-class/namespace/user-verification agreement cannot be
+        // laundered across catalogs by resolving the profile name in a second catalog here.
+        if fact.catalog_fingerprint() != self.catalog.fingerprint() {
+            let detail = format!(
+                "fact was validated under catalog {} but this authority uses catalog {}",
+                fact.catalog_fingerprint(),
+                self.catalog.fingerprint()
+            );
+            journal_refusal(
+                journal,
+                REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+                BTreeMap::from([("detail".to_owned(), detail.clone())]),
+            );
+            return Err(AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+                detail,
+            });
+        }
+        let profile = match self.catalog.resolve(fact.assurance_profile()) {
+            Ok(profile) => profile,
+            Err(error) => {
+                journal_refusal(
+                    journal,
+                    REASON_ASSURANCE_PROFILE_UNKNOWN,
+                    BTreeMap::from([(
+                        "assurance_profile".to_owned(),
+                        fact.assurance_profile().to_string(),
+                    )]),
+                );
+                return Err(error);
+            }
+        };
+        let Some(absolute_expiry) =
+            now.checked_add_seconds(profile.absolute_session_lifetime_seconds)
+        else {
+            journal_refusal(
+                journal,
+                REASON_SESSION_LIFETIME_OVERFLOW,
+                BTreeMap::from([(
+                    "detail".to_owned(),
                     format!("absolute lifetime overflows at {now}"),
-                )
-            })?;
+                )]),
+            );
+            return Err(AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_LIFETIME_OVERFLOW,
+                detail: format!("absolute lifetime overflows at {now}"),
+            });
+        };
         let verifier = session_id.verifier();
         if store.records.contains_key(&verifier) {
-            return Err(refuse(
+            journal_refusal(
+                journal,
                 REASON_SESSION_IDENTIFIER_REUSE,
-                "a record already exists for this session identifier".to_owned(),
-            ));
+                BTreeMap::from([("session_id_verifier".to_owned(), verifier.to_string())]),
+            );
+            return Err(AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_IDENTIFIER_REUSE,
+                detail: "a record already exists for this session identifier".to_owned(),
+            });
         }
         let session_epoch = revocations.effective_epoch(fact.application(), fact.subject_binding());
         if revocations.revocation_cause(&verifier).is_some() {
-            return Err(refuse(
+            journal_refusal(
+                journal,
                 REASON_SESSION_ISSUE_EPOCH_STALE,
-                "this session identifier is already on the revocation list".to_owned(),
-            ));
+                BTreeMap::from([("session_id_verifier".to_owned(), verifier.to_string())]),
+            );
+            return Err(AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_ISSUE_EPOCH_STALE,
+                detail: "this session identifier is already on the revocation list".to_owned(),
+            });
         }
         let claim = SessionClaim {
             schema_version: SESSION_CLAIM_SCHEMA_VERSION.to_owned(),
@@ -1409,32 +1478,58 @@ mod tests {
         let issued = issue(&mut world, 0x83);
         let original = world.store.records.get(&issued.verifier).unwrap().clone();
 
-        let mut longer_life = original.claim.clone();
-        longer_life.absolute_expiry = UnixSeconds::new(9_999_999);
-        let mut stronger = original.claim.clone();
-        stronger.assurance_profile =
-            crate::assurance::fixture::profile_id(crate::assurance::fixture::PROFILE_RECOVERY);
-        let mut younger_epoch = original.claim.clone();
-        younger_epoch.session_epoch = SessionEpoch::new(9);
-        let mut other_subject = original.claim.clone();
-        other_subject.subject_binding = crate::domain::SubjectBinding::new(
+        // One mutated claim per signed field. The signing message covers all thirteen
+        // fields, so mutating any one must make the record refuse — either directly as an
+        // invalid signature, or earlier via the binding / schema / key-identity checks that
+        // guard the same fields.
+        let mut schema_version = original.claim.clone();
+        schema_version.schema_version = "ratahq-session-claim/2".to_owned();
+        let mut session_id_verifier = original.claim.clone();
+        session_id_verifier.session_id_verifier = session_id(0x00).verifier();
+        let mut subject_binding = original.claim.clone();
+        subject_binding.subject_binding = crate::domain::SubjectBinding::new(
             ratahq_engine::SubjectId::new("someone-else").unwrap(),
             original.claim.application.clone(),
         )
         .handle()
         .clone();
-        let mut other_fact = original.claim.clone();
-        other_fact.authentication_fact_digest = "sha256:00".to_owned() + &"0".repeat(62);
-        let mut longer_idle = original.claim.clone();
-        longer_idle.idle_lifetime_seconds = 999_999;
+        let mut application = original.claim.clone();
+        application.application = ApplicationId::new("app.elsewhere").unwrap();
+        let mut tenant = original.claim.clone();
+        tenant.tenant = TenantId::new("tenant.other").unwrap();
+        let mut assurance_profile = original.claim.clone();
+        assurance_profile.assurance_profile =
+            crate::assurance::fixture::profile_id(crate::assurance::fixture::PROFILE_RECOVERY);
+        let mut factor_class = original.claim.clone();
+        factor_class.factor_class = FactorClass::RecoveryCredential;
+        let mut authentication_fact_digest = original.claim.clone();
+        authentication_fact_digest.authentication_fact_digest =
+            "sha256:00".to_owned() + &"0".repeat(62);
+        let mut issued_at = original.claim.clone();
+        issued_at.issued_at = UnixSeconds::new(500);
+        let mut absolute_expiry = original.claim.clone();
+        absolute_expiry.absolute_expiry = UnixSeconds::new(9_999_999);
+        let mut idle_lifetime_seconds = original.claim.clone();
+        idle_lifetime_seconds.idle_lifetime_seconds = 999_999;
+        let mut session_epoch = original.claim.clone();
+        session_epoch.session_epoch = SessionEpoch::new(9);
+        let mut signing_key_id = original.claim.clone();
+        signing_key_id.signing_key_id = key_id("session-signing-key.v2");
 
-        for mutated in [
-            longer_life,
-            stronger,
-            younger_epoch,
-            other_subject,
-            other_fact,
-            longer_idle,
+        for (field, mutated) in [
+            ("schema_version", schema_version),
+            ("session_id_verifier", session_id_verifier),
+            ("subject_binding", subject_binding),
+            ("application", application),
+            ("tenant", tenant),
+            ("assurance_profile", assurance_profile),
+            ("factor_class", factor_class),
+            ("authentication_fact_digest", authentication_fact_digest),
+            ("issued_at", issued_at),
+            ("absolute_expiry", absolute_expiry),
+            ("idle_lifetime_seconds", idle_lifetime_seconds),
+            ("session_epoch", session_epoch),
+            ("signing_key_id", signing_key_id),
         ] {
             if let Some(stored) = world.store.records.get_mut(&issued.verifier) {
                 stored.claim = mutated.clone();
@@ -1455,8 +1550,10 @@ mod tests {
                     rejection,
                     SessionRejection::SignatureInvalid
                         | SessionRejection::IdentifierBindingMismatch
+                        | SessionRejection::SchemaVersionUnknown
+                        | SessionRejection::SigningKeyIdentityMismatch
                 ),
-                "mutating a signed field must refuse, got {rejection:?}"
+                "mutating the signed field {field} must refuse, got {rejection:?}"
             );
         }
     }
@@ -1546,6 +1643,16 @@ mod tests {
                 ..
             }
         ));
+        // Regression (finding 5): a refused issue appends exactly one attributed journal
+        // entry, exactly as a refused verify or recovery does.
+        let reuse_entry = world.journal.events().last().unwrap();
+        assert_eq!(reuse_entry.kind, AuthnEventKind::SessionIssueRefused);
+        assert_eq!(reuse_entry.outcome, REASON_SESSION_IDENTIFIER_REUSE);
+        assert_eq!(
+            reuse_entry.subject_binding.as_ref(),
+            Some(fact().subject_binding()),
+            "a refused issue is attributed to the fact's subject binding"
+        );
 
         let foreign = signer("someone-else", KEY_ID);
         assert!(matches!(
@@ -1563,6 +1670,95 @@ mod tests {
                 .unwrap_err(),
             AuthnError::SessionAuthorityRefused { .. }
         ));
+        let signer_entry = world.journal.events().last().unwrap();
+        assert_eq!(signer_entry.kind, AuthnEventKind::SessionIssueRefused);
+        assert_eq!(signer_entry.outcome, REASON_SESSION_MALFORMED_KEY);
+
+        // Every refused issue path journals: the two above, plus the one successful issue.
+        assert_eq!(
+            world.journal.kinds(),
+            vec![
+                AuthnEventKind::SessionIssued,
+                AuthnEventKind::SessionIssueRefused,
+                AuthnEventKind::SessionIssueRefused,
+            ]
+        );
+    }
+
+    #[test]
+    fn issue_refuses_a_fact_validated_under_a_different_catalog() {
+        // Regression (finding 2): a fact validated under one catalog cannot be issued under
+        // an authority whose catalog differs, even when both declare the same profile name.
+        // Without the fingerprint binding, the authority would re-resolve the profile in its
+        // own catalog and issue lifetimes/factor-class agreement it never validated.
+        let signer = signer("primary", KEY_ID);
+        let mut variant_wire: crate::assurance::AssuranceCatalogWire =
+            crate::assurance::fixture::catalog().into();
+        if let Some(profile) =
+            variant_wire
+                .profiles
+                .get_mut(&crate::assurance::fixture::profile_id(
+                    crate::assurance::fixture::PROFILE_PASSKEY,
+                ))
+        {
+            profile.absolute_session_lifetime_seconds += 100;
+        }
+        let variant = AssuranceCatalog::new(
+            variant_wire.profiles,
+            variant_wire.recovery_assurance_ceiling,
+        )
+        .unwrap();
+        let key = SessionVerificationKey::from_configured_hex(
+            &signer.verification_key_hex(),
+            key_id(KEY_ID),
+        )
+        .unwrap();
+        let authority = SessionAuthority::new(key, variant);
+        let mut store = SessionStore::new();
+        let revocations = RevocationState::new();
+        let mut journal = AuthnJournal::new();
+
+        // `fact()` is validated under the standard catalog; the authority above is not it.
+        let error = authority
+            .issue(
+                &signer,
+                &fact(),
+                session_id(0xf1),
+                &mut store,
+                &revocations,
+                ISSUE_AT,
+                &mut journal,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+                ..
+            }
+        ));
+        assert!(store.is_empty(), "nothing partial is written on a refusal");
+        let entry = journal.events().last().unwrap();
+        assert_eq!(entry.kind, AuthnEventKind::SessionIssueRefused);
+        assert_eq!(entry.outcome, REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH);
+
+        // The same fact issues cleanly under an authority using the catalog it was validated
+        // under, so the refusal is the catalog binding and nothing else.
+        let mut world = world();
+        assert!(
+            world
+                .authority
+                .issue(
+                    &world.signer,
+                    &fact(),
+                    session_id(0xf2),
+                    &mut world.store,
+                    &world.revocations,
+                    ISSUE_AT,
+                    &mut world.journal,
+                )
+                .is_ok()
+        );
     }
 
     #[test]

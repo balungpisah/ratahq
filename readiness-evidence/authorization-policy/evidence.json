@@ -8,7 +8,7 @@
     "production-validated"
   ],
 
-  "claim": "At commit 5c4877c, engine/ratahq-authz implements a deny-by-default policy decision point for the contract card's ordinary decision path: a typed decision request naming actor, identity certainty, tenant, application, resource class and instance, action, governed purpose, and context epoch; a typed result that is Permit (naming the exact policy version and its obligations) or Deny (naming one of a fixed 21-class reason vocabulary) and nothing else; versioned, immutable, content-addressed policy sets with explicit forward-only activation and retirement; explicit, bounded, non-widening, revocable delegation with subtree revocation; a decision cache that refuses to serve an entry whose policy version, revocation epoch, or context epoch has moved; a typed audit trace on every decision; and a deterministic append-only event log of every activation, retirement, grant, revocation, and decision. 55 test functions pass deterministically from a clean --locked invocation. This is a claim about the DECISION contract in isolation, at that exact source. It is NOT a claim that any protected operation in this repository is mediated: nothing calls this crate, so the card's central guarantee — that no path bypasses the enforcement point — is entirely unevidenced. It is also not a claim of correctness, safety, or production readiness.",
+  "claim": "engine/ratahq-authz implements a deny-by-default policy decision point for the contract card's ordinary decision path: a typed decision request naming actor, identity certainty, tenant, application, resource class and instance, action, governed purpose, and context epoch; a typed result that is Permit (naming the exact policy version and its obligations) or Deny (naming one of a fixed 21-class reason vocabulary) and nothing else; an unforgeable, content-bound authoritative permit (decision::AuthoritativePermit, obtained only from PolicyDecisionPoint::authorize, with no public constructor and no Deserialize, carrying the active policy set's content digest so two deployments' version-1 permits differ) distinct from the freely-constructible Decision report; versioned, immutable, content-addressed policy sets with explicit forward-only activation and retirement, whose stored placement (version-to-key and active/retired pointers) is re-verified on restore; a policy set that refuses duplicate rule identifiers at construction; explicit, bounded, non-widening, revocable delegation with subtree revocation, where a delegated-only delegator must record a parent so revocation reaches its re-delegations; a decision cache that refuses to serve an entry whose policy version, revocation epoch, or context epoch has moved, or that was taken at a saturated (u64::MAX) freshness axis that can no longer record a change; a typed audit trace on every decision; and a deterministic append-only event log of every activation, retirement, grant, revocation, and decision. This crate was adversarially reviewed, which exposed four blocker-class defects (stale permits served past a saturated epoch, duplicate rule identifiers silently replacing a prohibition with a permit, unverified policy-registry placement trusted on restore, and forgeable content-unbound permits) and two major defects (parentless re-delegation escaping subtree revocation, and coverage gaps); all were repaired at the root, each with a regression test that fails before the fix and passes after. 62 test functions (60 journey plus 2 unit) pass deterministically from a clean --locked invocation. This is a claim about the DECISION contract in isolation. It is NOT a claim that any protected operation in this repository is mediated: nothing calls this crate, so the card's central guarantee — that no path bypasses the enforcement point — is entirely unevidenced. It is also not a claim of correctness, safety, or production readiness.",
 
   "owner": {
     "role": "Authorization owner",
@@ -48,7 +48,7 @@
     "steps": [
       "record rustc and cargo versions",
       "cargo test -p ratahq-authz --locked --manifest-path engine/Cargo.toml",
-      "require each of 53 named journey tests to exist as 'fn <name>(' in engine/ratahq-authz/tests/authorization_contract.rs",
+      "require each of 53 named journey tests (a load-bearing subset of the 60 in the suite) to exist as 'fn <name>(' in engine/ratahq-authz/tests/authorization_contract.rs",
       "require the two in-module unit tests to exist under engine/ratahq-authz/src/",
       "require engine/ratahq-authz/Cargo.toml to still declare unsafe_code = forbid and unwrap_used / expect_used = deny",
       "print AUTHORIZATION_POLICY_OK only when every prior step succeeded"
@@ -62,21 +62,21 @@
     "engine/ratahq-authz/src/registry.rs": "ContextRegistry, the policy information point. Lookup only, no enumeration surface.",
     "engine/ratahq-authz/src/policy.rs": "PolicyRule, PolicySet, ActivatedPolicySet (content-addressed), PolicyRegistry (the policy administration point)",
     "engine/ratahq-authz/src/delegation.rs": "DelegationGrant, DelegationLedger, MAX_DELEGATION_DEPTH = 3, subtree revocation",
-    "engine/ratahq-authz/src/decision.rs": "DecisionRequest, Decision, DenyReason (closed 21-class vocabulary), DecisionTrace",
-    "engine/ratahq-authz/src/cache.rs": "DecisionCache with three freshness axes and a CacheMiss vocabulary",
+    "engine/ratahq-authz/src/decision.rs": "DecisionRequest, Decision (a freely-constructible report), DenyReason (closed 21-class vocabulary), DecisionTrace, and the unforgeable content-bound AuthoritativePermit / Authorization returned by authorize",
+    "engine/ratahq-authz/src/cache.rs": "DecisionCache with three freshness axes plus a fail-closed saturated-axis guard, and a CacheMiss vocabulary",
     "engine/ratahq-authz/src/event_log.rs": "AuthzEvent, AuthzEventLog: append-only, gapless sequence from 1",
-    "engine/ratahq-authz/src/pdp.rs": "PolicyDecisionPoint::decide, total and without an error arm",
+    "engine/ratahq-authz/src/pdp.rs": "PolicyDecisionPoint::decide (total, no error arm), authorize (mints the authoritative permit), and restore (fallible, re-verifies policy-registry placement)",
     "engine/ratahq-authz/src/digest.rs": "canonical sha256 over BTreeMap-ordered JSON",
-    "engine/ratahq-authz/tests/authorization_contract.rs": "the 53-test journey suite"
+    "engine/ratahq-authz/tests/authorization_contract.rs": "the 60-test journey suite, including the adversarial-review regressions"
   },
 
   "results": {
     "command": "cargo test -p ratahq-authz --locked (from engine/)",
     "outcome": "pass",
-    "test_functions_executed": 55,
+    "test_functions_executed": 62,
     "breakdown": {
       "ratahq_authz units (src/domain.rs)": 2,
-      "authorization_contract journey suite": 53,
+      "authorization_contract journey suite": 60,
       "doc-tests": 0
     },
     "coverage_by_contract_claim": {
@@ -86,11 +86,12 @@
       "identity certainty": 3,
       "policy activation, immutability, retirement, precedence": 5,
       "delegation grant, narrowing, depth, revocation, collapse": 10,
-      "cache staleness on all three axes": 7,
+      "cache staleness on all three axes (cache_keys extended to every dimension)": 7,
       "evaluation failure denies": 4,
       "explanation completeness and disclosure bound": 3,
       "event log": 3,
       "determinism and serde round trips": 5,
+      "adversarial-review regressions (saturated-axis staleness x2, duplicate rule id, policy-registry placement, authoritative content-bound permit x2, parentless-redelegation escape)": 7,
       "identifier and vocabulary units": 2
     },
     "workspace_regression": "cargo test --locked over the whole engine workspace passes; no other crate was modified"
@@ -103,11 +104,13 @@
   },
 
   "limitations": [
+    "ADVERSARIALLY REVIEWED AND REPAIRED. This crate was refused by an adversarial review that found four blocker-class and two major-class defects: (1) a cached permit could be served past a certainty change or delegation revocation when the context or revocation epoch had saturated at u64::MAX and could no longer advance; (2) a duplicate rule identifier in a policy set silently kept the last rule, letting a permit replace a prohibition; (3) a restored policy registry's version-to-key placement and active/retired pointers were trusted, so a set could be evaluated under a version that was not its own; (4) the permit was a freely-constructible, deserializable value with no binding to policy content, so it was forgeable and a version-1 permit was indistinguishable across deployments; (5) a delegated-only delegator could re-delegate with no parent, and the resulting root grant escaped subtree revocation; and (6) the cache-key and delegation-parent tests did not exercise every dimension. Each was fixed at the root: epoch advancement is now fail-closed via checked_add and the cache never serves a saturated axis; PolicySet::new refuses duplicate rule identifiers; PolicyDecisionPoint::restore is now fallible and re-verifies placement; an unforgeable AuthoritativePermit (no public constructor, no Deserialize, bound to the active set's content digest) is minted only by the new authorize method, while Decision is documented as a non-authoritative report; grant_delegation refuses a parentless re-delegation from a delegated-only delegator; and the cache-key test now varies every dimension. Each finding has a regression test that fails before its fix and passes after. This repair narrows the specific defects found; it is not evidence that the crate is free of further defects, and the single-person-review and no-independent-review limitations below still hold.",
     "NO LIVE ENFORCEMENT INTEGRATION. This is the headline limitation. Nothing in ratahq-api, ratahq-cli, ratahq-store, or ratahq-store-postgres calls ratahq-authz. There is no policy enforcement point. The card's central release gate — that every protected read, mutation, export, search, job, and administrative action is mediated, with no bypass through an alternate API, worker, cache, or direct storage path — is therefore NOT evidenced at all by this row. What is evidenced is that a decision this crate is ASKED for fails closed. Wiring the decision point in front of the operator shell routes is the next wave.",
     "NO REAL MULTI-TENANT TRAFFIC. Tenancy is enforced structurally (an application belongs to exactly one registry-supplied tenant, and a request naming another tenant denies), but nothing here has run against concurrent multi-tenant load, multiple applications with overlapping resource names, or a real tenant boundary. Cross-tenant isolation is a structural claim proven by one test, not a measured property.",
     "OBLIGATIONS ARE NAMED, NOT DISCHARGED. A permit carries obligation identifiers and a delegated permit carries the union along the chain, but no component enforces them, because the enforcement point does not exist.",
     "CHALLENGE AND UNAVAILABLE ARE FOLDED INTO DENY. The card names four results; this wave returns two. DenyReason::ChallengeRequired is reserved and never produced, and every unavailability becomes DenyReason::EvaluationFailure. This is strictly fail-closed but lossy: a caller cannot distinguish 'step up and retry' from 'stop'.",
     "NO MEASURED REVOCATION OR POLICY-PROPAGATION BOUND. Revocation and activation are immediate because the ledger, the policy registry, and the cache are fields of one in-process object. The card requires a measured propagation bound across distributed enforcement points, caches, queues, derivations, exports, subscriptions, and delivery workers under partitions, clock skew, rollback, backlog, restore, and regional failover. None of that exists to measure.",
+    "THE DELEGATION LEDGER IS NOT TAMPER-EVIDENT ON RESTORE. Auditing the crate for the same forgeability class as the repaired permit found one other Deserialize type that represents authority: DelegationGrant. Unlike the permit, it is durable administrative state that must round-trip to be restored, so removing its Deserialize is not an option, and unlike an activated policy set it is not content-addressed, so a tampered persisted ledger could inject a grant. This is materially weaker than the permit hole was, because delegated authority is re-derived at every decision: resolve requires the chain to terminate in an actor holding a direct policy permit under the current active, integrity-checked policy set, and every intermediate delegator to be a live canonical actor, so a forged grant can only convey authority its named delegator genuinely holds right now — it cannot manufacture authority from nothing. Binding the ledger to a verified digest, or gating restore of delegations the way activated policy sets are gated, is left as follow-up work and is not evidenced here.",
     "THE EVENT LOG IS IN MEMORY AND NOT TAMPER-EVIDENT. It is deterministic, append-only, gapless, and privacy-bounded (decisions log a request digest, never the request), and it is the material a journaling seam will carry. It is not persisted, signed, replicated, time-synchronized, retention-governed, or access-controlled, and audit failure does not block a consequential effect, which the card requires.",
     "ADMINISTRATIVE ACCESS TO THE POLICY ADMINISTRATION POINT IS ITSELF UNAUTHORIZED. Who may activate a policy, retire one, grant a delegation, or revoke one is not decided by this crate. The card's just-in-time role, ticket reference, approval, time bound, monitored session, and break-glass contract are absent.",
     "NO CONTROL-METADATA BOOTSTRAP AND NO ROOT/GENESIS SEAM. The card's preliminary deny-by-default control-metadata decision (its seven fixed purposes, control-permit result, and narrower cache contract) and its Root Release Authority / custody / activation-verifier / genesis-capability seam are entirely absent. So are their negative-path and bootstrap-audit tests, which the card lists as required production evidence.",

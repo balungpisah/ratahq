@@ -307,7 +307,8 @@ fn the_recovery_journey_revokes_existing_sessions_and_refuses_an_assurance_upgra
             recovery_namespace: namespace(NAMESPACE_RECOVERY),
         },
         catalog(),
-    );
+    )
+    .unwrap();
     let binding = binding("canonical-subject-0001");
     let mut attempt = ceremony
         .open(
@@ -417,9 +418,108 @@ fn the_compromise_journey_revokes_the_named_session_and_the_subjects_whole_famil
 
 #[test]
 fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
+    // A real recovery, end to end: the subject holds a strong passkey session, recovers with
+    // non-user-verifying factors, and the recovered session must be bounded to the recovery
+    // profile — revoking the old session, refusing an upgrade, asserting no user verification
+    // it did not establish, and still facing every step-up boundary it did not earn.
+    let mut journey = Journey::new();
+    let pre_recovery = journey.login("canonical-subject-0001", "ceremony.0001", 0x51);
+    assert!(journey.verify(&pre_recovery, 1_050).is_ok());
+
+    let ceremony = RecoveryCeremony::new(
+        RecoveryPolicy {
+            quarantine_delay_seconds: 300,
+            required_independent_factors: 2,
+            recovery_namespace: namespace(NAMESPACE_RECOVERY),
+        },
+        catalog(),
+    )
+    .unwrap();
+    let binding = binding("canonical-subject-0001");
+    let mut attempt = ceremony
+        .open(
+            RecoveryAttemptId::new("recovery.0051").unwrap(),
+            &binding,
+            tenant(),
+            profile_id(PROFILE_PASSKEY),
+            UnixSeconds::new(2_000),
+            &mut journey.journal,
+        )
+        .unwrap();
+    ceremony
+        .challenge_factors(
+            &mut attempt,
+            // Neither factor is a user-verifying authenticator.
+            BTreeSet::from([
+                RecoveryFactor::PreEnrolledRecoveryCode,
+                RecoveryFactor::DelayedManualReview,
+            ]),
+            UnixSeconds::new(2_010),
+            &mut journey.journal,
+        )
+        .unwrap();
+    ceremony
+        .quarantine(
+            &mut attempt,
+            &journey.authority,
+            &mut journey.revocations,
+            UnixSeconds::new(2_020),
+            &mut journey.journal,
+        )
+        .unwrap();
+
+    // Recovery revoked the pre-recovery session.
+    assert_eq!(
+        journey.verify(&pre_recovery, 2_030).unwrap_err(),
+        SessionRejection::EpochDisplaced
+    );
+
+    // An upgrade back to the strong profile is refused, not clamped.
+    assert!(matches!(
+        ceremony
+            .restore_control(
+                &mut attempt,
+                &binding,
+                profile_id(PROFILE_PASSKEY),
+                CeremonyId::new("ceremony.recovery-51").unwrap(),
+                UnixSeconds::new(2_400),
+                &mut journey.journal,
+            )
+            .unwrap_err(),
+        AuthnError::RecoveryRefused { .. }
+    ));
+
+    // The bounded profile restores, and its fact carries no manufactured user verification.
+    let restored = ceremony
+        .restore_control(
+            &mut attempt,
+            &binding,
+            profile_id(PROFILE_RECOVERY),
+            CeremonyId::new("ceremony.recovery-51").unwrap(),
+            UnixSeconds::new(2_400),
+            &mut journey.journal,
+        )
+        .unwrap();
+    assert!(restored.is_recovery_established());
+    assert!(
+        !restored
+            .control_facts()
+            .contains(&ratahq_authn::AccountControlFact::UserVerificationObserved),
+        "the presented factors did not establish user verification, so the fact must not claim it"
+    );
+
+    let recovered = journey.issue(&restored, 0x52, UnixSeconds::new(2_400));
+    assert_eq!(recovered.claim.assurance_profile.as_str(), PROFILE_RECOVERY);
+    assert!(journey.verify(&recovered, 2_500).is_ok());
+
+    // The recovered session's profile does not satisfy the strong profile, and it faces
+    // every step-up boundary the strong profile would have cleared.
     let catalog = catalog();
-    // The recovery-bounded profile is fenced off from binding and credential management; the
-    // passkey profile is not. Recovery therefore cannot buy its way past a boundary.
+    assert!(
+        !catalog
+            .satisfies(&profile_id(PROFILE_RECOVERY), &profile_id(PROFILE_PASSKEY))
+            .unwrap()
+    );
     for boundary in [
         StepUpBoundary::ExternalAccountBinding,
         StepUpBoundary::CredentialManagement,
@@ -427,7 +527,7 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
     ] {
         assert!(
             catalog
-                .step_up_required(&profile_id(PROFILE_RECOVERY), boundary)
+                .step_up_required(&recovered.claim.assurance_profile, boundary)
                 .unwrap()
         );
         assert!(
@@ -436,11 +536,6 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
                 .unwrap()
         );
     }
-    assert!(
-        !catalog
-            .satisfies(&profile_id(PROFILE_RECOVERY), &profile_id(PROFILE_PASSKEY))
-            .unwrap()
-    );
 }
 
 #[test]

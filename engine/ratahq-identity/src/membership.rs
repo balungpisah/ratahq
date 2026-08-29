@@ -367,8 +367,11 @@ impl BindingCause {
 }
 
 /// One external-principal or application-account binding.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+///
+/// It does not derive `Deserialize`: its `key` carries the unforgeable [`BindingKey`], so a
+/// caller-facing parse path would reopen the external-key forgery. It keeps `Serialize` for
+/// journalling; store rehydration goes through the crate-private [`StoredBindingRecord`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BindingRecord {
     pub binding_id: BindingId,
     /// The parent membership. It never changes for the lifetime of this binding.
@@ -382,6 +385,41 @@ pub struct BindingRecord {
     pub binding_epoch: u64,
     pub predecessor: Option<BindingId>,
     pub successor: Option<BindingId>,
+}
+
+/// Crate-private deserialization mirror of [`BindingRecord`] for store rehydration only. The
+/// register's `restore` maps each of these into a live [`BindingRecord`] and revalidates the
+/// key reservations that reference it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredBindingRecord {
+    binding_id: BindingId,
+    membership_id: MembershipId,
+    key: crate::domain::StoredBindingKey,
+    state: BindingState,
+    cause: BindingCause,
+    proof_class: ProofClass,
+    binding_revision: u64,
+    binding_epoch: u64,
+    predecessor: Option<BindingId>,
+    successor: Option<BindingId>,
+}
+
+impl StoredBindingRecord {
+    pub(crate) fn into_record(self) -> BindingRecord {
+        BindingRecord {
+            binding_id: self.binding_id,
+            membership_id: self.membership_id,
+            key: self.key.into_key(),
+            state: self.state,
+            cause: self.cause,
+            proof_class: self.proof_class,
+            binding_revision: self.binding_revision,
+            binding_epoch: self.binding_epoch,
+            predecessor: self.predecessor,
+            successor: self.successor,
+        }
+    }
 }
 
 #[cfg(test)]
