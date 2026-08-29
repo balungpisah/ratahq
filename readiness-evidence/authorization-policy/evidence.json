@@ -1,0 +1,150 @@
+{
+  "evidence_object_version": "1.0.0",
+  "ledger_row": "Architecture / authorization and policy",
+  "canonical_card": "knowledge/architecture/authorization-and-policy-enforcement.md",
+  "lifecycle_state_claimed": "implemented",
+  "lifecycle_states_not_claimed": [
+    "integrated",
+    "production-validated"
+  ],
+
+  "claim": "At commit 5c4877c, engine/ratahq-authz implements a deny-by-default policy decision point for the contract card's ordinary decision path: a typed decision request naming actor, identity certainty, tenant, application, resource class and instance, action, governed purpose, and context epoch; a typed result that is Permit (naming the exact policy version and its obligations) or Deny (naming one of a fixed 21-class reason vocabulary) and nothing else; versioned, immutable, content-addressed policy sets with explicit forward-only activation and retirement; explicit, bounded, non-widening, revocable delegation with subtree revocation; a decision cache that refuses to serve an entry whose policy version, revocation epoch, or context epoch has moved; a typed audit trace on every decision; and a deterministic append-only event log of every activation, retirement, grant, revocation, and decision. 55 test functions pass deterministically from a clean --locked invocation. This is a claim about the DECISION contract in isolation, at that exact source. It is NOT a claim that any protected operation in this repository is mediated: nothing calls this crate, so the card's central guarantee — that no path bypasses the enforcement point — is entirely unevidenced. It is also not a claim of correctness, safety, or production readiness.",
+
+  "owner": {
+    "role": "Authorization owner",
+    "holder": "operator (single-person project)",
+    "separation_of_duties": "none available; the author of the code, the author of this evidence, and its only reviewer are the same person"
+  },
+
+  "source_identity": {
+    "repository": "ratahq",
+    "git_commit": "5c4877c",
+    "branch": "main",
+    "scope_of_change": "engine/ratahq-authz/ only (src/, tests/, Cargo.toml), plus engine/Cargo.lock reflecting the removal of this crate's unused ratahq-engine dependency, plus the two artifacts this row adds",
+    "working_tree": "clean except for the readiness-evidence/authorization-policy/ and scripts/readiness/authorization_policy.sh artifacts this row adds, and pre-existing untracked files unrelated to this row"
+  },
+
+  "build_and_configuration_identity": {
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "edition": "2024",
+    "dependency_resolution": "cargo --locked (engine/Cargo.lock is authoritative)",
+    "profile": "test (unoptimized + debuginfo)",
+    "features": "default; the crate declares no feature flags",
+    "platform": "darwin 25.5.0, arm64",
+    "crate_dependencies": [
+      "serde",
+      "serde_json",
+      "sha2",
+      "thiserror",
+      "pretty_assertions (dev)"
+    ],
+    "environment_variables_affecting_the_run": {},
+    "environment_gated_tests": "none; every test in this crate executes unconditionally, so a green run is a run and never a skip"
+  },
+
+  "method": {
+    "gate_script": "scripts/readiness/authorization_policy.sh",
+    "steps": [
+      "record rustc and cargo versions",
+      "cargo test -p ratahq-authz --locked --manifest-path engine/Cargo.toml",
+      "require each of 53 named journey tests to exist as 'fn <name>(' in engine/ratahq-authz/tests/authorization_contract.rs",
+      "require the two in-module unit tests to exist under engine/ratahq-authz/src/",
+      "require engine/ratahq-authz/Cargo.toml to still declare unsafe_code = forbid and unwrap_used / expect_used = deny",
+      "print AUTHORIZATION_POLICY_OK only when every prior step succeeded"
+    ],
+    "static_analysis_delegation": "cargo fmt --check and cargo clippy -D warnings were run manually during development and both pass; the gate deliberately does not re-run them, because they are owned by the existing scripts/check_v6_*_regressions.sh gates and duplicating them would let two gates disagree about the same evidence."
+  },
+
+  "module_map": {
+    "engine/ratahq-authz/src/domain.rs": "validated identifiers, the IdentityCertainty vocabulary taken from the repository's identity contracts, and the three monotonic epochs (PolicyVersion, RevocationEpoch, ContextEpoch)",
+    "engine/ratahq-authz/src/error.rs": "AuthzError: administrative refusals only. No decision path returns one.",
+    "engine/ratahq-authz/src/registry.rs": "ContextRegistry, the policy information point. Lookup only, no enumeration surface.",
+    "engine/ratahq-authz/src/policy.rs": "PolicyRule, PolicySet, ActivatedPolicySet (content-addressed), PolicyRegistry (the policy administration point)",
+    "engine/ratahq-authz/src/delegation.rs": "DelegationGrant, DelegationLedger, MAX_DELEGATION_DEPTH = 3, subtree revocation",
+    "engine/ratahq-authz/src/decision.rs": "DecisionRequest, Decision, DenyReason (closed 21-class vocabulary), DecisionTrace",
+    "engine/ratahq-authz/src/cache.rs": "DecisionCache with three freshness axes and a CacheMiss vocabulary",
+    "engine/ratahq-authz/src/event_log.rs": "AuthzEvent, AuthzEventLog: append-only, gapless sequence from 1",
+    "engine/ratahq-authz/src/pdp.rs": "PolicyDecisionPoint::decide, total and without an error arm",
+    "engine/ratahq-authz/src/digest.rs": "canonical sha256 over BTreeMap-ordered JSON",
+    "engine/ratahq-authz/tests/authorization_contract.rs": "the 53-test journey suite"
+  },
+
+  "results": {
+    "command": "cargo test -p ratahq-authz --locked (from engine/)",
+    "outcome": "pass",
+    "test_functions_executed": 55,
+    "breakdown": {
+      "ratahq_authz units (src/domain.rs)": 2,
+      "authorization_contract journey suite": 53,
+      "doc-tests": 0
+    },
+    "coverage_by_contract_claim": {
+      "deny by default on every missing dimension": 9,
+      "permit happy path with version pinning": 2,
+      "purpose binding": 2,
+      "identity certainty": 3,
+      "policy activation, immutability, retirement, precedence": 5,
+      "delegation grant, narrowing, depth, revocation, collapse": 10,
+      "cache staleness on all three axes": 7,
+      "evaluation failure denies": 4,
+      "explanation completeness and disclosure bound": 3,
+      "event log": 3,
+      "determinism and serde round trips": 5,
+      "identifier and vocabulary units": 2
+    },
+    "workspace_regression": "cargo test --locked over the whole engine workspace passes; no other crate was modified"
+  },
+
+  "raw_result_location": {
+    "reproducible_gate": "scripts/readiness/authorization_policy.sh",
+    "raw_machine_output": "NOT RETAINED as a file. The gate is cheap to re-run (about 12 seconds warm). That is a weaker form of retention than the card asks for and is recorded as a limitation below.",
+    "how_to_reproduce": "sh scripts/readiness/authorization_policy.sh"
+  },
+
+  "limitations": [
+    "NO LIVE ENFORCEMENT INTEGRATION. This is the headline limitation. Nothing in ratahq-api, ratahq-cli, ratahq-store, or ratahq-store-postgres calls ratahq-authz. There is no policy enforcement point. The card's central release gate — that every protected read, mutation, export, search, job, and administrative action is mediated, with no bypass through an alternate API, worker, cache, or direct storage path — is therefore NOT evidenced at all by this row. What is evidenced is that a decision this crate is ASKED for fails closed. Wiring the decision point in front of the operator shell routes is the next wave.",
+    "NO REAL MULTI-TENANT TRAFFIC. Tenancy is enforced structurally (an application belongs to exactly one registry-supplied tenant, and a request naming another tenant denies), but nothing here has run against concurrent multi-tenant load, multiple applications with overlapping resource names, or a real tenant boundary. Cross-tenant isolation is a structural claim proven by one test, not a measured property.",
+    "OBLIGATIONS ARE NAMED, NOT DISCHARGED. A permit carries obligation identifiers and a delegated permit carries the union along the chain, but no component enforces them, because the enforcement point does not exist.",
+    "CHALLENGE AND UNAVAILABLE ARE FOLDED INTO DENY. The card names four results; this wave returns two. DenyReason::ChallengeRequired is reserved and never produced, and every unavailability becomes DenyReason::EvaluationFailure. This is strictly fail-closed but lossy: a caller cannot distinguish 'step up and retry' from 'stop'.",
+    "NO MEASURED REVOCATION OR POLICY-PROPAGATION BOUND. Revocation and activation are immediate because the ledger, the policy registry, and the cache are fields of one in-process object. The card requires a measured propagation bound across distributed enforcement points, caches, queues, derivations, exports, subscriptions, and delivery workers under partitions, clock skew, rollback, backlog, restore, and regional failover. None of that exists to measure.",
+    "THE EVENT LOG IS IN MEMORY AND NOT TAMPER-EVIDENT. It is deterministic, append-only, gapless, and privacy-bounded (decisions log a request digest, never the request), and it is the material a journaling seam will carry. It is not persisted, signed, replicated, time-synchronized, retention-governed, or access-controlled, and audit failure does not block a consequential effect, which the card requires.",
+    "ADMINISTRATIVE ACCESS TO THE POLICY ADMINISTRATION POINT IS ITSELF UNAUTHORIZED. Who may activate a policy, retire one, grant a delegation, or revoke one is not decided by this crate. The card's just-in-time role, ticket reference, approval, time bound, monitored session, and break-glass contract are absent.",
+    "NO CONTROL-METADATA BOOTSTRAP AND NO ROOT/GENESIS SEAM. The card's preliminary deny-by-default control-metadata decision (its seven fixed purposes, control-permit result, and narrower cache contract) and its Root Release Authority / custody / activation-verifier / genesis-capability seam are entirely absent. So are their negative-path and bootstrap-audit tests, which the card lists as required production evidence.",
+    "POLICY COMPOSITION IS SHALLOW. Authorization here is a conjunction over one application's rule set, with prohibitions outranking permissions. The card's full precedence lattice — constitutional limits, categorical prohibitions, platform safety controls, community mandate, evidence authority, subject grant, reliance proposition, recipient assurance, data governance, incident controls, and the strictest-applicable rule across all of them — is not modeled. There is no reliance proposition, no recipient, no consequence class, no field or row filtering, no query scope or quantity, and no assurance level in the request.",
+    "NO ACTION/RESOURCE/PURPOSE MATRIX. The card requires a machine-readable matrix demonstrating an enforcement point for every API, worker, batch, export, search, projection, webhook, administration, and direct-data path. None exists, because no enforcement points exist.",
+    "NO PROPERTY-BASED, MUTATION, OR DIFFERENTIAL TESTING. The suite is hand-written and example-based at fixed inputs. The card asks for policy property, mutation, and differential tests. The negative controls here mutate fixture data (a poisoned digest, a smuggled rule, a widened delegation), which proves the fixtures are load-bearing, not that the source is free of undetected defects.",
+    "NO BULK OR BATCH PATH. Decisions are per request. The card's per-item batch authorization, and its rule that denied or unavailable items stay explicit rather than being silently omitted from a claimed-complete result, has no implementation and no test.",
+    "IDENTITY CERTAINTY IS AN INPUT, NOT A DERIVATION. The crate reads an actor's certainty from its own registry, which a caller populates. It does not resolve it from the identity module, and there is no integration with ratahq-identity (itself still a stub).",
+    "SINGLE-PERSON REVIEW. The code author, the evidence author, and the reviewer are one person. The card's requirement that independent review sample claims back to raw evidence is NOT met.",
+    "RAW OUTPUT NOT CONTENT-ADDRESSED. See raw_result_location.raw_machine_output."
+  ],
+
+  "reviewer": {
+    "status": "pending independent review",
+    "reviewed_by": null,
+    "reviewed_at": null,
+    "note": "No independent reviewer has sampled these claims back to raw evidence. Under the ledger's release-blocking rules, self-approval where separation is required blocks release; this row is recorded as implemented on local verification bound to exact artifacts, and cannot advance to integrated or production-validated on this evidence. The card's own release-blocking list includes 'an unmediated path', and every path in this repository is currently unmediated."
+  },
+
+  "captured_at": "2026-08-30",
+
+  "expiry": "next material change to engine/ratahq-authz, or the first enforcement-point integration",
+
+  "expiry_detail": "This object is bound to commit 5c4877c and to the exact test set named in scripts/readiness/authorization_policy.sh. It expires the moment any file under engine/ratahq-authz/ changes. It also expires, and must be superseded rather than annotated, the moment any caller begins routing a protected operation through this crate, because at that point the row's evidence must cover mediation and bypass, which this object explicitly does not.",
+
+  "re_review_triggers": [
+    "a test function named by the gate is added, removed, or renamed",
+    "any file under engine/ratahq-authz/ changes",
+    "a dependency, Cargo.lock entry, or the rustc/cargo toolchain version changes",
+    "the first enforcement point is wired in front of any API, CLI, worker, or store path",
+    "challenge or unavailable is added as a distinct decision result",
+    "the event log gains persistence, signing, or tamper-evidence",
+    "the control-metadata bootstrap contract or the root/genesis seam is implemented",
+    "a reliance proposition, recipient, assurance level, consequence class, or field/row filter is added to the decision request",
+    "MAX_DELEGATION_DEPTH changes, or the DenyReason vocabulary gains or loses a class",
+    "the identity module becomes the source of actor certainty instead of this crate's own registry",
+    "an independent reviewer becomes available, which would change the reviewer field and the separation-of-duties limitation",
+    "a deployment target exists, at which point this row's evidence is insufficient for integrated and must be superseded"
+  ]
+}

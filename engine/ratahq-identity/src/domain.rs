@@ -1,0 +1,712 @@
+//! Identity vocabulary: validated identifiers, external keys, and bounded authentication.
+//!
+//! Identifiers follow the engine's canonical rule exactly — nonempty, at most 128 bytes,
+//! ASCII alphanumeric plus `-`, `_`, `.`, never starting or ending with a separator — so one
+//! identifier vocabulary is in force across both crates. The canonical human is
+//! [`ratahq_engine::SubjectId`]; this crate does not define a second subject type.
+//!
+//! # Tenant and application identifiers are consumed, not owned
+//!
+//! [`TenantId`] and [`ApplicationId`] are validated here because memberships must reference
+//! them, but the Tenant/application registry exclusively owns `ApplicationId -> TenantId`.
+//! This crate consumes that mapping through
+//! [`crate::register::IdentityRegister::register_application`] and can neither invent nor
+//! override it. The registry aggregate itself — application records, lifecycle, credentials,
+//! quotas, genesis — is a later wave and is entirely absent here.
+//!
+//! # Authentication is not identity
+//!
+//! [`AuthenticatedPrincipal`] is the whole result of a login: bounded control of one
+//! presented principal or account, scoped to one application. It has no accessor that yields
+//! a [`ratahq_engine::SubjectId`], no accessor that yields a membership, and no way to
+//! become either except by passing through the create-or-bind ceremony, which records the
+//! branch it took. Authentication does not prove that the controller is a new human, does
+//! not establish civil identity, does not admit evidence, and confers no authorization.
+//! That sentence is enforced by the shape of this type, not only written down.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::IdentityError;
+
+pub const MAX_IDENTIFIER_BYTES: usize = 128;
+
+macro_rules! canonical_identifier {
+    ($(#[$doc:meta])* $name:ident, $field:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
+                let value = value.into();
+                validate_identifier($field, &value)?;
+                Ok(Self(value))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                let value = String::deserialize(deserializer)?;
+                Self::new(value).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+canonical_identifier!(
+    /// The registry-owned administrative and isolation namespace. Consumed here, never
+    /// authored here.
+    TenantId,
+    "tenant_id"
+);
+canonical_identifier!(
+    /// One independently registered integration and authorization audience, belonging to
+    /// exactly one immutable owning [`TenantId`].
+    ApplicationId,
+    "application_id"
+);
+canonical_identifier!(
+    /// The internal canonical identifier of one application membership. It is never sent to
+    /// an application; applications receive only a [`MembershipHandle`].
+    MembershipId,
+    "membership_id"
+);
+canonical_identifier!(
+    /// The immutable, non-reassigned identifier of one external-principal or
+    /// application-account binding.
+    BindingId,
+    "binding_id"
+);
+canonical_identifier!(
+    /// One participation epoch of one canonical human. The epoch aggregate itself lives in
+    /// the participation-epoch card and is modeled here only as an identifier plus a status.
+    ParticipationEpochId,
+    "participation_epoch_id"
+);
+canonical_identifier!(
+    /// A separately keyed identity-resolution case: suspected duplicate, contest, merge, or
+    /// erroneous-merge split.
+    ResolutionCaseId,
+    "resolution_case_id"
+);
+canonical_identifier!(
+    /// The versioned provider adapter's kind, for example `oidc` or `passkey`.
+    ProviderKind,
+    "provider_kind"
+);
+canonical_identifier!(
+    /// The provider's canonical issuer, compared exactly after only provider-mandated
+    /// canonicalization recorded by the namespace version.
+    ProviderIssuer,
+    "canonical_issuer"
+);
+canonical_identifier!(
+    /// The canonical value of the adapter-selected namespace scope.
+    NamespaceScopeId,
+    "namespace_scope_id"
+);
+canonical_identifier!(
+    /// The provider's subject within its namespace scope. Not an email, telephone number,
+    /// display name, username, device ID, or access token — those are attributes or proofs.
+    ProviderSubject,
+    "provider_subject"
+);
+canonical_identifier!(
+    /// The adapter's canonicalization version. Two keys that differ only in namespace
+    /// version are different keys.
+    NamespaceVersion,
+    "namespace_version"
+);
+canonical_identifier!(
+    /// The application's own account namespace.
+    AccountNamespace,
+    "account_namespace"
+);
+canonical_identifier!(
+    /// The application-local user identifier inside its account namespace.
+    ApplicationUserId,
+    "application_user_id"
+);
+canonical_identifier!(
+    /// A name or pseudonym scoped to one membership. Its relation to a person's other
+    /// aliases is protected identity-linkage data and never appears in an application view
+    /// other than its own.
+    PresentationAlias,
+    "presentation_alias"
+);
+canonical_identifier!(
+    /// A role or member state asserted by the application about its own member. It is the
+    /// application's assertion and never RataHQ authority.
+    ApplicationRole,
+    "application_role"
+);
+canonical_identifier!(
+    /// The accountable principal behind an acting role, recorded on every event.
+    ActorRef,
+    "actor_ref"
+);
+canonical_identifier!(
+    /// The operator-held key material from which membership handles are derived. Held here
+    /// by value because this crate has no custody boundary of its own; see the crate docs.
+    HandleDerivationKey,
+    "handle_derivation_key"
+);
+
+/// The single application-visible address of one membership.
+///
+/// It is unpredictable without the operator's [`HandleDerivationKey`], scoped to exactly one
+/// [`ApplicationId`], never reassigned, and replaced for every post-terminal rejoin or
+/// successor. It cannot be compared or resolved across applications. There is no separate
+/// stable subject handle: this is the only application-visible subject or member address.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct MembershipHandle(String);
+
+impl MembershipHandle {
+    /// Derive the handle for one membership. Private to the crate: an application, a caller,
+    /// or a deserializer can never choose a handle, only read one.
+    pub(crate) fn derive(
+        key: &HandleDerivationKey,
+        application: &ApplicationId,
+        membership: &MembershipId,
+        rejoin_ordinal: u64,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"ratahq-identity/membership-handle/v1");
+        for part in [
+            key.as_str(),
+            application.as_str(),
+            membership.as_str(),
+            &rejoin_ordinal.to_string(),
+        ] {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(32);
+        for byte in digest.iter().take(16) {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        Self(hex)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for MembershipHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for MembershipHandle {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        let canonical = value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !canonical {
+            return Err(serde::de::Error::custom(
+                "membership handle must be 32 lowercase hex characters",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+/// The adapter contract that selects the namespace tag. Callers never choose it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NamespaceScopeKind {
+    ProviderPublic,
+    PairwiseSector,
+    Tenant,
+    Application,
+}
+
+impl NamespaceScopeKind {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::ProviderPublic => "provider-public",
+            Self::PairwiseSector => "pairwise-sector",
+            Self::Tenant => "tenant",
+            Self::Application => "application",
+        }
+    }
+}
+
+/// The versioned canonical external key.
+///
+/// Its fields are private and it has no public constructor: the only in-process way to
+/// obtain one is [`ProviderAdapter::principal`], so the namespace tag and value are always
+/// the adapter's choice. `Deserialize` exists for store rehydration only — a store adapter
+/// reads back what this crate previously wrote — and is not a caller-facing construction
+/// path.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalPrincipalRef {
+    provider_kind: ProviderKind,
+    canonical_issuer: ProviderIssuer,
+    namespace_scope_kind: NamespaceScopeKind,
+    namespace_scope_id: NamespaceScopeId,
+    provider_subject: ProviderSubject,
+    namespace_version: NamespaceVersion,
+}
+
+impl ExternalPrincipalRef {
+    pub fn provider_kind(&self) -> &ProviderKind {
+        &self.provider_kind
+    }
+
+    pub fn canonical_issuer(&self) -> &ProviderIssuer {
+        &self.canonical_issuer
+    }
+
+    pub fn namespace_scope_kind(&self) -> NamespaceScopeKind {
+        self.namespace_scope_kind
+    }
+
+    pub fn namespace_scope_id(&self) -> &NamespaceScopeId {
+        &self.namespace_scope_id
+    }
+
+    pub fn provider_subject(&self) -> &ProviderSubject {
+        &self.provider_subject
+    }
+
+    pub fn namespace_version(&self) -> &NamespaceVersion {
+        &self.namespace_version
+    }
+}
+
+/// The application-local account key. Direct signup binds this; OAuth signup may bind both
+/// this and the exact external principal. Neither path creates a second kind of person.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationAccountRef {
+    application: ApplicationId,
+    account_namespace: AccountNamespace,
+    application_user_id: ApplicationUserId,
+    namespace_version: NamespaceVersion,
+}
+
+impl ApplicationAccountRef {
+    pub fn new(
+        application: ApplicationId,
+        account_namespace: AccountNamespace,
+        application_user_id: ApplicationUserId,
+        namespace_version: NamespaceVersion,
+    ) -> Self {
+        Self {
+            application,
+            account_namespace,
+            application_user_id,
+            namespace_version,
+        }
+    }
+
+    pub fn application(&self) -> &ApplicationId {
+        &self.application
+    }
+
+    pub fn account_namespace(&self) -> &AccountNamespace {
+        &self.account_namespace
+    }
+
+    pub fn application_user_id(&self) -> &ApplicationUserId {
+        &self.application_user_id
+    }
+
+    pub fn namespace_version(&self) -> &NamespaceVersion {
+        &self.namespace_version
+    }
+}
+
+/// Either kind of key a binding may reserve. Reservation is exact per namespace.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
+pub enum BindingKey {
+    ExternalPrincipal(ExternalPrincipalRef),
+    ApplicationAccount(ApplicationAccountRef),
+}
+
+impl BindingKey {
+    /// The exact canonical reservation string. Field separators are `|`, which the canonical
+    /// identifier charset excludes, so two different tuples can never collide into one key
+    /// and one tuple always produces one key.
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::ExternalPrincipal(principal) => format!(
+                "external|{}|{}|{}|{}|{}|{}",
+                principal.provider_kind,
+                principal.canonical_issuer,
+                principal.namespace_scope_kind.as_token(),
+                principal.namespace_scope_id,
+                principal.provider_subject,
+                principal.namespace_version,
+            ),
+            Self::ApplicationAccount(account) => format!(
+                "account|{}|{}|{}|{}",
+                account.application,
+                account.account_namespace,
+                account.application_user_id,
+                account.namespace_version,
+            ),
+        }
+    }
+}
+
+/// The context an adapter needs to compute its own namespace scope value. The caller supplies
+/// the tenant and application it is operating in; it does not supply the tag.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterScope {
+    pub tenant: TenantId,
+    pub application: ApplicationId,
+    /// Required only by a `pairwise-sector` adapter, which the provider — not the caller —
+    /// decides to be.
+    pub sector: Option<NamespaceScopeId>,
+}
+
+/// A versioned provider adapter. It owns the namespace tag and the canonicalization version.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderAdapter {
+    pub provider_kind: ProviderKind,
+    pub canonical_issuer: ProviderIssuer,
+    pub namespace_scope_kind: NamespaceScopeKind,
+    pub namespace_version: NamespaceVersion,
+}
+
+impl ProviderAdapter {
+    /// Construct the exact versioned principal key for one provider subject.
+    ///
+    /// A `pairwise-sector` adapter with no sector value fails closed with
+    /// [`IdentityError::NamespaceUnsupported`]; it never falls back to the issuer, tenant, or
+    /// application, because a fallback would silently merge two distinct namespaces.
+    pub fn principal(
+        &self,
+        scope: &AdapterScope,
+        provider_subject: ProviderSubject,
+    ) -> Result<ExternalPrincipalRef, IdentityError> {
+        let namespace_scope_id = match self.namespace_scope_kind {
+            NamespaceScopeKind::ProviderPublic => {
+                NamespaceScopeId::new(self.canonical_issuer.as_str())?
+            }
+            NamespaceScopeKind::PairwiseSector => {
+                scope
+                    .sector
+                    .clone()
+                    .ok_or_else(|| IdentityError::NamespaceUnsupported {
+                        detail: format!(
+                            "adapter {} is pairwise-sector but no sector was supplied",
+                            self.canonical_issuer
+                        ),
+                    })?
+            }
+            NamespaceScopeKind::Tenant => NamespaceScopeId::new(scope.tenant.as_str())?,
+            NamespaceScopeKind::Application => NamespaceScopeId::new(scope.application.as_str())?,
+        };
+        Ok(ExternalPrincipalRef {
+            provider_kind: self.provider_kind.clone(),
+            canonical_issuer: self.canonical_issuer.clone(),
+            namespace_scope_kind: self.namespace_scope_kind,
+            namespace_scope_id,
+            provider_subject,
+            namespace_version: self.namespace_version.clone(),
+        })
+    }
+
+    /// Advance the adapter's canonicalization version, as provider-subject recycling or a
+    /// namespace change requires. Keys minted before and after are different keys, so the old
+    /// reservation is never silently reused by a new controller.
+    pub fn with_namespace_version(&self, namespace_version: NamespaceVersion) -> Self {
+        Self {
+            namespace_version,
+            ..self.clone()
+        }
+    }
+}
+
+/// What a login actually proved. Never a uniqueness, truth, or authorization class.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProofClass {
+    /// A verified provider assertion from a versioned adapter.
+    ProviderAssertion,
+    /// An application-local credential check.
+    ApplicationCredential,
+    /// A recovery challenge answered under the recovery contract.
+    RecoveryChallenge,
+    /// A single-use invitation redeemed inside the ceremony.
+    InvitationRedemption,
+}
+
+impl ProofClass {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::ProviderAssertion => "provider-assertion",
+            Self::ApplicationCredential => "application-credential",
+            Self::RecoveryChallenge => "recovery-challenge",
+            Self::InvitationRedemption => "invitation-redemption",
+        }
+    }
+}
+
+/// Bounded control of one presented principal or account, scoped to one application.
+///
+/// This is the complete output of authentication. It carries no canonical subject, no
+/// membership, and no authority; there is no method on it that yields any of those. It is
+/// consumed by a create-or-bind ceremony or a link, which record which branch was taken.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthenticatedPrincipal {
+    key: BindingKey,
+    application: ApplicationId,
+    proof_class: ProofClass,
+}
+
+impl AuthenticatedPrincipal {
+    /// Record that an adapter or application credential check established bounded control of
+    /// this key for this application, and nothing else.
+    pub fn bounded_control(
+        key: BindingKey,
+        application: ApplicationId,
+        proof_class: ProofClass,
+    ) -> Self {
+        Self {
+            key,
+            application,
+            proof_class,
+        }
+    }
+
+    pub fn key(&self) -> &BindingKey {
+        &self.key
+    }
+
+    pub fn application(&self) -> &ApplicationId {
+        &self.application
+    }
+
+    pub fn proof_class(&self) -> ProofClass {
+        self.proof_class
+    }
+
+    pub(crate) fn require_application(
+        &self,
+        application: &ApplicationId,
+    ) -> Result<(), IdentityError> {
+        if &self.application != application {
+            return Err(IdentityError::ApplicationScopeMismatch {
+                scoped: self.application.to_string(),
+                presented: application.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn validate_identifier(field: &'static str, value: &str) -> Result<(), IdentityError> {
+    let refuse = |reason: &str| {
+        Err(IdentityError::InvalidIdentifier {
+            field,
+            reason: reason.to_owned(),
+        })
+    };
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return refuse("must be nonempty");
+    }
+    if bytes.len() > MAX_IDENTIFIER_BYTES {
+        return refuse("exceeds 128 bytes");
+    }
+    if !bytes
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return refuse("contains a non-canonical character");
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return refuse("must start and end with an alphanumeric character");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    fn scope() -> AdapterScope {
+        AdapterScope {
+            tenant: TenantId::new("tenant-one").unwrap(),
+            application: ApplicationId::new("app-one").unwrap(),
+            sector: None,
+        }
+    }
+
+    fn adapter(kind: NamespaceScopeKind) -> ProviderAdapter {
+        ProviderAdapter {
+            provider_kind: ProviderKind::new("oidc").unwrap(),
+            canonical_issuer: ProviderIssuer::new("issuer.example").unwrap(),
+            namespace_scope_kind: kind,
+            namespace_version: NamespaceVersion::new("v1").unwrap(),
+        }
+    }
+
+    #[test]
+    fn canonical_identifiers_validate_at_the_boundary() {
+        assert!(ApplicationId::new("app-one").is_ok());
+        for invalid in ["", "-app", "app-", "a p", "a/b", &"x".repeat(129)] {
+            assert!(
+                ApplicationId::new(invalid.to_owned()).is_err(),
+                "{invalid:?}"
+            );
+        }
+        let parsed: TenantId = serde_json::from_str("\"tenant-one\"").unwrap();
+        assert_eq!(parsed.as_str(), "tenant-one");
+        assert!(serde_json::from_str::<TenantId>("\"-bad\"").is_err());
+    }
+
+    #[test]
+    fn the_adapter_selects_the_namespace_tag_and_the_caller_cannot() {
+        let subject = ProviderSubject::new("provider-sub-1").unwrap();
+        let application_scoped = adapter(NamespaceScopeKind::Application)
+            .principal(&scope(), subject.clone())
+            .unwrap();
+        assert_eq!(
+            application_scoped.namespace_scope_kind(),
+            NamespaceScopeKind::Application
+        );
+        assert_eq!(application_scoped.namespace_scope_id().as_str(), "app-one");
+
+        let tenant_scoped = adapter(NamespaceScopeKind::Tenant)
+            .principal(&scope(), subject.clone())
+            .unwrap();
+        assert_eq!(tenant_scoped.namespace_scope_id().as_str(), "tenant-one");
+
+        // The same provider subject under two scope contracts is two different keys.
+        assert_ne!(
+            BindingKey::ExternalPrincipal(application_scoped).canonical(),
+            BindingKey::ExternalPrincipal(tenant_scoped).canonical()
+        );
+
+        // And the same key under a new namespace version is a different key again.
+        let versioned = adapter(NamespaceScopeKind::Application)
+            .with_namespace_version(NamespaceVersion::new("v2").unwrap())
+            .principal(&scope(), subject)
+            .unwrap();
+        assert_eq!(versioned.namespace_version().as_str(), "v2");
+    }
+
+    #[test]
+    fn a_pairwise_adapter_without_a_sector_fails_closed() {
+        let error = adapter(NamespaceScopeKind::PairwiseSector)
+            .principal(&scope(), ProviderSubject::new("sub").unwrap())
+            .unwrap_err();
+        assert!(matches!(error, IdentityError::NamespaceUnsupported { .. }));
+    }
+
+    #[test]
+    fn canonical_binding_keys_are_exact_and_unambiguous() {
+        let principal = adapter(NamespaceScopeKind::Application)
+            .principal(&scope(), ProviderSubject::new("sub-1").unwrap())
+            .unwrap();
+        assert_eq!(
+            BindingKey::ExternalPrincipal(principal).canonical(),
+            "external|oidc|issuer.example|application|app-one|sub-1|v1"
+        );
+        let account = ApplicationAccountRef::new(
+            ApplicationId::new("app-one").unwrap(),
+            AccountNamespace::new("local").unwrap(),
+            ApplicationUserId::new("user-7").unwrap(),
+            NamespaceVersion::new("v1").unwrap(),
+        );
+        assert_eq!(
+            BindingKey::ApplicationAccount(account).canonical(),
+            "account|app-one|local|user-7|v1"
+        );
+    }
+
+    #[test]
+    fn handles_are_per_application_and_unpredictable_without_the_key() {
+        let key = HandleDerivationKey::new("operator-handle-key").unwrap();
+        let other = HandleDerivationKey::new("another-handle-key").unwrap();
+        let membership = MembershipId::new("mem-000000000001").unwrap();
+        let app_a = ApplicationId::new("app-one").unwrap();
+        let app_b = ApplicationId::new("app-two").unwrap();
+        let handle_a = MembershipHandle::derive(&key, &app_a, &membership, 0);
+        let handle_b = MembershipHandle::derive(&key, &app_b, &membership, 0);
+        let rejoined = MembershipHandle::derive(&key, &app_a, &membership, 1);
+        assert_ne!(handle_a, handle_b);
+        assert_ne!(handle_a, rejoined);
+        assert_ne!(
+            handle_a,
+            MembershipHandle::derive(&other, &app_a, &membership, 0)
+        );
+        assert_eq!(handle_a.as_str().len(), 32);
+        assert_eq!(
+            handle_a,
+            MembershipHandle::derive(&key, &app_a, &membership, 0)
+        );
+        assert!(serde_json::from_str::<MembershipHandle>("\"not-a-handle\"").is_err());
+    }
+
+    #[test]
+    fn an_authenticated_principal_carries_bounded_control_only() {
+        let account = ApplicationAccountRef::new(
+            ApplicationId::new("app-one").unwrap(),
+            AccountNamespace::new("local").unwrap(),
+            ApplicationUserId::new("user-7").unwrap(),
+            NamespaceVersion::new("v1").unwrap(),
+        );
+        let authenticated = AuthenticatedPrincipal::bounded_control(
+            BindingKey::ApplicationAccount(account),
+            ApplicationId::new("app-one").unwrap(),
+            ProofClass::ApplicationCredential,
+        );
+        assert_eq!(
+            authenticated.proof_class(),
+            ProofClass::ApplicationCredential
+        );
+        assert!(
+            authenticated
+                .require_application(&ApplicationId::new("app-one").unwrap())
+                .is_ok()
+        );
+        let error = authenticated
+            .require_application(&ApplicationId::new("app-two").unwrap())
+            .unwrap_err();
+        assert_eq!(
+            error,
+            IdentityError::ApplicationScopeMismatch {
+                scoped: "app-one".into(),
+                presented: "app-two".into(),
+            }
+        );
+        // The serialized form of a login result carries no subject and no membership.
+        let encoded = serde_json::to_string(&authenticated).unwrap();
+        assert!(!encoded.contains("subject"), "{encoded}");
+        assert!(!encoded.contains("membership"), "{encoded}");
+    }
+}

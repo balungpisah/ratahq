@@ -1,0 +1,176 @@
+//! The decision cache, and the freshness axes that make it safe.
+//!
+//! Caching an authorization decision is only correct if a served entry would have been
+//! recomputed identically. This cache does not try to guess that; it records the three
+//! positions the decision was taken at and refuses to serve an entry unless all three still
+//! hold:
+//!
+//! 1. **policy version** — advanced by activation and cleared by retirement;
+//! 2. **revocation epoch** — advanced by every delegation revocation;
+//! 3. **context epoch** — advanced by identity-certainty changes and by the policy
+//!    information point when session, root, or lifecycle facts move.
+//!
+//! A stale entry is evicted, not served. There is no "serve stale on error" path and no
+//! last-known-good fallback: when the axes have moved, the answer is recomputed, and if
+//! recomputation cannot complete the result is a deny.
+//!
+//! Only decisions that name a policy version are cacheable. A deny that never reached a
+//! policy version — unknown actor, absent policy, stale epoch — is recomputed every time, so
+//! restoring an actor or activating a policy takes effect on the very next request rather
+//! than after a negative entry drains.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    decision::{Decision, DecisionRequest},
+    domain::{ContextEpoch, PolicyVersion, RevocationEpoch},
+};
+
+/// A cached decision together with the exact positions it was taken at.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheEntry {
+    pub decision: Decision,
+    pub policy_version: PolicyVersion,
+    pub revocation_epoch: RevocationEpoch,
+    pub context_epoch: ContextEpoch,
+}
+
+/// Why a lookup did not return a decision. Recorded so tests — and operators — can tell a
+/// cold cache apart from an invalidated one.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheMiss {
+    /// No entry for this request.
+    Absent,
+    /// An entry existed but was taken under a different policy version.
+    StalePolicyVersion,
+    /// An entry existed but was taken before a revocation.
+    StaleRevocationEpoch,
+    /// An entry existed but was taken under a different context epoch.
+    StaleContextEpoch,
+}
+
+/// Cache counters. Not load-bearing for correctness; they exist so staleness can be observed
+/// rather than inferred.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheStatistics {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionCache {
+    entries: BTreeMap<String, CacheEntry>,
+    statistics: CacheStatistics,
+}
+
+impl DecisionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The cache key. It contains every dimension of the request, in a fixed order, with a
+    /// separator that cannot occur inside a canonical identifier — so no two different
+    /// requests can collide by concatenation.
+    pub fn key(request: &DecisionRequest) -> String {
+        let certainty = match serde_json::to_string(&request.actor_certainty) {
+            Ok(value) => value,
+            // Serializing a fieldless enum cannot fail; if it somehow did, a key that can
+            // never match any stored key is the fail-closed choice, because it forces a full
+            // re-evaluation rather than risking a collision.
+            Err(_) => "\"unserializable-certainty\"".to_owned(),
+        };
+        let pin = match request.expected_policy_version {
+            Some(version) => version.to_string(),
+            None => "unpinned".to_owned(),
+        };
+        [
+            request.actor.as_str(),
+            certainty.trim_matches('"'),
+            request.tenant.as_str(),
+            request.application.as_str(),
+            request.resource_class.as_str(),
+            request.resource_instance.as_str(),
+            request.action.as_str(),
+            request.purpose.as_str(),
+            &request.context_epoch.to_string(),
+            &pin,
+        ]
+        .join("\u{1f}")
+    }
+
+    /// Look up a decision, serving it only if all three freshness axes still hold. A stale
+    /// entry is evicted here, so a later lookup cannot find it either.
+    pub fn get(
+        &mut self,
+        request: &DecisionRequest,
+        policy_version: Option<PolicyVersion>,
+        revocation_epoch: RevocationEpoch,
+        context_epoch: ContextEpoch,
+    ) -> Result<Decision, CacheMiss> {
+        let key = Self::key(request);
+        let Some(entry) = self.entries.get(&key) else {
+            self.statistics.misses += 1;
+            return Err(CacheMiss::Absent);
+        };
+        let stale = if Some(entry.policy_version) != policy_version {
+            Some(CacheMiss::StalePolicyVersion)
+        } else if entry.revocation_epoch != revocation_epoch {
+            Some(CacheMiss::StaleRevocationEpoch)
+        } else if entry.context_epoch != context_epoch {
+            Some(CacheMiss::StaleContextEpoch)
+        } else {
+            None
+        };
+        if let Some(reason) = stale {
+            self.entries.remove(&key);
+            self.statistics.misses += 1;
+            self.statistics.evictions += 1;
+            return Err(reason);
+        }
+        self.statistics.hits += 1;
+        Ok(entry.decision.clone())
+    }
+
+    /// Store a decision. Decisions that do not name a policy version are not cacheable and
+    /// are silently not stored; the caller does not need to know, because the only effect is
+    /// that the next identical request is recomputed.
+    pub fn insert(
+        &mut self,
+        request: &DecisionRequest,
+        decision: &Decision,
+        revocation_epoch: RevocationEpoch,
+        context_epoch: ContextEpoch,
+    ) {
+        let Some(policy_version) = decision.policy_version() else {
+            return;
+        };
+        self.entries.insert(
+            Self::key(request),
+            CacheEntry {
+                decision: decision.clone(),
+                policy_version,
+                revocation_epoch,
+                context_epoch,
+            },
+        );
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn statistics(&self) -> CacheStatistics {
+        self.statistics
+    }
+}

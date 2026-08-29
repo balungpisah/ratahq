@@ -1,0 +1,289 @@
+//! The in-crate identity event log.
+//!
+//! Every accepted lifecycle transition appends exactly one [`IdentityEvent`] with a
+//! monotonic, gapless sequence number assigned by the register. The log is deterministic:
+//! the same command sequence produces byte-identical events, so a store adapter can journal
+//! it later without this crate knowing anything about storage.
+//!
+//! Each event carries the audit fields the card requires and that this wave can honestly
+//! supply: actor role and accountable reference, application and registry-resolved tenant,
+//! the protected person reference, membership and binding, before/after state, the named
+//! transition, proof class where one was presented, the reason category, and the declared
+//! dependency fence. It deliberately carries no reusable credential, raw token, recovery
+//! secret, biometric material, or provider attribute.
+//!
+//! # The dependency fence is a declaration, not an execution
+//!
+//! [`DependencyFence`] records what a transition *requires* to be revoked, closed, or
+//! invalidated. This crate performs none of it: sessions, OAuth artifacts, subscriptions,
+//! deliveries, projections, and caches belong to other modules that do not exist yet. The
+//! fence is the manifest those modules will consume, and its presence in the log is
+//! evidence of the requirement, never evidence that the requirement was met.
+
+use ratahq_engine::SubjectId;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    domain::{
+        ActorRef, ApplicationId, BindingId, MembershipId, ProofClass, ResolutionCaseId, TenantId,
+    },
+    membership::{BindingTransition, MembershipTransition},
+};
+
+/// The roles that may act on identity state. Application operators, tenant administrators,
+/// OAuth providers, and support personnel appear here so that their refusals are recorded
+/// with the role they actually presented — they never become person-identity authorities
+/// through their ordinary roles.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdentityActorRole {
+    /// Proposes ordinary creation, link, unlink, and leave actions.
+    SubjectController,
+    /// Separately accountable. Authorizes contested continuity, merge, and erroneous-merge
+    /// split after conflicts are declared.
+    IdentityAdjudicator,
+    /// Sets admissible proof, collision handling, privacy, and risk classes.
+    ConstitutionalPolicyAuthority,
+    /// Examines consequential or disputed decisions. Reads; does not transition.
+    IndependentReviewer,
+    ApplicationOperator,
+    TenantAdministrator,
+    SupportPersonnel,
+}
+
+impl IdentityActorRole {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::SubjectController => "subject-controller",
+            Self::IdentityAdjudicator => "identity-adjudicator",
+            Self::ConstitutionalPolicyAuthority => "constitutional-policy-authority",
+            Self::IndependentReviewer => "independent-reviewer",
+            Self::ApplicationOperator => "application-operator",
+            Self::TenantAdministrator => "tenant-administrator",
+            Self::SupportPersonnel => "support-personnel",
+        }
+    }
+}
+
+/// The acting role plus its accountable principal.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityActor {
+    pub role: IdentityActorRole,
+    pub actor_ref: ActorRef,
+}
+
+impl IdentityActor {
+    pub fn new(role: IdentityActorRole, actor_ref: ActorRef) -> Self {
+        Self { role, actor_ref }
+    }
+}
+
+/// What an accepted transition declares must be revoked, closed, or invalidated before any
+/// newly permitted effect. Incomplete coverage makes the affected effect unavailable; it
+/// never preserves the old epoch optimistically. This crate declares; it does not enforce.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyFence {
+    /// Login and recovery transactions, authentication facts, sessions, cookies, refresh
+    /// families, cached resolutions, and authorization decisions.
+    pub revoke_sessions: bool,
+    /// OAuth PAR/authorization transactions, consents, grants, codes, tokens, refresh
+    /// families, introspection caches, and queued protected effects.
+    pub revoke_oauth_artifacts: bool,
+    /// Membership-authorized ordinary data subscriptions, cursors, and pending deliveries.
+    pub close_subscriptions: bool,
+    /// Graph eligibility, derivation snapshots, indexes, projection packages, disclosure
+    /// grants, recipient deliveries, exports, ratings, and explanations.
+    pub invalidate_derivatives: bool,
+    /// A lifecycle or correction notice through the independent control channel.
+    pub emit_control_notice: bool,
+}
+
+impl DependencyFence {
+    /// Nothing dependent needs fencing. Used only by transitions that create fresh state.
+    pub const NONE: Self = Self {
+        revoke_sessions: false,
+        revoke_oauth_artifacts: false,
+        close_subscriptions: false,
+        invalidate_derivatives: false,
+        emit_control_notice: false,
+    };
+
+    /// The exhaustive fence every material identity repair, compromise, and departure
+    /// requires.
+    pub const EXHAUSTIVE: Self = Self {
+        revoke_sessions: true,
+        revoke_oauth_artifacts: true,
+        close_subscriptions: true,
+        invalidate_derivatives: true,
+        emit_control_notice: true,
+    };
+
+    /// One binding's authority is withdrawn: sessions and OAuth artifacts resolved through it
+    /// die, but the membership's own subscriptions and derivatives are untouched.
+    pub const BINDING_ONLY: Self = Self {
+        revoke_sessions: true,
+        revoke_oauth_artifacts: true,
+        close_subscriptions: false,
+        invalidate_derivatives: false,
+        emit_control_notice: false,
+    };
+}
+
+/// What happened. The vocabulary mirrors the card's disposition table.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
+pub enum IdentityEventKind {
+    /// The registry's `ApplicationId -> TenantId` fact was consumed.
+    ApplicationRegistered,
+    /// A create-or-bind ceremony recorded one branch.
+    CeremonyBranchRecorded {
+        branch: String,
+    },
+    PersonCreated,
+    PersonDispositionChanged {
+        before: String,
+        after: String,
+    },
+    PersonControlChanged {
+        before: String,
+        after: String,
+    },
+    ResolutionCaseOpened {
+        case: ResolutionCaseId,
+        state: String,
+    },
+    ResolutionCaseClosed {
+        case: ResolutionCaseId,
+        state: String,
+    },
+    ParticipationEpochStatusChanged {
+        before: String,
+        after: String,
+    },
+    MembershipCreated {
+        state: String,
+    },
+    /// The membership kept its state but its epochs advanced, so every dependent artifact is
+    /// fenced. Used by merge and split, where a relation legitimately stays current but
+    /// nothing derived from it may survive unchanged.
+    MembershipEpochsAdvanced {
+        state: String,
+    },
+    MembershipTransitioned {
+        transition: MembershipTransition,
+        before: String,
+        after: String,
+    },
+    BindingCreated {
+        state: String,
+    },
+    BindingTransitioned {
+        transition: BindingTransition,
+        before: String,
+        after: String,
+    },
+    PersonsMerged {
+        case: ResolutionCaseId,
+    },
+    ErroneousMergeSplit {
+        case: ResolutionCaseId,
+    },
+}
+
+/// One journalled identity fact.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityEvent {
+    /// Monotonic and gapless, assigned by the register. Deterministic across identical
+    /// command sequences.
+    pub sequence: u64,
+    pub actor: IdentityActor,
+    pub kind: IdentityEventKind,
+    /// The protected person reference. It is internal: no application view carries it.
+    pub subject: Option<SubjectId>,
+    pub application: Option<ApplicationId>,
+    /// Registry-resolved, never caller-supplied.
+    pub tenant: Option<TenantId>,
+    pub membership: Option<MembershipId>,
+    pub binding: Option<BindingId>,
+    pub proof_class: Option<ProofClass>,
+    pub reason_class: String,
+    pub person_epoch: Option<u64>,
+    pub membership_epoch: Option<u64>,
+    pub binding_epoch: Option<u64>,
+    pub dependency_fence: DependencyFence,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn an_event_round_trips_and_carries_no_credential_material() {
+        let event = IdentityEvent {
+            sequence: 7,
+            actor: IdentityActor::new(
+                IdentityActorRole::IdentityAdjudicator,
+                ActorRef::new("adjudicator-1").unwrap(),
+            ),
+            kind: IdentityEventKind::MembershipTransitioned {
+                transition: MembershipTransition::Suspend,
+                before: "active".to_owned(),
+                after: "suspended".to_owned(),
+            },
+            subject: Some(SubjectId::new("alice").unwrap()),
+            application: Some(ApplicationId::new("app-one").unwrap()),
+            tenant: Some(TenantId::new("tenant-one").unwrap()),
+            membership: Some(MembershipId::new("mem-000000000001").unwrap()),
+            binding: None,
+            proof_class: None,
+            reason_class: "compromise".into(),
+            person_epoch: Some(1),
+            membership_epoch: Some(4),
+            binding_epoch: Some(2),
+            dependency_fence: DependencyFence::EXHAUSTIVE,
+        };
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IdentityEvent>(&encoded).unwrap(),
+            event
+        );
+        for forbidden in ["token", "secret", "password", "credential"] {
+            assert!(!encoded.contains(forbidden), "{encoded}");
+        }
+        assert!(
+            serde_json::from_str::<IdentityEvent>(
+                &encoded.replace("{\"sequence\"", "{\"smuggled\":1,\"sequence\"")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_exhaustive_fence_covers_every_declared_dependency_class() {
+        let fence = DependencyFence::EXHAUSTIVE;
+        assert!(
+            fence.revoke_sessions
+                && fence.revoke_oauth_artifacts
+                && fence.close_subscriptions
+                && fence.invalidate_derivatives
+                && fence.emit_control_notice
+        );
+        assert_eq!(
+            DependencyFence::NONE,
+            DependencyFence {
+                revoke_sessions: false,
+                revoke_oauth_artifacts: false,
+                close_subscriptions: false,
+                invalidate_derivatives: false,
+                emit_control_notice: false,
+            }
+        );
+    }
+}

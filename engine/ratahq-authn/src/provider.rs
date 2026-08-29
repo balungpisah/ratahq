@@ -1,0 +1,553 @@
+//! The external-provider verification boundary, as data.
+//!
+//! **The cryptographic provider verification is not in this module and is not in this
+//! crate.** OIDC code exchange, ID-token signature and `alg` checking, JWKS freshness,
+//! `state`/`nonce`/PKCE replay defense, issuer mix-up defense, exact redirect matching,
+//! and the WebAuthn signature/challenge/origin/relying-party checks all live outside, in
+//! the adapter that owns the protocol library. This is exactly how
+//! [`ratahq_engine::execution`] models the executor: the boundary is modelled as data, and
+//! the module's honesty depends on saying so rather than on simulating the step.
+//!
+//! What this module *does* own is the fail-closed admission of what an adapter hands back:
+//!
+//! - the assertion is a canonical, bounded, `deny_unknown_fields` record with a fixed
+//!   schema version, so an unrecognised or extended shape refuses instead of being
+//!   partially understood;
+//! - it must carry a `verifier_evidence_digest` binding it to the external verification
+//!   record, so an assertion can never be separated from the evidence that produced it;
+//! - it is checked against a pre-registered [`ProviderRoute`] — exact issuer, provider
+//!   namespace, application, canonical tenant, audience, permitted factor classes, freshness
+//!   bound, user-verification requirement — and every mismatch refuses;
+//! - the only accepted outcome tag is [`ProviderVerificationOutcome::VerifiedByExternalVerifier`],
+//!   so an assertion that merely says "received" or "unverified" cannot be admitted at all.
+//!
+//! [`VerifiedProviderAssertion`] has no public constructor and no `Deserialize`. The only
+//! way to obtain one is [`ProviderRoute::accept`], so the type system — not a code review —
+//! guarantees that nothing downstream sees an assertion that skipped route admission.
+//!
+//! # Recorded limitations — preserved, not solved
+//!
+//! - Route admission establishes that a *registered adapter* reported a verified ceremony
+//!   in a bounded, well-formed shape. It does not establish that the provider's signature
+//!   was checked correctly, that the provider is honest, or that the ceremony happened.
+//!   A compromised adapter produces bytes indistinguishable from a sound one.
+//! - `verifier_evidence_digest` binds an assertion to an evidence record; this crate never
+//!   fetches, stores, or re-verifies that record. That binding is a hook for a later wave,
+//!   not a completed control.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    domain::{
+        ApplicationId, CeremonyId, CredentialHandle, FactorClass, ProviderIssuerId,
+        ProviderNamespaceId, TenantId, UnixSeconds, decode_hex,
+    },
+    error::{AuthnError, REASON_ROUTE_FACTOR_CLASS_SET_EMPTY, REASON_ROUTE_ZERO_MAX_AGE},
+};
+
+/// The only assertion schema this boundary accepts. A different version refuses; it is
+/// never coerced.
+pub const PROVIDER_ASSERTION_SCHEMA_VERSION: &str = "ratahq-provider-assertion/1";
+
+/// What the adapter reports about its own verification.
+///
+/// Only one arm is admissible. The others exist so an adapter can report an unfinished or
+/// failed ceremony in the same shape, and be refused by name rather than by silence.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderVerificationOutcome {
+    /// The out-of-crate verifier completed the protocol checks it owns and they passed.
+    VerifiedByExternalVerifier,
+    /// The adapter received a payload but did not complete verification.
+    ReceivedUnverified,
+    /// The adapter completed verification and it failed.
+    VerificationFailed,
+    /// The adapter could not reach a verdict within its freshness bound.
+    VerifierUnavailable,
+}
+
+/// A provider assertion exactly as it arrives from an adapter. Nothing about this type is
+/// trusted; it is data until a route admits it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderAssertion {
+    /// Must equal [`PROVIDER_ASSERTION_SCHEMA_VERSION`].
+    pub schema_version: String,
+    /// The adapter-selected versioned subject namespace. A caller never chooses it.
+    pub provider_namespace: ProviderNamespaceId,
+    /// The exact issuer the ceremony ran against.
+    pub issuer: ProviderIssuerId,
+    /// The application the ceremony was bound to, and its canonical non-null tenant.
+    pub application: ApplicationId,
+    pub tenant: TenantId,
+    /// The audience the assertion was minted for.
+    pub audience: ApplicationId,
+    /// The factor class exercised.
+    pub factor_class: FactorClass,
+    /// The single-use ceremony this assertion belongs to.
+    pub ceremony: CeremonyId,
+    /// The provider's credential/key identifier.
+    pub credential_handle: CredentialHandle,
+    /// When the ceremony authenticated, and when the assertion stops being usable.
+    pub authenticated_at: UnixSeconds,
+    pub assertion_expiry: UnixSeconds,
+    /// Protocol facts, recorded as facts and never as scores.
+    pub user_presence: bool,
+    pub user_verification: bool,
+    /// The adapter's own verdict about the verification it owns.
+    pub verification_outcome: ProviderVerificationOutcome,
+    /// `sha256:<hex>` binding this assertion to the external verification evidence record.
+    pub verifier_evidence_digest: String,
+}
+
+impl ProviderAssertion {
+    /// The canonical identity fields, in a fixed order.
+    fn identity_fields(&self) -> [&str; 11] {
+        [
+            self.schema_version.as_str(),
+            self.provider_namespace.as_str(),
+            self.issuer.as_str(),
+            self.application.as_str(),
+            self.tenant.as_str(),
+            self.audience.as_str(),
+            self.factor_class.tag(),
+            self.ceremony.as_str(),
+            self.credential_handle.as_str(),
+            self.verifier_evidence_digest.as_str(),
+            if self.user_verification {
+                "user-verified"
+            } else {
+                "user-presence-only"
+            },
+        ]
+    }
+
+    /// The assertion's content-derived identity, `sha256:<hex>`.
+    pub fn assertion_digest(&self) -> String {
+        crate::domain::digest_of(ASSERTION_DIGEST_DOMAIN, self.identity_fields())
+    }
+}
+
+const ASSERTION_DIGEST_DOMAIN: &str = "ratahq:authn:provider-assertion:v1";
+
+/// Why one assertion was not admitted by a route.
+///
+/// A rejection is not an [`AuthnError`]: it is a per-assertion outcome that a caller
+/// records and counts. Every arm is non-enumerating from the outside — the caller is
+/// expected to collapse them to one stable failure for an end user — but they are
+/// distinguishable internally so an operator can tell a misconfiguration from an attack.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AssertionRejection {
+    /// The schema version is not the one this boundary accepts.
+    SchemaVersionUnknown,
+    /// The adapter did not report a completed external verification.
+    NotVerifiedByExternalVerifier,
+    /// The assertion's namespace, issuer, application, tenant, or audience is not the
+    /// route's.
+    RouteBindingMismatch,
+    /// The route does not permit the asserted factor class.
+    FactorClassNotPermitted,
+    /// The route requires user verification and the assertion carries only presence.
+    UserVerificationMissing,
+    /// The assertion expired, or is not yet valid, at the evaluated instant.
+    OutsideValidityWindow,
+    /// The assertion is older than the route's maximum accepted age.
+    StaleBeyondMaxAge,
+    /// The evidence digest is not `sha256:<64 lowercase hex>`, so the assertion is not
+    /// bound to any verification record.
+    EvidenceDigestMalformed,
+}
+
+/// One pre-registered provider route: the operator-declared policy an assertion is admitted
+/// against. Every field is configuration; none of it is supplied alongside the assertion.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRouteWire {
+    pub provider_namespace: ProviderNamespaceId,
+    pub issuer: ProviderIssuerId,
+    pub application: ApplicationId,
+    pub tenant: TenantId,
+    pub audience: ApplicationId,
+    pub permitted_factor_classes: BTreeSet<FactorClass>,
+    pub require_user_verification: bool,
+    /// Maximum accepted age of an assertion, in seconds. Must be nonzero.
+    pub max_assertion_age_seconds: u64,
+    /// Accepted clock skew, in seconds, applied to both ends of the validity window.
+    pub accepted_clock_skew_seconds: u64,
+}
+
+/// A validated provider route.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "ProviderRouteWire", into = "ProviderRouteWire")]
+pub struct ProviderRoute {
+    wire: ProviderRouteWire,
+}
+
+impl From<ProviderRoute> for ProviderRouteWire {
+    fn from(route: ProviderRoute) -> Self {
+        route.wire
+    }
+}
+
+impl TryFrom<ProviderRouteWire> for ProviderRoute {
+    type Error = AuthnError;
+
+    fn try_from(wire: ProviderRouteWire) -> Result<Self, Self::Error> {
+        ProviderRoute::new(wire)
+    }
+}
+
+impl ProviderRoute {
+    pub fn new(wire: ProviderRouteWire) -> Result<Self, AuthnError> {
+        let refuse = |reason_class: &'static str, detail: String| {
+            Err(AuthnError::ProviderRouteRefused {
+                route: format!("{}@{}", wire.provider_namespace, wire.issuer),
+                reason_class,
+                detail,
+            })
+        };
+        if wire.permitted_factor_classes.is_empty() {
+            return refuse(
+                REASON_ROUTE_FACTOR_CLASS_SET_EMPTY,
+                "a route that permits no factor class can never admit an assertion".to_owned(),
+            );
+        }
+        if wire.max_assertion_age_seconds == 0 {
+            return refuse(
+                REASON_ROUTE_ZERO_MAX_AGE,
+                "a zero maximum assertion age is never satisfiable".to_owned(),
+            );
+        }
+        Ok(Self { wire })
+    }
+
+    pub fn provider_namespace(&self) -> &ProviderNamespaceId {
+        &self.wire.provider_namespace
+    }
+
+    pub fn application(&self) -> &ApplicationId {
+        &self.wire.application
+    }
+
+    pub fn tenant(&self) -> &TenantId {
+        &self.wire.tenant
+    }
+
+    /// Content fingerprint of this exact route configuration. Deterministic because the
+    /// wire form is built from ordered collections.
+    pub fn fingerprint(&self) -> String {
+        let bytes = serde_json::to_vec(&self.wire).unwrap_or_default();
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    }
+
+    /// The only path from an adapter-supplied [`ProviderAssertion`] to a
+    /// [`VerifiedProviderAssertion`]. Every check is fail-closed and every failure is
+    /// named.
+    pub fn accept(
+        &self,
+        assertion: &ProviderAssertion,
+        now: UnixSeconds,
+    ) -> Result<VerifiedProviderAssertion, AssertionRejection> {
+        if assertion.schema_version != PROVIDER_ASSERTION_SCHEMA_VERSION {
+            return Err(AssertionRejection::SchemaVersionUnknown);
+        }
+        if assertion.verification_outcome != ProviderVerificationOutcome::VerifiedByExternalVerifier
+        {
+            return Err(AssertionRejection::NotVerifiedByExternalVerifier);
+        }
+        if assertion.provider_namespace != self.wire.provider_namespace
+            || assertion.issuer != self.wire.issuer
+            || assertion.application != self.wire.application
+            || assertion.tenant != self.wire.tenant
+            || assertion.audience != self.wire.audience
+        {
+            return Err(AssertionRejection::RouteBindingMismatch);
+        }
+        if !self
+            .wire
+            .permitted_factor_classes
+            .contains(&assertion.factor_class)
+        {
+            return Err(AssertionRejection::FactorClassNotPermitted);
+        }
+        if self.wire.require_user_verification && !assertion.user_verification {
+            return Err(AssertionRejection::UserVerificationMissing);
+        }
+        let digest_hex = assertion
+            .verifier_evidence_digest
+            .strip_prefix("sha256:")
+            .ok_or(AssertionRejection::EvidenceDigestMalformed)?;
+        decode_hex::<32>(digest_hex).ok_or(AssertionRejection::EvidenceDigestMalformed)?;
+
+        let skew = self.wire.accepted_clock_skew_seconds;
+        if now.as_u64().saturating_add(skew) < assertion.authenticated_at.as_u64() {
+            return Err(AssertionRejection::OutsideValidityWindow);
+        }
+        if now.as_u64() >= assertion.assertion_expiry.as_u64().saturating_add(skew) {
+            return Err(AssertionRejection::OutsideValidityWindow);
+        }
+        let age = now
+            .as_u64()
+            .saturating_sub(assertion.authenticated_at.as_u64());
+        if age > self.wire.max_assertion_age_seconds {
+            return Err(AssertionRejection::StaleBeyondMaxAge);
+        }
+
+        Ok(VerifiedProviderAssertion {
+            assertion: assertion.clone(),
+            route_fingerprint: self.fingerprint(),
+        })
+    }
+}
+
+/// An assertion that a pre-registered route admitted.
+///
+/// No public constructor, no `Deserialize`. Admission is not truth: this says the route
+/// accepted a well-formed, bound, fresh report from a registered adapter, never that the
+/// provider is honest or that the human is who the provider says.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VerifiedProviderAssertion {
+    assertion: ProviderAssertion,
+    /// Fingerprint of the exact route that admitted it, so an assertion accepted under one
+    /// route cannot be laundered into another that happens to share identifiers.
+    route_fingerprint: String,
+}
+
+impl VerifiedProviderAssertion {
+    pub fn assertion(&self) -> &ProviderAssertion {
+        &self.assertion
+    }
+
+    pub fn route_fingerprint(&self) -> &str {
+        &self.route_fingerprint
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixture {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::assurance::fixture::{NAMESPACE_FIRST_PARTY, namespace};
+
+    pub(crate) const ISSUER: &str = "issuer.first-party-relying-party";
+    pub(crate) const APPLICATION: &str = "app.membership-console";
+    pub(crate) const TENANT: &str = "tenant.singleton";
+    pub(crate) const EVIDENCE_DIGEST: &str =
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+    pub(crate) fn application() -> ApplicationId {
+        ApplicationId::new(APPLICATION).unwrap()
+    }
+
+    pub(crate) fn tenant() -> TenantId {
+        TenantId::new(TENANT).unwrap()
+    }
+
+    pub(crate) fn route() -> ProviderRoute {
+        ProviderRoute::new(ProviderRouteWire {
+            provider_namespace: namespace(NAMESPACE_FIRST_PARTY),
+            issuer: ProviderIssuerId::new(ISSUER).unwrap(),
+            application: application(),
+            tenant: tenant(),
+            audience: application(),
+            permitted_factor_classes: BTreeSet::from([FactorClass::Passkey]),
+            require_user_verification: true,
+            max_assertion_age_seconds: 120,
+            accepted_clock_skew_seconds: 5,
+        })
+        .unwrap()
+    }
+
+    pub(crate) fn assertion() -> ProviderAssertion {
+        ProviderAssertion {
+            schema_version: PROVIDER_ASSERTION_SCHEMA_VERSION.to_owned(),
+            provider_namespace: namespace(NAMESPACE_FIRST_PARTY),
+            issuer: ProviderIssuerId::new(ISSUER).unwrap(),
+            application: application(),
+            tenant: tenant(),
+            audience: application(),
+            factor_class: FactorClass::Passkey,
+            ceremony: CeremonyId::new("ceremony.0001").unwrap(),
+            credential_handle: CredentialHandle::new("credential.aaa-001").unwrap(),
+            authenticated_at: UnixSeconds::new(1_000),
+            assertion_expiry: UnixSeconds::new(1_300),
+            user_presence: true,
+            user_verification: true,
+            verification_outcome: ProviderVerificationOutcome::VerifiedByExternalVerifier,
+            verifier_evidence_digest: EVIDENCE_DIGEST.to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use super::{fixture::*, *};
+    use crate::assurance::fixture::{NAMESPACE_PARTNER_OIDC, namespace};
+
+    const NOW: UnixSeconds = UnixSeconds::new(1_010);
+
+    #[test]
+    fn a_route_admits_a_bound_fresh_externally_verified_assertion() {
+        let route = route();
+        let verified = route.accept(&assertion(), NOW).unwrap();
+        assert_eq!(verified.assertion(), &assertion());
+        assert_eq!(verified.route_fingerprint(), route.fingerprint());
+        assert!(verified.route_fingerprint().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn an_assertion_that_is_not_externally_verified_is_refused_by_name() {
+        let route = route();
+        for outcome in [
+            ProviderVerificationOutcome::ReceivedUnverified,
+            ProviderVerificationOutcome::VerificationFailed,
+            ProviderVerificationOutcome::VerifierUnavailable,
+        ] {
+            let mut assertion = assertion();
+            assertion.verification_outcome = outcome;
+            assert_eq!(
+                route.accept(&assertion, NOW),
+                Err(AssertionRejection::NotVerifiedByExternalVerifier),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_route_binding_mismatch_refuses() {
+        let route = route();
+        let other_app = ApplicationId::new("app.other").unwrap();
+
+        let mut namespace_swap = assertion();
+        namespace_swap.provider_namespace = namespace(NAMESPACE_PARTNER_OIDC);
+        let mut issuer_swap = assertion();
+        issuer_swap.issuer = ProviderIssuerId::new("issuer.hostile").unwrap();
+        let mut application_swap = assertion();
+        application_swap.application = other_app.clone();
+        let mut tenant_swap = assertion();
+        tenant_swap.tenant = TenantId::new("tenant.other").unwrap();
+        let mut audience_swap = assertion();
+        audience_swap.audience = other_app;
+
+        for mutated in [
+            namespace_swap,
+            issuer_swap,
+            application_swap,
+            tenant_swap,
+            audience_swap,
+        ] {
+            assert_eq!(
+                route.accept(&mutated, NOW),
+                Err(AssertionRejection::RouteBindingMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn shape_freshness_and_user_verification_faults_each_refuse() {
+        let route = route();
+
+        let mut wrong_schema = assertion();
+        wrong_schema.schema_version = "ratahq-provider-assertion/2".to_owned();
+        assert_eq!(
+            route.accept(&wrong_schema, NOW),
+            Err(AssertionRejection::SchemaVersionUnknown)
+        );
+
+        let mut wrong_class = assertion();
+        wrong_class.factor_class = FactorClass::PasswordEquivalent;
+        assert_eq!(
+            route.accept(&wrong_class, NOW),
+            Err(AssertionRejection::FactorClassNotPermitted)
+        );
+
+        let mut presence_only = assertion();
+        presence_only.user_verification = false;
+        assert_eq!(
+            route.accept(&presence_only, NOW),
+            Err(AssertionRejection::UserVerificationMissing)
+        );
+
+        let mut unbound_evidence = assertion();
+        unbound_evidence.verifier_evidence_digest = "not-a-digest".to_owned();
+        assert_eq!(
+            route.accept(&unbound_evidence, NOW),
+            Err(AssertionRejection::EvidenceDigestMalformed)
+        );
+
+        // Expired, and not-yet-valid beyond the accepted skew.
+        assert_eq!(
+            route.accept(&assertion(), UnixSeconds::new(1_400)),
+            Err(AssertionRejection::OutsideValidityWindow)
+        );
+        assert_eq!(
+            route.accept(&assertion(), UnixSeconds::new(990)),
+            Err(AssertionRejection::OutsideValidityWindow)
+        );
+
+        // Inside its own validity window but older than the route's freshness bound.
+        assert_eq!(
+            route.accept(&assertion(), UnixSeconds::new(1_200)),
+            Err(AssertionRejection::StaleBeyondMaxAge)
+        );
+    }
+
+    #[test]
+    fn an_unsatisfiable_route_is_refused_at_construction() {
+        let mut no_class: ProviderRouteWire = route().into();
+        no_class.permitted_factor_classes.clear();
+        assert!(matches!(
+            ProviderRoute::new(no_class).unwrap_err(),
+            AuthnError::ProviderRouteRefused {
+                reason_class: REASON_ROUTE_FACTOR_CLASS_SET_EMPTY,
+                ..
+            }
+        ));
+
+        let mut zero_age: ProviderRouteWire = route().into();
+        zero_age.max_assertion_age_seconds = 0;
+        assert!(matches!(
+            ProviderRoute::new(zero_age).unwrap_err(),
+            AuthnError::ProviderRouteRefused {
+                reason_class: REASON_ROUTE_ZERO_MAX_AGE,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn assertions_round_trip_and_their_digest_tracks_every_identity_field() {
+        let assertion = assertion();
+        let encoded = serde_json::to_string(&assertion).unwrap();
+        let decoded: ProviderAssertion = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(assertion, decoded);
+        assert_eq!(assertion.assertion_digest(), decoded.assertion_digest());
+        assert!(
+            serde_json::from_str::<ProviderAssertion>(&encoded.replace('{', "{\"extra\":1,"))
+                .is_err(),
+            "deny_unknown_fields must refuse an extended shape"
+        );
+
+        let mut other_credential = assertion.clone();
+        other_credential.credential_handle = CredentialHandle::new("credential.aaa-002").unwrap();
+        assert_ne!(
+            assertion.assertion_digest(),
+            other_credential.assertion_digest()
+        );
+        let mut presence_only = assertion.clone();
+        presence_only.user_verification = false;
+        assert_ne!(
+            assertion.assertion_digest(),
+            presence_only.assertion_digest()
+        );
+    }
+}

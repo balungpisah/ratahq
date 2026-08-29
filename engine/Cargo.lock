@@ -1026,11 +1026,13 @@ dependencies = [
 name = "ratahq-authn"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "pretty_assertions",
  "ratahq-engine",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror",
 ]
 
@@ -1039,7 +1041,6 @@ name = "ratahq-authz"
 version = "0.1.0"
 dependencies = [
  "pretty_assertions",
- "ratahq-engine",
  "serde",
  "serde_json",
  "sha2 0.10.9",

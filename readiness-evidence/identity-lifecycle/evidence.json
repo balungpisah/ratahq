@@ -1,0 +1,158 @@
+{
+  "evidence_object_version": "1.0.0",
+  "ledger_row": "Identity and access / canonical human, membership, and conflict lifecycle",
+  "canonical_card": "knowledge/architecture/identity-context-and-external-account-binding.md",
+  "supporting_card": "knowledge/architecture/tenant-and-application-registry.md",
+  "lifecycle_state_claimed": "implemented",
+  "lifecycle_states_not_claimed": [
+    "integrated",
+    "production-validated"
+  ],
+
+  "claim": "At commit 5c4877c, engine/ratahq-identity implements the canonical-person, application-membership, and binding lifecycle of the identity card as an in-process, deterministic, fail-closed aggregate with 55 executable test functions, all passing from a clean --locked invocation. The implemented contract is: one canonical ratahq_engine::SubjectId per person record; at most one pair-reserving membership per (SubjectId, ApplicationId) across all five pair-reserving states; at most one binding holding the reservation for one exact versioned external key; exactly one immutable owning TenantId per application, consumed from the registry and never invented; the card's complete membership and binding transition tables as total functions, with every non-edge refused by a typed error; explicit provisional, suspected-duplicate, and contested uncertainty states with a fail-closed portable-influence query that refuses under each; create disjoint from reactivate; link, unlink, leave, close, and rejoin-with-fresh-identifiers; adjudicated merge that retains a per-relation origin-human audit trail; and erroneous-merge split that reattributes only to the recorded origin human, refusing any other assignment. This is a claim about the STATIC AND UNIT layers for the exact source at that commit. It is NOT a claim of correctness, privacy, Sybil resistance, or production readiness, and it evidences NOTHING about OAuth or provider round-trips against a real identity provider, cross-application correlation attacks against a deployed system, uniqueness under real concurrency, storage, crash/retry, restore, or migration.",
+
+  "owner": {
+    "role": "Identity owner plus independent identity adjudicator",
+    "holder": "operator (single-person project)",
+    "separation_of_duties": "none available; the card requires an Identity owner, a SEPARATELY ACCOUNTABLE identity adjudicator, an independent reviewer, and an appeal body. All four roles are modeled in code as distinct IdentityActorRole values with distinct authority, and the code refuses cross-role action — but in this deployment one person would hold every role, so the role separation is enforced against the software and not against the operator. The author of the code, the author of this evidence, and its only reviewer are the same person."
+  },
+
+  "source_identity": {
+    "repository": "ratahq",
+    "git_commit": "5c4877c",
+    "branch": "main",
+    "artifacts": [
+      "engine/ratahq-identity/src/lib.rs",
+      "engine/ratahq-identity/src/domain.rs",
+      "engine/ratahq-identity/src/error.rs",
+      "engine/ratahq-identity/src/event.rs",
+      "engine/ratahq-identity/src/membership.rs",
+      "engine/ratahq-identity/src/person.rs",
+      "engine/ratahq-identity/src/register.rs"
+    ],
+    "working_tree": "the ratahq-identity stub is replaced by the seven module files above; no other crate, the workspace manifest, and the readiness checklist are unchanged"
+  },
+
+  "build_and_configuration_identity": {
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+    "edition": "2024",
+    "dependency_resolution": "cargo --locked; engine/Cargo.lock is authoritative and was not regenerated. ratahq-identity adds no dependency beyond the four already declared in its stub manifest (ratahq-engine, serde, serde_json, sha2, thiserror) plus pretty_assertions as a dev-dependency.",
+    "profile": "test (unoptimized + debuginfo)",
+    "features": "default; no feature flags were toggled",
+    "platform": "darwin 25.5.0, aarch64",
+    "lints": "unsafe_code = forbid; clippy::unwrap_used = deny; clippy::expect_used = deny. #![allow(clippy::unwrap_used)] appears only inside #[cfg(test)] modules."
+  },
+
+  "method": {
+    "gate_script": "scripts/readiness/identity_lifecycle.sh",
+    "steps": [
+      "record rustc and cargo versions",
+      "cargo test --locked --manifest-path engine/Cargo.toml -p ratahq-identity",
+      "require that each of the 50 named journey tests the ledger row demands exists as a 'fn <name>(' in engine/ratahq-identity/src, so a rename or deletion cannot silently drop a journey while the suite stays green",
+      "refuse if fewer than 40 test functions exist in the crate (density guard)",
+      "print the layers the gate does NOT evidence",
+      "print IDENTITY_LIFECYCLE_OK only when every prior step succeeded"
+    ],
+    "static_analysis_delegation": "cargo fmt --check and cargo clippy -D warnings are deliberately NOT re-run by this gate; they are owned by the workspace's own check scripts. Duplicating them would let two gates disagree about the same evidence. Both were run manually for this capture and are recorded under results."
+  },
+
+  "results": {
+    "unit_suite": {
+      "command": "cargo test -p ratahq-identity --locked (from engine/)",
+      "outcome": "pass",
+      "test_functions_executed": 55,
+      "breakdown": {
+        "register (ceremonies, lifecycle, resolution, merge, split, authority, privacy, determinism)": 36,
+        "domain (identifiers, adapter namespace selection, canonical keys, handles, bounded authentication)": 6,
+        "membership (both transition tables, pair reservation, terminal closure, bounded participation)": 6,
+        "person (dispositions, uncertainty projection, influence-eligibility predicate, serde)": 5,
+        "event (journal round trip, credential exclusion, dependency fence)": 2
+      }
+    },
+    "static_analysis": {
+      "cargo clippy -p ratahq-identity --all-targets -- -D warnings": "pass, no diagnostics",
+      "cargo fmt --all -- --check (from engine/)": "pass, no diff"
+    },
+    "workspace_regression": {
+      "command": "cargo test --locked (from engine/, all eight crates)",
+      "outcome": "pass; no other crate changed"
+    },
+    "gate": {
+      "command": "sh scripts/readiness/identity_lifecycle.sh",
+      "outcome": "IDENTITY_LIFECYCLE_OK",
+      "required_journey_tests_asserted": 50,
+      "required_journey_tests_missing": 0
+    },
+    "source_size_lines": {
+      "domain.rs": 712,
+      "error.rs": 202,
+      "event.rs": 289,
+      "lib.rs": 125,
+      "membership.rs": 589,
+      "person.rs": 413,
+      "register.rs": 4267
+    }
+  },
+
+  "gate_mapping": {
+    "One actual human has one intended active canonical SubjectId": "person records are keyed by SubjectId and a second create for the same identifier refuses with SubjectAlreadyExists (one_subject_identifier_can_never_be_created_twice). A merge marks the duplicate root Superseded{continuing}, uncontrolled, and permanently influence-ineligible (merge_supersedes_the_duplicate_relation_without_copying_authority). The register cannot represent two active canonical roots for one human that it has been told are one human; it CANNOT detect that two roots it has not been told about are one human, which is the epistemic limit the card states and this row does not close.",
+    "Each application has one owning tenant": "applications map to exactly one TenantId, consumed via register_application; re-registration under a different tenant refuses with ApplicationTenantImmutable, an unregistered application refuses every command, and every authoritative membership transition revalidates the tenant (an_application_has_exactly_one_immutable_owning_tenant).",
+    "Corrupt or uncertain binding cannot multiply portable influence or grant/transfer authority": "PortableInfluenceEligibility has no public constructor; the only source is influence_eligibility, which refuses with a named reason class for provisional, suspected-duplicate, contested, non-canonical, non-current-control, and non-active-epoch persons, and for an unknown subject (influence_eligibility_refuses_for_every_uncertain_identity, every_uncertainty_state_refuses_portable_influence). A quarantined binding retains its uniqueness reservation and resolves no login. No transition copies a role, grant, claim, or authority: merge rebinds only individually authorized bindings and quarantines the rest.",
+    "False merge is repairable without claim laundering": "MergeRecord retains, per relation, the human it belonged to before the merge and the exact outcome applied. split_merge validates every assignment against that recorded origin BEFORE mutating anything and refuses any other assignment with ClaimLaunderingRefused; an unassigned relation refuses with SplitAssignmentIncomplete; an ambiguous relation is suspended and its bindings quarantined; a restored human comes back uncontrolled and provisional with a fresh membership ID and handle (an_erroneous_merge_splits_back_to_the_humans_it_joined, a_split_refuses_to_launder_a_relation_onto_another_human).",
+    "Fail closed; quarantine affected identity/membership; freeze risky effects": "every failure path is a typed IdentityError refusal; no command returns a partial or defaulted result. record_compromise suspends every pair-reserving membership and quarantines every live binding under the exhaustive dependency fence (compromise_suspends_every_membership_and_quarantines_every_binding).",
+    "Revoke/challenge sessions; invalidate/rebuild derivatives; notify/remedy": "MODELED AS A BOUNDARY, NOT IMPLEMENTED. Each accepted transition journals a DependencyFence declaring which of the five dependency classes must be revoked, closed, or invalidated. This crate performs none of them. See limitations."
+  },
+
+  "raw_result_location": {
+    "reproducible_gate": "scripts/readiness/identity_lifecycle.sh",
+    "journey_to_test_map": "embedded in the gate script, grouped by the journey names the ledger row uses",
+    "raw_machine_output": "NOT RETAINED as a file. The gate is cheap to re-run (about 20 seconds warm). That is a weaker form of retention than the card asks for and is recorded as a limitation below.",
+    "how_to_reproduce": "sh scripts/readiness/identity_lifecycle.sh"
+  },
+
+  "limitations": [
+    "MODELED AS A BOUNDARY — DEPENDENCY FENCING IS DECLARED, NOT PERFORMED. event::DependencyFence records that a transition requires sessions, OAuth artifacts, subscriptions, deliveries, projections, and control notices to be revoked, closed, or invalidated. The crate revokes nothing outside itself: sessions, OAuth grants, event subscriptions, projections, and caches belong to ratahq-authn, ratahq-authz, and modules that do not exist yet. The card's requirement that incomplete dependency coverage makes the affected effect unavailable is therefore STATED IN THE LOG AND ENFORCED NOWHERE. This is the single largest gap between the card and this wave.",
+    "MODELED AS A BOUNDARY — THE TENANT AND APPLICATION REGISTRY. ApplicationId -> TenantId is consumed as a validated fact. Application records, lifecycle states, credentials, quotas, genesis, tenant-change successor registration, and application suspension/deletion are a later wave. The card's tenant-change-successor and application-suspension/deletion membership journeys are consequently NOT evidenced: no test drives them, because the registry transitions that trigger them do not exist.",
+    "MODELED AS A BOUNDARY — THE CANONICAL-PERSON CONTINUITY CONTRACT. PersonControlRisk, ControllerGrant lineage, field/object-scoped PersonDataDisposition, retention, erasure, and the full exact current-effect predicate are represented only by the ControlState axis, the PersonDisposition set, and the tombstoned terminal states. Erasure/tombstone journeys are reachable in the state machines but are not driven end to end, and no data is actually minimized or erased.",
+    "MODELED AS A BOUNDARY — PARTICIPATION EPOCHS. An epoch is an identifier plus a status with one reservation per subject. The epoch aggregate's own lifecycle, the exit and re-entry journeys, and participation invalidation positions belong to a separate card. Exit/re-entry is therefore NOT evidenced.",
+    "MODELED AS A BOUNDARY — CRYPTOGRAPHIC PROOF. ProofClass records what class of proof a caller ASSERTS it performed. This crate verifies no signature, no token, no PKCE, no issuer metadata, and no challenge. AuthenticatedPrincipal is a claim by the caller that bounded control was established. An adapter that lies produces input this crate cannot distinguish from honest input.",
+    "NO OAUTH OR PROVIDER ROUND-TRIPS. The row requires create-or-bind, login, invitation, provider deletion/reassignment, and hostile-signup journeys against a real provider: malicious issuer metadata, scope confusion, issuer mix-up, provider-subject recycling, session swapping, stolen invitation, and link CSRF/replay. NONE of that is evidenced. The OAuth route here is exercised only through an in-process ProviderAdapter that mints a canonical key. Provider-subject recycling is supported structurally (namespace-version advance yields a different key) but is not tested against a provider that actually recycles.",
+    "NO CROSS-APPLICATION CORRELATION ATTACK AGAINST A DEPLOYED SYSTEM. The paired privacy test here compares the two serialized ApplicationMembershipViews one human produces in two applications and proves they share no field value, and that resolution outcomes carry no canonical or internal identifier. It does NOT test timing, delivery IDs, error-shape differences, logs, metrics, support tooling, caches, or exports, because none of those exist yet. Two residual channels are known and open: (a) membership handles are derived deterministically from ONE operator-held HandleDerivationKey, so a holder of that key can correlate handles across applications — the operator already owns the canonical subject, so this grants no authority the operator lacks, but the key is held by value in the aggregate and is NOT under a custody boundary; (b) a provider-public or tenant-scoped external key reserved by a membership in another application resolves as `unbound`, and the subsequent create then refuses with a conflict, so a determined caller can behaviourally distinguish 'never seen' from 'reserved elsewhere'. Closing (b) requires application-scoped provider namespaces, which the adapter contract supports and this crate does not mandate.",
+    "NO CONCURRENCY, STORAGE, CRASH, RETRY, OR RESTORE EVIDENCE. Every command is a single-threaded mutation of an in-memory aggregate. The card requires uniqueness tests across primary storage, replicas, failover, backup/restore, migration, cache, and delayed events, and model/CONCURRENCY tests for every transition. Serializable pair and key reservation under real contention, idempotent retry, crash at each staged write, old-handle replay against a store, and restore reconciliation are ALL absent. The register is serde-round-trippable so a store adapter can persist it, and the event log is deterministic so it can be journalled — neither is a store, and neither is evidence that a store would preserve these invariants.",
+    "NO IDENTITY ASSURANCE EVALUATION. The card requires a stated false-merge rate, missed-duplicate rate, subgroup harms, operator/adjudicator abuse analysis, residual Sybil risk, and review latency. None exists. The crate performs NO duplicate detection at all: a suspected duplicate is an input the operator supplies, never a conclusion the software reaches. That is deliberate — no name, email, device, activity, or graph-similarity input exists anywhere in the API, so the release-blocking failure 'treats a name/email/device/graph match as identity truth' is unreachable by construction — but it means the missed-duplicate rate of this system is entirely a property of the operator's manual process and is unmeasured.",
+    "THE ADJUDICATOR IS A ROLE TOKEN, NOT AN INDEPENDENT PERSON. Merge, split, case opening and closure, reactivation, supersession, and tombstoning all require IdentityActorRole::IdentityAdjudicator, and every other role is refused. The software cannot verify that the holder of that role is separately accountable from the subject controller. In a single-person deployment they are the same human, which defeats the separation the card requires while satisfying the code's check.",
+    "PROVIDER SUBJECTS MUST FIT THE CANONICAL IDENTIFIER CHARSET. All identifiers, including provider subjects and issuers, are restricted to ASCII alphanumerics plus '-', '_', '.', at most 128 bytes. Real OIDC subjects and issuers routinely exceed that. A production adapter must canonicalize into this charset and record the transformation in its namespace version; no such adapter exists, and a lossy canonicalization would be a uniqueness defect this crate cannot detect.",
+    "MERGE HANDLES ONE DUPLICATE AT A TIME AND REFUSES OVER A LEAVING RELATION. The card's merge covers 'two or more' SubjectIds; merge_persons takes exactly one continuing and one duplicate, so an N-way merge is N-1 sequential cases. A merge is refused outright while any involved membership is `leaving`, rather than driving it to `terminated` first as the card's table permits; that is more conservative than the card and is a deliberate simplification, not a match.",
+    "NO PRESENTATION-ALIAS OR ROLE JOURNEYS. MembershipRecord carries presentation aliases and application-asserted roles as fields and the application view exposes only that membership's own aliases, but no command adds, changes, or scopes an alias, and no test drives alias privacy across recipients or communities.",
+    "SINGLE-PERSON REVIEW AND UNRETAINED RAW OUTPUT. No independent reviewer has sampled these claims back to raw evidence, and raw machine output is not content-addressed. See reviewer and raw_result_location."
+  ],
+
+  "reviewer": {
+    "status": "pending independent review",
+    "reviewed_by": null,
+    "reviewed_at": null,
+    "note": "No independent reviewer has sampled these claims back to raw evidence, and no separately accountable identity adjudicator exists. Under the ledger's release-blocking rules, self-approval where separation is required blocks release. This row is recorded as implemented on local verification bound to exact artifacts, and cannot advance to integrated or production-validated on this evidence. The row-state decision belongs to the orchestrator, not to this object."
+  },
+
+  "capture_time": "2026-08-30",
+
+  "expiry": "identity policy, person, or membership epoch — and immediately on any change to engine/ratahq-identity",
+
+  "expiry_detail": "This object is bound to commit 5c4877c and to the exact contents of the seven files listed under source_identity.artifacts. It expires the moment any of them changes, because the test counts, the journey-to-test map in the gate, and every claim above are derived from that exact tree. It also expires on any change to the identity card or the tenant/application registry card, since the vocabulary and cardinalities are transcribed from them.",
+
+  "re_review_triggers": [
+    "a signup route is added, removed, or changed (OAuth, direct signup, invitation, governed migration)",
+    "a proofing provider or provider namespace scope contract changes, including any adapter that canonicalizes provider subjects into the crate's identifier charset",
+    "application ownership semantics change, or the tenant and application registry wave lands and replaces the consumed ApplicationId -> TenantId fact",
+    "the recovery, compromise, or controller-grant contract changes",
+    "the merge or erroneous-merge split contract changes, including the audit fields a split relies on to reattribute without laundering",
+    "any false-merge or missed-duplicate evidence becomes available, or any automated duplicate-detection signal is introduced (which would be a material widening of this crate's claims and must be re-captured, not annotated)",
+    "the privacy boundary changes: the application-visible view gains a field, handle derivation changes, or a residual correlation channel named in the limitations is closed or widened",
+    "a store adapter persists the identity aggregate or its event log, at which point concurrency, crash/retry, and restore evidence becomes required and this row's evidence is insufficient for integrated",
+    "a deployment target exists, at which point the OAuth round-trip and cross-application correlation journeys the row names become testable and must be captured",
+    "a separately accountable identity adjudicator or an independent reviewer becomes available, which would change the reviewer field and the separation-of-duties limitation",
+    "a test function in engine/ratahq-identity is added, removed, or renamed",
+    "a dependency, Cargo.lock entry, or the rustc/cargo toolchain version changes"
+  ]
+}
