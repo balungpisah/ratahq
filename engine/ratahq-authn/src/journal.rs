@@ -58,6 +58,8 @@ pub enum AuthnEventKind {
     SessionFamilyRevoked,
     /// A recovery attempt was opened.
     RecoveryOpened,
+    /// A recovery attempt's policy-required independent factors were challenged and counted.
+    RecoveryFactorsChallenged,
     /// A recovery attempt entered quarantine, and the subject's sessions were revoked.
     RecoveryQuarantined,
     /// Bounded control was restored by recovery.
@@ -78,6 +80,7 @@ impl AuthnEventKind {
             Self::SessionRevoked => "session-revoked",
             Self::SessionFamilyRevoked => "session-family-revoked",
             Self::RecoveryOpened => "recovery-opened",
+            Self::RecoveryFactorsChallenged => "recovery-factors-challenged",
             Self::RecoveryQuarantined => "recovery-quarantined",
             Self::RecoveryControlRestored => "recovery-control-restored",
             Self::RecoveryRefused => "recovery-refused",

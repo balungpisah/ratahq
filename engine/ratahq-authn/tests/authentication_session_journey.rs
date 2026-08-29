@@ -11,12 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_authn::{
     ApplicationId, AssuranceCatalog, AssuranceProfile, AssuranceProfileId, AuthenticationFact,
-    AuthnError, AuthnEventKind, AuthnJournal, CeremonyId, CredentialHandle, FactorClass,
-    IssuedSession, PROVIDER_ASSERTION_SCHEMA_VERSION, ProviderAssertion, ProviderIssuerId,
-    ProviderNamespaceId, ProviderRoute, ProviderRouteWire, ProviderVerificationOutcome,
-    RecoveryAttemptId, RecoveryCeremony, RecoveryFactor, RecoveryPolicy, RevocationCause,
-    RevocationState, SessionAuthority, SessionId, SessionRejection, SessionSigner, SessionStore,
-    SessionVerificationKey, SigningKeyId, StepUpBoundary, SubjectBinding, TenantId, UnixSeconds,
+    AuthnError, AuthnEventKind, AuthnJournal, CeremonyId, CredentialHandle, FactConsumptionLedger,
+    FactorClass, IssuedSession, PROVIDER_ASSERTION_SCHEMA_VERSION, ProviderAssertion,
+    ProviderIssuerId, ProviderNamespaceId, ProviderRoute, ProviderRouteRegistry, ProviderRouteWire,
+    ProviderVerificationOutcome, RecoveryAttemptId, RecoveryCeremony, RecoveryFactor,
+    RecoveryPolicy, RevocationCause, RevocationState, SessionAuthority, SessionId,
+    SessionRejection, SessionSigner, SessionStore, SessionVerificationKey, SigningKeyId,
+    StepUpBoundary, SubjectBinding, TenantId, UnixSeconds,
 };
 use ratahq_engine::SubjectId;
 use sha2::{Digest, Sha256};
@@ -28,7 +29,13 @@ const NAMESPACE_PASSKEY: &str = "namespace.first-party";
 const NAMESPACE_RECOVERY: &str = "namespace.recovery";
 const PROFILE_PASSKEY: &str = "assurance.passkey-verified.v1";
 const PROFILE_RECOVERY: &str = "assurance.recovery-bounded.v1";
+/// The weakest declared profile. It exists so a recovery whose factors established no user
+/// verification has an honest place to land instead of being restored under a profile whose
+/// `requires_user_verification` it never met.
+const PROFILE_RECOVERY_PRESENCE: &str = "assurance.recovery-presence.v1";
 const KEY_ID: &str = "session-signing-key.v1";
+/// The deployment's declared window for spending a ceremony's evidence on a session.
+const MAX_FACT_AGE_SECONDS: u64 = 300;
 const EVIDENCE_DIGEST: &str =
     "sha256:2222222222222222222222222222222222222222222222222222222222222222";
 
@@ -77,10 +84,26 @@ fn catalog() -> AssuranceCatalog {
             StepUpBoundary::RecoveryChange,
         ]),
     };
+    let recovery_presence = AssuranceProfile {
+        profile: profile_id(PROFILE_RECOVERY_PRESENCE),
+        factor_class: FactorClass::RecoveryCredential,
+        permitted_provider_namespaces: BTreeSet::from([namespace(NAMESPACE_RECOVERY)]),
+        requires_user_verification: false,
+        absolute_session_lifetime_seconds: 300,
+        idle_session_lifetime_seconds: 150,
+        rank: 5,
+        step_up_boundaries: BTreeSet::from([
+            StepUpBoundary::Export,
+            StepUpBoundary::ExternalAccountBinding,
+            StepUpBoundary::CredentialManagement,
+            StepUpBoundary::RecoveryChange,
+        ]),
+    };
     AssuranceCatalog::new(
         BTreeMap::from([
             (profile_id(PROFILE_PASSKEY), passkey),
             (profile_id(PROFILE_RECOVERY), recovery),
+            (profile_id(PROFILE_RECOVERY_PRESENCE), recovery_presence),
         ]),
         profile_id(PROFILE_RECOVERY),
     )
@@ -137,7 +160,7 @@ fn authority(signer: &SessionSigner) -> SessionAuthority {
         SigningKeyId::new(KEY_ID).unwrap(),
     )
     .unwrap();
-    SessionAuthority::new(key, catalog())
+    SessionAuthority::new(key, catalog(), MAX_FACT_AGE_SECONDS).unwrap()
 }
 
 struct Journey {
@@ -145,6 +168,8 @@ struct Journey {
     signer: SessionSigner,
     store: SessionStore,
     revocations: RevocationState,
+    routes: ProviderRouteRegistry,
+    consumed: FactConsumptionLedger,
     journal: AuthnJournal,
 }
 
@@ -156,6 +181,8 @@ impl Journey {
             signer,
             store: SessionStore::new(),
             revocations: RevocationState::new(),
+            routes: ProviderRouteRegistry::from_iter([route()]),
+            consumed: FactConsumptionLedger::new(),
             journal: AuthnJournal::new(),
         }
     }
@@ -174,22 +201,32 @@ impl Journey {
             &binding(subject),
             self.authority.catalog(),
             &profile_id(PROFILE_PASSKEY),
+            &self.revocations,
         )
         .unwrap()
     }
 
     fn issue(&mut self, fact: &AuthenticationFact, id_byte: u8, at: UnixSeconds) -> IssuedSession {
-        self.authority
-            .issue(
-                &self.signer,
-                fact,
-                SessionId::from_csprng_bytes([id_byte; 32]),
-                &mut self.store,
-                &self.revocations,
-                at,
-                &mut self.journal,
-            )
-            .unwrap()
+        self.try_issue(fact, id_byte, at).unwrap()
+    }
+
+    fn try_issue(
+        &mut self,
+        fact: &AuthenticationFact,
+        id_byte: u8,
+        at: UnixSeconds,
+    ) -> Result<IssuedSession, AuthnError> {
+        self.authority.issue(
+            &self.signer,
+            fact,
+            SessionId::from_csprng_bytes([id_byte; 32]),
+            &mut self.store,
+            &self.revocations,
+            &self.routes,
+            &mut self.consumed,
+            at,
+            &mut self.journal,
+        )
     }
 
     fn verify(
@@ -323,9 +360,11 @@ fn the_recovery_journey_revokes_existing_sessions_and_refuses_an_assurance_upgra
     ceremony
         .challenge_factors(
             &mut attempt,
+            // A second enrolled passkey is the one approved factor that performs a
+            // user-verifying ceremony, so this recovery can reach a profile that requires it.
             BTreeSet::from([
+                RecoveryFactor::AdditionalPasskey,
                 RecoveryFactor::PreEnrolledRecoveryCode,
-                RecoveryFactor::DelayedManualReview,
             ]),
             UnixSeconds::new(2_010),
             &mut journey.journal,
@@ -355,6 +394,7 @@ fn the_recovery_journey_revokes_existing_sessions_and_refuses_an_assurance_upgra
                 &binding,
                 profile_id(PROFILE_PASSKEY),
                 CeremonyId::new("ceremony.recovery-1").unwrap(),
+                &journey.revocations,
                 UnixSeconds::new(2_400),
                 &mut journey.journal,
             )
@@ -369,6 +409,7 @@ fn the_recovery_journey_revokes_existing_sessions_and_refuses_an_assurance_upgra
             &binding,
             profile_id(PROFILE_RECOVERY),
             CeremonyId::new("ceremony.recovery-1").unwrap(),
+            &journey.revocations,
             UnixSeconds::new(2_400),
             &mut journey.journal,
         )
@@ -482,6 +523,7 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
                 &binding,
                 profile_id(PROFILE_PASSKEY),
                 CeremonyId::new("ceremony.recovery-51").unwrap(),
+                &journey.revocations,
                 UnixSeconds::new(2_400),
                 &mut journey.journal,
             )
@@ -489,13 +531,35 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
         AuthnError::RecoveryRefused { .. }
     ));
 
-    // The bounded profile restores, and its fact carries no manufactured user verification.
-    let restored = ceremony
+    // Regression (blocker 2): this journey used to CODIFY the hole — it restored under
+    // PROFILE_RECOVERY, whose requires_user_verification is true, from factors that verified
+    // no user at all, and then issued a session under it. Both halves must refuse: the
+    // restoration, because recovery may not bound itself to a requirement it did not meet.
+    let error = ceremony
         .restore_control(
             &mut attempt,
             &binding,
             profile_id(PROFILE_RECOVERY),
             CeremonyId::new("ceremony.recovery-51").unwrap(),
+            &journey.revocations,
+            UnixSeconds::new(2_400),
+            &mut journey.journal,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, AuthnError::RecoveryRefused { .. }),
+        "a profile requiring user verification must refuse a recovery that established none,          got {error:?}"
+    );
+
+    // The presence-bounded profile declares no such requirement, so this recovery lands
+    // there — weaker still, and honest about what it proved.
+    let restored = ceremony
+        .restore_control(
+            &mut attempt,
+            &binding,
+            profile_id(PROFILE_RECOVERY_PRESENCE),
+            CeremonyId::new("ceremony.recovery-51").unwrap(),
+            &journey.revocations,
             UnixSeconds::new(2_400),
             &mut journey.journal,
         )
@@ -509,7 +573,10 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
     );
 
     let recovered = journey.issue(&restored, 0x52, UnixSeconds::new(2_400));
-    assert_eq!(recovered.claim.assurance_profile.as_str(), PROFILE_RECOVERY);
+    assert_eq!(
+        recovered.claim.assurance_profile.as_str(),
+        PROFILE_RECOVERY_PRESENCE
+    );
     assert!(journey.verify(&recovered, 2_500).is_ok());
 
     // The recovered session's profile does not satisfy the strong profile, and it faces
@@ -517,7 +584,10 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
     let catalog = catalog();
     assert!(
         !catalog
-            .satisfies(&profile_id(PROFILE_RECOVERY), &profile_id(PROFILE_PASSKEY))
+            .satisfies(
+                &profile_id(PROFILE_RECOVERY_PRESENCE),
+                &profile_id(PROFILE_PASSKEY)
+            )
             .unwrap()
     );
     for boundary in [
@@ -536,6 +606,77 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
                 .unwrap()
         );
     }
+}
+
+#[test]
+fn a_compromised_subjects_retained_authentication_fact_cannot_mint_a_replacement_session() {
+    // Regression (blocker 1), end to end through the public API only.
+    //
+    // The attack the second adversarial review found: an attacker who holds the
+    // AuthenticationFact from a login — the fact was `Clone`, carried no consumption record,
+    // and was never re-checked against live state — waits for the subject to report the
+    // credential compromised. The compromise advances the binding epoch and every existing
+    // session dies. The attacker then presents the SAME fact with a fresh session identifier
+    // and `issue` mints a session stamped with the NEW epoch, which verifies. Revocation
+    // killed the sessions and left the thing that mints them untouched.
+    let mut journey = Journey::new();
+    let retained = journey.authenticate("canonical-subject-0001", "ceremony.0001");
+    let before = journey.issue(&retained, 0x61, ISSUE_AT);
+    assert!(journey.verify(&before, 1_050).is_ok());
+
+    let binding = binding("canonical-subject-0001");
+    journey.authority.record_compromise(
+        &application(),
+        binding.handle(),
+        Some(&before.verifier),
+        &mut journey.revocations,
+        UnixSeconds::new(1_060),
+        &mut journey.journal,
+    );
+    assert_eq!(
+        journey.verify(&before, 1_070).unwrap_err(),
+        SessionRejection::Revoked(RevocationCause::CredentialCompromise)
+    );
+
+    // The replay refuses. Both guards independently deny it, and the first one reached wins:
+    // the fact was already spent on the session above.
+    let error = journey
+        .try_issue(&retained, 0x62, UnixSeconds::new(1_070))
+        .unwrap_err();
+    assert!(
+        matches!(error, AuthnError::SessionIssueRefused { .. }),
+        "a retained fact must not mint a replacement session, got {error:?}"
+    );
+    assert_eq!(journey.store.len(), 1, "no replacement session was written");
+
+    // Even an unspent fact minted before the compromise is refused, so single use is not the
+    // only thing standing between the attacker and a session.
+    let mut second = Journey::new();
+    let unspent = second.authenticate("canonical-subject-0001", "ceremony.0002");
+    second.authority.record_compromise(
+        &application(),
+        binding.handle(),
+        None,
+        &mut second.revocations,
+        UnixSeconds::new(1_060),
+        &mut second.journal,
+    );
+    assert!(
+        matches!(
+            second
+                .try_issue(&unspent, 0x63, UnixSeconds::new(1_070))
+                .unwrap_err(),
+            AuthnError::SessionIssueRefused { .. }
+        ),
+        "a fact minted below the live epoch must not issue"
+    );
+    assert!(second.store.is_empty());
+
+    // The subject's own fresh ceremony after the compromise still works, so the refusal is
+    // the stale evidence and not a lockout.
+    let fresh = second.login("canonical-subject-0001", "ceremony.0003", 0x64);
+    assert_eq!(fresh.claim.session_epoch.as_u64(), 1);
+    assert!(second.verify(&fresh, 1_080).is_ok());
 }
 
 #[test]

@@ -64,6 +64,42 @@
 //!   recipient assurance, incident controls — is represented only by prohibitions outranking
 //!   permissions within a single set.
 //!
+//! # One trusted construction path for authority
+//!
+//! The governing rule of this crate: **a type that carries or confers authority has exactly one
+//! trusted construction path, and public `Deserialize` is never one of them.**
+//!
+//! Deriving `Deserialize` on such a type creates a second construction path that reaches a live
+//! authority position having run none of the checks the first one runs. It is not a smaller
+//! version of the same door; it is a door with no lock, and no amount of validation performed
+//! *after* the value exists can recover what deserialization has already decided — a JSON object
+//! repeating a key has collapsed to its last occurrence before any validator sees it.
+//!
+//! So every authority-carrying type here is `Serialize`-only:
+//! [`policy::PolicySet`], [`policy::ActivatedPolicySet`], [`policy::ApplicationPolicyHistory`],
+//! [`policy::PolicyRegistry`], [`delegation::DelegationGrant`], [`delegation::DelegationLedger`],
+//! [`registry::ContextRegistry`], [`registry::ActorRecord`], [`cache::CacheEntry`],
+//! [`cache::DecisionCache`], [`decision::AuthoritativePermit`], and [`decision::Authorization`].
+//!
+//! Persistence goes through private wire structs and a validating constructor that re-checks
+//! every invariant before the value becomes usable:
+//!
+//! - [`policy::PolicyRegistry::restore`] and [`registry::ContextRegistry::restore`] take stored
+//!   bytes and refuse anything the live constructors would have refused;
+//! - a delegation ledger's admissibility is not a property of the ledger alone, so stored bytes
+//!   become an inert [`delegation::StoredDelegationLedger`] and
+//!   [`pdp::PolicyDecisionPoint::restore`] replays every grant through the same derivation
+//!   [`pdp::PolicyDecisionPoint::grant_delegation`] uses;
+//! - [`decision::AuthoritativePermit`] has no restore path at all, because a permit is a
+//!   capability rather than durable state; it is minted only by
+//!   [`pdp::PolicyDecisionPoint::authorize`] and must be checked against current state with
+//!   [`pdp::PolicyDecisionPoint::revalidate`] before it is acted on.
+//!
+//! Types that are *reports* or *inputs* — [`decision::Decision`], [`decision::DecisionRequest`],
+//! [`decision::DecisionTrace`], [`delegation::DelegationRequest`], [`policy::PolicyRule`], and
+//! the event-log types — keep `Deserialize`. None of them reaches a live authority position
+//! except by passing through one of the validating constructors above.
+//!
 //! # Determinism
 //!
 //! Every collection is a `BTreeMap`/`BTreeSet`, rule evaluation walks rules in identifier
@@ -80,12 +116,17 @@ pub mod event_log;
 pub mod pdp;
 pub mod policy;
 pub mod registry;
+pub(crate) mod wire;
 
 pub use cache::{CacheEntry, CacheMiss, CacheStatistics, DecisionCache};
 pub use decision::{
     AuthoritativePermit, Authorization, Decision, DecisionRequest, DecisionTrace, DenyReason,
+    PermitStaleness,
 };
-pub use delegation::{DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH};
+pub use delegation::{
+    DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH,
+    StoredDelegationLedger,
+};
 pub use digest::{digest_of, digest_of_value};
 pub use domain::{
     ActionId, ActorId, ApplicationId, ContextEpoch, DelegationId, IdentityCertainty,
@@ -96,7 +137,7 @@ pub use error::AuthzError;
 pub use event_log::{AuthzEvent, AuthzEventLog, AuthzEventRecord, DecisionOutcome};
 pub use pdp::PolicyDecisionPoint;
 pub use policy::{
-    ActivatedPolicySet, ApplicationPolicyHistory, PolicyRegistry, PolicyRule, PolicySet,
-    ResourceScope, RuleEffect,
+    ActivatedPolicySet, ApplicationPolicyHistory, MAX_ACTIVATABLE_POLICY_VERSION,
+    POLICY_VERSION_HEADROOM, PolicyRegistry, PolicyRule, PolicySet, ResourceScope, RuleEffect,
 };
 pub use registry::{ActorRecord, ContextRegistry};

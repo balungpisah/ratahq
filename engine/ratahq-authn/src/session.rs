@@ -33,6 +33,17 @@
 //!
 //! Both checks run on every verification, and both refuse before expiry is even considered.
 //!
+//! # What mints a session is governed by the same rule as the session
+//!
+//! Revoking sessions is not enough if the thing that mints them survives. An
+//! [`AuthenticationFact`] is therefore single-use and re-validated against live state at the
+//! moment of issue: it is not `Clone`, it records the epoch of its family at mint time and is
+//! refused when that epoch has since advanced, it is spent against a
+//! [`FactConsumptionLedger`], it is refused past the authority's declared maximum fact age,
+//! its provider route must still be registered unchanged, and its profile's factor class,
+//! namespace, and user-verification requirement are re-derived rather than trusted. A
+//! credential compromise therefore invalidates the evidence as well as the sessions.
+//!
 //! # Recorded limitations — preserved, not solved
 //!
 //! - **In-memory store.** [`SessionStore`] is a deterministic `BTreeMap`. The selected
@@ -65,12 +76,17 @@ use crate::{
         encode_hex,
     },
     error::{
-        AuthnError, REASON_ASSURANCE_PROFILE_UNKNOWN, REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
-        REASON_SESSION_IDENTIFIER_REUSE, REASON_SESSION_ISSUE_EPOCH_STALE,
-        REASON_SESSION_LIFETIME_OVERFLOW, REASON_SESSION_MALFORMED_KEY,
+        AuthnError, REASON_ASSURANCE_PROFILE_UNKNOWN, REASON_PROFILE_FACTOR_CLASS_MISMATCH,
+        REASON_PROFILE_NAMESPACE_NOT_PERMITTED, REASON_PROFILE_USER_VERIFICATION_MISSING,
+        REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH, REASON_SESSION_FACT_EPOCH_STALE,
+        REASON_SESSION_FACT_REPLAYED, REASON_SESSION_FACT_ROUTE_UNREGISTERED,
+        REASON_SESSION_FACT_STALE, REASON_SESSION_IDENTIFIER_REUSE,
+        REASON_SESSION_ISSUE_EPOCH_STALE, REASON_SESSION_LIFETIME_OVERFLOW,
+        REASON_SESSION_MALFORMED_KEY, REASON_SESSION_ZERO_MAX_FACT_AGE,
     },
-    fact::AuthenticationFact,
+    fact::{AuthenticationFact, FactConsumptionLedger, FactOrigin},
     journal::{AuthnEventKind, AuthnJournal},
+    provider::ProviderRouteRegistry,
 };
 
 /// Domain separator for the session-claim signing message. It is inside the signed bytes,
@@ -562,25 +578,46 @@ impl VerifiedSession {
 // The authority.
 // ---------------------------------------------------------------------------
 
-/// The session authority: the configured verification key plus the declared assurance
-/// catalog. Every lifecycle transition goes through it, and every transition writes to the
-/// journal it is handed.
+/// The session authority: the configured verification key, the declared assurance catalog,
+/// and the declared maximum age of an authentication fact it will mint a session from. Every
+/// lifecycle transition goes through it, and every transition writes to the journal it is
+/// handed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionAuthority {
     verification_key: SessionVerificationKey,
     catalog: AssuranceCatalog,
+    max_authentication_fact_age_seconds: u64,
 }
 
 impl SessionAuthority {
-    pub fn new(verification_key: SessionVerificationKey, catalog: AssuranceCatalog) -> Self {
-        Self {
+    /// Build an authority. `max_authentication_fact_age_seconds` is operator configuration,
+    /// not a constant invented here: it is the window inside which a ceremony's evidence may
+    /// still be spent for a session. Zero is refused, because a zero window would refuse
+    /// every issue for a reason no configuration named.
+    pub fn new(
+        verification_key: SessionVerificationKey,
+        catalog: AssuranceCatalog,
+        max_authentication_fact_age_seconds: u64,
+    ) -> Result<Self, AuthnError> {
+        if max_authentication_fact_age_seconds == 0 {
+            return Err(AuthnError::SessionAuthorityRefused {
+                reason_class: REASON_SESSION_ZERO_MAX_FACT_AGE,
+                detail: "a zero maximum authentication-fact age is never satisfiable".to_owned(),
+            });
+        }
+        Ok(Self {
             verification_key,
             catalog,
-        }
+            max_authentication_fact_age_seconds,
+        })
     }
 
     pub fn catalog(&self) -> &AssuranceCatalog {
         &self.catalog
+    }
+
+    pub fn max_authentication_fact_age_seconds(&self) -> u64 {
+        self.max_authentication_fact_age_seconds
     }
 
     /// Issue a session from an authentication fact.
@@ -589,11 +626,33 @@ impl SessionAuthority {
     /// name a duration — and the epoch is read from the live revocation state, so a session
     /// is never minted below the epoch that would immediately displace it.
     ///
+    /// # The fact is re-validated here, not trusted here
+    ///
+    /// A fact records what agreed with what at ceremony time. That is evidence of a past
+    /// state, and a past state is not authority to act now, so every load-bearing property is
+    /// re-derived against live state before anything is minted:
+    ///
+    /// - the fact's validating **catalog** must still be this authority's catalog, and the
+    ///   profile it names must still resolve, still declare the fact's factor class, still
+    ///   permit its provider namespace, and — the check whose absence let a recovery restore
+    ///   under a requirement it never met — have its `requires_user_verification` actually
+    ///   satisfied by the fact's control facts;
+    /// - the **provider route** that admitted the ceremony must still be registered with the
+    ///   exact configuration it was admitted under, so a withdrawn or tightened route stops
+    ///   issuing rather than merely stopping new admissions;
+    /// - the fact must be **fresh** relative to the authority's declared maximum fact age;
+    /// - the fact's recorded **epoch** must not be below the live effective epoch of its
+    ///   family, so a compromise, logout-all, quarantine, or suspension invalidates the
+    ///   minting evidence and not only the sessions already minted from it;
+    /// - the fact must be **unspent**, and it is spent here, so one ceremony mints at most
+    ///   one session ever. The spend is recorded only after every other check has passed, so
+    ///   a refusal never burns a fact a caller could still legitimately use.
+    ///
     /// The argument list is long on purpose: every one of the signer, the live store, the
-    /// live revocation state, the instant, and the journal is a dependency this transition
-    /// must not be able to skip. Bundling them into a context struct would let a caller
-    /// construct one with a stale or empty revocation state, which is exactly the failure
-    /// this signature makes impossible.
+    /// live revocation state, the live route registry, the live consumption ledger, the
+    /// instant, and the journal is a dependency this transition must not be able to skip.
+    /// Bundling them into a context struct would let a caller construct one with a stale or
+    /// empty revocation state, which is exactly the failure this signature makes impossible.
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &self,
@@ -602,6 +661,8 @@ impl SessionAuthority {
         session_id: SessionId,
         store: &mut SessionStore,
         revocations: &RevocationState,
+        routes: &ProviderRouteRegistry,
+        consumed: &mut FactConsumptionLedger,
         now: UnixSeconds,
         journal: &mut AuthnJournal,
     ) -> Result<IssuedSession, AuthnError> {
@@ -672,6 +733,127 @@ impl SessionAuthority {
                 return Err(error);
             }
         };
+        // Fact-versus-profile agreement, re-derived here rather than trusted from the fact.
+        // The fact's own constructor checked these for a provider ceremony; a recovery-origin
+        // fact never went through that constructor at all, so without these three checks a
+        // recovery could bind itself to a profile whose factor class, namespace, or
+        // user-verification requirement it does not satisfy.
+        let refuse_issue = |journal: &mut AuthnJournal,
+                            reason_class: &'static str,
+                            detail: String,
+                            key: &str,
+                            value: String| {
+            journal_refusal(
+                journal,
+                reason_class,
+                BTreeMap::from([(key.to_owned(), value)]),
+            );
+            AuthnError::SessionIssueRefused {
+                reason_class,
+                detail,
+            }
+        };
+        if profile.factor_class != fact.factor_class() {
+            return Err(refuse_issue(
+                journal,
+                REASON_PROFILE_FACTOR_CLASS_MISMATCH,
+                format!(
+                    "profile {} declares {} but the fact records {}",
+                    fact.assurance_profile(),
+                    profile.factor_class,
+                    fact.factor_class()
+                ),
+                "factor_class",
+                fact.factor_class().to_string(),
+            ));
+        }
+        if !profile
+            .permitted_provider_namespaces
+            .contains(fact.provider_namespace())
+        {
+            return Err(refuse_issue(
+                journal,
+                REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
+                format!(
+                    "profile {} does not permit namespace {}",
+                    fact.assurance_profile(),
+                    fact.provider_namespace()
+                ),
+                "provider_namespace",
+                fact.provider_namespace().to_string(),
+            ));
+        }
+        if profile.requires_user_verification && !fact.establishes_user_verification() {
+            return Err(refuse_issue(
+                journal,
+                REASON_PROFILE_USER_VERIFICATION_MISSING,
+                format!(
+                    "profile {} requires user verification and the fact establishes none",
+                    fact.assurance_profile()
+                ),
+                "assurance_profile",
+                fact.assurance_profile().to_string(),
+            ));
+        }
+        // The route that admitted the ceremony must still be registered, unchanged.
+        if let FactOrigin::ProviderCeremony {
+            route_fingerprint, ..
+        } = fact.origin()
+            && !routes.contains_fingerprint(route_fingerprint)
+        {
+            return Err(refuse_issue(
+                journal,
+                REASON_SESSION_FACT_ROUTE_UNREGISTERED,
+                format!(
+                    "route {route_fingerprint} is not registered with this exact configuration"
+                ),
+                "route_fingerprint",
+                route_fingerprint.clone(),
+            ));
+        }
+        // Freshness. A fact naming an instant in the future is refused by the same check, so
+        // a clock disagreement cannot buy an unbounded window.
+        let authenticated_at = fact.authenticated_at();
+        let stale = now < authenticated_at
+            || now.as_u64().saturating_sub(authenticated_at.as_u64())
+                > self.max_authentication_fact_age_seconds;
+        if stale {
+            return Err(refuse_issue(
+                journal,
+                REASON_SESSION_FACT_STALE,
+                format!(
+                    "fact authenticated at {authenticated_at} is outside the declared \
+                     maximum age of {} seconds at {now}",
+                    self.max_authentication_fact_age_seconds
+                ),
+                "authenticated_at",
+                authenticated_at.to_string(),
+            ));
+        }
+        // The epoch in force when the fact was minted, against the epoch in force now.
+        let live_epoch = revocations.effective_epoch(fact.application(), fact.subject_binding());
+        if fact.binding_epoch() < live_epoch {
+            return Err(refuse_issue(
+                journal,
+                REASON_SESSION_FACT_EPOCH_STALE,
+                format!(
+                    "fact was minted at epoch {} but the live effective epoch is {live_epoch}",
+                    fact.binding_epoch()
+                ),
+                "fact_binding_epoch",
+                fact.binding_epoch().to_string(),
+            ));
+        }
+        // Single use.
+        if let Some(spent_at) = consumed.spent_at(fact) {
+            return Err(refuse_issue(
+                journal,
+                REASON_SESSION_FACT_REPLAYED,
+                format!("this authentication fact was already spent at {spent_at}"),
+                "authentication_fact_digest",
+                fact.digest(),
+            ));
+        }
         let Some(absolute_expiry) =
             now.checked_add_seconds(profile.absolute_session_lifetime_seconds)
         else {
@@ -700,7 +882,7 @@ impl SessionAuthority {
                 detail: "a record already exists for this session identifier".to_owned(),
             });
         }
-        let session_epoch = revocations.effective_epoch(fact.application(), fact.subject_binding());
+        let session_epoch = live_epoch;
         if revocations.revocation_cause(&verifier).is_some() {
             journal_refusal(
                 journal,
@@ -728,6 +910,9 @@ impl SessionAuthority {
             signing_key_id: signer.key_id().clone(),
         };
         let signature_hex = signer.sign(&claim);
+        // The fact is spent only now, once every refusal path is behind us: a refused issue
+        // must never burn evidence the caller could still legitimately present.
+        consumed.consume(fact, now);
         store.records.insert(
             verifier.clone(),
             SessionRecord {
@@ -1080,13 +1265,18 @@ pub(crate) mod fixture {
         SessionSigner::from_custody_secret(secret, key_id(id))
     }
 
+    /// The fixture authority's declared maximum authentication-fact age. Wide enough that the
+    /// fixtures' fact (authenticated at 1_000) is fresh at the fixture issue instants, narrow
+    /// enough that a test can step past it deliberately.
+    pub(crate) const MAX_FACT_AGE: u64 = 300;
+
     pub(crate) fn authority_for(signer: &SessionSigner) -> SessionAuthority {
         let key = SessionVerificationKey::from_configured_hex(
             &signer.verification_key_hex(),
             signer.key_id().clone(),
         )
         .unwrap();
-        SessionAuthority::new(key, catalog())
+        SessionAuthority::new(key, catalog(), MAX_FACT_AGE).unwrap()
     }
 
     pub(crate) fn session_id(byte: u8) -> SessionId {
@@ -1101,7 +1291,11 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::{fixture::*, *};
-    use crate::{fact::fixture::fact, journal::AuthnEventKind};
+    use crate::{
+        fact::fixture::{fact, fact_from},
+        journal::AuthnEventKind,
+        provider::fixture::registry,
+    };
 
     const ISSUE_AT: UnixSeconds = UnixSeconds::new(1_010);
 
@@ -1110,6 +1304,8 @@ mod tests {
         signer: SessionSigner,
         store: SessionStore,
         revocations: RevocationState,
+        routes: ProviderRouteRegistry,
+        consumed: FactConsumptionLedger,
         journal: AuthnJournal,
     }
 
@@ -1120,29 +1316,111 @@ mod tests {
             signer,
             store: SessionStore::new(),
             revocations: RevocationState::new(),
+            routes: registry(),
+            consumed: FactConsumptionLedger::new(),
             journal: AuthnJournal::new(),
         }
     }
 
+    /// Issue from a fresh fact of a distinct ceremony. A fact is single-use, so every issue
+    /// in a test needs its own ceremony exactly as every login would in production.
     fn issue(world: &mut World, byte: u8) -> IssuedSession {
-        world
-            .authority
-            .issue(
-                &world.signer,
-                &fact(),
-                session_id(byte),
-                &mut world.store,
-                &world.revocations,
-                ISSUE_AT,
-                &mut world.journal,
-            )
-            .unwrap()
+        let fact = fact_from(&world.revocations, &format!("ceremony.{byte:04x}"));
+        issue_fact(world, &fact, byte, ISSUE_AT).unwrap()
+    }
+
+    fn issue_fact(
+        world: &mut World,
+        fact: &AuthenticationFact,
+        byte: u8,
+        at: UnixSeconds,
+    ) -> Result<IssuedSession, AuthnError> {
+        world.authority.issue(
+            &world.signer,
+            fact,
+            session_id(byte),
+            &mut world.store,
+            &world.revocations,
+            &world.routes,
+            &mut world.consumed,
+            at,
+            &mut world.journal,
+        )
+    }
+
+    /// The last journal entry must be exactly one attributed `SessionIssueRefused` carrying
+    /// this reason class. Attribution matters: a refused issue that named no subject would be
+    /// unusable to an operator investigating a replay.
+    fn assert_refusal(world: &World, reason_class: &str, binding: &SubjectBindingHandle) {
+        let entry = world.journal.events().last().unwrap();
+        assert_eq!(entry.kind, AuthnEventKind::SessionIssueRefused);
+        assert_eq!(entry.outcome, reason_class);
+        assert_eq!(
+            entry.subject_binding.as_ref(),
+            Some(binding),
+            "a refused issue is attributed to the fact's subject binding"
+        );
+        assert!(
+            !entry.detail.is_empty(),
+            "a refusal names what it refused, not only that it refused"
+        );
+    }
+
+    /// An authority over a catalog that differs from the fixture's by one lifetime, so its
+    /// fingerprint differs while every profile name is the same.
+    fn variant_authority(signer: &SessionSigner) -> SessionAuthority {
+        let mut wire: crate::assurance::AssuranceCatalogWire =
+            crate::assurance::fixture::catalog().into();
+        if let Some(profile) = wire
+            .profiles
+            .get_mut(&crate::assurance::fixture::profile_id(
+                crate::assurance::fixture::PROFILE_PASSKEY,
+            ))
+        {
+            profile.absolute_session_lifetime_seconds += 100;
+        }
+        let variant =
+            AssuranceCatalog::new(wire.profiles, wire.recovery_assurance_ceiling).unwrap();
+        let key = SessionVerificationKey::from_configured_hex(
+            &signer.verification_key_hex(),
+            key_id(KEY_ID),
+        )
+        .unwrap();
+        SessionAuthority::new(key, variant, MAX_FACT_AGE).unwrap()
+    }
+
+    /// A recovery-origin fact built directly, so a session test can reach the `issue`
+    /// branches that no provider-origin fact can express — an undeclared profile name, a
+    /// profile whose class or namespace disagrees, and an unverified fact under a profile
+    /// that requires verification. It carries the fixture catalog's fingerprint, so the
+    /// fingerprint check passes and the branch under test is what refuses.
+    fn recovery_fact(
+        profile: &str,
+        ceremony: &str,
+        attempt: &str,
+        established_at: UnixSeconds,
+        binding_epoch: SessionEpoch,
+        user_verification: bool,
+    ) -> AuthenticationFact {
+        AuthenticationFact::from_bounded_recovery(
+            &crate::fact::fixture::binding(),
+            crate::provider::fixture::tenant(),
+            crate::assurance::fixture::profile_id(profile),
+            crate::assurance::fixture::namespace(crate::assurance::fixture::NAMESPACE_RECOVERY),
+            crate::domain::CeremonyId::new(ceremony).unwrap(),
+            crate::domain::RecoveryAttemptId::new(attempt).unwrap(),
+            established_at,
+            user_verification,
+            crate::assurance::fixture::catalog().fingerprint(),
+            binding_epoch,
+        )
     }
 
     #[test]
     fn a_session_issues_verifies_and_records_only_declared_facts() {
         let mut world = world();
-        let issued = issue(&mut world, 0x11);
+        let fact = fact_from(&world.revocations, "ceremony.0001");
+        let issued = issue_fact(&mut world, &fact, 0x11, ISSUE_AT).unwrap();
         assert_eq!(world.store.len(), 1);
         assert_eq!(
             issued.claim.session_id_verifier,
@@ -1160,7 +1438,7 @@ mod tests {
         assert_eq!(issued.claim.session_epoch, SessionEpoch::GENESIS);
         assert_eq!(
             issued.claim.authentication_fact_digest,
-            fact().digest(),
+            fact.digest(),
             "the claim binds the exact fact that issued it"
         );
 
@@ -1175,7 +1453,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(verified.claim(), &issued.claim);
-        assert_eq!(verified.subject_binding(), fact().subject_binding());
+        assert_eq!(verified.subject_binding(), fact.subject_binding());
         assert_eq!(
             world.journal.kinds(),
             vec![
@@ -1623,65 +1901,262 @@ mod tests {
         );
     }
 
+    /// Every declared refusal branch of `issue`, each asserted to journal exactly one
+    /// attributed `SessionIssueRefused` entry carrying its own stable reason class.
+    ///
+    /// The point of enumerating them here is that the reason class is the thing an operator
+    /// reads: a branch that refused with a neighbour's class, or that refused without
+    /// journaling, would be invisible to the ledger this crate claims is complete.
     #[test]
     fn issue_refuses_a_reused_identifier_and_a_mismatched_signer() {
         let mut world = world();
-        issue(&mut world, 0xa1);
-        let again = world.authority.issue(
-            &world.signer,
-            &fact(),
-            session_id(0xa1),
-            &mut world.store,
-            &world.revocations,
+
+        // --- signer identity ------------------------------------------------------------
+        let foreign = signer("someone-else", KEY_ID);
+        let fact = fact_from(&world.revocations, "ceremony.signer");
+        let error = world
+            .authority
+            .issue(
+                &foreign,
+                &fact,
+                session_id(0xa2),
+                &mut world.store,
+                &world.revocations,
+                &world.routes,
+                &mut world.consumed,
+                ISSUE_AT,
+                &mut world.journal,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::SessionAuthorityRefused {
+                reason_class: REASON_SESSION_MALFORMED_KEY,
+                ..
+            }
+        ));
+        assert_refusal(&world, REASON_SESSION_MALFORMED_KEY, fact.subject_binding());
+        assert!(
+            !world.consumed.is_spent(&fact),
+            "a refused issue must not burn the fact"
+        );
+
+        // --- catalog fingerprint --------------------------------------------------------
+        let variant = variant_authority(&world.signer);
+        let mut variant_store = SessionStore::new();
+        let error = variant
+            .issue(
+                &world.signer,
+                &fact,
+                session_id(0xa3),
+                &mut variant_store,
+                &world.revocations,
+                &world.routes,
+                &mut world.consumed,
+                ISSUE_AT,
+                &mut world.journal,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+                ..
+            }
+        ));
+        assert!(variant_store.is_empty(), "nothing partial is written");
+        assert_refusal(
+            &world,
+            REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+            fact.subject_binding(),
+        );
+
+        // --- unknown profile ------------------------------------------------------------
+        // Reachable only from a recovery-origin fact, whose profile name is not resolved by
+        // the fact's own constructor. It carries this authority's catalog fingerprint, so the
+        // fingerprint check above passes and the profile lookup is what refuses.
+        let undeclared = recovery_fact(
+            "assurance.undeclared.v1",
+            "ceremony.unknown-profile",
+            "recovery.unknown",
             ISSUE_AT,
-            &mut world.journal,
+            SessionEpoch::GENESIS,
+            true,
         );
         assert!(matches!(
-            again.unwrap_err(),
+            issue_fact(&mut world, &undeclared, 0xa4, ISSUE_AT).unwrap_err(),
+            AuthnError::AuthenticationFactRefused {
+                reason_class: REASON_ASSURANCE_PROFILE_UNKNOWN,
+                ..
+            }
+        ));
+        assert_refusal(
+            &world,
+            REASON_ASSURANCE_PROFILE_UNKNOWN,
+            undeclared.subject_binding(),
+        );
+
+        // --- factor class, namespace, user verification ----------------------------------
+        // A recovery-origin fact records the recovery credential class and the recovery
+        // namespace, so pointing it at the passkey profile fails the class check, and a fact
+        // with no user verification fails the recovery profile's requirement.
+        let wrong_class = recovery_fact(
+            crate::assurance::fixture::PROFILE_PASSKEY,
+            "ceremony.wrong-class",
+            "recovery.wrong-class",
+            ISSUE_AT,
+            SessionEpoch::GENESIS,
+            true,
+        );
+        assert!(matches!(
+            issue_fact(&mut world, &wrong_class, 0xa5, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_PROFILE_FACTOR_CLASS_MISMATCH,
+                ..
+            }
+        ));
+        assert_refusal(
+            &world,
+            REASON_PROFILE_FACTOR_CLASS_MISMATCH,
+            wrong_class.subject_binding(),
+        );
+
+        let wrong_namespace = AuthenticationFact::from_bounded_recovery(
+            &crate::fact::fixture::binding(),
+            crate::provider::fixture::tenant(),
+            crate::assurance::fixture::profile_id(crate::assurance::fixture::PROFILE_RECOVERY),
+            crate::assurance::fixture::namespace(crate::assurance::fixture::NAMESPACE_FIRST_PARTY),
+            crate::domain::CeremonyId::new("ceremony.wrong-namespace").unwrap(),
+            crate::domain::RecoveryAttemptId::new("recovery.wrong-namespace").unwrap(),
+            ISSUE_AT,
+            true,
+            world.authority.catalog().fingerprint(),
+            SessionEpoch::GENESIS,
+        );
+        assert!(matches!(
+            issue_fact(&mut world, &wrong_namespace, 0xa6, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
+                ..
+            }
+        ));
+        assert_refusal(
+            &world,
+            REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
+            wrong_namespace.subject_binding(),
+        );
+
+        let unverified = recovery_fact(
+            crate::assurance::fixture::PROFILE_RECOVERY,
+            "ceremony.unverified",
+            "recovery.unverified",
+            ISSUE_AT,
+            SessionEpoch::GENESIS,
+            false,
+        );
+        assert!(matches!(
+            issue_fact(&mut world, &unverified, 0xa7, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_PROFILE_USER_VERIFICATION_MISSING,
+                ..
+            }
+        ));
+        assert_refusal(
+            &world,
+            REASON_PROFILE_USER_VERIFICATION_MISSING,
+            unverified.subject_binding(),
+        );
+
+        // --- lifetime overflow ------------------------------------------------------------
+        // A fact authenticated at the far end of the clock is fresh (its age is zero) but the
+        // profile's absolute lifetime cannot be added to it.
+        let brink = UnixSeconds::new(u64::MAX - 1);
+        let overflowing = recovery_fact(
+            crate::assurance::fixture::PROFILE_RECOVERY,
+            "ceremony.overflow",
+            "recovery.overflow",
+            brink,
+            SessionEpoch::GENESIS,
+            true,
+        );
+        assert!(matches!(
+            issue_fact(&mut world, &overflowing, 0xa8, brink).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_LIFETIME_OVERFLOW,
+                ..
+            }
+        ));
+        assert_refusal(
+            &world,
+            REASON_SESSION_LIFETIME_OVERFLOW,
+            overflowing.subject_binding(),
+        );
+
+        // --- identifier reuse -------------------------------------------------------------
+        issue(&mut world, 0xa1);
+        let again = fact_from(&world.revocations, "ceremony.reuse");
+        assert!(matches!(
+            issue_fact(&mut world, &again, 0xa1, ISSUE_AT).unwrap_err(),
             AuthnError::SessionIssueRefused {
                 reason_class: REASON_SESSION_IDENTIFIER_REUSE,
                 ..
             }
         ));
-        // Regression (finding 5): a refused issue appends exactly one attributed journal
-        // entry, exactly as a refused verify or recovery does.
-        let reuse_entry = world.journal.events().last().unwrap();
-        assert_eq!(reuse_entry.kind, AuthnEventKind::SessionIssueRefused);
-        assert_eq!(reuse_entry.outcome, REASON_SESSION_IDENTIFIER_REUSE);
-        assert_eq!(
-            reuse_entry.subject_binding.as_ref(),
-            Some(fact().subject_binding()),
-            "a refused issue is attributed to the fact's subject binding"
+        assert_refusal(
+            &world,
+            REASON_SESSION_IDENTIFIER_REUSE,
+            again.subject_binding(),
+        );
+        assert!(
+            !world.consumed.is_spent(&again),
+            "a refused issue must not burn the fact"
         );
 
-        let foreign = signer("someone-else", KEY_ID);
+        // --- pre-revoked identifier -------------------------------------------------------
+        world.authority.revoke_session(
+            &session_id(0xa9).verifier(),
+            RevocationCause::PolicyAction,
+            &world.store,
+            &mut world.revocations,
+            ISSUE_AT,
+            &mut world.journal,
+        );
+        let pre_revoked = fact_from(&world.revocations, "ceremony.pre-revoked");
         assert!(matches!(
-            world
-                .authority
-                .issue(
-                    &foreign,
-                    &fact(),
-                    session_id(0xa2),
-                    &mut world.store,
-                    &world.revocations,
-                    ISSUE_AT,
-                    &mut world.journal,
-                )
-                .unwrap_err(),
-            AuthnError::SessionAuthorityRefused { .. }
+            issue_fact(&mut world, &pre_revoked, 0xa9, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_ISSUE_EPOCH_STALE,
+                ..
+            }
         ));
-        let signer_entry = world.journal.events().last().unwrap();
-        assert_eq!(signer_entry.kind, AuthnEventKind::SessionIssueRefused);
-        assert_eq!(signer_entry.outcome, REASON_SESSION_MALFORMED_KEY);
+        assert_refusal(
+            &world,
+            REASON_SESSION_ISSUE_EPOCH_STALE,
+            pre_revoked.subject_binding(),
+        );
 
-        // Every refused issue path journals: the two above, plus the one successful issue.
+        // Every branch above journaled: one accepted issue, one revocation, and one refusal
+        // per branch, in order.
         assert_eq!(
             world.journal.kinds(),
             vec![
+                AuthnEventKind::SessionIssueRefused,
+                AuthnEventKind::SessionIssueRefused,
+                AuthnEventKind::SessionIssueRefused,
+                AuthnEventKind::SessionIssueRefused,
+                AuthnEventKind::SessionIssueRefused,
+                AuthnEventKind::SessionIssueRefused,
+                AuthnEventKind::SessionIssueRefused,
                 AuthnEventKind::SessionIssued,
                 AuthnEventKind::SessionIssueRefused,
+                AuthnEventKind::SessionRevoked,
                 AuthnEventKind::SessionIssueRefused,
             ]
+        );
+        assert_eq!(
+            world.store.len(),
+            1,
+            "only the accepted issue wrote a record"
         );
     }
 
@@ -1692,30 +2167,10 @@ mod tests {
         // Without the fingerprint binding, the authority would re-resolve the profile in its
         // own catalog and issue lifetimes/factor-class agreement it never validated.
         let signer = signer("primary", KEY_ID);
-        let mut variant_wire: crate::assurance::AssuranceCatalogWire =
-            crate::assurance::fixture::catalog().into();
-        if let Some(profile) =
-            variant_wire
-                .profiles
-                .get_mut(&crate::assurance::fixture::profile_id(
-                    crate::assurance::fixture::PROFILE_PASSKEY,
-                ))
-        {
-            profile.absolute_session_lifetime_seconds += 100;
-        }
-        let variant = AssuranceCatalog::new(
-            variant_wire.profiles,
-            variant_wire.recovery_assurance_ceiling,
-        )
-        .unwrap();
-        let key = SessionVerificationKey::from_configured_hex(
-            &signer.verification_key_hex(),
-            key_id(KEY_ID),
-        )
-        .unwrap();
-        let authority = SessionAuthority::new(key, variant);
+        let authority = variant_authority(&signer);
         let mut store = SessionStore::new();
         let revocations = RevocationState::new();
+        let mut consumed = FactConsumptionLedger::new();
         let mut journal = AuthnJournal::new();
 
         // `fact()` is validated under the standard catalog; the authority above is not it.
@@ -1726,6 +2181,8 @@ mod tests {
                 session_id(0xf1),
                 &mut store,
                 &revocations,
+                &registry(),
+                &mut consumed,
                 ISSUE_AT,
                 &mut journal,
             )
@@ -1745,20 +2202,210 @@ mod tests {
         // The same fact issues cleanly under an authority using the catalog it was validated
         // under, so the refusal is the catalog binding and nothing else.
         let mut world = world();
+        assert!(issue_fact(&mut world, &fact(), 0xf2, ISSUE_AT).is_ok());
+    }
+
+    #[test]
+    fn an_authentication_fact_mints_at_most_one_session_ever() {
+        // Regression (blocker 1, replay arm): `AuthenticationFact` used to be `Clone` and
+        // carried no consumption record, so one ceremony's evidence could be presented again
+        // and again — with a fresh session identifier each time — and `issue` would mint a
+        // valid session every time. A fact is single-use now.
+        let mut world = world();
+        let fact = fact_from(&world.revocations, "ceremony.single-use");
+        assert!(issue_fact(&mut world, &fact, 0x01, ISSUE_AT).is_ok());
+        assert!(world.consumed.is_spent(&fact));
+
+        let error = issue_fact(&mut world, &fact, 0x02, ISSUE_AT).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AuthnError::SessionIssueRefused {
+                    reason_class: REASON_SESSION_FACT_REPLAYED,
+                    ..
+                }
+            ),
+            "got {error:?}"
+        );
+        assert_refusal(&world, REASON_SESSION_FACT_REPLAYED, fact.subject_binding());
+        assert_eq!(world.store.len(), 1, "the replay minted nothing");
+
+        // A second, distinct fact rebuilt from the *same single-use ceremony* is refused too:
+        // the ledger spends the ceremony, not only the exact digest, so re-admitting one
+        // assertion cannot be laundered into a second fact.
+        let same_ceremony = fact_from(&world.revocations, "ceremony.single-use");
+        assert!(matches!(
+            issue_fact(&mut world, &same_ceremony, 0x03, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_FACT_REPLAYED,
+                ..
+            }
+        ));
+        // An unrelated ceremony is unaffected.
+        let other = fact_from(&world.revocations, "ceremony.other");
+        assert!(issue_fact(&mut world, &other, 0x04, ISSUE_AT).is_ok());
+    }
+
+    #[test]
+    fn a_fact_minted_before_a_compromise_cannot_issue_a_session_after_it() {
+        // Regression (blocker 1, epoch arm): recording a compromise advanced the binding
+        // epoch, which killed the subject's existing sessions — and did nothing at all to the
+        // authentication fact that minted them. The holder of the pre-compromise fact simply
+        // presented it again with a fresh identifier and received a session at the NEW epoch,
+        // which then verified. Revocation killed the sessions but not the thing that mints
+        // them.
+        let mut world = world();
+        let stale_fact = fact_from(&world.revocations, "ceremony.pre-compromise");
+        assert_eq!(stale_fact.binding_epoch(), SessionEpoch::GENESIS);
+
+        world.authority.record_compromise(
+            fact().application(),
+            fact().subject_binding(),
+            None,
+            &mut world.revocations,
+            UnixSeconds::new(1_020),
+            &mut world.journal,
+        );
+
+        let error = issue_fact(&mut world, &stale_fact, 0xe1, UnixSeconds::new(1_030)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AuthnError::SessionIssueRefused {
+                    reason_class: REASON_SESSION_FACT_EPOCH_STALE,
+                    ..
+                }
+            ),
+            "got {error:?}"
+        );
+        assert_refusal(
+            &world,
+            REASON_SESSION_FACT_EPOCH_STALE,
+            stale_fact.subject_binding(),
+        );
+        assert!(world.store.is_empty(), "no session was minted");
+
+        // A fact from a ceremony performed *after* the compromise carries the new epoch and
+        // issues normally, so the refusal is the staleness and not a blanket lockout.
+        let fresh = fact_from(&world.revocations, "ceremony.post-compromise");
+        assert_eq!(fresh.binding_epoch(), SessionEpoch::new(1));
+        let issued = issue_fact(&mut world, &fresh, 0xe2, UnixSeconds::new(1_030)).unwrap();
         assert!(
             world
                 .authority
-                .issue(
-                    &world.signer,
-                    &fact(),
-                    session_id(0xf2),
+                .verify(
+                    &issued.session_id,
                     &mut world.store,
                     &world.revocations,
-                    ISSUE_AT,
-                    &mut world.journal,
+                    UnixSeconds::new(1_040),
+                    &mut world.journal
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_fact_older_than_the_declared_maximum_age_never_issues_again() {
+        // Regression (blocker 1, age arm): with no age bound, a fact remained spendable for
+        // as long as its holder kept it. It expires against declared configuration now.
+        let mut world = world();
+        let fact = fact_from(&world.revocations, "ceremony.aging");
+        let authenticated_at = fact.authenticated_at();
+
+        // Inside the declared window it issues.
+        let inside = UnixSeconds::new(authenticated_at.as_u64() + MAX_FACT_AGE);
+        assert!(issue_fact(&mut world, &fact, 0xd1, inside).is_ok());
+
+        // One second past it, a fresh fact of the same shape does not.
+        let mut later = self::world();
+        let fact = fact_from(&later.revocations, "ceremony.aging");
+        let outside = UnixSeconds::new(authenticated_at.as_u64() + MAX_FACT_AGE + 1);
+        assert!(matches!(
+            issue_fact(&mut later, &fact, 0xd2, outside).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_FACT_STALE,
+                ..
+            }
+        ));
+        assert_refusal(&later, REASON_SESSION_FACT_STALE, fact.subject_binding());
+
+        // A fact whose authentication instant is in the future is refused by the same bound,
+        // so a disagreeing clock cannot buy an unbounded window.
+        let mut ahead = self::world();
+        let fact = fact_from(&ahead.revocations, "ceremony.aging");
+        assert!(matches!(
+            issue_fact(&mut ahead, &fact, 0xd3, UnixSeconds::new(1)).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_FACT_STALE,
+                ..
+            }
+        ));
+
+        // And a zero-age authority is refused at construction rather than refusing every
+        // issue for a reason no configuration named.
+        let signer = signer("primary", KEY_ID);
+        let key = SessionVerificationKey::from_configured_hex(
+            &signer.verification_key_hex(),
+            key_id(KEY_ID),
+        )
+        .unwrap();
+        assert!(matches!(
+            SessionAuthority::new(key, crate::assurance::fixture::catalog(), 0).unwrap_err(),
+            AuthnError::SessionAuthorityRefused {
+                reason_class: REASON_SESSION_ZERO_MAX_FACT_AGE,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_fact_whose_provider_route_was_withdrawn_or_tightened_stops_issuing() {
+        // Regression (finding 3): the route fingerprint was recorded on the fact and never
+        // re-checked, so a fact admitted under a route that was later disabled — or edited to
+        // require user verification, or to accept a narrower freshness window — kept minting
+        // sessions under the old policy.
+        let mut world = world();
+        let fact = fact_from(&world.revocations, "ceremony.route");
+
+        // The operator withdraws the route.
+        let route = crate::provider::fixture::route();
+        assert!(world.routes.withdraw(&route.fingerprint()));
+        let error = issue_fact(&mut world, &fact, 0xc1, ISSUE_AT).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AuthnError::SessionIssueRefused {
+                    reason_class: REASON_SESSION_FACT_ROUTE_UNREGISTERED,
+                    ..
+                }
+            ),
+            "got {error:?}"
+        );
+        assert_refusal(
+            &world,
+            REASON_SESSION_FACT_ROUTE_UNREGISTERED,
+            fact.subject_binding(),
+        );
+
+        // Tightening the route is the same refusal: the fingerprint the fact names is no
+        // longer the registered configuration, even though a route for that issuer exists.
+        let mut tightened: crate::provider::ProviderRouteWire = route.clone().into();
+        tightened.max_assertion_age_seconds = 30;
+        world
+            .routes
+            .register(crate::provider::ProviderRoute::new(tightened).unwrap());
+        assert!(matches!(
+            issue_fact(&mut world, &fact, 0xc2, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_FACT_ROUTE_UNREGISTERED,
+                ..
+            }
+        ));
+
+        // Re-registering the exact configuration restores issuance, so the check is the
+        // fingerprint and nothing coarser.
+        world.routes.register(route);
+        assert!(issue_fact(&mut world, &fact, 0xc3, ISSUE_AT).is_ok());
     }
 
     #[test]

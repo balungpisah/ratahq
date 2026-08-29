@@ -10,11 +10,12 @@ use std::collections::BTreeSet;
 
 use pretty_assertions::assert_eq;
 use ratahq_authz::{
-    ActionId, ActorId, ApplicationId, Authorization, AuthzError, ContextEpoch, Decision,
-    DecisionRequest, DecisionTrace, DelegationId, DelegationLedger, DelegationRequest, DenyReason,
-    IdentityCertainty, MAX_DELEGATION_DEPTH, ObligationId, PolicyDecisionPoint, PolicyRegistry,
-    PolicyRule, PolicySet, PolicySetId, PolicyVersion, PurposeId, ResourceClass, ResourceInstance,
-    ResourceScope, RuleEffect, RuleId, TenantId,
+    ActionId, ActorId, ApplicationId, Authorization, AuthzError, ContextEpoch, ContextRegistry,
+    Decision, DecisionRequest, DecisionTrace, DelegationId, DelegationRequest, DenyReason,
+    IdentityCertainty, MAX_ACTIVATABLE_POLICY_VERSION, MAX_DELEGATION_DEPTH, ObligationId,
+    PermitStaleness, PolicyDecisionPoint, PolicyRegistry, PolicyRule, PolicySet, PolicySetId,
+    PolicyVersion, PurposeId, ResourceClass, ResourceInstance, ResourceScope, RuleEffect, RuleId,
+    StoredDelegationLedger, TenantId,
     event_log::{AuthzEvent, DecisionOutcome},
 };
 
@@ -173,6 +174,58 @@ fn request_for(pdp: &PolicyDecisionPoint, who: &str) -> DecisionRequest {
         context_epoch: pdp.registry().context_epoch(),
         expected_policy_version: None,
     }
+}
+
+/// Round-trip a live ledger through its stored form. Restore only ever accepts a
+/// `StoredDelegationLedger`, so this is how a test hands one decision point's grants to another
+/// — through exactly the decode-then-replay path a real restore takes.
+fn stored_ledger(pdp: &PolicyDecisionPoint) -> StoredDelegationLedger {
+    StoredDelegationLedger::decode(&serde_json::to_string(pdp.delegations()).unwrap()).unwrap()
+}
+
+/// Round-trip a live policy registry through its stored form.
+fn stored_policies(pdp: &PolicyDecisionPoint) -> PolicyRegistry {
+    PolicyRegistry::restore(&serde_json::to_string(pdp.policies()).unwrap()).unwrap()
+}
+
+/// Compile-time probe for "does this type implement `DeserializeOwned`?", answered as a runtime
+/// bool so a test can assert on it.
+///
+/// The inherent method on `Probe<T>` exists only when `T: DeserializeOwned`, and an inherent
+/// method takes precedence over a trait method of the same name. So `Probe::<T>::is_deserializable()`
+/// resolves to the inherent `true` when the impl exists and falls back to the blanket trait's
+/// `false` when it does not. This is what makes the unforgeability assertions below non-vacuous:
+/// adding a `Deserialize` derive to a gated type flips the answer and fails the test.
+///
+/// It has to be spelled at a concrete type — inside a generic function the compiler cannot see
+/// the inherent impl and would always answer `false`, which is exactly the vacuous test being
+/// repaired — so it is reached through a macro rather than a helper function.
+mod deserializability {
+    use std::marker::PhantomData;
+
+    pub struct Probe<T>(PhantomData<T>);
+
+    pub trait Fallback {
+        fn is_deserializable() -> bool {
+            false
+        }
+    }
+
+    impl<T> Fallback for Probe<T> {}
+
+    impl<T: serde::de::DeserializeOwned> Probe<T> {
+        pub fn is_deserializable() -> bool {
+            true
+        }
+    }
+}
+
+macro_rules! is_deserializable {
+    ($type:ty) => {{
+        #[allow(unused_imports)]
+        use crate::deserializability::Fallback as _;
+        crate::deserializability::Probe::<$type>::is_deserializable()
+    }};
 }
 
 fn assert_denied(decision: &Decision, expected: DenyReason) {
@@ -953,7 +1006,10 @@ fn poison_stored_digest(policies: &PolicyRegistry) -> PolicyRegistry {
         "\"content_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
     );
     assert_ne!(poisoned, encoded, "the fixture digest was not found");
-    serde_json::from_str(&poisoned).unwrap()
+    // Restore accepts a corrupt content digest on purpose: integrity is re-checked at every
+    // evaluation and every grant, where the mismatch becomes an auditable deny naming the
+    // version that failed. The tests below pin that behaviour.
+    PolicyRegistry::restore(&poisoned).unwrap()
 }
 
 #[test]
@@ -978,7 +1034,7 @@ fn a_poisoned_active_policy_set_makes_every_decision_deny() {
     let mut poisoned = PolicyDecisionPoint::restore(
         healthy.registry().clone(),
         poison_stored_digest(healthy.policies()),
-        healthy.delegations().clone(),
+        stored_ledger(&healthy),
     )
     .expect("a poisoned content digest is valid placement; integrity is caught at evaluation");
     let decision = poisoned.decide(&request);
@@ -1026,7 +1082,7 @@ fn a_poisoned_policy_set_cannot_be_used_to_grant_a_delegation_either() {
     let mut poisoned = PolicyDecisionPoint::restore(
         healthy.registry().clone(),
         poison_stored_digest(healthy.policies()),
-        healthy.delegations().clone(),
+        stored_ledger(&healthy),
     )
     .expect("a poisoned content digest is valid placement; integrity is caught at grant time");
     assert!(matches!(
@@ -1251,15 +1307,19 @@ fn the_policy_and_event_types_round_trip_through_serde() {
     let decoded_log: ratahq_authz::AuthzEventLog = serde_json::from_str(&encoded_log).unwrap();
     assert_eq!(&decoded_log, pdp.event_log());
 
-    let encoded_policies = serde_json::to_string(pdp.policies()).unwrap();
-    let decoded_policies: ratahq_authz::PolicyRegistry =
-        serde_json::from_str(&encoded_policies).unwrap();
+    // Authority-carrying state is Serialize-only: it comes back through a validating restore,
+    // never through a bare `from_str`. The round trip still has to be faithful — a restore that
+    // quietly dropped or reshaped state would be as bad as one that trusted it.
+    let decoded_policies = stored_policies(&pdp);
     assert_eq!(&decoded_policies, pdp.policies());
 
-    let encoded_ledger = serde_json::to_string(pdp.delegations()).unwrap();
-    let decoded_ledger: ratahq_authz::DelegationLedger =
-        serde_json::from_str(&encoded_ledger).unwrap();
-    assert_eq!(&decoded_ledger, pdp.delegations());
+    let registry = ContextRegistry::restore(&serde_json::to_string(pdp.registry()).unwrap())
+        .expect("the fixture registry restores");
+    assert_eq!(&registry, pdp.registry());
+
+    let restored = PolicyDecisionPoint::restore(registry, decoded_policies, stored_ledger(&pdp))
+        .expect("the fixture restores");
+    assert_eq!(restored.delegations(), pdp.delegations());
 }
 
 #[test]
@@ -1291,14 +1351,11 @@ fn a_saturated_context_epoch_still_invalidates_a_cached_permit_on_a_certainty_ch
         saturated, encoded,
         "the fixture context epoch was not found"
     );
-    let registry: ratahq_authz::ContextRegistry = serde_json::from_str(&saturated).unwrap();
+    let registry = ContextRegistry::restore(&saturated).expect("a saturated epoch is well formed");
 
-    let mut pdp = PolicyDecisionPoint::restore(
-        registry,
-        base.policies().clone(),
-        base.delegations().clone(),
-    )
-    .expect("the fixture placement is valid");
+    let mut pdp =
+        PolicyDecisionPoint::restore(registry, base.policies().clone(), stored_ledger(&base))
+            .expect("the fixture placement is valid");
 
     let request = request_for(&pdp, OWNER);
     assert_eq!(request.context_epoch, ContextEpoch(u64::MAX));
@@ -1335,11 +1392,11 @@ fn a_saturated_revocation_epoch_still_invalidates_a_cached_delegated_permit() {
         saturated, encoded,
         "the fixture revocation epoch was not found"
     );
-    let ledger: DelegationLedger = serde_json::from_str(&saturated).unwrap();
+    let ledger = StoredDelegationLedger::decode(&saturated).unwrap();
 
     let mut pdp =
         PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), ledger)
-            .expect("the fixture placement is valid");
+            .expect("grant-1 is genuinely admissible, so the replay admits it");
 
     let request = request_for(&pdp, DELEGATE);
     assert!(pdp.decide(&request).is_permit());
@@ -1374,15 +1431,11 @@ fn restoring_a_policy_registry_with_mismatched_version_placement_is_refused() {
         .replacen("\"versions\":{\"1\":", "\"versions\":{\"2\":", 1)
         .replace("\"active\":1", "\"active\":2");
     assert_ne!(relocated, encoded, "the fixture placement was not found");
-    let policies: PolicyRegistry = serde_json::from_str(&relocated).unwrap();
 
-    let restored = PolicyDecisionPoint::restore(
-        base.registry().clone(),
-        policies,
-        base.delegations().clone(),
-    );
+    // The refusal is now at the restore boundary itself: a forged placement never becomes a
+    // `PolicyRegistry` at all, so there is no value for a decision point to be handed.
     assert!(matches!(
-        restored,
+        PolicyRegistry::restore(&relocated),
         Err(AuthzError::PolicyRegistryPlacementMismatch { .. })
     ));
 }
@@ -1409,6 +1462,60 @@ fn an_authoritative_permit_is_bound_to_policy_content_and_a_deny_yields_no_permi
     };
     assert!(denied.permit().is_none());
     assert_denied(report, DenyReason::NoApplicableRule);
+}
+
+/// Test-quality repair. The test above asserts what a permit *contains*; it asserts nothing
+/// about unforgeability, and would pass unchanged if every gate were removed. This one pins the
+/// gate itself.
+///
+/// It holds the whole governing rule in place: no type that carries or confers authority may
+/// round-trip through public `Deserialize` into a live authority position, so a serialized
+/// permit — or policy set, or ledger, or registry, or cache entry — is a one-directional audit
+/// artifact that can never be read back. `Decision` is asserted *deserializable* as a positive
+/// control: without it, a probe that always answered "no" would make every other line vacuous,
+/// which is the exact failure being repaired.
+#[test]
+fn no_authority_carrying_type_can_be_reconstructed_from_bytes() {
+    // Positive control: the probe genuinely detects a `Deserialize` impl. These are reports and
+    // inputs, freely constructible on purpose, because none of them grants anything.
+    assert!(is_deserializable!(Decision), "probe is broken");
+    assert!(is_deserializable!(DecisionRequest), "probe is broken");
+    assert!(is_deserializable!(DecisionTrace), "probe is broken");
+    assert!(is_deserializable!(DelegationRequest), "probe is broken");
+    assert!(is_deserializable!(PolicyRule), "probe is broken");
+
+    // The gate. Each of these carries or confers authority, and each must be reachable only
+    // through its own validating constructor.
+    assert!(!is_deserializable!(ratahq_authz::AuthoritativePermit));
+    assert!(!is_deserializable!(Authorization));
+    assert!(!is_deserializable!(PolicySet));
+    assert!(!is_deserializable!(ratahq_authz::ActivatedPolicySet));
+    assert!(!is_deserializable!(ratahq_authz::ApplicationPolicyHistory));
+    assert!(!is_deserializable!(PolicyRegistry));
+    assert!(!is_deserializable!(ratahq_authz::DelegationGrant));
+    assert!(!is_deserializable!(ratahq_authz::DelegationLedger));
+    assert!(!is_deserializable!(ContextRegistry));
+    assert!(!is_deserializable!(ratahq_authz::ActorRecord));
+    assert!(!is_deserializable!(ratahq_authz::CacheEntry));
+    assert!(!is_deserializable!(ratahq_authz::DecisionCache));
+
+    // And the behavioural half: a permit serializes for audit, and those exact bytes buy nothing.
+    // The only mint is `authorize`, whose permit arm is unreachable for a denied request.
+    let mut pdp = fixture();
+    let outcome = pdp.authorize(&request_for(&pdp, OWNER));
+    let permit = outcome.permit().expect("the owner is permitted");
+    let encoded = serde_json::to_string(permit).unwrap();
+    assert!(encoded.contains("sha256:"));
+
+    // Those same bytes parse only as an inert report shape. Whatever a holder does with them,
+    // there is no function in this crate that turns them back into an authoritative permit: the
+    // permit's own field set is not even a `Decision`, and `Decision` grants nothing anyway.
+    assert!(serde_json::from_str::<Decision>(&encoded).is_err());
+
+    // A denied request yields no permit to serialize in the first place.
+    let denied = pdp.authorize(&request_for(&pdp, OUTSIDER));
+    assert!(denied.permit().is_none());
+    assert!(denied.into_permit().is_none());
 }
 
 /// Blocker 4, content binding. Two deployments whose version-1 policies differ produce permits
@@ -1492,4 +1599,349 @@ fn a_parentless_redelegation_from_a_delegated_only_delegator_is_refused_and_revo
         &pdp.decide(&request_for(&pdp, SUBDELEGATE)),
         DenyReason::DelegationRevoked,
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// 13. Second adversarial-review regressions: one trusted construction path.
+//
+// The first repair plugged the outer types and left the carriers open. These pin the carriers.
+// ---------------------------------------------------------------------------------------
+
+/// Second review, blocker 1. A policy set is stored as a JSON object keyed by rule identifier,
+/// and JSON permits a repeated key. Decoding into a `BTreeMap` keeps the last one, so a
+/// prohibition followed by a same-identifier permit becomes a *permit* before any validation
+/// runs — the duplicate is gone before `PolicySet::new` could refuse it.
+///
+/// Hand-written bytes, not a re-encoded fixture: the collapse happens during decoding, so a
+/// duplicate cannot be expressed by serializing anything.
+#[test]
+fn a_stored_policy_set_repeating_a_rule_id_is_refused_rather_than_collapsing_to_the_last_rule() {
+    let prohibition =
+        serde_json::to_string(&prohibit_rule("rule-collision", OWNER, RESOURCE_INSTANCE)).unwrap();
+    let permit =
+        serde_json::to_string(&permit_rule("rule-collision", OWNER, PURPOSE, &[])).unwrap();
+    let stored = format!(
+        r#"{{"applications":{{"{APPLICATION}":{{"versions":{{"1":{{"set":{{"policy_set":"ledger-policy","application":"{APPLICATION}","version":1,"rules":{{"rule-collision":{prohibition},"rule-collision":{permit}}}}},"content_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}}},"active":1,"retired":[]}}}}}}"#
+    );
+
+    let restored = PolicyRegistry::restore(&stored);
+    assert!(
+        matches!(&restored, Err(AuthzError::DuplicateRuleId { rule }) if rule == "rule-collision"),
+        "a repeated rule id must refuse the set, got {restored:?}"
+    );
+}
+
+/// Second review, blocker 2. A hand-built ledger granting authority its delegator does not hold
+/// must be refused at restore, and must not yield a permit by any other route.
+///
+/// This is the forged-root case: `actor-outsider` holds nothing under the active policy, yet the
+/// stored ledger says it delegated `read` to `actor-delegate`. Trusting the ledger would let a
+/// file conjure authority that no `grant_delegation` call ever created.
+#[test]
+fn a_stored_ledger_granting_authority_its_delegator_does_not_hold_is_refused_at_restore() {
+    let base = fixture();
+    let forged = format!(
+        r#"{{"grants":{{"grant-forged":{{"delegation":"grant-forged","delegator":"{OUTSIDER}","delegate":"{DELEGATE}","application":"{APPLICATION}","resource_class":"{RESOURCE_CLASS}","resource_scope":{{"scope":"any-instance"}},"action":"{ACTION}","purpose":"{PURPOSE}","parent":null,"obligations":[],"depth":1}}}},"revoked":[],"revocation_epoch":0}}"#
+    );
+
+    // Decoding is not admission: the bytes are well formed, and are still refused.
+    let stored = StoredDelegationLedger::decode(&forged).expect("the forged ledger is well formed");
+    let restored =
+        PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), stored);
+    assert!(
+        matches!(
+            &restored,
+            Err(AuthzError::DelegationRestoreRefused { delegation, .. }) if delegation == "grant-forged"
+        ),
+        "a forged grant must refuse the whole restore, got {restored:?}"
+    );
+
+    // And the second half of the claim: no permit, by any route. With the ledger refused there is
+    // no decision point holding it, and the delegate has no other path to the resource.
+    let mut honest = PolicyDecisionPoint::restore(
+        base.registry().clone(),
+        base.policies().clone(),
+        stored_ledger(&base),
+    )
+    .expect("the fixture's own empty ledger restores");
+    let request = request_for(&honest, DELEGATE);
+    assert_denied(&honest.decide(&request), DenyReason::NoApplicableRule);
+    assert!(honest.authorize(&request).permit().is_none());
+}
+
+/// Second review, blocker 2, depth. A stored grant cannot claim a shorter chain than it has: the
+/// depth is re-derived from the parent and compared, so a re-delegation forged as a root — which
+/// would escape its parent's revocation subtree — is refused.
+#[test]
+fn a_stored_grant_that_understates_its_chain_depth_is_refused() {
+    let mut base = fixture();
+    base.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    base.grant_delegation(delegation(
+        "grant-2",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-1"),
+    ))
+    .unwrap();
+
+    let encoded = serde_json::to_string(base.delegations()).unwrap();
+    let flattened = encoded.replace(
+        r#""parent":"grant-1","obligations":[],"depth":2"#,
+        r#""parent":null,"obligations":[],"depth":1"#,
+    );
+    assert_ne!(flattened, encoded, "the child grant was not found");
+
+    let stored = StoredDelegationLedger::decode(&flattened).unwrap();
+    let restored =
+        PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), stored);
+    // Orphaned from its parent, the delegate holds the permission only through a delegation, so
+    // the parent requirement refuses it — the same rule that stops a live parentless
+    // re-delegation.
+    assert!(
+        matches!(
+            &restored,
+            Err(AuthzError::DelegationRestoreRefused { delegation, .. }) if delegation == "grant-2"
+        ),
+        "a flattened re-delegation must be refused, got {restored:?}"
+    );
+}
+
+/// Second review, blocker 2, revocation coherence. Revocation is subtree-closed in every live
+/// ledger, so a stored one that revokes a parent while leaving its child live is describing a
+/// state this crate never produces — and it is exactly the escape the subtree rule prevents.
+#[test]
+fn a_stored_ledger_whose_revocation_is_not_subtree_closed_is_refused() {
+    let mut base = fixture();
+    base.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    base.grant_delegation(delegation(
+        "grant-2",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-1"),
+    ))
+    .unwrap();
+
+    let encoded = serde_json::to_string(base.delegations()).unwrap();
+    let partial = encoded.replace(
+        r#""revoked":[],"revocation_epoch":0"#,
+        r#""revoked":["grant-1"],"revocation_epoch":1"#,
+    );
+    assert_ne!(partial, encoded, "the revocation state was not found");
+
+    let stored = StoredDelegationLedger::decode(&partial).unwrap();
+    let restored =
+        PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), stored);
+    assert!(
+        matches!(
+            &restored,
+            Err(AuthzError::DelegationRevocationStateRefused { .. })
+        ),
+        "an unclosed revocation subtree must be refused, got {restored:?}"
+    );
+}
+
+/// Second review, blocker 2, epoch coherence. A ledger recording revocations at revocation epoch
+/// 0 never advanced its epoch, which is what would let a cache keep serving permits the
+/// revocation should have invalidated.
+#[test]
+fn a_stored_ledger_recording_revocations_at_epoch_zero_is_refused() {
+    let mut base = fixture();
+    base.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+
+    let encoded = serde_json::to_string(base.delegations()).unwrap();
+    let understated = encoded.replace(
+        r#""revoked":[],"revocation_epoch":0"#,
+        r#""revoked":["grant-1"],"revocation_epoch":0"#,
+    );
+    assert_ne!(understated, encoded, "the revocation state was not found");
+
+    let stored = StoredDelegationLedger::decode(&understated).unwrap();
+    assert!(matches!(
+        PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), stored),
+        Err(AuthzError::DelegationRevocationStateRefused { .. })
+    ));
+}
+
+/// Second review, crate-wide audit. The context registry confers authority too: an actor acts
+/// only when this registry says it is canonical. A stored registry that files one actor's record
+/// under another's key would make a lookup of the key answer with a record that is not its own.
+#[test]
+fn a_stored_context_registry_with_a_misfiled_actor_record_is_refused() {
+    let base = fixture();
+    let encoded = serde_json::to_string(base.registry()).unwrap();
+    let misfiled = encoded.replace(
+        &format!(r#""{PROVISIONAL}":{{"actor":"{PROVISIONAL}""#),
+        &format!(r#""{PROVISIONAL}":{{"actor":"{OWNER}""#),
+    );
+    assert_ne!(misfiled, encoded, "the provisional record was not found");
+
+    assert!(matches!(
+        ContextRegistry::restore(&misfiled),
+        Err(AuthzError::ContextRegistryRestoreRefused { .. })
+    ));
+}
+
+/// Second review, major 3. Binding a permit to policy content says what it was decided under; it
+/// says nothing about whether that state still holds. Every way the state can move must make a
+/// held permit refuse revalidation, or the permit is replayable after the change that should
+/// have ended it.
+#[test]
+fn a_permit_is_refused_by_revalidation_once_the_state_it_was_minted_under_moves() {
+    // Freshly minted, against unchanged state.
+    let mut pdp = fixture();
+    let permit = pdp
+        .authorize(&request_for(&pdp, OWNER))
+        .into_permit()
+        .expect("the owner is permitted");
+    assert_eq!(pdp.revalidate(&permit), Ok(()));
+
+    // Context epoch: the owner's certainty is downgraded after the permit was minted.
+    let mut moved = fixture();
+    let held = moved
+        .authorize(&request_for(&moved, OWNER))
+        .into_permit()
+        .expect("the owner is permitted");
+    moved
+        .registry_mut()
+        .set_certainty(&actor(OWNER), IdentityCertainty::Retired)
+        .unwrap();
+    assert_eq!(
+        moved.revalidate(&held),
+        Err(PermitStaleness::ContextEpochMoved)
+    );
+
+    // Retirement: the application has no active policy at all any more.
+    let mut retired = fixture();
+    let held = retired
+        .authorize(&request_for(&retired, OWNER))
+        .into_permit()
+        .expect("the owner is permitted");
+    retired
+        .retire_policy(&application(), PolicyVersion(1))
+        .unwrap();
+    assert_eq!(
+        retired.revalidate(&held),
+        Err(PermitStaleness::PolicyAbsent)
+    );
+
+    // Activation: a successor version supersedes the one the permit names.
+    let mut superseded = fixture();
+    let held = superseded
+        .authorize(&request_for(&superseded, OWNER))
+        .into_permit()
+        .expect("the owner is permitted");
+    superseded
+        .activate_policy(policy_set(
+            2,
+            vec![permit_rule(
+                "rule-owner-read",
+                OWNER,
+                PURPOSE,
+                &["log-access"],
+            )],
+        ))
+        .unwrap();
+    assert_eq!(
+        superseded.revalidate(&held),
+        Err(PermitStaleness::PolicyVersionMoved)
+    );
+
+    // Revocation: a delegated permit held across the revocation that carried it.
+    let mut revoked = fixture();
+    revoked
+        .grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    let held = revoked
+        .authorize(&request_for(&revoked, DELEGATE))
+        .into_permit()
+        .expect("the delegate is permitted");
+    assert_eq!(revoked.revalidate(&held), Ok(()));
+    revoked
+        .revoke_delegation(&delegation_id("grant-1"))
+        .unwrap();
+    assert_eq!(
+        revoked.revalidate(&held),
+        Err(PermitStaleness::RevocationEpochMoved)
+    );
+
+    // Content: the same version number over different content is a different policy.
+    let mut other = PolicyDecisionPoint::new();
+    {
+        let registry = other.registry_mut();
+        registry
+            .register_actor(actor(OWNER), IdentityCertainty::Canonical)
+            .unwrap();
+        registry
+            .register_application(application(), tenant())
+            .unwrap();
+        registry
+            .register_resource(resource_class(), instance(RESOURCE_INSTANCE))
+            .unwrap();
+        registry.register_action(action());
+        registry.register_purpose(purpose(PURPOSE));
+    }
+    other
+        .activate_policy(policy_set(
+            1,
+            vec![
+                permit_rule("rule-owner-read", OWNER, PURPOSE, &["log-access"]),
+                permit_rule("rule-extra", OUTSIDER, PURPOSE, &[]),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(
+        other.revalidate(&permit),
+        Err(PermitStaleness::PolicyContentChanged)
+    );
+}
+
+/// Second review, major 4. Activating at `u64::MAX` is an unrecoverable self-inflicted denial of
+/// service: the cache treats a saturated axis as never-fresh so every lookup evicts, and
+/// activation is forward-only so nothing could ever supersede it. It is refused with a typed
+/// error rather than accepted.
+#[test]
+fn activating_a_policy_version_at_the_ceiling_is_refused_rather_than_disabling_the_crate() {
+    let mut pdp = fixture();
+    for proposed in [
+        u64::MAX,
+        u64::MAX - 1,
+        MAX_ACTIVATABLE_POLICY_VERSION.value() + 1,
+    ] {
+        let refused = pdp.activate_policy(policy_set(
+            proposed,
+            vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])],
+        ));
+        assert!(
+            matches!(&refused, Err(AuthzError::PolicyVersionAtCeiling { proposed: p, .. }) if *p == proposed),
+            "version {proposed} must be refused, got {refused:?}"
+        );
+    }
+
+    // The refusals recorded nothing: version 1 is still active and still deciding, and the
+    // ceiling itself is still activatable.
+    assert_eq!(
+        pdp.policies().active_version(&application()),
+        Some(PolicyVersion(1))
+    );
+    assert!(pdp.decide(&request_for(&pdp, OWNER)).is_permit());
+    pdp.activate_policy(policy_set(
+        MAX_ACTIVATABLE_POLICY_VERSION.value(),
+        vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])],
+    ))
+    .unwrap();
+
+    // A stored registry cannot smuggle one past the ceiling either.
+    let encoded = serde_json::to_string(pdp.policies()).unwrap();
+    let over = encoded.replace(
+        &MAX_ACTIVATABLE_POLICY_VERSION.value().to_string(),
+        &u64::MAX.to_string(),
+    );
+    assert_ne!(over, encoded, "the ceiling version was not found");
+    assert!(matches!(
+        PolicyRegistry::restore(&over),
+        Err(AuthzError::PolicyRegistryPlacementMismatch { .. })
+    ));
 }

@@ -17,6 +17,13 @@
 //! public constructor; and the only subject identity anywhere in this crate is a
 //! per-application digest that cannot be reversed or correlated across applications.
 //!
+//! A fact is also **not a standing capability**. It is not `Clone`, it is spent exactly once
+//! against a [`FactConsumptionLedger`], it records the session epoch of its family at mint
+//! time and refuses to issue once that epoch has advanced, it expires against a declared
+//! maximum age, and its provider route and profile agreement are re-derived from live
+//! configuration at the moment a session is minted. Revoking a subject's sessions therefore
+//! also invalidates the evidence that would mint replacements.
+//!
 //! # What a session is here
 //!
 //! An opaque 256-bit identifier whose digest indexes an authoritative server-side record.
@@ -93,14 +100,16 @@ pub use domain::{
 };
 pub use error::AuthnError;
 pub use fact::{
-    AUTHENTICATION_FACT_DIGEST_DOMAIN, AccountControlFact, AuthenticationFact, FactOrigin,
+    AUTHENTICATION_FACT_DIGEST_DOMAIN, AccountControlFact, AuthenticationFact,
+    FactConsumptionLedger, FactOrigin,
 };
 pub use journal::{
     AUTHN_JOURNAL_DIGEST_DOMAIN, AUTHN_JOURNAL_GENESIS, AuthnEvent, AuthnEventKind, AuthnJournal,
 };
 pub use provider::{
     AssertionRejection, PROVIDER_ASSERTION_SCHEMA_VERSION, ProviderAssertion, ProviderRoute,
-    ProviderRouteWire, ProviderVerificationOutcome, VerifiedProviderAssertion,
+    ProviderRouteRegistry, ProviderRouteWire, ProviderVerificationOutcome,
+    VerifiedProviderAssertion,
 };
 pub use recovery::{
     RecoveryAttempt, RecoveryCeremony, RecoveryFactor, RecoveryPolicy, RecoveryState,

@@ -14,6 +14,17 @@
 //! [`event::IdentityEvent`] with a monotonic sequence, so a store adapter can persist the log
 //! later).
 //!
+//! # The governing rule: a capability is only as strong as its weakest input
+//!
+//! A token is unforgeable only if EVERY input to the mint that produces it is also
+//! unforgeable. Removing `Deserialize` from a token while its source record keeps public
+//! fields and a public constructor closes nothing at all — the forger simply builds the
+//! record and calls the mint. An earlier revision of this crate did exactly that and an
+//! adversarial review refused it. Each capability below is therefore gated end to end: the
+//! mint requires a value only the register (or a privileged registration step) can produce,
+//! and every persistence path goes through a crate-private wire type plus a revalidating
+//! `restore`.
+//!
 //! # What the types themselves enforce
 //!
 //! - **Authentication is never proof of uniqueness, truth, or authorization.**
@@ -21,22 +32,65 @@
 //!   that yields a subject, a membership, or an authority. The only route from it to a
 //!   canonical person is [`register::IdentityRegister::create_or_bind`], which records which
 //!   of the four ceremony branches was taken.
+//! - **A login result cannot be constructed at all outside this crate.**
+//!   [`domain::AuthenticatedPrincipal`] has no public constructor and no `Deserialize`. Its
+//!   only public entry points are
+//!   [`register::IdentityRegister::authenticate_provider_assertion`] and
+//!   [`register::IdentityRegister::authenticate_account_login`], each of which requires
+//!   register-held state: a registered provider adapter, and the registry-consumed
+//!   `ApplicationId -> TenantId` fact.
 //! - **Callers cannot choose an external namespace.** [`domain::ExternalPrincipalRef`] has no
-//!   public constructor; only a versioned [`domain::ProviderAdapter`] mints one, and it
-//!   selects the namespace tag and value itself.
+//!   public constructor; only [`domain::ProviderAdapter`] mints one, and an adapter itself has
+//!   no public constructor and no `Deserialize`. An adapter exists only because a tenant
+//!   administrator or the constitutional policy authority registered a
+//!   [`domain::ProviderAdapterConfig`] through
+//!   [`register::IdentityRegister::register_provider_adapter`]. The scope kind, sector,
+//!   issuer, and canonicalization version are that operator's declaration, never a per-login
+//!   input, and the tenant a `tenant`-scoped namespace uses is the register's own resolved
+//!   owning tenant.
 //! - **Uncertainty cannot multiply portable influence.**
-//!   [`person::PortableInfluenceEligibility`] has no public constructor either, so a
-//!   trust-side caller cannot hold one it did not obtain from a passing
-//!   [`register::IdentityRegister::influence_eligibility`] check. Provisional, suspected
-//!   duplicate, contested, non-current control, and a non-active participation epoch each
-//!   refuse with their own reason class.
+//!   [`person::PortableInfluenceEligibility`] has no public constructor and no `Deserialize`,
+//!   AND neither does its sole input: [`person::PersonRecord`] has `pub(crate)` fields, no
+//!   public constructor, and no `Deserialize`, and the predicate that reads it is
+//!   `pub(crate)`. The single public mint is
+//!   [`register::IdentityRegister::influence_eligibility`], which reads a person the register
+//!   itself holds. Provisional, suspected duplicate, contested, non-current control, a
+//!   non-active participation epoch, and an unknown subject each refuse with their own reason
+//!   class.
 //! - **Invalid lifecycle transitions do not exist.** [`membership::next_membership_state`]
 //!   and [`membership::next_binding_state`] are total functions over the card's tables; an
-//!   edge that is not in the table returns `None` and the command refuses.
+//!   edge that is not in the table returns `None` and the command refuses. A binding
+//!   transition is additionally refused when it is illegal for the state of the membership the
+//!   binding hangs off, so a binding can never be more alive than its relation.
 //! - **A false merge is repairable without claim laundering.**
 //!   [`register::MergeRecord`] retains, per relation, the human it belonged to before the
 //!   merge, and [`register::IdentityRegister::split_merge`] refuses to assign a relation to
-//!   any other human.
+//!   any other human. A split releases the reservation of every definitively reattributed
+//!   binding that still holds one, in whatever legal state it is in.
+//! - **No counter wraps and no command half-applies.** Every monotonic counter — ordinals,
+//!   person epochs, membership epochs, binding epochs, binding revisions, rejoin ordinals, and
+//!   the event sequence — is `checked_add`-guarded and validated BEFORE the first mutation of
+//!   its command. Merge, split, and recovery completion additionally run on a working clone
+//!   committed only on full success.
+//!
+//! # What restore does and does not recheck
+//!
+//! [`register::IdentityRegister`] has no `Deserialize`. Rehydration goes through
+//! [`register::IdentityRegister::restore`], which maps a crate-private snapshot into the live
+//! aggregate and then rechecks: every ordinal counter and every per-record epoch against its
+//! ceiling; every pair reservation and key reservation in both directions; that every
+//! membership names a known person; that every membership handle is exactly the one the
+//! register's own deriver produces from that membership's key, that no two memberships share
+//! one, and that the issued-handle set is exactly the set of membership handles; and that every
+//! registered provider adapter is filed under its own identity and would still pass its
+//! registration validator.
+//!
+//! It is NOT a proof that the restored aggregate is semantically identical to the one that was
+//! written. It does not replay the event log against the state, does not verify that each
+//! record's epochs are consistent with the events that claim to have advanced them, and does
+//! not check predecessor/successor lineage, merge/split records, or creation routes. A snapshot
+//! that is structurally coherent but historically false is accepted. This crate has no store,
+//! so none of that is exercised against a real one either.
 //!
 //! # Cross-application non-correlation: the honest Level-A scope
 //!
@@ -76,9 +130,18 @@
 //!   [`person::ControlState`] axis and the `tombstoned` terminal states.
 //! - **Participation epochs.** Modeled as an identifier plus a status with one reservation
 //!   per subject; the epoch aggregate's own lifecycle is a separate card.
-//! - **Cryptographic proof.** [`domain::ProofClass`] records what class of proof a caller
-//!   asserts it performed. This crate verifies no signature, token, or challenge; OAuth and
-//!   passkey verification live behind the versioned adapters and in `ratahq-authn`.
+//! - **Cryptographic proof — the residual trust assumption, stated plainly.**
+//!   [`domain::ProofClass`] records what class of proof a caller asserts it performed. This
+//!   crate verifies no signature, no token, no PKCE challenge, no nonce, and no issuer
+//!   metadata. Gating the adapter fixes WHICH namespace a provider subject lands in and WHO
+//!   decided that namespace; it does not establish that the provider ever said anything. A
+//!   caller that can reach [`register::IdentityRegister::authenticate_provider_assertion`] can
+//!   still assert an arbitrary [`domain::ProviderSubject`] inside a registered namespace, and
+//!   a caller that can reach
+//!   [`register::IdentityRegister::authenticate_account_login`] can still assert an arbitrary
+//!   application account. Closing that requires a verifying authenticator (`ratahq-authn`) and
+//!   a receipt type only it can mint. That authenticator does not exist yet and this crate
+//!   claims nothing about it.
 //! - **Concurrency and storage.** Every command here is a single-threaded mutation of an
 //!   in-memory aggregate. Serializable reservation under real concurrency, crash/retry, and
 //!   restore reconciliation are store-adapter obligations and are not evidenced.
@@ -99,11 +162,11 @@ pub mod person;
 pub mod register;
 
 pub use domain::{
-    AdapterScope, ApplicationAccountRef, ApplicationId, ApplicationRole, AuthenticatedPrincipal,
-    BindingId, BindingKey, ExternalPrincipalRef, HandleDerivationKey, MembershipHandle,
-    MembershipId, NamespaceScopeKind, NamespaceVersion, ParticipationEpochId, PresentationAlias,
-    ProofClass, ProviderAdapter, ProviderIssuer, ProviderKind, ProviderSubject, ResolutionCaseId,
-    TenantId,
+    ApplicationAccountRef, ApplicationId, ApplicationRole, AuthenticatedPrincipal, BindingId,
+    BindingKey, ExternalPrincipalRef, HandleDerivationKey, MembershipHandle, MembershipId,
+    NamespaceScopeKind, NamespaceVersion, ParticipationEpochId, PresentationAlias, ProofClass,
+    ProviderAdapter, ProviderAdapterConfig, ProviderIssuer, ProviderKind, ProviderSubject,
+    ResolutionCaseId, TenantId,
 };
 pub use error::IdentityError;
 pub use event::{

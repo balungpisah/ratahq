@@ -15,10 +15,14 @@
 //!    and advances the subject binding's epoch. There is no path from `factors-challenged`
 //!    to `control-restored` that skips it, so a recovery cannot leave a pre-recovery
 //!    session alive.
-//! 2. **Recovery never upgrades assurance.** [`RecoveryCeremony::restore_control`] refuses
-//!    any profile stronger than *both* the pre-recovery profile and the catalog's declared
-//!    recovery ceiling. A weaker profile is permitted; a stronger one is a refusal, never a
-//!    silent clamp, so the caller learns that what it asked for did not happen.
+//! 2. **Recovery never upgrades assurance, and never bounds to a profile it cannot satisfy.**
+//!    [`RecoveryCeremony::restore_control`] refuses any profile stronger than *both* the
+//!    pre-recovery profile and the catalog's declared recovery ceiling. A weaker profile is
+//!    permitted; a stronger one is a refusal, never a silent clamp, so the caller learns that
+//!    what it asked for did not happen. It further refuses a profile whose declared factor
+//!    class, permitted namespaces, or `requires_user_verification` the presented factors do
+//!    not actually meet — a recovery that challenged no user-verifying factor cannot restore
+//!    under a profile that requires user verification.
 //! 3. **A recovered fact is distinguishable.** The fact carries
 //!    [`AccountControlFact::BoundedRecoveryControlEstablished`](crate::fact::AccountControlFact)
 //!    and a `bounded-recovery` origin, so no consumer can mistake it for an ordinary
@@ -46,14 +50,16 @@ use serde::{Deserialize, Serialize};
 use crate::{
     assurance::AssuranceCatalog,
     domain::{
-        ApplicationId, AssuranceProfileId, CeremonyId, ProviderNamespaceId, RecoveryAttemptId,
-        SessionEpoch, SubjectBinding, SubjectBindingHandle, TenantId, UnixSeconds,
+        ApplicationId, AssuranceProfileId, CeremonyId, FactorClass, ProviderNamespaceId,
+        RecoveryAttemptId, SessionEpoch, SubjectBinding, SubjectBindingHandle, TenantId,
+        UnixSeconds,
     },
     error::{
-        AuthnError, REASON_RECOVERY_ASSURANCE_UPGRADE, REASON_RECOVERY_ATTEMPT_TERMINAL,
+        AuthnError, REASON_PROFILE_FACTOR_CLASS_MISMATCH, REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
+        REASON_RECOVERY_ASSURANCE_UPGRADE, REASON_RECOVERY_ATTEMPT_TERMINAL,
         REASON_RECOVERY_POLICY_ZERO_FACTORS, REASON_RECOVERY_QUARANTINE_ACTIVE,
         REASON_RECOVERY_QUARANTINE_OVERFLOW, REASON_RECOVERY_STATE_TRANSITION,
-        REASON_SESSION_BINDING_MISMATCH,
+        REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED, REASON_SESSION_BINDING_MISMATCH,
     },
     fact::AuthenticationFact,
     journal::{AuthnEventKind, AuthnJournal},
@@ -143,7 +149,12 @@ pub struct RecoveryPolicy {
 }
 
 /// One recovery attempt and its state.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+///
+/// Deliberately **not `Clone`**. A quarantined attempt is the value that authorizes minting a
+/// recovery-origin authentication fact, so a copy of it would be a second, independent right
+/// to restore control from one challenge. The same rule that makes an authentication fact
+/// single-use makes the attempt that produces one unduplicable.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct RecoveryAttempt {
     attempt: RecoveryAttemptId,
     application: ApplicationId,
@@ -273,7 +284,36 @@ impl RecoveryCeremony {
             ));
         }
         attempt.challenged_factors = factors.clone();
+        let challenged: Vec<String> = factors.iter().map(|factor| format!("{factor:?}")).collect();
         attempt.state = RecoveryState::FactorsChallenged { factors };
+        // Finding 4: the accepted opened -> factors-challenged transition used to append
+        // nothing, so the crate's "every accepted or refused recovery transition appends
+        // exactly one entry" claim was false for the one transition that decides what the
+        // recovered fact may assert. It journals now, naming the factors it counted.
+        journal.append(
+            AuthnEventKind::RecoveryFactorsChallenged,
+            now,
+            &attempt.application,
+            Some(&attempt.subject_binding),
+            "accepted",
+            [
+                ("recovery_attempt".to_owned(), attempt.attempt.to_string()),
+                ("challenged_factors".to_owned(), challenged.join(",")),
+                (
+                    "independent_factor_count".to_owned(),
+                    attempt.challenged_factors.len().to_string(),
+                ),
+                (
+                    "user_verification_established".to_owned(),
+                    attempt
+                        .challenged_factors
+                        .iter()
+                        .any(|factor| factor.establishes_user_verification())
+                        .to_string(),
+                ),
+            ]
+            .into(),
+        );
         Ok(())
     }
 
@@ -339,12 +379,27 @@ impl RecoveryCeremony {
     /// stronger than the catalog's declared recovery ceiling. A stronger request refuses;
     /// it is never quietly clamped to the ceiling, because a caller that asked for more
     /// than it may have needs to learn that, not to be given something else.
+    ///
+    /// Rank is not the only bound. Recovery also refuses a profile it *cannot satisfy*: one
+    /// whose factor class is not the recovery credential, whose permitted namespaces exclude
+    /// the policy's recovery namespace, or — the hole this check closes — one that requires
+    /// user verification when none of the presented independent factors performed a
+    /// user-verifying ceremony. Restoring under an unmet requirement and letting issuance
+    /// mint the session anyway is precisely the "recorded at mint time" failure this crate
+    /// refuses everywhere else.
+    ///
+    /// The live [`RevocationState`] is required because the recovered fact records the epoch
+    /// in force *now*, not the one quarantine advanced to: if the family was revoked again
+    /// between quarantine and restoration, the fact must carry the later epoch or be
+    /// displaced by it.
+    #[allow(clippy::too_many_arguments)]
     pub fn restore_control(
         &self,
         attempt: &mut RecoveryAttempt,
         binding: &SubjectBinding,
         requested_profile: AssuranceProfileId,
         ceremony: CeremonyId,
+        revocations: &RevocationState,
         now: UnixSeconds,
         journal: &mut AuthnJournal,
     ) -> Result<AuthenticationFact, AuthnError> {
@@ -399,6 +454,57 @@ impl RecoveryCeremony {
             .challenged_factors
             .iter()
             .any(|factor| factor.establishes_user_verification());
+
+        // Finding 2: recovery must not bind itself to a profile whose declared requirements
+        // it cannot meet. Deriving `user_verification_established = false` and then restoring
+        // under a profile that requires user verification produced a fact that session
+        // issuance would have honoured without ever comparing the two.
+        let profile = self.catalog.resolve(&requested_profile)?;
+        if profile.requires_user_verification && !user_verification_established {
+            return Err(self.refuse_transition(
+                attempt,
+                REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED,
+                format!(
+                    "profile {requested_profile} requires user verification and no presented \
+                     factor performed a user-verifying ceremony"
+                ),
+                now,
+                journal,
+            ));
+        }
+        if profile.factor_class != FactorClass::RecoveryCredential {
+            return Err(self.refuse_transition(
+                attempt,
+                REASON_PROFILE_FACTOR_CLASS_MISMATCH,
+                format!(
+                    "profile {requested_profile} declares {} but recovery establishes only the \
+                     recovery credential class",
+                    profile.factor_class
+                ),
+                now,
+                journal,
+            ));
+        }
+        if !profile
+            .permitted_provider_namespaces
+            .contains(&self.policy.recovery_namespace)
+        {
+            return Err(self.refuse_transition(
+                attempt,
+                REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
+                format!(
+                    "profile {requested_profile} does not permit the recovery namespace {}",
+                    self.policy.recovery_namespace
+                ),
+                now,
+                journal,
+            ));
+        }
+
+        // The epoch is read live, so a family revoked again after quarantine is not papered
+        // over by an epoch quarantine happened to advance to earlier.
+        let binding_epoch =
+            revocations.effective_epoch(&attempt.application, &attempt.subject_binding);
         let fact = AuthenticationFact::from_bounded_recovery(
             binding,
             attempt.tenant.clone(),
@@ -409,6 +515,7 @@ impl RecoveryCeremony {
             now,
             user_verification_established,
             self.catalog.fingerprint(),
+            binding_epoch,
         );
         attempt.state = RecoveryState::ControlRestored {
             established_profile: requested_profile.clone(),
@@ -510,13 +617,19 @@ mod tests {
     use super::*;
     use crate::{
         assurance::fixture::{
-            NAMESPACE_RECOVERY, PROFILE_PASSKEY, PROFILE_PROVIDER, PROFILE_RECOVERY, catalog,
-            namespace, profile_id,
+            NAMESPACE_RECOVERY, PROFILE_PASSKEY, PROFILE_PROVIDER, PROFILE_RECOVERY,
+            PROFILE_RECOVERY_PRESENCE, catalog, namespace, profile_id,
         },
-        fact::fixture::{binding, fact},
-        provider::fixture::tenant,
+        fact::{
+            FactConsumptionLedger,
+            fixture::{binding, fact_from},
+        },
+        provider::{
+            ProviderRouteRegistry,
+            fixture::{registry, tenant},
+        },
         session::{
-            SessionId, SessionStore,
+            IssuedSession, SessionId, SessionStore,
             fixture::{KEY_ID, authority_for, session_id, signer},
         },
     };
@@ -539,10 +652,20 @@ mod tests {
         RecoveryAttemptId::new(value).unwrap()
     }
 
+    /// Two independent factors, neither of which performs a user-verifying ceremony.
     fn factors() -> BTreeSet<RecoveryFactor> {
         BTreeSet::from([
             RecoveryFactor::PreEnrolledRecoveryCode,
             RecoveryFactor::DelayedManualReview,
+        ])
+    }
+
+    /// Two independent factors, one of which is a second passkey and so does establish user
+    /// verification. Only these can restore under a profile that requires it.
+    fn user_verifying_factors() -> BTreeSet<RecoveryFactor> {
+        BTreeSet::from([
+            RecoveryFactor::AdditionalPasskey,
+            RecoveryFactor::PreEnrolledRecoveryCode,
         ])
     }
 
@@ -552,6 +675,8 @@ mod tests {
         signer: crate::session::SessionSigner,
         store: SessionStore,
         revocations: RevocationState,
+        routes: ProviderRouteRegistry,
+        consumed: FactConsumptionLedger,
         journal: AuthnJournal,
     }
 
@@ -563,19 +688,24 @@ mod tests {
             signer,
             store: SessionStore::new(),
             revocations: RevocationState::new(),
+            routes: registry(),
+            consumed: FactConsumptionLedger::new(),
             journal: AuthnJournal::new(),
         }
     }
 
-    fn issue(world: &mut World, byte: u8) -> crate::session::IssuedSession {
+    fn issue(world: &mut World, byte: u8) -> IssuedSession {
+        let fact = fact_from(&world.revocations, &format!("ceremony.{byte:04x}"));
         world
             .authority
             .issue(
                 &world.signer,
-                &fact(),
+                &fact,
                 session_id(byte),
                 &mut world.store,
                 &world.revocations,
+                &world.routes,
+                &mut world.consumed,
                 UnixSeconds::new(1_010),
                 &mut world.journal,
             )
@@ -596,26 +726,53 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn recovery_revokes_every_existing_session_of_the_subject() {
-        let mut world = world(0, 2);
-        let first = issue(&mut world, 0x01);
-        let second = issue(&mut world, 0x02);
-        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+    /// challenge + quarantine: the two transitions every restoration test needs behind it.
+    fn quarantine(
+        world: &mut World,
+        attempt: &mut RecoveryAttempt,
+        factors: BTreeSet<RecoveryFactor>,
+    ) {
         world
             .ceremony
-            .challenge_factors(&mut attempt, factors(), OPEN_AT, &mut world.journal)
+            .challenge_factors(attempt, factors, OPEN_AT, &mut world.journal)
             .unwrap();
         world
             .ceremony
             .quarantine(
-                &mut attempt,
+                attempt,
                 &world.authority,
                 &mut world.revocations,
                 OPEN_AT,
                 &mut world.journal,
             )
             .unwrap();
+    }
+
+    fn restore(
+        world: &mut World,
+        attempt: &mut RecoveryAttempt,
+        profile: &str,
+        ceremony_name: &str,
+        at: UnixSeconds,
+    ) -> Result<AuthenticationFact, AuthnError> {
+        world.ceremony.restore_control(
+            attempt,
+            &binding(),
+            profile_id(profile),
+            CeremonyId::new(ceremony_name).unwrap(),
+            &world.revocations,
+            at,
+            &mut world.journal,
+        )
+    }
+
+    #[test]
+    fn recovery_revokes_every_existing_session_of_the_subject() {
+        let mut world = world(0, 2);
+        let first = issue(&mut world, 0x01);
+        let second = issue(&mut world, 0x02);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        quarantine(&mut world, &mut attempt, factors());
 
         for issued in [&first, &second] {
             assert_eq!(
@@ -639,35 +796,19 @@ mod tests {
     fn recovery_cannot_upgrade_assurance_and_says_so_rather_than_clamping() {
         let mut world = world(0, 2);
         let mut attempt = opened(&mut world, PROFILE_RECOVERY);
-        world
-            .ceremony
-            .challenge_factors(&mut attempt, factors(), OPEN_AT, &mut world.journal)
-            .unwrap();
-        world
-            .ceremony
-            .quarantine(
-                &mut attempt,
-                &world.authority,
-                &mut world.revocations,
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        quarantine(&mut world, &mut attempt, user_verifying_factors());
 
         // Both stronger profiles are refused: the ceiling bounds the strongest, and the
         // pre-recovery profile bounds it again.
         for stronger in [PROFILE_PASSKEY, PROFILE_PROVIDER] {
-            let error = world
-                .ceremony
-                .restore_control(
-                    &mut attempt,
-                    &binding(),
-                    profile_id(stronger),
-                    CeremonyId::new("ceremony.recovery-1").unwrap(),
-                    OPEN_AT,
-                    &mut world.journal,
-                )
-                .unwrap_err();
+            let error = restore(
+                &mut world,
+                &mut attempt,
+                stronger,
+                "ceremony.recovery-1",
+                OPEN_AT,
+            )
+            .unwrap_err();
             assert!(
                 matches!(
                     error,
@@ -683,17 +824,14 @@ mod tests {
         }
 
         // The bounded profile is permitted, and the fact says it came from recovery.
-        let restored = world
-            .ceremony
-            .restore_control(
-                &mut attempt,
-                &binding(),
-                profile_id(PROFILE_RECOVERY),
-                CeremonyId::new("ceremony.recovery-1").unwrap(),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        let restored = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-1",
+            OPEN_AT,
+        )
+        .unwrap();
         assert!(restored.is_recovery_established());
         assert_eq!(restored.assurance_profile().as_str(), PROFILE_RECOVERY);
     }
@@ -702,43 +840,96 @@ mod tests {
     fn a_recovery_bounded_by_a_stronger_pre_recovery_profile_still_stops_at_the_ceiling() {
         let mut world = world(0, 1);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
-        world
-            .ceremony
-            .challenge_factors(
-                &mut attempt,
-                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
-        world
-            .ceremony
-            .quarantine(
-                &mut attempt,
-                &world.authority,
-                &mut world.revocations,
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        quarantine(
+            &mut world,
+            &mut attempt,
+            BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+        );
         // The subject held the strongest profile before, but the ceiling still binds.
         assert!(matches!(
-            world
-                .ceremony
-                .restore_control(
-                    &mut attempt,
-                    &binding(),
-                    profile_id(PROFILE_PASSKEY),
-                    CeremonyId::new("ceremony.recovery-2").unwrap(),
-                    OPEN_AT,
-                    &mut world.journal,
-                )
-                .unwrap_err(),
+            restore(
+                &mut world,
+                &mut attempt,
+                PROFILE_PASSKEY,
+                "ceremony.recovery-2",
+                OPEN_AT
+            )
+            .unwrap_err(),
             AuthnError::RecoveryRefused {
                 reason_class: REASON_RECOVERY_ASSURANCE_UPGRADE,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn recovery_refuses_a_profile_whose_user_verification_requirement_it_cannot_satisfy() {
+        // Regression (blocker 2): restore_control derived user_verification_established =
+        // false and then bound the attempt to the shipped recovery profile, whose
+        // requires_user_verification is true. Neither restoration nor issuance compared the
+        // two, so a recovery that verified no user at all produced a session under a profile
+        // that demands user verification. Recovery must refuse instead.
+        let mut world = world(0, 2);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        quarantine(&mut world, &mut attempt, factors());
+
+        let error = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-uv-refused",
+            OPEN_AT,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AuthnError::RecoveryRefused {
+                    reason_class: REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED,
+                    ..
+                }
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(
+            attempt.state().tag(),
+            "quarantined",
+            "a refusal does not advance or terminate the attempt"
+        );
+        let entry = world.journal.events().last().unwrap();
+        assert_eq!(entry.kind, AuthnEventKind::RecoveryRefused);
+        assert_eq!(entry.outcome, REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED);
+
+        // The presence-only profile declares no such requirement, so the same attempt lands
+        // there honestly rather than being credited with verification it never performed.
+        let restored = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY_PRESENCE,
+            "ceremony.recovery-uv-refused",
+            OPEN_AT,
+        )
+        .unwrap();
+        assert!(
+            !restored
+                .control_facts()
+                .contains(&crate::fact::AccountControlFact::UserVerificationObserved)
+        );
+
+        // And a user-verifying recovery does reach the requiring profile.
+        let mut second = self::world(0, 2);
+        let mut attempt = opened(&mut second, PROFILE_PASSKEY);
+        quarantine(&mut second, &mut attempt, user_verifying_factors());
+        assert!(
+            restore(
+                &mut second,
+                &mut attempt,
+                PROFILE_RECOVERY,
+                "ceremony.recovery-uv-met",
+                OPEN_AT
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -781,75 +972,52 @@ mod tests {
             }
         ));
 
-        world
-            .ceremony
-            .challenge_factors(&mut attempt, factors(), OPEN_AT, &mut world.journal)
-            .unwrap();
-        world
-            .ceremony
-            .quarantine(
-                &mut attempt,
-                &world.authority,
-                &mut world.revocations,
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        quarantine(&mut world, &mut attempt, user_verifying_factors());
 
         // Restoration before the quarantine delay elapses refuses.
         assert!(matches!(
-            world
-                .ceremony
-                .restore_control(
-                    &mut attempt,
-                    &binding(),
-                    profile_id(PROFILE_RECOVERY),
-                    CeremonyId::new("ceremony.recovery-3").unwrap(),
-                    UnixSeconds::new(5_100),
-                    &mut world.journal,
-                )
-                .unwrap_err(),
+            restore(
+                &mut world,
+                &mut attempt,
+                PROFILE_RECOVERY,
+                "ceremony.recovery-3",
+                UnixSeconds::new(5_100)
+            )
+            .unwrap_err(),
             AuthnError::RecoveryRefused {
                 reason_class: REASON_RECOVERY_QUARANTINE_ACTIVE,
                 ..
             }
         ));
 
-        world
-            .ceremony
-            .restore_control(
-                &mut attempt,
-                &binding(),
-                profile_id(PROFILE_RECOVERY),
-                CeremonyId::new("ceremony.recovery-3").unwrap(),
-                UnixSeconds::new(5_600),
-                &mut world.journal,
-            )
-            .unwrap();
+        restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-3",
+            UnixSeconds::new(5_600),
+        )
+        .unwrap();
 
         // A terminal attempt never resumes or reruns.
-        for reused in [
-            world
-                .ceremony
-                .challenge_factors(
-                    &mut attempt,
-                    factors(),
-                    UnixSeconds::new(5_700),
-                    &mut world.journal,
-                )
-                .unwrap_err(),
-            world
-                .ceremony
-                .restore_control(
-                    &mut attempt,
-                    &binding(),
-                    profile_id(PROFILE_RECOVERY),
-                    CeremonyId::new("ceremony.recovery-4").unwrap(),
-                    UnixSeconds::new(5_700),
-                    &mut world.journal,
-                )
-                .unwrap_err(),
-        ] {
+        let challenged_again = world
+            .ceremony
+            .challenge_factors(
+                &mut attempt,
+                factors(),
+                UnixSeconds::new(5_700),
+                &mut world.journal,
+            )
+            .unwrap_err();
+        let restored_again = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-4",
+            UnixSeconds::new(5_700),
+        )
+        .unwrap_err();
+        for reused in [challenged_again, restored_again] {
             assert!(matches!(
                 reused,
                 AuthnError::RecoveryRefused {
@@ -864,25 +1032,11 @@ mod tests {
     fn recovery_refuses_a_binding_that_is_not_the_attempts_own() {
         let mut world = world(0, 1);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
-        world
-            .ceremony
-            .challenge_factors(
-                &mut attempt,
-                BTreeSet::from([RecoveryFactor::TrustedContact]),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
-        world
-            .ceremony
-            .quarantine(
-                &mut attempt,
-                &world.authority,
-                &mut world.revocations,
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        quarantine(
+            &mut world,
+            &mut attempt,
+            BTreeSet::from([RecoveryFactor::TrustedContact]),
+        );
         let someone_else = SubjectBinding::new(
             ratahq_engine::SubjectId::new("another-human").unwrap(),
             attempt.application().clone(),
@@ -895,6 +1049,7 @@ mod tests {
                     &someone_else,
                     profile_id(PROFILE_RECOVERY),
                     CeremonyId::new("ceremony.recovery-5").unwrap(),
+                    &world.revocations,
                     OPEN_AT,
                     &mut world.journal,
                 )
@@ -932,43 +1087,19 @@ mod tests {
     #[test]
     fn a_recovery_never_manufactures_user_verification_the_factors_did_not_establish() {
         // Regression (finding 1): with only non-user-verifying factors, the restored fact
-        // must not carry UserVerificationObserved, and the recovered session must still be
-        // issuable and bounded.
+        // must not carry UserVerificationObserved. It can only land on a profile that does
+        // not require it, which is the presence-bounded one.
         let mut world = world(0, 2);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
-        world
-            .ceremony
-            .challenge_factors(
-                &mut attempt,
-                BTreeSet::from([
-                    RecoveryFactor::PreEnrolledRecoveryCode,
-                    RecoveryFactor::DelayedManualReview,
-                ]),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
-        world
-            .ceremony
-            .quarantine(
-                &mut attempt,
-                &world.authority,
-                &mut world.revocations,
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
-        let restored = world
-            .ceremony
-            .restore_control(
-                &mut attempt,
-                &binding(),
-                profile_id(PROFILE_RECOVERY),
-                CeremonyId::new("ceremony.recovery-uv").unwrap(),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        quarantine(&mut world, &mut attempt, factors());
+        let restored = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY_PRESENCE,
+            "ceremony.recovery-uv",
+            OPEN_AT,
+        )
+        .unwrap();
         assert!(
             !restored
                 .control_facts()
@@ -979,36 +1110,19 @@ mod tests {
         // A recovery that DID present a user-verifying factor (a second passkey) records it.
         let mut world = self::world(0, 1);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
-        world
-            .ceremony
-            .challenge_factors(
-                &mut attempt,
-                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
-        world
-            .ceremony
-            .quarantine(
-                &mut attempt,
-                &world.authority,
-                &mut world.revocations,
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
-        let restored = world
-            .ceremony
-            .restore_control(
-                &mut attempt,
-                &binding(),
-                profile_id(PROFILE_RECOVERY),
-                CeremonyId::new("ceremony.recovery-uv2").unwrap(),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        quarantine(
+            &mut world,
+            &mut attempt,
+            BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+        );
+        let restored = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-uv2",
+            OPEN_AT,
+        )
+        .unwrap();
         assert!(
             restored
                 .control_facts()
@@ -1083,39 +1197,50 @@ mod tests {
     fn every_recovery_transition_is_journaled_and_states_round_trip() {
         let mut world = world(0, 2);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
-        world
-            .ceremony
-            .challenge_factors(&mut attempt, factors(), OPEN_AT, &mut world.journal)
-            .unwrap();
-        world
-            .ceremony
-            .quarantine(
-                &mut attempt,
-                &world.authority,
-                &mut world.revocations,
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
-        world
-            .ceremony
-            .restore_control(
-                &mut attempt,
-                &binding(),
-                profile_id(PROFILE_RECOVERY),
-                CeremonyId::new("ceremony.recovery-6").unwrap(),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        quarantine(&mut world, &mut attempt, user_verifying_factors());
+        restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-6",
+            OPEN_AT,
+        )
+        .unwrap();
         assert_eq!(
             world.journal.kinds(),
             vec![
                 AuthnEventKind::RecoveryOpened,
+                // Regression (finding 4): the accepted opened -> factors-challenged
+                // transition appended nothing, so the "every accepted or refused recovery
+                // transition appends exactly one entry" claim was false. It is here now.
+                AuthnEventKind::RecoveryFactorsChallenged,
                 AuthnEventKind::SessionFamilyRevoked,
                 AuthnEventKind::RecoveryQuarantined,
                 AuthnEventKind::RecoveryControlRestored,
             ]
+        );
+        let challenged = world
+            .journal
+            .events()
+            .iter()
+            .find(|event| event.kind == AuthnEventKind::RecoveryFactorsChallenged)
+            .unwrap();
+        assert_eq!(challenged.outcome, "accepted");
+        assert_eq!(
+            challenged.detail.get("independent_factor_count").unwrap(),
+            "2"
+        );
+        assert_eq!(
+            challenged
+                .detail
+                .get("user_verification_established")
+                .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            challenged.subject_binding.as_ref(),
+            Some(binding().handle()),
+            "a challenged-factors entry is attributed to the attempt's subject binding"
         );
 
         let encoded = serde_json::to_string(attempt.state()).unwrap();
@@ -1133,31 +1258,15 @@ mod tests {
         let mut world = world(0, 2);
         let pre_recovery = issue(&mut world, 0x11);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
-        world
-            .ceremony
-            .challenge_factors(&mut attempt, factors(), OPEN_AT, &mut world.journal)
-            .unwrap();
-        world
-            .ceremony
-            .quarantine(
-                &mut attempt,
-                &world.authority,
-                &mut world.revocations,
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
-        let restored = world
-            .ceremony
-            .restore_control(
-                &mut attempt,
-                &binding(),
-                profile_id(PROFILE_RECOVERY),
-                CeremonyId::new("ceremony.recovery-7").unwrap(),
-                OPEN_AT,
-                &mut world.journal,
-            )
-            .unwrap();
+        quarantine(&mut world, &mut attempt, user_verifying_factors());
+        let restored = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-7",
+            OPEN_AT,
+        )
+        .unwrap();
 
         let issued = world
             .authority
@@ -1167,6 +1276,8 @@ mod tests {
                 SessionId::from_csprng_bytes([0x77; 32]),
                 &mut world.store,
                 &world.revocations,
+                &world.routes,
+                &mut world.consumed,
                 OPEN_AT,
                 &mut world.journal,
             )
@@ -1203,6 +1314,62 @@ mod tests {
                     &mut world.journal
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_recovered_fact_records_the_epoch_live_at_restoration_not_the_one_quarantine_set() {
+        // Regression (blocker 1, recovery arm): if the family is revoked again between
+        // quarantine and restoration — a second compromise report during the delay — a fact
+        // stamped with quarantine's epoch would be issuable under a family that has since
+        // moved on. The epoch is therefore read live at restoration.
+        let mut world = world(0, 2);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        quarantine(&mut world, &mut attempt, user_verifying_factors());
+        assert_eq!(
+            world
+                .revocations
+                .effective_epoch(binding().application(), binding().handle()),
+            SessionEpoch::new(1)
+        );
+
+        // A second, independent revocation of the same family lands during quarantine.
+        world.authority.record_compromise(
+            binding().application(),
+            binding().handle(),
+            None,
+            &mut world.revocations,
+            OPEN_AT,
+            &mut world.journal,
+        );
+        let restored = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-8",
+            OPEN_AT,
+        )
+        .unwrap();
+        assert_eq!(
+            restored.binding_epoch(),
+            SessionEpoch::new(2),
+            "the recovered fact carries the epoch in force at restoration"
+        );
+        assert!(
+            world
+                .authority
+                .issue(
+                    &world.signer,
+                    &restored,
+                    session_id(0x78),
+                    &mut world.store,
+                    &world.revocations,
+                    &world.routes,
+                    &mut world.consumed,
+                    OPEN_AT,
+                    &mut world.journal,
+                )
+                .is_ok()
         );
     }
 }

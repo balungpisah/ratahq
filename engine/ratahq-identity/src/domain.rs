@@ -23,6 +23,38 @@
 //! branch it took. Authentication does not prove that the controller is a new human, does
 //! not establish civil identity, does not admit evidence, and confers no authorization.
 //! That sentence is enforced by the shape of this type, not only written down.
+//!
+//! # The whole mint chain is gated, not just its last link
+//!
+//! A capability is unforgeable only if every input to its mint is also unforgeable. Removing
+//! `Deserialize` from a token while its source record stays publicly constructible closes
+//! nothing, so the chain here is gated end to end:
+//!
+//! - [`AuthenticatedPrincipal`] has no public constructor at all. Its two mints are
+//!   `pub(crate)` and are reachable only through
+//!   [`crate::register::IdentityRegister::authenticate_provider_assertion`] and
+//!   [`crate::register::IdentityRegister::authenticate_account_login`].
+//! - [`ExternalPrincipalRef`] is minted only by [`ProviderAdapter::principal`], which is
+//!   `pub(crate)`, and a [`ProviderAdapter`] itself has no public constructor and no
+//!   `Deserialize`. The only way to hold one is to read it back out of a register where a
+//!   tenant administrator or the constitutional policy authority registered it from a
+//!   [`ProviderAdapterConfig`]. A caller therefore chooses neither the namespace scope kind,
+//!   the canonical issuer, the sector, nor the canonicalization version.
+//! - The tenant a `tenant`-scoped namespace uses is resolved by the register from the
+//!   registry-consumed `ApplicationId -> TenantId` fact, never supplied by the caller.
+//!
+//! ## The remaining trust assumption, stated plainly
+//!
+//! What is left at the true boundary is this: the register cannot tell whether the caller
+//! that presents a [`ProviderSubject`] actually completed an honest cryptographic exchange
+//! with the named provider. No signature, token, PKCE challenge, issuer-metadata fetch, or
+//! nonce is verified anywhere in this crate. Registering the adapter fixes *which namespace*
+//! a subject lands in and *who* decided that namespace; it does not, and cannot at this
+//! layer, establish that the provider ever said anything. A caller that can reach the
+//! register's authentication mints can still assert an arbitrary provider subject inside a
+//! registered namespace. Closing that requires a verifying authenticator (`ratahq-authn`) and
+//! a receipt type it alone can mint; that authenticator does not exist yet, and this crate
+//! claims nothing about it.
 
 use std::fmt;
 
@@ -220,7 +252,14 @@ impl fmt::Display for MembershipHandle {
 impl<'de> Deserialize<'de> for MembershipHandle {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
-        let canonical = value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+        // The grammar must match the claim exactly: `derive` emits 32 LOWERCASE hex digits, so
+        // an uppercase form is not a handle this register ever issued and must not parse.
+        // Accepting it would let two textually different strings denote the same derived
+        // handle, which is a non-reassignment defect, not a formatting nicety.
+        let canonical = value.len() == 32
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
         if !canonical {
             return Err(serde::de::Error::custom(
                 "membership handle must be 32 lowercase hex characters",
@@ -426,37 +465,139 @@ impl BindingKey {
     }
 }
 
-/// The context an adapter needs to compute its own namespace scope value. The caller supplies
-/// the tenant and application it is operating in; it does not supply the tag.
+/// The declared configuration of one provider adapter, as an operator registers it.
+///
+/// This is plain configuration and is deliberately caller-constructible and deserializable: it
+/// is *not* in a mint position. It only becomes a usable [`ProviderAdapter`] by passing through
+/// [`crate::register::IdentityRegister::register_provider_adapter`], which requires the tenant
+/// administrator or the constitutional policy authority and validates the declaration. A caller
+/// holding a config can mint nothing.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct AdapterScope {
-    pub tenant: TenantId,
-    pub application: ApplicationId,
-    /// Required only by a `pairwise-sector` adapter, which the provider — not the caller —
-    /// decides to be.
-    pub sector: Option<NamespaceScopeId>,
-}
-
-/// A versioned provider adapter. It owns the namespace tag and the canonicalization version.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderAdapter {
+pub struct ProviderAdapterConfig {
     pub provider_kind: ProviderKind,
     pub canonical_issuer: ProviderIssuer,
     pub namespace_scope_kind: NamespaceScopeKind,
     pub namespace_version: NamespaceVersion,
+    /// The sector value a `pairwise-sector` provider assigns. The provider decides it, so it
+    /// is declared once at registration and can never be chosen per login.
+    pub sector: Option<NamespaceScopeId>,
+}
+
+/// A registered, validated provider adapter. It owns the namespace tag, the sector, and the
+/// canonicalization version.
+///
+/// Its fields are private, it has no public constructor, and it deliberately does not derive
+/// `Deserialize`. The only way to hold one is to read it back out of an
+/// [`crate::register::IdentityRegister`] that a privileged actor registered it into, so a
+/// caller can neither declare its own namespace scope nor parse an adapter into a mint
+/// position. It keeps `Serialize` so a store adapter can journal the register; rehydration
+/// goes through the crate-private [`StoredProviderAdapter`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProviderAdapter {
+    provider_kind: ProviderKind,
+    canonical_issuer: ProviderIssuer,
+    namespace_scope_kind: NamespaceScopeKind,
+    namespace_version: NamespaceVersion,
+    sector: Option<NamespaceScopeId>,
+}
+
+/// Crate-private deserialization mirror of [`ProviderAdapter`] for store rehydration only. The
+/// register's `restore` revalidates every rehydrated adapter against its registry key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredProviderAdapter {
+    provider_kind: ProviderKind,
+    canonical_issuer: ProviderIssuer,
+    namespace_scope_kind: NamespaceScopeKind,
+    namespace_version: NamespaceVersion,
+    sector: Option<NamespaceScopeId>,
+}
+
+impl StoredProviderAdapter {
+    pub(crate) fn into_adapter(self) -> ProviderAdapter {
+        ProviderAdapter {
+            provider_kind: self.provider_kind,
+            canonical_issuer: self.canonical_issuer,
+            namespace_scope_kind: self.namespace_scope_kind,
+            namespace_version: self.namespace_version,
+            sector: self.sector,
+        }
+    }
 }
 
 impl ProviderAdapter {
+    /// Validate a declared configuration into a registered adapter. Crate-private: only the
+    /// register's authorized registration command calls it.
+    ///
+    /// A `pairwise-sector` declaration without a sector is refused here, at registration, so a
+    /// half-declared adapter never reaches a login at all.
+    pub(crate) fn from_config(config: ProviderAdapterConfig) -> Result<Self, IdentityError> {
+        let ProviderAdapterConfig {
+            provider_kind,
+            canonical_issuer,
+            namespace_scope_kind,
+            namespace_version,
+            sector,
+        } = config;
+        if namespace_scope_kind == NamespaceScopeKind::PairwiseSector && sector.is_none() {
+            return Err(IdentityError::NamespaceUnsupported {
+                detail: format!(
+                    "adapter {canonical_issuer} is declared pairwise-sector but declares no sector"
+                ),
+            });
+        }
+        if namespace_scope_kind != NamespaceScopeKind::PairwiseSector && sector.is_some() {
+            return Err(IdentityError::NamespaceUnsupported {
+                detail: format!(
+                    "adapter {canonical_issuer} declares a sector but is {}, which does not use one",
+                    namespace_scope_kind.as_token()
+                ),
+            });
+        }
+        Ok(Self {
+            provider_kind,
+            canonical_issuer,
+            namespace_scope_kind,
+            namespace_version,
+            sector,
+        })
+    }
+
+    pub fn provider_kind(&self) -> &ProviderKind {
+        &self.provider_kind
+    }
+
+    pub fn canonical_issuer(&self) -> &ProviderIssuer {
+        &self.canonical_issuer
+    }
+
+    pub fn namespace_scope_kind(&self) -> NamespaceScopeKind {
+        self.namespace_scope_kind
+    }
+
+    pub fn namespace_version(&self) -> &NamespaceVersion {
+        &self.namespace_version
+    }
+
+    pub fn sector(&self) -> Option<&NamespaceScopeId> {
+        self.sector.as_ref()
+    }
+
     /// Construct the exact versioned principal key for one provider subject.
+    ///
+    /// Crate-private: minting an [`ExternalPrincipalRef`] requires a registered adapter, and a
+    /// registered adapter can only be reached through the register, so this is not a
+    /// caller-facing entry point. The tenant is the register's registry-resolved owning tenant,
+    /// never a caller-supplied one.
     ///
     /// A `pairwise-sector` adapter with no sector value fails closed with
     /// [`IdentityError::NamespaceUnsupported`]; it never falls back to the issuer, tenant, or
     /// application, because a fallback would silently merge two distinct namespaces.
-    pub fn principal(
+    pub(crate) fn principal(
         &self,
-        scope: &AdapterScope,
+        tenant: &TenantId,
+        application: &ApplicationId,
         provider_subject: ProviderSubject,
     ) -> Result<ExternalPrincipalRef, IdentityError> {
         let namespace_scope_id = match self.namespace_scope_kind {
@@ -464,8 +605,7 @@ impl ProviderAdapter {
                 NamespaceScopeId::new(self.canonical_issuer.as_str())?
             }
             NamespaceScopeKind::PairwiseSector => {
-                scope
-                    .sector
+                self.sector
                     .clone()
                     .ok_or_else(|| IdentityError::NamespaceUnsupported {
                         detail: format!(
@@ -474,8 +614,8 @@ impl ProviderAdapter {
                         ),
                     })?
             }
-            NamespaceScopeKind::Tenant => NamespaceScopeId::new(scope.tenant.as_str())?,
-            NamespaceScopeKind::Application => NamespaceScopeId::new(scope.application.as_str())?,
+            NamespaceScopeKind::Tenant => NamespaceScopeId::new(tenant.as_str())?,
+            NamespaceScopeKind::Application => NamespaceScopeId::new(application.as_str())?,
         };
         Ok(ExternalPrincipalRef {
             provider_kind: self.provider_kind.clone(),
@@ -490,11 +630,23 @@ impl ProviderAdapter {
     /// Advance the adapter's canonicalization version, as provider-subject recycling or a
     /// namespace change requires. Keys minted before and after are different keys, so the old
     /// reservation is never silently reused by a new controller.
-    pub fn with_namespace_version(&self, namespace_version: NamespaceVersion) -> Self {
+    ///
+    /// Crate-private: only the register's authorized version-advance command calls it, so a
+    /// caller cannot re-version a registered adapter into a namespace of its own choosing.
+    pub(crate) fn with_namespace_version(&self, namespace_version: NamespaceVersion) -> Self {
         Self {
             namespace_version,
             ..self.clone()
         }
+    }
+
+    /// The registry key an adapter is filed under: one adapter per (kind, canonical issuer).
+    pub(crate) fn registry_key(kind: &ProviderKind, issuer: &ProviderIssuer) -> String {
+        format!("{kind}|{issuer}")
+    }
+
+    pub(crate) fn own_registry_key(&self) -> String {
+        Self::registry_key(&self.provider_kind, &self.canonical_issuer)
     }
 }
 
@@ -530,12 +682,19 @@ impl ProofClass {
 /// consumed by a create-or-bind ceremony or a link, which record which branch was taken.
 ///
 /// It is unforgeable outside the login flow, mirroring `ratahq_engine`'s
-/// `VerifiedControlReceipt`: it does not derive `Deserialize`, and it has no free-form
-/// constructor. The two mints below each pin the proof class to the evidence that could
-/// produce it — a provider assertion may only be minted from an adapter-minted
-/// [`ExternalPrincipalRef`], and an application-local login may only be minted with an
-/// application-local proof class over an [`ApplicationAccountRef`] — so a caller can neither
-/// pair a `ProviderAssertion` proof with a hand-built account key nor conjure an external key.
+/// `VerifiedControlReceipt`: it does not derive `Deserialize`, and it has **no public
+/// constructor of any kind**. Both mints below are `pub(crate)`, and the only public entry
+/// points to them are
+/// [`crate::register::IdentityRegister::authenticate_provider_assertion`] and
+/// [`crate::register::IdentityRegister::authenticate_account_login`], each of which requires a
+/// value only the register holds — a registered [`ProviderAdapter`] and the registry-consumed
+/// `ApplicationId -> TenantId` fact respectively. A caller with no register can mint nothing;
+/// a caller with a register still chooses neither the namespace nor the owning tenant.
+///
+/// Each mint also pins the proof class to the evidence that could produce it: a provider
+/// assertion may only be minted from an adapter-minted [`ExternalPrincipalRef`], and an
+/// application-local login may only be minted with an application-local proof class over an
+/// [`ApplicationAccountRef`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AuthenticatedPrincipal {
     key: BindingKey,
@@ -547,7 +706,7 @@ impl AuthenticatedPrincipal {
     /// Mint the login result of a verified provider assertion. The only key is the
     /// adapter-minted [`ExternalPrincipalRef`], which no caller can forge, and the proof class
     /// is fixed to [`ProofClass::ProviderAssertion`].
-    pub fn from_provider_assertion(
+    pub(crate) fn from_provider_assertion(
         principal: ExternalPrincipalRef,
         application: ApplicationId,
     ) -> Self {
@@ -561,12 +720,19 @@ impl AuthenticatedPrincipal {
     /// Mint the login result of an application-local check against one account key. The proof
     /// class must be an application-local one; pairing a provider-assertion class with a
     /// caller-built account key is refused, so this mint cannot launder an account key into a
-    /// provider assertion.
-    pub fn from_account_login(
+    /// provider assertion. The account's own application must be the application the login is
+    /// scoped to, so one application's account can never be presented as another's.
+    pub(crate) fn from_account_login(
         account: ApplicationAccountRef,
         application: ApplicationId,
         proof_class: ProofClass,
     ) -> Result<Self, IdentityError> {
+        if account.application() != &application {
+            return Err(IdentityError::ApplicationScopeMismatch {
+                scoped: account.application().to_string(),
+                presented: application.to_string(),
+            });
+        }
         if matches!(proof_class, ProofClass::ProviderAssertion) {
             return Err(IdentityError::NamespaceUnsupported {
                 detail: "a provider-assertion proof class cannot be minted over an \
@@ -641,21 +807,30 @@ mod tests {
 
     use super::*;
 
-    fn scope() -> AdapterScope {
-        AdapterScope {
-            tenant: TenantId::new("tenant-one").unwrap(),
-            application: ApplicationId::new("app-one").unwrap(),
-            sector: None,
-        }
+    fn tenant() -> TenantId {
+        TenantId::new("tenant-one").unwrap()
     }
 
-    fn adapter(kind: NamespaceScopeKind) -> ProviderAdapter {
-        ProviderAdapter {
+    fn app() -> ApplicationId {
+        ApplicationId::new("app-one").unwrap()
+    }
+
+    fn config(kind: NamespaceScopeKind, sector: Option<&str>) -> ProviderAdapterConfig {
+        ProviderAdapterConfig {
             provider_kind: ProviderKind::new("oidc").unwrap(),
             canonical_issuer: ProviderIssuer::new("issuer.example").unwrap(),
             namespace_scope_kind: kind,
             namespace_version: NamespaceVersion::new("v1").unwrap(),
+            sector: sector.map(|value| NamespaceScopeId::new(value).unwrap()),
         }
+    }
+
+    /// The only construction path: a declared configuration validated into a registered
+    /// adapter. In production this is reached only through the register's authorized
+    /// registration command; a test may call the crate-private validator directly because it
+    /// is inside the crate, which a caller is not.
+    fn adapter(kind: NamespaceScopeKind) -> ProviderAdapter {
+        ProviderAdapter::from_config(config(kind, None)).unwrap()
     }
 
     #[test]
@@ -676,7 +851,7 @@ mod tests {
     fn the_adapter_selects_the_namespace_tag_and_the_caller_cannot() {
         let subject = ProviderSubject::new("provider-sub-1").unwrap();
         let application_scoped = adapter(NamespaceScopeKind::Application)
-            .principal(&scope(), subject.clone())
+            .principal(&tenant(), &app(), subject.clone())
             .unwrap();
         assert_eq!(
             application_scoped.namespace_scope_kind(),
@@ -685,7 +860,7 @@ mod tests {
         assert_eq!(application_scoped.namespace_scope_id().as_str(), "app-one");
 
         let tenant_scoped = adapter(NamespaceScopeKind::Tenant)
-            .principal(&scope(), subject.clone())
+            .principal(&tenant(), &app(), subject.clone())
             .unwrap();
         assert_eq!(tenant_scoped.namespace_scope_id().as_str(), "tenant-one");
 
@@ -698,23 +873,60 @@ mod tests {
         // And the same key under a new namespace version is a different key again.
         let versioned = adapter(NamespaceScopeKind::Application)
             .with_namespace_version(NamespaceVersion::new("v2").unwrap())
-            .principal(&scope(), subject)
+            .principal(&tenant(), &app(), subject)
             .unwrap();
         assert_eq!(versioned.namespace_version().as_str(), "v2");
+
+        // The sector is declared by the operator at registration and is not a per-login input:
+        // a pairwise adapter always mints into the sector it was registered with.
+        let pairwise = ProviderAdapter::from_config(config(
+            NamespaceScopeKind::PairwiseSector,
+            Some("sector-a"),
+        ))
+        .unwrap();
+        let pairwise_key = pairwise
+            .principal(
+                &tenant(),
+                &app(),
+                ProviderSubject::new("provider-sub-1").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(pairwise_key.namespace_scope_id().as_str(), "sector-a");
     }
 
     #[test]
     fn a_pairwise_adapter_without_a_sector_fails_closed() {
-        let error = adapter(NamespaceScopeKind::PairwiseSector)
-            .principal(&scope(), ProviderSubject::new("sub").unwrap())
+        // Refused at registration: a half-declared adapter never reaches a login at all.
+        let error = ProviderAdapter::from_config(config(NamespaceScopeKind::PairwiseSector, None))
             .unwrap_err();
         assert!(matches!(error, IdentityError::NamespaceUnsupported { .. }));
+        // And a non-pairwise adapter may not smuggle a sector in either, which would otherwise
+        // be a silently ignored field that looks like it scoped the namespace.
+        assert!(matches!(
+            ProviderAdapter::from_config(config(NamespaceScopeKind::Tenant, Some("sector-a")))
+                .unwrap_err(),
+            IdentityError::NamespaceUnsupported { .. }
+        ));
+        // Defence in depth: even if a sectorless pairwise adapter were somehow constructed, the
+        // mint itself still fails closed rather than falling back to another namespace.
+        let mut sectorless = ProviderAdapter::from_config(config(
+            NamespaceScopeKind::PairwiseSector,
+            Some("sector-a"),
+        ))
+        .unwrap();
+        sectorless.sector = None;
+        assert!(matches!(
+            sectorless
+                .principal(&tenant(), &app(), ProviderSubject::new("sub").unwrap())
+                .unwrap_err(),
+            IdentityError::NamespaceUnsupported { .. }
+        ));
     }
 
     #[test]
     fn canonical_binding_keys_are_exact_and_unambiguous() {
         let principal = adapter(NamespaceScopeKind::Application)
-            .principal(&scope(), ProviderSubject::new("sub-1").unwrap())
+            .principal(&tenant(), &app(), ProviderSubject::new("sub-1").unwrap())
             .unwrap();
         assert_eq!(
             BindingKey::ExternalPrincipal(principal).canonical(),
@@ -754,6 +966,20 @@ mod tests {
             MembershipHandle::derive(&key, &app_a, &membership, 0)
         );
         assert!(serde_json::from_str::<MembershipHandle>("\"not-a-handle\"").is_err());
+        // The grammar matches the documented claim exactly: 32 LOWERCASE hex characters. An
+        // uppercase form of a real handle is refused, so no two textual forms can denote one
+        // derived handle and slip past the issued-handle set.
+        let uppercase = handle_a.as_str().to_ascii_uppercase();
+        assert_ne!(uppercase, handle_a.as_str(), "fixture must contain a-f");
+        assert!(
+            serde_json::from_str::<MembershipHandle>(&format!("\"{uppercase}\"")).is_err(),
+            "uppercase hex must not parse as a membership handle"
+        );
+        // The exact lowercase form the deriver emits does parse.
+        assert_eq!(
+            serde_json::from_str::<MembershipHandle>(&format!("\"{handle_a}\"")).unwrap(),
+            handle_a
+        );
     }
 
     #[test]
@@ -798,6 +1024,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error,
+            IdentityError::ApplicationScopeMismatch {
+                scoped: "app-one".into(),
+                presented: "app-two".into(),
+            }
+        );
+        // An account belonging to one application cannot be logged in as another's.
+        assert_eq!(
+            AuthenticatedPrincipal::from_account_login(
+                ApplicationAccountRef::new(
+                    ApplicationId::new("app-one").unwrap(),
+                    AccountNamespace::new("local").unwrap(),
+                    ApplicationUserId::new("user-7").unwrap(),
+                    NamespaceVersion::new("v1").unwrap(),
+                ),
+                ApplicationId::new("app-two").unwrap(),
+                ProofClass::ApplicationCredential,
+            )
+            .unwrap_err(),
             IdentityError::ApplicationScopeMismatch {
                 scoped: "app-one".into(),
                 presented: "app-two".into(),
