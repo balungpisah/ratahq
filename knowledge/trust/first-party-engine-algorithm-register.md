@@ -81,14 +81,19 @@ same ledger (P6-P7).
   alias self-assertion are preserved as executable indistinguishable
   counterexamples.
 
-## Deliberately open
+## Decided by the operator
 
-- **The propagation rule.** The rejected pilot rule `captured-anchor gain must
-  equal 0` stands. First-party control knowledge bounds the gain and makes it
-  attributable but cannot zero it, so shipping propagation requires the
-  operator to accept bounded attributable insider injection as an explicit
-  written risk. That acceptance belongs to the first consumer, not to this
-  repository.
+- **The propagation rule (decided 2026-08-30): no propagation.** The rejected
+  pilot rule `captured-anchor gain must equal 0` stands. First-party control
+  knowledge bounds the gain and makes it exactly attributable but cannot zero
+  it, and the operator has decided to retain direct evidence/no propagation
+  rather than accept bounded attributable insider injection. The decision is
+  reversible only by a new written risk-acceptance record; until one exists,
+  the engine ships no propagation rule and the readiness ledger carries the
+  matching operator-approved applicability exception (expiry 2027-08-30 or
+  propagation/rating launch, whichever first).
+
+## Deliberately open
 - **The production doors.** Non-synthetic input (`LawfulReplay`), any mode
   other than `InternalExperiment`, and `production_authorized` remain closed
   in the oracle. Opening them is engineering governed by the root ledgers, not
