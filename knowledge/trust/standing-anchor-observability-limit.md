@@ -48,6 +48,10 @@ Another PageRank, belief-propagation, attention, or clipping variant loses becau
 
 ## Next experiment
 
+The test-only assurance-gate spike now makes the boundary executable with exactly three experiment states: `supported`, `contested`, and `unavailable`. `supported` runs the unchanged quarantined candidate; `contested` and `unavailable` abstain without a candidate output. No library API, parameter or production surface was added.
+
+The paired false-positive test is load-bearing: marking the captured counterfactual `supported` preserves the positive captured-anchor output. The gate therefore controls fail-closed behavior **given** an assurance state but provides no evidence that the state is correct.
+
 The next question is not “which propagation equation?” It is: **what minimal, legitimate, mechanism-visible evidence can reduce anchor uncertainty without importing evaluator truth or institutional ceremony?** Candidate examples must be treated as hypotheses—such as multiple independent evidence origins, direct outcome history, or explicit source assurance—and tested one at a time against matched honest, captured, sparse-newcomer, marginalized, collusive, and legitimate-community controls.
 
 Until one such observable survives falsification, no propagation remains the correct result rather than a missing implementation.
