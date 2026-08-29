@@ -1,0 +1,17 @@
+[package]
+name = "ratahq-store-postgres"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "PostgreSQL adapter for the RataHQ store contract (increment pending)"
+
+[dependencies]
+ratahq-engine.workspace = true
+ratahq-store.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
