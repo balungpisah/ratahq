@@ -91,6 +91,93 @@ pub struct V6AuditEnvelope(WireAuditEnvelope);
 pub struct PreparedV6AuditPayload(AuditPayload);
 
 impl PreparedV6AuditPayload {
+    /// Assemble the one scientific payload of a claimed campaign. This is the frozen owning v6
+    /// construction path: every binding identity comes from the verified claim/approval pair, the
+    /// supplied custody bytes must hash to the receipts that verification consumed, and the
+    /// embedded interpretation manifest is always the exact frozen canonical byte sequence.
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn assemble(
+        claim: &crate::successor_v6_custody::VerifiedClaim,
+        approval: &crate::successor_v6_custody::VerifiedApproval,
+        signed_approval_receipt_json: &[u8],
+        genesis_checkpoint_json: &[u8],
+        signed_claim_receipt_json: &[u8],
+        claim_checkpoint_json: &[u8],
+        match_seed_commitment_manifest: MatchSeedCommitmentManifest,
+        training_bundles: Vec<ExecutedCellBundle>,
+        heldout_bundles: Vec<ExecutedCellBundle>,
+        report: SuccessorReport,
+    ) -> Result<Self, OracleError> {
+        if claim.campaign_digest_sha256() != approval.campaign_digest_sha256() {
+            return Err(OracleError::Refused(
+                "v6 payload assembly requires one matching claim/approval pair".into(),
+            ));
+        }
+        let approval_receipt =
+            ApprovalReceipt::from_json(signed_approval_receipt_json).map_err(custody_refused)?;
+        let approval_receipt_json = approval_receipt.to_json().map_err(custody_refused)?;
+        if sha256(&approval_receipt_json) != approval.approval_receipt_sha256() {
+            return Err(OracleError::Refused(
+                "supplied approval receipt is not the verified approval receipt".into(),
+            ));
+        }
+        CheckpointEvidence::from_json(genesis_checkpoint_json).map_err(custody_refused)?;
+        let claim_receipt =
+            CustodyReceipt::from_json(signed_claim_receipt_json).map_err(custody_refused)?;
+        if claim_receipt.digest_sha256().map_err(custody_refused)? != claim.claim_receipt_sha256() {
+            return Err(OracleError::Refused(
+                "supplied claim receipt is not the verified claim receipt".into(),
+            ));
+        }
+        CheckpointEvidence::from_json(claim_checkpoint_json).map_err(custody_refused)?;
+        let lineage = approval.lineage();
+        let interpretation_manifest_json = canonical_utf8(
+            &crate::successor_v6_interpretation::frozen_interpretation_manifest().canonical_bytes(),
+            "v6 frozen interpretation manifest is not UTF-8",
+        )?;
+        let payload = AuditPayload {
+            campaign_sha256: claim.campaign_digest_sha256().to_owned(),
+            lineage: AuditLineage {
+                reviewed_commit: lineage.review_target_commit().to_owned(),
+                review_report_sha256: lineage.tracked_review_report_sha256().to_owned(),
+                preregistration_fixture_sha256: lineage.preregistration_fixture_sha256().to_owned(),
+                frozen_implementation_commit: lineage.frozen_implementation_commit().to_owned(),
+                canonical_heldout_cell_set_sha256: lineage
+                    .canonical_heldout_cell_set_sha256()
+                    .to_owned(),
+                seed_commitment_sha256: lineage.seed_commitment_sha256().to_owned(),
+                match_seed_commitment_manifest_sha256: lineage
+                    .match_seed_commitment_manifest_sha256()
+                    .to_owned(),
+                interpretation_manifest_sha256: lineage.interpretation_manifest_sha256().to_owned(),
+            },
+            signed_approval_receipt_json: canonical_utf8(
+                signed_approval_receipt_json,
+                "v6 approval receipt is not UTF-8",
+            )?,
+            genesis_checkpoint_json: canonical_utf8(
+                genesis_checkpoint_json,
+                "v6 genesis checkpoint is not UTF-8",
+            )?,
+            signed_claim_receipt_json: canonical_utf8(
+                signed_claim_receipt_json,
+                "v6 claim receipt is not UTF-8",
+            )?,
+            claim_checkpoint_json: canonical_utf8(
+                claim_checkpoint_json,
+                "v6 claim checkpoint is not UTF-8",
+            )?,
+            interpretation_manifest_json,
+            match_seed_commitment_manifest,
+            training_bundles,
+            heldout_bundles,
+            report,
+        };
+        validate_payload_structural(&payload)?;
+        Ok(Self(payload))
+    }
+
     pub fn committed_payload_sha256(&self) -> Result<String, OracleError> {
         committed_payload_digest(&self.0)
     }
@@ -293,91 +380,24 @@ impl V6AuditEnvelope {
     fn validate_structural(&self) -> Result<(), OracleError> {
         let wire = &self.0;
         let payload = &wire.payload;
+        validate_payload_structural(payload)?;
         if wire.schema_version != V6_AUDIT_ENVELOPE_SCHEMA
-            || !lower_hex(&payload.campaign_sha256, 64)
             || !lower_hex(&wire.committed_payload_sha256, 64)
             || !lower_hex(&wire.canonical_envelope_sha256, 64)
-            || !lower_hex(&payload.lineage.reviewed_commit, 40)
-            || !lower_hex(&payload.lineage.frozen_implementation_commit, 40)
-            || ![
-                &payload.lineage.review_report_sha256,
-                &payload.lineage.preregistration_fixture_sha256,
-                &payload.lineage.canonical_heldout_cell_set_sha256,
-                &payload.lineage.seed_commitment_sha256,
-                &payload.lineage.match_seed_commitment_manifest_sha256,
-                &payload.lineage.interpretation_manifest_sha256,
-            ]
-            .into_iter()
-            .all(|value| lower_hex(value, 64))
         {
             return Err(invalid("v6 audit identity or lineage is malformed"));
         }
-        if [
-            &payload.signed_approval_receipt_json,
-            &payload.signed_claim_receipt_json,
-            &wire.commit_proof.signed_commit_receipt_json,
-        ]
-        .into_iter()
-        .any(|receipt| receipt.is_empty() || receipt.len() > V6_RECEIPT_MAX_BYTES)
-        {
+        let receipt = &wire.commit_proof.signed_commit_receipt_json;
+        if receipt.is_empty() || receipt.len() > V6_RECEIPT_MAX_BYTES {
             return Err(OracleError::Resource(
                 "v6 signed receipt exceeds its exact byte cap".into(),
             ));
         }
-        if [
-            &payload.genesis_checkpoint_json,
-            &payload.claim_checkpoint_json,
-            &wire.commit_proof.commit_checkpoint_json,
-        ]
-        .into_iter()
-        .any(|checkpoint| checkpoint.is_empty() || checkpoint.len() > V6_CHECKPOINT_MAX_BYTES)
-        {
+        let checkpoint = &wire.commit_proof.commit_checkpoint_json;
+        if checkpoint.is_empty() || checkpoint.len() > V6_CHECKPOINT_MAX_BYTES {
             return Err(OracleError::Resource(
                 "v6 checkpoint evidence exceeds its exact byte cap".into(),
             ));
-        }
-        if payload.interpretation_manifest_json.is_empty()
-            || payload.interpretation_manifest_json.len() > INTERPRETATION_MANIFEST_MAX_BYTES
-            || payload.lineage.interpretation_manifest_sha256
-                != FROZEN_INTERPRETATION_MANIFEST_SHA256
-        {
-            return Err(invalid("v6 interpretation manifest identity is not frozen"));
-        }
-        if payload
-            .match_seed_commitment_manifest
-            .canonical_sha256()
-            .map_err(invalid)?
-            != payload.lineage.match_seed_commitment_manifest_sha256
-        {
-            return Err(invalid(
-                "v6 match-seed commitment manifest identity changed",
-            ));
-        }
-        if payload.training_bundles.len() != 20 || payload.heldout_bundles.len() != 20 {
-            return Err(invalid("v6 audit package requires exact 20+20 census"));
-        }
-        if payload
-            .training_bundles
-            .iter()
-            .any(|bundle| bundle.world.spec.cell.pair.split != SplitIdentity::Training)
-            || payload
-                .heldout_bundles
-                .iter()
-                .any(|bundle| bundle.world.spec.cell.pair.split != SplitIdentity::HeldOut)
-        {
-            return Err(invalid("v6 audit package split census changed"));
-        }
-        if payload.report.training_census.len() != 20
-            || payload.report.application_census.len() != 20
-            || payload.report.application_split != SplitIdentity::HeldOut
-            || payload.report.replacement_preregistration_sha256
-                != payload.lineage.preregistration_fixture_sha256
-            || payload.report.implementation
-                != crate::successor_world::ImplementationIdentity::Frozen(
-                    payload.lineage.frozen_implementation_commit.clone(),
-                )
-        {
-            return Err(invalid("v6 report lineage or exact census changed"));
         }
         if wire.committed_payload_sha256 != committed_payload_digest(payload)? {
             return Err(invalid("v6 committed payload digest mismatch"));
@@ -387,6 +407,90 @@ impl V6AuditEnvelope {
         }
         Ok(())
     }
+}
+
+fn validate_payload_structural(payload: &AuditPayload) -> Result<(), OracleError> {
+    if !lower_hex(&payload.campaign_sha256, 64)
+        || !lower_hex(&payload.lineage.reviewed_commit, 40)
+        || !lower_hex(&payload.lineage.frozen_implementation_commit, 40)
+        || ![
+            &payload.lineage.review_report_sha256,
+            &payload.lineage.preregistration_fixture_sha256,
+            &payload.lineage.canonical_heldout_cell_set_sha256,
+            &payload.lineage.seed_commitment_sha256,
+            &payload.lineage.match_seed_commitment_manifest_sha256,
+            &payload.lineage.interpretation_manifest_sha256,
+        ]
+        .into_iter()
+        .all(|value| lower_hex(value, 64))
+    {
+        return Err(invalid("v6 audit identity or lineage is malformed"));
+    }
+    if [
+        &payload.signed_approval_receipt_json,
+        &payload.signed_claim_receipt_json,
+    ]
+    .into_iter()
+    .any(|receipt| receipt.is_empty() || receipt.len() > V6_RECEIPT_MAX_BYTES)
+    {
+        return Err(OracleError::Resource(
+            "v6 signed receipt exceeds its exact byte cap".into(),
+        ));
+    }
+    if [
+        &payload.genesis_checkpoint_json,
+        &payload.claim_checkpoint_json,
+    ]
+    .into_iter()
+    .any(|checkpoint| checkpoint.is_empty() || checkpoint.len() > V6_CHECKPOINT_MAX_BYTES)
+    {
+        return Err(OracleError::Resource(
+            "v6 checkpoint evidence exceeds its exact byte cap".into(),
+        ));
+    }
+    if payload.interpretation_manifest_json.is_empty()
+        || payload.interpretation_manifest_json.len() > INTERPRETATION_MANIFEST_MAX_BYTES
+        || payload.lineage.interpretation_manifest_sha256 != FROZEN_INTERPRETATION_MANIFEST_SHA256
+    {
+        return Err(invalid("v6 interpretation manifest identity is not frozen"));
+    }
+    if payload
+        .match_seed_commitment_manifest
+        .canonical_sha256()
+        .map_err(invalid)?
+        != payload.lineage.match_seed_commitment_manifest_sha256
+    {
+        return Err(invalid(
+            "v6 match-seed commitment manifest identity changed",
+        ));
+    }
+    if payload.training_bundles.len() != 20 || payload.heldout_bundles.len() != 20 {
+        return Err(invalid("v6 audit package requires exact 20+20 census"));
+    }
+    if payload
+        .training_bundles
+        .iter()
+        .any(|bundle| bundle.world.spec.cell.pair.split != SplitIdentity::Training)
+        || payload
+            .heldout_bundles
+            .iter()
+            .any(|bundle| bundle.world.spec.cell.pair.split != SplitIdentity::HeldOut)
+    {
+        return Err(invalid("v6 audit package split census changed"));
+    }
+    if payload.report.training_census.len() != 20
+        || payload.report.application_census.len() != 20
+        || payload.report.application_split != SplitIdentity::HeldOut
+        || payload.report.replacement_preregistration_sha256
+            != payload.lineage.preregistration_fixture_sha256
+        || payload.report.implementation
+            != crate::successor_world::ImplementationIdentity::Frozen(
+                payload.lineage.frozen_implementation_commit.clone(),
+            )
+    {
+        return Err(invalid("v6 report lineage or exact census changed"));
+    }
+    Ok(())
 }
 
 fn committed_payload_digest(payload: &AuditPayload) -> Result<String, OracleError> {
