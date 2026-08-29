@@ -32,8 +32,11 @@ use crate::{
 
 /// The roles that may act on identity state. Application operators, tenant administrators,
 /// OAuth providers, and support personnel appear here so that their refusals are recorded
-/// with the role they actually presented — they never become person-identity authorities
-/// through their ordinary roles.
+/// with the role they actually presented — the model does not make them person-identity
+/// authorities.
+///
+/// The role a caller presents is its own claim. Nothing in this crate authenticates it; see
+/// [`IdentityActor`] and the crate-level "THE IN-PROCESS TRUST BOUNDARY" section.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdentityActorRole {
@@ -65,7 +68,14 @@ impl IdentityActorRole {
     }
 }
 
-/// The acting role plus its accountable principal.
+/// The acting role plus its accountable principal, as ASSERTED by the caller.
+///
+/// This is a declaration, not a credential. The fields are public, the constructor is public,
+/// and it derives `Deserialize`, so any in-process caller can present any role and pass every
+/// gate that role opens. Its purpose is to model separation of duties and to record which role
+/// a transition was performed under; it authenticates nothing. Binding a role to a real caller
+/// needs an authenticated session from an owning service (`ratahq-authn`/`ratahq-authz`), which
+/// is not wired in — see the crate-level "THE IN-PROCESS TRUST BOUNDARY" section.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityActor {

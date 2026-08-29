@@ -114,6 +114,11 @@ pub const REASON_RECOVERY_QUARANTINE_OVERFLOW: &str = "recovery-quarantine-delay
 /// refuses rather than restoring under a requirement it did not meet.
 pub const REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED: &str =
     "recovery-user-verification-unsatisfied";
+/// A recovery attempt identifier that this ceremony has already opened was presented again.
+/// An attempt identifier names one ceremony; reusing it would let one challenge be replayed
+/// under a name an operator has already seen, so the ceremony keeps a registry of the
+/// identifiers it has opened and refuses a repeat.
+pub const REASON_RECOVERY_ATTEMPT_ID_REUSE: &str = "recovery-attempt-identifier-reuse";
 
 /// Every way this crate refuses.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]

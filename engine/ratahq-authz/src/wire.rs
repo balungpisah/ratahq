@@ -12,13 +12,39 @@
 //! [`entries`] decodes the same JSON object into a `Vec` of key/value pairs instead, so
 //! repetition survives decoding and the accepting constructor can refuse it. Every wire struct
 //! in this crate uses it for every keyed collection; none of them decodes into a map directly.
+//!
+//! # Why decoding is bounded
+//!
+//! A restore path reads bytes it does not control, so its memory cost must not be a function of
+//! what those bytes claim. Two bounds enforce that:
+//!
+//! - the pre-allocation ignores the decoder's `size_hint`, which for a self-describing format is
+//!   attacker-influenced: a small object can announce a huge one and make the visitor reserve
+//!   gigabytes before a single entry is read. [`PREALLOCATED_ENTRIES`] is used instead, and the
+//!   `Vec` grows only as entries actually arrive;
+//! - decoding refuses outright beyond [`MAX_RESTORED_COLLECTION_ENTRIES`] entries in any one
+//!   collection, so a stored artifact cannot exhaust memory by being large rather than by
+//!   claiming to be.
+//!
+//! Both are declared limits, not heuristics: exceeding the second is a typed refusal, never a
+//! truncation, because silently dropping entries from a policy set or a ledger would discard
+//! prohibitions and revocations.
 
 use std::{fmt, marker::PhantomData};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
+    de::{Error as _, MapAccess, Visitor},
 };
+
+/// How many entries a restore-path collection pre-allocates, regardless of what the stored bytes
+/// claim. Small on purpose: growth is cheap, and a hinted pre-allocation is not.
+pub(crate) const PREALLOCATED_ENTRIES: usize = 16;
+
+/// The declared maximum number of entries in any one restored keyed collection — rules in a
+/// policy set, versions in a history, applications in a registry, grants in a ledger, actors in a
+/// context registry. Decoding refuses beyond it rather than truncating.
+pub(crate) const MAX_RESTORED_COLLECTION_ENTRIES: usize = 65_536;
 
 /// Decode a JSON object into its key/value pairs **without** collapsing repeated keys.
 ///
@@ -44,8 +70,16 @@ where
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut collected = Vec::with_capacity(access.size_hint().unwrap_or(0));
+            // Deliberately not `access.size_hint()`: the hint comes from the same untrusted bytes
+            // as the data, so honouring it lets a short input demand an enormous allocation.
+            let mut collected = Vec::with_capacity(PREALLOCATED_ENTRIES);
             while let Some(entry) = access.next_entry::<K, V>()? {
+                if collected.len() >= MAX_RESTORED_COLLECTION_ENTRIES {
+                    return Err(A::Error::custom(format!(
+                        "stored collection exceeds the declared maximum of \
+                         {MAX_RESTORED_COLLECTION_ENTRIES} entries"
+                    )));
+                }
                 collected.push(entry);
             }
             Ok(collected)

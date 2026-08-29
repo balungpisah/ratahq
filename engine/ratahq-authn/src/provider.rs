@@ -1,5 +1,22 @@
 //! The external-provider verification boundary, as data.
 //!
+//! # IN-PROCESS TRUST BOUNDARY — read this before reading anything else here
+//!
+//! **A caller that constructs a [`ProviderAssertion`] is asserting that the ceremony
+//! happened. Nothing in this crate checks that it did.** [`ProviderAssertion`] is a plain
+//! struct with public fields; any code in the same process can write
+//! `verification_outcome: ProviderVerificationOutcome::VerifiedByExternalVerifier` and put
+//! any 64 hex characters in `verifier_evidence_digest`. This crate verifies **no** provider
+//! signature, **no** token, **no** PKCE code verifier, **no** `state`/`nonce` challenge, and
+//! **no** attestation. Route admission checks shape, binding, and freshness of a *claim made
+//! by the caller*; it does not and cannot check the claim's truth.
+//!
+//! That is the deliberate boundary-as-data design, and it is a real limitation, not a
+//! formality: everything downstream — the authentication fact, the session, the assurance
+//! profile it is bounded to — is exactly as trustworthy as the caller that filled in this
+//! struct. Closing it requires a real provider verifier (OIDC/WebAuthn) owned by a service
+//! outside this crate. That verifier does not exist yet.
+//!
 //! **The cryptographic provider verification is not in this module and is not in this
 //! crate.** OIDC code exchange, ID-token signature and `alg` checking, JWKS freshness,
 //! `state`/`nonce`/PKCE replay defense, issuer mix-up defense, exact redirect matching,
@@ -326,7 +343,21 @@ impl ProviderRoute {
 /// No public constructor, no `Deserialize`. Admission is not truth: this says the route
 /// accepted a well-formed, bound, fresh report from a registered adapter, never that the
 /// provider is honest or that the human is who the provider says.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+///
+/// # An admitted assertion is single-use
+///
+/// Deliberately **not `Clone`**, and
+/// [`AuthenticationFact::from_verified_assertion`](crate::fact::AuthenticationFact::from_verified_assertion)
+/// takes it **by value**. One admission therefore yields at most one authentication fact:
+/// there is no way to hold an admitted assertion and mint from it twice, because minting
+/// consumes it. Before this, admission was borrowed and the value was `Clone`, so a single
+/// admitted assertion minted arbitrarily many facts — each with its own digest — and only the
+/// ceremony key of the consumption ledger stood between that and a stream of sessions.
+///
+/// Re-admitting the *same* [`ProviderAssertion`] through [`ProviderRoute::accept`] produces a
+/// fresh value, which is intended: it is the same single-use ceremony, and issuance spends
+/// the ceremony, not only the fact digest.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct VerifiedProviderAssertion {
     assertion: ProviderAssertion,
     /// Fingerprint of the exact route that admitted it, so an assertion accepted under one

@@ -53,7 +53,16 @@
 //!   There are no distributed enforcement points here to measure.
 //! - **The event log is in memory.** It is deterministic and append-only, and it is the
 //!   material a journaling seam will carry, but it is not persisted, signed, replicated, or
-//!   tamper-evident, and nothing blocks an effect when logging fails.
+//!   tamper-evident. It is bounded and fail-closed — reaching its declared capacity refuses
+//!   administration and denies every decision — but a bounded in-memory log that stops the
+//!   world when full is a wave-1 shape, not an operable one; the answer is a persisted,
+//!   rotating journal that does not exist yet.
+//! - **This crate cannot defend against its own caller.** It is a library, in-process, and the
+//!   caller supplies the state holders, the restore snapshot, and the actor and certainty a
+//!   request asserts. At this layer that caller *is* the trusted party, by construction. See
+//!   the readiness evidence's IN-PROCESS TRUST BOUNDARY limitation; closing it requires an
+//!   owning service that holds authoritative state and authenticates actors, and there is no
+//!   such service.
 //! - **Administrative access to the policy administration point is unauthorized.** Who may
 //!   activate or retire a policy, or grant a delegation, is not itself decided by this crate.
 //! - **No control-metadata bootstrap, no root/genesis seam, no break-glass path.** The card's
@@ -92,8 +101,25 @@
 //!   [`pdp::PolicyDecisionPoint::grant_delegation`] uses;
 //! - [`decision::AuthoritativePermit`] has no restore path at all, because a permit is a
 //!   capability rather than durable state; it is minted only by
-//!   [`pdp::PolicyDecisionPoint::authorize`] and must be checked against current state with
-//!   [`pdp::PolicyDecisionPoint::revalidate`] before it is acted on.
+//!   [`pdp::PolicyDecisionPoint::authorize`], and on its own it confers nothing — it names no
+//!   obligations and has no "act" operation. Acting requires
+//!   [`pdp::PolicyDecisionPoint::admit`], which consumes the permit, revalidates all five of its
+//!   bindings against live state, and returns a [`decision::PermitToAct`] that borrows the
+//!   decision point for its whole life. Revalidation is therefore not a check a caller can
+//!   forget; it is the step that produces the capability.
+//!
+//! # Declared bounds
+//!
+//! Two in-memory collections grow with caller-driven volume, so both carry a declared capacity,
+//! chosen at construction ([`pdp::PolicyDecisionPoint::with_declared_capacities`]). They fail in
+//! opposite directions on purpose: the decision cache **evicts** at
+//! [`cache::MAX_CACHED_DECISIONS`], because a recomputed decision is exactly as correct as a
+//! cached one; the event log **refuses** at [`event_log::MAX_EVENT_LOG_RECORDS`] — administrative
+//! operations return [`error::AuthzError::EventLogFull`] before mutating anything, and every
+//! decision denies — because an effect whose audit record was silently dropped is the one
+//! outcome an authorization component must never produce. Restore paths are bounded too: a
+//! keyed collection in stored bytes is refused beyond a declared entry count, and decoding never
+//! pre-allocates from a size hint the stored bytes control.
 //!
 //! Types that are *reports* or *inputs* — [`decision::Decision`], [`decision::DecisionRequest`],
 //! [`decision::DecisionTrace`], [`delegation::DelegationRequest`], [`policy::PolicyRule`], and
@@ -118,10 +144,10 @@ pub mod policy;
 pub mod registry;
 pub(crate) mod wire;
 
-pub use cache::{CacheEntry, CacheMiss, CacheStatistics, DecisionCache};
+pub use cache::{CacheEntry, CacheMiss, CacheStatistics, DecisionCache, MAX_CACHED_DECISIONS};
 pub use decision::{
     AuthoritativePermit, Authorization, Decision, DecisionRequest, DecisionTrace, DenyReason,
-    PermitStaleness,
+    PermitStaleness, PermitToAct,
 };
 pub use delegation::{
     DelegationGrant, DelegationLedger, DelegationRequest, MAX_DELEGATION_DEPTH,
@@ -134,10 +160,12 @@ pub use domain::{
     ResourceInstance, RevocationEpoch, RuleId, TenantId,
 };
 pub use error::AuthzError;
-pub use event_log::{AuthzEvent, AuthzEventLog, AuthzEventRecord, DecisionOutcome};
+pub use event_log::{
+    AuthzEvent, AuthzEventLog, AuthzEventRecord, DecisionOutcome, MAX_EVENT_LOG_RECORDS,
+};
 pub use pdp::PolicyDecisionPoint;
 pub use policy::{
-    ActivatedPolicySet, ApplicationPolicyHistory, MAX_ACTIVATABLE_POLICY_VERSION,
+    ActivatedPolicySet, ApplicationPolicyHistory, POLICY_VERSION_ACTIVATION_CEILING,
     POLICY_VERSION_HEADROOM, PolicyRegistry, PolicyRule, PolicySet, ResourceScope, RuleEffect,
 };
 pub use registry::{ActorRecord, ContextRegistry};

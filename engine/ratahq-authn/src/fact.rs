@@ -31,7 +31,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    assurance::AssuranceCatalog,
     domain::{
         ApplicationId, AssuranceProfileId, CeremonyId, CredentialHandle, FactorClass,
         ProviderNamespaceId, RecoveryAttemptId, SessionEpoch, SubjectBinding, SubjectBindingHandle,
@@ -42,7 +41,7 @@ use crate::{
         REASON_PROFILE_USER_VERIFICATION_MISSING, REASON_SESSION_BINDING_MISMATCH,
     },
     provider::VerifiedProviderAssertion,
-    session::RevocationState,
+    session::SessionAuthority,
 };
 
 /// Domain separator for the authentication-fact digest.
@@ -124,8 +123,10 @@ pub enum FactOrigin {
 ///   compares that against the live epoch, so a compromise, logout-all, quarantine, or
 ///   application suspension displaces the fact itself and not merely the sessions it already
 ///   produced;
-/// - it is consumed at issue against a [`FactConsumptionLedger`], so the ceremony (and, for a
-///   recovery-origin fact, the recovery attempt) can mint at most one session ever;
+/// - it is consumed at issue against the [`FactConsumptionLedger`] **owned by the issuing
+///   [`SessionAuthority`]**, so the ceremony (and, for a recovery-origin fact, the recovery
+///   attempt) can mint at most one session per authority. See that ledger's own limitation:
+///   single use holds within one process, not across processes or restarts;
 /// - it carries its authentication instant, and issuance refuses a fact older than the
 ///   authority's declared maximum accepted age.
 ///
@@ -167,16 +168,55 @@ impl AuthenticationFact {
     /// - the profile must permit the assertion's provider namespace;
     /// - a profile requiring user verification refuses an assertion carrying only presence.
     ///
-    /// The live [`RevocationState`] is a required parameter because the fact records the
-    /// epoch of its family at this instant. There is no constructor that omits it, so a fact
-    /// can never be minted without an epoch to be displaced by.
+    /// # The admitted assertion is consumed, and the authority supplies the live state
+    ///
+    /// `verified` is taken **by value** and [`VerifiedProviderAssertion`] is not `Clone`, so
+    /// one admitted assertion mints at most one fact. Borrowing it — the previous signature —
+    /// let a single admission mint arbitrarily many facts.
+    ///
+    /// The catalog and the live revocation state are read from the
+    /// [`SessionAuthority`] rather than accepted as arguments. A caller-supplied revocation
+    /// snapshot was a forgery surface: passing a state whose family epoch was *higher* than
+    /// the live one stamped the fact with an epoch no revocation would displace, which is the
+    /// exact check the fact exists to be subject to. There is now no constructor that lets a
+    /// caller choose the state a fact is minted against.
+    ///
+    /// One admission, one fact:
+    ///
+    /// ```
+    #[doc = include_str!("../doc/mint_fixture.rs")]
+    /// let admitted = route.accept(&assertion, UnixSeconds::new(1_010)).unwrap();
+    /// let fact = AuthenticationFact::from_verified_assertion(
+    ///     admitted, &binding, &authority, &profile,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(fact.assurance_profile(), &profile);
+    /// ```
+    ///
+    /// A second mint from the same admission is not expressible — the admission was moved
+    /// into the first one, and [`VerifiedProviderAssertion`] is not `Clone`:
+    ///
+    /// ```compile_fail
+    #[doc = include_str!("../doc/mint_fixture.rs")]
+    /// let admitted = route.accept(&assertion, UnixSeconds::new(1_010)).unwrap();
+    /// let first = AuthenticationFact::from_verified_assertion(
+    ///     admitted, &binding, &authority, &profile,
+    /// )
+    /// .unwrap();
+    /// // error[E0382]: use of moved value: `admitted`
+    /// let second = AuthenticationFact::from_verified_assertion(
+    ///     admitted, &binding, &authority, &profile,
+    /// )
+    /// .unwrap();
+    /// ```
     pub fn from_verified_assertion(
-        verified: &VerifiedProviderAssertion,
+        verified: VerifiedProviderAssertion,
         binding: &SubjectBinding,
-        catalog: &AssuranceCatalog,
+        authority: &SessionAuthority,
         requested_profile: &AssuranceProfileId,
-        revocations: &RevocationState,
     ) -> Result<Self, AuthnError> {
+        let catalog = authority.catalog();
+        let revocations = authority.revocations();
         let assertion = verified.assertion();
         let refuse = |reason_class: &'static str, detail: String| {
             Err(AuthnError::AuthenticationFactRefused {
@@ -432,21 +472,40 @@ impl AuthenticationFact {
 /// issuance consults it before minting and records the spend only once every other check has
 /// passed, so a refused issue never burns a fact and an accepted one can never be repeated.
 ///
+/// # One authority, one ledger — enforced structurally
+///
+/// This type is deliberately **not `Clone`**, has **no public constructor**, and is **not
+/// accepted as an argument anywhere**. It exists only as a private field of a
+/// [`SessionAuthority`], created when that authority is created and dropped with it.
+///
+/// The previous design was the amplification this closes: the ledger was public, `Clone`, and
+/// `Default`, and `issue` spent the fact against *whichever ledger the caller passed*. A
+/// caller could therefore hold two ledgers — or clone one before spending — and mint two
+/// sessions from one fact inside a single process, with both sessions verifying. Single use
+/// was a property of the caller's discipline, not of the authority.
+///
 /// # Limitation — preserved, not solved
 ///
 /// Like the session store and the revocation state, this is an in-memory `BTreeMap` with no
-/// pruning and no persistence. A durable, bounded, replicated consumption record — and the
-/// question of how long a spent ceremony must be remembered — belongs to the persistence
-/// wave. Nothing here evidences it.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+/// pruning and no persistence, and it is **per authority, and therefore per process**. Two
+/// processes each holding their own `SessionAuthority` hold two ledgers, so one fact can mint
+/// one session *per process*; a restart forgets every spend. Closing that requires shared
+/// authoritative state (the selected stack's PostgreSQL record) owned by a service, which
+/// does not exist yet. A durable, bounded, replicated consumption record — and the question
+/// of how long a spent ceremony must be remembered — belongs to that wave. Nothing here
+/// evidences it.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct FactConsumptionLedger {
     /// Key → the instant the fact was spent.
     consumed: BTreeMap<String, UnixSeconds>,
 }
 
 impl FactConsumptionLedger {
-    pub fn new() -> Self {
-        Self::default()
+    /// Crate-private: only a [`SessionAuthority`] creates one, exactly one, for itself.
+    pub(crate) fn new() -> Self {
+        Self {
+            consumed: BTreeMap::new(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -485,8 +544,9 @@ pub(crate) mod fixture {
 
     use super::*;
     use crate::{
-        assurance::fixture::{PROFILE_PASSKEY, catalog, profile_id},
+        assurance::fixture::{PROFILE_PASSKEY, profile_id},
         provider::fixture::{assertion, route},
+        session::fixture::{KEY_ID, authority_for, signer},
     };
 
     pub(crate) const CANONICAL_SUBJECT: &str = "canonical-subject-0001";
@@ -498,24 +558,28 @@ pub(crate) mod fixture {
         )
     }
 
-    /// A fact from the fixture ceremony, minted against an empty revocation state.
+    /// A fact from the fixture ceremony, minted against a throwaway authority whose state is
+    /// untouched. Tests that care about the epoch a fact records mint against their own
+    /// authority with [`fact_from`] instead.
     pub(crate) fn fact() -> AuthenticationFact {
-        fact_from(&RevocationState::new(), "ceremony.0001")
+        fact_from(&authority_for(&signer("primary", KEY_ID)), "ceremony.0001")
     }
 
-    /// A fact from a named ceremony, minted against the supplied live revocation state so a
-    /// test can express "this fact predates that epoch bump" honestly.
-    pub(crate) fn fact_from(revocations: &RevocationState, ceremony: &str) -> AuthenticationFact {
+    /// A fact from a named ceremony, minted against the live state of the supplied authority
+    /// so a test can express "this fact predates that epoch bump" honestly.
+    pub(crate) fn fact_from(
+        authority: &crate::session::SessionAuthority,
+        ceremony: &str,
+    ) -> AuthenticationFact {
         let route = route();
         let mut assertion = assertion();
         assertion.ceremony = CeremonyId::new(ceremony).unwrap();
         let verified = route.accept(&assertion, UnixSeconds::new(1_010)).unwrap();
         AuthenticationFact::from_verified_assertion(
-            &verified,
+            verified,
             &binding(),
-            &catalog(),
+            authority,
             &profile_id(PROFILE_PASSKEY),
-            revocations,
         )
         .unwrap()
     }
@@ -531,9 +595,17 @@ mod tests {
     use crate::{
         assurance::fixture::{PROFILE_PROVIDER, PROFILE_RECOVERY, catalog, profile_id},
         provider::fixture::{assertion, route},
+        session::{
+            SessionAuthority,
+            fixture::{KEY_ID, authority_for, signer},
+        },
     };
 
     const NOW: UnixSeconds = UnixSeconds::new(1_010);
+
+    fn authority() -> SessionAuthority {
+        authority_for(&signer("primary", KEY_ID))
+    }
 
     #[test]
     fn a_fact_declares_account_control_and_nothing_else() {
@@ -587,18 +659,19 @@ mod tests {
     #[test]
     fn a_fact_requires_agreement_between_the_profile_and_the_ceremony() {
         let route = route();
-        let verified = route.accept(&assertion(), NOW).unwrap();
-        let catalog = catalog();
+        let authority = authority();
         let binding = binding();
+        // One admitted assertion mints at most one fact, so each refusal below is exercised
+        // against its own admission rather than against a shared borrow.
+        let admitted = || route.accept(&assertion(), NOW).unwrap();
 
         // Declared factor class must be the class the ceremony exercised.
         assert!(matches!(
             AuthenticationFact::from_verified_assertion(
-                &verified,
+                admitted(),
                 &binding,
-                &catalog,
+                &authority,
                 &profile_id(PROFILE_PROVIDER),
-                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -610,11 +683,10 @@ mod tests {
         // An unknown profile refuses rather than defaulting to anything.
         assert!(matches!(
             AuthenticationFact::from_verified_assertion(
-                &verified,
+                admitted(),
                 &binding,
-                &catalog,
+                &authority,
                 &profile_id("assurance.undeclared.v1"),
-                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -630,11 +702,10 @@ mod tests {
         );
         assert!(matches!(
             AuthenticationFact::from_verified_assertion(
-                &verified,
+                admitted(),
                 &foreign,
-                &catalog,
+                &authority,
                 &profile_id(crate::assurance::fixture::PROFILE_PASSKEY),
-                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -642,6 +713,46 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn an_admitted_assertion_mints_at_most_one_authentication_fact() {
+        // Regression (third adversarial review, amplification arm): `VerifiedProviderAssertion`
+        // was `Clone` and `from_verified_assertion` only BORROWED it, so one admitted
+        // assertion minted arbitrarily many facts. Minting now CONSUMES the admission, so a
+        // second mint from the same value does not compile — the negative case is proved by
+        // the `compile_fail` doctest on `AuthenticationFact::from_verified_assertion`, which
+        // this test is the positive half of.
+        let route = route();
+        let authority = authority();
+        let verified = route.accept(&assertion(), NOW).unwrap();
+        let first = AuthenticationFact::from_verified_assertion(
+            verified,
+            &binding(),
+            &authority,
+            &profile_id(crate::assurance::fixture::PROFILE_PASSKEY),
+        )
+        .unwrap();
+        // `verified` is gone here: the line below is the compile error the doctest pins.
+        //   let _second = AuthenticationFact::from_verified_assertion(verified, ..);
+
+        // Re-admitting the same assertion is possible — it is the same single-use ceremony —
+        // and the second fact is refused at issue by the ceremony key of the authority's
+        // ledger, not by chance.
+        let readmitted = route.accept(&assertion(), NOW).unwrap();
+        let second = AuthenticationFact::from_verified_assertion(
+            readmitted,
+            &binding(),
+            &authority,
+            &profile_id(crate::assurance::fixture::PROFILE_PASSKEY),
+        )
+        .unwrap();
+        assert_eq!(
+            first.digest(),
+            second.digest(),
+            "both facts are the same single-use ceremony, so the ledger spends them together"
+        );
+        assert_eq!(first.ceremony(), second.ceremony());
     }
 
     #[test]
@@ -657,11 +768,10 @@ mod tests {
 
         assert!(matches!(
             AuthenticationFact::from_verified_assertion(
-                &verified,
+                verified,
                 &binding(),
-                &catalog(),
+                &authority(),
                 &profile_id(crate::assurance::fixture::PROFILE_PASSKEY),
-                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {
@@ -686,11 +796,10 @@ mod tests {
 
         assert!(matches!(
             AuthenticationFact::from_verified_assertion(
-                &verified,
+                verified,
                 &binding(),
-                &catalog(),
+                &authority(),
                 &profile_id(PROFILE_PROVIDER),
-                &RevocationState::new(),
             )
             .unwrap_err(),
             AuthnError::AuthenticationFactRefused {

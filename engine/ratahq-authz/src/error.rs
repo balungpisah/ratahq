@@ -209,6 +209,13 @@ pub enum AuthzError {
     #[error("delegation {delegation} does not exist and cannot be revoked")]
     UnknownDelegation { delegation: String },
 
+    /// The authorization event log has reached its declared capacity. An administrative
+    /// operation that cannot be recorded does not happen: the check runs before the state
+    /// change, so the log and the state never disagree. A *decision* cannot be refused this way
+    /// — `decide` is total — so a full log denies every subsequent decision instead.
+    #[error("authorization event log is full at its declared capacity of {capacity} records")]
+    EventLogFull { capacity: usize },
+
     /// Content could not be encoded to its canonical bytes, so no digest exists.
     #[error("canonical serialization failed: {reason}")]
     Serialization { reason: String },

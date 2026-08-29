@@ -284,7 +284,15 @@ impl DelegationLedger {
 
     /// Record a grant. Structural checks only; the delegator's own authority is checked by
     /// the decision point, which is the only component that holds policy.
-    pub fn grant(&mut self, request: DelegationRequest) -> Result<DelegationGrant, AuthzError> {
+    ///
+    /// `pub(crate)` for exactly that reason: this method records a grant *without* the
+    /// authority check, so it is not a door the crate can leave open. Outside the crate the
+    /// only way to create a grant is [`crate::pdp::PolicyDecisionPoint::grant_delegation`],
+    /// which runs the full derivation first.
+    pub(crate) fn grant(
+        &mut self,
+        request: DelegationRequest,
+    ) -> Result<DelegationGrant, AuthzError> {
         let depth = self.validate_grant(&request)?;
         let grant = DelegationGrant {
             delegation: request.delegation,
@@ -301,6 +309,23 @@ impl DelegationLedger {
         };
         self.grants.insert(grant.delegation.clone(), grant.clone());
         Ok(grant)
+    }
+
+    /// Record a grant that the ledger being restored has **already revoked**, returning its
+    /// derived chain depth.
+    ///
+    /// This is deliberately not an admission: the grant is inert history, and the caller
+    /// ([`crate::pdp::PolicyDecisionPoint::restore`]) marks it revoked immediately afterwards
+    /// through [`Self::restore_revocations`]. It exists so that a grant which was legitimate
+    /// when issued, was then revoked, and whose policy was later retired does not make the whole
+    /// snapshot unrestorable — while its structure (parent, non-widening, depth) is still
+    /// derived rather than believed, because the revocation subtree is computed from exactly
+    /// that structure.
+    pub(crate) fn record_revoked_history(
+        &mut self,
+        request: DelegationRequest,
+    ) -> Result<usize, AuthzError> {
+        self.grant(request).map(|grant| grant.depth)
     }
 
     /// Adopt a stored ledger's revocation state, after every grant has already been replayed

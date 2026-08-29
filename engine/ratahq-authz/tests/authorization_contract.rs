@@ -12,10 +12,10 @@ use pretty_assertions::assert_eq;
 use ratahq_authz::{
     ActionId, ActorId, ApplicationId, Authorization, AuthzError, ContextEpoch, ContextRegistry,
     Decision, DecisionRequest, DecisionTrace, DelegationId, DelegationRequest, DenyReason,
-    IdentityCertainty, MAX_ACTIVATABLE_POLICY_VERSION, MAX_DELEGATION_DEPTH, ObligationId,
-    PermitStaleness, PolicyDecisionPoint, PolicyRegistry, PolicyRule, PolicySet, PolicySetId,
-    PolicyVersion, PurposeId, ResourceClass, ResourceInstance, ResourceScope, RuleEffect, RuleId,
-    StoredDelegationLedger, TenantId,
+    IdentityCertainty, MAX_CACHED_DECISIONS, MAX_DELEGATION_DEPTH, MAX_EVENT_LOG_RECORDS,
+    ObligationId, POLICY_VERSION_ACTIVATION_CEILING, PermitStaleness, PolicyDecisionPoint,
+    PolicyRegistry, PolicyRule, PolicySet, PolicySetId, PolicyVersion, PurposeId, ResourceClass,
+    ResourceInstance, ResourceScope, RuleEffect, RuleId, StoredDelegationLedger, TenantId,
     event_log::{AuthzEvent, DecisionOutcome},
 };
 
@@ -116,7 +116,17 @@ fn policy_set(version: u64, rules: Vec<PolicyRule>) -> PolicySet {
 /// A decision point with the whole fixture registered and version 1 active, granting OWNER
 /// `read` on any instance for `trust-review` with one obligation.
 fn fixture() -> PolicyDecisionPoint {
-    let mut pdp = PolicyDecisionPoint::new();
+    fixture_with_capacities(MAX_CACHED_DECISIONS, MAX_EVENT_LOG_RECORDS)
+}
+
+/// The same fixture, with the two bounded in-memory collections given small declared capacities
+/// so their bounds can be reached in a test rather than only reasoned about.
+fn fixture_with_capacities(
+    cached_decisions: usize,
+    event_log_records: usize,
+) -> PolicyDecisionPoint {
+    let mut pdp =
+        PolicyDecisionPoint::with_declared_capacities(cached_decisions, event_log_records);
     {
         let registry = pdp.registry_mut();
         registry
@@ -1450,11 +1460,16 @@ fn an_authoritative_permit_is_bound_to_policy_content_and_a_deny_yields_no_permi
         panic!("the owner is permitted, got {outcome:?}");
     };
     assert_eq!(permit.policy_version(), PolicyVersion(1));
-    assert_eq!(permit.obligations(), &obligations(&["log-access"]));
     assert_eq!(
         permit.content_digest(),
         pdp.policies().active_digest(&application()).unwrap()
     );
+    // The obligations are not on the permit: they are reachable only through the revalidating
+    // admission below, which is what makes the check unskippable.
+    let permit = outcome.into_permit().unwrap();
+    let proof = pdp.admit(permit).expect("the state has not moved");
+    assert_eq!(proof.obligations(), &obligations(&["log-access"]));
+    drop(proof);
 
     let denied = pdp.authorize(&request_for(&pdp, OUTSIDER));
     let Authorization::Denied(report) = &denied else {
@@ -1898,17 +1913,24 @@ fn a_permit_is_refused_by_revalidation_once_the_state_it_was_minted_under_moves(
     );
 }
 
-/// Second review, major 4. Activating at `u64::MAX` is an unrecoverable self-inflicted denial of
-/// service: the cache treats a saturated axis as never-fresh so every lookup evicts, and
-/// activation is forward-only so nothing could ever supersede it. It is refused with a typed
-/// error rather than accepted.
+/// Second review, major 4, plus third review, major 2. Activating at `u64::MAX` is an
+/// unrecoverable self-inflicted denial of service: the cache treats a saturated axis as
+/// never-fresh so every lookup evicts, and activation is forward-only so nothing could ever
+/// supersede it. It is refused with a typed error rather than accepted.
+///
+/// The third review found the boundary off by one: the ceiling was refused only when *exceeded*,
+/// so the exact ceiling activated and then nothing could ever supersede it — the permanent
+/// rotation lockout the ceiling exists to prevent, arriving through the ceiling itself. The
+/// exact-ceiling case is therefore pinned first below.
 #[test]
 fn activating_a_policy_version_at_the_ceiling_is_refused_rather_than_disabling_the_crate() {
     let mut pdp = fixture();
     for proposed in [
+        // The boundary itself: refused *at* the ceiling, not merely above it.
+        POLICY_VERSION_ACTIVATION_CEILING.value(),
         u64::MAX,
         u64::MAX - 1,
-        MAX_ACTIVATABLE_POLICY_VERSION.value() + 1,
+        POLICY_VERSION_ACTIVATION_CEILING.value() + 1,
     ] {
         let refused = pdp.activate_policy(policy_set(
             proposed,
@@ -1921,27 +1943,268 @@ fn activating_a_policy_version_at_the_ceiling_is_refused_rather_than_disabling_t
     }
 
     // The refusals recorded nothing: version 1 is still active and still deciding, and the
-    // ceiling itself is still activatable.
+    // highest version below the ceiling is still activatable — the reserve leaves room to rotate,
+    // which is the whole reason the boundary is exclusive.
     assert_eq!(
         pdp.policies().active_version(&application()),
         Some(PolicyVersion(1))
     );
     assert!(pdp.decide(&request_for(&pdp, OWNER)).is_permit());
+    let highest_activatable = POLICY_VERSION_ACTIVATION_CEILING.value() - 1;
     pdp.activate_policy(policy_set(
-        MAX_ACTIVATABLE_POLICY_VERSION.value(),
+        highest_activatable,
         vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])],
     ))
     .unwrap();
 
-    // A stored registry cannot smuggle one past the ceiling either.
+    // A stored registry cannot smuggle one at or past the ceiling either.
     let encoded = serde_json::to_string(pdp.policies()).unwrap();
-    let over = encoded.replace(
-        &MAX_ACTIVATABLE_POLICY_VERSION.value().to_string(),
-        &u64::MAX.to_string(),
+    for smuggled in [POLICY_VERSION_ACTIVATION_CEILING.value(), u64::MAX] {
+        let over = encoded.replace(&highest_activatable.to_string(), &smuggled.to_string());
+        assert_ne!(over, encoded, "the activated version was not found");
+        assert!(
+            matches!(
+                PolicyRegistry::restore(&over),
+                Err(AuthzError::PolicyRegistryPlacementMismatch { .. })
+            ),
+            "a stored version {smuggled} must be refused"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// 14. Third adversarial-review regressions.
+// ---------------------------------------------------------------------------------------
+
+/// Third review, major 3. Restore replayed *every* stored grant through current admissibility
+/// before adopting the stored revocations, so a grant that was legitimate when issued, was then
+/// revoked, and whose policy was later retired made the whole snapshot unrestorable — an
+/// authorization service that cannot restart after an entirely ordinary policy lifecycle, on
+/// account of authority that had already been taken away.
+///
+/// The two halves are pinned together, because the repair must not weaken the live case: a
+/// revoked historical grant restores and confers nothing, while a grant that is still live and
+/// would not be admitted today still refuses the whole restore.
+#[test]
+fn a_revoked_historical_grant_restores_while_a_live_inadmissible_grant_still_refuses() {
+    // Issued under version 1, revoked, and only then is version 1 retired. Every step is an
+    // ordinary operation and the snapshot is coherent.
+    let mut lifecycle = fixture();
+    lifecycle
+        .grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    lifecycle
+        .revoke_delegation(&delegation_id("grant-1"))
+        .unwrap();
+    lifecycle
+        .retire_policy(&application(), PolicyVersion(1))
+        .unwrap();
+
+    let mut restored = PolicyDecisionPoint::restore(
+        lifecycle.registry().clone(),
+        stored_policies(&lifecycle),
+        stored_ledger(&lifecycle),
+    )
+    .expect("a correctly revoked historical grant must not block restore");
+
+    // It came back as history, not as authority: still revoked, and conferring nothing.
+    assert!(restored.delegations().is_revoked(&delegation_id("grant-1")));
+    let request = request_for(&restored, DELEGATE);
+    assert_denied(&restored.decide(&request), DenyReason::PolicyAbsent);
+    assert!(restored.authorize(&request).permit().is_none());
+
+    // The live half is unchanged. The same grant, never revoked, does not restore once the
+    // policy that carried it is gone: a live grant must pass full current admissibility.
+    let mut live = fixture();
+    live.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    live.retire_policy(&application(), PolicyVersion(1))
+        .unwrap();
+    let refused = PolicyDecisionPoint::restore(
+        live.registry().clone(),
+        stored_policies(&live),
+        stored_ledger(&live),
     );
-    assert_ne!(over, encoded, "the ceiling version was not found");
+    assert!(
+        matches!(
+            &refused,
+            Err(AuthzError::DelegationRestoreRefused { delegation, .. }) if delegation == "grant-1"
+        ),
+        "a live grant that is no longer admissible must refuse the restore, got {refused:?}"
+    );
+}
+
+/// Third review, major 4, decode bound. The duplicate-preserving map visitor pre-allocated from
+/// the decoder's `size_hint` — a value taken from the same untrusted bytes as the data — and
+/// applied no entry cap, so a stored artifact could demand an unbounded allocation. The
+/// pre-allocation is now a small constant regardless of the hint, and any one keyed collection
+/// beyond the declared maximum is refused rather than decoded.
+#[test]
+fn a_stored_collection_beyond_the_declared_entry_cap_is_refused_at_decode() {
+    // One entry over the declared maximum, in the cheapest collection that goes through the
+    // visitor. Every key is distinct, so this is a size refusal and not a duplicate refusal.
+    let over = 65_537;
+    let mut applications = String::new();
+    for index in 0..over {
+        if index > 0 {
+            applications.push(',');
+        }
+        applications.push_str(&format!(r#""app-{index:06}":"{TENANT}""#));
+    }
+    let stored = format!(
+        r#"{{"actors":{{}},"applications":{{{applications}}},"resources":{{}},"actions":[],"purposes":[],"context_epoch":1}}"#
+    );
+
+    let refused = ContextRegistry::restore(&stored);
+    assert!(
+        matches!(&refused, Err(AuthzError::RestoreDecode { reason, .. }) if reason.contains("declared maximum")),
+        "an oversized stored collection must be refused, got {refused:?}"
+    );
+
+    // The same shape one entry under the cap is accepted, so the refusal is the cap and not the
+    // collection being large at all.
+    let under = applications
+        .rsplit_once(',')
+        .expect("more than one application")
+        .0
+        .to_owned();
+    let accepted = format!(
+        r#"{{"actors":{{}},"applications":{{{under}}},"resources":{{}},"actions":[],"purposes":[],"context_epoch":1}}"#
+    );
+    assert!(ContextRegistry::restore(&accepted).is_ok());
+}
+
+/// Third review, major 4, cache bound. Every dimension of a request is part of the cache key and
+/// a caller chooses those dimensions, so an unbounded cache grows with request volume alone. The
+/// cache now holds a declared capacity and evicts at it. Eviction is the safe direction: an
+/// evicted decision is recomputed from live state, which is what this cache does whenever it
+/// cannot prove an entry fresh.
+#[test]
+fn the_decision_cache_evicts_at_its_declared_capacity_rather_than_growing_unbounded() {
+    let mut pdp = fixture_with_capacities(2, MAX_EVENT_LOG_RECORDS);
+
+    // Four requests that differ only in dimensions the key covers, so each is a distinct entry.
+    for (which_instance, which_purpose) in [
+        (RESOURCE_INSTANCE, PURPOSE),
+        (OTHER_INSTANCE, PURPOSE),
+        (RESOURCE_INSTANCE, OTHER_PURPOSE),
+        (OTHER_INSTANCE, OTHER_PURPOSE),
+    ] {
+        let mut request = request_for(&pdp, OWNER);
+        request.resource_instance = instance(which_instance);
+        request.purpose = purpose(which_purpose);
+        pdp.decide(&request);
+        assert!(
+            pdp.cached_decision_count() <= 2,
+            "the cache exceeded its declared capacity"
+        );
+    }
+    assert_eq!(pdp.cached_decision_count(), 2);
+    assert!(pdp.cache_statistics().evictions > 0);
+
+    // Evicting is not weakening: the owner is still permitted, recomputed rather than served.
+    assert!(pdp.decide(&request_for(&pdp, OWNER)).is_permit());
+}
+
+/// Third review, major 4, log bound. The decision event log appended to an unbounded `Vec`. It
+/// now has a declared capacity and the failure mode at that capacity is fail-closed, not
+/// drop-the-record: an administrative operation refuses *before* it mutates anything, and a
+/// decision — which cannot refuse, because `decide` is total — denies.
+#[test]
+fn a_full_event_log_refuses_administration_and_denies_every_decision() {
+    // Capacity 4; the fixture's own activation takes the first record.
+    let mut pdp = fixture_with_capacities(MAX_CACHED_DECISIONS, 4);
+    let request = request_for(&pdp, OWNER);
+    for _ in 0..3 {
+        assert!(pdp.decide(&request).is_permit());
+    }
+    assert!(pdp.event_log().is_full());
+
+    // A decision can no longer be recorded, so it is no longer permitted.
+    assert_denied(&pdp.decide(&request), DenyReason::EvaluationFailure);
+    assert!(pdp.authorize(&request).permit().is_none());
+
+    // And administration refuses rather than mutating state it could not record.
     assert!(matches!(
-        PolicyRegistry::restore(&over),
-        Err(AuthzError::PolicyRegistryPlacementMismatch { .. })
+        pdp.activate_policy(policy_set(
+            2,
+            vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])]
+        )),
+        Err(AuthzError::EventLogFull { .. })
     ));
+    assert!(matches!(
+        pdp.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None)),
+        Err(AuthzError::EventLogFull { .. })
+    ));
+    assert!(matches!(
+        pdp.retire_policy(&application(), PolicyVersion(1)),
+        Err(AuthzError::EventLogFull { .. })
+    ));
+
+    // The refusals recorded nothing and changed nothing: still version 1, still no grant.
+    assert_eq!(
+        pdp.policies().active_version(&application()),
+        Some(PolicyVersion(1))
+    );
+    assert!(pdp.delegations().get(&delegation_id("grant-1")).is_none());
+    assert_eq!(pdp.event_log().len(), 4);
+}
+
+/// Third review, blocker 2. `revalidate` was offered, never compelled: nothing forced an
+/// enforcement point to call it, so a permit stayed trusted forever after a policy retirement, a
+/// delegation revocation, or a certainty downgrade. Revalidation is now the step that *produces*
+/// the capability rather than a check beside it — a bare permit names no obligations and confers
+/// nothing, and the only source of a `PermitToAct` is `admit`, which consumes the permit and
+/// revalidates it.
+#[test]
+fn a_permit_confers_nothing_until_admission_and_admission_refuses_once_the_state_moves() {
+    // Retirement.
+    let mut retired = fixture();
+    let permit = retired
+        .authorize(&request_for(&retired, OWNER))
+        .into_permit()
+        .expect("the owner is permitted");
+    retired
+        .retire_policy(&application(), PolicyVersion(1))
+        .unwrap();
+    // Refused, and the permit is consumed by the attempt: there is nothing left to hold, and no
+    // second route to the obligations.
+    assert_eq!(retired.admit(permit), Err(PermitStaleness::PolicyAbsent));
+
+    // Delegation revocation.
+    let mut revoked = fixture();
+    revoked
+        .grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    let permit = revoked
+        .authorize(&request_for(&revoked, DELEGATE))
+        .into_permit()
+        .expect("the delegate is permitted");
+    // Before the revocation the same permit admits, and names its obligations.
+    let permit = revoked
+        .admit(permit)
+        .expect("the state has not moved yet")
+        .release();
+    revoked
+        .revoke_delegation(&delegation_id("grant-1"))
+        .unwrap();
+    assert_eq!(
+        revoked.admit(permit),
+        Err(PermitStaleness::RevocationEpochMoved)
+    );
+
+    // Certainty downgrade.
+    let mut downgraded = fixture();
+    let permit = downgraded
+        .authorize(&request_for(&downgraded, OWNER))
+        .into_permit()
+        .expect("the owner is permitted");
+    downgraded
+        .registry_mut()
+        .set_certainty(&actor(OWNER), IdentityCertainty::Retired)
+        .unwrap();
+    assert_eq!(
+        downgraded.admit(permit),
+        Err(PermitStaleness::ContextEpochMoved)
+    );
 }
