@@ -22,6 +22,7 @@ pub mod successor_v6_custody;
 pub mod successor_v6_execution;
 pub mod successor_v6_interpretation;
 pub mod successor_v6_publication;
+pub mod successor_v6_trust_anchor;
 pub mod successor_world;
 
 pub use error::OracleError;
