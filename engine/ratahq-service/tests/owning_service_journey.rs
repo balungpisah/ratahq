@@ -197,6 +197,7 @@ fn principal(actor: &str, role: IdentityActorRole) -> EnrolledPrincipal {
 fn config(directory_snapshot: [u8; 32]) -> ServiceConfig {
     ServiceConfig {
         operator: OperatorPrincipal::new("operator-principal").unwrap(),
+        control_scope: (authz_tenant(), authz_application()),
         handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
         custody: CustodyMaterial {
             identity_snapshot: IDENTITY_SECRET,
@@ -1137,7 +1138,21 @@ mod tenancy {
     }
 
     /// A registration request whose `actor_role` is set by the CALLER, deliberately wrongly.
-    fn registration(claimed: RegistryRole) -> RegisterApplication {
+    /// A `proposed -> review` transition for the registry test application.
+    pub(super) fn review_transition() -> ratahq_tenancy::registry::TransitionApplication {
+        ratahq_tenancy::registry::TransitionApplication {
+            application: TenantAppId::new(REGISTRY_APP).unwrap(),
+            to: ApplicationLifecycleState::InReview,
+            reason: TransitionReason::new("routine").unwrap(),
+            approvals: ratahq_tenancy::lifecycle::RecordedApprovals::none(),
+            actor_role: RegistryRole::TenantApplicationAdministrator,
+            now: TenancySeconds(3_000),
+            reactivation_credential: None,
+            reactivation_rotation_window: None,
+        }
+    }
+
+    pub(super) fn registration(claimed: RegistryRole) -> RegisterApplication {
         RegisterApplication {
             record: application_record(),
             attempt: AttemptId::new("attempt-one").unwrap(),
@@ -1599,4 +1614,169 @@ fn a_permit_for_one_target_cannot_be_spent_on_another() {
         "a permit for one tenant must not register another: {error:?}"
     );
     assert_eq!(harness.service.registry().tenant_count(), 0);
+}
+
+/// `require_target` itself, on a command that uses it.
+///
+/// The earlier target test only exercised `register_tenant`, which has its own bespoke check —
+/// so deleting `require_target` left that test green. This one registers an application whose
+/// record names a different application than the permit authorizes.
+#[test]
+fn a_permit_for_one_application_cannot_register_another() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+
+    harness
+        .service
+        .register_tenant(
+            &administrator.session_id,
+            NOW,
+            &harness.permission_for_target(
+                "register-tenant",
+                tenancy::REGISTRY_TENANT,
+                tenancy::REGISTRY_APP,
+            ),
+            tenancy::tenant_record(),
+        )
+        .unwrap()
+        .into_outcome();
+
+    // Authorized for APPLICATION under TENANT; the record names the registry's own pair.
+    let wrong_target = harness.permission_for_target("register-application", TENANT, APPLICATION);
+    let error = harness
+        .service
+        .register_application(
+            &administrator.session_id,
+            NOW,
+            &wrong_target,
+            tenancy::registration(
+                ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
+            ),
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ServiceError::TargetMismatch {
+                action: "register-application",
+                ..
+            }
+        ),
+        "a permit for one application must not register another: {error:?}"
+    );
+    assert!(
+        harness
+            .service
+            .registry()
+            .application(
+                &ratahq_tenancy::domain::ApplicationId::new(tenancy::REGISTRY_APP).unwrap()
+            )
+            .is_none()
+    );
+}
+
+/// A permit for the right application but the wrong tenant must not transition it.
+///
+/// Comparing the application alone let a permit for `tenant-a/app-x` transition an `app-x` the
+/// registry owns under `tenant-b`.
+#[test]
+fn a_transition_permit_for_the_wrong_tenant_is_refused() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+    let scope = harness.permission_for_target(
+        "register-tenant",
+        tenancy::REGISTRY_TENANT,
+        tenancy::REGISTRY_APP,
+    );
+    harness
+        .service
+        .register_tenant(
+            &administrator.session_id,
+            NOW,
+            &scope,
+            tenancy::tenant_record(),
+        )
+        .unwrap()
+        .into_outcome();
+    harness
+        .service
+        .register_application(
+            &administrator.session_id,
+            NOW,
+            &harness.permission_for_target(
+                "register-application",
+                tenancy::REGISTRY_TENANT,
+                tenancy::REGISTRY_APP,
+            ),
+            tenancy::registration(
+                ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
+            ),
+        )
+        .unwrap()
+        .into_outcome();
+
+    // Right application, wrong tenant.
+    let wrong_tenant =
+        harness.permission_for_target("transition-application", TENANT, tenancy::REGISTRY_APP);
+    let error = harness
+        .service
+        .transition_application(
+            &administrator.session_id,
+            NOW,
+            &wrong_tenant,
+            tenancy::review_transition(),
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ServiceError::TargetMismatch {
+                action: "transition-application",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+/// Enrolment is authorized against the configured control scope, not against any permit that
+/// happens to name a tenant. Before this, these commands compared neither dimension.
+#[test]
+fn an_enrolment_permit_outside_the_control_scope_is_refused() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+
+    let outside = harness.permission_for_target(
+        "enrol-principal",
+        tenancy::REGISTRY_TENANT,
+        tenancy::REGISTRY_APP,
+    );
+    let error = harness
+        .service
+        .enrol_principal(
+            &administrator.session_id,
+            NOW,
+            &outside,
+            binding_handle(NEWCOMER_SUBJECT),
+            principal(NEWCOMER_ACTOR, IdentityActorRole::SubjectController),
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ServiceError::TargetMismatch {
+                action: "enrol-principal",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        harness.service.directory().len(),
+        1,
+        "only the genesis principal"
+    );
 }

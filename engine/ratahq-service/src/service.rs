@@ -61,6 +61,13 @@ use crate::{
 /// it comes from an artifact the service later reads.
 pub struct ServiceConfig {
     pub operator: OperatorPrincipal,
+    /// The tenant and application enrolment and withdrawal are authorized against.
+    ///
+    /// The principal directory is service-wide: an enrolment is not about any one tenant's
+    /// application, so there was no target to compare and those commands checked neither
+    /// dimension — a permit for *any* tenant authorized them. Naming the control scope in
+    /// configuration gives them one without inventing policy the contracts do not state.
+    pub control_scope: (TenantId, ApplicationId),
     pub handle_key: HandleDerivationKey,
     pub custody: CustodyMaterial,
     pub assurance_catalog: AssuranceCatalog,
@@ -132,6 +139,7 @@ impl std::fmt::Debug for MaintenanceToken {
 
 /// The owning service.
 pub struct RataHqService {
+    control_scope: (TenantId, ApplicationId),
     identity: IdentityRegister,
     bootstrap: ConstitutionalBootstrap,
     sessions: SessionAuthority,
@@ -164,6 +172,7 @@ impl RataHqService {
     /// [`Self::identity`], which is immutable. The protection is the absence of a mutable
     /// path, not the scarcity of the token.
     pub fn start(config: ServiceConfig) -> Result<(Self, MaintenanceToken), ServiceError> {
+        let control_scope = config.control_scope.clone();
         let custody = ServiceCustody::establish(config.custody)?;
         let authority = custody.authority_id();
         let (identity, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
@@ -176,6 +185,7 @@ impl RataHqService {
 
         Ok((
             Self {
+                control_scope,
                 identity,
                 bootstrap,
                 sessions,
@@ -431,6 +441,15 @@ impl RataHqService {
         let (_, principal) = self.authenticate(presented, now)?;
 
         require_action(permission, action)?;
+        // The directory is service-wide, so the target is the configured control scope rather
+        // than any one application. Without this these commands compared neither dimension,
+        // which meant a permit for any tenant authorized an enrolment.
+        require_target(
+            permission,
+            action,
+            self.control_scope.0.as_str(),
+            self.control_scope.1.as_str(),
+        )?;
 
         if !competent.contains(&principal.role) {
             return Err(ServiceError::RoleNotCompetent {
@@ -697,6 +716,7 @@ impl RataHqService {
         let (_, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
 
         Ok(Self {
+            control_scope: config.control_scope.clone(),
             identity,
             bootstrap,
             sessions,
@@ -966,13 +986,25 @@ impl RataHqService {
         mut request: ratahq_tenancy::registry::TransitionApplication,
     ) -> Result<Discharged<()>, ServiceError> {
         require_action(permission, "transition-application")?;
-        if permission.application.as_str() != request.application.as_str() {
-            return Err(ServiceError::TargetMismatch {
-                action: "transition-application",
-                authorized: permission.application.to_string(),
-                attempted: request.application.to_string(),
-            });
-        }
+        // Both dimensions. Comparing the application alone let a permit for tenant-a/app-x
+        // transition an app-x that the registry owns under tenant-b: authorization and the
+        // registry can disagree about an application's tenant, and the permit is only about
+        // the pair it names.
+        let owning_tenant = self
+            .registry
+            .application(&request.application)
+            .map(|record| record.owning_tenant().to_string())
+            .ok_or_else(|| {
+                ServiceError::Tenancy(ratahq_tenancy::TenancyError::ApplicationNotFound {
+                    application: request.application.clone(),
+                })
+            })?;
+        require_target(
+            permission,
+            "transition-application",
+            &owning_tenant,
+            request.application.as_str(),
+        )?;
         self.admit_registry(
             presented,
             now,

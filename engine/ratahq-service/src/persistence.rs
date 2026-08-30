@@ -191,7 +191,12 @@ impl<S: Store> PersistedService<S> {
     /// the places the pipeline was skipped, which is the property that makes the bypass
     /// acceptable at all.
     ///
-    /// **One-shot.** The first call consumes the token; every later call refuses with
+    /// **Genesis-only, and one-shot within the process.** It refuses once the durable registry
+    /// holds any tenant or application, so a restart cannot reopen it — an earlier version was
+    /// one-shot only per object, and `start` mints a fresh token, so restarting over
+    /// already-bootstrapped state handed out a second bootstrap.
+    ///
+    /// The first call consumes the token; every later call refuses with
     /// [`ServiceError::BootstrapAlreadyUsed`], including after a refusal. An earlier version
     /// allowed this repeatedly at any lifecycle stage, which made it the same unmediated bypass
     /// it was meant to replace, merely easier to grep for.
@@ -201,6 +206,16 @@ impl<S: Store> PersistedService<S> {
         &mut self,
         command: impl FnOnce(&mut RataHqService, &MaintenanceToken) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
+        // One-shot per object is not enough: `start` mints a fresh token, so restarting the
+        // process over already-bootstrapped durable state reopened the door. Genesis is a
+        // property of the STATE, not of this object's history — so it is refused once the
+        // durable registry holds anything, which a restart cannot undo.
+        if self.service.registry().tenant_count() > 0
+            || self.service.registry().application_count() > 0
+        {
+            return Err(ServiceError::BootstrapAlreadyUsed);
+        }
+
         let maintenance = self
             .maintenance
             .take()
