@@ -15,11 +15,15 @@ use ratahq_engine::{
     OperatorPrincipal,
 };
 
-use crate::{JournalRecord, Store, StoreError, StoreEvent, content_sha256};
+use crate::{
+    JournalRecord, SealedRegistrySnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
+    StoredRegistrySnapshot, bytes_sha256, check_sealed_registry_snapshot, content_sha256,
+};
 
 #[derive(Default)]
 struct State {
     rosters: BTreeMap<String, FirstPartyControlRoster>,
+    registry_snapshots: BTreeMap<String, StoredRegistrySnapshot>,
     snapshots: BTreeMap<(String, String), (String, ObservationSnapshot)>,
     manifests: BTreeMap<String, MechanismManifest>,
     artifacts: BTreeMap<String, ExecutionArtifact>,
@@ -89,6 +93,64 @@ impl Store for InMemoryStore {
         operator: &OperatorPrincipal,
     ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
         self.with_state(|state| state.rosters.get(operator.as_str()).cloned())
+    }
+
+    async fn put_registry_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedRegistrySnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        check_sealed_registry_snapshot(snapshot)?;
+        // Over the sealed bytes as given: the store has no opinion about their content.
+        let digest = bytes_sha256(&snapshot.snapshot_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let operator = operator.to_string();
+        self.with_state(|state| {
+            let current = state
+                .registry_snapshots
+                .get(&operator)
+                .map(|stored| stored.revision);
+            if current != expected {
+                return Err(StoreError::RevisionConflict {
+                    expected: expected.map(|revision| revision.0),
+                    found: current.map(|revision| revision.0),
+                });
+            }
+
+            let next = SnapshotRevision(match current {
+                Some(revision) => revision
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Backend {
+                        reason: "registry snapshot revision numbering is exhausted".to_owned(),
+                    })?,
+                None => 1,
+            });
+            state.registry_snapshots.insert(
+                operator.clone(),
+                StoredRegistrySnapshot {
+                    snapshot: snapshot.clone(),
+                    revision: next,
+                },
+            );
+            append(
+                state,
+                recorded_at,
+                StoreEvent::RegistrySnapshotReplaced {
+                    operator_principal: operator,
+                    registry_snapshot_sha256: digest,
+                },
+            );
+            Ok(next)
+        })?
+    }
+
+    async fn get_registry_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
+        self.with_state(|state| state.registry_snapshots.get(operator.as_str()).cloned())
     }
 
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
@@ -392,6 +454,287 @@ mod tests {
             store.put_snapshot(&invalid).await,
             Err(StoreError::RecordRefused { .. })
         ));
+    }
+
+    fn sealed(bytes: &[u8], signature: &str) -> SealedRegistrySnapshot {
+        SealedRegistrySnapshot {
+            snapshot_bytes: bytes.to_vec(),
+            signature_hex: signature.to_owned(),
+        }
+    }
+
+    fn operator(value: &str) -> OperatorPrincipal {
+        OperatorPrincipal::new(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn registry_snapshots_replace_whole_and_journal() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+        assert!(
+            store
+                .get_registry_snapshot(&principal)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Binary, including a NUL byte: `bytea` is byte-transparent, so the U+0000 rule that
+        // applies to jsonb records must not apply here.
+        let first = sealed(b"sealed\x00registry-v1", "aa11");
+        let revision = store
+            .put_registry_snapshot(&principal, &first, None)
+            .await
+            .unwrap();
+        assert_eq!(revision, SnapshotRevision(1));
+        let read = store
+            .get_registry_snapshot(&principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.snapshot, first);
+        assert_eq!(read.revision, SnapshotRevision(1));
+
+        // The newest snapshot wins whole, signature included.
+        let second = sealed(b"sealed-registry-v2", "bb22");
+        assert_eq!(
+            store
+                .put_registry_snapshot(&principal, &second, Some(SnapshotRevision(1)))
+                .await
+                .unwrap(),
+            SnapshotRevision(2)
+        );
+        let read = store
+            .get_registry_snapshot(&principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.snapshot, second);
+        assert_eq!(read.snapshot.signature_hex, "bb22");
+        assert_eq!(read.revision, SnapshotRevision(2));
+
+        let journal = store.journal(0, 10).await.unwrap();
+        assert_eq!(journal.len(), 2);
+        assert!(matches!(
+            &journal[1].event,
+            StoreEvent::RegistrySnapshotReplaced {
+                operator_principal,
+                registry_snapshot_sha256,
+            } if operator_principal == "operator-principal"
+                && registry_snapshot_sha256 == &crate::bytes_sha256(b"sealed-registry-v2")
+        ));
+    }
+
+    #[tokio::test]
+    async fn unverifiable_registry_snapshots_refuse_and_operators_are_isolated() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+
+        // No bytes, or no signature: nothing that could ever be verified is stored.
+        assert!(matches!(
+            store
+                .put_registry_snapshot(&principal, &sealed(b"", "aa11"), None)
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        assert!(matches!(
+            store
+                .put_registry_snapshot(&principal, &sealed(b"sealed", ""), None)
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        assert!(
+            store
+                .get_registry_snapshot(&principal)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.journal(0, 10).await.unwrap().is_empty());
+
+        // One operator's snapshot is not another's.
+        let other = operator("other-operator");
+        store
+            .put_registry_snapshot(&principal, &sealed(b"mine", "aa11"), None)
+            .await
+            .unwrap();
+        assert!(store.get_registry_snapshot(&other).await.unwrap().is_none());
+        store
+            .put_registry_snapshot(&other, &sealed(b"theirs", "bb22"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_registry_snapshot(&principal)
+                .await
+                .unwrap()
+                .unwrap()
+                .snapshot,
+            sealed(b"mine", "aa11")
+        );
+        assert_eq!(
+            store
+                .get_registry_snapshot(&other)
+                .await
+                .unwrap()
+                .unwrap()
+                .snapshot,
+            sealed(b"theirs", "bb22")
+        );
+        // Revisions are per operator, so the second operator's first write is also revision 1.
+        assert_eq!(
+            store
+                .get_registry_snapshot(&other)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            SnapshotRevision(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_expected_revision_refuses_and_changes_nothing() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+        store
+            .put_registry_snapshot(&principal, &sealed(b"first", "aa11"), None)
+            .await
+            .unwrap();
+        store
+            .put_registry_snapshot(
+                &principal,
+                &sealed(b"second", "bb22"),
+                Some(SnapshotRevision(1)),
+            )
+            .await
+            .unwrap();
+
+        // A writer that still believes the row is at revision 1.
+        assert_eq!(
+            store
+                .put_registry_snapshot(
+                    &principal,
+                    &sealed(b"clobber", "cc33"),
+                    Some(SnapshotRevision(1))
+                )
+                .await,
+            Err(StoreError::RevisionConflict {
+                expected: Some(1),
+                found: Some(2),
+            })
+        );
+
+        let read = store
+            .get_registry_snapshot(&principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.snapshot, sealed(b"second", "bb22"));
+        assert_eq!(read.revision, SnapshotRevision(2));
+        // A refused write must not journal: a half-write is worse than a refusal.
+        assert_eq!(store.journal(0, 10).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_writer_may_not_clobber_an_existing_row_and_a_stale_one_may_not_invent_it() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+
+        // `Some(_)` against an absent row: the writer believes in state that is not there.
+        assert_eq!(
+            store
+                .put_registry_snapshot(&principal, &sealed(b"x", "aa11"), Some(SnapshotRevision(1)))
+                .await,
+            Err(StoreError::RevisionConflict {
+                expected: Some(1),
+                found: None,
+            })
+        );
+
+        store
+            .put_registry_snapshot(&principal, &sealed(b"x", "aa11"), None)
+            .await
+            .unwrap();
+
+        // `None` against an existing row: a fresh writer that would overwrite blindly.
+        assert_eq!(
+            store
+                .put_registry_snapshot(&principal, &sealed(b"y", "bb22"), None)
+                .await,
+            Err(StoreError::RevisionConflict {
+                expected: None,
+                found: Some(1),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn identical_bytes_written_twice_still_advance_the_revision() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+        let same = sealed(b"identical", "aa11");
+        assert_eq!(
+            store
+                .put_registry_snapshot(&principal, &same, None)
+                .await
+                .unwrap(),
+            SnapshotRevision(1)
+        );
+        // The fence tracks writes, not changes: two writers with identical content still need
+        // to know whether one of them was overtaken.
+        assert_eq!(
+            store
+                .put_registry_snapshot(&principal, &same, Some(SnapshotRevision(1)))
+                .await
+                .unwrap(),
+            SnapshotRevision(2)
+        );
+    }
+
+    /// Guarantee probe: performs the forbidden write and asserts what the store HOLDS — never
+    /// which error came back. `scripts/falsify_guards.py` reruns it with the fence disabled.
+    #[tokio::test]
+    async fn probe_a_stale_writer_changes_neither_bytes_nor_revision() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+        store
+            .put_registry_snapshot(&principal, &sealed(b"first", "aa11"), None)
+            .await
+            .unwrap();
+        store
+            .put_registry_snapshot(
+                &principal,
+                &sealed(b"second", "bb22"),
+                Some(SnapshotRevision(1)),
+            )
+            .await
+            .unwrap();
+
+        // The attack: a writer that still believes the row is at revision 1. Outcome ignored.
+        let _ = store
+            .put_registry_snapshot(
+                &principal,
+                &sealed(b"clobber", "cc33"),
+                Some(SnapshotRevision(1)),
+            )
+            .await;
+
+        let read = store
+            .get_registry_snapshot(&principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read.snapshot,
+            sealed(b"second", "bb22"),
+            "a stale write must not have replaced the bytes"
+        );
+        assert_eq!(
+            read.revision,
+            SnapshotRevision(2),
+            "a stale write must not have advanced the revision"
+        );
     }
 
     #[tokio::test]

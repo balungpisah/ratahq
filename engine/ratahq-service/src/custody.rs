@@ -1,0 +1,468 @@
+//! Key custody for the owning service.
+//!
+//! Every signing key the service uses is built here, from secrets supplied at startup, and is
+//! never handed back out. [`ServiceCustody`] is not `Clone`, not `Deserialize`, and its `Debug`
+//! shows key identifiers only. A caller that wants a signature must ask the service to perform
+//! the operation; it cannot obtain the signer and perform its own.
+//!
+//! # What this does not establish
+//!
+//! The secrets live in this process's memory. There is no hardware security module, no key
+//! management service, no separation between the party that runs the service and the party that
+//! holds the keys, and no rotation ceremony. Closing that is deployment work, not library work:
+//! see the crate documentation's residual-floor section.
+
+use ratahq_authn::{
+    authority_snapshot::AuthoritySnapshotSigner,
+    domain::SigningKeyId,
+    session::{SessionSigner, SessionVerificationKey},
+};
+use ratahq_authz::snapshot::SnapshotSigner as AuthzSnapshotSigner;
+use ratahq_identity::snapshot::SnapshotSigner as IdentitySnapshotSigner;
+use ratahq_tenancy::snapshot::{RegistrySnapshotSigner, RegistrySnapshotVerifyingKey};
+
+use crate::{
+    directory_snapshot::{DirectorySnapshotSigner, DirectorySnapshotVerifyingKey},
+    error::ServiceError,
+};
+
+/// The six independent secrets the service needs, supplied by the operator at startup.
+///
+/// They must differ from one another. Reusing one secret across two domains would let a
+/// signature minted for one purpose verify for another, which is the exact confusion the
+/// domain-separated signing in the wave-one crates exists to prevent — so this type refuses it
+/// rather than trusting the operator to notice.
+pub struct CustodyMaterial {
+    pub identity_snapshot: [u8; 32],
+    pub authn_snapshot: [u8; 32],
+    pub authz_snapshot: [u8; 32],
+    pub session_signing: [u8; 32],
+    pub directory_snapshot: [u8; 32],
+    pub registry_snapshot: [u8; 32],
+    pub session_signing_key_id: String,
+}
+
+impl std::fmt::Debug for CustodyMaterial {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CustodyMaterial")
+            .field("session_signing_key_id", &self.session_signing_key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The service's held signing keys.
+pub struct ServiceCustody {
+    identity_snapshot: IdentitySnapshotSigner,
+    authn_snapshot: AuthoritySnapshotSigner,
+    authz_snapshot: AuthzSnapshotSigner,
+    directory_snapshot: DirectorySnapshotSigner,
+    registry_snapshot: RegistrySnapshotSigner,
+    session_signer: SessionSigner,
+    session_verification: SessionVerificationKey,
+    session_signing_key_id: SigningKeyId,
+    /// The maintenance-token binding for THIS running instance: a digest over the key
+    /// authority and the operator-supplied instance id. Held here — not recomputed from the
+    /// token — so the administration check compares against the instance this custody was
+    /// established for, never against whatever identity the token claims.
+    instance_binding: String,
+}
+
+impl ServiceCustody {
+    /// Build custody from operator-supplied material, bound to one running instance.
+    ///
+    /// Refuses an all-zero secret and any secret reused across two domains. Both are operator
+    /// mistakes that silently weaken every signature the service later makes, so they are
+    /// refused at startup rather than diagnosed after a compromise.
+    ///
+    /// `instance_id` names the running instance, not the key authority. Two services started
+    /// from the same secrets are the same authority but distinct instances; folding the id
+    /// into [`Self::instance_binding`] is what keeps their maintenance tokens apart. The id
+    /// must be unique per running instance — that uniqueness is deployment-held, and this
+    /// type cannot check it.
+    pub fn establish(
+        material: CustodyMaterial,
+        instance_id: &crate::service::InstanceId,
+    ) -> Result<Self, ServiceError> {
+        let secrets = [
+            ("identity-snapshot", material.identity_snapshot),
+            ("authn-snapshot", material.authn_snapshot),
+            ("authz-snapshot", material.authz_snapshot),
+            ("session-signing", material.session_signing),
+            ("directory-snapshot", material.directory_snapshot),
+            ("registry-snapshot", material.registry_snapshot),
+        ];
+
+        for (domain, secret) in &secrets {
+            if secret.iter().all(|byte| *byte == 0) {
+                return Err(ServiceError::CustodyRefused {
+                    detail: format!("the {domain} secret is all zero bytes"),
+                });
+            }
+        }
+
+        for (index, (domain, secret)) in secrets.iter().enumerate() {
+            for (other_domain, other_secret) in secrets.iter().skip(index + 1) {
+                if secret == other_secret {
+                    return Err(ServiceError::CustodyRefused {
+                        detail: format!(
+                            "the {domain} and {other_domain} secrets are identical; \
+                             each signing domain requires its own key"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let session_signing_key_id = SigningKeyId::new(material.session_signing_key_id.clone())
+            .map_err(|error| ServiceError::CustodyRefused {
+                detail: format!("the session signing key identifier is unusable: {error}"),
+            })?;
+
+        let identity_snapshot =
+            IdentitySnapshotSigner::from_custody_secret(material.identity_snapshot);
+        let authn_snapshot = AuthoritySnapshotSigner::from_custody_secret(material.authn_snapshot);
+        let authz_snapshot = AuthzSnapshotSigner::from_custody_secret(material.authz_snapshot);
+        let directory_snapshot =
+            DirectorySnapshotSigner::from_custody_secret(material.directory_snapshot);
+        let registry_snapshot =
+            RegistrySnapshotSigner::from_custody_secret(material.registry_snapshot);
+        let session_signer = SessionSigner::from_custody_secret(
+            material.session_signing,
+            session_signing_key_id.clone(),
+        );
+        let session_verification = SessionVerificationKey::from_configured_hex(
+            &session_signer.verification_key_hex(),
+            session_signing_key_id.clone(),
+        )
+        .map_err(|error| ServiceError::CustodyRefused {
+            detail: format!("the session verification key did not round-trip: {error}"),
+        })?;
+
+        // The maintenance-token binding: the key authority AND this instance's configured id,
+        // digested together. Identical custody secrets alone would give two running instances
+        // the same binding — the instance id is what separates them.
+        let published = PublishedVerificationKeys {
+            identity_snapshot_hex: identity_snapshot.verification_key_hex(),
+            authn_snapshot_hex: authn_snapshot.verification_key_hex(),
+            authz_snapshot_hex: authz_snapshot.verification_key_hex(),
+            directory_snapshot_hex: directory_snapshot.verification_key_hex(),
+            registry_snapshot_hex: registry_snapshot.verification_key_hex(),
+            session_hex: session_signer.verification_key_hex(),
+            session_key_id: session_signing_key_id.to_string(),
+        };
+        let instance_binding =
+            instance_binding_digest(&authority_digest(&published), instance_id.as_str());
+
+        Ok(Self {
+            identity_snapshot,
+            authn_snapshot,
+            authz_snapshot,
+            directory_snapshot,
+            registry_snapshot,
+            session_signer,
+            session_verification,
+            session_signing_key_id,
+            instance_binding,
+        })
+    }
+
+    pub(crate) fn identity_snapshot(&self) -> &IdentitySnapshotSigner {
+        &self.identity_snapshot
+    }
+
+    pub(crate) fn authn_snapshot(&self) -> &AuthoritySnapshotSigner {
+        &self.authn_snapshot
+    }
+
+    pub(crate) fn authz_snapshot(&self) -> &AuthzSnapshotSigner {
+        &self.authz_snapshot
+    }
+
+    pub(crate) fn directory_snapshot(&self) -> &DirectorySnapshotSigner {
+        &self.directory_snapshot
+    }
+
+    /// The directory verification key, for verifying a sealed directory on restore.
+    pub(crate) fn directory_verifying(
+        &self,
+    ) -> Result<DirectorySnapshotVerifyingKey, ServiceError> {
+        DirectorySnapshotVerifyingKey::from_configured_hex(
+            &self.directory_snapshot.verification_key_hex(),
+        )
+    }
+
+    pub(crate) fn registry_snapshot(&self) -> &RegistrySnapshotSigner {
+        &self.registry_snapshot
+    }
+
+    /// The registry verification key, for verifying a sealed registry on restore.
+    pub(crate) fn registry_verifying(&self) -> Result<RegistrySnapshotVerifyingKey, ServiceError> {
+        Ok(RegistrySnapshotVerifyingKey::from_configured_hex(
+            &self.registry_snapshot.verification_key_hex(),
+        )?)
+    }
+
+    pub(crate) fn session_signer(&self) -> &SessionSigner {
+        &self.session_signer
+    }
+
+    /// The session verification key, cloned for handing to the session authority at startup.
+    pub(crate) fn session_verification(&self) -> Result<SessionVerificationKey, ServiceError> {
+        SessionVerificationKey::from_configured_hex(
+            &self.session_verification.verification_key_hex(),
+            self.session_signing_key_id.clone(),
+        )
+        .map_err(|error| ServiceError::CustodyRefused {
+            detail: format!("the session verification key did not round-trip: {error}"),
+        })
+    }
+
+    /// Refuse a maintenance token that is not bound to THIS running instance.
+    ///
+    /// The comparison is against the instance binding this custody was established with —
+    /// authority digest AND configured instance id — so a token minted by another instance is
+    /// foreign even when that instance holds identical custody secrets.
+    pub(crate) fn check_authority(
+        &self,
+        token: &crate::service::MaintenanceToken,
+    ) -> Result<(), ServiceError> {
+        if token.binding() == self.instance_binding() {
+            return Ok(());
+        }
+        Err(ServiceError::MaintenanceTokenForeign)
+    }
+
+    /// The maintenance-token binding for this running instance.
+    ///
+    /// A digest over [`Self::authority_id`] and the configured instance id. Distinct instance
+    /// ids over identical custody secrets derive distinct bindings — distinct inputs to the
+    /// digest cannot collide — which is the whole of what code can hold: that two deployments
+    /// were actually handed distinct ids is deployment-held.
+    pub(crate) fn instance_binding(&self) -> &str {
+        &self.instance_binding
+    }
+
+    /// A digest over this custody's public keys, identifying the key AUTHORITY it represents.
+    ///
+    /// Two services started from the same secrets are the same authority and share this
+    /// digest; two started from different secrets do not. Derived from public halves only, so
+    /// it discloses nothing a caller could not already read.
+    ///
+    /// This identifies the authority, not a running instance, and is no longer what a
+    /// maintenance token binds to: services that share an authority still hold distinct
+    /// tokens when their instance ids differ — see [`Self::instance_binding`]. Two services
+    /// sharing both secrets and instance id still share a token; that half is deployment-held.
+    pub fn authority_id(&self) -> String {
+        authority_digest(&self.published_verification_keys())
+    }
+
+    /// The public verification keys, for an operator to record out of band.
+    ///
+    /// Public halves only. There is no accessor for any secret, and none may be added: a
+    /// caller that can read a signing key can mint every artifact the service seals.
+    pub fn published_verification_keys(&self) -> PublishedVerificationKeys {
+        PublishedVerificationKeys {
+            identity_snapshot_hex: self.identity_snapshot.verification_key_hex(),
+            authn_snapshot_hex: self.authn_snapshot.verification_key_hex(),
+            authz_snapshot_hex: self.authz_snapshot.verification_key_hex(),
+            directory_snapshot_hex: self.directory_snapshot.verification_key_hex(),
+            registry_snapshot_hex: self.registry_snapshot.verification_key_hex(),
+            session_hex: self.session_signer.verification_key_hex(),
+            session_key_id: self.session_signing_key_id.to_string(),
+        }
+    }
+}
+
+/// The digest over the six published verification keys: the identity of the key authority.
+///
+/// Length-prefixes each part so one key cannot bleed into the next's bytes.
+fn authority_digest(published: &PublishedVerificationKeys) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in [
+        published.identity_snapshot_hex.as_str(),
+        published.authn_snapshot_hex.as_str(),
+        published.authz_snapshot_hex.as_str(),
+        published.directory_snapshot_hex.as_str(),
+        published.registry_snapshot_hex.as_str(),
+        published.session_hex.as_str(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+/// The maintenance-token binding: the authority digest and the instance id, digested as one.
+///
+/// Both parts length-prefixed, so neither can bleed into the other. This is the value a
+/// maintenance token carries and what [`ServiceCustody::check_authority`] compares against.
+fn instance_binding_digest(authority_id: &str, instance_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((authority_id.len() as u64).to_be_bytes());
+    hasher.update(authority_id.as_bytes());
+    hasher.update((instance_id.len() as u64).to_be_bytes());
+    hasher.update(instance_id.as_bytes());
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+impl std::fmt::Debug for ServiceCustody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServiceCustody")
+            .field("session_signing_key_id", &self.session_signing_key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The public verification halves of the service's keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishedVerificationKeys {
+    pub identity_snapshot_hex: String,
+    pub authn_snapshot_hex: String,
+    pub authz_snapshot_hex: String,
+    pub directory_snapshot_hex: String,
+    pub registry_snapshot_hex: String,
+    pub session_hex: String,
+    pub session_key_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::service::InstanceId;
+
+    pub(crate) fn material() -> CustodyMaterial {
+        CustodyMaterial {
+            identity_snapshot: [1u8; 32],
+            authn_snapshot: [2u8; 32],
+            authz_snapshot: [3u8; 32],
+            session_signing: [4u8; 32],
+            directory_snapshot: [5u8; 32],
+            registry_snapshot: [6u8; 32],
+            session_signing_key_id: "service-session-key-1".to_owned(),
+        }
+    }
+
+    fn instance(name: &str) -> InstanceId {
+        InstanceId::new(name).unwrap()
+    }
+
+    #[test]
+    fn distinct_secrets_establish_custody() {
+        let custody = ServiceCustody::establish(material(), &instance("instance-unit-1")).unwrap();
+        let published = custody.published_verification_keys();
+        assert_eq!(published.session_key_id, "service-session-key-1");
+        for hex in [
+            &published.identity_snapshot_hex,
+            &published.authn_snapshot_hex,
+            &published.authz_snapshot_hex,
+            &published.directory_snapshot_hex,
+            &published.registry_snapshot_hex,
+            &published.session_hex,
+        ] {
+            assert_eq!(hex.len(), 64, "{hex}");
+        }
+    }
+
+    #[test]
+    fn every_published_key_differs_from_every_other() {
+        let custody = ServiceCustody::establish(material(), &instance("instance-unit-1")).unwrap();
+        let published = custody.published_verification_keys();
+        let keys = [
+            published.identity_snapshot_hex,
+            published.authn_snapshot_hex,
+            published.authz_snapshot_hex,
+            published.directory_snapshot_hex,
+            published.registry_snapshot_hex,
+            published.session_hex,
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            for other in keys.iter().skip(index + 1) {
+                assert_ne!(key, other);
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_reused_across_two_domains_refuses() {
+        let mut reused = material();
+        reused.authz_snapshot = reused.identity_snapshot;
+        let error = ServiceCustody::establish(reused, &instance("instance-unit-1")).unwrap_err();
+        assert!(
+            matches!(error, ServiceError::CustodyRefused { ref detail } if detail.contains("identical")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn every_all_zero_secret_refuses_by_name() {
+        for domain in [
+            "identity",
+            "authn",
+            "authz",
+            "session",
+            "directory",
+            "registry",
+        ] {
+            let mut zeroed = material();
+            match domain {
+                "identity" => zeroed.identity_snapshot = [0u8; 32],
+                "authn" => zeroed.authn_snapshot = [0u8; 32],
+                "authz" => zeroed.authz_snapshot = [0u8; 32],
+                "session" => zeroed.session_signing = [0u8; 32],
+                "directory" => zeroed.directory_snapshot = [0u8; 32],
+                _ => zeroed.registry_snapshot = [0u8; 32],
+            }
+            let error =
+                ServiceCustody::establish(zeroed, &instance("instance-unit-1")).unwrap_err();
+            assert!(
+                matches!(error, ServiceError::CustodyRefused { ref detail } if detail.contains("all zero")),
+                "{domain}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unusable_session_key_identifier_refuses() {
+        let mut bad = material();
+        bad.session_signing_key_id = String::new();
+        let error = ServiceCustody::establish(bad, &instance("instance-unit-1")).unwrap_err();
+        assert!(
+            matches!(error, ServiceError::CustodyRefused { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn identical_secrets_with_distinct_instance_ids_derive_distinct_bindings() {
+        let one = ServiceCustody::establish(material(), &instance("instance-unit-1")).unwrap();
+        let two = ServiceCustody::establish(material(), &instance("instance-unit-2")).unwrap();
+        // Same secrets: the SAME authority...
+        assert_eq!(one.authority_id(), two.authority_id());
+        // ...but distinct instances: distinct maintenance-token bindings.
+        assert_ne!(one.instance_binding(), two.instance_binding());
+    }
+
+    #[test]
+    fn identical_secrets_and_instance_id_derive_the_same_binding() {
+        let one = ServiceCustody::establish(material(), &instance("instance-unit-1")).unwrap();
+        let two = ServiceCustody::establish(material(), &instance("instance-unit-1")).unwrap();
+        assert_eq!(one.instance_binding(), two.instance_binding());
+    }
+
+    #[test]
+    fn debug_output_carries_no_secret_material() {
+        let custody = ServiceCustody::establish(material(), &instance("instance-unit-1")).unwrap();
+        let rendered = format!("{custody:?}");
+        assert!(rendered.contains("service-session-key-1"));
+        assert!(!rendered.contains("0101010101"));
+        let material_rendered = format!("{:?}", material());
+        assert!(!material_rendered.contains("0101010101"));
+        assert!(!material_rendered.contains('['));
+    }
+}

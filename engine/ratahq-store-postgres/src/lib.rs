@@ -24,7 +24,17 @@
 //!   comparing, never by `ON CONFLICT DO UPDATE` — an upsert would silently destroy the
 //!   very conflict the contract requires be reported.
 //! - **Whole replacement for current state.** A roster put deletes and re-inserts the row
-//!   inside one transaction. History is in the journal, not in the overwritten row.
+//!   inside one transaction. History is in the journal, not in the overwritten row. A
+//!   sealed tenant-registry snapshot is current state on the same terms, except that its
+//!   replacement is **fenced**: the caller states the revision it believes the row holds, the
+//!   adapter compares that against the row read inside the same serializable transaction, and
+//!   a mismatch is [`StoreError::RevisionConflict`] with nothing written — no row change and
+//!   no journal append. Blind replace-whole is what let two writers clobber each other.
+//! - **Sealed control-plane bytes are opaque.** Registry snapshots are stored in `bytea`
+//!   with their detached signature and are never parsed, decoded, or verified here. The
+//!   read still fails closed on a corrupted row — the stored `sha256` witness must
+//!   re-derive from the bytes — but authenticity is the signature's job, and the signature
+//!   is for the key holder, not for this adapter.
 //! - **Gapless append-only journal.** Sequences start at 1 with no holes; see
 //!   [`migrations/0001_store_schema.sql`](../migrations) for why a PostgreSQL sequence is
 //!   deliberately not used.
@@ -43,6 +53,29 @@
 //! small bounded backoff. A retry re-reads current state, so a genuine immutable conflict
 //! still resolves to a conflict rather than being retried away. Every other database error
 //! maps to [`StoreError::Backend`] carrying the driver's reason.
+//!
+//! A [`StoreError::RevisionConflict`] is **not** in that classification and can never enter
+//! the retry path: it is a decided outcome of the domain contract, raised by the attempt body
+//! as a refusal rather than by the driver as a SQLSTATE, and the retry loop returns refusals
+//! to the caller unchanged. Retrying one would re-read the same advanced revision and refuse
+//! again — or worse, if it were treated as a serialization abort, it would invite exactly the
+//! blind overwrite the fence exists to prevent.
+//!
+//! # The fence protects cooperative writers only — known gap
+//!
+//! The compare-and-set is correct for everything that goes through this adapter. It is not a
+//! database-enforced invariant: `revision` is an ordinary mutable column with a check
+//! constraint, and there is no trigger or privilege boundary requiring a content write to
+//! advance it. Two consequences, both real:
+//!
+//! - An operations tool that updates the snapshot bytes directly without bumping the revision
+//!   leaves a service holding the old revision, whose next write is accepted and silently
+//!   overwrites the intervening state.
+//! - A delete-and-reinsert by another SQL writer resets the revision to its default, which is
+//!   ABA: a stale expectation can match a row that is not the row it was taken from.
+//!
+//! Closing this needs a trigger that forces monotonic advance, or a privilege boundary that
+//! stops anything but this adapter writing the table. Neither exists here.
 //!
 //! # Commit ambiguity — known gap
 //!
@@ -75,7 +108,10 @@ use ratahq_engine::{
     ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
     OperatorPrincipal,
 };
-use ratahq_store::{JournalRecord, Store, StoreError, StoreEvent, content_sha256};
+use ratahq_store::{
+    JournalRecord, SealedRegistrySnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
+    StoredRegistrySnapshot, bytes_sha256, check_sealed_registry_snapshot, content_sha256,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sqlx::{
@@ -311,6 +347,30 @@ fn journal_row(row: &sqlx::postgres::PgRow) -> Result<JournalRecord, StoreError>
     })
 }
 
+/// Widen a stored `BIGINT` revision to the contract's `u64`.
+///
+/// The schema constrains the column to `> 0`, so this only fails on a row that was written
+/// around the CHECK — corruption, which is reported rather than returned.
+fn revision_from_row(stored: i64) -> Result<SnapshotRevision, StoreError> {
+    u64::try_from(stored)
+        .map(SnapshotRevision)
+        .map_err(|_| StoreError::Backend {
+            reason: format!("stored registry snapshot row has non-positive revision {stored}"),
+        })
+}
+
+/// Narrow a revision the adapter is about to write down to the column's `BIGINT`.
+///
+/// Unreachable in practice — see `migrations/0003_registry_snapshot_revisions.sql` — but a
+/// revision that cannot be represented is a refusal to write, never a silently wrapped value.
+fn revision_for_row(revision: SnapshotRevision) -> Result<i64, StoreError> {
+    i64::try_from(revision.0).map_err(|_| StoreError::Backend {
+        reason: format!(
+            "registry snapshot revision {revision} is beyond the representable column range"
+        ),
+    })
+}
+
 fn read_failed(error: sqlx::Error) -> StoreError {
     StoreError::Backend {
         reason: format!("postgres read failed: {error}"),
@@ -395,6 +455,148 @@ impl Store for PostgresStore {
         let roster: FirstPartyControlRoster = from_json(content, "roster")?;
         verify_content_digest(&roster, &digest, "roster")?;
         Ok(Some(roster))
+    }
+
+    async fn put_registry_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedRegistrySnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        // Refused before storage, and refused without reading the bytes: the only judgement
+        // the store may make about a sealed snapshot is that both halves are present.
+        check_sealed_registry_snapshot(snapshot)?;
+        let operator = operator.to_string();
+        // Over the sealed bytes exactly as supplied. No canonicalization, no serde: the
+        // bytes were signed byte-for-byte and are stored in `bytea` byte-for-byte, so the
+        // jsonb U+0000 restriction does not apply to them.
+        let digest = bytes_sha256(&snapshot.snapshot_bytes);
+        let bytes = snapshot.snapshot_bytes.clone();
+        let signature = snapshot.signature_hex.clone();
+        let recorded_at = now_unix_seconds()?;
+
+        self.in_serializable_transaction(move |connection| {
+            let (operator, digest, bytes, signature) = (
+                operator.clone(),
+                digest.clone(),
+                bytes.clone(),
+                signature.clone(),
+            );
+            Box::pin(async move {
+                // The compare half of the compare-and-set, read inside the same SERIALIZABLE
+                // transaction as the write so no one can slip a revision in between. `FOR
+                // UPDATE` locks an existing row outright; when the row is absent there is
+                // nothing to lock, and the insert below collides on the primary key (23505)
+                // or SSI aborts the loser (40001) — both retryable, and the retry re-reads
+                // and resolves to a conflict rather than a clobber.
+                let current: Option<i64> = sqlx::query_scalar(
+                    "SELECT revision FROM registry_snapshots \
+                     WHERE operator_principal = $1 FOR UPDATE",
+                )
+                .bind(&operator)
+                .fetch_optional(&mut *connection)
+                .await?;
+                let current = current.map(revision_from_row).transpose()?;
+
+                if current != expected {
+                    // A LOGICAL refusal, not a serialization failure: the caller's belief
+                    // about the row is wrong, and re-running the attempt would only find the
+                    // same wrong belief. It leaves the transaction with nothing written —
+                    // no row change and no journal append — and propagates untouched through
+                    // the retry classifier as `AttemptError::Refused`.
+                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
+                        expected: expected.map(|revision| revision.0),
+                        found: current.map(|revision| revision.0),
+                    }));
+                }
+
+                let next = SnapshotRevision(match current {
+                    Some(revision) => {
+                        revision
+                            .0
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::Backend {
+                                reason: "registry snapshot revision numbering is exhausted"
+                                    .to_owned(),
+                            })?
+                    }
+                    None => 1,
+                });
+                let next_column = revision_for_row(next)?;
+
+                // Whole replacement, not a merge: the previous sealed snapshot is removed
+                // outright, exactly as a roster put does it. Only the revision carries over,
+                // and only as `current + 1`.
+                sqlx::query("DELETE FROM registry_snapshots WHERE operator_principal = $1")
+                    .bind(&operator)
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO registry_snapshots \
+                     (operator_principal, snapshot_bytes, signature_hex, snapshot_sha256, \
+                     revision) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(&operator)
+                .bind(&bytes)
+                .bind(&signature)
+                .bind(&digest)
+                .bind(next_column)
+                .execute(&mut *connection)
+                .await?;
+                append_journal(
+                    connection,
+                    recorded_at,
+                    StoreEvent::RegistrySnapshotReplaced {
+                        operator_principal: operator,
+                        registry_snapshot_sha256: digest,
+                    },
+                )
+                .await?;
+                Ok(next)
+            })
+        })
+        .await
+    }
+
+    async fn get_registry_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
+        let row = sqlx::query(
+            "SELECT snapshot_bytes, signature_hex, snapshot_sha256, revision \
+             FROM registry_snapshots WHERE operator_principal = $1",
+        )
+        .bind(operator.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let snapshot_bytes: Vec<u8> = row.try_get("snapshot_bytes").map_err(read_failed)?;
+        let signature_hex: String = row.try_get("signature_hex").map_err(read_failed)?;
+        let stored_digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;
+        let stored_revision: i64 = row.try_get("revision").map_err(read_failed)?;
+        // Fail closed on a corrupted row, the same rule the jsonb rows follow. This is an
+        // integrity check on the storage, not a verification of the snapshot: only the
+        // holder of the verifying key can do the latter, using `signature_hex`.
+        let recomputed = bytes_sha256(&snapshot_bytes);
+        if recomputed != stored_digest {
+            return Err(StoreError::Backend {
+                reason: format!(
+                    "stored registry snapshot row digest mismatch: expected {stored_digest}, \
+                     recomputed {recomputed}"
+                ),
+            });
+        }
+        Ok(Some(StoredRegistrySnapshot {
+            snapshot: SealedRegistrySnapshot {
+                snapshot_bytes,
+                signature_hex,
+            },
+            revision: revision_from_row(stored_revision)?,
+        }))
     }
 
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
