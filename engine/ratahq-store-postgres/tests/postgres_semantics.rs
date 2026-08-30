@@ -33,7 +33,9 @@ use ratahq_engine::{
     MechanismManifest, NodeTerminal, Observation, ObservationSnapshot, OperatorPrincipal, Rational,
     SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
 };
-use ratahq_store::{Store, StoreError, StoreEvent};
+use ratahq_store::{
+    SealedRegistrySnapshot, SnapshotRevision, Store, StoreError, StoreEvent, bytes_sha256,
+};
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
     AssertSqlSafe,
@@ -228,6 +230,452 @@ async fn rosters_replace_and_journal() {
         journal[1].event,
         StoreEvent::RosterReplaced { .. }
     ));
+
+    harness.teardown().await;
+}
+
+fn sealed(bytes: &[u8], signature: &str) -> SealedRegistrySnapshot {
+    SealedRegistrySnapshot {
+        snapshot_bytes: bytes.to_vec(),
+        signature_hex: signature.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn registry_snapshots_replace_whole_and_journal() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+
+    assert!(
+        store
+            .get_registry_snapshot(&operator)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Sealed bytes are binary and byte-transparent: NUL and high bytes must round trip
+    // through `bytea` unchanged, unlike the jsonb-backed records which refuse U+0000.
+    let first = sealed(b"sealed\x00registry\xffv1", "aa11bb22");
+    store
+        .put_registry_snapshot(&operator, &first, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_registry_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot,
+        first
+    );
+
+    // Replaced whole, signature included: the newest sealed snapshot wins.
+    let second = sealed(b"sealed-registry-v2", "cc33dd44");
+    store
+        .put_registry_snapshot(&operator, &second, Some(SnapshotRevision(1)))
+        .await
+        .unwrap();
+    let read = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap()
+        .snapshot;
+    assert_eq!(read, second);
+    assert_eq!(read.signature_hex, "cc33dd44");
+
+    let journal = store.journal(0, 10).await.unwrap();
+    assert_eq!(journal.len(), 2);
+    assert_eq!(journal[0].sequence, 1);
+    assert_eq!(journal[1].sequence, 2);
+    assert!(matches!(
+        &journal[1].event,
+        StoreEvent::RegistrySnapshotReplaced {
+            operator_principal,
+            registry_snapshot_sha256,
+        } if operator_principal == "operator-principal"
+            && registry_snapshot_sha256 == &bytes_sha256(b"sealed-registry-v2")
+    ));
+
+    // Two operators do not see each other's snapshot.
+    let other = OperatorPrincipal::new("other-operator").unwrap();
+    assert!(store.get_registry_snapshot(&other).await.unwrap().is_none());
+    store
+        .put_registry_snapshot(&other, &sealed(b"theirs", "ee55"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_registry_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot,
+        second
+    );
+    assert_eq!(
+        store
+            .get_registry_snapshot(&other)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot,
+        sealed(b"theirs", "ee55")
+    );
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn unverifiable_registry_snapshots_are_refused_before_storage() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+
+    assert!(matches!(
+        store
+            .put_registry_snapshot(&operator, &sealed(b"", "aa11"), None)
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    assert!(matches!(
+        store
+            .put_registry_snapshot(&operator, &sealed(b"sealed", ""), None)
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // No row, and nothing refused into the journal.
+    assert!(
+        store
+            .get_registry_snapshot(&operator)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.journal(0, 10).await.unwrap().is_empty());
+
+    harness.teardown().await;
+}
+
+// --------------------------------------------------------------------------
+// Optimistic-concurrency fencing on registry snapshots.
+//
+// The fence is the whole reason the revision exists: a blind replace-whole let a second
+// writer discard a first writer's state with no signal at all. These cases prove both halves
+// — that a correct expectation advances, and that a wrong one refuses *and writes nothing*.
+// --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn registry_snapshot_revisions_start_at_one_and_advance() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+
+    // First write believes there is no row, and the row it creates is revision 1.
+    let first = sealed(b"sealed-v1", "aa11");
+    let revision = store
+        .put_registry_snapshot(&operator, &first, None)
+        .await
+        .unwrap();
+    assert_eq!(revision, SnapshotRevision(1));
+    let read = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.snapshot, first);
+    assert_eq!(read.revision, SnapshotRevision(1));
+
+    // A correct expectation advances by exactly one, 1 -> 2 -> 3, and the read agrees each
+    // time. The returned revision is the one a caller must carry into its next write.
+    let second = sealed(b"sealed-v2", "bb22");
+    assert_eq!(
+        store
+            .put_registry_snapshot(&operator, &second, Some(SnapshotRevision(1)))
+            .await
+            .unwrap(),
+        SnapshotRevision(2)
+    );
+    let read = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.snapshot, second);
+    assert_eq!(read.revision, SnapshotRevision(2));
+
+    let third = sealed(b"sealed-v3", "cc33");
+    assert_eq!(
+        store
+            .put_registry_snapshot(&operator, &third, Some(SnapshotRevision(2)))
+            .await
+            .unwrap(),
+        SnapshotRevision(3)
+    );
+    let read = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.snapshot, third);
+    assert_eq!(read.revision, SnapshotRevision(3));
+
+    // Three accepted writes, three journal events, gapless.
+    let journal = store.journal(0, 10).await.unwrap();
+    assert_eq!(journal.len(), 3);
+    assert_eq!(
+        journal
+            .iter()
+            .map(|record| record.sequence)
+            .collect::<Vec<u64>>(),
+        vec![1, 2, 3]
+    );
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn identical_registry_snapshot_bytes_still_advance_the_revision() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+
+    // The revision is the row's version, not the content's: what is fenced is "did anyone
+    // else write since I read", never "did the content change". Byte-identical writes must
+    // therefore advance it, and must journal each time.
+    let same = sealed(b"sealed-identical", "aa11");
+    assert_eq!(
+        store
+            .put_registry_snapshot(&operator, &same, None)
+            .await
+            .unwrap(),
+        SnapshotRevision(1)
+    );
+    assert_eq!(
+        store
+            .put_registry_snapshot(&operator, &same, Some(SnapshotRevision(1)))
+            .await
+            .unwrap(),
+        SnapshotRevision(2)
+    );
+    let read = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.snapshot, same);
+    assert_eq!(read.revision, SnapshotRevision(2));
+    assert_eq!(store.journal(0, 10).await.unwrap().len(), 2);
+
+    // And the now-stale revision 1 is refused even though the bytes would not have changed.
+    assert!(matches!(
+        store
+            .put_registry_snapshot(&operator, &same, Some(SnapshotRevision(1)))
+            .await,
+        Err(StoreError::RevisionConflict {
+            expected: Some(1),
+            found: Some(2),
+        })
+    ));
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn a_stale_expectation_refuses_and_writes_nothing() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+
+    let first = sealed(b"sealed-v1", "aa11");
+    store
+        .put_registry_snapshot(&operator, &first, None)
+        .await
+        .unwrap();
+    let second = sealed(b"sealed-v2", "bb22");
+    store
+        .put_registry_snapshot(&operator, &second, Some(SnapshotRevision(1)))
+        .await
+        .unwrap();
+    let journal_before = store.journal(0, 100).await.unwrap();
+    assert_eq!(journal_before.len(), 2);
+
+    // A writer that read at revision 1 and is now two behind. The refusal names both sides.
+    let clobber = sealed(b"sealed-clobber", "dd44");
+    assert!(matches!(
+        store
+            .put_registry_snapshot(&operator, &clobber, Some(SnapshotRevision(1)))
+            .await,
+        Err(StoreError::RevisionConflict {
+            expected: Some(1),
+            found: Some(2),
+        })
+    ));
+
+    // The stored row is exactly what it was: bytes, signature, and revision all unchanged.
+    let read = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.snapshot, second);
+    assert_eq!(read.revision, SnapshotRevision(2));
+
+    // And nothing was journalled. A conflict that still appended would be a silent
+    // half-write: history claiming a replacement that never happened.
+    assert_eq!(store.journal(0, 100).await.unwrap(), journal_before);
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn expectations_that_disagree_about_the_row_existing_refuse() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+
+    // `Some(r)` against an absent row: the caller believes in a row that is not there.
+    assert!(matches!(
+        store
+            .put_registry_snapshot(
+                &operator,
+                &sealed(b"sealed-v1", "aa11"),
+                Some(SnapshotRevision(1))
+            )
+            .await,
+        Err(StoreError::RevisionConflict {
+            expected: Some(1),
+            found: None,
+        })
+    ));
+    assert!(
+        store
+            .get_registry_snapshot(&operator)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.journal(0, 100).await.unwrap().is_empty());
+
+    // `None` against an existing row: a fresh writer that never read must not clobber.
+    let stored = sealed(b"sealed-v1", "aa11");
+    store
+        .put_registry_snapshot(&operator, &stored, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .put_registry_snapshot(&operator, &sealed(b"sealed-clobber", "bb22"), None)
+            .await,
+        Err(StoreError::RevisionConflict {
+            expected: None,
+            found: Some(1),
+        })
+    ));
+    let read = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.snapshot, stored);
+    assert_eq!(read.revision, SnapshotRevision(1));
+    // Exactly the one accepted write is in the journal.
+    assert_eq!(store.journal(0, 100).await.unwrap().len(), 1);
+
+    harness.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_registry_snapshot_writers_leave_exactly_one_winner() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+
+    // The race the fence exists for, driven through the real database rather than reasoned
+    // about: two writers read the same revision and both write. The compare-and-set decides,
+    // not arrival order, so exactly one may commit.
+    //
+    // Rounds, because a single pair could in principle be scheduled end to end and prove
+    // nothing about contention. Each round starts both tasks against a shared deadline so
+    // they enter the transaction together, and every round must still produce one winner and
+    // one `RevisionConflict` — never two winners, never two losers.
+    const ROUNDS: u64 = 8;
+
+    harness
+        .store
+        .put_registry_snapshot(&operator, &sealed(b"sealed-seed", "aa11"), None)
+        .await
+        .unwrap();
+
+    for round in 1..=ROUNDS {
+        let expected = Some(SnapshotRevision(round));
+        // Far enough ahead that both tasks are spawned and parked before either fires.
+        let start = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let mut tasks = Vec::new();
+        for writer in 0..2u8 {
+            let store = harness.store.clone();
+            let operator = operator.clone();
+            let payload = sealed(
+                format!("sealed-round-{round}-writer-{writer}").as_bytes(),
+                "bb22",
+            );
+            tasks.push(tokio::spawn(async move {
+                tokio::time::sleep_until(start).await;
+                store
+                    .put_registry_snapshot(&operator, &payload, expected)
+                    .await
+            }));
+        }
+
+        let mut winners = 0usize;
+        let mut conflicts = 0usize;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(revision) => {
+                    assert_eq!(revision, SnapshotRevision(round + 1));
+                    winners += 1;
+                }
+                Err(StoreError::RevisionConflict { expected, found }) => {
+                    assert_eq!(expected, Some(round));
+                    assert_eq!(found, Some(round + 1));
+                    conflicts += 1;
+                }
+                Err(other) => panic!("round {round}: unexpected outcome {other}"),
+            }
+        }
+        assert_eq!(winners, 1, "round {round}: expected exactly one winner");
+        assert_eq!(conflicts, 1, "round {round}: expected exactly one conflict");
+
+        // One winner means one row advance and one journal append per round: the loser wrote
+        // nothing at all, which is the property a lost update would violate.
+        let read = harness
+            .store
+            .get_registry_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.revision, SnapshotRevision(round + 1));
+        assert_eq!(
+            harness.store.journal(0, 1000).await.unwrap().len() as u64,
+            round + 1
+        );
+    }
 
     harness.teardown().await;
 }

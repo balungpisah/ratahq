@@ -1,0 +1,1270 @@
+//! End-to-end journeys through the owning service, driven only through its public API.
+//!
+//! The unit suites prove each module's rules in isolation. These journeys prove the one claim
+//! the service exists to make: a caller can never name its own role. Every test below builds a
+//! real service — real custody, a real provider route with a real adapter signature, a real
+//! session authority, a real decision point with an activated policy — and then names one way
+//! the claim could fail.
+
+#![allow(clippy::unwrap_used)]
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use ratahq_authn::{
+    AdapterSigner, AssuranceCatalog, AssuranceProfile, AssuranceProfileId, AuthenticationFact,
+    CeremonyId, CredentialHandle, FactorClass, IssuedSession, PROVIDER_ASSERTION_SCHEMA_VERSION,
+    ProviderAssertion, ProviderIssuerId, ProviderNamespaceId, ProviderRoute, ProviderRouteRegistry,
+    ProviderRouteWire, ProviderVerificationOutcome, RevocationCause, SessionId, SessionRejection,
+    StepUpBoundary, SubjectBinding, SubjectBindingHandle, UnixSeconds,
+};
+use ratahq_authz::{
+    ActionId, ActorId, IdentityCertainty, ObligationId, PolicyRule, PolicySet, PolicySetId,
+    PolicyVersion, PurposeId, ResourceClass, ResourceInstance, ResourceScope, RuleEffect, RuleId,
+};
+use ratahq_engine::{OperatorPrincipal, SubjectId};
+use ratahq_identity::{HandleDerivationKey, IdentityActorRole, IdentityError, domain::ActorRef};
+use ratahq_service::{
+    RataHqService, RequestedPermission, SealedServiceState, ServiceConfig, ServiceError,
+    custody::CustodyMaterial, directory::EnrolledPrincipal,
+};
+
+// ---------------------------------------------------------------------------------------
+// Fixture. One tenant, one application, one resource, one purpose; three subjects, of which
+// two are enrolled and one is deliberately not.
+// ---------------------------------------------------------------------------------------
+
+const APPLICATION: &str = "app-ledger";
+const TENANT: &str = "tenant-north";
+const OTHER_TENANT: &str = "tenant-south";
+const ISSUER: &str = "issuer.first-party-relying-party";
+const NAMESPACE: &str = "namespace.first-party";
+const PROFILE: &str = "assurance.passkey-verified.v1";
+const CREDENTIAL: &str = "credential.aaa-001";
+const SESSION_KEY_ID: &str = "service-session-key.v1";
+
+const RESOURCE_CLASS: &str = "service-command";
+const RESOURCE_INSTANCE: &str = "enrolment";
+const ACTION: &str = "administer";
+const PURPOSE: &str = "service-administration";
+const OBLIGATION: &str = "log-access";
+
+const ADMINISTRATOR_SUBJECT: &str = "canonical-subject-0001";
+const CONTROLLER_SUBJECT: &str = "canonical-subject-0002";
+const UNENROLLED_SUBJECT: &str = "canonical-subject-0003";
+const NEWCOMER_SUBJECT: &str = "canonical-subject-0004";
+const ADMINISTRATOR_ACTOR: &str = "actor-genesis-administrator";
+const CONTROLLER_ACTOR: &str = "actor-subject-controller";
+const NEWCOMER_ACTOR: &str = "actor-newcomer";
+
+/// The operator's five signing secrets. Only the directory one varies, so a restore under a
+/// foreign directory key differs from the sealing service in exactly that one respect.
+const IDENTITY_SECRET: [u8; 32] = [1u8; 32];
+const AUTHN_SECRET: [u8; 32] = [2u8; 32];
+const AUTHZ_SECRET: [u8; 32] = [3u8; 32];
+const SESSION_SECRET: [u8; 32] = [4u8; 32];
+const DIRECTORY_SECRET: [u8; 32] = [5u8; 32];
+const FOREIGN_DIRECTORY_SECRET: [u8; 32] = [6u8; 32];
+const REGISTRY_SECRET: [u8; 32] = [7u8; 32];
+
+const AUTHENTICATED_AT: UnixSeconds = UnixSeconds::new(1_000);
+const ISSUE_AT: UnixSeconds = UnixSeconds::new(1_010);
+const NOW: UnixSeconds = UnixSeconds::new(1_100);
+
+fn profile_id(value: &str) -> AssuranceProfileId {
+    AssuranceProfileId::new(value).unwrap()
+}
+
+fn namespace() -> ProviderNamespaceId {
+    ProviderNamespaceId::new(NAMESPACE).unwrap()
+}
+
+fn authn_application() -> ratahq_authn::ApplicationId {
+    ratahq_authn::ApplicationId::new(APPLICATION).unwrap()
+}
+
+fn authn_tenant() -> ratahq_authn::TenantId {
+    ratahq_authn::TenantId::new(TENANT).unwrap()
+}
+
+fn authz_application() -> ratahq_authz::ApplicationId {
+    ratahq_authz::ApplicationId::new(APPLICATION).unwrap()
+}
+
+fn authz_tenant() -> ratahq_authz::TenantId {
+    ratahq_authz::TenantId::new(TENANT).unwrap()
+}
+
+fn identity_application() -> ratahq_identity::ApplicationId {
+    ratahq_identity::ApplicationId::new(APPLICATION).unwrap()
+}
+
+fn identity_tenant(value: &str) -> ratahq_identity::TenantId {
+    ratahq_identity::TenantId::new(value).unwrap()
+}
+
+fn catalog() -> AssuranceCatalog {
+    let passkey = AssuranceProfile {
+        profile: profile_id(PROFILE),
+        factor_class: FactorClass::Passkey,
+        permitted_provider_namespaces: BTreeSet::from([namespace()]),
+        requires_user_verification: true,
+        absolute_session_lifetime_seconds: 3_600,
+        idle_session_lifetime_seconds: 900,
+        rank: 30,
+        step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
+    };
+    AssuranceCatalog::new(
+        BTreeMap::from([(profile_id(PROFILE), passkey)]),
+        profile_id(PROFILE),
+    )
+    .unwrap()
+}
+
+fn adapter_signer() -> AdapterSigner {
+    AdapterSigner::from_custody_secret([7u8; 32])
+}
+
+fn route() -> ProviderRoute {
+    ProviderRoute::new(ProviderRouteWire {
+        provider_namespace: namespace(),
+        issuer: ProviderIssuerId::new(ISSUER).unwrap(),
+        application: authn_application(),
+        tenant: authn_tenant(),
+        audience: authn_application(),
+        permitted_factor_classes: BTreeSet::from([FactorClass::Passkey]),
+        require_user_verification: true,
+        max_assertion_age_seconds: 120,
+        accepted_clock_skew_seconds: 5,
+        adapter_verifying_key_hex: adapter_signer().verifying_key_hex(),
+    })
+    .unwrap()
+}
+
+fn assertion(ceremony: &str) -> ProviderAssertion {
+    ProviderAssertion {
+        schema_version: PROVIDER_ASSERTION_SCHEMA_VERSION.to_owned(),
+        provider_namespace: namespace(),
+        issuer: ProviderIssuerId::new(ISSUER).unwrap(),
+        application: authn_application(),
+        tenant: authn_tenant(),
+        audience: authn_application(),
+        factor_class: FactorClass::Passkey,
+        ceremony: CeremonyId::new(ceremony).unwrap(),
+        credential_handle: CredentialHandle::new(CREDENTIAL).unwrap(),
+        authenticated_at: AUTHENTICATED_AT,
+        assertion_expiry: UnixSeconds::new(1_300),
+        user_presence: true,
+        user_verification: true,
+        verification_outcome: ProviderVerificationOutcome::VerifiedByExternalVerifier,
+        verifier_evidence_digest:
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_owned(),
+    }
+}
+
+fn subject_binding(subject: &str) -> SubjectBinding {
+    SubjectBinding::new(SubjectId::new(subject).unwrap(), authn_application())
+}
+
+fn binding_handle(subject: &str) -> SubjectBindingHandle {
+    subject_binding(subject).handle().clone()
+}
+
+fn principal(actor: &str, role: IdentityActorRole) -> EnrolledPrincipal {
+    EnrolledPrincipal {
+        authz_actor: ActorId::new(actor).unwrap(),
+        identity_actor: ActorRef::new(actor).unwrap(),
+        role,
+        certainty: IdentityCertainty::Canonical,
+    }
+}
+
+/// Operator configuration. `directory_snapshot` is a parameter so a restore can be attempted
+/// under a directory key the sealing service never held.
+fn config(directory_snapshot: [u8; 32]) -> ServiceConfig {
+    ServiceConfig {
+        operator: OperatorPrincipal::new("operator-principal").unwrap(),
+        handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
+        custody: CustodyMaterial {
+            identity_snapshot: IDENTITY_SECRET,
+            authn_snapshot: AUTHN_SECRET,
+            authz_snapshot: AUTHZ_SECRET,
+            session_signing: SESSION_SECRET,
+            directory_snapshot,
+            registry_snapshot: REGISTRY_SECRET,
+            session_signing_key_id: SESSION_KEY_ID.to_owned(),
+        },
+        assurance_catalog: catalog(),
+        max_authentication_fact_age_seconds: 300,
+        provider_routes: ProviderRouteRegistry::from_iter([route()]),
+    }
+}
+
+fn permit_rule(id: &str, actor: &str) -> PolicyRule {
+    PolicyRule {
+        rule: RuleId::new(id).unwrap(),
+        effect: RuleEffect::Permit,
+        actor: ActorId::new(actor).unwrap(),
+        application: authz_application(),
+        resource_class: ResourceClass::new(RESOURCE_CLASS).unwrap(),
+        resource_scope: ResourceScope::AnyInstance,
+        action: ActionId::new(ACTION).unwrap(),
+        purpose: PurposeId::new(PURPOSE).unwrap(),
+        obligations: BTreeSet::from([ObligationId::new(OBLIGATION).unwrap()]),
+    }
+}
+
+fn prohibit_rule(id: &str, actor: &str) -> PolicyRule {
+    PolicyRule {
+        rule: RuleId::new(id).unwrap(),
+        effect: RuleEffect::Prohibit,
+        actor: ActorId::new(actor).unwrap(),
+        application: authz_application(),
+        resource_class: ResourceClass::new(RESOURCE_CLASS).unwrap(),
+        resource_scope: ResourceScope::Instance {
+            instance: ResourceInstance::new(RESOURCE_INSTANCE).unwrap(),
+        },
+        action: ActionId::new(ACTION).unwrap(),
+        purpose: PurposeId::new(PURPOSE).unwrap(),
+        obligations: BTreeSet::new(),
+    }
+}
+
+fn policy_set(version: u64, rules: Vec<PolicyRule>) -> PolicySet {
+    PolicySet::new(
+        PolicySetId::new("service-policy").unwrap(),
+        authz_application(),
+        PolicyVersion(version),
+        rules,
+    )
+    .unwrap()
+}
+
+/// A started service with its genesis administrator enrolled, a session-issuing provider route
+/// configured, and a policy under which every enrolled actor is permitted.
+///
+/// Both enrolled actors hold the *same* permit rule. That is deliberate: it removes
+/// authorization as an explanation for any refusal below, so a role-competence refusal can only
+/// be about the role.
+struct Harness {
+    service: RataHqService,
+}
+
+impl Harness {
+    fn start() -> Self {
+        let mut service = RataHqService::start(config(DIRECTORY_SECRET)).unwrap();
+
+        service
+            .enrol_genesis_principal(
+                binding_handle(ADMINISTRATOR_SUBJECT),
+                principal(ADMINISTRATOR_ACTOR, IdentityActorRole::TenantAdministrator),
+            )
+            .unwrap();
+
+        {
+            let pdp = service.policy_administration();
+            {
+                let registry = pdp.registry_mut();
+                for actor in [ADMINISTRATOR_ACTOR, CONTROLLER_ACTOR, NEWCOMER_ACTOR] {
+                    registry
+                        .register_actor(ActorId::new(actor).unwrap(), IdentityCertainty::Canonical)
+                        .unwrap();
+                }
+                registry
+                    .register_application(authz_application(), authz_tenant())
+                    .unwrap();
+                registry
+                    .register_resource(
+                        ResourceClass::new(RESOURCE_CLASS).unwrap(),
+                        ResourceInstance::new(RESOURCE_INSTANCE).unwrap(),
+                    )
+                    .unwrap();
+                registry.register_action(ActionId::new(ACTION).unwrap());
+                registry.register_purpose(PurposeId::new(PURPOSE).unwrap());
+            }
+            pdp.activate_policy(policy_set(
+                1,
+                vec![
+                    permit_rule("rule-administrator", ADMINISTRATOR_ACTOR),
+                    permit_rule("rule-controller", CONTROLLER_ACTOR),
+                    permit_rule("rule-newcomer", NEWCOMER_ACTOR),
+                ],
+            ))
+            .unwrap();
+        }
+
+        Self { service }
+    }
+
+    /// The whole authentication ceremony, through the public path: an adapter-signed provider
+    /// assertion, accepted by the route, spent on a fact, spent in turn on a session.
+    fn login(&mut self, subject: &str, ceremony: &str, id_byte: u8) -> IssuedSession {
+        let assertion = assertion(ceremony);
+        let signature = adapter_signer().sign_assertion(&assertion);
+        let verified = route().accept(&assertion, &signature, ISSUE_AT).unwrap();
+        let fact = AuthenticationFact::from_verified_assertion(
+            verified,
+            &subject_binding(subject),
+            self.service.session_administration(),
+            &profile_id(PROFILE),
+        )
+        .unwrap();
+        self.service
+            .open_session(&fact, SessionId::from_csprng_bytes([id_byte; 32]), ISSUE_AT)
+            .unwrap()
+    }
+
+    fn permission(&self) -> RequestedPermission {
+        RequestedPermission {
+            tenant: authz_tenant(),
+            application: authz_application(),
+            resource_class: ResourceClass::new(RESOURCE_CLASS).unwrap(),
+            resource_instance: ResourceInstance::new(RESOURCE_INSTANCE).unwrap(),
+            action: ActionId::new(ACTION).unwrap(),
+            purpose: PurposeId::new(PURPOSE).unwrap(),
+            context_epoch: self.service.decisions().registry().context_epoch(),
+            expected_policy_version: None,
+        }
+    }
+
+    /// Enrol a subject controller through the pipeline, under the administrator's session.
+    fn enrol_controller(&mut self, administrator: &SessionId) {
+        let permission = self.permission();
+        self.service
+            .enrol_principal(
+                administrator,
+                NOW,
+                &permission,
+                binding_handle(CONTROLLER_SUBJECT),
+                principal(CONTROLLER_ACTOR, IdentityActorRole::SubjectController),
+            )
+            .unwrap();
+    }
+}
+
+/// Run `admit` for `register-application`, recording whether the effect closure ran.
+fn admit_registering_application(
+    service: &mut RataHqService,
+    presented: &SessionId,
+    permission: &RequestedPermission,
+    tenant: &str,
+    ran: &Cell<bool>,
+) -> Result<(), ServiceError> {
+    service.admit(
+        presented,
+        NOW,
+        "register-application",
+        &[IdentityActorRole::TenantAdministrator],
+        permission,
+        |identity, capability, permit| {
+            ran.set(true);
+            assert_eq!(
+                capability.actor().role,
+                IdentityActorRole::TenantAdministrator,
+                "the role must come from the directory, not from the caller"
+            );
+            assert_eq!(
+                capability.actor().actor_ref,
+                ActorRef::new(ADMINISTRATOR_ACTOR).unwrap()
+            );
+            assert!(
+                permit
+                    .obligations()
+                    .contains(&ObligationId::new(OBLIGATION).unwrap()),
+                "the effect holds a live permit carrying the rule's obligations"
+            );
+            identity.register_application(
+                capability,
+                identity_application(),
+                identity_tenant(tenant),
+            )?;
+            Ok(())
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------
+// 1. The pipeline, end to end.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn an_enrolled_administrator_with_a_verified_session_reaches_the_effect_with_a_minted_capability() {
+    let mut harness = Harness::start();
+    let session = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x11);
+    let permission = harness.permission();
+
+    let ran = Cell::new(false);
+    admit_registering_application(
+        &mut harness.service,
+        &session.session_id,
+        &permission,
+        TENANT,
+        &ran,
+    )
+    .unwrap();
+    assert!(ran.get(), "the effect must have run");
+
+    // The effect really reached the register: the command journalled an event, under the role
+    // the service minted rather than any role the caller named.
+    let events = harness.service.identity().events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].actor.role, IdentityActorRole::TenantAdministrator);
+    assert_eq!(
+        events[0].actor.actor_ref,
+        ActorRef::new(ADMINISTRATOR_ACTOR).unwrap()
+    );
+
+    // And the registry fact it installed persists: a second admit that tries to move the
+    // application to another tenant is refused by the register, not by the pipeline.
+    let second = Cell::new(false);
+    let error = admit_registering_application(
+        &mut harness.service,
+        &session.session_id,
+        &permission,
+        OTHER_TENANT,
+        &second,
+    )
+    .unwrap_err();
+    assert!(second.get(), "the pipeline admitted the second command too");
+    assert!(
+        matches!(
+            error,
+            ServiceError::Identity(IdentityError::ApplicationTenantImmutable { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn whoami_reports_the_enrolled_principal_the_service_will_act_as() {
+    let mut harness = Harness::start();
+    let session = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x12);
+    let seen = harness.service.whoami(&session.session_id, NOW).unwrap();
+    assert_eq!(
+        seen,
+        principal(ADMINISTRATOR_ACTOR, IdentityActorRole::TenantAdministrator)
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// 2. Role competence.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn an_enrolled_role_that_is_not_competent_for_the_action_never_reaches_the_effect() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x21);
+    harness.enrol_controller(&administrator.session_id);
+    let controller = harness.login(CONTROLLER_SUBJECT, "ceremony.0002", 0x22);
+    let permission = harness.permission();
+
+    // The controller holds its own permit rule, so authorization is not what refuses here.
+    let ran = Cell::new(false);
+    let error = admit_registering_application(
+        &mut harness.service,
+        &controller.session_id,
+        &permission,
+        TENANT,
+        &ran,
+    )
+    .unwrap_err();
+
+    assert!(!ran.get(), "the effect must not have run");
+    assert!(
+        matches!(
+            error,
+            ServiceError::RoleNotCompetent {
+                action: "register-application",
+                presented: "subject-controller",
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(
+        harness.service.identity().events().is_empty(),
+        "no capability was minted, so nothing was journalled"
+    );
+
+    // The same command under the administrator's session succeeds, so the refusal above is
+    // about the role and not about the command.
+    let allowed = Cell::new(false);
+    admit_registering_application(
+        &mut harness.service,
+        &administrator.session_id,
+        &permission,
+        TENANT,
+        &allowed,
+    )
+    .unwrap();
+    assert!(allowed.get());
+}
+
+// ---------------------------------------------------------------------------------------
+// 3. Authentication alone confers nothing. The core forgery test.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_verified_session_whose_binding_is_not_enrolled_confers_nothing() {
+    let mut harness = Harness::start();
+    let stranger = harness.login(UNENROLLED_SUBJECT, "ceremony.0001", 0x31);
+
+    // The session itself is real: the same ceremony shape issued the administrator's session,
+    // and this one verifies. What it lacks is an enrolment, and the service invents none.
+    assert!(
+        harness
+            .service
+            .directory()
+            .principal(&binding_handle(UNENROLLED_SUBJECT))
+            .is_none()
+    );
+
+    let permission = harness.permission();
+    let ran = Cell::new(false);
+    let error = admit_registering_application(
+        &mut harness.service,
+        &stranger.session_id,
+        &permission,
+        TENANT,
+        &ran,
+    )
+    .unwrap_err();
+    assert!(!ran.get(), "the effect must not have run");
+    assert!(
+        matches!(error, ServiceError::PrincipalNotEnrolled),
+        "{error:?}"
+    );
+
+    let asked = harness
+        .service
+        .whoami(&stranger.session_id, NOW)
+        .unwrap_err();
+    assert!(
+        matches!(asked, ServiceError::PrincipalNotEnrolled),
+        "{asked:?}"
+    );
+    assert!(harness.service.identity().events().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// 4. The session check runs first, and a failed one stops the pipeline dead.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_session_that_does_not_verify_is_refused_before_the_directory_is_consulted() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x41);
+    let permission = harness.permission();
+
+    // A session identifier that was never issued.
+    let unknown = SessionId::from_csprng_bytes([0x99; 32]);
+    let ran = Cell::new(false);
+    let error =
+        admit_registering_application(&mut harness.service, &unknown, &permission, TENANT, &ran)
+            .unwrap_err();
+    assert!(!ran.get());
+    assert!(
+        matches!(
+            error,
+            ServiceError::SessionRefused {
+                rejection: SessionRejection::UnknownSession
+            }
+        ),
+        "{error:?}"
+    );
+
+    // A revoked session of an enrolled administrator. The directory lookup would have
+    // succeeded, so the refusal below can only come from the step that runs before it.
+    harness.service.session_administration().revoke_session(
+        &administrator.verifier,
+        RevocationCause::Logout,
+        UnixSeconds::new(1_050),
+    );
+    let after_revocation = Cell::new(false);
+    let error = admit_registering_application(
+        &mut harness.service,
+        &administrator.session_id,
+        &permission,
+        TENANT,
+        &after_revocation,
+    )
+    .unwrap_err();
+    assert!(!after_revocation.get());
+    assert!(
+        matches!(
+            error,
+            ServiceError::SessionRefused {
+                rejection: SessionRejection::Revoked(RevocationCause::Logout)
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(
+        harness
+            .service
+            .directory()
+            .principal(&binding_handle(ADMINISTRATOR_SUBJECT))
+            .is_some(),
+        "the enrolment is still there; the session is what failed"
+    );
+    assert!(harness.service.identity().events().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// 5. The genesis seam.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn the_genesis_seam_closes_after_the_first_enrolment_and_admits_only_an_administrator() {
+    let mut harness = Harness::start();
+    let error = harness
+        .service
+        .enrol_genesis_principal(
+            binding_handle(NEWCOMER_SUBJECT),
+            principal(NEWCOMER_ACTOR, IdentityActorRole::TenantAdministrator),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, ServiceError::EnrolmentRefused { ref detail } if detail.contains("genesis seam is closed")),
+        "{error:?}"
+    );
+    assert_eq!(harness.service.directory().len(), 1);
+
+    // A service that has enrolled nobody still refuses a genesis principal that is not a
+    // tenant administrator: the seam appoints the first administrator or nothing at all.
+    let mut fresh = RataHqService::start(config(DIRECTORY_SECRET)).unwrap();
+    let error = fresh
+        .enrol_genesis_principal(
+            binding_handle(CONTROLLER_SUBJECT),
+            principal(CONTROLLER_ACTOR, IdentityActorRole::SubjectController),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, ServiceError::EnrolmentRefused { ref detail } if detail.contains("tenant-administrator")),
+        "{error:?}"
+    );
+    assert!(
+        fresh.directory().is_empty(),
+        "the refused genesis enrolment must not have taken effect"
+    );
+
+    // And the seam is still open for the principal it was meant for.
+    fresh
+        .enrol_genesis_principal(
+            binding_handle(ADMINISTRATOR_SUBJECT),
+            principal(ADMINISTRATOR_ACTOR, IdentityActorRole::TenantAdministrator),
+        )
+        .unwrap();
+    assert_eq!(fresh.directory().len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// 6. Enrolment is itself an authorized command.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn enrolment_through_the_pipeline_refuses_a_session_that_is_not_an_administrators() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x61);
+    harness.enrol_controller(&administrator.session_id);
+    let controller = harness.login(CONTROLLER_SUBJECT, "ceremony.0002", 0x62);
+    let permission = harness.permission();
+
+    let error = harness
+        .service
+        .enrol_principal(
+            &controller.session_id,
+            NOW,
+            &permission,
+            binding_handle(NEWCOMER_SUBJECT),
+            principal(NEWCOMER_ACTOR, IdentityActorRole::TenantAdministrator),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ServiceError::RoleNotCompetent {
+                action: "enrol-principal",
+                presented: "subject-controller",
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(
+        harness
+            .service
+            .directory()
+            .principal(&binding_handle(NEWCOMER_SUBJECT))
+            .is_none(),
+        "a controller must not be able to appoint an administrator"
+    );
+
+    // The identical enrolment under the administrator's session succeeds, so what was refused
+    // above is the presented role and not the enrolment itself.
+    harness
+        .service
+        .enrol_principal(
+            &administrator.session_id,
+            NOW,
+            &permission,
+            binding_handle(NEWCOMER_SUBJECT),
+            principal(NEWCOMER_ACTOR, IdentityActorRole::TenantAdministrator),
+        )
+        .unwrap();
+    assert_eq!(
+        harness
+            .service
+            .directory()
+            .principal(&binding_handle(NEWCOMER_SUBJECT))
+            .unwrap()
+            .role,
+        IdentityActorRole::TenantAdministrator
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// 7 and 8. Sealing and restoring the directory.
+// ---------------------------------------------------------------------------------------
+
+/// A harness whose administrator, controller, and one unenrolled stranger all hold live
+/// sessions, sealed at that point. The sessions are inside the seal, so the restored service
+/// can be asked the same questions the sealing one was.
+fn sealed_journey() -> (Harness, SessionId, SessionId, SealedServiceState) {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x71);
+    harness.enrol_controller(&administrator.session_id);
+    let stranger = harness.login(UNENROLLED_SUBJECT, "ceremony.0002", 0x72);
+    let sealed = harness.service.seal().unwrap();
+    (
+        harness,
+        administrator.session_id,
+        stranger.session_id,
+        sealed,
+    )
+}
+
+#[test]
+fn a_sealed_service_restores_its_directory_and_still_refuses_an_unenrolled_binding() {
+    let (harness, administrator, stranger, sealed) = sealed_journey();
+    let mut restored = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed).unwrap();
+
+    assert_eq!(restored.directory(), harness.service.directory());
+    for subject in [ADMINISTRATOR_SUBJECT, CONTROLLER_SUBJECT] {
+        assert_eq!(
+            restored.directory().principal(&binding_handle(subject)),
+            harness
+                .service
+                .directory()
+                .principal(&binding_handle(subject)),
+        );
+    }
+
+    // The restored service still runs the whole pipeline for the administrator...
+    let permission = RequestedPermission {
+        context_epoch: restored.decisions().registry().context_epoch(),
+        ..harness.permission()
+    };
+    let ran = Cell::new(false);
+    admit_registering_application(&mut restored, &administrator, &permission, TENANT, &ran)
+        .unwrap();
+    assert!(ran.get());
+
+    // ...and still confers nothing on a binding nobody enrolled.
+    let stranger_ran = Cell::new(false);
+    let error =
+        admit_registering_application(&mut restored, &stranger, &permission, TENANT, &stranger_ran)
+            .unwrap_err();
+    assert!(!stranger_ran.get());
+    assert!(
+        matches!(error, ServiceError::PrincipalNotEnrolled),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
+    let (_harness, _administrator, _stranger, sealed) = sealed_journey();
+
+    // One flipped byte in the directory bytes. Restoring an unsigned directory would let
+    // whoever supplies the snapshot appoint themselves an administrator.
+    let mut tampered = SealedServiceState {
+        identity: sealed.identity.clone(),
+        sessions: sealed.sessions.clone(),
+        decisions: sealed.decisions.clone(),
+        directory: sealed.directory.clone(),
+        registry: sealed.registry.clone(),
+    };
+    tampered.directory.snapshot[0] ^= 0x01;
+    let error = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &tampered).unwrap_err();
+    assert!(
+        matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
+        "{error:?}"
+    );
+
+    // The same untouched snapshot, offered to an operator whose configured directory key is a
+    // different key. The snapshot cannot nominate the key that authenticates it.
+    let error =
+        RataHqService::restore_sealed(config(FOREIGN_DIRECTORY_SECRET), &sealed).unwrap_err();
+    assert!(
+        matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
+        "{error:?}"
+    );
+
+    // The untouched snapshot under the configured key still restores, so the two refusals
+    // above are about the signature and not about the snapshot being unusable.
+    assert!(RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------
+// 9. An authorization denial stops the pipeline before anything is minted.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn an_explicit_prohibition_denies_the_admitted_command_and_the_effect_never_runs() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x91);
+    let permission = harness.permission();
+
+    // Proved permitted first, so the only difference below is the prohibition rule.
+    let before = Cell::new(false);
+    admit_registering_application(
+        &mut harness.service,
+        &administrator.session_id,
+        &permission,
+        TENANT,
+        &before,
+    )
+    .unwrap();
+    assert!(before.get());
+
+    harness
+        .service
+        .policy_administration()
+        .activate_policy(policy_set(
+            2,
+            vec![
+                permit_rule("rule-administrator", ADMINISTRATOR_ACTOR),
+                prohibit_rule("rule-administrator-sealed", ADMINISTRATOR_ACTOR),
+            ],
+        ))
+        .unwrap();
+
+    let ran = Cell::new(false);
+    let error = admit_registering_application(
+        &mut harness.service,
+        &administrator.session_id,
+        &permission,
+        TENANT,
+        &ran,
+    )
+    .unwrap_err();
+    assert!(!ran.get(), "the effect must not have run");
+    assert!(
+        matches!(
+            error,
+            ServiceError::AuthorizationDenied {
+                action: "register-application",
+                ref reason,
+            } if reason.contains("ExplicitProhibition")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        harness.service.identity().events().len(),
+        1,
+        "only the permitted command before the prohibition was journalled"
+    );
+}
+
+#[test]
+fn retiring_the_active_policy_denies_every_admitted_command() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x92);
+    let permission = harness.permission();
+
+    harness
+        .service
+        .policy_administration()
+        .retire_policy(&authz_application(), PolicyVersion(1))
+        .unwrap();
+
+    let ran = Cell::new(false);
+    let error = admit_registering_application(
+        &mut harness.service,
+        &administrator.session_id,
+        &permission,
+        TENANT,
+        &ran,
+    )
+    .unwrap_err();
+    assert!(!ran.get());
+    assert!(
+        matches!(
+            error,
+            ServiceError::AuthorizationDenied { ref reason, .. } if reason.contains("PolicyAbsent")
+        ),
+        "{error:?}"
+    );
+
+    // The enrolment and the session are both still good; it is the policy that is gone.
+    assert_eq!(
+        harness
+            .service
+            .whoami(&administrator.session_id, NOW)
+            .unwrap()
+            .role,
+        IdentityActorRole::TenantAdministrator
+    );
+    assert!(harness.service.identity().events().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The tenant and application registry, held by the service.
+//
+// `ratahq-tenancy` documents that its actor role is a caller-supplied enum and that closing
+// that floor is the owning service's job. These tests are that closure.
+// ---------------------------------------------------------------------------
+
+mod tenancy {
+    use super::*;
+    use ratahq_tenancy::{
+        TenancyError,
+        domain::{
+            ApplicationId as TenantAppId, ApplicationLifecycleState, AssuranceTierId, AttemptId,
+            ConsequenceClass, CredentialReference, DeclaredEndpoint, Environment,
+            IntegrationCapabilityId, OperatorReference, QuotaClass, QuotaProfileId, RegistryRole,
+            ResidencyProfileId, TenantId as TenancyTenantId, TenantKind, TransitionReason,
+            UnixSeconds as TenancySeconds,
+        },
+        record::{
+            ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
+            QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+        },
+        registry::RegisterApplication,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const REGISTRY_TENANT: &str = "tenant-registry-one";
+    const REGISTRY_APP: &str = "app-registry-one";
+    const REGISTRY_CREDENTIAL: &str = "cred-registry-one";
+
+    fn display() -> DisplayMetadata {
+        DisplayMetadata::new(DisplayMetadataWire {
+            display_name: "Registry subject".to_owned(),
+            description: String::new(),
+        })
+        .unwrap()
+    }
+
+    fn quota() -> QuotaProfile {
+        let mut ceilings = BTreeMap::new();
+        for class in QuotaClass::ALL {
+            ceilings.insert(class, 100);
+        }
+        QuotaProfile::new(QuotaProfileWire {
+            profile: QuotaProfileId::new("standard").unwrap(),
+            ceilings,
+        })
+        .unwrap()
+    }
+
+    fn tenant_record() -> TenantRecord {
+        TenantRecord::new(TenantRecordWire {
+            tenant: TenancyTenantId::new(REGISTRY_TENANT).unwrap(),
+            kind: TenantKind::Ordinary,
+            display: display(),
+            accountable_operator: OperatorReference::new("operator-north").unwrap(),
+            created_at: TenancySeconds(1_000),
+        })
+        .unwrap()
+    }
+
+    fn application_record() -> ApplicationRecord {
+        let mut capabilities = BTreeSet::new();
+        capabilities.insert(IntegrationCapabilityId::new("submit-claim").unwrap());
+        ApplicationRecord::new(ApplicationRecordWire {
+            application: TenantAppId::new(REGISTRY_APP).unwrap(),
+            owning_tenant: TenancyTenantId::new(REGISTRY_TENANT).unwrap(),
+            environment: Environment::Production,
+            display: display(),
+            verified_operator: OperatorReference::new("operator-north").unwrap(),
+            accountable_contacts: BTreeSet::new(),
+            declared_endpoints: BTreeSet::<DeclaredEndpoint>::new(),
+            declared_capabilities: capabilities,
+            consequence_ceiling: ConsequenceClass::Ordinary,
+            quota_profile: quota(),
+            residency_profile: ResidencyProfileId::new("eu").unwrap(),
+            assurance_tier: AssuranceTierId::new("tier-one").unwrap(),
+            effective_policy_version: ratahq_tenancy::domain::PolicyVersion(1),
+            lifecycle_state: ApplicationLifecycleState::Proposed,
+            credential_references: BTreeSet::new(),
+            predecessor: None,
+        })
+        .unwrap()
+    }
+
+    /// A registration request whose `actor_role` is set by the CALLER, deliberately wrongly.
+    fn registration(claimed: RegistryRole) -> RegisterApplication {
+        RegisterApplication {
+            record: application_record(),
+            attempt: AttemptId::new("attempt-one").unwrap(),
+            credential: CredentialReference::new(REGISTRY_CREDENTIAL).unwrap(),
+            credential_expires_at: None,
+            now: TenancySeconds(2_000),
+            actor_role: claimed,
+        }
+    }
+
+    #[test]
+    fn an_administrator_session_registers_a_tenant_and_an_application_through_the_pipeline() {
+        let mut harness = Harness::start();
+        let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+        let permission = harness.permission();
+
+        harness
+            .service
+            .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
+            .unwrap();
+
+        let registered = harness
+            .service
+            .register_application(
+                &administrator.session_id,
+                NOW,
+                &permission,
+                registration(RegistryRole::TenantApplicationAdministrator),
+            )
+            .unwrap();
+
+        assert_eq!(registered.as_str(), REGISTRY_APP);
+        assert_eq!(
+            harness
+                .service
+                .registry()
+                .application(&TenantAppId::new(REGISTRY_APP).unwrap())
+                .unwrap()
+                .owning_tenant()
+                .as_str(),
+            REGISTRY_TENANT
+        );
+    }
+
+    /// The closure of `ratahq-tenancy`'s documented floor.
+    ///
+    /// A subject controller writes `TenantApplicationAdministrator` into the request — the exact
+    /// forgery the registry alone cannot stop — and the service refuses on the role it derived
+    /// from the session instead.
+    #[test]
+    fn a_controller_claiming_the_administrator_role_in_its_request_is_still_refused() {
+        let mut harness = Harness::start();
+        let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+        harness.enrol_controller(&administrator.session_id);
+        let permission = harness.permission();
+        harness
+            .service
+            .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
+            .unwrap();
+
+        let controller = harness.login(CONTROLLER_SUBJECT, "ceremony-controller", 12);
+        let error = harness
+            .service
+            .register_application(
+                &controller.session_id,
+                NOW,
+                &permission,
+                registration(RegistryRole::TenantApplicationAdministrator),
+            )
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ServiceError::RoleNotCompetent {
+                    action: "register-application",
+                    presented: "subject-controller"
+                }
+            ),
+            "the claimed role must be discarded and the session's role used: {error:?}"
+        );
+        assert!(
+            harness
+                .service
+                .registry()
+                .application(&TenantAppId::new(REGISTRY_APP).unwrap())
+                .is_none(),
+            "the refused registration must have installed nothing"
+        );
+    }
+
+    /// A constitutional policy authority maps to `ConstitutionalAuthority`, which the registry
+    /// does NOT let administer. The caller claims `TenantApplicationAdministrator` in the
+    /// request anyway.
+    ///
+    /// This is the test that proves the claimed value is *discarded* rather than merely
+    /// redundant: the session's own role reaches the registry and the registry refuses on it.
+    /// Without the overwrite the registry would read the caller's word and accept.
+    #[test]
+    fn a_claimed_registry_role_is_discarded_in_favour_of_the_sessions_own_role() {
+        let mut harness = Harness::start();
+        let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+        let permission = harness.permission();
+        harness
+            .service
+            .enrol_principal(
+                &administrator.session_id,
+                NOW,
+                &permission,
+                binding_handle(NEWCOMER_SUBJECT),
+                principal(
+                    NEWCOMER_ACTOR,
+                    IdentityActorRole::ConstitutionalPolicyAuthority,
+                ),
+            )
+            .unwrap();
+        harness
+            .service
+            .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
+            .unwrap();
+
+        let policy_authority = harness.login(NEWCOMER_SUBJECT, "ceremony-policy", 13);
+        let error = harness
+            .service
+            .register_application(
+                &policy_authority.session_id,
+                NOW,
+                &permission,
+                registration(RegistryRole::TenantApplicationAdministrator),
+            )
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ServiceError::Tenancy(TenancyError::RoleNotCompetent {
+                    action: "register-application",
+                    presented: RegistryRole::ConstitutionalAuthority
+                })
+            ),
+            "the registry must refuse on the derived role, not the claimed one: {error:?}"
+        );
+        assert!(
+            harness
+                .service
+                .registry()
+                .application(&TenantAppId::new(REGISTRY_APP).unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_session_that_does_not_verify_never_reaches_the_registry() {
+        let mut harness = Harness::start();
+        let permission = harness.permission();
+        let error = harness
+            .service
+            .register_tenant(
+                &SessionId::from_csprng_bytes([99u8; 32]),
+                NOW,
+                &permission,
+                tenant_record(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ServiceError::SessionRefused { .. }),
+            "{error:?}"
+        );
+        assert_eq!(harness.service.registry().tenant_count(), 0);
+    }
+
+    #[test]
+    fn a_registry_refusal_is_carried_through_the_service_unchanged() {
+        let mut harness = Harness::start();
+        let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+        let permission = harness.permission();
+        harness
+            .service
+            .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
+            .unwrap();
+
+        let error = harness
+            .service
+            .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ServiceError::Tenancy(TenancyError::TenantAlreadyExists { .. })
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// An application authenticates with its own credential, not a human session, so resolution
+    /// is deliberately outside the session pipeline.
+    #[test]
+    fn an_application_resolves_with_its_own_credential_and_reports_its_owning_tenant() {
+        let mut harness = Harness::start();
+        let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+        let permission = harness.permission();
+        harness
+            .service
+            .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
+            .unwrap();
+        harness
+            .service
+            .register_application(
+                &administrator.session_id,
+                NOW,
+                &permission,
+                registration(RegistryRole::TenantApplicationAdministrator),
+            )
+            .unwrap();
+
+        for (to, at) in [
+            (ApplicationLifecycleState::InReview, 3_000),
+            (ApplicationLifecycleState::Active, 3_001),
+        ] {
+            let approvals = if to == ApplicationLifecycleState::Active {
+                ratahq_tenancy::lifecycle::RecordedApprovals::new(vec![
+                    ratahq_tenancy::domain::ApprovalReference::new("approver-a").unwrap(),
+                    ratahq_tenancy::domain::ApprovalReference::new("approver-b").unwrap(),
+                ])
+                .unwrap()
+            } else {
+                ratahq_tenancy::lifecycle::RecordedApprovals::none()
+            };
+            harness
+                .service
+                .transition_application(
+                    &administrator.session_id,
+                    NOW,
+                    &permission,
+                    ratahq_tenancy::registry::TransitionApplication {
+                        application: TenantAppId::new(REGISTRY_APP).unwrap(),
+                        to,
+                        reason: TransitionReason::new("routine").unwrap(),
+                        approvals,
+                        actor_role: RegistryRole::TenantApplicationAdministrator,
+                        now: TenancySeconds(at),
+                        reactivation_credential: None,
+                        reactivation_rotation_window: None,
+                    },
+                )
+                .unwrap();
+        }
+
+        let outcome = harness
+            .service
+            .resolve_application(
+                &CredentialReference::new(REGISTRY_CREDENTIAL).unwrap(),
+                Environment::Production,
+                TenancySeconds(4_000),
+            )
+            .unwrap();
+        match outcome {
+            ratahq_tenancy::registry::ResolutionOutcome::Resolved(context) => {
+                assert_eq!(context.owning_tenant().as_str(), REGISTRY_TENANT);
+            }
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+    }
+}

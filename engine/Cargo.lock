@@ -1087,6 +1087,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratahq-service"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "pretty_assertions",
+ "ratahq-authn",
+ "ratahq-authz",
+ "ratahq-engine",
+ "ratahq-identity",
+ "ratahq-store",
+ "ratahq-tenancy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "ratahq-store"
 version = "0.1.0"
 dependencies = [
@@ -1108,6 +1127,19 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "ratahq-tenancy"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "pretty_assertions",
+ "ratahq-authz",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
 ]
 
 [[package]]

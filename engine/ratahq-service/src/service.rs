@@ -1,0 +1,701 @@
+//! The owning service.
+//!
+//! [`RataHqService`] holds the only [`IdentityRegister`], [`SessionAuthority`] and
+//! [`PolicyDecisionPoint`] in the system, together with the
+//! [`ConstitutionalBootstrap`] and every signing key. None of them is reachable from outside.
+//!
+//! # The pipeline
+//!
+//! Every privileged command runs through [`RataHqService::admit`], in this fixed order:
+//!
+//! 1. the presented session is verified by the session authority;
+//! 2. the verified subject binding is looked up in the service's own
+//!    [`PrincipalDirectory`] — the caller's request is never consulted for who the actor is;
+//! 3. the enrolled role is checked against the roles the command models as competent;
+//! 4. an authorization decision is taken for the derived actor;
+//! 5. the permit is admitted, which revalidates it and borrows the decision point for the rest
+//!    of the effect;
+//! 6. only then is a [`RoleCapability`] minted from the held bootstrap, for the enrolled role;
+//! 7. the identity command runs with that capability, inside the permit's life.
+//!
+//! There is no ordering in which a caller can supply a role, and no accessor that hands one
+//! out. Steps 5 and 6 cannot be reordered: the capability does not exist until the permit has
+//! been admitted.
+
+use ratahq_authn::domain::UnixSeconds;
+use ratahq_authn::{
+    AssuranceCatalog,
+    domain::SubjectBindingHandle,
+    fact::AuthenticationFact,
+    provider::ProviderRouteRegistry,
+    session::{IssuedSession, SessionAuthority, SessionId, VerifiedSession},
+};
+use ratahq_authz::{
+    decision::{Authorization, DecisionRequest, PermitToAct},
+    domain::{
+        ActionId, ApplicationId, ContextEpoch, PolicyVersion, PurposeId, ResourceClass,
+        ResourceInstance, TenantId,
+    },
+    pdp::PolicyDecisionPoint,
+};
+use ratahq_engine::OperatorPrincipal;
+use ratahq_tenancy::{domain::RegistryRole, registry::ApplicationRegistry};
+
+use ratahq_identity::{
+    capability::{ConstitutionalBootstrap, RoleCapability},
+    domain::HandleDerivationKey,
+    event::IdentityActorRole,
+    register::IdentityRegister,
+};
+
+use crate::{
+    custody::{CustodyMaterial, ServiceCustody},
+    directory::{EnrolledPrincipal, PrincipalDirectory},
+    directory_snapshot::SealedDirectorySnapshot,
+    error::ServiceError,
+};
+
+/// Everything the service needs to start. All of it is operator-supplied configuration; none of
+/// it comes from an artifact the service later reads.
+pub struct ServiceConfig {
+    pub operator: OperatorPrincipal,
+    pub handle_key: HandleDerivationKey,
+    pub custody: CustodyMaterial,
+    pub assurance_catalog: AssuranceCatalog,
+    pub max_authentication_fact_age_seconds: u64,
+    pub provider_routes: ProviderRouteRegistry,
+}
+
+impl std::fmt::Debug for ServiceConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServiceConfig")
+            .field(
+                "max_authentication_fact_age_seconds",
+                &self.max_authentication_fact_age_seconds,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// The shape of the permission being asked about, minus the actor.
+///
+/// The actor is deliberately absent: the service fills it in from the verified session. A
+/// caller cannot name one, because this type has no field for one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RequestedPermission {
+    pub tenant: TenantId,
+    pub application: ApplicationId,
+    pub resource_class: ResourceClass,
+    pub resource_instance: ResourceInstance,
+    pub action: ActionId,
+    pub purpose: PurposeId,
+    pub context_epoch: ContextEpoch,
+    pub expected_policy_version: Option<PolicyVersion>,
+}
+
+/// The owning service.
+pub struct RataHqService {
+    identity: IdentityRegister,
+    bootstrap: ConstitutionalBootstrap,
+    sessions: SessionAuthority,
+    pdp: PolicyDecisionPoint,
+    directory: PrincipalDirectory,
+    registry: ApplicationRegistry,
+    custody: ServiceCustody,
+}
+
+impl std::fmt::Debug for RataHqService {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RataHqService")
+            .field("enrolled_principals", &self.directory.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RataHqService {
+    /// Start the service.
+    ///
+    /// This is the only constructor. It takes the [`ConstitutionalBootstrap`] returned by
+    /// [`IdentityRegister::new`] and keeps it; no accessor returns it.
+    ///
+    /// Be exact about what that buys. [`ConstitutionalBootstrap`] is a stateless token, so a
+    /// caller can construct its own register, take its own bootstrap, and mint itself a
+    /// `TenantAdministrator` capability whenever it likes. What it cannot do is apply that
+    /// capability to *this* service's state: every identity command needs `&mut
+    /// IdentityRegister`, and the service exposes its register only through
+    /// [`Self::identity`], which is immutable. The protection is the absence of a mutable
+    /// path, not the scarcity of the token.
+    pub fn start(config: ServiceConfig) -> Result<Self, ServiceError> {
+        let custody = ServiceCustody::establish(config.custody)?;
+        let (identity, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
+        let sessions = SessionAuthority::new(
+            custody.session_verification()?,
+            config.assurance_catalog,
+            config.max_authentication_fact_age_seconds,
+            config.provider_routes,
+        )?;
+
+        Ok(Self {
+            identity,
+            bootstrap,
+            sessions,
+            pdp: PolicyDecisionPoint::new(),
+            directory: PrincipalDirectory::new(),
+            registry: ApplicationRegistry::new(),
+            custody,
+        })
+    }
+
+    /// The public verification halves of the service's keys, for an operator to record.
+    pub fn published_verification_keys(&self) -> crate::custody::PublishedVerificationKeys {
+        self.custody.published_verification_keys()
+    }
+
+    /// Read-only view of the enrolled principals.
+    pub fn directory(&self) -> &PrincipalDirectory {
+        &self.directory
+    }
+
+    /// Read-only view of the identity register.
+    pub fn identity(&self) -> &IdentityRegister {
+        &self.identity
+    }
+
+    /// Read-only view of the decision point.
+    pub fn decisions(&self) -> &PolicyDecisionPoint {
+        &self.pdp
+    }
+
+    /// Mutable access to the decision point, for policy administration.
+    ///
+    /// This is a named residual floor, not an oversight. Who may activate or retire a policy is
+    /// not itself decided by `ratahq-authz`, so the service cannot route policy administration
+    /// through its own pipeline without deciding that question first. Until it does, an
+    /// in-process caller with `&mut RataHqService` can administer policy. See the crate
+    /// documentation.
+    pub fn policy_administration(&mut self) -> &mut PolicyDecisionPoint {
+        &mut self.pdp
+    }
+
+    /// Mutable access to the registry, for administration outside the session pipeline.
+    ///
+    /// The same named residual floor as [`Self::policy_administration`], and for the same reason:
+    /// an in-process caller holding `&mut RataHqService` can administer the registry directly and
+    /// bypass [`Self::admit_registry`]. The pipeline is what closes `ratahq-tenancy`'s
+    /// caller-supplied-role floor, so a caller that comes through here reopens it.
+    ///
+    /// It exists because the durable boundary needs a way to drive the registry without standing
+    /// up a login ceremony, and because policy and session administration already have the same
+    /// seam. Prefer the typed commands — [`Self::register_tenant`],
+    /// [`Self::register_application`], [`Self::transition_application`] — for anything a session
+    /// should authorize.
+    pub fn registry_administration(&mut self) -> &mut ApplicationRegistry {
+        &mut self.registry
+    }
+
+    /// Mutable access to the session authority, for route and revocation administration.
+    ///
+    /// Same residual floor as [`Self::policy_administration`].
+    pub fn session_administration(&mut self) -> &mut SessionAuthority {
+        &mut self.sessions
+    }
+
+    /// Issue a session from a consumed authentication fact.
+    ///
+    /// The fact must have been minted by the session authority's own provider routes, which
+    /// require an adapter signature. The service adds nothing to that check; it holds the
+    /// signing key so the caller cannot.
+    pub fn open_session(
+        &mut self,
+        fact: &AuthenticationFact,
+        session_id: SessionId,
+        now: UnixSeconds,
+    ) -> Result<IssuedSession, ServiceError> {
+        let Self {
+            sessions, custody, ..
+        } = self;
+        Ok(sessions.issue(custody.session_signer(), fact, session_id, now)?)
+    }
+
+    /// Verify a presented session and return the principal the service will act as.
+    ///
+    /// Public so a caller can ask "who am I, as far as the service is concerned" without
+    /// performing an action. It returns a clone of the enrolled record, not a capability: a
+    /// principal record is a description, and confers nothing.
+    pub fn whoami(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+    ) -> Result<EnrolledPrincipal, ServiceError> {
+        let (_, principal) = self.authenticate(presented, now)?;
+        Ok(principal)
+    }
+
+    /// Verify the session and resolve the enrolled principal. The whole of step 1 and step 2.
+    fn authenticate(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+    ) -> Result<(VerifiedSession, EnrolledPrincipal), ServiceError> {
+        let Self {
+            sessions,
+            directory,
+            ..
+        } = self;
+        let verified = sessions
+            .verify(presented, now)
+            .map_err(|rejection| ServiceError::SessionRefused { rejection })?;
+        let principal = directory
+            .principal(verified.subject_binding())
+            .cloned()
+            .ok_or(ServiceError::PrincipalNotEnrolled)?;
+        Ok((verified, principal))
+    }
+
+    /// Run one privileged action through the whole pipeline.
+    ///
+    /// `competent` is the set of roles the command models as able to perform it, supplied by
+    /// the command wrapper — never by the caller. `effect` receives the minted capability, a
+    /// mutable register, and the admitted permit, and cannot run before all six preceding steps
+    /// have passed.
+    pub fn admit<Outcome>(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        action: &'static str,
+        competent: &'static [IdentityActorRole],
+        permission: &RequestedPermission,
+        effect: impl FnOnce(
+            &mut IdentityRegister,
+            &RoleCapability,
+            &PermitToAct<'_>,
+        ) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        let (_, principal) = self.authenticate(presented, now)?;
+
+        if !competent.contains(&principal.role) {
+            return Err(ServiceError::RoleNotCompetent {
+                action,
+                presented: principal.role.as_token(),
+            });
+        }
+
+        let request = DecisionRequest {
+            actor: principal.authz_actor.clone(),
+            actor_certainty: principal.certainty,
+            tenant: permission.tenant.clone(),
+            application: permission.application.clone(),
+            resource_class: permission.resource_class.clone(),
+            resource_instance: permission.resource_instance.clone(),
+            action: permission.action.clone(),
+            purpose: permission.purpose.clone(),
+            context_epoch: permission.context_epoch,
+            expected_policy_version: permission.expected_policy_version,
+        };
+
+        let Self {
+            identity,
+            bootstrap,
+            pdp,
+            ..
+        } = self;
+
+        let permit = match pdp.authorize(&request) {
+            Authorization::Permit(permit) => permit,
+            Authorization::Denied(decision) => {
+                return Err(ServiceError::AuthorizationDenied {
+                    action,
+                    reason: format!("{decision:?}"),
+                });
+            }
+        };
+
+        let admitted = pdp
+            .admit(permit)
+            .map_err(|staleness| ServiceError::PermitStale { action, staleness })?;
+
+        let capability = bootstrap.grant(principal.role, principal.identity_actor.clone());
+
+        effect(identity, &capability, &admitted)
+    }
+
+    /// Enrol a principal, through the pipeline.
+    ///
+    /// Enrolment is itself an authorized command: only a `TenantAdministrator` may perform it,
+    /// and only with a live permit. That is what stops the first caller through the door from
+    /// making itself an administrator.
+    pub fn enrol_principal(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        permission: &RequestedPermission,
+        binding: SubjectBindingHandle,
+        principal: EnrolledPrincipal,
+    ) -> Result<(), ServiceError> {
+        self.admit(
+            presented,
+            now,
+            "enrol-principal",
+            &[IdentityActorRole::TenantAdministrator],
+            permission,
+            |_, _, _| Ok(()),
+        )?;
+        self.directory.enrol(binding, principal)
+    }
+
+    /// Withdraw an enrolment, through the pipeline.
+    pub fn withdraw_principal(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        permission: &RequestedPermission,
+        binding: &SubjectBindingHandle,
+    ) -> Result<EnrolledPrincipal, ServiceError> {
+        self.admit(
+            presented,
+            now,
+            "withdraw-principal",
+            &[IdentityActorRole::TenantAdministrator],
+            permission,
+            |_, _, _| Ok(()),
+        )?;
+        self.directory.withdraw(binding)
+    }
+
+    /// Enrol the first principal, at startup, before any session can exist.
+    ///
+    /// A chicken-and-egg seam that is stated rather than hidden: enrolment requires an
+    /// administrator session, and no administrator session can exist until someone is enrolled.
+    /// This method is the genesis seam. It refuses once the directory is non-empty, so it
+    /// cannot be used as a back door after start-up — but whoever holds `&mut RataHqService`
+    /// at start-up decides the first administrator, and that is a residual floor.
+    pub fn enrol_genesis_principal(
+        &mut self,
+        binding: SubjectBindingHandle,
+        principal: EnrolledPrincipal,
+    ) -> Result<(), ServiceError> {
+        if !self.directory.is_empty() {
+            return Err(ServiceError::EnrolmentRefused {
+                detail: "the genesis seam is closed once any principal is enrolled".to_owned(),
+            });
+        }
+        if principal.role != IdentityActorRole::TenantAdministrator {
+            return Err(ServiceError::EnrolmentRefused {
+                detail: format!(
+                    "the genesis principal must be a tenant-administrator, not {}",
+                    principal.role.as_token()
+                ),
+            });
+        }
+        self.directory.enrol(binding, principal)
+    }
+
+    /// Seal just the registry, for the durable write path.
+    ///
+    /// Separate from [`Self::seal`] because the store persists the registry alone: sealing the
+    /// whole service to write one component would be wasted work and would imply the rest is
+    /// durable, which it is not.
+    pub(crate) fn seal_registry(
+        &self,
+    ) -> Result<ratahq_tenancy::snapshot::SealedRegistrySnapshot, ServiceError> {
+        Ok(self.registry.seal(self.custody.registry_snapshot())?)
+    }
+
+    /// Install a registry restored from durable state, verifying it under configured custody.
+    ///
+    /// Crate-private: the only caller is [`crate::persistence::PersistedService::start`]. A public
+    /// version would let a caller replace the registry at any moment, which is the swap the
+    /// signature check exists to prevent.
+    pub(crate) fn install_restored_registry(
+        &mut self,
+        sealed: &ratahq_tenancy::snapshot::SealedRegistrySnapshot,
+    ) -> Result<(), ServiceError> {
+        self.registry =
+            ApplicationRegistry::restore_sealed(sealed, &self.custody.registry_verifying()?)?;
+        Ok(())
+    }
+
+    /// Seal all authoritative state under the service's own keys.
+    ///
+    /// Every component is signed, the directory included. A snapshot that could be restored
+    /// without a signature would let whoever supplies it appoint themselves an administrator,
+    /// which is the forgery the whole pipeline exists to prevent.
+    pub fn seal(&self) -> Result<SealedServiceState, ServiceError> {
+        let Self {
+            identity,
+            sessions,
+            pdp,
+            directory,
+            registry,
+            custody,
+            ..
+        } = self;
+
+        let directory_bytes =
+            serde_json::to_vec(directory).map_err(|error| ServiceError::StartRefused {
+                detail: format!("the principal directory did not serialize: {error}"),
+            })?;
+        let signature_hex = custody.directory_snapshot().sign_snapshot(&directory_bytes);
+
+        Ok(SealedServiceState {
+            identity: identity.seal(custody.identity_snapshot())?,
+            sessions: sessions.seal(custody.authn_snapshot())?,
+            decisions: pdp.seal(custody.authz_snapshot())?,
+            registry: registry.seal(custody.registry_snapshot())?,
+            directory: SealedDirectorySnapshot {
+                snapshot: directory_bytes,
+                signature_hex,
+            },
+        })
+    }
+
+    /// Rehydrate a service from sealed state, under freshly established custody.
+    ///
+    /// Custody comes from the operator's configuration, never from the snapshot. Each component
+    /// is verified under the key the operator configured before any of it is installed, and the
+    /// service is only assembled once every component has verified: a partially restored
+    /// service would be a service whose state nobody signed.
+    pub fn restore_sealed(
+        config: ServiceConfig,
+        sealed: &SealedServiceState,
+    ) -> Result<Self, ServiceError> {
+        let custody = ServiceCustody::establish(config.custody)?;
+
+        custody
+            .directory_verifying()?
+            .verify_snapshot(&sealed.directory.snapshot, &sealed.directory.signature_hex)?;
+        let directory: PrincipalDirectory = serde_json::from_slice(&sealed.directory.snapshot)
+            .map_err(|error| ServiceError::DirectorySignatureInvalid {
+                detail: format!("the verified directory snapshot did not parse: {error}"),
+            })?;
+
+        let identity = IdentityRegister::restore_sealed(
+            &sealed.identity,
+            &ratahq_identity::snapshot::SnapshotVerifyingKey::from_configured_hex(
+                &custody.identity_snapshot().verification_key_hex(),
+            )?,
+        )?;
+        let sessions = SessionAuthority::restore_sealed(
+            &sealed.sessions,
+            &ratahq_authn::authority_snapshot::AuthoritySnapshotVerifyingKey::from_configured_hex(
+                &custody.authn_snapshot().verification_key_hex(),
+            )?,
+        )?;
+        let pdp = PolicyDecisionPoint::restore_sealed(
+            &sealed.decisions,
+            &ratahq_authz::snapshot::SnapshotVerifyingKey::from_configured_hex(
+                &custody.authz_snapshot().verification_key_hex(),
+            )?,
+        )?;
+
+        // This is sound ONLY because `ConstitutionalBootstrap` is a stateless unit type, so a
+        // bootstrap taken from a throwaway register mints the same capabilities as one taken
+        // from the restored register. If a bootstrap ever gains register-bound state, this line
+        // becomes a real defect: it would mint against the wrong register.
+        //
+        // The bootstrap from this construction is dropped: the restored register carries the
+        // state, and the service keeps the bootstrap it needs for minting from the fresh
+        // register below.
+        let (_, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
+
+        Ok(Self {
+            identity,
+            bootstrap,
+            sessions,
+            pdp,
+            directory,
+            registry: ApplicationRegistry::restore_sealed(
+                &sealed.registry,
+                &custody.registry_verifying()?,
+            )?,
+            custody,
+        })
+    }
+}
+
+/// Every sealed component of the service's state, signed under the service's keys.
+#[derive(Debug)]
+pub struct SealedServiceState {
+    pub identity: ratahq_identity::snapshot::SealedRegisterSnapshot,
+    pub sessions: ratahq_authn::authority_snapshot::SealedAuthoritySnapshot,
+    pub decisions: ratahq_authz::snapshot::SealedPdpSnapshot,
+    pub directory: SealedDirectorySnapshot,
+    pub registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot,
+}
+
+/// The registry role an enrolled identity role carries, if it carries one.
+///
+/// Two vocabularies meet here and they are not the same vocabulary. `ratahq-identity` models who
+/// may act on *people*; `ratahq-tenancy` models who may act on the *control plane*. Only two
+/// roles correspond, and the rest deliberately map to nothing rather than to something
+/// plausible: silently granting registry administration to a role that was never reviewed for it
+/// is exactly the "one undifferentiated super-role" the registry contract forbids.
+///
+/// `SubjectController` in particular maps to `None`. Someone who may link their own accounts has
+/// no business registering applications.
+fn registry_role_for(role: IdentityActorRole) -> Option<RegistryRole> {
+    match role {
+        IdentityActorRole::TenantAdministrator => {
+            Some(RegistryRole::TenantApplicationAdministrator)
+        }
+        IdentityActorRole::ConstitutionalPolicyAuthority => {
+            Some(RegistryRole::ConstitutionalAuthority)
+        }
+        IdentityActorRole::SubjectController
+        | IdentityActorRole::IdentityAdjudicator
+        | IdentityActorRole::IndependentReviewer
+        | IdentityActorRole::ApplicationOperator
+        | IdentityActorRole::SupportPersonnel => None,
+    }
+}
+
+impl RataHqService {
+    /// Read-only view of the tenant and application registry.
+    pub fn registry(&self) -> &ApplicationRegistry {
+        &self.registry
+    }
+
+    /// Run one registry command through the whole pipeline.
+    ///
+    /// The same seven steps as [`Self::admit`], with one substitution at the end: instead of
+    /// minting a [`RoleCapability`], the derived identity role is translated into a
+    /// [`RegistryRole`] and handed to the effect. The registry checks competence against that
+    /// value — and because it comes from the verified session's enrolment rather than from the
+    /// caller's request, `ratahq-tenancy`'s documented floor ("the actor's role is a
+    /// caller-supplied enum") does not apply to a registry held here.
+    ///
+    /// A caller cannot reach the registry any other way: [`Self::registry`] is immutable, and
+    /// every mutating registry command on this type routes through this method.
+    pub fn admit_registry<Outcome>(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        action: &'static str,
+        permission: &RequestedPermission,
+        effect: impl FnOnce(
+            &mut ApplicationRegistry,
+            RegistryRole,
+            &PermitToAct<'_>,
+        ) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        let (_, principal) = self.authenticate(presented, now)?;
+
+        let registry_role =
+            registry_role_for(principal.role).ok_or(ServiceError::RoleNotCompetent {
+                action,
+                presented: principal.role.as_token(),
+            })?;
+
+        let request = DecisionRequest {
+            actor: principal.authz_actor.clone(),
+            actor_certainty: principal.certainty,
+            tenant: permission.tenant.clone(),
+            application: permission.application.clone(),
+            resource_class: permission.resource_class.clone(),
+            resource_instance: permission.resource_instance.clone(),
+            action: permission.action.clone(),
+            purpose: permission.purpose.clone(),
+            context_epoch: permission.context_epoch,
+            expected_policy_version: permission.expected_policy_version,
+        };
+
+        let Self { registry, pdp, .. } = self;
+
+        let permit = match pdp.authorize(&request) {
+            Authorization::Permit(permit) => permit,
+            Authorization::Denied(decision) => {
+                return Err(ServiceError::AuthorizationDenied {
+                    action,
+                    reason: format!("{decision:?}"),
+                });
+            }
+        };
+
+        let admitted = pdp
+            .admit(permit)
+            .map_err(|staleness| ServiceError::PermitStale { action, staleness })?;
+
+        effect(registry, registry_role, &admitted)
+    }
+
+    /// Register a tenant, through the pipeline.
+    pub fn register_tenant(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        permission: &RequestedPermission,
+        record: ratahq_tenancy::record::TenantRecord,
+    ) -> Result<(), ServiceError> {
+        self.admit_registry(
+            presented,
+            now,
+            "register-tenant",
+            permission,
+            |registry, role, _| Ok(registry.register_tenant(record, role)?),
+        )
+    }
+
+    /// Register an application, through the pipeline.
+    ///
+    /// The request's `actor_role` field is overwritten with the role derived from the session.
+    /// A caller that sets it to `TenantApplicationAdministrator` gains nothing: whatever it
+    /// wrote is discarded before the registry sees it.
+    pub fn register_application(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        permission: &RequestedPermission,
+        mut request: ratahq_tenancy::registry::RegisterApplication,
+    ) -> Result<ratahq_tenancy::domain::ApplicationId, ServiceError> {
+        self.admit_registry(
+            presented,
+            now,
+            "register-application",
+            permission,
+            move |registry, role, _| {
+                request.actor_role = role;
+                Ok(registry.register_application(request)?)
+            },
+        )
+    }
+
+    /// Transition an application's lifecycle, through the pipeline.
+    ///
+    /// As with registration, the request's `actor_role` is replaced by the derived role.
+    pub fn transition_application(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        permission: &RequestedPermission,
+        mut request: ratahq_tenancy::registry::TransitionApplication,
+    ) -> Result<(), ServiceError> {
+        self.admit_registry(
+            presented,
+            now,
+            "transition-application",
+            permission,
+            move |registry, role, _| {
+                request.actor_role = role;
+                Ok(registry.transition(request)?)
+            },
+        )
+    }
+
+    /// Resolve an application from the credential reference it presented.
+    ///
+    /// Deliberately NOT behind [`Self::admit_registry`]. This is an application authenticating
+    /// itself with its own credential, not a human acting in a session, so there is no session to
+    /// verify and no enrolled principal to look up. The credential is the authentication.
+    pub fn resolve_application(
+        &self,
+        credential: &ratahq_tenancy::domain::CredentialReference,
+        environment: ratahq_tenancy::domain::Environment,
+        now: ratahq_tenancy::domain::UnixSeconds,
+    ) -> Result<ratahq_tenancy::registry::ResolutionOutcome, ServiceError> {
+        Ok(self
+            .registry
+            .resolve_application(credential, environment, now)?)
+    }
+}

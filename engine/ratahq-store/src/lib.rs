@@ -17,6 +17,11 @@
 //!   is in the journal, not in overwritten rows.
 //! - **The journal is append-only with a gapless sequence.** Events are assigned
 //!   consecutive sequence numbers starting at 1; readers page by `after_sequence`.
+//! - **Sealed control-plane state is opaque.** A tenant-registry snapshot is stored as
+//!   signed bytes plus its detached signature. The store never parses, interprets, or
+//!   verifies those bytes: verification belongs to whoever holds the verifying key. The
+//!   store's only judgement is that neither half is empty, because a snapshot that cannot
+//!   be verified is not a snapshot.
 //! - **Nothing is validated away.** The store refuses invalid input rather than storing
 //!   it: a snapshot that fails structural validation, a manifest whose digest does not
 //!   verify, an artifact that fails its own `validate`, an artifact whose manifest is not
@@ -36,8 +41,36 @@ use thiserror::Error;
 
 pub use memory::InMemoryStore;
 
+/// The revision of one operator's registry snapshot row.
+///
+/// Monotonic per operator, and the fence a writer compares against. It is the row's version,
+/// not the snapshot's content: two writes of identical bytes still advance it, because what is
+/// being fenced is "did anyone else write since I read", not "did the content change".
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SnapshotRevision(pub u64);
+
+impl std::fmt::Display for SnapshotRevision {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+/// A stored registry snapshot together with the revision it was read at.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredRegistrySnapshot {
+    pub snapshot: SealedRegistrySnapshot,
+    pub revision: SnapshotRevision,
+}
+
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum StoreError {
+    /// Another writer changed the row since the revision this write expected. Nothing was
+    /// written. Retrying blindly would be the clobber this refusal exists to prevent.
+    #[error("registry snapshot revision conflict: expected {expected:?}, found {found:?}")]
+    RevisionConflict {
+        expected: Option<u64>,
+        found: Option<u64>,
+    },
     /// A digest-keyed record already exists with different content. Immutable records are
     /// never overwritten; the conflict is reported, not resolved.
     #[error("immutable record {key} already exists with different content")]
@@ -74,6 +107,12 @@ pub enum StoreEvent {
         operator_principal: String,
         roster_sha256: String,
     },
+    /// The operator's sealed tenant-registry snapshot was replaced whole. The digest is
+    /// taken over the sealed bytes exactly as supplied; the store still does not read them.
+    RegistrySnapshotReplaced {
+        operator_principal: String,
+        registry_snapshot_sha256: String,
+    },
     SnapshotStored {
         consumer_id: String,
         snapshot_epoch: String,
@@ -86,6 +125,21 @@ pub enum StoreEvent {
         artifact_sha256: String,
         manifest_sha256: String,
     },
+}
+
+/// One operator's sealed tenant-registry snapshot: the signed bytes and the detached
+/// signature that authenticates them, which are only ever stored and returned together.
+///
+/// The bytes are **opaque** to the store. Registry identifiers, tombstones, and versions
+/// live inside them, and the store neither parses nor validates any of it — a snapshot is
+/// meaningful only to a holder of the verifying key, and the store holds no key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedRegistrySnapshot {
+    /// The sealed snapshot exactly as it was signed. Binary, not text and not JSON.
+    pub snapshot_bytes: Vec<u8>,
+    /// The detached signature over `snapshot_bytes`, hex-encoded. Stored alongside the
+    /// bytes and returned with them: a snapshot whose signature was dropped is worthless.
+    pub signature_hex: String,
 }
 
 /// The persistence contract. Async so network-backed adapters fit; the in-memory reference
@@ -101,6 +155,29 @@ pub trait Store: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
     ) -> impl Future<Output = Result<Option<FirstPartyControlRoster>, StoreError>> + Send;
+
+    /// Replace the operator's sealed tenant-registry snapshot whole, journalling the
+    /// replacement. Current state, exactly like a roster: the newest snapshot wins and the
+    /// history is in the journal, not in an overwritten row.
+    ///
+    /// The bytes are stored verbatim and never interpreted. Empty bytes or an empty
+    /// signature refuse with [`StoreError::RecordRefused`]: an unverifiable snapshot is
+    /// worse than no snapshot, so it is not stored.
+    /// `expected` fences the write: `None` means "no row yet", `Some(r)` means "the row is at
+    /// revision `r`". A mismatch refuses with [`StoreError::RevisionConflict`] and writes
+    /// nothing, so a second writer cannot silently discard the first one's state. Returns the
+    /// revision the row now holds.
+    fn put_registry_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedRegistrySnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send;
+
+    fn get_registry_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> impl Future<Output = Result<Option<StoredRegistrySnapshot>, StoreError>> + Send;
 
     /// Store one structurally valid snapshot immutably, keyed by (consumer, epoch).
     /// Identical content is idempotent; different content under the same key refuses.
@@ -156,6 +233,33 @@ pub fn content_sha256<T: Serialize>(value: &T) -> Result<String, StoreError> {
         "sha256:{:x}",
         Sha256::digest(canonical_bytes(value)?)
     ))
+}
+
+/// Digest over opaque bytes: `sha256:<hex>` over exactly the bytes given.
+///
+/// Unlike [`content_sha256`] this does not serialize anything and imposes no U+0000
+/// restriction. That restriction exists only because PostgreSQL `jsonb` cannot represent
+/// U+0000; sealed registry snapshots are stored in `bytea`, which is byte-transparent, so
+/// a NUL inside a signed payload is ordinary data and must survive a round trip untouched.
+pub fn bytes_sha256(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+/// The gate every implementation applies before storing a sealed registry snapshot. It
+/// checks only that both halves are present — nothing here reads, parses, or verifies the
+/// snapshot, which the store is deliberately unable to do.
+pub fn check_sealed_registry_snapshot(snapshot: &SealedRegistrySnapshot) -> Result<(), StoreError> {
+    if snapshot.snapshot_bytes.is_empty() {
+        return Err(StoreError::RecordRefused {
+            reason: "sealed registry snapshot has no bytes".to_owned(),
+        });
+    }
+    if snapshot.signature_hex.is_empty() {
+        return Err(StoreError::RecordRefused {
+            reason: "sealed registry snapshot has no signature".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Canonical serde bytes with the storability gate every implementation shares: content
