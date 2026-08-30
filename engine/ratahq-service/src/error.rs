@@ -31,6 +31,14 @@ pub enum ServiceError {
     #[error("no principal is enrolled for the presented subject binding")]
     PrincipalNotEnrolled,
 
+    /// A maintenance token minted for one service was presented to another.
+    #[error("this maintenance token belongs to a different service authority")]
+    MaintenanceTokenForeign,
+
+    /// The bootstrap door has already been used.
+    #[error("bootstrap is one-shot and has already been used; use the authorized commands")]
+    BootstrapAlreadyUsed,
+
     /// The permission presented authorizes a different action than the command performs.
     ///
     /// Authorizing "view-status" and then registering a tenant is the substitution this
@@ -39,6 +47,17 @@ pub enum ServiceError {
     ActionMismatch {
         action: &'static str,
         presented: String,
+    },
+
+    /// The permission authorizes one tenant and application; the command names another.
+    ///
+    /// The action string matched, which is what made this reachable: two different targets can
+    /// share one action name, so checking the action alone lets a permit for A change B.
+    #[error("{action} is authorized for {authorized} but was attempted against {attempted}")]
+    TargetMismatch {
+        action: &'static str,
+        authorized: String,
+        attempted: String,
     },
 
     /// The enrolled principal's role is not competent for the requested command.

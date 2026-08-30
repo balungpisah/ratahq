@@ -107,7 +107,10 @@ pub struct PersistedService<S: Store> {
     revision: Option<SnapshotRevision>,
     /// Held so a caller that legitimately bootstraps through this wrapper can reach the
     /// administration accessors. It is never handed out.
-    maintenance: MaintenanceToken,
+    /// Taken by the first `bootstrap` call and never replaced. Bootstrap has to exist — the
+    /// first tenant precedes any session that could authorize one — but a door that stays open
+    /// for the life of the process is the bypass it was meant to replace.
+    maintenance: Option<MaintenanceToken>,
     poisoned: bool,
 }
 
@@ -154,7 +157,7 @@ impl<S: Store> PersistedService<S> {
             store,
             operator,
             revision,
-            maintenance,
+            maintenance: Some(maintenance),
             poisoned: false,
         })
     }
@@ -188,12 +191,22 @@ impl<S: Store> PersistedService<S> {
     /// the places the pipeline was skipped, which is the property that makes the bypass
     /// acceptable at all.
     ///
+    /// **One-shot.** The first call consumes the token; every later call refuses with
+    /// [`ServiceError::BootstrapAlreadyUsed`], including after a refusal. An earlier version
+    /// allowed this repeatedly at any lifecycle stage, which made it the same unmediated bypass
+    /// it was meant to replace, merely easier to grep for.
+    ///
     /// Rollback and durability behave exactly as in [`Self::commit`].
     pub async fn bootstrap<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService, &MaintenanceToken) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
-        let maintenance = MaintenanceToken::reborrow(&self.maintenance);
+        let maintenance = self
+            .maintenance
+            .take()
+            .ok_or(ServiceError::BootstrapAlreadyUsed)?;
+        // The door does not reopen on a refusal either: a caller that can retry indefinitely
+        // has an open door again, not a one-shot one.
         self.run(move |service| command(service, &maintenance))
             .await
     }

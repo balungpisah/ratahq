@@ -23,10 +23,12 @@ use ratahq_authz::{
     PolicyVersion, PurposeId, ResourceClass, ResourceInstance, ResourceScope, RuleEffect, RuleId,
 };
 use ratahq_engine::{OperatorPrincipal, SubjectId};
-use ratahq_identity::{HandleDerivationKey, IdentityActorRole, IdentityError, domain::ActorRef};
+use ratahq_identity::{HandleDerivationKey, IdentityActorRole, domain::ActorRef};
 use ratahq_service::{
     RataHqService, RequestedPermission, SealedServiceState, ServiceConfig, ServiceError,
-    custody::CustodyMaterial, directory::EnrolledPrincipal, service::MaintenanceToken,
+    custody::CustodyMaterial,
+    directory::EnrolledPrincipal,
+    service::{Discharged, MaintenanceToken},
 };
 
 // ---------------------------------------------------------------------------------------
@@ -49,10 +51,11 @@ const ACTION: &str = "administer";
 /// Every action a typed command names. The service now refuses unless the permission presented
 /// authorizes the exact action the command performs, so each one has to be a real action with
 /// its own rule — a single blanket "administer" permit no longer authorizes anything.
-const COMMAND_ACTIONS: [&str; 5] = [
+const COMMAND_ACTIONS: [&str; 6] = [
     "enrol-principal",
     "withdraw-principal",
     "register-application",
+    "register-identity-application",
     "register-tenant",
     "transition-application",
 ];
@@ -254,6 +257,18 @@ fn policy_set(version: u64, rules: Vec<PolicyRule>) -> PolicySet {
     .unwrap()
 }
 
+/// A policy set for the tenancy tests' own application. A set binds to exactly one application,
+/// so rules about a second one cannot live in the first one's set.
+fn registry_policy_set(version: u64, rules: Vec<PolicyRule>) -> PolicySet {
+    PolicySet::new(
+        PolicySetId::new("registry-policy").unwrap(),
+        ratahq_authz::ApplicationId::new(tenancy::REGISTRY_APP).unwrap(),
+        PolicyVersion(version),
+        rules,
+    )
+    .unwrap()
+}
+
 /// A started service with its genesis administrator enrolled, a session-issuing provider route
 /// configured, and a policy under which every enrolled actor is permitted.
 ///
@@ -277,7 +292,7 @@ impl Harness {
             .unwrap();
 
         {
-            let pdp = service.policy_administration(&maintenance);
+            let pdp = service.policy_administration(&maintenance).unwrap();
             {
                 let registry = pdp.registry_mut();
                 for actor in [ADMINISTRATOR_ACTOR, CONTROLLER_ACTOR, NEWCOMER_ACTOR] {
@@ -287,6 +302,15 @@ impl Harness {
                 }
                 registry
                     .register_application(authz_application(), authz_tenant())
+                    .unwrap();
+                // The tenancy tests act on their own tenant and application. Authorization
+                // binds an application to exactly one tenant, so the pair must exist here
+                // before any permission can name it.
+                registry
+                    .register_application(
+                        ratahq_authz::ApplicationId::new(tenancy::REGISTRY_APP).unwrap(),
+                        ratahq_authz::TenantId::new(tenancy::REGISTRY_TENANT).unwrap(),
+                    )
                     .unwrap();
                 registry
                     .register_resource(
@@ -300,6 +324,23 @@ impl Harness {
                 }
                 registry.register_purpose(PurposeId::new(PURPOSE).unwrap());
             }
+            let mut registry_rules = Vec::new();
+            for (index, action) in COMMAND_ACTIONS.iter().enumerate() {
+                for (who, actor) in [
+                    ("administrator", ADMINISTRATOR_ACTOR),
+                    ("controller", CONTROLLER_ACTOR),
+                    ("newcomer", NEWCOMER_ACTOR),
+                ] {
+                    registry_rules.push(PolicyRule {
+                        application: ratahq_authz::ApplicationId::new(tenancy::REGISTRY_APP)
+                            .unwrap(),
+                        ..permit_rule_for(&format!("rule-{who}-registry-{index}"), actor, action)
+                    });
+                }
+            }
+            pdp.activate_policy(registry_policy_set(1, registry_rules))
+                .unwrap();
+
             pdp.activate_policy(policy_set(1, {
                 let mut rules = vec![
                     permit_rule("rule-administrator", ADMINISTRATOR_ACTOR),
@@ -339,7 +380,9 @@ impl Harness {
         let fact = AuthenticationFact::from_verified_assertion(
             verified,
             &subject_binding(subject),
-            self.service.session_administration(&self.maintenance),
+            self.service
+                .session_administration(&self.maintenance)
+                .unwrap(),
             &profile_id(PROFILE),
         )
         .unwrap();
@@ -352,6 +395,31 @@ impl Harness {
     /// not one of the typed ones.
     fn permission(&self) -> RequestedPermission {
         self.permission_for(ACTION)
+    }
+
+    /// A permission naming one exact action against a named tenant.
+    ///
+    /// Commands now check the target as well as the action, so a test that acts on a tenant
+    /// other than the default has to be authorized for that tenant.
+    fn permission_for_tenant(&self, action: &str, tenant: &str) -> RequestedPermission {
+        RequestedPermission {
+            tenant: ratahq_authz::TenantId::new(tenant).unwrap(),
+            ..self.permission_for(action)
+        }
+    }
+
+    /// A permission naming an exact action, tenant and application.
+    fn permission_for_target(
+        &self,
+        action: &str,
+        tenant: &str,
+        application: &str,
+    ) -> RequestedPermission {
+        RequestedPermission {
+            tenant: ratahq_authz::TenantId::new(tenant).unwrap(),
+            application: ratahq_authz::ApplicationId::new(application).unwrap(),
+            ..self.permission_for(action)
+        }
     }
 
     /// A permission naming one exact action, which is what the typed commands now require.
@@ -379,7 +447,8 @@ impl Harness {
                 binding_handle(CONTROLLER_SUBJECT),
                 principal(CONTROLLER_ACTOR, IdentityActorRole::SubjectController),
             )
-            .unwrap();
+            .unwrap()
+            .into_outcome();
     }
 }
 
@@ -397,13 +466,15 @@ fn admit_registering_application(
     tenant: &str,
     ran: &Cell<bool>,
 ) -> Result<(), ServiceError> {
-    let outcome = service.register_identity_application(
-        presented,
-        NOW,
-        permission,
-        identity_application(),
-        identity_tenant(tenant),
-    );
+    let outcome = service
+        .register_identity_application(
+            presented,
+            NOW,
+            permission,
+            identity_application(),
+            identity_tenant(tenant),
+        )
+        .map(Discharged::into_outcome);
     // "Reached the effect" is observable from the refusal's kind, not from the journal: a
     // command the register itself refuses (a tenant move, say) reaches the effect and writes
     // no event. Only the pipeline's own refusals mean the effect never ran.
@@ -419,7 +490,7 @@ fn admit_registering_application(
 fn an_enrolled_administrator_with_a_verified_session_reaches_the_effect_with_a_minted_capability() {
     let mut harness = Harness::start();
     let session = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x11);
-    let permission = harness.permission_for("register-application");
+    let permission = harness.permission_for("register-identity-application");
 
     let ran = Cell::new(false);
     admit_registering_application(
@@ -442,24 +513,38 @@ fn an_enrolled_administrator_with_a_verified_session_reaches_the_effect_with_a_m
         ActorRef::new(ADMINISTRATOR_ACTOR).unwrap()
     );
 
-    // And the registry fact it installed persists: a second admit that tries to move the
-    // application to another tenant is refused by the register, not by the pipeline.
+    // A second attempt that tries to move the application to another tenant is now refused
+    // BEFORE the register sees it. That is a change from the earlier behaviour and worth being
+    // exact about: authorization binds an application to exactly one tenant, so a permission
+    // naming (other-tenant, this-application) cannot be granted at all. The register's own
+    // `ApplicationTenantImmutable` refusal is therefore unreachable through the service — it
+    // remains the backstop for a caller holding the register directly, and `ratahq-identity`
+    // tests it there.
     let second = Cell::new(false);
+    let other_tenant_permission =
+        harness.permission_for_tenant("register-identity-application", OTHER_TENANT);
     let error = admit_registering_application(
         &mut harness.service,
         &session.session_id,
-        &permission,
+        &other_tenant_permission,
         OTHER_TENANT,
         &second,
     )
     .unwrap_err();
-    assert!(second.get(), "the pipeline admitted the second command too");
     assert!(
-        matches!(
-            error,
-            ServiceError::Identity(IdentityError::ApplicationTenantImmutable { .. })
-        ),
+        !second.get(),
+        "the move must be refused before the effect, not by the register"
+    );
+    assert!(
+        matches!(error, ServiceError::AuthorizationDenied { .. }),
         "{error:?}"
+    );
+
+    // The original binding is untouched.
+    assert_eq!(
+        harness.service.identity().events().len(),
+        1,
+        "the refused move must have written no further event"
     );
 }
 
@@ -484,7 +569,7 @@ fn an_enrolled_role_that_is_not_competent_for_the_action_never_reaches_the_effec
     let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x21);
     harness.enrol_controller(&administrator.session_id);
     let controller = harness.login(CONTROLLER_SUBJECT, "ceremony.0002", 0x22);
-    let permission = harness.permission_for("register-application");
+    let permission = harness.permission_for("register-identity-application");
 
     // The controller holds its own permit rule, so authorization is not what refuses here.
     let ran = Cell::new(false);
@@ -502,7 +587,7 @@ fn an_enrolled_role_that_is_not_competent_for_the_action_never_reaches_the_effec
         matches!(
             error,
             ServiceError::RoleNotCompetent {
-                action: "register-application",
+                action: "register-identity-application",
                 presented: "subject-controller",
             }
         ),
@@ -546,7 +631,7 @@ fn a_verified_session_whose_binding_is_not_enrolled_confers_nothing() {
             .is_none()
     );
 
-    let permission = harness.permission_for("register-application");
+    let permission = harness.permission_for("register-identity-application");
     let ran = Cell::new(false);
     let error = admit_registering_application(
         &mut harness.service,
@@ -581,7 +666,7 @@ fn a_verified_session_whose_binding_is_not_enrolled_confers_nothing() {
 fn a_session_that_does_not_verify_is_refused_before_the_directory_is_consulted() {
     let mut harness = Harness::start();
     let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x41);
-    let permission = harness.permission_for("register-application");
+    let permission = harness.permission_for("register-identity-application");
 
     // A session identifier that was never issued.
     let unknown = SessionId::from_csprng_bytes([0x99; 32]);
@@ -605,6 +690,7 @@ fn a_session_that_does_not_verify_is_refused_before_the_directory_is_consulted()
     harness
         .service
         .session_administration(&harness.maintenance)
+        .unwrap()
         .revoke_session(
             &administrator.verifier,
             RevocationCause::Logout,
@@ -740,7 +826,8 @@ fn enrolment_through_the_pipeline_refuses_a_session_that_is_not_an_administrator
             binding_handle(NEWCOMER_SUBJECT),
             principal(NEWCOMER_ACTOR, IdentityActorRole::TenantAdministrator),
         )
-        .unwrap();
+        .unwrap()
+        .into_outcome();
     assert_eq!(
         harness
             .service
@@ -792,7 +879,7 @@ fn a_sealed_service_restores_its_directory_and_still_refuses_an_unenrolled_bindi
     // The restored service still runs the whole pipeline for the administrator...
     let permission = RequestedPermission {
         context_epoch: restored.decisions().registry().context_epoch(),
-        ..harness.permission_for("register-application")
+        ..harness.permission_for("register-identity-application")
     };
     let ran = Cell::new(false);
     admit_registering_application(&mut restored, &administrator, &permission, TENANT, &ran)
@@ -854,7 +941,7 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
 fn an_explicit_prohibition_denies_the_admitted_command_and_the_effect_never_runs() {
     let mut harness = Harness::start();
     let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x91);
-    let permission = harness.permission_for("register-application");
+    let permission = harness.permission_for("register-identity-application");
 
     // Proved permitted first, so the only difference below is the prohibition rule.
     let before = Cell::new(false);
@@ -871,6 +958,7 @@ fn an_explicit_prohibition_denies_the_admitted_command_and_the_effect_never_runs
     harness
         .service
         .policy_administration(&harness.maintenance)
+        .unwrap()
         .activate_policy(policy_set(
             2,
             vec![
@@ -878,12 +966,12 @@ fn an_explicit_prohibition_denies_the_admitted_command_and_the_effect_never_runs
                 permit_rule_for(
                     "rule-administrator-register",
                     ADMINISTRATOR_ACTOR,
-                    "register-application",
+                    "register-identity-application",
                 ),
                 prohibit_rule_for(
                     "rule-administrator-sealed",
                     ADMINISTRATOR_ACTOR,
-                    "register-application",
+                    "register-identity-application",
                 ),
             ],
         ))
@@ -903,7 +991,7 @@ fn an_explicit_prohibition_denies_the_admitted_command_and_the_effect_never_runs
         matches!(
             error,
             ServiceError::AuthorizationDenied {
-                action: "register-application",
+                action: "register-identity-application",
                 ref reason,
             } if reason.contains("ExplicitProhibition")
         ),
@@ -920,11 +1008,12 @@ fn an_explicit_prohibition_denies_the_admitted_command_and_the_effect_never_runs
 fn retiring_the_active_policy_denies_every_admitted_command() {
     let mut harness = Harness::start();
     let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x92);
-    let permission = harness.permission_for("register-application");
+    let permission = harness.permission_for("register-identity-application");
 
     harness
         .service
         .policy_administration(&harness.maintenance)
+        .unwrap()
         .retire_policy(&authz_application(), PolicyVersion(1))
         .unwrap();
 
@@ -984,8 +1073,8 @@ mod tenancy {
     };
     use std::collections::{BTreeMap, BTreeSet};
 
-    const REGISTRY_TENANT: &str = "tenant-registry-one";
-    const REGISTRY_APP: &str = "app-registry-one";
+    pub(super) const REGISTRY_TENANT: &str = "tenant-registry-one";
+    pub(super) const REGISTRY_APP: &str = "app-registry-one";
     const REGISTRY_CREDENTIAL: &str = "cred-registry-one";
 
     fn display() -> DisplayMetadata {
@@ -1009,8 +1098,12 @@ mod tenancy {
     }
 
     pub(super) fn tenant_record() -> TenantRecord {
+        tenant_record_for(REGISTRY_TENANT)
+    }
+
+    pub(super) fn tenant_record_for(tenant: &str) -> TenantRecord {
         TenantRecord::new(TenantRecordWire {
-            tenant: TenancyTenantId::new(REGISTRY_TENANT).unwrap(),
+            tenant: TenancyTenantId::new(tenant).unwrap(),
             kind: TenantKind::Ordinary,
             display: display(),
             accountable_operator: OperatorReference::new("operator-north").unwrap(),
@@ -1059,22 +1152,29 @@ mod tenancy {
     fn an_administrator_session_registers_a_tenant_and_an_application_through_the_pipeline() {
         let mut harness = Harness::start();
         let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
-        let permission = harness.permission_for("register-tenant");
+        let permission =
+            harness.permission_for_target("register-tenant", REGISTRY_TENANT, REGISTRY_APP);
 
         harness
             .service
             .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
-            .unwrap();
+            .unwrap()
+            .into_outcome();
 
         let registered = harness
             .service
             .register_application(
                 &administrator.session_id,
                 NOW,
-                &harness.permission_for("register-application"),
+                &harness.permission_for_target(
+                    "register-application",
+                    REGISTRY_TENANT,
+                    REGISTRY_APP,
+                ),
                 registration(RegistryRole::TenantApplicationAdministrator),
             )
-            .unwrap();
+            .unwrap()
+            .into_outcome();
 
         assert_eq!(registered.as_str(), REGISTRY_APP);
         assert_eq!(
@@ -1099,11 +1199,13 @@ mod tenancy {
         let mut harness = Harness::start();
         let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
         harness.enrol_controller(&administrator.session_id);
-        let permission = harness.permission_for("register-tenant");
+        let permission =
+            harness.permission_for_target("register-tenant", REGISTRY_TENANT, REGISTRY_APP);
         harness
             .service
             .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
-            .unwrap();
+            .unwrap()
+            .into_outcome();
 
         let controller = harness.login(CONTROLLER_SUBJECT, "ceremony-controller", 12);
         let error = harness
@@ -1111,7 +1213,11 @@ mod tenancy {
             .register_application(
                 &controller.session_id,
                 NOW,
-                &harness.permission_for("register-application"),
+                &harness.permission_for_target(
+                    "register-application",
+                    REGISTRY_TENANT,
+                    REGISTRY_APP,
+                ),
                 registration(RegistryRole::TenantApplicationAdministrator),
             )
             .unwrap_err();
@@ -1160,12 +1266,15 @@ mod tenancy {
                     IdentityActorRole::ConstitutionalPolicyAuthority,
                 ),
             )
-            .unwrap();
-        let permission = harness.permission_for("register-tenant");
+            .unwrap()
+            .into_outcome();
+        let permission =
+            harness.permission_for_target("register-tenant", REGISTRY_TENANT, REGISTRY_APP);
         harness
             .service
             .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
-            .unwrap();
+            .unwrap()
+            .into_outcome();
 
         let policy_authority = harness.login(NEWCOMER_SUBJECT, "ceremony-policy", 13);
         let error = harness
@@ -1173,7 +1282,11 @@ mod tenancy {
             .register_application(
                 &policy_authority.session_id,
                 NOW,
-                &harness.permission_for("register-application"),
+                &harness.permission_for_target(
+                    "register-application",
+                    REGISTRY_TENANT,
+                    REGISTRY_APP,
+                ),
                 registration(RegistryRole::TenantApplicationAdministrator),
             )
             .unwrap_err();
@@ -1200,7 +1313,8 @@ mod tenancy {
     #[test]
     fn a_session_that_does_not_verify_never_reaches_the_registry() {
         let mut harness = Harness::start();
-        let permission = harness.permission_for("register-tenant");
+        let permission =
+            harness.permission_for_target("register-tenant", REGISTRY_TENANT, REGISTRY_APP);
         let error = harness
             .service
             .register_tenant(
@@ -1221,11 +1335,13 @@ mod tenancy {
     fn a_registry_refusal_is_carried_through_the_service_unchanged() {
         let mut harness = Harness::start();
         let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
-        let permission = harness.permission_for("register-tenant");
+        let permission =
+            harness.permission_for_target("register-tenant", REGISTRY_TENANT, REGISTRY_APP);
         harness
             .service
             .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
-            .unwrap();
+            .unwrap()
+            .into_outcome();
 
         let error = harness
             .service
@@ -1246,20 +1362,27 @@ mod tenancy {
     fn an_application_resolves_with_its_own_credential_and_reports_its_owning_tenant() {
         let mut harness = Harness::start();
         let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
-        let permission = harness.permission_for("register-tenant");
+        let permission =
+            harness.permission_for_target("register-tenant", REGISTRY_TENANT, REGISTRY_APP);
         harness
             .service
             .register_tenant(&administrator.session_id, NOW, &permission, tenant_record())
-            .unwrap();
+            .unwrap()
+            .into_outcome();
         harness
             .service
             .register_application(
                 &administrator.session_id,
                 NOW,
-                &harness.permission_for("register-application"),
+                &harness.permission_for_target(
+                    "register-application",
+                    REGISTRY_TENANT,
+                    REGISTRY_APP,
+                ),
                 registration(RegistryRole::TenantApplicationAdministrator),
             )
-            .unwrap();
+            .unwrap()
+            .into_outcome();
 
         for (to, at) in [
             (ApplicationLifecycleState::InReview, 3_000),
@@ -1279,7 +1402,11 @@ mod tenancy {
                 .transition_application(
                     &administrator.session_id,
                     NOW,
-                    &harness.permission_for("transition-application"),
+                    &harness.permission_for_target(
+                        "transition-application",
+                        REGISTRY_TENANT,
+                        REGISTRY_APP,
+                    ),
                     ratahq_tenancy::registry::TransitionApplication {
                         application: TenantAppId::new(REGISTRY_APP).unwrap(),
                         to,
@@ -1291,7 +1418,8 @@ mod tenancy {
                         reactivation_rotation_window: None,
                     },
                 )
-                .unwrap();
+                .unwrap()
+                .into_outcome();
         }
 
         let outcome = harness
@@ -1342,11 +1470,11 @@ fn a_permit_for_one_action_cannot_be_spent_on_another() {
         matches!(
             error,
             ServiceError::ActionMismatch {
-                action: "register-application",
+                action: "register-identity-application",
                 ref presented
             } if presented == ACTION
         ),
-        "a permit for {ACTION} must not authorize register-application: {error:?}"
+        "a permit for {ACTION} must not authorize register-identity-application: {error:?}"
     );
     assert!(
         harness.service.identity().events().is_empty(),
@@ -1408,7 +1536,8 @@ fn components_from_two_different_seals_cannot_be_spliced_into_one_restore() {
             &permission,
             &binding_handle(CONTROLLER_SUBJECT),
         )
-        .unwrap();
+        .unwrap()
+        .into_outcome();
     let second = harness.service.seal().unwrap();
 
     // The composite: the older directory, everything else from the newer seal.
@@ -1430,4 +1559,44 @@ fn components_from_two_different_seals_cannot_be_spliced_into_one_restore() {
     // Each component of the composite is individually authentic — that is the point.
     assert!(RataHqService::restore_sealed(config(DIRECTORY_SECRET), &first).is_ok());
     assert!(RataHqService::restore_sealed(config(DIRECTORY_SECRET), &second).is_ok());
+}
+
+/// A permit scoped to one tenant and application must not authorize a command against another.
+///
+/// The action string matched, which is what made this reachable before: `require_action` alone
+/// cannot tell two targets apart when they share an action name.
+#[test]
+fn a_permit_for_one_target_cannot_be_spent_on_another() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+
+    // Correctly scoped for the registry's own application, then spent on a tenant record that
+    // names a different tenant entirely.
+    let permission = harness.permission_for_target(
+        "register-tenant",
+        tenancy::REGISTRY_TENANT,
+        tenancy::REGISTRY_APP,
+    );
+
+    let error = harness
+        .service
+        .register_tenant(
+            &administrator.session_id,
+            NOW,
+            &permission,
+            tenancy::tenant_record_for(TENANT),
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ServiceError::TargetMismatch {
+                action: "register-tenant",
+                ..
+            }
+        ),
+        "a permit for one tenant must not register another: {error:?}"
+    );
+    assert_eq!(harness.service.registry().tenant_count(), 0);
 }

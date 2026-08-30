@@ -130,9 +130,16 @@ pub enum StoreEvent {
 /// The largest sealed snapshot this store will hold.
 ///
 /// The bytes are opaque, so the store cannot judge their content — but it can refuse to be a
-/// place where something unbounded is put. 64 MiB is far above any registry the declared bounds
-/// permit and far below anything that threatens the process.
-pub const MAX_REGISTRY_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// place where something unbounded is put.
+///
+/// The number is derived, not chosen. `ratahq-tenancy` permits 50,000 applications, each
+/// declaring up to 256 capability identifiers of up to 128 bytes, plus endpoints, contacts,
+/// display text, quotas, lifecycle history and credential epochs — and the snapshot is JSON,
+/// which roughly doubles binary sizes. An earlier value of 64 MiB was below what those limits
+/// allow: a registry that every tenancy bound accepted could become unstorable, and the service
+/// would poison itself holding state it could not persist. 4 GiB is above the producer's
+/// worst case and still refuses something genuinely unbounded.
+pub const MAX_REGISTRY_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
 /// The largest signature string this store will hold. A detached ed25519 signature is 128 hex
 /// characters; anything materially larger is not a signature.
