@@ -42,6 +42,11 @@ impl DirectorySnapshotSigner {
     pub(crate) fn sign_snapshot(&self, snapshot: &[u8]) -> String {
         encode_hex(&self.key.sign(&signing_message(snapshot)).to_bytes())
     }
+
+    /// Sign a pre-built message, for the whole-state binding.
+    pub(crate) fn sign_message(&self, message: &[u8]) -> String {
+        encode_hex(&self.key.sign(message).to_bytes())
+    }
 }
 
 impl std::fmt::Debug for DirectorySnapshotSigner {
@@ -73,6 +78,25 @@ impl DirectorySnapshotVerifyingKey {
         Ok(Self { key })
     }
 
+    /// Verify a pre-built message, for the whole-state binding.
+    pub(crate) fn verify_message(
+        &self,
+        message: &[u8],
+        signature_hex: &str,
+    ) -> Result<(), ServiceError> {
+        let signature_bytes = decode_hex::<SIGNATURE_BYTES>(signature_hex).ok_or_else(|| {
+            ServiceError::DirectorySignatureInvalid {
+                detail: "state binding signature is not 128 lowercase hex characters".to_owned(),
+            }
+        })?;
+        let signature = Signature::from_bytes(&signature_bytes);
+        self.key.verify_strict(message, &signature).map_err(|_| {
+            ServiceError::DirectorySignatureInvalid {
+                detail: "the sealed components were not sealed together".to_owned(),
+            }
+        })
+    }
+
     pub(crate) fn verify_snapshot(
         &self,
         snapshot: &[u8],
@@ -92,12 +116,33 @@ impl DirectorySnapshotVerifyingKey {
     }
 }
 
+/// Domain separator for the signature that binds a whole sealed service state together.
+pub const SERVICE_STATE_SIGNING_DOMAIN: &str = "ratahq:service:sealed-state-binding:v1";
+
 /// A directory snapshot plus its detached signature.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealedDirectorySnapshot {
     pub snapshot: Vec<u8>,
     pub signature_hex: String,
+}
+
+/// The message that binds every component of a sealed service state to the others.
+///
+/// Each component already carries its own signature, which proves that component was sealed by
+/// this operator. It does not prove the five were sealed *together*. Without this binding, a
+/// directory from an older snapshot can be spliced onto a newer session authority: every
+/// signature verifies individually, and a principal withdrawn in the newer state is restored
+/// with authority it no longer has.
+pub(crate) fn state_binding_message(components: [&[u8]; 5]) -> Vec<u8> {
+    let digests: Vec<String> = components
+        .iter()
+        .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)))
+        .collect();
+    canonical_message(
+        SERVICE_STATE_SIGNING_DOMAIN,
+        digests.iter().map(String::as_str),
+    )
 }
 
 fn signing_message(snapshot: &[u8]) -> Vec<u8> {
@@ -207,12 +252,23 @@ mod tests {
         }
     }
 
+    /// Every signing domain in the workspace, compared pairwise.
+    ///
+    /// This used to compare the directory domain against identity alone while claiming to cover
+    /// them all. A domain that collided with authn or authz would have passed.
     #[test]
-    fn the_signing_domain_differs_from_every_wave_one_domain() {
-        assert_ne!(
+    fn every_signing_domain_in_the_workspace_is_distinct() {
+        let domains = [
             DIRECTORY_SNAPSHOT_SIGNING_DOMAIN,
-            ratahq_identity::snapshot::REGISTER_SNAPSHOT_SIGNING_DOMAIN
-        );
+            SERVICE_STATE_SIGNING_DOMAIN,
+            ratahq_identity::snapshot::REGISTER_SNAPSHOT_SIGNING_DOMAIN,
+            ratahq_tenancy::snapshot::REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
+        ];
+        for (index, domain) in domains.iter().enumerate() {
+            for other in domains.iter().skip(index + 1) {
+                assert_ne!(domain, other, "two signing domains collide");
+            }
+        }
     }
 
     #[test]

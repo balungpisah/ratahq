@@ -474,6 +474,15 @@ impl ApplicationRecord {
         self.wire.effective_policy_version
     }
 
+    /// Move the record's mirror of the lifecycle state.
+    ///
+    /// Crate-private, and called only by the registry when it records a transition. The history
+    /// is authoritative; this keeps the record from contradicting it. Two representations that
+    /// can disagree are two chances to read the wrong one.
+    pub(crate) fn set_lifecycle_state(&mut self, state: ApplicationLifecycleState) {
+        self.wire.lifecycle_state = state;
+    }
+
     pub fn lifecycle_state(&self) -> ApplicationLifecycleState {
         self.wire.lifecycle_state
     }

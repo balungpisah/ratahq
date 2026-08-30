@@ -127,6 +127,17 @@ pub enum StoreEvent {
     },
 }
 
+/// The largest sealed snapshot this store will hold.
+///
+/// The bytes are opaque, so the store cannot judge their content — but it can refuse to be a
+/// place where something unbounded is put. 64 MiB is far above any registry the declared bounds
+/// permit and far below anything that threatens the process.
+pub const MAX_REGISTRY_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The largest signature string this store will hold. A detached ed25519 signature is 128 hex
+/// characters; anything materially larger is not a signature.
+pub const MAX_SIGNATURE_BYTES: usize = 512;
+
 /// One operator's sealed tenant-registry snapshot: the signed bytes and the detached
 /// signature that authenticates them, which are only ever stored and returned together.
 ///
@@ -257,6 +268,24 @@ pub fn check_sealed_registry_snapshot(snapshot: &SealedRegistrySnapshot) -> Resu
     if snapshot.signature_hex.is_empty() {
         return Err(StoreError::RecordRefused {
             reason: "sealed registry snapshot has no signature".to_owned(),
+        });
+    }
+    if snapshot.snapshot_bytes.len() > MAX_REGISTRY_SNAPSHOT_BYTES {
+        return Err(StoreError::RecordRefused {
+            reason: format!(
+                "sealed registry snapshot is {} bytes, above the {MAX_REGISTRY_SNAPSHOT_BYTES} \
+                 byte limit",
+                snapshot.snapshot_bytes.len()
+            ),
+        });
+    }
+    if snapshot.signature_hex.len() > MAX_SIGNATURE_BYTES {
+        return Err(StoreError::RecordRefused {
+            reason: format!(
+                "sealed registry snapshot signature is {} bytes, above the {MAX_SIGNATURE_BYTES} \
+                 byte limit",
+                snapshot.signature_hex.len()
+            ),
         });
     }
     Ok(())

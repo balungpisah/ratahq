@@ -38,6 +38,14 @@
 //!   writer) and the store is observed between attempts. Only a confirmed-absent change, or an
 //!   unobservable store, poisons.
 //!
+//! - **A refused command is rolled back, but only the registry.** The registry is checkpointed
+//!   before the command and reinstalled if it refuses, so durable state and memory still agree
+//!   and no later commit can persist an effect from a command that failed. The other
+//!   subsystems — sessions, identity, the decision point — are NOT rolled back: none of them
+//!   is durable, so a mutation a failed command made to one of them survives in memory until
+//!   the process restarts, which discards it. A caller that needs those to be transactional
+//!   does not have that here.
+//!
 //! - **Poisoning does not roll back.** [`PersistedService::commit`] takes an arbitrary closure
 //!   over the whole service, so a command may also have touched the identity register, the
 //!   session authority or the decision point — none of which are durable. Reinstalling the
@@ -62,9 +70,11 @@
 //! - **The single writer is an assumption, not an invariant.** `&mut self` serializes commits
 //!   within one [`PersistedService`] value, and that is the whole of the guarantee. It is a
 //!   property of Rust exclusivity on one in-process value, not something the database upholds.
-//!   The registry write is blind replace-whole with no revision check, so a second writer
+//!   The registry write is fenced by a revision compare-and-set, so a second writer
 //!   against the same operator row — a second process, a replica, an overlapping restart, or an
-//!   operations tool that also writes — silently wins and discards the other's state. The stack
+//!   operations tool that also writes — is refused with a conflict rather than discarding the
+//!   other's state. The fence detects the collision; it does not decide which writer should
+//!   have existed, and a direct SQL writer that does not advance the revision defeats it. The stack
 //!   around this is emphatically concurrent (pooled connections, async I/O, SERIALIZABLE retries
 //!   on the journal); what is missing is a fence on this row specifically.
 //! - **Sealing is whole-registry on every change.** Cost grows with the registry. Nothing here
@@ -84,7 +94,7 @@ pub const MAX_WRITE_ATTEMPTS: usize = 3;
 
 use crate::{
     error::ServiceError,
-    service::{RataHqService, ServiceConfig},
+    service::{MaintenanceToken, RataHqService, ServiceConfig},
 };
 
 /// A service whose registry is written through to a durable store.
@@ -95,6 +105,9 @@ pub struct PersistedService<S: Store> {
     /// The revision this service last saw. `None` until it has read or written one, which is
     /// also what fences its first write against a row appearing underneath it.
     revision: Option<SnapshotRevision>,
+    /// Held so a caller that legitimately bootstraps through this wrapper can reach the
+    /// administration accessors. It is never handed out.
+    maintenance: MaintenanceToken,
     poisoned: bool,
 }
 
@@ -118,7 +131,7 @@ impl<S: Store> PersistedService<S> {
     /// reuse, which is the one outcome the registry contract calls release-blocking.
     pub async fn start(config: ServiceConfig, store: S) -> Result<Self, ServiceError> {
         let operator = config.operator.clone();
-        let mut service = RataHqService::start(config)?;
+        let (mut service, maintenance) = RataHqService::start(config)?;
 
         let stored = store
             .get_registry_snapshot(&operator)
@@ -141,6 +154,7 @@ impl<S: Store> PersistedService<S> {
             store,
             operator,
             revision,
+            maintenance,
             poisoned: false,
         })
     }
@@ -161,6 +175,29 @@ impl<S: Store> PersistedService<S> {
         self.revision
     }
 
+    /// Run one command that bypasses the authorization pipeline, then make it durable.
+    ///
+    /// Named separately from [`Self::commit`] on purpose. The closure receives the
+    /// [`MaintenanceToken`], so it can reach `registry_administration` and the other
+    /// administration accessors — which means no session is verified, no principal is looked
+    /// up, no policy decision is taken and no permit is admitted.
+    ///
+    /// It exists because bootstrap has to start somewhere: the first tenant and the genesis
+    /// principal precede any session that could authorize them. Every other caller should use
+    /// [`Self::commit`] and the typed commands. A grep for this method is a complete list of
+    /// the places the pipeline was skipped, which is the property that makes the bypass
+    /// acceptable at all.
+    ///
+    /// Rollback and durability behave exactly as in [`Self::commit`].
+    pub async fn bootstrap<Outcome>(
+        &mut self,
+        command: impl FnOnce(&mut RataHqService, &MaintenanceToken) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        let maintenance = MaintenanceToken::reborrow(&self.maintenance);
+        self.run(move |service| command(service, &maintenance))
+            .await
+    }
+
     /// Run one command, then make its effect durable.
     ///
     /// A command that refuses changes nothing, so nothing is written and the service is not
@@ -169,11 +206,29 @@ impl<S: Store> PersistedService<S> {
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
+        self.run(command).await
+    }
+
+    async fn run<Outcome>(
+        &mut self,
+        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
         if self.poisoned {
             return Err(ServiceError::Poisoned);
         }
 
-        let outcome = command(&mut self.service)?;
+        // A command may mutate several things and then fail. Without a checkpoint the earlier
+        // mutations stay in memory, and the NEXT successful command seals and persists them —
+        // effects from a command that reported refusal become durable. So the registry is
+        // copied first and reinstalled if the command refuses.
+        let checkpoint = self.service.registry_checkpoint();
+        let outcome = match command(&mut self.service) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.service.rollback_registry(checkpoint);
+                return Err(error);
+            }
+        };
 
         let sealed = match self.service.seal_registry() {
             Ok(sealed) => sealed,

@@ -6,7 +6,7 @@
 //!
 //! # The pipeline
 //!
-//! Every privileged command runs through [`RataHqService::admit`], in this fixed order:
+//! Every privileged command runs through `admit`, in this fixed order:
 //!
 //! 1. the presented session is verified by the session authority;
 //! 2. the verified subject binding is looked up in the service's own
@@ -94,6 +94,37 @@ pub struct RequestedPermission {
     pub expected_policy_version: Option<PolicyVersion>,
 }
 
+/// Proof that the holder is the party that started this service.
+///
+/// The three `*_administration` accessors bypass the authorization pipeline entirely. That is
+/// unavoidable today — who may activate a policy, withdraw a provider route, or bootstrap a
+/// registry is a governance question the authorization contract does not answer — but an
+/// *ambient* bypass, reachable from any `&mut RataHqService`, is not. Requiring this token
+/// means the bypass is reachable only from the code that started the service, and every use of
+/// it is greppable.
+///
+/// It stops nothing that a caller holding `&mut RataHqService` could not do by other means in
+/// the same address space. What it removes is the accident: a caller reaching for
+/// `registry_administration()` because it was there.
+///
+/// Not `Clone`, not `Deserialize`, no public constructor. Returned exactly once, by
+/// [`RataHqService::start`].
+pub struct MaintenanceToken(());
+
+impl MaintenanceToken {
+    /// A second handle to the same authority, for a wrapper that holds the token and needs to
+    /// lend it to one closure. Crate-private: it is not a way to multiply the token outside.
+    pub(crate) fn reborrow(_: &Self) -> Self {
+        Self(())
+    }
+}
+
+impl std::fmt::Debug for MaintenanceToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("MaintenanceToken").finish()
+    }
+}
+
 /// The owning service.
 pub struct RataHqService {
     identity: IdentityRegister,
@@ -127,7 +158,7 @@ impl RataHqService {
     /// IdentityRegister`, and the service exposes its register only through
     /// [`Self::identity`], which is immutable. The protection is the absence of a mutable
     /// path, not the scarcity of the token.
-    pub fn start(config: ServiceConfig) -> Result<Self, ServiceError> {
+    pub fn start(config: ServiceConfig) -> Result<(Self, MaintenanceToken), ServiceError> {
         let custody = ServiceCustody::establish(config.custody)?;
         let (identity, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
         let sessions = SessionAuthority::new(
@@ -137,15 +168,18 @@ impl RataHqService {
             config.provider_routes,
         )?;
 
-        Ok(Self {
-            identity,
-            bootstrap,
-            sessions,
-            pdp: PolicyDecisionPoint::new(),
-            directory: PrincipalDirectory::new(),
-            registry: ApplicationRegistry::new(),
-            custody,
-        })
+        Ok((
+            Self {
+                identity,
+                bootstrap,
+                sessions,
+                pdp: PolicyDecisionPoint::new(),
+                directory: PrincipalDirectory::new(),
+                registry: ApplicationRegistry::new(),
+                custody,
+            },
+            MaintenanceToken(()),
+        ))
     }
 
     /// The public verification halves of the service's keys, for an operator to record.
@@ -175,7 +209,7 @@ impl RataHqService {
     /// through its own pipeline without deciding that question first. Until it does, an
     /// in-process caller with `&mut RataHqService` can administer policy. See the crate
     /// documentation.
-    pub fn policy_administration(&mut self) -> &mut PolicyDecisionPoint {
+    pub fn policy_administration(&mut self, _: &MaintenanceToken) -> &mut PolicyDecisionPoint {
         &mut self.pdp
     }
 
@@ -183,7 +217,7 @@ impl RataHqService {
     ///
     /// The same named residual floor as [`Self::policy_administration`], and for the same reason:
     /// an in-process caller holding `&mut RataHqService` can administer the registry directly and
-    /// bypass [`Self::admit_registry`]. The pipeline is what closes `ratahq-tenancy`'s
+    /// bypass `admit_registry`. The pipeline is what closes `ratahq-tenancy`'s
     /// caller-supplied-role floor, so a caller that comes through here reopens it.
     ///
     /// It exists because the durable boundary needs a way to drive the registry without standing
@@ -191,14 +225,14 @@ impl RataHqService {
     /// seam. Prefer the typed commands — [`Self::register_tenant`],
     /// [`Self::register_application`], [`Self::transition_application`] — for anything a session
     /// should authorize.
-    pub fn registry_administration(&mut self) -> &mut ApplicationRegistry {
+    pub fn registry_administration(&mut self, _: &MaintenanceToken) -> &mut ApplicationRegistry {
         &mut self.registry
     }
 
     /// Mutable access to the session authority, for route and revocation administration.
     ///
     /// Same residual floor as [`Self::policy_administration`].
-    pub fn session_administration(&mut self) -> &mut SessionAuthority {
+    pub fn session_administration(&mut self, _: &MaintenanceToken) -> &mut SessionAuthority {
         &mut self.sessions
     }
 
@@ -260,7 +294,7 @@ impl RataHqService {
     /// the command wrapper — never by the caller. `effect` receives the minted capability, a
     /// mutable register, and the admitted permit, and cannot run before all six preceding steps
     /// have passed.
-    pub fn admit<Outcome>(
+    pub(crate) fn admit<Outcome>(
         &mut self,
         presented: &SessionId,
         now: UnixSeconds,
@@ -274,6 +308,8 @@ impl RataHqService {
         ) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
         let (_, principal) = self.authenticate(presented, now)?;
+
+        require_action(permission, action)?;
 
         if !competent.contains(&principal.role) {
             return Err(ServiceError::RoleNotCompetent {
@@ -319,6 +355,31 @@ impl RataHqService {
         let capability = bootstrap.grant(principal.role, principal.identity_actor.clone());
 
         effect(identity, &capability, &admitted)
+    }
+
+    /// Register an application in the identity register, through the pipeline.
+    ///
+    /// A typed command rather than a closure: the caller names the application and tenant, and
+    /// the service supplies the capability. There is no seam where a caller could substitute a
+    /// different effect for the one that was authorized.
+    pub fn register_identity_application(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        permission: &RequestedPermission,
+        application: ratahq_identity::domain::ApplicationId,
+        tenant: ratahq_identity::domain::TenantId,
+    ) -> Result<(), ServiceError> {
+        self.admit(
+            presented,
+            now,
+            "register-application",
+            &[IdentityActorRole::TenantAdministrator],
+            permission,
+            move |identity, capability, _| {
+                Ok(identity.register_application(capability, application, tenant)?)
+            },
+        )
     }
 
     /// Enrol a principal, through the pipeline.
@@ -392,6 +453,22 @@ impl RataHqService {
         self.directory.enrol(binding, principal)
     }
 
+    /// A pre-command copy of the registry, for undoing a partially applied command.
+    ///
+    /// Crate-private: the only caller is [`crate::persistence::PersistedService::commit`].
+    pub(crate) fn registry_checkpoint(&self) -> ApplicationRegistry {
+        self.registry.clone()
+    }
+
+    /// Reinstall a checkpoint taken by [`Self::registry_checkpoint`].
+    ///
+    /// Takes no signature because the value never left this process — it is the registry this
+    /// service held moments ago, not bytes from anywhere. Restoring bytes still goes through
+    /// [`Self::install_restored_registry`], which verifies.
+    pub(crate) fn rollback_registry(&mut self, checkpoint: ApplicationRegistry) {
+        self.registry = checkpoint;
+    }
+
     /// Seal just the registry, for the durable write path.
     ///
     /// Separate from [`Self::seal`] because the store persists the registry alone: sealing the
@@ -439,15 +516,31 @@ impl RataHqService {
             })?;
         let signature_hex = custody.directory_snapshot().sign_snapshot(&directory_bytes);
 
+        let identity_sealed = identity.seal(custody.identity_snapshot())?;
+        let sessions_sealed = sessions.seal(custody.authn_snapshot())?;
+        let decisions_sealed = pdp.seal(custody.authz_snapshot())?;
+        let registry_sealed = registry.seal(custody.registry_snapshot())?;
+
+        let binding_signature_hex = custody.directory_snapshot().sign_message(
+            &crate::directory_snapshot::state_binding_message([
+                &identity_sealed.snapshot,
+                &sessions_sealed.snapshot,
+                &decisions_sealed.snapshot,
+                &directory_bytes,
+                &registry_sealed.snapshot,
+            ]),
+        );
+
         Ok(SealedServiceState {
-            identity: identity.seal(custody.identity_snapshot())?,
-            sessions: sessions.seal(custody.authn_snapshot())?,
-            decisions: pdp.seal(custody.authz_snapshot())?,
-            registry: registry.seal(custody.registry_snapshot())?,
+            identity: identity_sealed,
+            sessions: sessions_sealed,
+            decisions: decisions_sealed,
+            registry: registry_sealed,
             directory: SealedDirectorySnapshot {
                 snapshot: directory_bytes,
                 signature_hex,
             },
+            binding_signature_hex,
         })
     }
 
@@ -462,6 +555,19 @@ impl RataHqService {
         sealed: &SealedServiceState,
     ) -> Result<Self, ServiceError> {
         let custody = ServiceCustody::establish(config.custody)?;
+
+        // The binding first: it is the only check that can tell a spliced composite from a
+        // state that was actually sealed as one.
+        custody.directory_verifying()?.verify_message(
+            &crate::directory_snapshot::state_binding_message([
+                &sealed.identity.snapshot,
+                &sealed.sessions.snapshot,
+                &sealed.decisions.snapshot,
+                &sealed.directory.snapshot,
+                &sealed.registry.snapshot,
+            ]),
+            &sealed.binding_signature_hex,
+        )?;
 
         custody
             .directory_verifying()?
@@ -523,6 +629,31 @@ pub struct SealedServiceState {
     pub decisions: ratahq_authz::snapshot::SealedPdpSnapshot,
     pub directory: SealedDirectorySnapshot,
     pub registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot,
+    /// A signature over the digests of all five components together.
+    ///
+    /// Each component proves it was sealed by this operator. Only this proves they were sealed
+    /// at the same moment. Without it, components signed at different times can be spliced —
+    /// an older directory onto a newer session authority — and every individual signature still
+    /// verifies while the composite restores authority that was withdrawn.
+    pub binding_signature_hex: String,
+}
+
+/// Refuse unless the permission being admitted authorizes the action this command performs.
+///
+/// Without this, `action` is a label on an error message and nothing more: a decision taken for
+/// a harmless action would admit a permit that a privileged effect then used. The decision and
+/// the effect have to be about the same thing.
+fn require_action(
+    permission: &RequestedPermission,
+    action: &'static str,
+) -> Result<(), ServiceError> {
+    if permission.action.as_str() == action {
+        return Ok(());
+    }
+    Err(ServiceError::ActionMismatch {
+        action,
+        presented: permission.action.to_string(),
+    })
 }
 
 /// The registry role an enrolled identity role carries, if it carries one.
@@ -566,9 +697,13 @@ impl RataHqService {
     /// caller's request, `ratahq-tenancy`'s documented floor ("the actor's role is a
     /// caller-supplied enum") does not apply to a registry held here.
     ///
-    /// A caller cannot reach the registry any other way: [`Self::registry`] is immutable, and
-    /// every mutating registry command on this type routes through this method.
-    pub fn admit_registry<Outcome>(
+    /// This is the pipeline for registry commands, but it is not the *only* way to reach the
+    /// registry: [`Self::registry_administration`] hands out `&mut` access to a holder of a
+    /// [`MaintenanceToken`], and bootstrap needs that. What this method guarantees is narrower
+    /// and worth stating exactly — a caller *without* the token has no mutable path to the
+    /// registry, and every command that goes through here has its action authorized and its
+    /// role derived rather than supplied.
+    pub(crate) fn admit_registry<Outcome>(
         &mut self,
         presented: &SessionId,
         now: UnixSeconds,
@@ -581,6 +716,8 @@ impl RataHqService {
         ) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
         let (_, principal) = self.authenticate(presented, now)?;
+
+        require_action(permission, action)?;
 
         let registry_role =
             registry_role_for(principal.role).ok_or(ServiceError::RoleNotCompetent {
@@ -685,7 +822,7 @@ impl RataHqService {
 
     /// Resolve an application from the credential reference it presented.
     ///
-    /// Deliberately NOT behind [`Self::admit_registry`]. This is an application authenticating
+    /// Deliberately NOT behind `admit_registry`. This is an application authenticating
     /// itself with its own credential, not a human acting in a session, so there is no session to
     /// verify and no enrolled principal to look up. The credential is the authentication.
     pub fn resolve_application(

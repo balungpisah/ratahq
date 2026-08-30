@@ -61,6 +61,22 @@
 //! again — or worse, if it were treated as a serialization abort, it would invite exactly the
 //! blind overwrite the fence exists to prevent.
 //!
+//! # The fence protects cooperative writers only — known gap
+//!
+//! The compare-and-set is correct for everything that goes through this adapter. It is not a
+//! database-enforced invariant: `revision` is an ordinary mutable column with a check
+//! constraint, and there is no trigger or privilege boundary requiring a content write to
+//! advance it. Two consequences, both real:
+//!
+//! - An operations tool that updates the snapshot bytes directly without bumping the revision
+//!   leaves a service holding the old revision, whose next write is accepted and silently
+//!   overwrites the intervening state.
+//! - A delete-and-reinsert by another SQL writer resets the revision to its default, which is
+//!   ABA: a stale expectation can match a row that is not the row it was taken from.
+//!
+//! Closing this needs a trigger that forces monotonic advance, or a privilege boundary that
+//! stops anything but this adapter writing the table. Neither exists here.
+//!
 //! # Commit ambiguity — known gap
 //!
 //! If the connection is lost, cancelled, or errors **while awaiting `COMMIT`**, this
@@ -494,7 +510,18 @@ impl Store for PostgresStore {
                     }));
                 }
 
-                let next = SnapshotRevision(current.map_or(1, |revision| revision.0 + 1));
+                let next = SnapshotRevision(match current {
+                    Some(revision) => {
+                        revision
+                            .0
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::Backend {
+                                reason: "registry snapshot revision numbering is exhausted"
+                                    .to_owned(),
+                            })?
+                    }
+                    None => 1,
+                });
                 let next_column = revision_for_row(next)?;
 
                 // Whole replacement, not a merge: the previous sealed snapshot is removed

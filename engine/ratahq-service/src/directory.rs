@@ -11,9 +11,14 @@
 //! cannot name someone else's: the role the service acts on is looked up from the verified
 //! session's subject binding, never read from a request.
 //!
-//! Deserialization is deliberately crate-private. A public `Deserialize` would let any caller
-//! hand the service a directory in which the caller is a `TenantAdministrator`, which is
-//! exactly the forgery the wave-one capability sealing closed one level up.
+//! Deserialization goes through [`EnrolledPrincipalWire`] and a checked conversion, never a
+//! bare derive. Be exact about what that buys and what it does not: a caller CAN still
+//! construct a [`PrincipalDirectory`] by deserializing one, because the type is `Deserialize`
+//! so the service's own sealed restore can rehydrate it. What stops a hand-built directory
+//! becoming the service's is that
+//! the service's restore verifies a signature over the directory bytes — and now over all five
+//! sealed components together — before installing anything, and the field is private. The conversion is the house rule being
+//! honoured, not the whole defence.
 
 use std::collections::BTreeMap;
 
@@ -26,8 +31,59 @@ use crate::error::ServiceError;
 
 /// One enrolled principal: the roles and identifiers the service will act on for a subject
 /// binding, decided by the service and never by the caller.
+/// The wire form. Deserialization lands here, and only a checked conversion produces the real
+/// thing — the house rule is that a type conferring authority has one trusted construction path
+/// and a derived `Deserialize` is never it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct EnrolledPrincipalWire {
+    pub authz_actor: ActorId,
+    pub identity_actor: ActorRef,
+    pub role: IdentityActorRole,
+    pub certainty: IdentityCertainty,
+}
+
+impl TryFrom<EnrolledPrincipalWire> for EnrolledPrincipal {
+    type Error = ServiceError;
+
+    fn try_from(wire: EnrolledPrincipalWire) -> Result<Self, Self::Error> {
+        // The certainty a principal is enrolled with is asserted to the authorization engine,
+        // which is authoritative and denies on disagreement. Anything below canonical would be
+        // asserting a confidence the service does not have.
+        if wire.certainty != IdentityCertainty::Canonical {
+            return Err(ServiceError::EnrolmentRefused {
+                detail: format!(
+                    "an enrolled principal is asserted at canonical certainty, not {:?}",
+                    wire.certainty
+                ),
+            });
+        }
+        Ok(Self {
+            authz_actor: wire.authz_actor,
+            identity_actor: wire.identity_actor,
+            role: wire.role,
+            certainty: wire.certainty,
+        })
+    }
+}
+
+impl From<EnrolledPrincipal> for EnrolledPrincipalWire {
+    fn from(principal: EnrolledPrincipal) -> Self {
+        Self {
+            authz_actor: principal.authz_actor,
+            identity_actor: principal.identity_actor,
+            role: principal.role,
+            certainty: principal.certainty,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    try_from = "EnrolledPrincipalWire",
+    into = "EnrolledPrincipalWire"
+)]
 pub struct EnrolledPrincipal {
     /// The identifier the authorization engine decides about.
     pub authz_actor: ActorId,

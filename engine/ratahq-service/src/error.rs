@@ -31,6 +31,16 @@ pub enum ServiceError {
     #[error("no principal is enrolled for the presented subject binding")]
     PrincipalNotEnrolled,
 
+    /// The permission presented authorizes a different action than the command performs.
+    ///
+    /// Authorizing "view-status" and then registering a tenant is the substitution this
+    /// refuses: a decision is about one action, and the effect must be that action.
+    #[error("{action} requires a permission for that action, but {presented} was presented")]
+    ActionMismatch {
+        action: &'static str,
+        presented: String,
+    },
+
     /// The enrolled principal's role is not competent for the requested command.
     #[error("the enrolled role {presented} is not competent for {action}")]
     RoleNotCompetent {
