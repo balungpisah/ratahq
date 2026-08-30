@@ -178,6 +178,12 @@ pub struct ApplicationRegistry {
     tombstones: BTreeSet<ApplicationId>,
     /// Attempt coordinate to content digest, for idempotent replay.
     attempts: BTreeMap<AttemptId, String>,
+    /// The tenant each tombstoned application belonged to.
+    ///
+    /// Tombstoning deletes the record, which used to delete the only evidence of its owning
+    /// tenant — so the succession checks that read the record silently stopped applying at
+    /// exactly the lifecycle stage they most needed to.
+    tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
     /// Which application a system-created singleton tenant owns.
     singleton_owner: BTreeMap<TenantId, ApplicationId>,
 }
@@ -272,6 +278,16 @@ impl ApplicationRegistry {
         &mut self,
         request: RegisterApplication,
     ) -> Result<ApplicationId, TenancyError> {
+        self.register_application_inner(request, false)
+    }
+
+    /// `allow_predecessor` is true only for [`Self::register_successor`], which has already
+    /// validated the link. Ordinary registration must never carry one.
+    fn register_application_inner(
+        &mut self,
+        request: RegisterApplication,
+        allow_predecessor: bool,
+    ) -> Result<ApplicationId, TenancyError> {
         let RegisterApplication {
             record,
             attempt,
@@ -286,6 +302,16 @@ impl ApplicationRegistry {
 
         if self.tombstones.contains(&application) {
             return Err(TenancyError::IdentifierReserved { application });
+        }
+
+        // Only `register_successor` may set a predecessor. Accepting one here would let a
+        // caller claim provenance while skipping every succession check.
+        if !allow_predecessor && record.predecessor().is_some() {
+            return Err(TenancyError::RecordMalformed {
+                field: "predecessor",
+                reason: "a provenance link is set by register_successor, not by registration"
+                    .to_owned(),
+            });
         }
 
         // A new registration starts at `proposed` and nowhere else. Accepting a record that
@@ -529,7 +555,10 @@ impl ApplicationRegistry {
         if to == ApplicationLifecycleState::Tombstoned {
             // Capacity was proved above, before anything was mutated.
             // The record's configuration and secrets go; the identifier's reservation stays.
-            self.applications.remove(&application);
+            if let Some(record) = self.applications.remove(&application) {
+                self.tombstoned_tenant
+                    .insert(application.clone(), record.owning_tenant().clone());
+            }
             self.tombstones.insert(application.clone());
             // A singleton tenant's ownership entry must go with its application, or the
             // registry seals a snapshot recording an owner for an application it no longer
@@ -618,8 +647,17 @@ impl ApplicationRegistry {
         // A tenant change is the whole point of succession. A successor under the same tenant
         // is a re-registration wearing a provenance link, and would let an operator manufacture
         // a fresh identifier for an application that was never transferred.
-        if let Some(previous) = self.applications.get(&predecessor)
-            && previous.owning_tenant() == request.record.owning_tenant()
+        //
+        // The predecessor's tenant is read from the record while it exists and from the
+        // tombstone record afterwards, so this does not lapse once the predecessor is
+        // tombstoned.
+        let predecessor_tenant = self
+            .applications
+            .get(&predecessor)
+            .map(|record| record.owning_tenant().clone())
+            .or_else(|| self.tombstoned_tenant.get(&predecessor).cloned());
+        if let Some(previous) = predecessor_tenant
+            && &previous == request.record.owning_tenant()
         {
             return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
                 predecessor,
@@ -627,7 +665,7 @@ impl ApplicationRegistry {
             });
         }
 
-        self.register_application(request)
+        self.register_application_inner(request, true)
     }
 
     // -- resolution ----------------------------------------------------------------------
@@ -731,6 +769,7 @@ impl ApplicationRegistry {
             tombstones: self.tombstones.clone(),
             attempts: self.attempts.clone(),
             singleton_owner: self.singleton_owner.clone(),
+            tombstoned_tenant: self.tombstoned_tenant.clone(),
         };
         let bytes = encode_document(&document)?;
         let signature_hex = signer.sign_snapshot(&bytes);
@@ -772,6 +811,7 @@ impl ApplicationRegistry {
             tombstones,
             attempts,
             singleton_owner,
+            tombstoned_tenant,
         } = document;
 
         if tenants.len() > MAX_TENANTS
@@ -883,12 +923,45 @@ impl ApplicationRegistry {
             }
         }
 
-        for id in histories.keys() {
+        for (id, history) in &histories {
             if !applications.contains_key(id) && !tombstones.contains(id) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
                         "lifecycle history {id} belongs to no live or tombstoned application"
                     ),
+                });
+            }
+            // Checked for every history, not only live ones: a tombstoned entry whose history
+            // names a different application, or is not actually at tombstoned, is a state no
+            // sequence of operations produces.
+            if history.application() != id {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!("history entry {id} belongs to {}", history.application()),
+                });
+            }
+            if tombstones.contains(id)
+                && history.current_state() != ApplicationLifecycleState::Tombstoned
+            {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!(
+                        "application {id} is tombstoned but its history is at {}",
+                        history.current_state()
+                    ),
+                });
+            }
+        }
+
+        // Every tombstone must carry its history and its former tenant, or the succession
+        // checks that read them silently stop applying after a restore.
+        for id in &tombstones {
+            if !histories.contains_key(id) {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!("tombstoned application {id} has no lifecycle history"),
+                });
+            }
+            if !tombstoned_tenant.contains_key(id) {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!("tombstoned application {id} records no former tenant"),
                 });
             }
         }
@@ -943,6 +1016,16 @@ impl ApplicationRegistry {
             }
         }
 
+        // Every live application must have the credential the registry minted for it. An empty
+        // ledger beside a live record is not reachable through registration.
+        for id in applications.keys() {
+            if credentials.epochs(id).next().is_none() {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!("application {id} holds no credential epoch"),
+                });
+            }
+        }
+
         Ok(Self {
             tenants,
             applications,
@@ -951,6 +1034,7 @@ impl ApplicationRegistry {
             tombstones,
             attempts,
             singleton_owner,
+            tombstoned_tenant,
         })
     }
 
@@ -2355,6 +2439,138 @@ mod tests {
             restored.err()
         );
         assert!(restored.unwrap().is_reserved(&app("app-solo")));
+    }
+
+    /// Every state an application can legally reach, sealed and restored at each step.
+    ///
+    /// Finding 8 was a legal sequence producing a snapshot the registry's own restore rejected.
+    /// Restore now also enforces record/history lifecycle agreement, which is a second chance
+    /// for the same class of bug — so this walks the whole lifecycle rather than reasoning
+    /// about it.
+    #[test]
+    fn every_reachable_lifecycle_state_seals_into_a_restorable_snapshot() {
+        let signer = signer();
+        let mut registry = registry_with_one_application();
+
+        let steps: Vec<(ApplicationLifecycleState, RecordedApprovals, u64)> = vec![
+            (
+                ApplicationLifecycleState::InReview,
+                RecordedApprovals::none(),
+                3_000,
+            ),
+            (ApplicationLifecycleState::Active, two_approvals(), 3_001),
+            (
+                ApplicationLifecycleState::Restricted,
+                RecordedApprovals::none(),
+                3_002,
+            ),
+            (ApplicationLifecycleState::Active, two_approvals(), 3_003),
+            (
+                ApplicationLifecycleState::Suspended,
+                RecordedApprovals::none(),
+                3_004,
+            ),
+            (
+                ApplicationLifecycleState::Decommissioning,
+                RecordedApprovals::none(),
+                3_006,
+            ),
+            (
+                ApplicationLifecycleState::Tombstoned,
+                RecordedApprovals::none(),
+                3_007,
+            ),
+        ];
+
+        // The starting state must round trip too.
+        ApplicationRegistry::restore_sealed(&registry.seal(&signer).unwrap(), &verifying(&signer))
+            .unwrap();
+
+        for (to, approvals, at) in steps {
+            transition_to(&mut registry, "app-one", to, approvals, at).unwrap();
+            let sealed = registry.seal(&signer).unwrap();
+            let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer));
+            assert!(
+                restored.is_ok(),
+                "state {to} sealed into a snapshot restore rejects: {:?}",
+                restored.err()
+            );
+            let restored = restored.unwrap();
+            assert_eq!(
+                restored.lifecycle_state(&app("app-one")),
+                Some(to),
+                "state {to} did not survive the round trip"
+            );
+        }
+    }
+
+    /// The same-tenant check used to read the predecessor's live record, so tombstoning — the
+    /// exact stage the credential check was moved to survive — silently switched it off.
+    #[test]
+    fn a_same_tenant_succession_is_refused_even_after_the_predecessor_is_tombstoned() {
+        let mut registry = registry_with_one_application();
+        for (to, at) in [
+            (ApplicationLifecycleState::Decommissioning, 3_000),
+            (ApplicationLifecycleState::Tombstoned, 3_001),
+        ] {
+            transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
+        }
+        assert!(
+            registry.application(&app("app-one")).is_none(),
+            "record is gone"
+        );
+
+        let error = registry
+            .register_successor(
+                app("app-one"),
+                RegisterApplication {
+                    record: record_with(
+                        "app-successor",
+                        "tenant-one",
+                        Environment::Production,
+                        Some(app("app-one")),
+                    ),
+                    attempt: attempt("attempt-succ"),
+                    credential: cred("cred-successor"),
+                    credential_expires_at: None,
+                    now: UnixSeconds(5_000),
+                    actor_role: ADMIN,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TenancyError::SuccessorMustNotReusePredecessorMaterial { what, .. }
+                    if what.contains("owning tenant")
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// Succession has checks; ordinary registration must not be a way around them.
+    #[test]
+    fn ordinary_registration_refuses_a_record_carrying_a_provenance_link() {
+        let mut registry = registry_with_one_application();
+        let mut request = registration("app-two", "tenant-one", "cred-two", "attempt-2");
+        request.record = record_with(
+            "app-two",
+            "tenant-one",
+            Environment::Production,
+            Some(app("app-one")),
+        );
+
+        let error = registry.register_application(request).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TenancyError::RecordMalformed {
+                    field: "predecessor",
+                    ..
+                }
+            ),
+            "a caller must not claim provenance while skipping succession: {error:?}"
+        );
     }
 
     #[test]

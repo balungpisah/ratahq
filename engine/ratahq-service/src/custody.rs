@@ -186,6 +186,40 @@ impl ServiceCustody {
         })
     }
 
+    /// Refuse a maintenance token minted for a different authority.
+    pub(crate) fn check_authority(
+        &self,
+        token: &crate::service::MaintenanceToken,
+    ) -> Result<(), ServiceError> {
+        if token.authority() == self.authority_id() {
+            return Ok(());
+        }
+        Err(ServiceError::MaintenanceTokenForeign)
+    }
+
+    /// A digest over this custody's public keys, identifying the authority it represents.
+    ///
+    /// Two services started from the same secrets are the same authority and share this; two
+    /// started from different secrets do not. Derived from public halves only, so it discloses
+    /// nothing a caller could not already read.
+    pub(crate) fn authority_id(&self) -> String {
+        let published = self.published_verification_keys();
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for part in [
+            published.identity_snapshot_hex.as_str(),
+            published.authn_snapshot_hex.as_str(),
+            published.authz_snapshot_hex.as_str(),
+            published.directory_snapshot_hex.as_str(),
+            published.registry_snapshot_hex.as_str(),
+            published.session_hex.as_str(),
+        ] {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        format!("sha256:{:x}", hasher.finalize())
+    }
+
     /// The public verification keys, for an operator to record out of band.
     ///
     /// Public halves only. There is no accessor for any secret, and none may be added: a

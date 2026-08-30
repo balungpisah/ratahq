@@ -22,6 +22,8 @@
 //! out. Steps 5 and 6 cannot be reordered: the capability does not exist until the permit has
 //! been admitted.
 
+use std::collections::BTreeSet;
+
 use ratahq_authn::domain::UnixSeconds;
 use ratahq_authn::{
     AssuranceCatalog,
@@ -33,8 +35,8 @@ use ratahq_authn::{
 use ratahq_authz::{
     decision::{Authorization, DecisionRequest, PermitToAct},
     domain::{
-        ActionId, ApplicationId, ContextEpoch, PolicyVersion, PurposeId, ResourceClass,
-        ResourceInstance, TenantId,
+        ActionId, ApplicationId, ContextEpoch, ObligationId, PolicyVersion, PurposeId,
+        ResourceClass, ResourceInstance, TenantId,
     },
     pdp::PolicyDecisionPoint,
 };
@@ -109,13 +111,16 @@ pub struct RequestedPermission {
 ///
 /// Not `Clone`, not `Deserialize`, no public constructor. Returned exactly once, by
 /// [`RataHqService::start`].
-pub struct MaintenanceToken(());
+pub struct MaintenanceToken {
+    /// Which authority this token opens. A zero-sized token opened every service, because there
+    /// was nothing in it to compare: starting a throwaway service yielded a token that worked
+    /// on any other. This binds it to the custody it came from.
+    authority: String,
+}
 
 impl MaintenanceToken {
-    /// A second handle to the same authority, for a wrapper that holds the token and needs to
-    /// lend it to one closure. Crate-private: it is not a way to multiply the token outside.
-    pub(crate) fn reborrow(_: &Self) -> Self {
-        Self(())
+    pub(crate) fn authority(&self) -> &str {
+        &self.authority
     }
 }
 
@@ -160,6 +165,7 @@ impl RataHqService {
     /// path, not the scarcity of the token.
     pub fn start(config: ServiceConfig) -> Result<(Self, MaintenanceToken), ServiceError> {
         let custody = ServiceCustody::establish(config.custody)?;
+        let authority = custody.authority_id();
         let (identity, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
         let sessions = SessionAuthority::new(
             custody.session_verification()?,
@@ -178,7 +184,7 @@ impl RataHqService {
                 registry: ApplicationRegistry::new(),
                 custody,
             },
-            MaintenanceToken(()),
+            MaintenanceToken { authority },
         ))
     }
 
@@ -209,8 +215,12 @@ impl RataHqService {
     /// through its own pipeline without deciding that question first. Until it does, an
     /// in-process caller with `&mut RataHqService` can administer policy. See the crate
     /// documentation.
-    pub fn policy_administration(&mut self, _: &MaintenanceToken) -> &mut PolicyDecisionPoint {
-        &mut self.pdp
+    pub fn policy_administration(
+        &mut self,
+        token: &MaintenanceToken,
+    ) -> Result<&mut PolicyDecisionPoint, ServiceError> {
+        self.custody.check_authority(token)?;
+        Ok(&mut self.pdp)
     }
 
     /// Mutable access to the registry, for administration outside the session pipeline.
@@ -225,15 +235,23 @@ impl RataHqService {
     /// seam. Prefer the typed commands — [`Self::register_tenant`],
     /// [`Self::register_application`], [`Self::transition_application`] — for anything a session
     /// should authorize.
-    pub fn registry_administration(&mut self, _: &MaintenanceToken) -> &mut ApplicationRegistry {
-        &mut self.registry
+    pub fn registry_administration(
+        &mut self,
+        token: &MaintenanceToken,
+    ) -> Result<&mut ApplicationRegistry, ServiceError> {
+        self.custody.check_authority(token)?;
+        Ok(&mut self.registry)
     }
 
     /// Mutable access to the session authority, for route and revocation administration.
     ///
     /// Same residual floor as [`Self::policy_administration`].
-    pub fn session_administration(&mut self, _: &MaintenanceToken) -> &mut SessionAuthority {
-        &mut self.sessions
+    pub fn session_administration(
+        &mut self,
+        token: &MaintenanceToken,
+    ) -> Result<&mut SessionAuthority, ServiceError> {
+        self.custody.check_authority(token)?;
+        Ok(&mut self.sessions)
     }
 
     /// Issue a session from a consumed authentication fact.
@@ -306,7 +324,7 @@ impl RataHqService {
             &RoleCapability,
             &PermitToAct<'_>,
         ) -> Result<Outcome, ServiceError>,
-    ) -> Result<Outcome, ServiceError> {
+    ) -> Result<Discharged<Outcome>, ServiceError> {
         let (_, principal) = self.authenticate(presented, now)?;
 
         require_action(permission, action)?;
@@ -353,8 +371,12 @@ impl RataHqService {
             .map_err(|staleness| ServiceError::PermitStale { action, staleness })?;
 
         let capability = bootstrap.grant(principal.role, principal.identity_actor.clone());
+        let obligations = admitted.obligations().clone();
 
-        effect(identity, &capability, &admitted)
+        Ok(Discharged {
+            outcome: effect(identity, &capability, &admitted)?,
+            obligations,
+        })
     }
 
     /// Register an application in the identity register, through the pipeline.
@@ -369,17 +391,87 @@ impl RataHqService {
         permission: &RequestedPermission,
         application: ratahq_identity::domain::ApplicationId,
         tenant: ratahq_identity::domain::TenantId,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Discharged<()>, ServiceError> {
+        // A distinct action from the registry's application registration. One string naming
+        // two independent effects means policy cannot permit one and refuse the other.
+        require_action(permission, "register-identity-application")?;
+        require_target(
+            permission,
+            "register-identity-application",
+            tenant.as_str(),
+            application.as_str(),
+        )?;
         self.admit(
             presented,
             now,
-            "register-application",
+            "register-identity-application",
             &[IdentityActorRole::TenantAdministrator],
             permission,
             move |identity, capability, _| {
                 Ok(identity.register_application(capability, application, tenant)?)
             },
         )
+    }
+
+    /// Run one directory command through the pipeline.
+    ///
+    /// Enrolment used to admit a no-op, drop the permit, and mutate the directory afterwards.
+    /// Every gate still ran, but the effect happened outside the borrow that
+    /// [`ratahq_authz::decision::PermitToAct`] exists to hold — so a policy change between the
+    /// decision and the effect could not be seen. The mutation now happens inside it.
+    fn admit_directory<Outcome>(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        action: &'static str,
+        competent: &'static [IdentityActorRole],
+        permission: &RequestedPermission,
+        effect: impl FnOnce(&mut PrincipalDirectory, &PermitToAct<'_>) -> Result<Outcome, ServiceError>,
+    ) -> Result<Discharged<Outcome>, ServiceError> {
+        let (_, principal) = self.authenticate(presented, now)?;
+
+        require_action(permission, action)?;
+
+        if !competent.contains(&principal.role) {
+            return Err(ServiceError::RoleNotCompetent {
+                action,
+                presented: principal.role.as_token(),
+            });
+        }
+
+        let request = DecisionRequest {
+            actor: principal.authz_actor.clone(),
+            actor_certainty: principal.certainty,
+            tenant: permission.tenant.clone(),
+            application: permission.application.clone(),
+            resource_class: permission.resource_class.clone(),
+            resource_instance: permission.resource_instance.clone(),
+            action: permission.action.clone(),
+            purpose: permission.purpose.clone(),
+            context_epoch: permission.context_epoch,
+            expected_policy_version: permission.expected_policy_version,
+        };
+
+        let Self { directory, pdp, .. } = self;
+
+        let permit = match pdp.authorize(&request) {
+            Authorization::Permit(permit) => permit,
+            Authorization::Denied(decision) => {
+                return Err(ServiceError::AuthorizationDenied {
+                    action,
+                    reason: format!("{decision:?}"),
+                });
+            }
+        };
+        let admitted = pdp
+            .admit(permit)
+            .map_err(|staleness| ServiceError::PermitStale { action, staleness })?;
+        let obligations = admitted.obligations().clone();
+
+        Ok(Discharged {
+            outcome: effect(directory, &admitted)?,
+            obligations,
+        })
     }
 
     /// Enrol a principal, through the pipeline.
@@ -394,16 +486,15 @@ impl RataHqService {
         permission: &RequestedPermission,
         binding: SubjectBindingHandle,
         principal: EnrolledPrincipal,
-    ) -> Result<(), ServiceError> {
-        self.admit(
+    ) -> Result<Discharged<()>, ServiceError> {
+        self.admit_directory(
             presented,
             now,
             "enrol-principal",
             &[IdentityActorRole::TenantAdministrator],
             permission,
-            |_, _, _| Ok(()),
-        )?;
-        self.directory.enrol(binding, principal)
+            move |directory, _| directory.enrol(binding, principal),
+        )
     }
 
     /// Withdraw an enrolment, through the pipeline.
@@ -413,16 +504,15 @@ impl RataHqService {
         now: UnixSeconds,
         permission: &RequestedPermission,
         binding: &SubjectBindingHandle,
-    ) -> Result<EnrolledPrincipal, ServiceError> {
-        self.admit(
+    ) -> Result<Discharged<EnrolledPrincipal>, ServiceError> {
+        self.admit_directory(
             presented,
             now,
             "withdraw-principal",
             &[IdentityActorRole::TenantAdministrator],
             permission,
-            |_, _, _| Ok(()),
-        )?;
-        self.directory.withdraw(binding)
+            move |directory, _| directory.withdraw(binding),
+        )
     }
 
     /// Enrol the first principal, at startup, before any session can exist.
@@ -638,6 +728,54 @@ pub struct SealedServiceState {
     pub binding_signature_hex: String,
 }
 
+/// What a command produced, together with the obligations its permit named.
+///
+/// `ratahq-authz` states that the permit is the only holder of the obligations an enforcement
+/// point must discharge, and that they are discharged while the effect runs. Typed commands
+/// removed the caller's access to the permit, which removed its access to the obligations —
+/// so they are returned here instead. This does not discharge them; nothing in this service
+/// can, because what discharging means is specific to the obligation. It makes them impossible
+/// to be unaware of.
+#[derive(Debug)]
+#[must_use = "the obligations this permit named still have to be discharged"]
+pub struct Discharged<Outcome> {
+    outcome: Outcome,
+    obligations: BTreeSet<ObligationId>,
+}
+
+impl<Outcome> Discharged<Outcome> {
+    /// The obligations the permit named. Empty means the policy attached none.
+    pub fn obligations(&self) -> &BTreeSet<ObligationId> {
+        &self.obligations
+    }
+
+    /// Take the outcome, acknowledging the obligations have been dealt with.
+    pub fn into_outcome(self) -> Outcome {
+        self.outcome
+    }
+}
+
+/// Refuse unless the permission names the tenant and application the effect will touch.
+///
+/// The decision is taken over `permission.tenant` and `permission.application`. If the effect
+/// then names a different pair, the permit authorized one target and the command changed
+/// another — `require_action` alone cannot see that, because both carry the same action string.
+fn require_target(
+    permission: &RequestedPermission,
+    action: &'static str,
+    tenant: &str,
+    application: &str,
+) -> Result<(), ServiceError> {
+    if permission.tenant.as_str() == tenant && permission.application.as_str() == application {
+        return Ok(());
+    }
+    Err(ServiceError::TargetMismatch {
+        action,
+        authorized: format!("{}/{}", permission.tenant, permission.application),
+        attempted: format!("{tenant}/{application}"),
+    })
+}
+
 /// Refuse unless the permission being admitted authorizes the action this command performs.
 ///
 /// Without this, `action` is a label on an error message and nothing more: a decision taken for
@@ -714,7 +852,7 @@ impl RataHqService {
             RegistryRole,
             &PermitToAct<'_>,
         ) -> Result<Outcome, ServiceError>,
-    ) -> Result<Outcome, ServiceError> {
+    ) -> Result<Discharged<Outcome>, ServiceError> {
         let (_, principal) = self.authenticate(presented, now)?;
 
         require_action(permission, action)?;
@@ -754,7 +892,11 @@ impl RataHqService {
             .admit(permit)
             .map_err(|staleness| ServiceError::PermitStale { action, staleness })?;
 
-        effect(registry, registry_role, &admitted)
+        let obligations = admitted.obligations().clone();
+        Ok(Discharged {
+            outcome: effect(registry, registry_role, &admitted)?,
+            obligations,
+        })
     }
 
     /// Register a tenant, through the pipeline.
@@ -764,7 +906,15 @@ impl RataHqService {
         now: UnixSeconds,
         permission: &RequestedPermission,
         record: ratahq_tenancy::record::TenantRecord,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Discharged<()>, ServiceError> {
+        require_action(permission, "register-tenant")?;
+        if permission.tenant.as_str() != record.tenant().as_str() {
+            return Err(ServiceError::TargetMismatch {
+                action: "register-tenant",
+                authorized: permission.tenant.to_string(),
+                attempted: record.tenant().to_string(),
+            });
+        }
         self.admit_registry(
             presented,
             now,
@@ -785,7 +935,14 @@ impl RataHqService {
         now: UnixSeconds,
         permission: &RequestedPermission,
         mut request: ratahq_tenancy::registry::RegisterApplication,
-    ) -> Result<ratahq_tenancy::domain::ApplicationId, ServiceError> {
+    ) -> Result<Discharged<ratahq_tenancy::domain::ApplicationId>, ServiceError> {
+        require_action(permission, "register-application")?;
+        require_target(
+            permission,
+            "register-application",
+            request.record.owning_tenant().as_str(),
+            request.record.application().as_str(),
+        )?;
         self.admit_registry(
             presented,
             now,
@@ -807,7 +964,15 @@ impl RataHqService {
         now: UnixSeconds,
         permission: &RequestedPermission,
         mut request: ratahq_tenancy::registry::TransitionApplication,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Discharged<()>, ServiceError> {
+        require_action(permission, "transition-application")?;
+        if permission.application.as_str() != request.application.as_str() {
+            return Err(ServiceError::TargetMismatch {
+                action: "transition-application",
+                authorized: permission.application.to_string(),
+                attempted: request.application.to_string(),
+            });
+        }
         self.admit_registry(
             presented,
             now,

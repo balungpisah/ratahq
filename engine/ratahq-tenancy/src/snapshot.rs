@@ -149,6 +149,9 @@ pub struct RegistrySnapshotDocument {
     pub(crate) credentials: CredentialLedger,
     pub(crate) tombstones: BTreeSet<ApplicationId>,
     pub(crate) attempts: BTreeMap<AttemptId, String>,
+    /// The tenant each tombstoned application belonged to, so succession checks keep working
+    /// after the record is gone.
+    pub(crate) tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
     pub(crate) singleton_owner: BTreeMap<TenantId, ApplicationId>,
 }
 

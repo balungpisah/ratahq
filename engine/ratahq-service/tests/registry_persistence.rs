@@ -167,13 +167,13 @@ fn registration() -> RegisterApplication {
 /// `&mut` registry administration rather than standing up a full login ceremony.
 fn seed(service: &mut RataHqService, maintenance: &MaintenanceToken) -> Result<(), ServiceError> {
     service
-        .registry_administration(maintenance)
+        .registry_administration(maintenance)?
         .register_tenant(
             tenant_record(),
             RegistryRole::TenantApplicationAdministrator,
         )?;
     service
-        .registry_administration(maintenance)
+        .registry_administration(maintenance)?
         .register_application(registration())?;
     Ok(())
 }
@@ -187,7 +187,7 @@ fn tombstone(
         (ApplicationLifecycleState::Tombstoned, 3_001),
     ] {
         service
-            .registry_administration(maintenance)
+            .registry_administration(maintenance)?
             .transition(TransitionApplication {
                 application: ApplicationId::new(APPLICATION).unwrap(),
                 to,
@@ -386,8 +386,14 @@ async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
-        service.bootstrap(tombstone).await.unwrap();
+        // One bootstrap call: the door is one-shot, so everything genesis needs happens in it.
+        service
+            .bootstrap(|service, maintenance| {
+                seed(service, maintenance)?;
+                tombstone(service, maintenance)
+            })
+            .await
+            .unwrap();
     }
 
     let mut restarted = PersistedService::start(config(), store).await.unwrap();
@@ -401,7 +407,7 @@ async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
     let error = restarted
         .bootstrap(|service, maintenance| {
             service
-                .registry_administration(maintenance)
+                .registry_administration(maintenance)?
                 .register_application(registration())
                 .map_err(ServiceError::from)
         })
@@ -478,7 +484,7 @@ async fn a_command_that_refuses_writes_nothing_and_does_not_poison() {
     let error = service
         .bootstrap(|service, maintenance| {
             service
-                .registry_administration(maintenance)
+                .registry_administration(maintenance)?
                 .register_application(registration())
                 .map_err(ServiceError::from)
         })
@@ -689,7 +695,7 @@ async fn a_second_writer_is_fenced_out_rather_than_clobbering_the_first() {
     let error = second
         .bootstrap(|service, maintenance| {
             service
-                .registry_administration(maintenance)
+                .registry_administration(maintenance)?
                 .register_tenant(
                     tenant_record(),
                     RegistryRole::TenantApplicationAdministrator,
@@ -806,14 +812,14 @@ async fn a_multi_effect_command_that_refuses_leaves_nothing_for_a_later_commit_t
         .bootstrap(|service, maintenance| {
             // First effect succeeds.
             service
-                .registry_administration(maintenance)
+                .registry_administration(maintenance)?
                 .register_tenant(
                     tenant_record(),
                     RegistryRole::TenantApplicationAdministrator,
                 )?;
             // Second refuses: the same tenant, again.
             service
-                .registry_administration(maintenance)
+                .registry_administration(maintenance)?
                 .register_tenant(
                     tenant_record(),
                     RegistryRole::TenantApplicationAdministrator,
@@ -848,5 +854,89 @@ async fn a_multi_effect_command_that_refuses_leaves_nothing_for_a_later_commit_t
         restarted.service().registry().tenant_count(),
         0,
         "an effect from a refused command must never become durable"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The bypass doors, closed.
+// ---------------------------------------------------------------------------
+
+/// A token minted by one service must not open another.
+///
+/// The token used to be a zero-sized unit type, so starting a throwaway service produced a
+/// token that worked on every other one. No forgery was needed — just a second `start`.
+#[tokio::test]
+async fn a_maintenance_token_from_one_service_does_not_open_another() {
+    let mut foreign_config = config();
+    // A different operator, therefore different custody, therefore a different authority.
+    foreign_config.custody.identity_snapshot = [21u8; 32];
+    foreign_config.custody.authn_snapshot = [22u8; 32];
+    foreign_config.custody.authz_snapshot = [23u8; 32];
+    foreign_config.custody.session_signing = [24u8; 32];
+    foreign_config.custody.directory_snapshot = [25u8; 32];
+    foreign_config.custody.registry_snapshot = [26u8; 32];
+
+    let (_foreign, foreign_token) = RataHqService::start(foreign_config).unwrap();
+    let (mut ours, _our_token) = RataHqService::start(config()).unwrap();
+
+    let error = ours.registry_administration(&foreign_token).unwrap_err();
+    assert!(
+        matches!(error, ServiceError::MaintenanceTokenForeign),
+        "a foreign token must not open this service: {error:?}"
+    );
+
+    for outcome in [
+        ours.policy_administration(&foreign_token).err(),
+        ours.session_administration(&foreign_token).err(),
+    ] {
+        assert!(
+            matches!(outcome, Some(ServiceError::MaintenanceTokenForeign)),
+            "every administration accessor must check the token"
+        );
+    }
+}
+
+/// Bootstrap is a genesis door, not a permanent one.
+#[tokio::test]
+async fn bootstrap_is_one_shot_and_refuses_every_later_call() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    service.bootstrap(seed).await.unwrap();
+
+    let error = service.bootstrap(|_, _| Ok(())).await.unwrap_err();
+    assert!(
+        matches!(error, ServiceError::BootstrapAlreadyUsed),
+        "the bypass must not stay open for the life of the process: {error:?}"
+    );
+
+    // The ordinary pipeline still works — closing the door does not close the service.
+    assert!(service.commit(|_| Ok(())).await.is_ok());
+}
+
+/// A refused bootstrap has still spent its one chance. A door that reopens on failure is not
+/// one-shot: a caller could retry until it succeeded.
+#[tokio::test]
+async fn a_refused_bootstrap_does_not_reopen_the_door() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    service
+        .bootstrap(|_, _| {
+            Err::<(), _>(ServiceError::EnrolmentRefused {
+                detail: "declined on purpose".to_owned(),
+            })
+        })
+        .await
+        .unwrap_err();
+
+    let error = service.bootstrap(seed).await.unwrap_err();
+    assert!(
+        matches!(error, ServiceError::BootstrapAlreadyUsed),
+        "{error:?}"
     );
 }
