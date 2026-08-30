@@ -29,9 +29,10 @@ unexplained. It is a closure of the LOCAL gap only. **RataHQ is not production-r
 - **Remaining 38 rows stay `documented`, each with its blocking dependency named** in
   `readiness-evidence/row-dispositions-draft.md` (one section per row, checklist order,
   with partial-evidence pointers into the repository and a concrete first local step).
-  Category counts after the 2026-08-30 approvals: excepted 4, real deployment 12,
-  implementation stage pending 12, external party 7, governance decision 3 (the
-  propagation decision is made; charter and commercial model remain).
+  Category counts after the 2026-08-30 approvals and the same-date reclassification of rows
+  9, 10 and 11: excepted 4, real deployment 12, implementation stage pending 9, external
+  party 10, governance decision 3 (the propagation decision is made; charter and commercial
+  model remain).
 - **Excepted (4 rows, operator-approved 2026-08-30, expiry 2027-08-30 or capability
   launch):** propagation and rating enablement, import/export, API and webhook health, and
   dependency/provider exit each carry an owner-approved applicability exception recorded in
@@ -55,15 +56,24 @@ The four blocker categories, with the full row-by-row detail in the dispositions
    regional rehearsal, incident response, access recertification, retirement: their
    required evidence is production or staged infrastructure observation that does not
    exist and cannot be simulated honestly.
-2. **Implementation stage pending (13 rows).** The platform modules these rows contract
-   (tenant registry, identity lifecycle, the selected authentication stack, authorization
-   engine, full ledger/graph/projection runtime, application API and event contract,
-   developer sandbox, import/export, audit accountability, migrations, supply-chain
-   pipeline) are documented contracts without implementations. Scheduling those builds is
-   a program decision; the engine workspace implements the Level-A algorithm slice only.
-3. **External party (7 rows).** Independent security review and penetration testing,
+2. **Implementation stage pending (10 rows).** The platform modules these rows contract
+   (tenant registry, full ledger/graph/projection runtime, application API and event
+   contract, developer sandbox, import/export, audit accountability, migrations,
+   supply-chain pipeline) are documented contracts without implementations. Scheduling
+   those builds is a program decision.
+   Three rows left this category on 2026-08-30: identity lifecycle (row 9), authentication
+   and sessions (row 10) and authorization and policy (row 11). Their modules are built —
+   `engine/ratahq-identity`, `engine/ratahq-authn`, `engine/ratahq-authz` — and
+   `engine/ratahq-service`, the owning service, now holds the single authoritative state,
+   the constitutional bootstrap and every signing key, which is what those three crates
+   documented that a library could not hold for itself. **None of the three rows advanced.**
+   They remain `documented`: what blocks them moved from code to independent review, a real
+   identity provider, and a second accountable person.
+3. **External party (10 rows).** Independent security review and penetration testing,
    qualified counsel, real key-custody separation, staffed operations and support, real
-   community/issuer mandates, real audience for localization.
+   community/issuer mandates, real audience for localization, plus the three rows
+   reclassified above: an independent identity adjudicator, a real identity provider to
+   verify a provider protocol against, and independent review of the authorization engine.
 4. **Governance decision (4 rows).** Charter ratification and constituted bodies, the
    commercial model, and the propagation/rating enablement decision — the last is written
    into the engine itself: no propagation rule ships until an operator accepts bounded
@@ -75,6 +85,11 @@ The four blocker categories, with the full row-by-row detail in the dispositions
   row's contract (standing shared privilege); it is documented in the crate as interim,
   localhost-only, and to be replaced by the selected authentication stack before any
   non-local deployment.
+- The owning service holds real ed25519 signing keys in its own process memory. There is no
+  hardware security module, no key management service, no rotation ceremony, and no
+  separation between the party that runs the service and the party that holds the keys. This
+  is a deliberate, documented floor (`engine/ratahq-service/src/lib.rs`), not an oversight,
+  and it is why row 17 (cryptographic custody) is unaffected by the service's existence.
 - The Postgres semantic suite is database-gated: without `RATAHQ_TEST_DATABASE_URL` it
   passes as skips, and the verification gate says so in its output. A real-database run
   (PostgreSQL 18.1 in a throwaway container, 7/7) was captured again on 2026-08-30 at this

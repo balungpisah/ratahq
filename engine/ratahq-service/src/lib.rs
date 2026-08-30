@@ -1,0 +1,105 @@
+//! The RataHQ owning service.
+//!
+//! The wave-one crates — `ratahq-identity`, `ratahq-authn`, `ratahq-authz` — each documented the
+//! same residual limitation: a library cannot defend itself against the program that calls it.
+//! Whoever constructed the register held the trust root for role minting. Whoever held a
+//! snapshot decided what could be rehydrated. Whoever built a request decided which actor it
+//! was about. Each crate closed what it could reach and named the rest.
+//!
+//! This crate is the party those notes pointed at. It exists to hold the things no library
+//! could hold for itself.
+//!
+//! # What it owns
+//!
+//! [`service::RataHqService`] holds the only [`ratahq_identity::register::IdentityRegister`],
+//! [`ratahq_authn::session::SessionAuthority`] and
+//! [`ratahq_authz::pdp::PolicyDecisionPoint`] in the system, plus the
+//! [`ratahq_identity::capability::ConstitutionalBootstrap`] and every signing key. There is one
+//! constructor, [`service::RataHqService::start`], and no accessor returns the bootstrap or any
+//! signer.
+//!
+//! One precision, because the difference matters.
+//! [`ratahq_identity::capability::ConstitutionalBootstrap`] is a stateless token: nothing stops
+//! a caller building its own register and minting itself any capability it likes. What stops it
+//! reaching *this* service's state is that every mutating command needs
+//! `&mut IdentityRegister`, and the service publishes its register only immutably. The
+//! guarantee rests on the absence of a mutable path, not on the token being scarce.
+//!
+//! # The three things this closes
+//!
+//! **1. A caller can no longer name its own role.** Every privileged command runs through
+//! [`service::RataHqService::admit`], which derives the actor and role from the verified
+//! session's subject binding by looking it up in the service's own
+//! [`directory::PrincipalDirectory`]. [`service::RequestedPermission`] — the only request shape
+//! a caller can build — has no field for an actor or a role, so there is nothing to forge.
+//! The [`ratahq_identity::capability::RoleCapability`] is minted from the held bootstrap
+//! *after* the permit is admitted, and never escapes the closure it is handed to.
+//!
+//! **2. A restore can no longer install unsigned state.** Every component of
+//! [`service::SealedServiceState`] carries a signature verified before installation, the
+//! principal directory included — see [`directory_snapshot`]. The verification keys come from
+//! the operator's configuration through [`custody::ServiceCustody`], never from the snapshot
+//! being restored, so a snapshot cannot nominate the key that authenticates it.
+//!
+//! **3. Signing keys are held, not passed.** [`custody::ServiceCustody`] refuses an all-zero
+//! secret and refuses one secret reused across two signing domains, then keeps every signer
+//! private. A caller that wants something signed asks the service to sign it.
+//!
+//! # Residual floors — what this crate still does NOT establish
+//!
+//! State these plainly. They are the reasons this crate does not by itself move any readiness
+//! row past `documented`.
+//!
+//! - **Keys live in this process's memory.** [`custody::ServiceCustody`] holds real ed25519
+//!   signing keys in the service's address space. There is no hardware security module, no key
+//!   management service, no rotation ceremony, and no separation between the party that runs
+//!   the service and the party that holds the keys. Anything that can read this process's
+//!   memory can mint every artifact the service seals.
+//!
+//! - **No provider protocol is verified.** `ratahq-authn` verifies an adapter's ed25519
+//!   signature over an assertion; it verifies no OIDC token, no PKCE verifier, no
+//!   `state`/`nonce` challenge, and no WebAuthn attestation. This crate adds none of that. The
+//!   adapter remains a trusted component, and whoever holds its key can assert that any
+//!   ceremony happened. Closing this needs a real provider verifier against a real identity
+//!   provider.
+//!
+//! - **The genesis seam is real.** Enrolment requires an administrator session; no
+//!   administrator session can exist until someone is enrolled.
+//!   [`service::RataHqService::enrol_genesis_principal`] is that seam. It refuses once any
+//!   principal is enrolled, so it is not a back door after start-up — but whoever holds
+//!   `&mut RataHqService` at start-up appoints the first administrator, and nothing in this
+//!   process can check that they were entitled to.
+//!
+//! - **Policy and session administration are not routed through the pipeline.**
+//!   [`service::RataHqService::policy_administration`] and
+//!   [`service::RataHqService::session_administration`] hand out `&mut` access. Who may
+//!   activate a policy or withdraw a provider route is a governance question `ratahq-authz`
+//!   does not answer, and the service will not invent an answer to it. Until that contract
+//!   exists, an in-process caller holding `&mut RataHqService` can administer both.
+//!
+//! - **Only the registry survives a restart.** [`persistence::PersistedService`] writes the
+//!   sealed tenant and application registry through to a [`ratahq_store::Store`], so applications
+//!   and tombstoned identifiers outlive the process. Nothing else does: the identity register,
+//!   the session authority, the principal directory and the policy decision point are rebuilt
+//!   empty at start-up. A restarted service has forgotten every session, every enrolment and
+//!   every activated policy, and needs its genesis principal appointed again.
+//!
+//! - **One writer is assumed, not enforced.** There is no transport, no leader election and no
+//!   deployment. Commits are serialized within one [`persistence::PersistedService`] by `&mut
+//!   self`, which is a fact about one in-process value rather than a guarantee the store makes:
+//!   the registry write is replace-whole with no revision check, so a second writer against the
+//!   same operator row silently wins. Everything above is a statement about one address space.
+//!
+//! The first four are the honest successors to the wave-one `IN-PROCESS TRUST BOUNDARY` notes.
+//! They are smaller than what those notes described, and they are not gone.
+
+pub mod custody;
+pub mod directory;
+pub mod directory_snapshot;
+pub mod error;
+pub mod persistence;
+pub mod service;
+
+pub use error::ServiceError;
+pub use persistence::PersistedService;
+pub use service::{RataHqService, RequestedPermission, SealedServiceState, ServiceConfig};

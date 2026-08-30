@@ -1,0 +1,786 @@
+//! The durable boundary: does a registry actually survive a restart, and what happens when the
+//! write fails?
+//!
+//! These tests restart the service for real — a fresh `PersistedService` over the same store —
+//! rather than asserting on a seal/restore round trip in memory. A round trip proves the bytes
+//! are reversible; only a restart proves the loop is wired.
+
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use ratahq_authn::{
+    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
+    ProviderRouteRegistry, StepUpBoundary,
+};
+use ratahq_engine::{
+    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
+    OperatorPrincipal,
+};
+use ratahq_identity::domain::HandleDerivationKey;
+use ratahq_service::{
+    PersistedService, ServiceConfig, ServiceError, custody::CustodyMaterial, service::RataHqService,
+};
+use ratahq_store::{
+    JournalRecord, SealedRegistrySnapshot, SnapshotRevision, Store, StoreError,
+    StoredRegistrySnapshot, memory::InMemoryStore,
+};
+use ratahq_tenancy::{
+    domain::{
+        ApplicationId, ApplicationLifecycleState, AssuranceTierId, AttemptId, ConsequenceClass,
+        CredentialReference, Environment, IntegrationCapabilityId, OperatorReference,
+        PolicyVersion, QuotaClass, QuotaProfileId, RegistryRole, ResidencyProfileId, TenantId,
+        TenantKind, TransitionReason, UnixSeconds as TenancySeconds,
+    },
+    lifecycle::RecordedApprovals,
+    record::{
+        ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
+        QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+    },
+    registry::{RegisterApplication, TransitionApplication},
+};
+
+const OPERATOR: &str = "operator-principal";
+const TENANT: &str = "tenant-durable";
+const APPLICATION: &str = "app-durable";
+const CREDENTIAL: &str = "cred-durable";
+
+fn config() -> ServiceConfig {
+    ServiceConfig {
+        operator: OperatorPrincipal::new(OPERATOR).unwrap(),
+        handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
+        custody: CustodyMaterial {
+            identity_snapshot: [1u8; 32],
+            authn_snapshot: [2u8; 32],
+            authz_snapshot: [3u8; 32],
+            session_signing: [4u8; 32],
+            directory_snapshot: [5u8; 32],
+            registry_snapshot: [6u8; 32],
+            session_signing_key_id: "service-session-key.v1".to_owned(),
+        },
+        assurance_catalog: catalog(),
+        max_authentication_fact_age_seconds: 300,
+        provider_routes: ProviderRouteRegistry::default(),
+    }
+}
+
+/// A config whose registry key differs, standing in for an operator that configured the wrong key.
+fn config_with_foreign_registry_key() -> ServiceConfig {
+    let mut config = config();
+    config.custody.registry_snapshot = [9u8; 32];
+    config
+}
+
+fn catalog() -> AssuranceCatalog {
+    let profile = AssuranceProfileId::new("assurance.passkey-verified.v1").unwrap();
+    let passkey = AssuranceProfile {
+        profile: profile.clone(),
+        factor_class: FactorClass::Passkey,
+        permitted_provider_namespaces: std::collections::BTreeSet::from([
+            ProviderNamespaceId::new("namespace.first-party").unwrap(),
+        ]),
+        requires_user_verification: true,
+        absolute_session_lifetime_seconds: 3_600,
+        idle_session_lifetime_seconds: 900,
+        rank: 30,
+        step_up_boundaries: std::collections::BTreeSet::from([StepUpBoundary::Export]),
+    };
+    AssuranceCatalog::new(BTreeMap::from([(profile.clone(), passkey)]), profile).unwrap()
+}
+
+fn display() -> DisplayMetadata {
+    DisplayMetadata::new(DisplayMetadataWire {
+        display_name: "Durable subject".to_owned(),
+        description: String::new(),
+    })
+    .unwrap()
+}
+
+fn quota() -> QuotaProfile {
+    let mut ceilings = BTreeMap::new();
+    for class in QuotaClass::ALL {
+        ceilings.insert(class, 100);
+    }
+    QuotaProfile::new(QuotaProfileWire {
+        profile: QuotaProfileId::new("standard").unwrap(),
+        ceilings,
+    })
+    .unwrap()
+}
+
+fn tenant_record() -> TenantRecord {
+    TenantRecord::new(TenantRecordWire {
+        tenant: TenantId::new(TENANT).unwrap(),
+        kind: TenantKind::Ordinary,
+        display: display(),
+        accountable_operator: OperatorReference::new("operator-north").unwrap(),
+        created_at: TenancySeconds(1_000),
+    })
+    .unwrap()
+}
+
+fn application_record() -> ApplicationRecord {
+    ApplicationRecord::new(ApplicationRecordWire {
+        application: ApplicationId::new(APPLICATION).unwrap(),
+        owning_tenant: TenantId::new(TENANT).unwrap(),
+        environment: Environment::Production,
+        display: display(),
+        verified_operator: OperatorReference::new("operator-north").unwrap(),
+        accountable_contacts: Default::default(),
+        declared_endpoints: Default::default(),
+        declared_capabilities: std::collections::BTreeSet::from([IntegrationCapabilityId::new(
+            "submit-claim",
+        )
+        .unwrap()]),
+        consequence_ceiling: ConsequenceClass::Ordinary,
+        quota_profile: quota(),
+        residency_profile: ResidencyProfileId::new("eu").unwrap(),
+        assurance_tier: AssuranceTierId::new("tier-one").unwrap(),
+        effective_policy_version: PolicyVersion(1),
+        lifecycle_state: ApplicationLifecycleState::Proposed,
+        credential_references: Default::default(),
+        predecessor: None,
+    })
+    .unwrap()
+}
+
+fn registration() -> RegisterApplication {
+    RegisterApplication {
+        record: application_record(),
+        attempt: AttemptId::new("attempt-durable").unwrap(),
+        credential: CredentialReference::new(CREDENTIAL).unwrap(),
+        credential_expires_at: None,
+        now: TenancySeconds(2_000),
+        actor_role: RegistryRole::TenantApplicationAdministrator,
+    }
+}
+
+/// Register a tenant and an application directly on the service.
+///
+/// These tests are about the durable boundary, not the session pipeline — which
+/// `owning_service_journey.rs` covers — so they drive the registry through the service's own
+/// `&mut` registry administration rather than standing up a full login ceremony.
+fn seed(service: &mut RataHqService) -> Result<(), ServiceError> {
+    service.registry_administration().register_tenant(
+        tenant_record(),
+        RegistryRole::TenantApplicationAdministrator,
+    )?;
+    service
+        .registry_administration()
+        .register_application(registration())?;
+    Ok(())
+}
+
+fn tombstone(service: &mut RataHqService) -> Result<(), ServiceError> {
+    for (to, at) in [
+        (ApplicationLifecycleState::Decommissioning, 3_000),
+        (ApplicationLifecycleState::Tombstoned, 3_001),
+    ] {
+        service
+            .registry_administration()
+            .transition(TransitionApplication {
+                application: ApplicationId::new(APPLICATION).unwrap(),
+                to,
+                reason: TransitionReason::new("routine").unwrap(),
+                approvals: RecordedApprovals::none(),
+                actor_role: RegistryRole::TenantApplicationAdministrator,
+                now: TenancySeconds(at),
+                reactivation_credential: None,
+                reactivation_rotation_window: None,
+            })?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A store that fails its registry write on command.
+// ---------------------------------------------------------------------------
+
+/// One shared store, so a "restart" is a new service over the SAME durable state rather than a
+/// fresh empty one. `Arc` is what makes it shared; `InMemoryStore` is not `Clone`, and cloning it
+/// would copy the state and quietly make every restart test vacuous.
+/// How the store misbehaves.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Fault {
+    #[default]
+    None,
+    /// Writes the bytes, then reports failure. This is a commit that was acknowledged badly —
+    /// a timeout, a dropped connection after COMMIT — and it is the case a bare error cannot
+    /// distinguish from a real failure.
+    CommitThenReportFailure,
+    /// Reports failure and stores nothing. A real failure.
+    FailWithoutCommitting,
+    /// Reports failure and stores nothing, and the read-back fails too, so nothing can be
+    /// determined about whether it landed.
+    FailAndBlindObservation,
+    /// Fails the given number of times, then behaves.
+    FailTimes(usize),
+    /// Writes normally, but the read-back always fails. Used to show that a fenced write is
+    /// reported as a conflict without needing an observation at all.
+    BlindObservationOnly,
+}
+
+#[derive(Clone, Default)]
+struct TestStore {
+    inner: Arc<InMemoryStore>,
+    fault: Arc<Mutex<Fault>>,
+    put_calls: Arc<Mutex<usize>>,
+}
+
+impl TestStore {
+    fn set_fault(&self, fault: Fault) {
+        *self.fault.lock().unwrap() = fault;
+    }
+
+    fn start_failing(&self) {
+        self.set_fault(Fault::FailWithoutCommitting);
+    }
+
+    fn put_calls(&self) -> usize {
+        *self.put_calls.lock().unwrap()
+    }
+}
+
+impl Store for TestStore {
+    async fn put_registry_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedRegistrySnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        *self.put_calls.lock().unwrap() += 1;
+        let fault = *self.fault.lock().unwrap();
+        let injected = || StoreError::Backend {
+            reason: "injected write failure".to_owned(),
+        };
+        match fault {
+            Fault::None => {
+                self.inner
+                    .put_registry_snapshot(operator, snapshot, expected)
+                    .await
+            }
+            Fault::CommitThenReportFailure => {
+                self.inner
+                    .put_registry_snapshot(operator, snapshot, expected)
+                    .await?;
+                Err(injected())
+            }
+            Fault::FailWithoutCommitting | Fault::FailAndBlindObservation => Err(injected()),
+            Fault::BlindObservationOnly => {
+                self.inner
+                    .put_registry_snapshot(operator, snapshot, expected)
+                    .await
+            }
+            Fault::FailTimes(remaining) => {
+                if remaining == 0 {
+                    self.inner
+                        .put_registry_snapshot(operator, snapshot, expected)
+                        .await
+                } else {
+                    *self.fault.lock().unwrap() = Fault::FailTimes(remaining - 1);
+                    Err(injected())
+                }
+            }
+        }
+    }
+
+    async fn get_registry_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
+        let fault = *self.fault.lock().unwrap();
+        if fault == Fault::FailAndBlindObservation || fault == Fault::BlindObservationOnly {
+            return Err(StoreError::Backend {
+                reason: "injected read failure".to_owned(),
+            });
+        }
+        self.inner.get_registry_snapshot(operator).await
+    }
+
+    async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
+        self.inner.put_roster(roster).await
+    }
+    async fn get_roster(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
+        self.inner.get_roster(operator).await
+    }
+    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
+        self.inner.put_snapshot(snapshot).await
+    }
+    async fn get_snapshot(
+        &self,
+        consumer_id: &str,
+        snapshot_epoch: &str,
+    ) -> Result<Option<ObservationSnapshot>, StoreError> {
+        self.inner.get_snapshot(consumer_id, snapshot_epoch).await
+    }
+    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
+        self.inner.put_manifest(manifest).await
+    }
+    async fn get_manifest(
+        &self,
+        mechanism_sha256: &str,
+    ) -> Result<Option<MechanismManifest>, StoreError> {
+        self.inner.get_manifest(mechanism_sha256).await
+    }
+    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
+        self.inner.put_artifact(artifact).await
+    }
+    async fn get_artifact(
+        &self,
+        artifact_sha256: &str,
+    ) -> Result<Option<ExecutionArtifact>, StoreError> {
+        self.inner.get_artifact(artifact_sha256).await
+    }
+    async fn journal(
+        &self,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalRecord>, StoreError> {
+        self.inner.journal(after_sequence, limit).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_registered_application_and_its_owning_tenant_survive_a_restart() {
+    let store = TestStore::default();
+
+    {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.commit(seed).await.unwrap();
+    }
+
+    // A genuinely new service over the same store.
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    let record = restarted
+        .service()
+        .registry()
+        .application(&ApplicationId::new(APPLICATION).unwrap())
+        .unwrap();
+    assert_eq!(record.owning_tenant().as_str(), TENANT);
+    assert_eq!(restarted.service().registry().tenant_count(), 1);
+}
+
+/// The guarantee the registry contract calls release-blocking, across a process boundary.
+#[tokio::test]
+async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
+    let store = TestStore::default();
+
+    {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.commit(seed).await.unwrap();
+        service.commit(tombstone).await.unwrap();
+    }
+
+    let mut restarted = PersistedService::start(config(), store).await.unwrap();
+    assert!(
+        restarted
+            .service()
+            .registry()
+            .is_reserved(&ApplicationId::new(APPLICATION).unwrap())
+    );
+
+    let error = restarted
+        .commit(|service| {
+            service
+                .registry_administration()
+                .register_application(registration())
+                .map_err(ServiceError::from)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ServiceError::Tenancy(ratahq_tenancy::TenancyError::IdentifierReserved { .. })
+        ),
+        "a tombstone must outlive the process that created it: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_first_run_against_an_empty_store_starts_with_an_empty_registry() {
+    let service = PersistedService::start(config(), TestStore::default())
+        .await
+        .unwrap();
+    assert_eq!(service.service().registry().application_count(), 0);
+    assert!(!service.is_poisoned());
+}
+
+#[tokio::test]
+async fn a_failed_durable_write_poisons_the_service_rather_than_serving_divergent_state() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    store.start_failing();
+    let error = service.commit(seed).await.unwrap_err();
+    assert!(
+        matches!(error, ServiceError::PersistenceFailed { .. }),
+        "{error:?}"
+    );
+    assert!(service.is_poisoned());
+
+    // The command DID take effect in memory. That is exactly why the service must stop.
+    assert_eq!(service.service().registry().tenant_count(), 1);
+
+    let next = service.commit(|_| Ok(())).await.unwrap_err();
+    assert!(matches!(next, ServiceError::Poisoned), "{next:?}");
+}
+
+#[tokio::test]
+async fn a_poisoned_services_lost_work_is_gone_after_the_restart_that_clears_it() {
+    let store = TestStore::default();
+    {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        store.start_failing();
+        service.commit(seed).await.unwrap_err();
+        assert_eq!(service.service().registry().tenant_count(), 1);
+    }
+
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert!(!restarted.is_poisoned());
+    assert_eq!(
+        restarted.service().registry().tenant_count(),
+        0,
+        "the write never landed, so the restart must not resurrect it"
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_refuses_writes_nothing_and_does_not_poison() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    let error = service
+        .commit(|service| {
+            service
+                .registry_administration()
+                .register_application(registration())
+                .map_err(ServiceError::from)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ServiceError::Tenancy(ratahq_tenancy::TenancyError::TenantNotFound { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(!service.is_poisoned());
+    assert!(
+        store
+            .get_registry_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused command must leave no durable trace"
+    );
+}
+
+/// Starting empty because durable state looked wrong would free every tombstoned identifier for
+/// reuse. It refuses instead.
+#[tokio::test]
+async fn durable_state_that_does_not_verify_refuses_at_start_rather_than_starting_empty() {
+    let store = TestStore::default();
+    {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.commit(seed).await.unwrap();
+    }
+
+    let error = PersistedService::start(config_with_foreign_registry_key(), store.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ServiceError::Tenancy(ratahq_tenancy::TenancyError::SnapshotSignatureInvalid { .. })
+        ),
+        "{error:?}"
+    );
+
+    // And a tampered snapshot, which is the same refusal from the other direction.
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let mut stored = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    stored.snapshot.snapshot_bytes[10] ^= 0x01;
+    store
+        .put_registry_snapshot(&operator, &stored.snapshot, Some(stored.revision))
+        .await
+        .unwrap();
+
+    let error = PersistedService::start(config(), store).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ServiceError::Tenancy(ratahq_tenancy::TenancyError::SnapshotSignatureInvalid { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+/// The limitation, tested so it cannot quietly become folklore that everything persists.
+#[tokio::test]
+async fn nothing_but_the_registry_survives_a_restart() {
+    let store = TestStore::default();
+    {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.commit(seed).await.unwrap();
+        assert!(service.service().directory().is_empty());
+    }
+
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        restarted.service().registry().application_count(),
+        1,
+        "the registry survives"
+    );
+    assert!(
+        restarted.service().directory().is_empty(),
+        "the principal directory does not: a restarted service has no enrolments"
+    );
+    assert_eq!(
+        restarted.service().identity().events().len(),
+        0,
+        "and no identity history"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A reported write failure is not proof the write failed.
+// ---------------------------------------------------------------------------
+
+/// The sharp edge in production: the backend commits, then the acknowledgement is lost.
+///
+/// Trusting the error would refuse a command that is durably applied, and poison a healthy
+/// service. Reading the store back settles it.
+#[tokio::test]
+async fn a_write_that_commits_and_then_reports_failure_is_recognised_as_success() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    store.set_fault(Fault::CommitThenReportFailure);
+    service.commit(seed).await.unwrap();
+
+    assert!(
+        !service.is_poisoned(),
+        "a committed change must not poison the service"
+    );
+
+    // And it really is durable: a restart finds it.
+    store.set_fault(Fault::None);
+    drop(service);
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.service().registry().tenant_count(), 1);
+}
+
+#[tokio::test]
+async fn a_transient_write_failure_is_retried_rather_than_poisoning() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    store.set_fault(Fault::FailTimes(1));
+    service.commit(seed).await.unwrap();
+
+    assert!(!service.is_poisoned());
+    assert!(
+        store.put_calls() >= 2,
+        "the first attempt failed, so a second must have been made"
+    );
+}
+
+/// When observation says the change is absent, the refusal is allowed to claim that.
+#[tokio::test]
+async fn a_confirmed_absent_change_refuses_with_the_variant_that_proves_absence() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    store.set_fault(Fault::FailWithoutCommitting);
+    let error = service.commit(seed).await.unwrap_err();
+
+    assert!(
+        matches!(error, ServiceError::PersistenceFailed { .. }),
+        "{error:?}"
+    );
+    assert!(service.is_poisoned());
+    assert_eq!(
+        store.put_calls(),
+        ratahq_service::persistence::MAX_WRITE_ATTEMPTS,
+        "every attempt must be spent before giving up"
+    );
+}
+
+/// When the store cannot be read back, the refusal must NOT claim the change is absent.
+#[tokio::test]
+async fn an_unobservable_store_refuses_with_a_variant_that_claims_nothing() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    store.set_fault(Fault::FailAndBlindObservation);
+    let error = service.commit(seed).await.unwrap_err();
+
+    assert!(
+        matches!(error, ServiceError::PersistenceUnobservable { .. }),
+        "a refusal that cannot prove absence must say so: {error:?}"
+    );
+    assert!(service.is_poisoned());
+}
+
+// ---------------------------------------------------------------------------
+// The fence. `&mut self` serializes commits within ONE service value; it says nothing about a
+// second service against the same operator row.
+// ---------------------------------------------------------------------------
+
+/// Two services, one durable row. Without the fence the second silently discards the first.
+#[tokio::test]
+async fn a_second_writer_is_fenced_out_rather_than_clobbering_the_first() {
+    let store = TestStore::default();
+
+    let mut first = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    // Both started from the same durable state — the overlapping-restart shape.
+    let mut second = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    first.commit(seed).await.unwrap();
+    assert_eq!(first.revision(), Some(ratahq_store::SnapshotRevision(1)));
+
+    let error = second
+        .commit(|service| {
+            service
+                .registry_administration()
+                .register_tenant(
+                    tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )
+                .map_err(ServiceError::from)
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ServiceError::PersistenceConflict { .. }),
+        "the second writer must be fenced, not merged: {error:?}"
+    );
+    assert!(second.is_poisoned());
+
+    // The first writer's state is intact and still at its own revision.
+    let durable = store
+        .get_registry_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(durable.revision, ratahq_store::SnapshotRevision(1));
+
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        restarted.service().registry().application_count(),
+        1,
+        "the fenced writer must not have removed the first writer's application"
+    );
+}
+
+#[tokio::test]
+async fn a_fenced_write_is_not_retried_because_retrying_is_the_clobber() {
+    let store = TestStore::default();
+    let mut first = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let mut second = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    first.commit(seed).await.unwrap();
+    let calls_before = store.put_calls();
+
+    second.commit(|_| Ok(())).await.unwrap_err();
+
+    assert_eq!(
+        store.put_calls() - calls_before,
+        1,
+        "a conflict must cost exactly one attempt; retrying would overwrite the other writer"
+    );
+}
+
+#[tokio::test]
+async fn each_successful_commit_advances_the_durable_revision() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    assert_eq!(service.revision(), None);
+    service.commit(seed).await.unwrap();
+    assert_eq!(service.revision(), Some(ratahq_store::SnapshotRevision(1)));
+
+    // Identical content still advances: the fence tracks writes, not changes.
+    service.commit(|_| Ok(())).await.unwrap();
+    assert_eq!(service.revision(), Some(ratahq_store::SnapshotRevision(2)));
+
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        restarted.revision(),
+        Some(ratahq_store::SnapshotRevision(2)),
+        "a restart resumes at the durable revision, so its next write is fenced correctly"
+    );
+}
+
+/// A fenced write is a conflict on its own evidence.
+///
+/// The store's fence is what protects state; this arm is what makes the refusal *accurate*.
+/// With the store unreadable, a service that fell through to observation would report
+/// `PersistenceUnobservable` — "I cannot tell" — when the store already told it exactly what
+/// happened.
+#[tokio::test]
+async fn a_fenced_write_is_reported_as_a_conflict_without_needing_to_observe_the_store() {
+    let store = TestStore::default();
+    let mut first = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let mut second = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    first.commit(seed).await.unwrap();
+    store.set_fault(Fault::BlindObservationOnly);
+
+    let error = second.commit(|_| Ok(())).await.unwrap_err();
+    assert!(
+        matches!(error, ServiceError::PersistenceConflict { .. }),
+        "the fence already answered the question; the refusal must not claim ignorance: {error:?}"
+    );
+}

@@ -1,0 +1,115 @@
+//! The service's refusal vocabulary.
+//!
+//! Every variant names a refusal the service makes on its own account. Refusals that belong to
+//! a wave-one library are carried through unchanged rather than re-worded, so an operator
+//! reading a service refusal can still find the library rule that produced it.
+
+use ratahq_authn::{error::AuthnError, session::SessionRejection};
+use ratahq_authz::{decision::PermitStaleness, error::AuthzError};
+use ratahq_identity::error::IdentityError;
+
+/// Why the service refused.
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceError {
+    /// Startup refused before any state existed.
+    #[error("service custody refused: {detail}")]
+    CustodyRefused { detail: String },
+
+    /// Startup refused for a reason other than custody.
+    #[error("service start refused: {detail}")]
+    StartRefused { detail: String },
+
+    /// The presented session did not verify. The library's rejection is carried verbatim.
+    #[error("session refused: {rejection:?}")]
+    SessionRefused { rejection: SessionRejection },
+
+    /// The session verified, but no principal is enrolled for its subject binding.
+    ///
+    /// A verified session proves who authenticated. It does not prove what they may do. A
+    /// subject binding with no enrolled principal has no role at all, and the service will not
+    /// invent one.
+    #[error("no principal is enrolled for the presented subject binding")]
+    PrincipalNotEnrolled,
+
+    /// The enrolled principal's role is not competent for the requested command.
+    #[error("the enrolled role {presented} is not competent for {action}")]
+    RoleNotCompetent {
+        action: &'static str,
+        presented: &'static str,
+    },
+
+    /// The policy decision point denied the request.
+    #[error("authorization denied for {action}: {reason}")]
+    AuthorizationDenied {
+        action: &'static str,
+        reason: String,
+    },
+
+    /// The permit went stale between the decision and the effect.
+    #[error("the permit for {action} went stale before the effect: {staleness:?}")]
+    PermitStale {
+        action: &'static str,
+        staleness: PermitStaleness,
+    },
+
+    /// A sealed directory snapshot did not verify under the configured key.
+    #[error("the sealed principal directory did not verify: {detail}")]
+    DirectorySignatureInvalid { detail: String },
+
+    /// Enrolment refused.
+    #[error("principal enrolment refused: {detail}")]
+    EnrolmentRefused { detail: String },
+
+    /// A wave-one library refused. Carried through unchanged.
+    #[error("identity refused: {0}")]
+    Identity(#[from] IdentityError),
+
+    /// A wave-one library refused. Carried through unchanged.
+    #[error("authentication refused: {0}")]
+    Authn(#[from] AuthnError),
+
+    /// A wave-one library refused. Carried through unchanged.
+    #[error("authorization refused: {0}")]
+    Authz(#[from] AuthzError),
+
+    /// A durable write failed, and reading the store back CONFIRMED the change is not there.
+    ///
+    /// Memory is ahead of durable state, so the service poisons: serving from memory would mean
+    /// serving a change that vanishes on the next restart. Unlike
+    /// [`Self::PersistenceUnobservable`], this refusal does prove the command did not take
+    /// effect.
+    #[error("durable write failed and the store confirms the change is absent: {detail}")]
+    PersistenceFailed { detail: String },
+
+    /// Another writer changed the durable registry since this service last read it.
+    ///
+    /// The write was fenced and did not land, so durable state is intact — but this service's
+    /// memory is no longer a continuation of it. Retrying would overwrite the other writer,
+    /// which is the clobber the fence exists to prevent, so the service poisons instead.
+    #[error("another writer owns the durable registry: {detail}")]
+    PersistenceConflict { detail: String },
+
+    /// A durable write failed and the store could not be read back to find out whether it landed.
+    ///
+    /// This refusal proves nothing about whether the command took effect. Restarting reloads
+    /// whatever is actually durable, which is the only way to find out.
+    #[error("durable write failed and could not be observed: {detail}")]
+    PersistenceUnobservable { detail: String },
+
+    /// A durable write failed earlier, was not recoverable in process, and the service has not
+    /// been restarted.
+    ///
+    /// Reached only after the write was retried and the store was read back. Every command
+    /// refuses until a restart, which reloads the last durable state and discards whatever
+    /// memory held.
+    #[error("the service is poisoned by an earlier failed durable write and must be restarted")]
+    Poisoned,
+
+    /// Reading durable state at start-up failed.
+    #[error("durable state could not be read at start-up: {detail}")]
+    DurableStateUnreadable { detail: String },
+
+    /// The tenant and application registry refused. Carried through unchanged.
+    #[error("registry refused: {0}")]
+    Tenancy(#[from] ratahq_tenancy::TenancyError),
+}

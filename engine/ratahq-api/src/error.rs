@@ -67,6 +67,12 @@ impl ApiError {
             Self::Store(StoreError::ImmutableConflict { .. }) => {
                 (StatusCode::CONFLICT, "immutable-conflict")
             }
+            // Another writer advanced the row. The submitted content was fine and nothing was
+            // written, so this is a conflict to resolve by re-reading, not a refusal of content
+            // and not a backend fault.
+            Self::Store(StoreError::RevisionConflict { .. }) => {
+                (StatusCode::CONFLICT, "revision-conflict")
+            }
             Self::Store(StoreError::Backend { .. }) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "backend-unavailable")
             }

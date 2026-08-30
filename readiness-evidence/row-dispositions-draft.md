@@ -73,12 +73,21 @@ Across the 38 rows dispositioned here (rows 30 and 31 are excluded — they are 
 | Blocker category | Rows | Row numbers |
 | --- | --- | --- |
 | Real deployment | 14 | 18, 19, 22, 23, 24, 25, 26, 27, 32, 35, 36, 38, 39, 40 |
-| Implementation stage pending | 13 | 2, 7, 8, 9, 10, 11, 12, 14, 15, 20, 21, 28, 29 |
-| External party | 7 | 4, 5, 16, 17, 33, 34, 37 |
+| Implementation stage pending | 10 | 2, 7, 8, 12, 14, 15, 20, 21, 28, 29 |
+| External party | 10 | 4, 5, 9, 10, 11, 16, 17, 33, 34, 37 |
 | Governance decision | 4 | 1, 3, 6, 13 |
 | **Total** | **38** | |
 
-Partial evidence: 16 of 38 rows point at at least one real repository artifact; 22 are "none".
+Partial evidence: 19 of 38 rows point at at least one real repository artifact; 19 are "none".
+
+**Reclassification, 2026-08-30.** Rows 9, 10 and 11 moved from *implementation stage pending* to
+*external party*. Their modules are built — `engine/ratahq-identity` (79 tests),
+`engine/ratahq-authn` (83), `engine/ratahq-authz` (81) — and the owning service
+`engine/ratahq-service` (18) now holds the state and keys those crates documented that they could
+not hold for themselves. What blocks each row is no longer code: it is independent review, a real
+identity provider, and a second accountable person. **No row state changed.** All three remain
+`documented`; a built module is not an advanced row, and the ledger's separation rules make
+author-equals-owner a boundary for any higher state.
 
 ---
 
@@ -198,7 +207,12 @@ Partial evidence: 16 of 38 rows point at at least one real repository artifact; 
   `engine/ratahq-api/src/lib.rs` states that "No domain rule lives in a handler" and that `axum`/`http` types
   "never define identity, authority, refusal or trust semantics here". `gates/production-readiness/leaf-platform-identity.md`
   P1 records that the system-context card contains its required sections; that is a document check, not a
-  topology review.
+  topology review. Five further modules now exist — `engine/ratahq-identity`, `engine/ratahq-authn`,
+  `engine/ratahq-authz`, the owning service `engine/ratahq-service` (which holds the only register,
+  session authority and decision point in the system together with every signing key), and the tenant
+  and application registry `engine/ratahq-tenancy`. That realizes the authority seam and the
+  control-plane seam of the map; nine modules are still empty, so the row's failure-mode review still
+  has no complete topology to cover.
 - **First local step:** extend `knowledge/architecture/system-context-and-module-map.md` with a marked
   overlay showing which module seams the current engine workspace actually realizes and which are empty, so
   the gap is inspectable rather than inferred.
@@ -207,47 +221,113 @@ Partial evidence: 16 of 38 rows point at at least one real repository artifact; 
 
 - **Row:** Architecture / tenant onboarding and offboarding
 - **State:** `documented`
-- **Blocking dependency:** *Implementation stage pending* — the tenant and application registry module
-  (module 1 of `knowledge/architecture/module-interface-catalog.md`; canonical card
-  `knowledge/architecture/tenant-and-application-registry.md`) has not been built. There is no
-  `TenantId`/`ApplicationId` registration record, no quota or credential lifecycle, and therefore no
-  onboarding or offboarding journey to run. Secondary: real deployment, for the orphan-access and
-  orphan-data checks the gate requires.
-- **Partial evidence already in the repo:** none. The engine is explicitly single-operator: its principal
-  type is `OperatorPrincipal` (`engine/ratahq-engine/src/domain.rs`) and
-  `engine/ratahq-engine/src/lib.rs` says the crate "serves one operator running the system over its own
-  population". There is no tenancy concept to onboard or offboard.
-- **First local step:** implement `registerOrTransition` / `resolveApplication` against an in-memory store
-  with the immutable exactly-one `ApplicationId -> TenantId` ownership invariant and its conflict test.
+- **Blocking dependency:** *Implementation stage pending*, but for a narrower reason than before. The
+  registry module is now built — `engine/ratahq-tenancy` (108 tests) — with `registerOrTransition` and
+  `resolveApplication`, the immutable exactly-one `ApplicationId -> TenantId` ownership invariant, the
+  full lifecycle table, credential epochs, and tombstones. What is still missing is **the genesis
+  ceremony**: `stageGenesisRegistry` needs an Authority-module capability and root transition
+  context that do not exist, so every genesis release-blocking failure in the contract is
+  untested rather than satisfied. The persistence loop is now closed (below). Secondary: real
+  deployment, for the orphan-access and orphan-data checks the gate requires; and one scoping
+  limit worth stating — only the registry is durable, so a restarted service has forgotten every
+  session, enrolment and activated policy.
+- **Partial evidence already in the repo:** substantial. `engine/ratahq-tenancy` enforces, with a
+  refusal rather than a convention: immutable owning tenant (a tenant change registers a successor and
+  never mutates); tombstoned identifiers never reassigned; a system-created singleton tenant owning
+  exactly one application; a successor inheriting no credential or attempt coordinate; a credential
+  reference bound to one application and one environment for all time, surviving revocation; and
+  suspension revoking the live credential so reactivation must mint a fresh epoch. Each of those has a
+  paired refusal test, and the three release-blocking ones were falsified (guard disabled, paired test
+  confirmed failing). The engine remains single-operator (`OperatorPrincipal`), which is a separate
+  concern from the registry's tenancy.
+  Three pieces landed on 2026-08-30. **Restore is proven at the library level**:
+  `ApplicationRegistry::seal`/`restore_sealed` carry a domain-separated ed25519 signature, and
+  restore revalidates every record and the cross-record invariants before installing, so a
+  correctly signed but internally impossible snapshot refuses rather than loads. The headline
+  test the row needs passes: a tombstone survives a seal/restore round trip and the restored
+  registry still refuses to reassign the identifier. **Durable storage exists**: `Store` gained
+  `put_registry_snapshot`/`get_registry_snapshot` (migration
+  `engine/ratahq-store-postgres/migrations/0002_registry_snapshots.sql`, `bytea`, replace-whole,
+  journalled, SERIALIZABLE), verified 9/9 against a real PostgreSQL 18.6 container on
+  2026-08-30. The store deliberately does not interpret the bytes it holds. **The registry's
+  caller-supplied-role floor is closed** when the registry is held by `ratahq-service`: every
+  mutating command routes through `admit_registry`, which derives the registry role from the
+  verified session's enrolment and discards whatever role the caller wrote in its request. All
+  three were falsified — guard broken, paired test confirmed failing.
+  The loop closed the same day. `PersistedService` (`engine/ratahq-service/src/persistence.rs`)
+  owns the synchronous service and the async `Store` and is the only place they meet: a command
+  runs in memory, the registry is sealed, and the sealed bytes are written before the caller is
+  told it succeeded. Start-up reads the snapshot back and refuses if it does not verify, rather
+  than starting empty — starting empty would free every tombstoned identifier for reuse. A failed
+  durable write **poisons** the service: memory is then ahead of the store, so every later command
+  refuses until an operator restarts and reloads the last durable state. Eight tests restart the
+  service for real (a new `PersistedService` over the same store, not a round trip), including the
+  row's headline guarantee: a tombstoned identifier is still reserved after a restart. All three
+  legs were falsified — disconnect the write, skip the restore, or drop the poisoning, and the
+  paired tests fail.
+  An independent review of that design on 2026-08-30 rejected part of its reasoning, and the
+  repair landed the same day. The original claimed that an ambiguous write was an architectural
+  floor closable only by moving domain logic into the database. It is not: the sealed snapshot is
+  a receipt, so on a reported write failure the store is now read back and compared to the exact
+  bytes that were sealed. A write that committed and then lost its acknowledgement is recognised
+  as the success it is, rather than refused and poisoned. Failures are retried first, and
+  poisoning is the last resort. The refusal vocabulary now distinguishes
+  `PersistenceFailed` (observation confirms the change is absent) from
+  `PersistenceUnobservable` (the store could not be read, so the refusal proves nothing) —
+  the earlier single variant asserted absence it had not established.
+  A second review the same day rejected the "no concurrency" framing around this row, correctly:
+  the stack is concurrent (pooled connections, async I/O, SERIALIZABLE journal retries), and
+  `&mut self` serializes commits only within one in-process service value — it is an assumption,
+  not an invariant the database upholds. An overlapping restart is enough to produce a second
+  writer, which made the missing fence a present hole rather than speculative future work. The
+  registry row is now fenced: `Store::put_registry_snapshot` takes the revision the caller
+  believes it is replacing, a mismatch refuses with `StoreError::RevisionConflict` writing
+  nothing (no row change, no journal append), and the service stops rather than retrying —
+  retrying a conflict is the clobber. Migration
+  `engine/ratahq-store-postgres/migrations/0003_registry_snapshot_revisions.sql`; the
+  compare-and-set runs inside the existing SERIALIZABLE transaction and the conflict is raised
+  as a refusal so it can never enter the retry classifier. Verified 14/14 against a real
+  PostgreSQL 18.6 container, including a genuinely concurrent two-writer race with exactly one
+  winner, and falsified against that same real database — remove the compare-and-set and four
+  tests fail, the race test among them.
+  One honest cost remains recorded in the module: if the read-back itself fails, nothing in
+  process can determine whether the change landed, and only a restart settles it. Commit
+  ambiguity while awaiting `COMMIT` is unchanged and documented in the adapter. Deliberately not implemented: rolling memory back to durable state on failure, because
+  a command may also have touched the identity register, session authority or decision point,
+  none of which are durable — a partial rollback would leave a state no restart could reproduce.
+- **First local step:** implement `stageGenesisRegistry` once the Authority module exists; until
+  then this row cannot advance past `documented` on genesis grounds alone.
 
 ## 9. Identity and access / canonical human, membership, and conflict lifecycle
 
 - **Row:** Identity and access / canonical human, membership, and conflict lifecycle
 - **State:** `documented`
-- **Blocking dependency:** *Implementation stage pending* — the human identity and binding module (module 2
-  of `module-interface-catalog.md`; canonical card
-  `knowledge/architecture/identity-context-and-external-account-binding.md`, with
-  `knowledge/architecture/canonical-person-continuity-control-and-data-disposition.md` and
-  `knowledge/architecture/participation-epoch-lifecycle.md`) has not been built. None of the journeys the
-  row enumerates — provisional/suspected-duplicate, merge and erroneous-merge split, recovery, compromise,
-  cross-app non-correlation — exist as code. Secondary: external party — the row names an "independent
-  identity adjudicator" alongside the identity owner, a separation that requires a second accountable person.
-- **Partial evidence already in the repo:** none. `SubjectId` in `engine/ratahq-engine/src/domain.rs` is an
-  opaque operator-supplied identifier; it carries no personhood claim, no membership cardinality, and no
-  duplicate or merge semantics, so it is not partial evidence for this row's contract.
-- **First local step:** implement the `(SubjectId, ApplicationId)` membership reservation with its
-  cardinality invariant and a failing-by-default test for the erroneous-merge split path, before any
-  provider adapter is chosen.
+- **Blocking dependency:** *External party* — the row names an "independent identity adjudicator"
+  alongside the identity owner, a separation that requires a second accountable person, and the evidence
+  objects record `reviewer: pending independent review`. Secondary: real deployment. The module itself is
+  no longer the blocker: it is built.
+- **Partial evidence already in the repo:** substantial, and no longer none. `engine/ratahq-identity`
+  (79 tests) implements the canonical person, membership reservation with its cardinality invariant,
+  external-account bindings, merge and erroneous-merge split with a laundering refusal, recovery, and
+  compromise. Privileged commands take a minted `capability::RoleCapability`, not a caller-built
+  `IdentityActor`, and public rehydration goes through `restore_sealed`. Since the owning service exists
+  (`engine/ratahq-service`, 18 tests), the bootstrap that mints those capabilities is held by the service
+  rather than by whichever caller constructed the register. What remains open is stated in that crate's
+  residual-floor section: keys live in process memory, and the genesis seam appoints the first
+  administrator without an in-process check.
+- **First local step:** obtain the independent review the evidence object records as pending; the
+  implementation work this row was waiting on is done.
 
 ## 10. Architecture / authentication and sessions
 
 - **Row:** Architecture / authentication and sessions
 - **State:** `documented`
-- **Blocking dependency:** *Implementation stage pending* — the authentication module
-  (`knowledge/architecture/authentication-session-and-recovery.md`, with the stack chosen in
-  `knowledge/architecture/authentication-and-cryptographic-stack-decision.md`) has not been built. The
-  stack is selected on paper; no adapter, session, revocation, or recovery path implements it. Secondary:
-  external party — the identity providers whose adapter conformance the row's evidence field requires.
+- **Blocking dependency:** *External party* — no provider protocol is verified anywhere in the tree.
+  `ratahq-authn` verifies an adapter's domain-separated ed25519 signature over an assertion; it verifies no
+  OIDC token, no PKCE verifier, no `state`/`nonce` challenge and no WebAuthn attestation, so the adapter
+  remains a trusted component and whoever holds its key can assert that any ceremony happened. Closing this
+  needs a real verifier against a real identity provider. Secondary: real deployment. The session module
+  itself is no longer the blocker: it is built.
 - **Partial evidence already in the repo:** partial, and explicitly disqualified by its own author.
   `engine/ratahq-api/src/lib.rs` gates every endpoint except `GET /health` behind a single startup operator
   token, and documents it as "an **interim operator-token gate for a localhost operator tool**", "explicitly
@@ -255,28 +335,35 @@ Partial evidence: 16 of 38 rows point at at least one real repository artifact; 
   no audience, no expiry, and one shared secret for all callers", which "must be replaced before any
   non-local deployment". The extractor and its typed refusal are in `engine/ratahq-api/src/extract.rs` and
   `engine/ratahq-api/src/error.rs`; behavioral tests are in `engine/ratahq-api/tests/operator_shell.rs`.
-  This is evidence of a documented non-selection, not of the row's contract.
-- **First local step:** define the `VerifiedExternalPrincipal` seam and one conformance test suite that the
-  interim token adapter fails and a real OIDC adapter would have to pass, so the replacement has a target.
+  This is evidence of a documented non-selection, not of the row's contract, and it remains a live
+  deviation. Separately and more substantially, `engine/ratahq-authn` (83 tests) now implements
+  fact-only login, single-use epoch-bound authentication facts, session issue/verify/revocation with
+  constant-time verifier comparison, epoch displacement, and recovery. `engine/ratahq-service` holds the
+  session signing key and the provider route registry, so a caller can no longer supply either.
+- **First local step:** build one real provider verifier (a single OIDC adapter that checks token
+  signature, `nonce` and PKCE) behind the existing `ProviderRoute` seam, so the trusted-adapter
+  assumption is replaced rather than documented.
 
 ## 11. Architecture / authorization and policy
 
 - **Row:** Architecture / authorization and policy
 - **State:** `documented`
-- **Blocking dependency:** *Implementation stage pending* — the authority, policy and grants module
-  (`knowledge/architecture/authorization-and-policy-enforcement.md`, with
-  `knowledge/architecture/oauth-delegation-and-grant-lifecycle.md` and
-  `knowledge/architecture/information-flow-and-disclosure-enforcement.md`) has not been built. There is no
-  policy decision point, no delegation or revocation of grants, no decision cache, and no explanation or
-  decision-audit record, so the gate ("every protected action reaches current policy decision and failure
-  denies") has nothing to evaluate.
-- **Partial evidence already in the repo:** none for this row's contract. The `AuthorityPolicy` /
-  `PolicyScopeId` types in `engine/ratahq-engine/src/admission.rs` evaluate whether an evidence receipt is
-  admissible, which is a different question from whether an actor may perform a protected action; treating
-  them as partial evidence here would misstate the contract.
-- **First local step:** implement a deny-by-default decision point in front of the existing operator shell
-  routes that resolves a policy version per request and fails closed, with a test that an unresolvable
-  policy version denies rather than falls through.
+- **Blocking dependency:** *External party* — the evidence object records `reviewer: pending independent
+  review`, and the row's gate ("every protected action reaches current policy decision and failure denies")
+  is now evaluable but has not been evaluated by anyone other than its author. Secondary: real deployment,
+  and one named in-tree gap — policy administration itself is not routed through the decision pipeline
+  (`RataHqService::policy_administration` hands out `&mut` access), because who may activate or retire a
+  policy is a governance question the authorization card does not answer.
+- **Partial evidence already in the repo:** substantial. `engine/ratahq-authz` (81 tests) implements a
+  deny-by-default decision point whose `decide` is total and has no error arm, with delegation, revocation,
+  a decision cache, a decision-audit event log, and sealed restore. Authority is conferred only by
+  `admit`, which revalidates the permit and returns a `PermitToAct` borrowing the decision point for the
+  whole effect. `engine/ratahq-service` supplies what the crate could not: the actor in every
+  `DecisionRequest` is derived from a verified session, never read from the caller's request. The
+  `AuthorityPolicy` / `PolicyScopeId` types in `engine/ratahq-engine/src/admission.rs` remain a different
+  question (receipt admissibility) and are still not evidence for this row.
+- **First local step:** decide the governance contract for policy administration, then route it through
+  the same pipeline so `policy_administration` can stop handing out `&mut` access.
 
 ## 12. Architecture / ledger, graph, and projection runtime
 
