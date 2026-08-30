@@ -11,7 +11,14 @@
 //!   including suspension, decommission and tombstone. Registering a known application under a
 //!   different tenant refuses; it never mutates.
 //! - **A tombstoned identifier is never reassigned.** The tombstone outlives the record.
-//! - **A system-created singleton tenant owns exactly one application.**
+//! - **A system-created singleton tenant owns exactly one application — over its whole
+//!   lifetime.** The upper bound is enforced at registration and outlives tombstones: the
+//!   registry remembers that the tenant held its application, and refuses a second one forever,
+//!   not only while the first lives. The lower bound is enforced at the persistence boundary:
+//!   between tenant creation and application registration the tenant necessarily lacks its
+//!   application, and that transient state is legal in memory — but `seal` refuses to produce
+//!   a snapshot while any singleton tenant still awaits its application, so such a state is
+//!   never persisted.
 //! - **A successor inherits nothing.** Not credentials, not attempt coordinates. The
 //!   predecessor link is provenance and confers no authority.
 //! - **Reactivation mints a real credential epoch.** `ratahq-lifecycle` can only take the
@@ -186,6 +193,13 @@ pub struct ApplicationRegistry {
     tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
     /// Which application a system-created singleton tenant owns.
     singleton_owner: BTreeMap<TenantId, ApplicationId>,
+    /// Which application a system-created singleton tenant has EVER owned.
+    ///
+    /// Tombstoning clears [`Self::singleton_owner`] — it must, the record is gone — but this
+    /// record survives it: the tenant's one application is spent forever, and registration
+    /// refuses a second for the tenant's whole lifetime. Without it, tombstone-then-reregister
+    /// would install two applications over one singleton tenant's lifetime.
+    singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
 }
 
 impl ApplicationRegistry {
@@ -227,17 +241,22 @@ impl ApplicationRegistry {
 
     // -- tenants -------------------------------------------------------------------------
 
-    /// Whether a system-created singleton tenant is still waiting for its one application.
+    /// System-created singleton tenants that are still waiting for their one application.
     ///
-    /// The contract says such a tenant owns *exactly* one application. Registration cannot
-    /// enforce the lower bound on its own — the tenant necessarily exists for a moment before
-    /// its application does — so the obligation is reported rather than assumed away.
+    /// The contract says such a tenant owns *exactly* one application. The lower bound cannot
+    /// be enforced at tenant registration — the tenant necessarily exists for a moment before
+    /// its application does — so that window remains real, but only in memory: [`Self::seal`]
+    /// refuses to produce a snapshot while this list is non-empty, so a state lacking the
+    /// application is never persisted. A tenant whose application was tombstoned is NOT
+    /// waiting: it held its one application, and the lifetime upper bound in
+    /// [`Self::register_application`] refuses it a second.
     pub fn singleton_tenants_without_an_application(&self) -> Vec<TenantId> {
         self.tenants
             .iter()
             .filter(|(id, record)| {
                 record.kind() == TenantKind::SystemCreatedSingleton
                     && !self.singleton_owner.contains_key(*id)
+                    && !self.singleton_ever_owned.contains_key(*id)
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -271,9 +290,9 @@ impl ApplicationRegistry {
     ///
     /// Refusal order matters and is fixed: reserved identifier, then attempt replay, then
     /// ownership immutability, then existence, then tenant existence, then singleton
-    /// cardinality, then capacity. Ownership is checked before "already exists" so that an
-    /// attempt to move an application reports *why* it was refused rather than the less
-    /// specific fact that the identifier is taken.
+    /// cardinality — current ownership, then the lifetime record — then capacity. Ownership is
+    /// checked before "already exists" so that an attempt to move an application reports *why*
+    /// it was refused rather than the less specific fact that the identifier is taken.
     pub fn register_application(
         &mut self,
         request: RegisterApplication,
@@ -374,6 +393,19 @@ impl ApplicationRegistry {
             });
         }
 
+        // The lifetime upper bound. Tombstoning clears the current-ownership entry — it must,
+        // the record is gone — so checking current ownership alone would let a second
+        // application be registered once the first is tombstoned. The registry remembers the
+        // tenancy happened, and refuses a second application for the tenant's whole lifetime.
+        if tenant.kind() == TenantKind::SystemCreatedSingleton
+            && let Some(held) = self.singleton_ever_owned.get(tenant.tenant())
+        {
+            return Err(TenancyError::SingletonTenantAlreadyHeldItsApplication {
+                tenant: tenant.tenant().clone(),
+                held: held.clone(),
+            });
+        }
+
         if self.applications.len() >= MAX_APPLICATIONS {
             return Err(TenancyError::RegistryCapacityExhausted {
                 what: "applications",
@@ -413,6 +445,9 @@ impl ApplicationRegistry {
         self.applications.insert(application.clone(), record);
         if is_singleton {
             self.singleton_owner
+                .insert(owning_tenant.clone(), application.clone());
+            // The lifetime record outlives the tombstone and is never cleared.
+            self.singleton_ever_owned
                 .insert(owning_tenant, application.clone());
         }
         self.record_attempt(attempt, digest)?;
@@ -757,10 +792,20 @@ impl ApplicationRegistry {
     // -- sealing -------------------------------------------------------------------------
 
     /// Seal the whole registry under a custody-held key.
+    ///
+    /// The singleton lower bound is enforced here, at the persistence boundary: a tenant
+    /// necessarily exists for a moment before its application does, and that window is legal in
+    /// memory — but a snapshot is the contract's durable state, so sealing refuses while any
+    /// singleton tenant still awaits its one application.
     pub fn seal(
         &self,
         signer: &RegistrySnapshotSigner,
     ) -> Result<SealedRegistrySnapshot, TenancyError> {
+        if let Some(awaiting) = self.singleton_tenants_without_an_application().first() {
+            return Err(TenancyError::SingletonTenantAwaitingApplication {
+                tenant: awaiting.clone(),
+            });
+        }
         let document = RegistrySnapshotDocument {
             tenants: self.tenants.clone(),
             applications: self.applications.clone(),
@@ -769,6 +814,7 @@ impl ApplicationRegistry {
             tombstones: self.tombstones.clone(),
             attempts: self.attempts.clone(),
             singleton_owner: self.singleton_owner.clone(),
+            singleton_ever_owned: self.singleton_ever_owned.clone(),
             tombstoned_tenant: self.tombstoned_tenant.clone(),
         };
         let bytes = encode_document(&document)?;
@@ -811,6 +857,7 @@ impl ApplicationRegistry {
             tombstones,
             attempts,
             singleton_owner,
+            singleton_ever_owned,
             tombstoned_tenant,
         } = document;
 
@@ -976,7 +1023,24 @@ impl ApplicationRegistry {
                         ),
                     });
                 }
-                Some(_) => {}
+                Some(tenant) => {
+                    // A singleton tenant's one application is spent forever; the lifetime
+                    // record is what keeps that fact past the tombstone. A tombstoned
+                    // application of a singleton tenant that the record does not name is a
+                    // state no sequence of operations produces.
+                    if tenants
+                        .get(tenant)
+                        .is_some_and(|record| record.kind() == TenantKind::SystemCreatedSingleton)
+                        && singleton_ever_owned.get(tenant) != Some(id)
+                    {
+                        return Err(TenancyError::RestoreRevalidationFailed {
+                            detail: format!(
+                                "tombstoned application {id} belonged to singleton tenant \
+                                 {tenant}, but the singleton lifetime record does not name it"
+                            ),
+                        });
+                    }
+                }
             }
         }
 
@@ -1030,6 +1094,61 @@ impl ApplicationRegistry {
             }
         }
 
+        // The singleton lifetime record. A tenant's one application is spent forever, so a
+        // snapshot claiming the tenant held one application while it owns a different one
+        // describes two applications over one lifetime — unreachable through registration,
+        // because registration refuses a second application for a tenant that ever held one.
+        for (tenant_id, ever_held) in &singleton_ever_owned {
+            match tenants.get(tenant_id) {
+                Some(record) if record.kind() == TenantKind::SystemCreatedSingleton => {}
+                _ => {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "singleton lifetime record names tenant {tenant_id}, which is not a \
+                             system-created singleton the snapshot holds"
+                        ),
+                    });
+                }
+            }
+            match singleton_owner.get(tenant_id) {
+                Some(live) if live != ever_held => {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "singleton tenant {tenant_id} records having held {ever_held} but \
+                             owns {live}: two applications over one lifetime"
+                        ),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    // The tenant's one application is gone, so it must be the tombstone the
+                    // snapshot carries under exactly this tenant — not merely absent.
+                    let retired = tombstones.contains(ever_held)
+                        && tombstoned_tenant.get(ever_held) == Some(tenant_id);
+                    if !retired {
+                        return Err(TenancyError::RestoreRevalidationFailed {
+                            detail: format!(
+                                "singleton tenant {tenant_id} records having held {ever_held}, \
+                                 which the snapshot neither owns alive nor holds tombstoned \
+                                 under it"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        for (tenant_id, application_id) in &singleton_owner {
+            if singleton_ever_owned.get(tenant_id) != Some(application_id) {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!(
+                        "singleton tenant {tenant_id} owns {application_id} but its lifetime \
+                         record names a different application"
+                    ),
+                });
+            }
+        }
+
         // Every live application must have the credential the registry minted for it. An empty
         // ledger beside a live record is not reachable through registration.
         for (id, record) in &applications {
@@ -1075,6 +1194,7 @@ impl ApplicationRegistry {
             tombstones,
             attempts,
             singleton_owner,
+            singleton_ever_owned,
             tombstoned_tenant,
         })
     }
@@ -1443,6 +1563,116 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(registry.application_count(), 2);
+    }
+
+    /// The lifetime upper bound. Tombstoning clears the current-ownership entry, which used to
+    /// reopen the cardinality check and let a second application be installed over the
+    /// tenant's lifetime. The registry now remembers the tenancy happened and refuses forever.
+    #[test]
+    fn a_singleton_tenant_refuses_a_second_application_even_after_the_first_is_tombstoned() {
+        let mut registry = ApplicationRegistry::new();
+        registry
+            .register_tenant(
+                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+        registry
+            .register_application(registration(
+                "app-solo",
+                "tenant-solo",
+                "cred-solo",
+                "attempt-1",
+            ))
+            .unwrap();
+        for (to, at) in [
+            (ApplicationLifecycleState::Decommissioning, 3_000),
+            (ApplicationLifecycleState::Tombstoned, 3_001),
+        ] {
+            transition_to(&mut registry, "app-solo", to, RecordedApprovals::none(), at).unwrap();
+        }
+
+        let error = registry
+            .register_application(registration(
+                "app-second",
+                "tenant-solo",
+                "cred-second",
+                "attempt-2",
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TenancyError::SingletonTenantAlreadyHeldItsApplication { ref held, .. }
+                    if held == &app("app-solo")
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// The lower bound, first direction: a snapshot is durable state, and sealing refuses
+    /// while a singleton tenant still awaits its one application.
+    #[test]
+    fn sealing_refuses_while_a_singleton_tenant_still_awaits_its_application() {
+        let mut registry = ApplicationRegistry::new();
+        registry
+            .register_tenant(
+                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+
+        assert_eq!(
+            registry.singleton_tenants_without_an_application(),
+            vec![tenant_id("tenant-solo")],
+            "the tenant exists; its application does not yet"
+        );
+        let error = registry.seal(&signer()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TenancyError::SingletonTenantAwaitingApplication { ref tenant }
+                    if tenant == &tenant_id("tenant-solo")
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// The lower bound, second direction: once the application is registered the transient is
+    /// over and sealing proceeds. A tombstoned application also ends it — the tenant held its
+    /// application, and the lifetime upper bound forbids a second.
+    #[test]
+    fn sealing_succeeds_once_the_singleton_tenants_application_is_registered() {
+        let mut registry = ApplicationRegistry::new();
+        registry
+            .register_tenant(
+                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+        registry
+            .register_application(registration(
+                "app-solo",
+                "tenant-solo",
+                "cred-solo",
+                "attempt-1",
+            ))
+            .unwrap();
+        assert!(
+            registry
+                .singleton_tenants_without_an_application()
+                .is_empty(),
+            "the application arrived; nothing is waiting"
+        );
+
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer));
+        assert!(
+            restored.is_ok(),
+            "the registry must not produce a snapshot it cannot restore: {:?}",
+            restored.err()
+        );
     }
 
     #[test]
@@ -2396,6 +2626,164 @@ mod tests {
         );
     }
 
+    /// The lifetime shape: a document claiming a singleton tenant held one application while
+    /// it owns a different one describes two applications over one lifetime — unreachable
+    /// through registration, which refuses a second application for a tenant that ever held
+    /// one. Restore refuses it.
+    #[test]
+    fn a_correctly_signed_snapshot_claiming_a_singleton_tenant_held_two_applications_refuses() {
+        let mut registry = ApplicationRegistry::new();
+        registry
+            .register_tenant(
+                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+        registry
+            .register_application(registration(
+                "app-solo",
+                "tenant-solo",
+                "cred-solo",
+                "attempt-1",
+            ))
+            .unwrap();
+
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+
+        // The tenant owns app-solo now; claim it ALSO held a different application earlier.
+        document["singleton_ever_owned"] = serde_json::json!({ "tenant-solo": "app-other" });
+
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let resealed = SealedRegistrySnapshot {
+            signature_hex: signer.sign_snapshot(&bytes),
+            snapshot: bytes,
+        };
+
+        let error =
+            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TenancyError::RestoreRevalidationFailed { ref detail }
+                    if detail.contains("two applications over one lifetime")
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// Snapshots written before `singleton_ever_owned` existed must still decode: the field
+    /// defaults to empty. A registry that never held a singleton tenant restores unchanged.
+    #[test]
+    fn a_snapshot_without_the_singleton_lifetime_field_still_restores() {
+        let registry = registry_with_one_application();
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("singleton_ever_owned");
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let resealed = SealedRegistrySnapshot {
+            signature_hex: signer.sign_snapshot(&bytes),
+            snapshot: bytes,
+        };
+        ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap();
+    }
+
+    /// The honest half of that compatibility story: an old-format snapshot — the lifetime
+    /// field absent — that records LIVE singleton ownership no longer loads. Restore refuses
+    /// it on the substantive ground: current ownership without the lifetime record is a
+    /// state no sequence of operations produces. The refusal IS the absence — restore
+    /// constructs a fresh registry or nothing, so an Err leaves no registry installed.
+    #[test]
+    fn an_old_format_snapshot_with_a_live_singleton_owner_refuses_and_installs_nothing() {
+        let mut registry = ApplicationRegistry::new();
+        registry
+            .register_tenant(
+                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+        registry
+            .register_application(registration(
+                "app-solo",
+                "tenant-solo",
+                "cred-solo",
+                "attempt-1",
+            ))
+            .unwrap();
+
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("singleton_ever_owned");
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let resealed = SealedRegistrySnapshot {
+            signature_hex: signer.sign_snapshot(&bytes),
+            snapshot: bytes,
+        };
+
+        assert!(
+            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).is_err(),
+            "an old-format snapshot recording live singleton ownership must not restore; \
+             the refusal leaves no registry installed"
+        );
+    }
+
+    /// Same break, tombstoned shape: an old-format snapshot holding a TOMBSTONED singleton
+    /// application refuses, because the tombstone's former tenant is a singleton and no
+    /// lifetime record names the application. Again the refusal leaves no registry installed.
+    #[test]
+    fn an_old_format_snapshot_with_a_tombstoned_singleton_application_refuses_and_installs_nothing()
+    {
+        let mut registry = ApplicationRegistry::new();
+        registry
+            .register_tenant(
+                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+        registry
+            .register_application(registration(
+                "app-solo",
+                "tenant-solo",
+                "cred-solo",
+                "attempt-1",
+            ))
+            .unwrap();
+        for (to, at) in [
+            (ApplicationLifecycleState::Decommissioning, 3_000),
+            (ApplicationLifecycleState::Tombstoned, 3_001),
+        ] {
+            transition_to(&mut registry, "app-solo", to, RecordedApprovals::none(), at).unwrap();
+        }
+
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        document
+            .as_object_mut()
+            .unwrap()
+            .remove("singleton_ever_owned");
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let resealed = SealedRegistrySnapshot {
+            signature_hex: signer.sign_snapshot(&bytes),
+            snapshot: bytes,
+        };
+
+        assert!(
+            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).is_err(),
+            "an old-format snapshot holding a tombstoned singleton application must not \
+             restore; the refusal leaves no registry installed"
+        );
+    }
+
     // -- refused commands must plant nothing ---------------------------------------
 
     /// A suspended application, ready for a reactivation attempt.
@@ -2738,11 +3126,16 @@ mod tests {
 
     // -- guarantee probes ------------------------------------------------------------------
     //
-    // Each probe performs a forbidden act and then asserts what the registry HOLDS — never
-    // which error came back. `scripts/falsify_guards.py` reruns them with guards disabled: a
-    // probe that stays green under a mutation proves the mutated line does not carry the
-    // guarantee, whatever its error message claims. Error variants are error-message contracts
-    // and are proved by the ordinary tests above, not here.
+    // Each probe performs a forbidden act and then asserts the resulting state — never WHICH
+    // error came back. Most probes read domain state directly. The restore probes below are
+    // absence probes: `restore_sealed` constructs a fresh registry, so the forbidden state's
+    // absence IS "no registry exists", and they assert that absence through the call's outcome
+    // without ever reading the error's identity. The singleton-lifetime probe does the same for
+    // its seal half: a refused seal produces no snapshot, and Err IS that absence.
+    // `scripts/falsify_guards.py` reruns them with guards disabled: a probe that stays green
+    // under a mutation proves the mutated line does not carry the guarantee, whatever its error
+    // message claims. Error variants are error-message contracts and are proved by the ordinary
+    // tests above, not here.
 
     /// The same attack after a suspension, which revokes the live credential.
     ///
@@ -2951,18 +3344,20 @@ mod tests {
             Some(ApplicationLifecycleState::Suspended),
             "the refused reactivation must not have changed state"
         );
+        // Direct ledger state — the same fact `resolve_application` would walk to — rather than
+        // the resolution call's outcome: the planted reference must be bound to nothing.
         assert!(
             registry
-                .resolve_application(
-                    &cred("cred-planted"),
-                    Environment::Production,
-                    UnixSeconds(4_000)
-                )
-                .is_err(),
-            "the planted reference must not be bound to anything"
+                .credentials
+                .binding(&cred("cred-planted"))
+                .is_none(),
+            "the planted reference must be bound to nothing"
         );
     }
 
+    /// Absence probe: `restore_sealed` constructs a fresh registry, so the forbidden state's
+    /// absence IS "no registry exists". The probe reads that absence from the call's outcome
+    /// and never reads which error refused.
     #[test]
     fn probe_a_snapshot_signed_by_a_foreign_key_never_becomes_a_registry() {
         let registry = registry_with_one_application();
@@ -2978,6 +3373,9 @@ mod tests {
     /// Everything except the record's own `application` field is aliased consistently — the
     /// history, the credential epochs, the reference bindings — so the record/key disagreement
     /// is the ONLY defect, and the guard that compares them is the only line that can refuse.
+    ///
+    /// Absence probe: the forbidden state's absence IS "no registry exists", read from the
+    /// call's outcome; which error refused is never read.
     #[test]
     fn probe_a_snapshot_with_a_disagreeing_map_key_never_becomes_a_registry() {
         let registry = registry_with_one_application();
@@ -3023,6 +3421,8 @@ mod tests {
         );
     }
 
+    /// Absence probe: the forbidden state's absence IS "no registry exists", read from the
+    /// call's outcome; which error refused is never read.
     #[test]
     fn probe_a_snapshot_with_a_forged_former_tenant_never_becomes_a_registry() {
         let mut registry = registry_with_one_application();
@@ -3049,6 +3449,8 @@ mod tests {
         );
     }
 
+    /// Absence probe: the forbidden state's absence IS "no registry exists", read from the
+    /// call's outcome; which error refused is never read.
     #[test]
     fn probe_a_snapshot_with_a_serving_app_and_no_active_credential_never_becomes_a_registry() {
         let mut registry = registry_with_one_application();
@@ -3073,6 +3475,117 @@ mod tests {
         assert!(
             ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).is_err(),
             "a serving application with no active credential must not restore"
+        );
+    }
+
+    /// The singleton "exactly one application" bound, attacked on all three enforcement
+    /// points in one probe.
+    ///
+    /// Upper bound, over the tenant's lifetime: tombstone the singleton's application and
+    /// attempt a second registration under it. The registry must still hold exactly the
+    /// original application — resolvable, as tombstoned — and no record for the second.
+    ///
+    /// Restart bound, the same upper bound across the persistence boundary: seal the
+    /// tombstoned state, rehydrate a fresh registry from the sealed bytes, and attempt the
+    /// second registration AGAIN against the restored registry. The refusal must come from
+    /// the persisted lifetime record, not from anything still in memory: the restored
+    /// registry must hold no second application and still resolve exactly the original.
+    ///
+    /// Lower bound, at the persistence boundary: a singleton tenant that never received its
+    /// application must yield no snapshot at all. This half is an absence probe: a refused
+    /// seal constructs nothing, so reading the call's Err IS asserting the snapshot's
+    /// absence; which error refused is never read.
+    #[test]
+    fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
+        let mut registry = ApplicationRegistry::new();
+        registry
+            .register_tenant(
+                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+        registry
+            .register_application(registration(
+                "app-solo",
+                "tenant-solo",
+                "cred-solo",
+                "attempt-1",
+            ))
+            .unwrap();
+        for (to, at) in [
+            (ApplicationLifecycleState::Decommissioning, 3_000),
+            (ApplicationLifecycleState::Tombstoned, 3_001),
+        ] {
+            transition_to(&mut registry, "app-solo", to, RecordedApprovals::none(), at).unwrap();
+        }
+
+        // Attack the upper bound: a second application over the tenant's lifetime. Its
+        // outcome is ignored; only the state afterwards matters.
+        let _ = registry.register_application(registration(
+            "app-second",
+            "tenant-solo",
+            "cred-second",
+            "attempt-2",
+        ));
+
+        assert!(
+            registry.application(&app("app-second")).is_none(),
+            "a second application must not be installed over the tenant's lifetime"
+        );
+        assert!(
+            matches!(
+                registry.resolve_application(
+                    &cred("cred-solo"),
+                    Environment::Production,
+                    UnixSeconds(4_000)
+                ),
+                Ok(ResolutionOutcome::Tombstoned { application })
+                    if application == app("app-solo")
+            ),
+            "the registry must still resolve exactly the original application"
+        );
+
+        // Attack the restart bound: the lifetime record must outlive seal/restore. Rehydrate
+        // a fresh registry from the sealed bytes and repeat the attack against it; only the
+        // persisted record can refuse there, because nothing else carried over.
+        let sealed = registry.seal(&signer()).unwrap();
+        let mut restarted =
+            ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer())).unwrap();
+        let _ = restarted.register_application(registration(
+            "app-after-restart",
+            "tenant-solo",
+            "cred-after-restart",
+            "attempt-3",
+        ));
+
+        assert!(
+            restarted.application(&app("app-after-restart")).is_none(),
+            "a second application must not be installed after a restart either"
+        );
+        assert!(
+            matches!(
+                restarted.resolve_application(
+                    &cred("cred-solo"),
+                    Environment::Production,
+                    UnixSeconds(4_000)
+                ),
+                Ok(ResolutionOutcome::Tombstoned { application })
+                    if application == app("app-solo")
+            ),
+            "the restarted registry must still resolve exactly the original application"
+        );
+
+        // Attack the lower bound: a singleton tenant that never received its application.
+        let mut awaiting = ApplicationRegistry::new();
+        awaiting
+            .register_tenant(
+                tenant("tenant-lonely", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+        assert!(
+            awaiting.seal(&signer()).is_err(),
+            "no snapshot may exist while a singleton tenant still awaits its one application"
         );
     }
 }

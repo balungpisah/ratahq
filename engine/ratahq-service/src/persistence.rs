@@ -53,6 +53,16 @@
 //!   reproduce, which is worse than stopping. So the service stops, and the restart that clears
 //!   it discards memory wholesale.
 //!
+//! - **The singleton seal gate can poison a service whose memory is legally ahead.** A commit
+//!   whose effect leaves a system-created singleton tenant awaiting its application succeeds in
+//!   memory — that transient is legal there — but the seal that follows refuses, and a failed
+//!   seal poisons the [`PersistedService`]: every later write refuses until an operator restart
+//!   reloads the last durable state and discards the awaiting singleton. A singleton tenant and
+//!   its application must therefore be created in ONE command. The mirror image at start-up: a
+//!   snapshot written before the seal gate existed that holds an awaiting singleton still
+//!   loads — restore has no such check — and then poisons on the next commit, for exactly the
+//!   same reason.
+//!
 //! # What is durable, and what is not
 //!
 //! **Only the registry.** [`ratahq_store::Store`] has one control-plane pair,
@@ -176,6 +186,62 @@ impl<S: Store> PersistedService<S> {
     /// The durable revision this service last saw.
     pub fn revision(&self) -> Option<SnapshotRevision> {
         self.revision
+    }
+
+    /// Seal the whole service state, anchored to the durable revision this service last saw.
+    ///
+    /// Refuses before any durable write has happened: a seal with no revision would be a
+    /// freshness anchor that does not exist, and restoring it could never be checked against a
+    /// current store revision. There is no revision-less seal.
+    pub fn seal_state(&self) -> Result<crate::service::SealedServiceState, ServiceError> {
+        let revision = self.revision.ok_or_else(|| ServiceError::StartRefused {
+            detail: "no durable revision has been read or written yet, so the seal has no \
+                     freshness anchor to bind"
+                .to_owned(),
+        })?;
+        self.service.seal(revision)
+    }
+
+    /// Restore a whole sealed service state, checking it against the store's OWN current
+    /// revision.
+    ///
+    /// Restores are fresh when the store is reachable and the revision is current. This is the
+    /// caller that reads the revision: it asks the store for the operator's current snapshot
+    /// and hands that revision to [`crate::service::RataHqService::restore_sealed`]. An
+    /// unreachable store fails that read and refuses with
+    /// [`ServiceError::DurableStateUnreadable`] — it never falls back to skipping the
+    /// comparison. A store that holds no snapshot has no current revision for the sealed state
+    /// to match, and refuses as [`ServiceError::StaleSealedState`].
+    ///
+    /// The returned service is the restored one; nothing is written to the store here.
+    pub async fn restore_sealed_state(
+        config: ServiceConfig,
+        store: &S,
+        sealed: &crate::service::SealedServiceState,
+    ) -> Result<RataHqService, ServiceError> {
+        let operator = config.operator.clone();
+        let stored = store
+            .get_registry_snapshot(&operator)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: format!(
+                    "the store could not be reached to establish the current revision for a \
+                     sealed-state restore: {error}"
+                ),
+            })?;
+        let current_revision = match stored {
+            Some(stored) => stored.revision,
+            None => {
+                return Err(ServiceError::StaleSealedState {
+                    detail: format!(
+                        "sealed at revision {} but the store holds no snapshot for this \
+                         operator, so no revision is current",
+                        sealed.revision
+                    ),
+                });
+            }
+        };
+        RataHqService::restore_sealed(config, sealed, current_revision)
     }
 
     /// Run one command that bypasses the authorization pipeline, then make it durable.

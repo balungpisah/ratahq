@@ -24,7 +24,7 @@ use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
     PersistedService, ServiceConfig, ServiceError,
     custody::CustodyMaterial,
-    service::{MaintenanceToken, RataHqService},
+    service::{InstanceId, MaintenanceToken, RataHqService},
 };
 use ratahq_store::{
     JournalRecord, SealedRegistrySnapshot, SnapshotRevision, Store, StoreError,
@@ -53,6 +53,7 @@ const CREDENTIAL: &str = "cred-durable";
 fn config() -> ServiceConfig {
     ServiceConfig {
         operator: OperatorPrincipal::new(OPERATOR).unwrap(),
+        instance_id: InstanceId::new("instance-durable-v1").unwrap(),
         control_scope: (
             ratahq_authz::TenantId::new("tenant-control").unwrap(),
             ratahq_authz::ApplicationId::new("app-control").unwrap(),
@@ -118,8 +119,14 @@ fn quota() -> QuotaProfile {
 }
 
 fn tenant_record() -> TenantRecord {
+    tenant_record_for(TENANT)
+}
+
+/// A tenant record under a caller-named tenant, for attacks and expectations that must not
+/// collide with the seeded [`TENANT`].
+fn tenant_record_for(tenant: &str) -> TenantRecord {
     TenantRecord::new(TenantRecordWire {
-        tenant: TenantId::new(TENANT).unwrap(),
+        tenant: TenantId::new(tenant).unwrap(),
         kind: TenantKind::Ordinary,
         display: display(),
         accountable_operator: OperatorReference::new("operator-north").unwrap(),
@@ -991,12 +998,159 @@ async fn bootstrap_is_open_on_empty_durable_state() {
 }
 
 // ---------------------------------------------------------------------------
+// The freshness anchor: a sealed whole state binds the store revision it was sealed at.
+//
+// Restores are fresh when the store is reachable and the revision is current — and these
+// tests name both halves of that sentence: an older sealed state refuses, an unreachable
+// store refuses, and a seal taken before any revision exists refuses.
+// ---------------------------------------------------------------------------
+
+/// Register the second tenant through a commit, using a token minted by a service started
+/// from the SAME custody AND the SAME configured instance id. Under instance binding, same
+/// secrets alone no longer suffice: acceptance depends on the same custody and the same
+/// configured instance id, which is what lets the durable revision advance a second time here.
+async fn advance_with_second_tenant(store: &TestStore) -> SnapshotRevision {
+    let (_bare, token) = RataHqService::start(config()).unwrap();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .commit(|service| {
+            service
+                .registry_administration(&token)?
+                .register_tenant(
+                    second_tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )
+                .map_err(ServiceError::from)
+        })
+        .await
+        .unwrap();
+    service.revision().unwrap()
+}
+
+#[tokio::test]
+async fn a_sealed_state_restores_when_its_revision_is_the_stores_current_one() {
+    let store = TestStore::default();
+    let sealed = {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.bootstrap(seed).await.unwrap();
+        service.seal_state().unwrap()
+    };
+
+    let restored = PersistedService::restore_sealed_state(config(), &store, &sealed)
+        .await
+        .unwrap();
+    assert_eq!(restored.registry().tenant_count(), 1);
+    assert_eq!(restored.registry().application_count(), 1);
+}
+
+#[tokio::test]
+async fn an_older_sealed_state_refuses_once_the_store_revision_has_moved_on() {
+    let store = TestStore::default();
+
+    // Sealed at revision 1.
+    let older_sealed = {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.bootstrap(seed).await.unwrap();
+        service.seal_state().unwrap()
+    };
+
+    // The store moves to revision 2 with newer content.
+    assert_eq!(
+        advance_with_second_tenant(&store).await,
+        SnapshotRevision(2)
+    );
+
+    let error = PersistedService::restore_sealed_state(config(), &store, &older_sealed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ServiceError::StaleSealedState { .. }),
+        "a sealed state behind the store's revision must refuse: {error:?}"
+    );
+
+    // The refusal left the newer durable state untouched.
+    let after = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(after.service().registry().tenant_count(), 2);
+}
+
+/// An unreachable store cannot supply a current revision, so the restore refuses instead of
+/// skipping the comparison. "Could not check" is never reported as "checked".
+#[tokio::test]
+async fn a_sealed_state_restore_refuses_when_the_store_cannot_be_read() {
+    let store = TestStore::default();
+    let sealed = {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.bootstrap(seed).await.unwrap();
+        service.seal_state().unwrap()
+    };
+
+    store.set_fault(Fault::FailAndBlindObservation);
+    let error = PersistedService::restore_sealed_state(config(), &store, &sealed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ServiceError::DurableStateUnreadable { .. }),
+        "an unreachable store must refuse the restore, not skip the revision check: {error:?}"
+    );
+}
+
+/// A store with no snapshot has no current revision for a sealed state to match.
+#[tokio::test]
+async fn a_sealed_state_restore_refuses_against_a_store_that_holds_nothing() {
+    let store = TestStore::default();
+    // A sealed state from another, seeded store — same operator, so the restore is attempted
+    // against the empty one.
+    let sealed = {
+        let mut service = PersistedService::start(config(), TestStore::default())
+            .await
+            .unwrap();
+        service.bootstrap(seed).await.unwrap();
+        service.seal_state().unwrap()
+    };
+
+    let error = PersistedService::restore_sealed_state(config(), &store, &sealed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ServiceError::StaleSealedState { .. }),
+        "{error:?}"
+    );
+}
+
+/// No revision, no seal: a service that has neither read nor written a durable revision has
+/// nothing to anchor the freshness check to, and refuses rather than minting an anchor-less
+/// sealed state.
+#[tokio::test]
+async fn a_seal_before_any_durable_revision_refuses_for_lack_of_an_anchor() {
+    let service = PersistedService::start(config(), TestStore::default())
+        .await
+        .unwrap();
+    let error = service.seal_state().unwrap_err();
+    assert!(
+        matches!(error, ServiceError::StartRefused { .. }),
+        "{error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Guarantee probes.
 //
-// Each probe performs a forbidden act and then asserts what the service and the store HOLD —
-// never which error came back. `scripts/falsify_guards.py` reruns them with guards disabled;
-// a probe that stays green under a mutation proves the mutated line does not carry the
-// guarantee. Error variants are proved by the ordinary tests above, not here.
+// Each probe performs a forbidden act and then asserts the resulting state — never WHICH
+// error came back. The probes here read domain state directly: what the service and the
+// store HOLD after the attack, and what any restored service holds. Where a probe asserts
+// that a forbidden object was never constructed (a restore that must produce no service),
+// it reads that absence from the call's outcome — the outcome IS the absence — without ever
+// reading the error's identity. `scripts/falsify_guards.py` reruns them with guards
+// disabled; a probe that stays green under a mutation proves the mutated line does not
+// carry the guarantee. Error variants are proved by the ordinary tests above, not here.
 // ---------------------------------------------------------------------------
 
 fn second_tenant_record() -> TenantRecord {
@@ -1115,5 +1269,160 @@ fn probe_a_foreign_maintenance_token_changes_nothing() {
         ours.registry().tenant_count(),
         0,
         "a foreign token must not have opened the registry"
+    );
+}
+
+/// Two services started from IDENTICAL custody secrets are the same key authority — but they
+/// are distinct running instances, and they must not share a maintenance token.
+///
+/// The token's binding folds the operator-supplied instance id into the authority digest, so
+/// distinct instance ids derive distinct tokens. What the code holds is exactly that:
+/// DISTINCT instance ids ⇒ distinct tokens, because distinct derivation inputs cannot
+/// collide under the digest. What it does NOT hold is the uniqueness of the ids themselves —
+/// two deployments handed the same id and the same secrets still share a token; that half is
+/// deployment-held.
+///
+/// The probe performs the forbidden act — spends service A's token on service B's
+/// administration door and, if it opens, registers the attacker's tenant — and then asserts
+/// what service B HOLDS. It never asserts which error came back.
+#[test]
+fn probe_identical_custody_with_distinct_instance_ids_does_not_share_a_token() {
+    // Identical custody secrets, distinct instance ids.
+    let mut config_a = config();
+    config_a.instance_id = InstanceId::new("instance-alpha").unwrap();
+    let mut config_b = config();
+    config_b.instance_id = InstanceId::new("instance-beta").unwrap();
+    let (mut service_a, token_a) = RataHqService::start(config_a).unwrap();
+    let (mut service_b, token_b) = RataHqService::start(config_b).unwrap();
+
+    // Service A seeds its own registry with its own token.
+    if let Ok(registry) = service_a.registry_administration(&token_a) {
+        let _ = registry.register_tenant(
+            tenant_record(),
+            RegistryRole::TenantApplicationAdministrator,
+        );
+    }
+    assert!(
+        service_a
+            .registry()
+            .tenant(&TenantId::new(TENANT).unwrap())
+            .is_some(),
+        "service A's own token must open its own registry and seed the tenant"
+    );
+
+    // The attack: spend service A's token on service B's administration door and, if it
+    // opens, register the attacker's tenant.
+    if let Ok(registry) = service_b.registry_administration(&token_a) {
+        let _ = registry.register_tenant(
+            tenant_record_for("tenant-attacker"),
+            RegistryRole::TenantApplicationAdministrator,
+        );
+    }
+
+    // Service B's resulting state: no mutation landed.
+    assert_eq!(
+        service_b.registry().tenant_count(),
+        0,
+        "service A's token must not have opened service B's registry: the two instances \
+         share custody secrets, but their instance ids differ"
+    );
+    assert!(
+        service_b
+            .registry()
+            .tenant(&TenantId::new("tenant-attacker").unwrap())
+            .is_none(),
+        "the attacker's tenant must not resolve on service B"
+    );
+
+    // And service B's own token still opens B: the refusal above is the foreign instance
+    // binding, not the door being closed to everyone.
+    service_b
+        .registry_administration(&token_b)
+        .unwrap()
+        .register_tenant(
+            tenant_record_for("tenant-expected"),
+            RegistryRole::TenantApplicationAdministrator,
+        )
+        .unwrap();
+    assert!(
+        service_b
+            .registry()
+            .tenant(&TenantId::new("tenant-expected").unwrap())
+            .is_some(),
+        "service B under its own token must still resolve the expected tenant"
+    );
+}
+
+/// A complete OLDER sealed state must never become what the system resolves once the store
+/// has moved on.
+///
+/// The probe runs the attack twice. First the older state as-is against the newer current
+/// revision. Then the same state with its revision field rewritten to the current one — the
+/// form that only fails because the revision is INSIDE the signed binding; a field merely
+/// beside it could be swapped while every signature still verified. Outcomes are ignored;
+/// the probe asserts what any restored service HOLDS and what the durable store still
+/// resolves — never which error came back.
+#[tokio::test]
+async fn probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state() {
+    let store = TestStore::default();
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+
+    // Revision 1: one tenant and its application, sealed whole.
+    let older_sealed = {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.bootstrap(seed).await.unwrap();
+        service.seal_state().unwrap()
+    };
+
+    // Revision 2: a second tenant becomes the newer durable content.
+    assert_eq!(
+        advance_with_second_tenant(&store).await,
+        SnapshotRevision(2)
+    );
+    let current = store
+        .get_registry_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+
+    // The attack: install the older state — as-is, and with its revision rewritten to the
+    // store's current one.
+    let mut rewritten = older_sealed.clone();
+    rewritten.revision = current;
+    for candidate in [&rewritten, &older_sealed] {
+        if let Ok(restored) =
+            PersistedService::restore_sealed_state(config(), &store, candidate).await
+        {
+            assert_eq!(
+                restored.registry().tenant_count(),
+                2,
+                "an older sealed state must never be what a restore resolves: the store \
+                 holds two tenants, this restored state would serve a different registry"
+            );
+        }
+    }
+
+    // And the durable state still resolves the NEWER content, whatever the attack returned.
+    let after = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        after.service().registry().tenant_count(),
+        2,
+        "the newer tenant must still be what the durable registry holds"
+    );
+    assert_eq!(
+        after.revision(),
+        Some(SnapshotRevision(2)),
+        "the store must still be at the revision the older state tried to supersede"
+    );
+    assert!(
+        after
+            .service()
+            .registry()
+            .application(&ApplicationId::new(APPLICATION).unwrap())
+            .is_some(),
+        "the newer registry still holds the application the older seal also named"
     );
 }

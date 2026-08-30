@@ -117,7 +117,13 @@ impl DirectorySnapshotVerifyingKey {
 }
 
 /// Domain separator for the signature that binds a whole sealed service state together.
-pub const SERVICE_STATE_SIGNING_DOMAIN: &str = "ratahq:service:sealed-state-binding:v1";
+///
+/// `v2` because the signed payload gained the durable revision field: a `v1` binding signed
+/// only the five component digests, which proves the five were sealed together but not WHEN
+/// in the store's history — a complete older state still restored. The revision is a field
+/// of the signed message, not metadata beside it, so it cannot be stripped or rewritten
+/// while the signature still verifies.
+pub const SERVICE_STATE_SIGNING_DOMAIN: &str = "ratahq:service:sealed-state-binding:v2";
 
 /// A directory snapshot plus its detached signature.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -134,14 +140,24 @@ pub struct SealedDirectorySnapshot {
 /// directory from an older snapshot can be spliced onto a newer session authority: every
 /// signature verifies individually, and a principal withdrawn in the newer state is restored
 /// with authority it no longer has.
-pub(crate) fn state_binding_message(components: [&[u8]; 5]) -> Vec<u8> {
-    let digests: Vec<String> = components
+///
+/// Nor does it prove the composite is *current*, which is why the store revision is a field of
+/// the signed message: sealing binds the five digests to the revision the durable row held at
+/// sealing time, and restore recomputes the same message from the sealed state's own revision.
+/// A revision outside the binding could be stripped while every signature still verified, and
+/// a complete OLDER state would restore.
+pub(crate) fn state_binding_message(
+    components: [&[u8]; 5],
+    revision: ratahq_store::SnapshotRevision,
+) -> Vec<u8> {
+    let mut fields: Vec<String> = components
         .iter()
         .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)))
         .collect();
+    fields.push(format!("revision:{}", revision.0));
     canonical_message(
         SERVICE_STATE_SIGNING_DOMAIN,
-        digests.iter().map(String::as_str),
+        fields.iter().map(String::as_str),
     )
 }
 
@@ -252,18 +268,48 @@ mod tests {
         }
     }
 
-    /// Every signing domain in the workspace, compared pairwise.
+    /// Every signing and digest domain defined anywhere in the workspace, compared pairwise.
     ///
-    /// This used to compare the directory domain against identity alone while claiming to cover
-    /// them all. A domain that collided with authn or authz would have passed.
+    /// `ratahq-service` depends on every other workspace crate (authn, authz, engine, identity,
+    /// store, tenancy), so this test is the one place that can import every domain constant and
+    /// compare the constants themselves — no duplicated literals, which is exactly what lets a
+    /// collision hide (a copy can drift or match by accident without touching the real thing).
+    /// The list must stay in lockstep with the workspace grep for `"ratahq:*:v*"` domain
+    /// literals; the only such literal not imported here is `"ratahq:control-receipt:v1"` at a
+    /// test call site inside `ratahq-authn`, which cannot depend on `ratahq-engine`
+    /// (dependency direction) — its constant is `ratahq_engine::admission::RECEIPT_SIGNING_DOMAIN`
+    /// and it IS included below. `ratahq-store` defines no signing domain.
     #[test]
     fn every_signing_domain_in_the_workspace_is_distinct() {
         let domains = [
+            // ratahq-service
             DIRECTORY_SNAPSHOT_SIGNING_DOMAIN,
             SERVICE_STATE_SIGNING_DOMAIN,
+            // ratahq-authn
+            ratahq_authn::fact::AUTHENTICATION_FACT_DIGEST_DOMAIN,
+            ratahq_authn::journal::AUTHN_JOURNAL_DIGEST_DOMAIN,
+            ratahq_authn::provider::ASSERTION_DIGEST_DOMAIN,
+            ratahq_authn::provider::PROVIDER_ASSERTION_SIGNING_DOMAIN,
+            ratahq_authn::session::SESSION_CLAIM_SIGNING_DOMAIN,
+            ratahq_authn::session::SESSION_ID_VERIFIER_DOMAIN,
+            ratahq_authn::SESSION_AUTHORITY_SNAPSHOT_SIGNING_DOMAIN,
+            ratahq_authn::SUBJECT_BINDING_DOMAIN,
+            // ratahq-authz
+            ratahq_authz::PDP_SNAPSHOT_SIGNING_DOMAIN,
+            // ratahq-engine (the control-receipt domain)
+            ratahq_engine::admission::RECEIPT_SIGNING_DOMAIN,
+            // ratahq-identity
             ratahq_identity::snapshot::REGISTER_SNAPSHOT_SIGNING_DOMAIN,
+            // ratahq-tenancy
             ratahq_tenancy::snapshot::REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
         ];
+        // The workspace defines exactly these fourteen. If a new domain constant appears, this
+        // count and the array must grow together, or the new domain escapes the check.
+        assert_eq!(
+            domains.len(),
+            14,
+            "domain inventory drifted from the workspace"
+        );
         for (index, domain) in domains.iter().enumerate() {
             for other in domains.iter().skip(index + 1) {
                 assert_ne!(domain, other, "two signing domains collide");

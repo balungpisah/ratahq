@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 
 use ratahq_authn::domain::UnixSeconds;
 use ratahq_authn::{
-    AssuranceCatalog,
+    AssuranceCatalog, RevocationCause,
     domain::SubjectBindingHandle,
     fact::AuthenticationFact,
     provider::ProviderRouteRegistry,
@@ -41,7 +41,10 @@ use ratahq_authz::{
     pdp::PolicyDecisionPoint,
 };
 use ratahq_engine::OperatorPrincipal;
-use ratahq_tenancy::{domain::RegistryRole, registry::ApplicationRegistry};
+use ratahq_tenancy::{
+    domain::{ApplicationLifecycleState, RegistryRole},
+    registry::ApplicationRegistry,
+};
 
 use ratahq_identity::{
     capability::{ConstitutionalBootstrap, RoleCapability},
@@ -57,10 +60,58 @@ use crate::{
     error::ServiceError,
 };
 
+/// The identity of one RUNNING instance of the service, supplied by the operator.
+///
+/// Two services started from identical custody secrets are the same key authority. They are
+/// still two running instances, and their maintenance tokens must not be interchangeable — so
+/// the token is bound to a digest over the key authority AND this identifier, and the
+/// administration check compares against that instance-bound value.
+///
+/// # What this type does and does not hold
+///
+/// The code holds one half of the guarantee exactly: DISTINCT instance ids over identical
+/// custody secrets derive distinct token bindings, because distinct inputs to the digest
+/// cannot collide. It cannot hold the other half — that two deployments were actually handed
+/// DISTINCT ids. Two instances configured with the same id and the same secrets still share a
+/// token, and nothing in this process can observe that. Instance-id uniqueness is
+/// deployment-held; see the crate documentation's residual-floor section.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstanceId(String);
+
+impl InstanceId {
+    /// Build an instance id, refusing one that names nothing.
+    ///
+    /// An empty or whitespace-only id contributes nothing to the token binding — every
+    /// instance would derive the same binding, which is precisely the shared-token defect
+    /// this type exists to make configurable away. The id must be unique per running
+    /// instance; enforcing that uniqueness is the deployment's work, not this type's.
+    pub fn new(id: impl Into<String>) -> Result<Self, ServiceError> {
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(ServiceError::StartRefused {
+                detail: "the instance id is empty; it must name this running instance, and \
+                         must be unique per running instance"
+                    .to_owned(),
+            });
+        }
+        Ok(Self(id))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Everything the service needs to start. All of it is operator-supplied configuration; none of
 /// it comes from an artifact the service later reads.
 pub struct ServiceConfig {
     pub operator: OperatorPrincipal,
+    /// The identity of this running instance, bound into the maintenance token at start.
+    ///
+    /// Must be unique per running instance. Two services started from identical custody
+    /// secrets derive distinct maintenance tokens exactly when their instance ids differ;
+    /// the uniqueness of the ids themselves is deployment-held — see [`InstanceId`].
+    pub instance_id: InstanceId,
     /// The tenant and application enrolment and withdrawal are authorized against.
     ///
     /// The principal directory is service-wide: an enrolment is not about any one tenant's
@@ -119,15 +170,21 @@ pub struct RequestedPermission {
 /// Not `Clone`, not `Deserialize`, no public constructor. Returned exactly once, by
 /// [`RataHqService::start`].
 pub struct MaintenanceToken {
-    /// Which authority this token opens. A zero-sized token opened every service, because there
-    /// was nothing in it to compare: starting a throwaway service yielded a token that worked
-    /// on any other. This binds it to the custody it came from.
-    authority: String,
+    /// The instance binding this token opens. A zero-sized token opened every service, because
+    /// there was nothing in it to compare: starting a throwaway service yielded a token that
+    /// worked on any other. Binding it to the custody alone still shared one token between
+    /// every service started from the same secrets — they are the same key authority. The
+    /// binding is a digest over that authority AND the instance id this service was started
+    /// with, so two services from identical secrets hold distinct tokens exactly when their
+    /// instance ids differ. Uniqueness of the ids themselves is deployment-held, not
+    /// code-enforced — two instances handed the same id and the same secrets still share a
+    /// token.
+    binding: String,
 }
 
 impl MaintenanceToken {
-    pub(crate) fn authority(&self) -> &str {
-        &self.authority
+    pub(crate) fn binding(&self) -> &str {
+        &self.binding
     }
 }
 
@@ -173,8 +230,12 @@ impl RataHqService {
     /// path, not the scarcity of the token.
     pub fn start(config: ServiceConfig) -> Result<(Self, MaintenanceToken), ServiceError> {
         let control_scope = config.control_scope.clone();
-        let custody = ServiceCustody::establish(config.custody)?;
-        let authority = custody.authority_id();
+        let custody = ServiceCustody::establish(config.custody, &config.instance_id)?;
+        // The token binds to THIS instance, not merely to the key authority: two services
+        // started from identical custody secrets are the same authority but distinct running
+        // instances, and their tokens must not be interchangeable. The binding folds the
+        // configured instance id into the authority digest.
+        let binding = custody.instance_binding().to_owned();
         let (identity, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
         let sessions = SessionAuthority::new(
             custody.session_verification()?,
@@ -194,7 +255,7 @@ impl RataHqService {
                 registry: ApplicationRegistry::new(),
                 custody,
             },
-            MaintenanceToken { authority },
+            MaintenanceToken { binding },
         ))
     }
 
@@ -245,6 +306,12 @@ impl RataHqService {
     /// seam. Prefer the typed commands — [`Self::register_tenant`],
     /// [`Self::register_application`], [`Self::transition_application`] — for anything a session
     /// should authorize.
+    ///
+    /// One consequence is worth naming exactly: session-revocation propagation is carried by the
+    /// typed [`Self::transition_application`], so a suspension driven through THIS door advances
+    /// the registry's lifecycle and revokes the credential epoch, but does not advance the
+    /// session authority's family epoch. A caller that transitions through here owns any
+    /// matching session revocation itself.
     pub fn registry_administration(
         &mut self,
         token: &MaintenanceToken,
@@ -608,7 +675,15 @@ impl RataHqService {
     /// Every component is signed, the directory included. A snapshot that could be restored
     /// without a signature would let whoever supplies it appoint themselves an administrator,
     /// which is the forgery the whole pipeline exists to prevent.
-    pub fn seal(&self) -> Result<SealedServiceState, ServiceError> {
+    ///
+    /// `revision` is the durable store revision this state is anchored to — the one the caller
+    /// last read from or wrote to the store. It is a field of the signed binding, not metadata
+    /// beside it, so restore can refuse a sealed state whose revision is not current: the
+    /// signature proves the five components and this revision were sealed as one.
+    pub fn seal(
+        &self,
+        revision: ratahq_store::SnapshotRevision,
+    ) -> Result<SealedServiceState, ServiceError> {
         let Self {
             identity,
             sessions,
@@ -631,13 +706,16 @@ impl RataHqService {
         let registry_sealed = registry.seal(custody.registry_snapshot())?;
 
         let binding_signature_hex = custody.directory_snapshot().sign_message(
-            &crate::directory_snapshot::state_binding_message([
-                &identity_sealed.snapshot,
-                &sessions_sealed.snapshot,
-                &decisions_sealed.snapshot,
-                &directory_bytes,
-                &registry_sealed.snapshot,
-            ]),
+            &crate::directory_snapshot::state_binding_message(
+                [
+                    &identity_sealed.snapshot,
+                    &sessions_sealed.snapshot,
+                    &decisions_sealed.snapshot,
+                    &directory_bytes,
+                    &registry_sealed.snapshot,
+                ],
+                revision,
+            ),
         );
 
         Ok(SealedServiceState {
@@ -650,6 +728,7 @@ impl RataHqService {
                 signature_hex,
             },
             binding_signature_hex,
+            revision,
         })
     }
 
@@ -659,22 +738,61 @@ impl RataHqService {
     /// is verified under the key the operator configured before any of it is installed, and the
     /// service is only assembled once every component has verified: a partially restored
     /// service would be a service whose state nobody signed.
+    ///
+    /// # Freshness
+    ///
+    /// Restores are fresh when the store is reachable and the revision is current.
+    /// `current_revision` is the revision the caller has JUST read from the durable store; the
+    /// sealed state refuses unless its own bound revision equals it exactly. An older sealed
+    /// revision would roll durable state back to a complete but superseded one; a sealed
+    /// revision the store has never reached claims a lineage the store does not know. Either
+    /// difference refuses with [`ServiceError::StaleSealedState`]. A caller that cannot reach
+    /// the store cannot supply a current revision, and must refuse rather than call this with a
+    /// guess — there is no argument shape that skips the comparison.
+    ///
+    /// # Instance binding
+    ///
+    /// The instance id arrives through `config`, exactly as at start. The restored service's
+    /// administration check binds to THAT configured id, not to any instance that sealed the
+    /// state: a maintenance token minted by the sealing instance is foreign to a restore under
+    /// a different instance id, and only a token derived from the restoring instance's own
+    /// custody and configured id can open its administration doors.
     pub fn restore_sealed(
         config: ServiceConfig,
         sealed: &SealedServiceState,
+        current_revision: ratahq_store::SnapshotRevision,
     ) -> Result<Self, ServiceError> {
-        let custody = ServiceCustody::establish(config.custody)?;
+        let custody = ServiceCustody::establish(config.custody, &config.instance_id)?;
 
-        // The binding first: it is the only check that can tell a spliced composite from a
-        // state that was actually sealed as one.
+        // The freshness anchor: the sealed state names the store revision it was sealed at,
+        // and it must BE the store's current revision — equality, not "not newer". Equality
+        // is what an unreachable store cannot fake, because the caller cannot supply a value
+        // it did not read.
+        if sealed.revision != current_revision {
+            return Err(ServiceError::StaleSealedState {
+                detail: format!(
+                    "sealed at revision {} but the store is at revision {}",
+                    sealed.revision, current_revision
+                ),
+            });
+        }
+
+        // The binding next — the freshness comparison above ran first, and both refuse before
+        // anything is installed. The binding is the only check that can tell a spliced
+        // composite from a state that was actually sealed as one. It is recomputed over the
+        // sealed state's OWN revision, which the signature therefore covers: rewriting the
+        // revision to match the store's invalidates the binding.
         custody.directory_verifying()?.verify_message(
-            &crate::directory_snapshot::state_binding_message([
-                &sealed.identity.snapshot,
-                &sealed.sessions.snapshot,
-                &sealed.decisions.snapshot,
-                &sealed.directory.snapshot,
-                &sealed.registry.snapshot,
-            ]),
+            &crate::directory_snapshot::state_binding_message(
+                [
+                    &sealed.identity.snapshot,
+                    &sealed.sessions.snapshot,
+                    &sealed.decisions.snapshot,
+                    &sealed.directory.snapshot,
+                    &sealed.registry.snapshot,
+                ],
+                sealed.revision,
+            ),
             &sealed.binding_signature_hex,
         )?;
 
@@ -732,20 +850,26 @@ impl RataHqService {
 }
 
 /// Every sealed component of the service's state, signed under the service's keys.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SealedServiceState {
     pub identity: ratahq_identity::snapshot::SealedRegisterSnapshot,
     pub sessions: ratahq_authn::authority_snapshot::SealedAuthoritySnapshot,
     pub decisions: ratahq_authz::snapshot::SealedPdpSnapshot,
     pub directory: SealedDirectorySnapshot,
     pub registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot,
-    /// A signature over the digests of all five components together.
+    /// A signature over the digests of all five components together, AND the revision.
     ///
     /// Each component proves it was sealed by this operator. Only this proves they were sealed
     /// at the same moment. Without it, components signed at different times can be spliced —
     /// an older directory onto a newer session authority — and every individual signature still
     /// verifies while the composite restores authority that was withdrawn.
     pub binding_signature_hex: String,
+    /// The durable store revision this state was sealed at.
+    ///
+    /// Not optional, by construction: a sealed state with no revision would be a freshness
+    /// check that silently skips itself. The revision is a field of the signed binding message,
+    /// so this value cannot be rewritten without invalidating `binding_signature_hex`.
+    pub revision: ratahq_store::SnapshotRevision,
 }
 
 /// What a command produced, together with the obligations its permit named.
@@ -978,6 +1102,28 @@ impl RataHqService {
     /// Transition an application's lifecycle, through the pipeline.
     ///
     /// As with registration, the request's `actor_role` is replaced by the derived role.
+    ///
+    /// # Suspension ends the application's session capacity
+    ///
+    /// The registry contract refuses a suspended application "new sessions, commands,
+    /// queries". Tenancy's own transition revokes the application's credential epoch; this
+    /// command completes the revocation by advancing the session authority's
+    /// application-family epoch once the transition has landed, so both halves of session
+    /// capacity end at the transition: sessions issued before suspension stop verifying, and
+    /// unspent authentication facts about the application stop issuing.
+    ///
+    /// Decommissioning and tombstoning deliberately do NOT carry this call. The contract's
+    /// session-ending language — "reject new sessions" — belongs to suspension alone; a
+    /// decommissioning application still settles its in-flight operations, and tombstoning is
+    /// only reachable through decommissioning, by which point the record is leaving the
+    /// registry.
+    ///
+    /// # Which path carries this
+    ///
+    /// Only this typed command does. [`Self::registry_administration`] hands the registry out
+    /// as `&mut` to a maintenance-token holder, and a transition driven through that door does
+    /// not advance the session authority: that door is the residual floor documented on it,
+    /// and a caller that transitions through it owns any matching session revocation itself.
     pub fn transition_application(
         &mut self,
         presented: &SessionId,
@@ -1005,7 +1151,9 @@ impl RataHqService {
             &owning_tenant,
             request.application.as_str(),
         )?;
-        self.admit_registry(
+        let target = request.application.clone();
+        let to = request.to;
+        let discharged = self.admit_registry(
             presented,
             now,
             "transition-application",
@@ -1014,7 +1162,20 @@ impl RataHqService {
                 request.actor_role = role;
                 Ok(registry.transition(request)?)
             },
-        )
+        )?;
+        // The transition landed, so the registry holds this identifier under its own grammar;
+        // the session authority's grammar is the same grammar, so the conversion cannot fail
+        // for an identifier the registry just acted on — the `?` guards the invariant, not a
+        // caller-reachable case.
+        if to == ApplicationLifecycleState::Suspended {
+            let family = ratahq_authn::ApplicationId::new(target.as_str())?;
+            self.sessions.revoke_application_family(
+                &family,
+                RevocationCause::ApplicationSuspension,
+                now,
+            );
+        }
+        Ok(discharged)
     }
 
     /// Resolve an application from the credential reference it presented.

@@ -64,6 +64,19 @@ pub enum TenancyError {
         existing: ApplicationId,
     },
 
+    /// The lifetime upper bound. A system-created singleton's one application is spent forever:
+    /// tombstoning clears the current-ownership entry — it must, the record is gone — but the
+    /// registry remembers the tenancy happened, and a second application under the same tenant
+    /// refuses for the tenant's whole lifetime, not only while the first application lives.
+    #[error(
+        "tenant {tenant} is a system-created singleton and already held its one application \
+         ({held}); a second is refused for the tenant's lifetime"
+    )]
+    SingletonTenantAlreadyHeldItsApplication {
+        tenant: TenantId,
+        held: ApplicationId,
+    },
+
     // -- idempotency ---------------------------------------------------------------------
     /// A different attempt against existing state. Never permission to guess or delete state.
     #[error("attempt {attempt} conflicts with existing registry state: {detail}")]
@@ -239,6 +252,16 @@ pub enum TenancyError {
     RegistryCapacityExhausted { what: &'static str, limit: usize },
 
     // -- snapshots -----------------------------------------------------------------------
+    /// The singleton lower bound, enforced at the persistence boundary. A snapshot is the
+    /// contract's durable state, and a system-created singleton tenant necessarily exists for a
+    /// moment before its application does; that window is legal in memory, but nothing in it
+    /// may be sealed.
+    #[error(
+        "the registry cannot be sealed while system-created singleton tenant {tenant} holds \
+         no application"
+    )]
+    SingletonTenantAwaitingApplication { tenant: TenantId },
+
     #[error("snapshot authority refused: {detail}")]
     SnapshotAuthorityRefused { detail: String },
 

@@ -168,7 +168,9 @@ impl ProviderAssertion {
     }
 }
 
-const ASSERTION_DIGEST_DOMAIN: &str = "ratahq:authn:provider-assertion:v1";
+/// Exported so the workspace-wide domain-distinctness check in `ratahq-service` compares the
+/// real constant instead of a duplicated literal that could silently drift or collide.
+pub const ASSERTION_DIGEST_DOMAIN: &str = "ratahq:authn:provider-assertion:v1";
 
 /// Why one assertion was not admitted by a route.
 ///
