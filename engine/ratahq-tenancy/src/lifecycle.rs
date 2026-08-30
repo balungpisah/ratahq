@@ -169,12 +169,18 @@ impl RecordedApprovals {
     pub fn new(
         approvals: impl IntoIterator<Item = ApprovalReference>,
     ) -> Result<Self, TenancyError> {
-        let recorded: Vec<ApprovalReference> = approvals.into_iter().collect();
-        if recorded.len() > Self::MAX {
-            return Err(TenancyError::RegistryCapacityExhausted {
-                what: "approvals on one lifecycle transition",
-                limit: Self::MAX,
-            });
+        // Bounded while consuming, not after. Collecting first and then checking the length
+        // means an enormous — or endless — iterator has already been allocated by the time the
+        // bound is consulted, which is the bound failing to do its job.
+        let mut recorded: Vec<ApprovalReference> = Vec::new();
+        for approval in approvals {
+            if recorded.len() == Self::MAX {
+                return Err(TenancyError::RegistryCapacityExhausted {
+                    what: "approvals on one lifecycle transition",
+                    limit: Self::MAX,
+                });
+            }
+            recorded.push(approval);
         }
         Ok(Self(recorded))
     }
@@ -460,7 +466,13 @@ impl LifecycleHistory {
     }
 
     /// Admit one transition, or refuse and leave the history untouched.
-    pub fn record(&mut self, transition: LifecycleTransition) -> Result<(), TenancyError> {
+    /// Every gate [`Self::record`] applies, with nothing mutated.
+    ///
+    /// Split out so a caller that must mutate something else first — minting a credential
+    /// epoch, say — can prove the transition will be accepted *before* it does. Recording is
+    /// then the only fallible step left, and a refusal cannot leave the other mutation behind.
+    /// `record` still re-applies every one of these: this is a pre-check, not a substitute.
+    pub fn check(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
         if self.transitions.len() >= Self::MAX_TRANSITIONS {
             return Err(TenancyError::RegistryCapacityExhausted {
                 what: "lifecycle transitions in one application history",
@@ -476,7 +488,7 @@ impl LifecycleHistory {
             });
         }
 
-        check_transition(&transition)?;
+        check_transition(transition)?;
 
         if let Some(previous) = self.last_effective_at
             && transition.effective_at <= previous
@@ -486,6 +498,12 @@ impl LifecycleHistory {
                 presented: transition.effective_at,
             });
         }
+
+        Ok(())
+    }
+
+    pub fn record(&mut self, transition: LifecycleTransition) -> Result<(), TenancyError> {
+        self.check(&transition)?;
 
         self.current = transition.to;
         self.last_effective_at = Some(transition.effective_at);

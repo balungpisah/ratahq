@@ -288,14 +288,22 @@ mod tests {
     /// them is ever renamed, this test keeps asserting about a domain that no longer exists, which
     /// is the honest cost of not taking the dependency.
     #[test]
-    fn the_signing_domain_differs_from_every_other_snapshot_domain_in_the_workspace() {
-        for foreign in [
-            // ratahq_identity::snapshot::REGISTER_SNAPSHOT_SIGNING_DOMAIN
+    /// Compared against every other signing domain in the workspace, not a chosen two.
+    fn the_signing_domain_differs_from_every_other_in_the_workspace() {
+        // `ratahq-identity` is not a dependency of this crate, so the other domains are
+        // compared as literals. That is weaker than referencing the constants — a rename there
+        // would not break this — so the workspace-wide comparison against the real constants
+        // lives in `ratahq-service`, which depends on both.
+        let domains = [
+            REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
             "ratahq:identity:register-snapshot:v1",
-            // ratahq_service::directory_snapshot::DIRECTORY_SNAPSHOT_SIGNING_DOMAIN
             "ratahq:service:principal-directory:v1",
-        ] {
-            assert_ne!(REGISTRY_SNAPSHOT_SIGNING_DOMAIN, foreign);
+            "ratahq:service:sealed-state-binding:v1",
+        ];
+        for (index, domain) in domains.iter().enumerate() {
+            for other in domains.iter().skip(index + 1) {
+                assert_ne!(domain, other);
+            }
         }
     }
 

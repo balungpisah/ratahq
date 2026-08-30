@@ -28,7 +28,7 @@
 //! # The three things this closes
 //!
 //! **1. A caller can no longer name its own role.** Every privileged command runs through
-//! [`service::RataHqService::admit`], which derives the actor and role from the verified
+//! `admit`, which derives the actor and role from the verified
 //! session's subject binding by looking it up in the service's own
 //! [`directory::PrincipalDirectory`]. [`service::RequestedPermission`] — the only request shape
 //! a caller can build — has no field for an actor or a role, so there is nothing to forge.
@@ -70,12 +70,17 @@
 //!   `&mut RataHqService` at start-up appoints the first administrator, and nothing in this
 //!   process can check that they were entitled to.
 //!
-//! - **Policy and session administration are not routed through the pipeline.**
-//!   [`service::RataHqService::policy_administration`] and
-//!   [`service::RataHqService::session_administration`] hand out `&mut` access. Who may
-//!   activate a policy or withdraw a provider route is a governance question `ratahq-authz`
-//!   does not answer, and the service will not invent an answer to it. Until that contract
-//!   exists, an in-process caller holding `&mut RataHqService` can administer both.
+//! - **Policy, session AND registry administration are not routed through the pipeline.**
+//!   [`service::RataHqService::policy_administration`],
+//!   [`service::RataHqService::session_administration`] and
+//!   [`service::RataHqService::registry_administration`] hand out `&mut` access. Who may
+//!   activate a policy, withdraw a provider route, or seed the first tenant is a governance
+//!   question the authorization contract does not answer, and the service will not invent one.
+//!   All three now require a [`service::MaintenanceToken`], returned once by
+//!   [`service::RataHqService::start`], so the bypass is reachable only from the code that
+//!   started the service and every use of it is greppable — but a holder of that token
+//!   bypasses authorization completely. `PersistedService::bootstrap` is the durable form of
+//!   the same door, named so it can be audited.
 //!
 //! - **Only the registry survives a restart.** [`persistence::PersistedService`] writes the
 //!   sealed tenant and application registry through to a [`ratahq_store::Store`], so applications
@@ -87,8 +92,8 @@
 //! - **One writer is assumed, not enforced.** There is no transport, no leader election and no
 //!   deployment. Commits are serialized within one [`persistence::PersistedService`] by `&mut
 //!   self`, which is a fact about one in-process value rather than a guarantee the store makes:
-//!   the registry write is replace-whole with no revision check, so a second writer against the
-//!   same operator row silently wins. Everything above is a statement about one address space.
+//!   the registry write is fenced by a revision compare-and-set, so a second writer is refused
+//!   rather than silently winning — but nothing elects which writer should exist. Everything above is a statement about one address space.
 //!
 //! The first four are the honest successors to the wave-one `IN-PROCESS TRUST BOUNDARY` notes.
 //! They are smaller than what those notes described, and they are not gone.

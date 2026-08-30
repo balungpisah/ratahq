@@ -118,7 +118,15 @@ impl Store for InMemoryStore {
                 });
             }
 
-            let next = SnapshotRevision(current.map_or(1, |revision| revision.0 + 1));
+            let next = SnapshotRevision(match current {
+                Some(revision) => revision
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Backend {
+                        reason: "registry snapshot revision numbering is exhausted".to_owned(),
+                    })?,
+                None => 1,
+            });
             state.registry_snapshots.insert(
                 operator.clone(),
                 StoredRegistrySnapshot {

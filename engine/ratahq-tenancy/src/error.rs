@@ -188,6 +188,15 @@ pub enum TenancyError {
     #[error("application {application} has no active credential epoch")]
     NoActiveCredential { application: ApplicationId },
 
+    /// The presented reference is bound to no application at all.
+    ///
+    /// Distinct from [`Self::NoActiveCredential`], which is about an application whose
+    /// credentials have lapsed. An unbound reference names nothing, so a refusal about it
+    /// cannot name an application — an earlier version invented a placeholder identifier to
+    /// fill this field, which could collide with a real application of that name.
+    #[error("credential reference {reference} is bound to no application")]
+    CredentialReferenceUnknown { reference: String },
+
     #[error("credential epoch numbering for {application} is exhausted")]
     CredentialEpochExhausted { application: ApplicationId },
 

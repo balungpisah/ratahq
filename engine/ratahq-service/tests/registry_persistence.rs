@@ -22,7 +22,9 @@ use ratahq_engine::{
 };
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
-    PersistedService, ServiceConfig, ServiceError, custody::CustodyMaterial, service::RataHqService,
+    PersistedService, ServiceConfig, ServiceError,
+    custody::CustodyMaterial,
+    service::{MaintenanceToken, RataHqService},
 };
 use ratahq_store::{
     JournalRecord, SealedRegistrySnapshot, SnapshotRevision, Store, StoreError,
@@ -163,24 +165,29 @@ fn registration() -> RegisterApplication {
 /// These tests are about the durable boundary, not the session pipeline — which
 /// `owning_service_journey.rs` covers — so they drive the registry through the service's own
 /// `&mut` registry administration rather than standing up a full login ceremony.
-fn seed(service: &mut RataHqService) -> Result<(), ServiceError> {
-    service.registry_administration().register_tenant(
-        tenant_record(),
-        RegistryRole::TenantApplicationAdministrator,
-    )?;
+fn seed(service: &mut RataHqService, maintenance: &MaintenanceToken) -> Result<(), ServiceError> {
     service
-        .registry_administration()
+        .registry_administration(maintenance)
+        .register_tenant(
+            tenant_record(),
+            RegistryRole::TenantApplicationAdministrator,
+        )?;
+    service
+        .registry_administration(maintenance)
         .register_application(registration())?;
     Ok(())
 }
 
-fn tombstone(service: &mut RataHqService) -> Result<(), ServiceError> {
+fn tombstone(
+    service: &mut RataHqService,
+    maintenance: &MaintenanceToken,
+) -> Result<(), ServiceError> {
     for (to, at) in [
         (ApplicationLifecycleState::Decommissioning, 3_000),
         (ApplicationLifecycleState::Tombstoned, 3_001),
     ] {
         service
-            .registry_administration()
+            .registry_administration(maintenance)
             .transition(TransitionApplication {
                 application: ApplicationId::new(APPLICATION).unwrap(),
                 to,
@@ -356,7 +363,7 @@ async fn a_registered_application_and_its_owning_tenant_survive_a_restart() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.commit(seed).await.unwrap();
+        service.bootstrap(seed).await.unwrap();
     }
 
     // A genuinely new service over the same store.
@@ -379,8 +386,8 @@ async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.commit(seed).await.unwrap();
-        service.commit(tombstone).await.unwrap();
+        service.bootstrap(seed).await.unwrap();
+        service.bootstrap(tombstone).await.unwrap();
     }
 
     let mut restarted = PersistedService::start(config(), store).await.unwrap();
@@ -392,9 +399,9 @@ async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
     );
 
     let error = restarted
-        .commit(|service| {
+        .bootstrap(|service, maintenance| {
             service
-                .registry_administration()
+                .registry_administration(maintenance)
                 .register_application(registration())
                 .map_err(ServiceError::from)
         })
@@ -426,7 +433,7 @@ async fn a_failed_durable_write_poisons_the_service_rather_than_serving_divergen
         .unwrap();
 
     store.start_failing();
-    let error = service.commit(seed).await.unwrap_err();
+    let error = service.bootstrap(seed).await.unwrap_err();
     assert!(
         matches!(error, ServiceError::PersistenceFailed { .. }),
         "{error:?}"
@@ -448,7 +455,7 @@ async fn a_poisoned_services_lost_work_is_gone_after_the_restart_that_clears_it(
             .await
             .unwrap();
         store.start_failing();
-        service.commit(seed).await.unwrap_err();
+        service.bootstrap(seed).await.unwrap_err();
         assert_eq!(service.service().registry().tenant_count(), 1);
     }
 
@@ -469,9 +476,9 @@ async fn a_command_that_refuses_writes_nothing_and_does_not_poison() {
         .unwrap();
 
     let error = service
-        .commit(|service| {
+        .bootstrap(|service, maintenance| {
             service
-                .registry_administration()
+                .registry_administration(maintenance)
                 .register_application(registration())
                 .map_err(ServiceError::from)
         })
@@ -504,7 +511,7 @@ async fn durable_state_that_does_not_verify_refuses_at_start_rather_than_startin
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.commit(seed).await.unwrap();
+        service.bootstrap(seed).await.unwrap();
     }
 
     let error = PersistedService::start(config_with_foreign_registry_key(), store.clone())
@@ -549,7 +556,7 @@ async fn nothing_but_the_registry_survives_a_restart() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.commit(seed).await.unwrap();
+        service.bootstrap(seed).await.unwrap();
         assert!(service.service().directory().is_empty());
     }
 
@@ -586,7 +593,7 @@ async fn a_write_that_commits_and_then_reports_failure_is_recognised_as_success(
         .unwrap();
 
     store.set_fault(Fault::CommitThenReportFailure);
-    service.commit(seed).await.unwrap();
+    service.bootstrap(seed).await.unwrap();
 
     assert!(
         !service.is_poisoned(),
@@ -608,7 +615,7 @@ async fn a_transient_write_failure_is_retried_rather_than_poisoning() {
         .unwrap();
 
     store.set_fault(Fault::FailTimes(1));
-    service.commit(seed).await.unwrap();
+    service.bootstrap(seed).await.unwrap();
 
     assert!(!service.is_poisoned());
     assert!(
@@ -626,7 +633,7 @@ async fn a_confirmed_absent_change_refuses_with_the_variant_that_proves_absence(
         .unwrap();
 
     store.set_fault(Fault::FailWithoutCommitting);
-    let error = service.commit(seed).await.unwrap_err();
+    let error = service.bootstrap(seed).await.unwrap_err();
 
     assert!(
         matches!(error, ServiceError::PersistenceFailed { .. }),
@@ -649,7 +656,7 @@ async fn an_unobservable_store_refuses_with_a_variant_that_claims_nothing() {
         .unwrap();
 
     store.set_fault(Fault::FailAndBlindObservation);
-    let error = service.commit(seed).await.unwrap_err();
+    let error = service.bootstrap(seed).await.unwrap_err();
 
     assert!(
         matches!(error, ServiceError::PersistenceUnobservable { .. }),
@@ -676,13 +683,13 @@ async fn a_second_writer_is_fenced_out_rather_than_clobbering_the_first() {
         .await
         .unwrap();
 
-    first.commit(seed).await.unwrap();
+    first.bootstrap(seed).await.unwrap();
     assert_eq!(first.revision(), Some(ratahq_store::SnapshotRevision(1)));
 
     let error = second
-        .commit(|service| {
+        .bootstrap(|service, maintenance| {
             service
-                .registry_administration()
+                .registry_administration(maintenance)
                 .register_tenant(
                     tenant_record(),
                     RegistryRole::TenantApplicationAdministrator,
@@ -724,7 +731,7 @@ async fn a_fenced_write_is_not_retried_because_retrying_is_the_clobber() {
         .await
         .unwrap();
 
-    first.commit(seed).await.unwrap();
+    first.bootstrap(seed).await.unwrap();
     let calls_before = store.put_calls();
 
     second.commit(|_| Ok(())).await.unwrap_err();
@@ -744,7 +751,7 @@ async fn each_successful_commit_advances_the_durable_revision() {
         .unwrap();
 
     assert_eq!(service.revision(), None);
-    service.commit(seed).await.unwrap();
+    service.bootstrap(seed).await.unwrap();
     assert_eq!(service.revision(), Some(ratahq_store::SnapshotRevision(1)));
 
     // Identical content still advances: the fence tracks writes, not changes.
@@ -775,12 +782,71 @@ async fn a_fenced_write_is_reported_as_a_conflict_without_needing_to_observe_the
         .await
         .unwrap();
 
-    first.commit(seed).await.unwrap();
+    first.bootstrap(seed).await.unwrap();
     store.set_fault(Fault::BlindObservationOnly);
 
     let error = second.commit(|_| Ok(())).await.unwrap_err();
     assert!(
         matches!(error, ServiceError::PersistenceConflict { .. }),
         "the fence already answered the question; the refusal must not claim ignorance: {error:?}"
+    );
+}
+
+/// The reported divergence: a multi-effect closure whose first effect succeeds and whose second
+/// refuses. The whole closure must leave nothing behind — otherwise the NEXT successful commit
+/// seals and persists an effect from a command that reported failure.
+#[tokio::test]
+async fn a_multi_effect_command_that_refuses_leaves_nothing_for_a_later_commit_to_persist() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    let error = service
+        .bootstrap(|service, maintenance| {
+            // First effect succeeds.
+            service
+                .registry_administration(maintenance)
+                .register_tenant(
+                    tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )?;
+            // Second refuses: the same tenant, again.
+            service
+                .registry_administration(maintenance)
+                .register_tenant(
+                    tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )?;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ServiceError::Tenancy(ratahq_tenancy::TenancyError::TenantAlreadyExists { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(
+        !service.is_poisoned(),
+        "a refused command is not a write failure"
+    );
+    assert_eq!(
+        service.service().registry().tenant_count(),
+        0,
+        "the succeeded-then-refused effect must have been rolled back"
+    );
+
+    // The decisive part: a later successful commit must not carry the refused work into
+    // durable state.
+    service.commit(|_| Ok(())).await.unwrap();
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        restarted.service().registry().tenant_count(),
+        0,
+        "an effect from a refused command must never become durable"
     );
 }

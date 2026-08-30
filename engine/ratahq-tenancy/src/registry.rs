@@ -163,7 +163,12 @@ pub struct TransitionApplication {
 }
 
 /// The control-plane registry.
-#[derive(Debug, Default)]
+///
+/// `Clone` exists for one purpose: a caller that must undo a partially applied command needs a
+/// pre-command copy to reinstall. It is a whole-registry copy, so it is not cheap, and it is not
+/// a licence to hold a second live registry — two registries against one durable row would
+/// defeat the revision fence.
+#[derive(Clone, Debug, Default)]
 pub struct ApplicationRegistry {
     tenants: BTreeMap<TenantId, TenantRecord>,
     applications: BTreeMap<ApplicationId, ApplicationRecord>,
@@ -216,6 +221,22 @@ impl ApplicationRegistry {
 
     // -- tenants -------------------------------------------------------------------------
 
+    /// Whether a system-created singleton tenant is still waiting for its one application.
+    ///
+    /// The contract says such a tenant owns *exactly* one application. Registration cannot
+    /// enforce the lower bound on its own — the tenant necessarily exists for a moment before
+    /// its application does — so the obligation is reported rather than assumed away.
+    pub fn singleton_tenants_without_an_application(&self) -> Vec<TenantId> {
+        self.tenants
+            .iter()
+            .filter(|(id, record)| {
+                record.kind() == TenantKind::SystemCreatedSingleton
+                    && !self.singleton_owner.contains_key(*id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Register a tenant.
     pub fn register_tenant(
         &mut self,
@@ -267,12 +288,35 @@ impl ApplicationRegistry {
             return Err(TenancyError::IdentifierReserved { application });
         }
 
+        // A new registration starts at `proposed` and nowhere else. Accepting a record that
+        // declares itself `active` would install a record whose state its own history never
+        // reached — the two would disagree from the first moment.
+        if record.lifecycle_state() != ApplicationLifecycleState::Proposed {
+            return Err(TenancyError::RecordMalformed {
+                field: "lifecycle_state",
+                reason: format!(
+                    "a new registration begins at proposed, not {}",
+                    record.lifecycle_state()
+                ),
+            });
+        }
+
+        // The digest covers the whole requested record, not a handful of fields. A retry that
+        // reports idempotent success while the content it asked for was never installed is a
+        // silent divergence between what the caller believes and what exists.
+        let record_bytes =
+            serde_json::to_vec(&record).map_err(|error| TenancyError::RecordSerialization {
+                reason: error.to_string(),
+            })?;
+        let expiry = credential_expires_at.map_or_else(|| "none".to_owned(), |at| at.to_string());
         let digest = digest_of([
             "register-application",
             application.as_str(),
             record.owning_tenant().as_str(),
             record.environment().as_token(),
             credential.as_str(),
+            expiry.as_str(),
+            std::str::from_utf8(&record_bytes).unwrap_or("record-not-utf8"),
         ]);
         if let Some(replay) = self.replay(&attempt, &digest)? {
             return Ok(replay_identifier(replay, application));
@@ -308,6 +352,16 @@ impl ApplicationRegistry {
             return Err(TenancyError::RegistryCapacityExhausted {
                 what: "applications",
                 limit: MAX_APPLICATIONS,
+            });
+        }
+
+        // Attempt capacity is proved here, not after installation. Refusing it later would
+        // leave a fully registered application whose attempt was never recorded — so a retry
+        // of the same attempt would register a second time rather than replaying.
+        if self.attempts.len() >= MAX_ATTEMPTS {
+            return Err(TenancyError::RegistryCapacityExhausted {
+                what: "recorded attempts",
+                limit: MAX_ATTEMPTS,
             });
         }
 
@@ -374,6 +428,42 @@ impl ApplicationRegistry {
                 ApplicationLifecycleState::Active | ApplicationLifecycleState::Restricted
             );
 
+        // Every refusal gate runs before the first mutation. Minting a credential and *then*
+        // discovering the transition is refused leaves the credential installed: it is not
+        // usable while the application stays suspended, but a later legitimate reactivation
+        // rotates it out through a window in which it authenticates. A refused command must
+        // not be able to plant one.
+        let candidate = LifecycleTransition {
+            application: application.clone(),
+            from,
+            to,
+            reason: reason.clone(),
+            actor_role,
+            approvals: approvals.clone(),
+            credential_epoch: if reactivating {
+                CredentialEpochSignal::NewEpochMinted
+            } else {
+                CredentialEpochSignal::NoNewEpoch
+            },
+            effective_at: now,
+        };
+        self.histories
+            .get(&application)
+            .ok_or_else(|| TenancyError::ApplicationNotFound {
+                application: application.clone(),
+            })?
+            .check(&candidate)?;
+
+        // Capacity for the tombstone reservation is a gate too: recording the terminal
+        // transition and then refusing would leave a history saying Tombstoned with the
+        // identifier never reserved.
+        if to == ApplicationLifecycleState::Tombstoned && self.tombstones.len() >= MAX_TOMBSTONES {
+            return Err(TenancyError::RegistryCapacityExhausted {
+                what: "tombstones",
+                limit: MAX_TOMBSTONES,
+            });
+        }
+
         let credential_epoch = if reactivating {
             let reference = reactivation_credential.ok_or(
                 TenancyError::ReactivationRequiresNewCredentialEpoch {
@@ -418,6 +508,12 @@ impl ApplicationRegistry {
         })?;
         history.record(transition)?;
 
+        // The history is authoritative; the record mirrors it so a reader of either sees the
+        // same lifecycle state.
+        if let Some(record) = self.applications.get_mut(&application) {
+            record.set_lifecycle_state(to);
+        }
+
         // Suspension revokes the application's live credential. The contract requires it, and
         // without it "suspended" would only stop the lifecycle state machine while the
         // application's credential kept authenticating. Revocation is final, so reactivation
@@ -431,15 +527,15 @@ impl ApplicationRegistry {
         }
 
         if to == ApplicationLifecycleState::Tombstoned {
-            if self.tombstones.len() >= MAX_TOMBSTONES {
-                return Err(TenancyError::RegistryCapacityExhausted {
-                    what: "tombstones",
-                    limit: MAX_TOMBSTONES,
-                });
-            }
+            // Capacity was proved above, before anything was mutated.
             // The record's configuration and secrets go; the identifier's reservation stays.
             self.applications.remove(&application);
-            self.tombstones.insert(application);
+            self.tombstones.insert(application.clone());
+            // A singleton tenant's ownership entry must go with its application, or the
+            // registry seals a snapshot recording an owner for an application it no longer
+            // holds — which its own restore refuses to load.
+            self.singleton_owner
+                .retain(|_, owned| owned != &application);
         }
 
         Ok(())
@@ -489,15 +585,45 @@ impl ApplicationRegistry {
             });
         }
 
-        // A reference already bound to the predecessor would be refused by the ledger anyway;
-        // refusing here names succession as the reason rather than leaving the caller to infer
-        // it from a sharing refusal.
-        if let Some(record) = self.applications.get(&predecessor)
-            && record.credential_references().contains(&request.credential)
-        {
+        // The predecessor's own credential references, taken from the ledger rather than from
+        // the record: a tombstoned predecessor has no record left, and the earlier version's
+        // check silently stopped applying at exactly that point.
+        let inherited: BTreeSet<CredentialReference> = self
+            .credentials
+            .epochs(&predecessor)
+            .map(|epoch| epoch.reference().clone())
+            .collect();
+
+        if inherited.contains(&request.credential) {
             return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
                 predecessor,
                 what: "credential reference",
+            });
+        }
+
+        // Not only the credential actually being registered: the successor record must not
+        // even *list* one of the predecessor's references.
+        if request
+            .record
+            .credential_references()
+            .iter()
+            .any(|reference| inherited.contains(reference))
+        {
+            return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
+                predecessor,
+                what: "credential reference in its declared set",
+            });
+        }
+
+        // A tenant change is the whole point of succession. A successor under the same tenant
+        // is a re-registration wearing a provenance link, and would let an operator manufacture
+        // a fresh identifier for an application that was never transferred.
+        if let Some(previous) = self.applications.get(&predecessor)
+            && previous.owning_tenant() == request.record.owning_tenant()
+        {
+            return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
+                predecessor,
+                what: "owning tenant, which a succession exists to change",
             });
         }
 
@@ -520,12 +646,16 @@ impl ApplicationRegistry {
         let accepted = self
             .credentials
             .accepted_epoch(credential, now)
-            .ok_or_else(|| TenancyError::NoActiveCredential {
-                application: self
-                    .credentials
-                    .binding(credential)
-                    .map(|binding| binding.application().clone())
-                    .unwrap_or_else(application_unbound),
+            .ok_or_else(|| match self.credentials.binding(credential) {
+                Some(binding) => TenancyError::NoActiveCredential {
+                    application: binding.application().clone(),
+                },
+                // An unbound reference names no application, so the refusal must not invent
+                // one. An earlier version substituted a placeholder identifier here, which
+                // could collide with a real application registered under that name.
+                None => TenancyError::CredentialReferenceUnknown {
+                    reference: credential.as_str().to_owned(),
+                },
             })?;
         let application = accepted.application().clone();
         let epoch = accepted.epoch();
@@ -544,6 +674,17 @@ impl ApplicationRegistry {
             return Err(TenancyError::EnvironmentMismatch {
                 application,
                 registered: record.environment(),
+                attempted: environment,
+            });
+        }
+
+        // The accepted epoch carries its own environment. Checking only the record would let a
+        // credential minted for one realm authenticate in another if the two ever disagreed —
+        // which restore, before it revalidated this, could arrange.
+        if accepted.environment() != environment {
+            return Err(TenancyError::EnvironmentMismatch {
+                application,
+                registered: accepted.environment(),
                 attempted: environment,
             });
         }
@@ -633,7 +774,28 @@ impl ApplicationRegistry {
             singleton_owner,
         } = document;
 
+        if tenants.len() > MAX_TENANTS
+            || applications.len() > MAX_APPLICATIONS
+            || tombstones.len() > MAX_TOMBSTONES
+            || attempts.len() > MAX_ATTEMPTS
+        {
+            return Err(TenancyError::RestoreRevalidationFailed {
+                detail: "a collection in the snapshot exceeds the registry's declared bounds"
+                    .to_owned(),
+            });
+        }
+
         for (id, record) in &applications {
+            // A map key that disagrees with the record it holds is the whole immutable-owner
+            // invariant undone: two keys can then name one application under two tenants.
+            if record.application() != id {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!(
+                        "application entry {id} holds a record naming {}",
+                        record.application()
+                    ),
+                });
+            }
             if !tenants.contains_key(record.owning_tenant()) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
@@ -650,10 +812,74 @@ impl ApplicationRegistry {
                     ),
                 });
             }
-            if !histories.contains_key(id) {
+            match histories.get(id) {
+                None => {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!("application {id} has no lifecycle history"),
+                    });
+                }
+                Some(history) => {
+                    if history.application() != id {
+                        return Err(TenancyError::RestoreRevalidationFailed {
+                            detail: format!(
+                                "history entry {id} belongs to {}",
+                                history.application()
+                            ),
+                        });
+                    }
+                    // One authoritative lifecycle value. A record claiming Active while its
+                    // history says Proposed is a state no sequence of operations produces.
+                    if history.current_state() != record.lifecycle_state() {
+                        return Err(TenancyError::RestoreRevalidationFailed {
+                            detail: format!(
+                                "application {id} records state {} but its history is at {}",
+                                record.lifecycle_state(),
+                                history.current_state()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        for (tenant_id, record) in &tenants {
+            if record.tenant() != tenant_id {
                 return Err(TenancyError::RestoreRevalidationFailed {
-                    detail: format!("application {id} has no lifecycle history"),
+                    detail: format!(
+                        "tenant entry {tenant_id} holds a record naming {}",
+                        record.tenant()
+                    ),
                 });
+            }
+        }
+
+        // Every credential belongs to an application the snapshot holds, in that application's
+        // own environment.
+        for application in credentials.applications() {
+            match applications.get(application) {
+                None if tombstones.contains(application) => {}
+                None => {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "credential ledger holds epochs for unknown application {application}"
+                        ),
+                    });
+                }
+                Some(record) => {
+                    for epoch in credentials.epochs(application) {
+                        if epoch.environment() != record.environment() {
+                            return Err(TenancyError::RestoreRevalidationFailed {
+                                detail: format!(
+                                    "credential epoch {} of {application} is bound to {} but the \
+                                     application is registered in {}",
+                                    epoch.epoch(),
+                                    epoch.environment(),
+                                    record.environment()
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -755,17 +981,6 @@ impl ApplicationRegistry {
 
 fn replay_identifier((): (), application: ApplicationId) -> ApplicationId {
     application
-}
-
-/// The identifier a refusal names when the presented reference was never bound at all.
-///
-/// A reference the registry has never seen belongs to no application, so there is no real
-/// identifier to report. This literal cannot collide with a canonical identifier: it contains a
-/// space, which `validate_identifier` refuses.
-fn application_unbound() -> ApplicationId {
-    #[allow(clippy::expect_used)]
-    ApplicationId::new("unbound-credential-reference")
-        .expect("the literal is a canonical identifier")
 }
 
 fn require_registry_administrator(
@@ -1386,8 +1601,9 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            matches!(error, TenancyError::NoActiveCredential { .. }),
-            "{error:?}"
+            matches!(error, TenancyError::CredentialReferenceUnknown { ref reference }
+                if reference == "cred-never-issued"),
+            "an unbound reference must not be reported against an invented application: {error:?}"
         );
     }
 
@@ -1587,12 +1803,17 @@ mod tests {
                 },
             )
             .unwrap_err();
+        // The succession guard itself must refuse, not the credential ledger downstream. The
+        // earlier version asserted the ledger's error, so it would have passed with the
+        // succession guard deleted — and that guard is what still applies once the predecessor
+        // is tombstoned and its record is gone.
         assert!(
             matches!(
                 error,
-                TenancyError::CredentialSharedAcrossApplications { .. }
+                TenancyError::SuccessorMustNotReusePredecessorMaterial { what, .. }
+                    if what.contains("credential reference")
             ),
-            "the ledger refuses the shared reference: {error:?}"
+            "{error:?}"
         );
     }
 
@@ -1938,6 +2159,202 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    // -- refused commands must plant nothing ---------------------------------------
+
+    /// A suspended application, ready for a reactivation attempt.
+    fn suspended_registry() -> ApplicationRegistry {
+        let mut registry = registry_with_one_application();
+        activate(&mut registry, "app-one", 3_000);
+        transition_to(
+            &mut registry,
+            "app-one",
+            ApplicationLifecycleState::Suspended,
+            RecordedApprovals::none(),
+            3_010,
+        )
+        .unwrap();
+        registry
+    }
+
+    fn reactivate(
+        registry: &mut ApplicationRegistry,
+        role: RegistryRole,
+        approvals: RecordedApprovals,
+        credential: &str,
+        at: u64,
+    ) -> Result<(), TenancyError> {
+        registry.transition(TransitionApplication {
+            application: app("app-one"),
+            to: ApplicationLifecycleState::Active,
+            reason: TransitionReason::new("reviewed").unwrap(),
+            approvals,
+            actor_role: role,
+            now: UnixSeconds(at),
+            reactivation_credential: Some(cred(credential)),
+            reactivation_rotation_window: None,
+        })
+    }
+
+    /// The reported attack, through the ordinary typed path: an administrator whose approvals
+    /// are insufficient. No role forgery is needed to reach it.
+    #[test]
+    fn a_reactivation_refused_for_missing_approvals_plants_no_credential() {
+        let mut registry = suspended_registry();
+
+        let error = reactivate(
+            &mut registry,
+            ADMIN,
+            RecordedApprovals::none(),
+            "cred-planted",
+            3_020,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, TenancyError::TransitionRequiresApprovals { .. }),
+            "{error:?}"
+        );
+
+        // The refused attempt must have minted nothing. If it had, a later legitimate
+        // reactivation would rotate the planted reference out through a window in which it
+        // authenticates.
+        assert!(
+            registry
+                .resolve_application(
+                    &cred("cred-planted"),
+                    Environment::Production,
+                    UnixSeconds(4_000)
+                )
+                .is_err(),
+            "a refused reactivation must leave no credential behind"
+        );
+    }
+
+    #[test]
+    fn a_reactivation_refused_for_an_incompetent_role_plants_no_credential() {
+        let mut registry = suspended_registry();
+
+        let error = reactivate(
+            &mut registry,
+            RegistryRole::Payer,
+            two_approvals(),
+            "cred-planted",
+            3_020,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, TenancyError::RoleNotCompetent { .. }),
+            "{error:?}"
+        );
+        assert!(
+            registry
+                .resolve_application(
+                    &cred("cred-planted"),
+                    Environment::Production,
+                    UnixSeconds(4_000)
+                )
+                .is_err()
+        );
+    }
+
+    /// The end-to-end shape of the original attack: plant, then let a legitimate reactivation
+    /// detonate it. With the mint gated, the planted reference never exists to be rotated out.
+    #[test]
+    fn a_credential_from_a_refused_reactivation_never_becomes_usable_later() {
+        let mut registry = suspended_registry();
+        let _ = reactivate(
+            &mut registry,
+            ADMIN,
+            RecordedApprovals::none(),
+            "cred-planted",
+            3_020,
+        );
+
+        // A legitimate reactivation now happens.
+        reactivate(
+            &mut registry,
+            ADMIN,
+            two_approvals(),
+            "cred-legitimate",
+            3_030,
+        )
+        .unwrap();
+        assert_eq!(
+            registry.lifecycle_state(&app("app-one")),
+            Some(ApplicationLifecycleState::Active)
+        );
+
+        // The legitimate credential works; the planted one was never minted.
+        assert!(matches!(
+            registry
+                .resolve_application(
+                    &cred("cred-legitimate"),
+                    Environment::Production,
+                    UnixSeconds(4_000)
+                )
+                .unwrap(),
+            ResolutionOutcome::Resolved(_)
+        ));
+        assert!(
+            registry
+                .resolve_application(
+                    &cred("cred-planted"),
+                    Environment::Production,
+                    UnixSeconds(4_000)
+                )
+                .is_err(),
+            "the planted reference must not authenticate during the rotation window"
+        );
+    }
+
+    /// Tombstoning a singleton tenant's application used to leave its ownership entry behind,
+    /// producing a signed snapshot the registry's own restore refuses.
+    #[test]
+    fn tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot() {
+        let mut registry = ApplicationRegistry::new();
+        registry
+            .register_tenant(
+                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+                ADMIN,
+            )
+            .unwrap();
+        registry
+            .register_application(registration(
+                "app-solo",
+                "tenant-solo",
+                "cred-solo",
+                "attempt-1",
+            ))
+            .unwrap();
+
+        for (to, at) in [
+            (ApplicationLifecycleState::Decommissioning, 3_000),
+            (ApplicationLifecycleState::Tombstoned, 3_001),
+        ] {
+            registry
+                .transition(TransitionApplication {
+                    application: app("app-solo"),
+                    to,
+                    reason: TransitionReason::new("routine").unwrap(),
+                    approvals: RecordedApprovals::none(),
+                    actor_role: ADMIN,
+                    now: UnixSeconds(at),
+                    reactivation_credential: None,
+                    reactivation_rotation_window: None,
+                })
+                .unwrap();
+        }
+
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer));
+        assert!(
+            restored.is_ok(),
+            "the registry must not produce a snapshot it cannot restore: {:?}",
+            restored.err()
+        );
+        assert!(restored.unwrap().is_reserved(&app("app-solo")));
     }
 
     #[test]
