@@ -692,6 +692,51 @@ mod tests {
         );
     }
 
+    /// Guarantee probe: performs the forbidden write and asserts what the store HOLDS — never
+    /// which error came back. `scripts/falsify_guards.py` reruns it with the fence disabled.
+    #[tokio::test]
+    async fn probe_a_stale_writer_changes_neither_bytes_nor_revision() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+        store
+            .put_registry_snapshot(&principal, &sealed(b"first", "aa11"), None)
+            .await
+            .unwrap();
+        store
+            .put_registry_snapshot(
+                &principal,
+                &sealed(b"second", "bb22"),
+                Some(SnapshotRevision(1)),
+            )
+            .await
+            .unwrap();
+
+        // The attack: a writer that still believes the row is at revision 1. Outcome ignored.
+        let _ = store
+            .put_registry_snapshot(
+                &principal,
+                &sealed(b"clobber", "cc33"),
+                Some(SnapshotRevision(1)),
+            )
+            .await;
+
+        let read = store
+            .get_registry_snapshot(&principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read.snapshot,
+            sealed(b"second", "bb22"),
+            "a stale write must not have replaced the bytes"
+        );
+        assert_eq!(
+            read.revision,
+            SnapshotRevision(2),
+            "a stale write must not have advanced the revision"
+        );
+    }
+
     #[tokio::test]
     async fn journal_pages_by_sequence() {
         let store = InMemoryStore::new();

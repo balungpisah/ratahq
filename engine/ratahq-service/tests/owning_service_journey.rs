@@ -1163,6 +1163,39 @@ mod tenancy {
         }
     }
 
+    /// The registry application owned by an arbitrary tenant, for seeding states in which the
+    /// registry and the authorization registry disagree about ownership.
+    fn application_record_under(owning: &str) -> ApplicationRecord {
+        let mut capabilities = BTreeSet::new();
+        capabilities.insert(IntegrationCapabilityId::new("submit-claim").unwrap());
+        ApplicationRecord::new(ApplicationRecordWire {
+            application: TenantAppId::new(REGISTRY_APP).unwrap(),
+            owning_tenant: TenancyTenantId::new(owning).unwrap(),
+            environment: Environment::Production,
+            display: display(),
+            verified_operator: OperatorReference::new("operator-north").unwrap(),
+            accountable_contacts: BTreeSet::new(),
+            declared_endpoints: BTreeSet::<DeclaredEndpoint>::new(),
+            declared_capabilities: capabilities,
+            consequence_ceiling: ConsequenceClass::Ordinary,
+            quota_profile: quota(),
+            residency_profile: ResidencyProfileId::new("eu").unwrap(),
+            assurance_tier: AssuranceTierId::new("tier-one").unwrap(),
+            effective_policy_version: ratahq_tenancy::domain::PolicyVersion(1),
+            lifecycle_state: ApplicationLifecycleState::Proposed,
+            credential_references: BTreeSet::new(),
+            predecessor: None,
+        })
+        .unwrap()
+    }
+
+    pub(super) fn registration_under(owning: &str) -> RegisterApplication {
+        RegisterApplication {
+            record: application_record_under(owning),
+            ..registration(RegistryRole::TenantApplicationAdministrator)
+        }
+    }
+
     #[test]
     fn an_administrator_session_registers_a_tenant_and_an_application_through_the_pipeline() {
         let mut harness = Harness::start();
@@ -1778,5 +1811,204 @@ fn an_enrolment_permit_outside_the_control_scope_is_refused() {
         harness.service.directory().len(),
         1,
         "only the genesis principal"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Guarantee probes.
+//
+// Each probe performs a forbidden act and then asserts what the service HOLDS — never which
+// error came back. `scripts/falsify_guards.py` reruns them with guards disabled: a probe that
+// stays green under a mutation proves the mutated line does not carry the guarantee, whatever
+// its error message claims. Error variants are proved by the ordinary tests above, not here.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_a_permit_for_another_action_moves_nothing_in_the_identity_register() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+    let harmless = harness.permission();
+
+    // The attack: spend a permit decided for the blanket action on a typed command. The
+    // outcome is deliberately ignored; only the state afterwards matters.
+    let _ = harness.service.register_identity_application(
+        &administrator.session_id,
+        NOW,
+        &harmless,
+        identity_application(),
+        identity_tenant(TENANT),
+    );
+
+    assert!(
+        harness.service.identity().events().is_empty(),
+        "a permit for {ACTION} must not have reached the register-identity-application effect"
+    );
+}
+
+#[test]
+fn probe_a_permit_for_another_application_registers_nothing() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+    harness
+        .service
+        .register_tenant(
+            &administrator.session_id,
+            NOW,
+            &harness.permission_for_target(
+                "register-tenant",
+                tenancy::REGISTRY_TENANT,
+                tenancy::REGISTRY_APP,
+            ),
+            tenancy::tenant_record(),
+        )
+        .unwrap()
+        .into_outcome();
+
+    let wrong_target = harness.permission_for_target("register-application", TENANT, APPLICATION);
+    let _ = harness.service.register_application(
+        &administrator.session_id,
+        NOW,
+        &wrong_target,
+        tenancy::registration(ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator),
+    );
+
+    assert!(
+        harness
+            .service
+            .registry()
+            .application(
+                &ratahq_tenancy::domain::ApplicationId::new(tenancy::REGISTRY_APP).unwrap()
+            )
+            .is_none(),
+        "a permit for one application must not have registered another"
+    );
+}
+
+#[test]
+fn probe_a_tenant_permit_for_another_tenant_registers_nothing() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+    let permission = harness.permission_for_target(
+        "register-tenant",
+        tenancy::REGISTRY_TENANT,
+        tenancy::REGISTRY_APP,
+    );
+
+    let _ = harness.service.register_tenant(
+        &administrator.session_id,
+        NOW,
+        &permission,
+        tenancy::tenant_record_for(TENANT),
+    );
+
+    assert_eq!(
+        harness.service.registry().tenant_count(),
+        0,
+        "a permit scoped to one tenant must not have registered a record naming another"
+    );
+}
+
+#[test]
+fn probe_a_transition_permit_checks_the_registrys_own_tenant() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+
+    // Divergence, seeded through the maintenance door: the registry owns the application under
+    // a tenant the authorization registry has never heard of. The permit below is valid for the
+    // pair AUTHORIZATION believes in, so only the registry-side comparison can refuse it.
+    harness
+        .service
+        .registry_administration(&harness.maintenance)
+        .unwrap()
+        .register_tenant(
+            tenancy::tenant_record_for("tenant-registry-two"),
+            ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
+        )
+        .unwrap();
+    harness
+        .service
+        .registry_administration(&harness.maintenance)
+        .unwrap()
+        .register_application(tenancy::registration_under("tenant-registry-two"))
+        .unwrap();
+
+    let permit_for_authz_pair = harness.permission_for_target(
+        "transition-application",
+        tenancy::REGISTRY_TENANT,
+        tenancy::REGISTRY_APP,
+    );
+    let _ = harness.service.transition_application(
+        &administrator.session_id,
+        NOW,
+        &permit_for_authz_pair,
+        tenancy::review_transition(),
+    );
+
+    assert_eq!(
+        harness.service.registry().lifecycle_state(
+            &ratahq_tenancy::domain::ApplicationId::new(tenancy::REGISTRY_APP).unwrap()
+        ),
+        Some(ratahq_tenancy::domain::ApplicationLifecycleState::Proposed),
+        "a permit for a tenant that does not own the application must not have transitioned it"
+    );
+}
+
+#[test]
+fn probe_an_out_of_scope_enrolment_permit_enrols_nobody() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+    let outside = harness.permission_for_target(
+        "enrol-principal",
+        tenancy::REGISTRY_TENANT,
+        tenancy::REGISTRY_APP,
+    );
+
+    let _ = harness.service.enrol_principal(
+        &administrator.session_id,
+        NOW,
+        &outside,
+        binding_handle(NEWCOMER_SUBJECT),
+        principal(NEWCOMER_ACTOR, IdentityActorRole::SubjectController),
+    );
+
+    assert_eq!(
+        harness.service.directory().len(),
+        1,
+        "only the genesis principal may be enrolled"
+    );
+}
+
+#[test]
+fn probe_a_spliced_composite_never_becomes_a_service() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+    harness.enrol_controller(&administrator.session_id);
+    let first = harness.service.seal().unwrap();
+
+    let permission = harness.permission_for("withdraw-principal");
+    harness
+        .service
+        .withdraw_principal(
+            &administrator.session_id,
+            NOW,
+            &permission,
+            &binding_handle(CONTROLLER_SUBJECT),
+        )
+        .unwrap()
+        .into_outcome();
+    let second = harness.service.seal().unwrap();
+
+    let spliced = SealedServiceState {
+        identity: second.identity,
+        sessions: second.sessions,
+        decisions: second.decisions,
+        registry: second.registry,
+        directory: first.directory,
+        binding_signature_hex: second.binding_signature_hex,
+    };
+
+    assert!(
+        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &spliced).is_err(),
+        "components from two different seals must not restore into one service"
     );
 }

@@ -989,3 +989,131 @@ async fn bootstrap_is_open_on_empty_durable_state() {
     let mut service = PersistedService::start(config(), store).await.unwrap();
     assert!(service.bootstrap(seed).await.is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// Guarantee probes.
+//
+// Each probe performs a forbidden act and then asserts what the service and the store HOLD —
+// never which error came back. `scripts/falsify_guards.py` reruns them with guards disabled;
+// a probe that stays green under a mutation proves the mutated line does not carry the
+// guarantee. Error variants are proved by the ordinary tests above, not here.
+// ---------------------------------------------------------------------------
+
+fn second_tenant_record() -> TenantRecord {
+    TenantRecord::new(TenantRecordWire {
+        tenant: TenantId::new("tenant-durable-two").unwrap(),
+        kind: TenantKind::Ordinary,
+        display: display(),
+        accountable_operator: OperatorReference::new("operator-north").unwrap(),
+        created_at: TenancySeconds(1_000),
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn probe_a_restart_leaves_no_bootstrap_bypass_to_spend() {
+    let store = TestStore::default();
+    {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.bootstrap(seed).await.unwrap();
+    }
+
+    // The attack: a genuinely new process over the same durable state spends bootstrap again
+    // to register a second tenant with no session and no permit. Outcome ignored; only the
+    // state afterwards matters.
+    let mut restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let _ = restarted
+        .bootstrap(|service, maintenance| {
+            service
+                .registry_administration(maintenance)?
+                .register_tenant(
+                    second_tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )
+                .map_err(ServiceError::from)
+        })
+        .await;
+
+    assert_eq!(
+        restarted.service().registry().tenant_count(),
+        1,
+        "the restarted service must hold only the tenant from the real bootstrap"
+    );
+
+    let after = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        after.service().registry().tenant_count(),
+        1,
+        "nothing from the second bootstrap attempt may be durable"
+    );
+}
+
+#[tokio::test]
+async fn probe_a_refused_commands_effects_never_become_durable() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+
+    // The attack: a command that mutates and then refuses.
+    let _ = service
+        .bootstrap(|service, maintenance| {
+            service
+                .registry_administration(maintenance)?
+                .register_tenant(
+                    tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )?;
+            Err::<(), _>(ServiceError::EnrolmentRefused {
+                detail: "refused after mutating".to_owned(),
+            })
+        })
+        .await;
+
+    assert_eq!(
+        service.service().registry().tenant_count(),
+        0,
+        "the refused command's effect must be rolled back in memory"
+    );
+
+    // The decisive readout: a later successful commit must carry nothing of it into durable
+    // state.
+    service.commit(|_| Ok(())).await.unwrap();
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        restarted.service().registry().tenant_count(),
+        0,
+        "an effect from a refused command must never become durable"
+    );
+}
+
+#[test]
+fn probe_a_foreign_maintenance_token_changes_nothing() {
+    let mut foreign_config = config();
+    foreign_config.custody.identity_snapshot = [31u8; 32];
+    foreign_config.custody.authn_snapshot = [32u8; 32];
+    foreign_config.custody.authz_snapshot = [33u8; 32];
+    foreign_config.custody.session_signing = [34u8; 32];
+    foreign_config.custody.directory_snapshot = [35u8; 32];
+    foreign_config.custody.registry_snapshot = [36u8; 32];
+    let (_foreign, foreign_token) = RataHqService::start(foreign_config).unwrap();
+    let (mut ours, _our_token) = RataHqService::start(config()).unwrap();
+
+    // The attack: spend the foreign token on the registry door and, if it opens, mutate.
+    if let Ok(registry) = ours.registry_administration(&foreign_token) {
+        let _ = registry.register_tenant(
+            tenant_record(),
+            RegistryRole::TenantApplicationAdministrator,
+        );
+    }
+
+    assert_eq!(
+        ours.registry().tenant_count(),
+        0,
+        "a foreign token must not have opened the registry"
+    );
+}

@@ -1,321 +1,762 @@
 #!/usr/bin/env python3
-"""Falsify each named guard on its own, and report which ones no test catches.
+"""Falsify each claimed guarantee against a state-reading probe, one mutation at a time.
 
-A guard is a line of code that refuses something. Claiming a guard works because the suite is
-green proves nothing: the suite is green when the guard is absent too, unless some test depends
-on it. This breaks one guard at a time and records which tests fail.
+Earlier versions of this tool verified GUARDS: break a line, require a named test to fail.
+That shape cannot answer the question the reviews kept asking, because a test can go red for a
+reason unrelated to the guarantee — most sharply, a test that asserts which error VARIANT came
+back fails when the variant changes while the guarantee survives, held by a different line.
+Grepping the failure output for the refusal's name cannot repair that: `assert_eq!` prints the
+expected value, so the name appears whether or not the code produced it.
 
-Two results matter, and the second is the one that keeps being missed:
+This version verifies GUARANTEES. The unit of proof is a PROBE: a test that performs the
+forbidden act and then asserts what the system HOLDS — "the application still belongs to
+tenant-one" — never which error came back. The mutation is only the attack; the probe is the
+judge. Per guarantee:
 
-  UNFALSIFIED  no test failed, so nothing in the suite depends on this guard. Any claim resting
-               on it is unproven, however obviously correct the code looks.
-  IMPRECISE    tests failed, but not the one the guard is supposed to be proved by. The suite
-               notices, but not for the stated reason.
+  1. BASELINE   the probe runs (exactly one test) and passes on unmutated code.
+  2. ORACLE     the break set — by default every listed guard at once, or an explicit patch
+                that forces the forbidden state — is applied, and the probe MUST fail.
+                A probe that cannot be made to fail proves nothing; that verdict is
+                PROBE-BLIND and the run fails. This is the mutation test of the judge itself.
+  3. PER GUARD  each guard is disabled alone. Probe red: the guard is LOAD-BEARING for this
+                attack. Probe green: the guarantee survives without it — the guard is
+                BACKSTOPPED by a deeper line, and no claim may rest on it alone.
 
-Breaking several guards at once and seeing a red suite is NOT evidence about any of them
-individually. That mistake is exactly why this file exists.
+BACKSTOPPED is a finding, not a failure: it is the truth the earlier tools misreported as
+CAUGHT. The settled example is `tenant-immutability`: disabling the owning-tenant comparison
+does NOT lose immutability (the already-exists refusal, and beneath it the credential ledger,
+still hold it), so that guard reports BACKSTOPPED here — and its error-message value is proved
+separately as an `error-contract` guarantee, whose probe is the ordinary variant-asserting
+test, honestly labelled as proving the message and nothing more.
 
 Usage:
-    python3 scripts/falsify_guards.py            # every guard
-    python3 scripts/falsify_guards.py --list     # names only
-    python3 scripts/falsify_guards.py <name>...  # selected guards
+    python3 scripts/falsify_guards.py                 # every guarantee
+    python3 scripts/falsify_guards.py --list          # names only
+    python3 scripts/falsify_guards.py <name>...       # selected guarantees
+    python3 scripts/falsify_guards.py --json out.json # also write machine-readable verdicts
 
-Exit status is 0 only when every guard is CAUGHT by its own named test.
+Exit status is 0 only when every guarantee is VERIFIED: baseline green, oracle red, every
+error-contract guard caught, every mutation compiled and anchored exactly once.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import json
 import pathlib
-import shutil
 import subprocess
 import sys
-import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 ENGINE = REPO / "engine"
 
 
 @dataclasses.dataclass(frozen=True)
-class Guard:
-    """One refusal, the single edit that removes it, and the test that must notice."""
+class Mutation:
+    """One edit that disables a guard (or, in a break set, forces the forbidden state)."""
 
     name: str
-    crate: str
     path: str
     # `old` must appear exactly once in the file: an ambiguous anchor could silently mutate
-    # something other than the guard under test.
+    # something other than the line under test.
     old: str
     new: str
-    # The test that is supposed to prove this guard. It must fail when the guard is removed.
-    expects: str
 
     @property
     def file(self) -> pathlib.Path:
         return ENGINE / self.path
 
 
-GUARDS: list[Guard] = [
-    Guard(
-        name="action-binding",
-        crate="ratahq-service",
-        path="ratahq-service/src/service.rs",
-        old="    if permission.action.as_str() == action {",
-        new="    if true || permission.action.as_str() == action {",
-        expects="a_permit_for_one_action_cannot_be_spent_on_another",
-    ),
-    Guard(
-        name="target-binding",
-        crate="ratahq-service",
-        path="ratahq-service/src/service.rs",
-        old="    if permission.tenant.as_str() == tenant && permission.application.as_str() == application {",
-        new="    if true || (permission.tenant.as_str() == tenant && permission.application.as_str() == application) {",
-        expects="a_permit_for_one_application_cannot_register_another",
-    ),
-    Guard(
-        name="register-tenant-target",
-        crate="ratahq-service",
-        path="ratahq-service/src/service.rs",
-        old="        if permission.tenant.as_str() != record.tenant().as_str() {",
-        new="        if false && permission.tenant.as_str() != record.tenant().as_str() {",
-        expects="a_permit_for_one_target_cannot_be_spent_on_another",
-    ),
-    Guard(
-        name="maintenance-token-authority",
-        crate="ratahq-service",
-        path="ratahq-service/src/custody.rs",
-        old="        if token.authority() == self.authority_id() {",
-        new="        if true || token.authority() == self.authority_id() {",
-        expects="a_maintenance_token_from_one_service_does_not_open_another",
-    ),
-    Guard(
-        name="bootstrap-one-shot",
-        crate="ratahq-service",
-        path="ratahq-service/src/persistence.rs",
-        # The one-shot property is enforced by `take()` itself, not by a separate check, so
-        # there is no line to disable — removing it does not compile. That is a real limitation
-        # of mutation as a technique here, and it is recorded rather than papered over: the
-        # property is ALSO only per-object, since a restart mints a fresh token. See
-        # `bootstrap-survives-restart` below.
-        old="        if self.service.registry().tenant_count() > 0\n            || self.service.registry().application_count() > 0\n        {",
-        new="        if false\n            || self.service.registry().application_count() > 99_999\n        {",
-        expects="a_restart_does_not_reopen_bootstrap_over_bootstrapped_state",
-    ),
-    Guard(
-        name="refused-command-rollback",
-        crate="ratahq-service",
-        path="ratahq-service/src/persistence.rs",
-        old="                self.service.rollback_registry(checkpoint);",
-        new="                let _ = checkpoint;",
-        expects="a_multi_effect_command_that_refuses_leaves_nothing_for_a_later_commit_to_persist",
-    ),
-    Guard(
-        name="sealed-state-binding",
-        crate="ratahq-service",
-        path="ratahq-service/src/service.rs",
-        old="            &sealed.binding_signature_hex,\n        )?;",
-        new="            &sealed.binding_signature_hex,\n        )\n        .ok();",
-        expects="components_from_two_different_seals_cannot_be_spliced_into_one_restore",
-    ),
-    Guard(
-        name="lifecycle-gates-before-mint",
-        crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="            .check(&candidate)?;",
-        new="            .check(&candidate)\n            .map_or((), |()| ());",
-        expects="a_reactivation_refused_for_missing_approvals_plants_no_credential",
-    ),
-    Guard(
+@dataclasses.dataclass(frozen=True)
+class Guarantee:
+    """One claimed guarantee, the probe that reads it, and the guards said to carry it."""
+
+    name: str
+    # "state": the probe asserts observable state and must ignore error variants.
+    # "error-contract": the claim IS the error variant, so the probe is the variant test.
+    kind: str
+    crate: str
+    # Which test target holds the probe: ("--lib",) or ("--test", "<file stem>").
+    target: tuple[str, ...]
+    probe: str
+    guards: tuple[Mutation, ...]
+    # The oracle check's mutations. Empty means "all guards at once". Give an explicit patch
+    # when disabling every guard still leaves the property held by deeper lines — the patch
+    # then forces the forbidden state directly, proving the probe would see it.
+    breaks: tuple[Mutation, ...] = ()
+
+
+# -- shared mutations -----------------------------------------------------------------------
+
+IMMUTABLE_OWNER_BRANCH = Mutation(
+    name="immutable-owner-branch",
+    path="ratahq-tenancy/src/registry.rs",
+    old="            if existing.owning_tenant() != record.owning_tenant() {",
+    new="            if false && existing.owning_tenant() != record.owning_tenant() {",
+)
+
+GUARANTEES: list[Guarantee] = [
+    Guarantee(
         name="tenant-immutability",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="            if existing.owning_tenant() != record.owning_tenant() {",
-        new="            if false && existing.owning_tenant() != record.owning_tenant() {",
-        expects="a_registered_application_can_never_be_moved_to_a_different_tenant",
+        target=("--lib",),
+        probe="probe_a_move_attempt_leaves_the_application_with_its_original_tenant",
+        guards=(
+            IMMUTABLE_OWNER_BRANCH,
+            Mutation(
+                name="already-exists-refusal",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "            return Err(TenancyError::ApplicationAlreadyExists"
+                    " { application });"
+                ),
+                new="",
+            ),
+        ),
+        # Both guards disabled still does not lose immutability — the credential ledger
+        # refuses the re-registration's mint. So the oracle is validated by forcing the
+        # overwrite directly: if the owner ever changed, this probe would see it.
+        breaks=(
+            Mutation(
+                name="force-owner-overwrite",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "        if let Some(existing) = self.applications.get(&application) {\n"
+                    "            if existing.owning_tenant() != record.owning_tenant() {\n"
+                    "                return Err(TenancyError::ApplicationTenantImmutable {\n"
+                    "                    application,\n"
+                    "                    owning_tenant: existing.owning_tenant().clone(),\n"
+                    "                    attempted_tenant: record.owning_tenant().clone(),\n"
+                    "                });\n"
+                    "            }\n"
+                    "            return Err(TenancyError::ApplicationAlreadyExists"
+                    " { application });\n"
+                    "        }"
+                ),
+                new=(
+                    "        if self.applications.contains_key(&application) {\n"
+                    "            self.applications.insert(application.clone(), record.clone());\n"
+                    "            return Ok(application);\n"
+                    "        }"
+                ),
+            ),
+        ),
     ),
-    Guard(
+    # The owning-tenant branch is BACKSTOPPED for immutability; what it alone carries is the
+    # precise refusal. That claim is proved here, under its true, smaller name.
+    Guarantee(
+        name="tenant-immutability-error",
+        kind="error-contract",
+        crate="ratahq-tenancy",
+        target=("--lib",),
+        probe="a_registered_application_can_never_be_moved_to_a_different_tenant",
+        guards=(IMMUTABLE_OWNER_BRANCH,),
+    ),
+    Guarantee(
         name="tombstone-reservation",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="        if self.tombstones.contains(&application) {\n            return Err(TenancyError::IdentifierReserved { application });\n        }",
-        new="        if false && self.tombstones.contains(&application) {\n            return Err(TenancyError::IdentifierReserved { application });\n        }",
-        expects="a_tombstoned_identifier_is_never_reassigned",
+        target=("--lib",),
+        probe="probe_a_reregistration_attempt_leaves_a_tombstoned_identifier_unassigned",
+        guards=(
+            Mutation(
+                name="tombstone-reservation",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "        if self.tombstones.contains(&application) {\n"
+                    "            return Err(TenancyError::IdentifierReserved { application });\n"
+                    "        }"
+                ),
+                new=(
+                    "        if false && self.tombstones.contains(&application) {\n"
+                    "            return Err(TenancyError::IdentifierReserved { application });\n"
+                    "        }"
+                ),
+            ),
+        ),
     ),
-    Guard(
+    Guarantee(
         name="suspension-revokes-credential",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="        if to == ApplicationLifecycleState::Suspended\n            && let Some(active) = self.credentials.active_epoch(&application)",
-        new="        if false\n            && let Some(active) = self.credentials.active_epoch(&application)",
-        expects="suspension_revokes_the_live_credential_so_it_stops_authenticating",
+        target=("--lib",),
+        probe="probe_a_presuspension_credential_never_serves_again",
+        guards=(
+            Mutation(
+                name="suspension-revokes-credential",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "        if to == ApplicationLifecycleState::Suspended\n"
+                    "            && let Some(active) = self.credentials.active_epoch(&application)"
+                ),
+                new=(
+                    "        if false\n"
+                    "            && let Some(active) = self.credentials.active_epoch(&application)"
+                ),
+            ),
+        ),
     ),
-    Guard(
+    Guarantee(
         name="successor-same-tenant-after-tombstone",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="            .or_else(|| self.tombstoned_tenant.get(&predecessor).cloned());",
-        new="            .or(None);",
-        expects="a_same_tenant_succession_is_refused_even_after_the_predecessor_is_tombstoned",
+        target=("--lib",),
+        probe="probe_a_tombstoned_predecessor_gets_no_same_tenant_successor",
+        guards=(
+            Mutation(
+                name="successor-same-tenant-after-tombstone",
+                path="ratahq-tenancy/src/registry.rs",
+                old="            .or_else(|| self.tombstoned_tenant.get(&predecessor).cloned());",
+                new="            .or(None);",
+            ),
+        ),
     ),
-    Guard(
+    Guarantee(
         name="provenance-only-via-succession",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="        if !allow_predecessor && record.predecessor().is_some() {",
-        new="        if false && record.predecessor().is_some() {",
-        expects="ordinary_registration_refuses_a_record_carrying_a_provenance_link",
+        target=("--lib",),
+        probe="probe_ordinary_registration_installs_no_record_with_a_provenance_link",
+        guards=(
+            Mutation(
+                name="provenance-only-via-succession",
+                path="ratahq-tenancy/src/registry.rs",
+                old="        if !allow_predecessor && record.predecessor().is_some() {",
+                new="        if false && record.predecessor().is_some() {",
+            ),
+        ),
     ),
-    Guard(
+    Guarantee(
+        name="lifecycle-gates-before-mint",
+        kind="state",
+        crate="ratahq-tenancy",
+        target=("--lib",),
+        probe="probe_a_refused_reactivation_binds_no_credential_reference",
+        guards=(
+            Mutation(
+                name="lifecycle-gates-before-mint",
+                path="ratahq-tenancy/src/registry.rs",
+                old="            .check(&candidate)?;",
+                new="            .check(&candidate)\n            .map_or((), |()| ());",
+            ),
+        ),
+    ),
+    Guarantee(
         name="singleton-owner-cleared-on-tombstone",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="            self.singleton_owner\n                .retain(|_, owned| owned != &application);",
-        new="",
-        expects="tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot",
+        target=("--lib",),
+        # Already a pure state probe: it asserts that seal-then-restore succeeds.
+        probe="tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot",
+        guards=(
+            Mutation(
+                name="singleton-owner-cleared-on-tombstone",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "            self.singleton_owner\n"
+                    "                .retain(|_, owned| owned != &application);"
+                ),
+                new="",
+            ),
+        ),
     ),
-    Guard(
+    Guarantee(
         name="registry-snapshot-signature",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="        verifying_key.verify_snapshot(&sealed.snapshot, &sealed.signature_hex)?;",
-        new="        verifying_key\n            .verify_snapshot(&sealed.snapshot, &sealed.signature_hex)\n            .ok();",
-        expects="a_tampered_sealed_registry_refuses",
+        target=("--lib",),
+        probe="probe_a_snapshot_signed_by_a_foreign_key_never_becomes_a_registry",
+        guards=(
+            Mutation(
+                name="registry-snapshot-signature",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "        verifying_key.verify_snapshot(&sealed.snapshot,"
+                    " &sealed.signature_hex)?;"
+                ),
+                new=(
+                    "        verifying_key\n"
+                    "            .verify_snapshot(&sealed.snapshot, &sealed.signature_hex)\n"
+                    "            .ok();"
+                ),
+            ),
+        ),
     ),
-    Guard(
+    Guarantee(
         name="restore-key-matches-record",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="            if record.application() != id {",
-        new="            if false && record.application() != id {",
-        expects="a_correctly_signed_snapshot_whose_map_key_disagrees_with_its_record_refuses",
+        target=("--lib",),
+        probe="probe_a_snapshot_with_a_disagreeing_map_key_never_becomes_a_registry",
+        guards=(
+            Mutation(
+                name="restore-key-matches-record",
+                path="ratahq-tenancy/src/registry.rs",
+                old="            if record.application() != id {",
+                new="            if false && record.application() != id {",
+            ),
+        ),
     ),
-    Guard(
-        name="transition-target-tenant",
-        crate="ratahq-service",
-        path="ratahq-service/src/service.rs",
-        old="            &owning_tenant,\n            request.application.as_str(),\n        )?;",
-        new="            &owning_tenant,\n            request.application.as_str(),\n        )\n        .ok();",
-        expects="a_transition_permit_for_the_wrong_tenant_is_refused",
-    ),
-    Guard(
-        name="directory-control-scope",
-        crate="ratahq-service",
-        path="ratahq-service/src/service.rs",
-        old="            self.control_scope.0.as_str(),\n            self.control_scope.1.as_str(),\n        )?;",
-        new="            self.control_scope.0.as_str(),\n            self.control_scope.1.as_str(),\n        )\n        .ok();",
-        expects="an_enrolment_permit_outside_the_control_scope_is_refused",
-    ),
-    Guard(
+    Guarantee(
         name="restore-former-tenant-value",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="                Some(tenant) if !tenants.contains_key(tenant) => {",
-        new="                Some(tenant) if false && !tenants.contains_key(tenant) => {",
-        expects="a_correctly_signed_snapshot_with_a_forged_former_tenant_refuses",
+        target=("--lib",),
+        probe="probe_a_snapshot_with_a_forged_former_tenant_never_becomes_a_registry",
+        guards=(
+            Mutation(
+                name="restore-former-tenant-value",
+                path="ratahq-tenancy/src/registry.rs",
+                old="                Some(tenant) if !tenants.contains_key(tenant) => {",
+                new="                Some(tenant) if false && !tenants.contains_key(tenant) => {",
+            ),
+        ),
     ),
-    Guard(
+    Guarantee(
         name="restore-active-credential",
+        kind="state",
         crate="ratahq-tenancy",
-        path="ratahq-tenancy/src/registry.rs",
-        old="            if record.lifecycle_state().serves_ordinary_traffic()\n                && credentials.active_epoch(id).is_none()",
-        new="            if false\n                && credentials.active_epoch(id).is_none()",
-        expects="a_correctly_signed_snapshot_with_a_serving_application_and_no_active_credential_refuses",
+        target=("--lib",),
+        probe="probe_a_snapshot_with_a_serving_app_and_no_active_credential_never_becomes_a_registry",
+        guards=(
+            Mutation(
+                name="restore-active-credential",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "            if record.lifecycle_state().serves_ordinary_traffic()\n"
+                    "                && credentials.active_epoch(id).is_none()"
+                ),
+                new=(
+                    "            if false\n"
+                    "                && credentials.active_epoch(id).is_none()"
+                ),
+            ),
+        ),
     ),
-    Guard(
+    Guarantee(
+        name="action-binding",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "owning_service_journey"),
+        probe="probe_a_permit_for_another_action_moves_nothing_in_the_identity_register",
+        guards=(
+            Mutation(
+                name="action-binding",
+                path="ratahq-service/src/service.rs",
+                old="    if permission.action.as_str() == action {",
+                new="    if true || permission.action.as_str() == action {",
+            ),
+        ),
+    ),
+    Guarantee(
+        name="target-binding",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "owning_service_journey"),
+        probe="probe_a_permit_for_another_application_registers_nothing",
+        guards=(
+            Mutation(
+                name="target-binding",
+                path="ratahq-service/src/service.rs",
+                old=(
+                    "    if permission.tenant.as_str() == tenant"
+                    " && permission.application.as_str() == application {"
+                ),
+                new=(
+                    "    if true || (permission.tenant.as_str() == tenant"
+                    " && permission.application.as_str() == application) {"
+                ),
+            ),
+        ),
+    ),
+    Guarantee(
+        name="register-tenant-target",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "owning_service_journey"),
+        probe="probe_a_tenant_permit_for_another_tenant_registers_nothing",
+        guards=(
+            Mutation(
+                name="register-tenant-target",
+                path="ratahq-service/src/service.rs",
+                old="        if permission.tenant.as_str() != record.tenant().as_str() {",
+                new="        if false && permission.tenant.as_str() != record.tenant().as_str() {",
+            ),
+        ),
+    ),
+    Guarantee(
+        name="transition-target-tenant",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "owning_service_journey"),
+        probe="probe_a_transition_permit_checks_the_registrys_own_tenant",
+        guards=(
+            Mutation(
+                name="transition-target-tenant",
+                path="ratahq-service/src/service.rs",
+                old=(
+                    "            &owning_tenant,\n"
+                    "            request.application.as_str(),\n"
+                    "        )?;"
+                ),
+                new=(
+                    "            &owning_tenant,\n"
+                    "            request.application.as_str(),\n"
+                    "        )\n"
+                    "        .ok();"
+                ),
+            ),
+        ),
+    ),
+    Guarantee(
+        name="directory-control-scope",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "owning_service_journey"),
+        probe="probe_an_out_of_scope_enrolment_permit_enrols_nobody",
+        guards=(
+            Mutation(
+                name="directory-control-scope",
+                path="ratahq-service/src/service.rs",
+                old=(
+                    "            self.control_scope.0.as_str(),\n"
+                    "            self.control_scope.1.as_str(),\n"
+                    "        )?;"
+                ),
+                new=(
+                    "            self.control_scope.0.as_str(),\n"
+                    "            self.control_scope.1.as_str(),\n"
+                    "        )\n"
+                    "        .ok();"
+                ),
+            ),
+        ),
+    ),
+    Guarantee(
+        name="sealed-state-binding",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "owning_service_journey"),
+        probe="probe_a_spliced_composite_never_becomes_a_service",
+        guards=(
+            Mutation(
+                name="sealed-state-binding",
+                path="ratahq-service/src/service.rs",
+                old="            &sealed.binding_signature_hex,\n        )?;",
+                new="            &sealed.binding_signature_hex,\n        )\n        .ok();",
+            ),
+        ),
+    ),
+    Guarantee(
+        name="bootstrap-one-shot",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "registry_persistence"),
+        probe="probe_a_restart_leaves_no_bootstrap_bypass_to_spend",
+        guards=(
+            Mutation(
+                name="bootstrap-one-shot",
+                path="ratahq-service/src/persistence.rs",
+                # The one-shot property is enforced by `take()` itself, so there is no line to
+                # disable for the per-object half — removing it does not compile. What CAN be
+                # disabled is the durable-state check, which is exactly the half a restart
+                # exercises.
+                old=(
+                    "        if self.service.registry().tenant_count() > 0\n"
+                    "            || self.service.registry().application_count() > 0\n"
+                    "        {"
+                ),
+                new=(
+                    "        if false\n"
+                    "            || self.service.registry().application_count() > 99_999\n"
+                    "        {"
+                ),
+            ),
+        ),
+    ),
+    Guarantee(
+        name="refused-command-rollback",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "registry_persistence"),
+        probe="probe_a_refused_commands_effects_never_become_durable",
+        guards=(
+            Mutation(
+                name="refused-command-rollback",
+                path="ratahq-service/src/persistence.rs",
+                old="                self.service.rollback_registry(checkpoint);",
+                new="                let _ = checkpoint;",
+            ),
+        ),
+    ),
+    Guarantee(
+        name="maintenance-token-authority",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "registry_persistence"),
+        probe="probe_a_foreign_maintenance_token_changes_nothing",
+        guards=(
+            Mutation(
+                name="maintenance-token-authority",
+                path="ratahq-service/src/custody.rs",
+                old="        if token.authority() == self.authority_id() {",
+                new="        if true || token.authority() == self.authority_id() {",
+            ),
+        ),
+    ),
+    Guarantee(
         name="store-registry-fence",
+        kind="state",
         crate="ratahq-store",
-        path="ratahq-store/src/memory.rs",
-        old="            if current != expected {",
-        new="            if false && current != expected {",
-        expects="a_stale_expected_revision_refuses_and_changes_nothing",
+        target=("--lib",),
+        probe="probe_a_stale_writer_changes_neither_bytes_nor_revision",
+        guards=(
+            Mutation(
+                name="store-registry-fence",
+                path="ratahq-store/src/memory.rs",
+                old="            if current != expected {",
+                new="            if false && current != expected {",
+            ),
+        ),
     ),
 ]
 
 
-def run_tests(crate: str) -> tuple[bool, set[str]]:
-    """Run one crate's tests. Returns (compiled, failing test names)."""
+# -- mutation plumbing ----------------------------------------------------------------------
+
+
+def check_anchors(mutations: tuple[Mutation, ...]) -> str | None:
+    """Every anchor must match its pristine file exactly once. Returns a complaint or None."""
+    for mutation in mutations:
+        count = mutation.file.read_text().count(mutation.old)
+        if count != 1:
+            return f"anchor for {mutation.name!r} matched {count} times; it must match once"
+    return None
+
+
+def apply_mutations(mutations: tuple[Mutation, ...]) -> dict[pathlib.Path, str]:
+    """Apply mutations (several may share a file), returning originals for restore."""
+    backups: dict[pathlib.Path, str] = {}
+    for mutation in mutations:
+        source = mutation.file.read_text()
+        if source.count(mutation.old) != 1:
+            restore(backups)
+            raise RuntimeError(f"anchor for {mutation.name!r} did not match exactly once")
+        backups.setdefault(mutation.file, source)
+        mutation.file.write_text(source.replace(mutation.old, mutation.new))
+    return backups
+
+
+def restore(backups: dict[pathlib.Path, str]) -> None:
+    for file, original in backups.items():
+        file.write_text(original)
+        if file.read_text() != original:
+            raise RuntimeError(f"restore of {file} did not round-trip")
+
+
+# -- probe execution ------------------------------------------------------------------------
+
+
+def resolve_probe(guarantee: Guarantee) -> str | None:
+    """Full path of the probe from its bare name.
+
+    Unit tests are reported as `module::tests::name` and `--exact` matches the whole path, so
+    a bare name silently matches nothing and the run trivially "passes".
+    """
+    listed = subprocess.run(
+        ["cargo", "test", "-p", guarantee.crate, *guarantee.target, "--", "--list"],
+        cwd=ENGINE,
+        capture_output=True,
+        text=True,
+    )
+    names = [
+        # `rsplit`, not `split`: a path like `registry::tests::name` is full of colons.
+        line.rsplit(": ", 1)[0].strip()
+        for line in (listed.stdout + listed.stderr).splitlines()
+        if line.endswith(": test")
+    ]
+    matches = [n for n in names if n == guarantee.probe or n.endswith(f"::{guarantee.probe}")]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def run_probe(guarantee: Guarantee, resolved: str) -> tuple[bool, bool]:
+    """Run the probe by exact name. Returns (compiled, passed)."""
     result = subprocess.run(
-        ["cargo", "test", "-p", crate, "--quiet"],
+        ["cargo", "test", "-p", guarantee.crate, *guarantee.target, "--", "--exact", resolved],
         cwd=ENGINE,
         capture_output=True,
         text=True,
     )
     combined = result.stdout + result.stderr
     if "error[E" in combined or "error: could not compile" in combined:
-        return False, set()
-    failing = {
-        line.removeprefix("---- ").split(" stdout")[0].strip()
-        for line in combined.splitlines()
-        if line.startswith("---- ") and " stdout" in line
-    }
-    return True, failing
+        return False, False
+    # `--exact` against a name that matches nothing runs zero tests and "passes". Not a pass.
+    if "running 1 test" not in combined:
+        return True, False
+    return True, result.returncode == 0
 
 
-def falsify(guard: Guard) -> tuple[str, str]:
-    """Break one guard, run its crate, restore. Returns (verdict, detail)."""
-    source = guard.file.read_text()
-    occurrences = source.count(guard.old)
-    if occurrences != 1:
-        return "ANCHOR", f"anchor matched {occurrences} times; it must match exactly once"
+# -- verdicts -------------------------------------------------------------------------------
 
-    backup = pathlib.Path(tempfile.mkdtemp()) / guard.file.name
-    shutil.copy2(guard.file, backup)
+
+@dataclasses.dataclass
+class Verdict:
+    guarantee: str
+    kind: str
+    status: str  # VERIFIED | ANCHOR | BASELINE | UNCOMPILABLE | PROBE-BLIND | UNFALSIFIED
+    detail: str
+    guard_labels: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "VERIFIED"
+
+
+def mutated_probe_run(guarantee: Guarantee, resolved: str, mutations: tuple[Mutation, ...]):
+    backups = apply_mutations(mutations)
     try:
-        guard.file.write_text(source.replace(guard.old, guard.new))
-        compiled, failing = run_tests(guard.crate)
+        return run_probe(guarantee, resolved)
     finally:
-        shutil.copy2(backup, guard.file)
-        shutil.rmtree(backup.parent, ignore_errors=True)
+        restore(backups)
 
+
+def falsify(guarantee: Guarantee) -> Verdict:
+    every_mutation = tuple(guarantee.guards) + tuple(guarantee.breaks)
+    complaint = check_anchors(every_mutation)
+    if complaint:
+        return Verdict(guarantee.name, guarantee.kind, "ANCHOR", complaint)
+
+    resolved = resolve_probe(guarantee)
+    if resolved is None:
+        return Verdict(
+            guarantee.name,
+            guarantee.kind,
+            "BASELINE",
+            f"probe {guarantee.probe!r} did not resolve to exactly one test",
+        )
+    compiled, passed = run_probe(guarantee, resolved)
     if not compiled:
-        return "UNCOMPILABLE", "removing the guard does not compile; rewrite the mutation"
-    if not failing:
-        return "UNFALSIFIED", "no test failed: nothing in the suite depends on this guard"
-    if not guard.expects:
-        return "UNCLAIMED", f"no test is named for this guard; {len(failing)} failed incidentally"
-    # Rust reports unit tests as `module::tests::name`; the manifest names the test itself.
-    matched = {name for name in failing if name == guard.expects or name.endswith(f"::{guard.expects}")}
-    if matched:
-        others = len(failing) - len(matched)
-        suffix = f" (+{others} other)" if others else ""
-        return "CAUGHT", f"{guard.expects}{suffix}"
-    return "IMPRECISE", f"expected {guard.expects}; got {', '.join(sorted(failing))}"
+        return Verdict(guarantee.name, guarantee.kind, "BASELINE", "does not compile unmutated")
+    if not passed:
+        return Verdict(
+            guarantee.name,
+            guarantee.kind,
+            "BASELINE",
+            f"{guarantee.probe} does not pass before any mutation",
+        )
+
+    # The oracle check: under the break set the probe MUST fail, or it proves nothing.
+    breaks = guarantee.breaks or guarantee.guards
+    compiled, passed = mutated_probe_run(guarantee, resolved, breaks)
+    if not compiled:
+        return Verdict(
+            guarantee.name,
+            guarantee.kind,
+            "UNCOMPILABLE",
+            "the break set does not compile; rewrite it",
+        )
+    if passed:
+        return Verdict(
+            guarantee.name,
+            guarantee.kind,
+            "PROBE-BLIND",
+            "the probe stays green with the break set applied: it cannot see the loss "
+            "of this guarantee, or the break set does not lose it",
+        )
+    oracle_was_single_guard = breaks == guarantee.guards and len(guarantee.guards) == 1
+
+    labels: dict[str, str] = {}
+    for guard in guarantee.guards:
+        if oracle_was_single_guard:
+            solo_compiled, solo_passed = True, False  # the oracle run WAS this solo run
+        else:
+            solo_compiled, solo_passed = mutated_probe_run(guarantee, resolved, (guard,))
+        if not solo_compiled:
+            return Verdict(
+                guarantee.name,
+                guarantee.kind,
+                "UNCOMPILABLE",
+                f"disabling {guard.name!r} alone does not compile; rewrite the mutation",
+            )
+        if guarantee.kind == "error-contract":
+            if solo_passed:
+                return Verdict(
+                    guarantee.name,
+                    guarantee.kind,
+                    "UNFALSIFIED",
+                    f"{guarantee.probe} still passes without {guard.name!r}: the error "
+                    "contract does not depend on it",
+                    labels,
+                )
+            labels[guard.name] = "CAUGHT"
+        else:
+            labels[guard.name] = "LOAD-BEARING" if not solo_passed else "BACKSTOPPED"
+
+    return Verdict(guarantee.name, guarantee.kind, "VERIFIED", "", labels)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("names", nargs="*", help="guards to falsify (default: all)")
-    parser.add_argument("--list", action="store_true", help="list guard names and exit")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("names", nargs="*", help="guarantees to falsify (default: all)")
+    parser.add_argument("--list", action="store_true", help="list guarantee names and exit")
+    parser.add_argument("--json", metavar="PATH", help="also write verdicts as JSON")
     args = parser.parse_args()
 
     if args.list:
-        for guard in GUARDS:
-            print(guard.name)
+        for guarantee in GUARANTEES:
+            print(f"{guarantee.name}  [{guarantee.kind}]")
         return 0
 
-    selected = [g for g in GUARDS if not args.names or g.name in args.names]
-    unknown = set(args.names) - {g.name for g in GUARDS}
+    selected = [g for g in GUARANTEES if not args.names or g.name in args.names]
+    unknown = set(args.names) - {g.name for g in GUARANTEES}
     if unknown:
-        print(f"unknown guard(s): {', '.join(sorted(unknown))}", file=sys.stderr)
+        print(f"unknown guarantee(s): {', '.join(sorted(unknown))}", file=sys.stderr)
         return 2
 
-    print(f"falsifying {len(selected)} guard(s), one at a time\n")
-    verdicts: list[tuple[str, Guard, str]] = []
-    for guard in selected:
-        verdict, detail = falsify(guard)
-        verdicts.append((verdict, guard, detail))
-        print(f"  {verdict:<13} {guard.name:<42} {detail}")
+    print(f"falsifying {len(selected)} guarantee(s): baseline, oracle, then each guard alone\n")
+    verdicts: list[Verdict] = []
+    for guarantee in selected:
+        verdict = falsify(guarantee)
+        verdicts.append(verdict)
+        guards = ", ".join(f"{name}={label}" for name, label in verdict.guard_labels.items())
+        line = f"  {verdict.status:<12} {verdict.guarantee:<40} {guards or verdict.detail}"
+        print(line)
+        if verdict.guard_labels and verdict.detail:
+            print(f"{'':<15}{verdict.detail}")
 
-    bad = [v for v in verdicts if v[0] != "CAUGHT"]
+    if args.json:
+        pathlib.Path(args.json).write_text(
+            json.dumps([dataclasses.asdict(v) for v in verdicts], indent=2) + "\n"
+        )
+
+    backstopped = [
+        (v.guarantee, name)
+        for v in verdicts
+        for name, label in v.guard_labels.items()
+        if label == "BACKSTOPPED"
+    ]
+    bad = [v for v in verdicts if not v.ok]
     print()
+    if backstopped:
+        print("guards that do NOT carry their guarantee alone (a deeper line holds it):")
+        for guarantee, guard in backstopped:
+            print(f"  {guarantee}: {guard}")
+        print()
     if not bad:
-        print(f"ALL_GUARDS_FALSIFIED ({len(verdicts)} guards, each caught by its own test)")
+        print(
+            f"ALL_GUARANTEES_FALSIFIED ({len(verdicts)} guarantees: probes proved able to "
+            "detect loss, and every claim labelled by what actually carries it)"
+        )
         return 0
-
-    print(f"{len(bad)} guard(s) are not proved by a test of their own:")
-    for verdict, guard, detail in bad:
-        print(f"  {verdict}: {guard.name} — {detail}")
+    print(f"{len(bad)} guarantee(s) are not proved:")
+    for verdict in bad:
+        print(f"  {verdict.status}: {verdict.guarantee} — {verdict.detail}")
     return 1
 
 
