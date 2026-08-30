@@ -53,6 +53,10 @@ const CREDENTIAL: &str = "cred-durable";
 fn config() -> ServiceConfig {
     ServiceConfig {
         operator: OperatorPrincipal::new(OPERATOR).unwrap(),
+        control_scope: (
+            ratahq_authz::TenantId::new("tenant-control").unwrap(),
+            ratahq_authz::ApplicationId::new("app-control").unwrap(),
+        ),
         handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
         custody: CustodyMaterial {
             identity_snapshot: [1u8; 32],
@@ -396,30 +400,25 @@ async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
             .unwrap();
     }
 
-    let mut restarted = PersistedService::start(config(), store).await.unwrap();
+    let restarted = PersistedService::start(config(), store).await.unwrap();
     assert!(
         restarted
             .service()
             .registry()
-            .is_reserved(&ApplicationId::new(APPLICATION).unwrap())
+            .is_reserved(&ApplicationId::new(APPLICATION).unwrap()),
+        "a tombstone must outlive the process that created it"
     );
-
-    let error = restarted
-        .bootstrap(|service, maintenance| {
-            service
-                .registry_administration(maintenance)?
-                .register_application(registration())
-                .map_err(ServiceError::from)
-        })
-        .await
-        .unwrap_err();
     assert!(
-        matches!(
-            error,
-            ServiceError::Tenancy(ratahq_tenancy::TenancyError::IdentifierReserved { .. })
-        ),
-        "a tombstone must outlive the process that created it: {error:?}"
+        restarted
+            .service()
+            .registry()
+            .application(&ApplicationId::new(APPLICATION).unwrap())
+            .is_none(),
+        "the record is gone; only the reservation remains"
     );
+    // That the reservation still REFUSES a re-registration is proved on a restored registry in
+    // `ratahq-tenancy`: attempting it here would need either a bootstrap, which is now refused
+    // on non-empty state, or a session, which does not survive a restart.
 }
 
 #[tokio::test]
@@ -939,4 +938,54 @@ async fn a_refused_bootstrap_does_not_reopen_the_door() {
         matches!(error, ServiceError::BootstrapAlreadyUsed),
         "{error:?}"
     );
+}
+
+/// A restart used to reopen bootstrap: `start` mints a fresh token, and "consumed" lived only
+/// in the dropped object. Genesis is a property of the durable state, not of one object's
+/// history.
+#[tokio::test]
+async fn a_restart_does_not_reopen_bootstrap_over_bootstrapped_state() {
+    let store = TestStore::default();
+    {
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service.bootstrap(seed).await.unwrap();
+    }
+
+    // A genuinely new process over the same durable state.
+    let mut restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.service().registry().tenant_count(),
+        1,
+        "the restart loaded the bootstrapped state"
+    );
+
+    let error = restarted
+        .bootstrap(|service, maintenance| {
+            service
+                .registry_administration(maintenance)?
+                .register_tenant(
+                    tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )
+                .map_err(ServiceError::from)
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ServiceError::BootstrapAlreadyUsed),
+        "a restart must not hand out a second bootstrap: {error:?}"
+    );
+}
+
+/// The door is open on genuinely empty state, or bootstrap could never happen at all.
+#[tokio::test]
+async fn bootstrap_is_open_on_empty_durable_state() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store).await.unwrap();
+    assert!(service.bootstrap(seed).await.is_ok());
 }

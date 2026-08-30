@@ -959,10 +959,24 @@ impl ApplicationRegistry {
                     detail: format!("tombstoned application {id} has no lifecycle history"),
                 });
             }
-            if !tombstoned_tenant.contains_key(id) {
-                return Err(TenancyError::RestoreRevalidationFailed {
-                    detail: format!("tombstoned application {id} records no former tenant"),
-                });
+            match tombstoned_tenant.get(id) {
+                None => {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!("tombstoned application {id} records no former tenant"),
+                    });
+                }
+                // The value, not merely the key. A forged former owner naming a tenant the
+                // snapshot does not hold would restore and then defeat the same-tenant
+                // successor check, which reads exactly this map.
+                Some(tenant) if !tenants.contains_key(tenant) => {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "tombstoned application {id} records former tenant {tenant}, which \
+                             the snapshot does not hold"
+                        ),
+                    });
+                }
+                Some(_) => {}
             }
         }
 
@@ -1018,10 +1032,37 @@ impl ApplicationRegistry {
 
         // Every live application must have the credential the registry minted for it. An empty
         // ledger beside a live record is not reachable through registration.
-        for id in applications.keys() {
+        for (id, record) in &applications {
             if credentials.epochs(id).next().is_none() {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!("application {id} holds no credential epoch"),
+                });
+            }
+            // A serving application with every epoch revoked is not reachable either: only
+            // suspension revokes, and suspension is not a serving state.
+            if record.lifecycle_state().serves_ordinary_traffic()
+                && credentials.active_epoch(id).is_none()
+            {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!(
+                        "application {id} is {} but holds no active credential epoch",
+                        record.lifecycle_state()
+                    ),
+                });
+            }
+            // A provenance link is set only by `register_successor`, which requires a retired
+            // predecessor. Restore must not install one no such call ever validated.
+            if let Some(predecessor) = record.predecessor()
+                && !tombstones.contains(predecessor)
+                && !applications.get(predecessor).is_some_and(|previous| {
+                    previous.lifecycle_state() == ApplicationLifecycleState::Decommissioning
+                })
+            {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!(
+                        "application {id} names predecessor {predecessor}, which is neither \
+                         retired nor tombstoned"
+                    ),
                 });
             }
         }
@@ -2163,6 +2204,116 @@ mod tests {
                 error,
                 TenancyError::RestoreRevalidationFailed { ref detail }
                     if detail.contains("owning tenant")
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A map key that disagrees with the record it holds is the immutable-owner rule undone:
+    /// two keys can then name one application under two different tenants.
+    /// A forged former owner restores and then defeats the same-tenant successor check, which
+    /// reads exactly this map. Checking only that the key is present was not enough.
+    #[test]
+    fn a_correctly_signed_snapshot_with_a_forged_former_tenant_refuses() {
+        let mut registry = registry_with_one_application();
+        for (to, at) in [
+            (ApplicationLifecycleState::Decommissioning, 3_000),
+            (ApplicationLifecycleState::Tombstoned, 3_001),
+        ] {
+            transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
+        }
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        document["tombstoned_tenant"]["app-one"] = serde_json::json!("tenant-invented");
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let resealed = SealedRegistrySnapshot {
+            signature_hex: signer.sign_snapshot(&bytes),
+            snapshot: bytes,
+        };
+
+        let error =
+            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TenancyError::RestoreRevalidationFailed { ref detail }
+                    if detail.contains("does not hold")
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A serving application with every epoch revoked is not reachable: only suspension
+    /// revokes, and suspension is not a serving state.
+    #[test]
+    fn a_correctly_signed_snapshot_with_a_serving_application_and_no_active_credential_refuses() {
+        let mut registry = registry_with_one_application();
+        activate(&mut registry, "app-one", 3_000);
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        for epoch in document["credentials"]["epochs"]["app-one"]
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|epochs| epochs.values_mut())
+        {
+            epoch["state"] = serde_json::json!("revoked");
+        }
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let resealed = SealedRegistrySnapshot {
+            signature_hex: signer.sign_snapshot(&bytes),
+            snapshot: bytes,
+        };
+
+        let error =
+            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TenancyError::RestoreRevalidationFailed { ref detail }
+                    if detail.contains("no active credential")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_correctly_signed_snapshot_whose_map_key_disagrees_with_its_record_refuses() {
+        let registry = registry_with_one_application();
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        // Move the record under a different key, leaving the record naming `app-one`.
+        let record = document["applications"]["app-one"].clone();
+        document["applications"] = serde_json::json!({ "app-alias": record });
+        // The history is made consistent with the alias key, so the ONLY thing wrong with this
+        // snapshot is that the application record disagrees with the key holding it. Leaving
+        // the history inconsistent too would let the history check catch this, and the record
+        // key guard would go untested.
+        let mut history = document["histories"]["app-one"].clone();
+        history["application"] = serde_json::json!("app-alias");
+        for transition in history["transitions"].as_array_mut().into_iter().flatten() {
+            transition["application"] = serde_json::json!("app-alias");
+        }
+        document["histories"] = serde_json::json!({ "app-alias": history });
+
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let resealed = SealedRegistrySnapshot {
+            signature_hex: signer.sign_snapshot(&bytes),
+            snapshot: bytes,
+        };
+
+        let error =
+            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TenancyError::RestoreRevalidationFailed { ref detail }
+                    if detail.contains("naming") || detail.contains("belongs to")
             ),
             "{error:?}"
         );

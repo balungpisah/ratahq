@@ -151,6 +151,11 @@ pub struct RegistrySnapshotDocument {
     pub(crate) attempts: BTreeMap<AttemptId, String>,
     /// The tenant each tombstoned application belonged to, so succession checks keep working
     /// after the record is gone.
+    ///
+    /// Defaulted so a snapshot written before this field existed still loads. Restore then
+    /// refuses it on the substantive ground — a tombstone with no recorded former tenant —
+    /// rather than on a parse error that says nothing about why.
+    #[serde(default)]
     pub(crate) tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
     pub(crate) singleton_owner: BTreeMap<TenantId, ApplicationId>,
 }
