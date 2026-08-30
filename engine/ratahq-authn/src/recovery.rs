@@ -46,15 +46,15 @@
 //! # IN-PROCESS TRUST BOUNDARY
 //!
 //! **A caller that names a [`RecoveryFactor`] is asserting that the factor was challenged and
-//! passed.** Nothing here verifies one. `RecoveryFactor::AdditionalPasskey` — the only arm
-//! that establishes user verification, and therefore the only route to a profile that
-//! requires it — is an enum variant any code in this process can write down. No recovery
-//! code is generated or checked against a keyed verifier, no passkey ceremony is performed,
-//! no trusted contact is contacted, and no reviewer is identified. What this module enforces
-//! is the *shape and bound* of a recovery: distinct factors, mandatory revocation, a
-//! quarantine delay, a refusal to upgrade assurance, and a refusal to bind to a profile whose
-//! requirements the named factors do not meet. Closing the boundary requires a real verifier
-//! for each factor, owned outside this crate. It does not exist yet.
+//! passed.** Nothing here verifies one except [`RecoveryFactor::AdditionalPasskey`]: naming it
+//! requires consuming a [`VerifiedProviderAssertion`] for a passkey ceremony that matches the
+//! subject binding, minted through [`RecoveryCeremony::challenge_verified`]. Other factors
+//! are still asserted by naming alone. No recovery code is generated or checked against a
+//! keyed verifier, no trusted contact is contacted, and no reviewer is identified. What this
+//! module enforces is the *shape and bound* of a recovery: distinct factors, mandatory
+//! revocation, a quarantine delay, a refusal to upgrade assurance, and a refusal to bind to a
+//! profile whose requirements the named factors do not meet. Closing the boundary fully
+//! requires a real verifier for each factor, owned outside this crate. It does not exist yet.
 //!
 //! Attempt identifiers are unique **per ceremony value, and therefore per process**: the
 //! registry that refuses a reused identifier is a private field of [`RecoveryCeremony`], and
@@ -74,13 +74,15 @@ use crate::{
     error::{
         AuthnError, REASON_PROFILE_FACTOR_CLASS_MISMATCH, REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
         REASON_RECOVERY_ASSURANCE_UPGRADE, REASON_RECOVERY_ATTEMPT_ID_REUSE,
-        REASON_RECOVERY_ATTEMPT_TERMINAL, REASON_RECOVERY_POLICY_ZERO_FACTORS,
+        REASON_RECOVERY_ATTEMPT_TERMINAL, REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+        REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED, REASON_RECOVERY_POLICY_ZERO_FACTORS,
         REASON_RECOVERY_QUARANTINE_ACTIVE, REASON_RECOVERY_QUARANTINE_OVERFLOW,
         REASON_RECOVERY_STATE_TRANSITION, REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED,
         REASON_SESSION_BINDING_MISMATCH,
     },
     fact::AuthenticationFact,
     journal::{AuthnEventKind, AuthnJournal},
+    provider::VerifiedProviderAssertion,
     session::{RevocationCause, SessionAuthority},
 };
 
@@ -102,6 +104,16 @@ pub enum RecoveryFactor {
     TrustedContact,
     /// Delayed manual review by a reviewer who did not initiate the attempt.
     DelayedManualReview,
+}
+
+/// Independent recovery factors that were challenged and verified under policy.
+///
+/// No public constructor and no `Deserialize`. The only mint is
+/// [`RecoveryCeremony::challenge_verified`], which requires a consumed
+/// [`VerifiedProviderAssertion`] when [`RecoveryFactor::AdditionalPasskey`] is named.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ChallengedRecoveryFactors {
+    factors: BTreeSet<RecoveryFactor>,
 }
 
 impl RecoveryFactor {
@@ -329,13 +341,18 @@ impl RecoveryCeremony {
     }
 
     /// Challenge the policy-required independent factors.
+    ///
+    /// `challenged` must be minted by [`Self::challenge_verified`]; naming
+    /// [`RecoveryFactor::AdditionalPasskey`] without a consumed provider assertion is not
+    /// expressible through that path.
     pub fn challenge_factors(
         &self,
         attempt: &mut RecoveryAttempt,
-        factors: BTreeSet<RecoveryFactor>,
+        challenged: ChallengedRecoveryFactors,
         authority: &mut SessionAuthority,
         now: UnixSeconds,
     ) -> Result<(), AuthnError> {
+        let factors = challenged.factors;
         let journal = authority.journal_mut();
         self.require_state(attempt, "opened", now, journal)?;
         // The policy floor is at least one (refused at construction otherwise), so an empty
@@ -387,6 +404,54 @@ impl RecoveryCeremony {
             .into(),
         );
         Ok(())
+    }
+
+    /// Mint [`ChallengedRecoveryFactors`] after verifying what each named factor requires.
+    ///
+    /// When `AdditionalPasskey` is named, `passkey_assertion` must be a consumed
+    /// [`VerifiedProviderAssertion`] for a passkey ceremony whose application matches
+    /// `binding`. Sibling code without an admitted assertion cannot name that factor honestly.
+    pub fn challenge_verified(
+        &self,
+        factors: BTreeSet<RecoveryFactor>,
+        passkey_assertion: Option<VerifiedProviderAssertion>,
+        binding: &SubjectBinding,
+    ) -> Result<ChallengedRecoveryFactors, AuthnError> {
+        let needs_passkey = factors.contains(&RecoveryFactor::AdditionalPasskey);
+        if needs_passkey {
+            let Some(verified) = passkey_assertion else {
+                return Err(AuthnError::RecoveryRefused {
+                    reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED,
+                    detail: "AdditionalPasskey requires a consumed provider assertion".to_owned(),
+                });
+            };
+            let assertion = verified.assertion();
+            if assertion.factor_class != FactorClass::Passkey {
+                return Err(AuthnError::RecoveryRefused {
+                    reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+                    detail: format!(
+                        "AdditionalPasskey requires a passkey ceremony but assertion exercised {}",
+                        assertion.factor_class
+                    ),
+                });
+            }
+            if binding.application() != &assertion.application
+                || binding.application() != &assertion.audience
+            {
+                return Err(AuthnError::RecoveryRefused {
+                    reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+                    detail: "provider assertion application does not match the subject binding"
+                        .to_owned(),
+                });
+            }
+        } else if passkey_assertion.is_some() {
+            return Err(AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+                detail: "a provider assertion was presented but AdditionalPasskey was not named"
+                    .to_owned(),
+            });
+        }
+        Ok(ChallengedRecoveryFactors { factors })
     }
 
     /// Enter quarantine. This is where recovery revokes: the subject binding's session
@@ -688,7 +753,7 @@ mod tests {
             PROFILE_RECOVERY_PRESENCE, catalog, namespace, profile_id,
         },
         fact::fixture::{binding, fact_from},
-        provider::fixture::tenant,
+        provider::fixture::{accept_assertion, assertion, route, tenant},
         session::{
             IssuedSession, SessionId,
             fixture::{KEY_ID, authority_for, session_id, signer},
@@ -780,15 +845,37 @@ mod tests {
         )
     }
 
+    fn recovery_passkey_assertion() -> crate::provider::VerifiedProviderAssertion {
+        let route = route();
+        let mut passkey = assertion();
+        passkey.ceremony = CeremonyId::new("recovery.passkey.001").unwrap();
+        passkey.authenticated_at = OPEN_AT;
+        passkey.assertion_expiry = UnixSeconds::new(OPEN_AT.as_u64() + 300);
+        accept_assertion(&route, &passkey, OPEN_AT)
+    }
+
+    fn challenged(world: &World, factors: BTreeSet<RecoveryFactor>) -> ChallengedRecoveryFactors {
+        let passkey = if factors.contains(&RecoveryFactor::AdditionalPasskey) {
+            Some(recovery_passkey_assertion())
+        } else {
+            None
+        };
+        world
+            .ceremony
+            .challenge_verified(factors, passkey, &binding())
+            .unwrap()
+    }
+
     /// challenge + quarantine: the two transitions every restoration test needs behind it.
     fn quarantine(
         world: &mut World,
         attempt: &mut RecoveryAttempt,
         factors: BTreeSet<RecoveryFactor>,
     ) {
+        let challenged = challenged(world, factors);
         world
             .ceremony
-            .challenge_factors(attempt, factors, &mut world.authority, OPEN_AT)
+            .challenge_factors(attempt, challenged, &mut world.authority, OPEN_AT)
             .unwrap();
         world
             .ceremony
@@ -996,7 +1083,14 @@ mod tests {
                 .ceremony
                 .challenge_factors(
                     &mut attempt,
-                    BTreeSet::from([RecoveryFactor::PreEnrolledRecoveryCode]),
+                    world
+                        .ceremony
+                        .challenge_verified(
+                            BTreeSet::from([RecoveryFactor::PreEnrolledRecoveryCode]),
+                            None,
+                            &binding(),
+                        )
+                        .unwrap(),
                     &mut world.authority,
                     OPEN_AT,
                 )
@@ -1039,7 +1133,10 @@ mod tests {
             .ceremony
             .challenge_factors(
                 &mut attempt,
-                factors(),
+                world
+                    .ceremony
+                    .challenge_verified(factors(), None, &binding())
+                    .unwrap(),
                 &mut world.authority,
                 UnixSeconds::new(5_700),
             )
@@ -1213,17 +1310,45 @@ mod tests {
     }
 
     #[test]
+    fn additional_passkey_without_a_consumed_assertion_cannot_be_challenged() {
+        let world = world(0, 1);
+        let error = world
+            .ceremony
+            .challenge_verified(
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                None,
+                &binding(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn a_quarantine_delay_overflow_fails_closed_rather_than_collapsing_the_delay() {
         // Regression (finding 3): now = u64::MAX - 5 with a delay of 10 overflows. The old
         // code collapsed `until` to `now`, defeating the delay; it must fail closed instead,
         // and it must not advance the attempt out of factors-challenged.
         let mut world = world(10, 1);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        let challenged = world
+            .ceremony
+            .challenge_verified(
+                BTreeSet::from([RecoveryFactor::TrustedContact]),
+                None,
+                &binding(),
+            )
+            .unwrap();
         world
             .ceremony
             .challenge_factors(
                 &mut attempt,
-                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                challenged,
                 &mut world.authority,
                 UnixSeconds::new(u64::MAX - 5),
             )

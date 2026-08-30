@@ -62,7 +62,9 @@
 //!   request asserts. At this layer that caller *is* the trusted party, by construction. See
 //!   the readiness evidence's IN-PROCESS TRUST BOUNDARY limitation; closing it requires an
 //!   owning service that holds authoritative state and authenticates actors, and there is no
-//!   such service.
+//!   such service. Public restore must go through [`pdp::PolicyDecisionPoint::restore_sealed`],
+//!   which verifies a domain-separated ed25519 signature before structural revalidation; whoever
+//!   holds the snapshot signing key remains the trusted party for what may be rehydrated.
 //! - **Administrative access to the policy administration point is unauthorized.** Who may
 //!   activate or retire a policy, or grant a delegation, is not itself decided by this crate.
 //! - **No control-metadata bootstrap, no root/genesis seam, no break-glass path.** The card's
@@ -97,7 +99,8 @@
 //!   bytes and refuse anything the live constructors would have refused;
 //! - a delegation ledger's admissibility is not a property of the ledger alone, so stored bytes
 //!   become an inert [`delegation::StoredDelegationLedger`] and
-//!   [`pdp::PolicyDecisionPoint::restore`] replays every grant through the same derivation
+//!   [`pdp::PolicyDecisionPoint::restore_sealed`] verifies a custody-separated ed25519 signature
+//!   before [`pdp::PolicyDecisionPoint::restore`] replays every grant through the same derivation
 //!   [`pdp::PolicyDecisionPoint::grant_delegation`] uses;
 //! - [`decision::AuthoritativePermit`] has no restore path at all, because a permit is a
 //!   capability rather than durable state; it is minted only by
@@ -142,6 +145,7 @@ pub mod event_log;
 pub mod pdp;
 pub mod policy;
 pub mod registry;
+pub mod snapshot;
 pub(crate) mod wire;
 
 pub use cache::{CacheEntry, CacheMiss, CacheStatistics, DecisionCache, MAX_CACHED_DECISIONS};
@@ -169,3 +173,6 @@ pub use policy::{
     POLICY_VERSION_HEADROOM, PolicyRegistry, PolicyRule, PolicySet, ResourceScope, RuleEffect,
 };
 pub use registry::{ActorRecord, ContextRegistry};
+pub use snapshot::{
+    PDP_SNAPSHOT_SIGNING_DOMAIN, SealedPdpSnapshot, SnapshotSigner, SnapshotVerifyingKey,
+};

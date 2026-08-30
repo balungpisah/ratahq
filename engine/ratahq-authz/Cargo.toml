@@ -9,6 +9,7 @@ description = "Deny-by-default authorization and policy enforcement"
 # different question from whether an evidence receipt is admissible. Sharing the engine's
 # vocabulary here would couple the two and invite one to be mistaken for the other.
 [dependencies]
+ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

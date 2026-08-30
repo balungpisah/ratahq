@@ -68,14 +68,14 @@ impl IdentityActorRole {
     }
 }
 
-/// The acting role plus its accountable principal, as ASSERTED by the caller.
+/// The acting role plus its accountable principal, as recorded on journal events.
 ///
-/// This is a declaration, not a credential. The fields are public, the constructor is public,
-/// and it derives `Deserialize`, so any in-process caller can present any role and pass every
-/// gate that role opens. Its purpose is to model separation of duties and to record which role
-/// a transition was performed under; it authenticates nothing. Binding a role to a real caller
-/// needs an authenticated session from an owning service (`ratahq-authn`/`ratahq-authz`), which
-/// is not wired in — see the crate-level "THE IN-PROCESS TRUST BOUNDARY" section.
+/// This is an audit assertion derived from a minted [`crate::capability::RoleCapability`] at
+/// command time, not an input gate. The fields remain public and the type derives
+/// `Deserialize` so persisted event logs round-trip; privileged commands no longer accept this
+/// type as authority. Binding a role to a real caller needs an owning service that maps
+/// authenticated sessions to bootstrap-minted capabilities (`ratahq-authn` / `ratahq-authz`),
+/// which is not wired in — see the crate-level "THE IN-PROCESS TRUST BOUNDARY" section.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityActor {

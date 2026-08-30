@@ -33,6 +33,17 @@ pub const REASON_ASSURANCE_RANK_COLLISION: &str = "assurance-rank-collision";
 pub const REASON_ROUTE_FACTOR_CLASS_SET_EMPTY: &str = "provider-route-factor-class-set-empty";
 /// A route declared a zero maximum assertion age; nothing is ever fresh enough.
 pub const REASON_ROUTE_ZERO_MAX_AGE: &str = "provider-route-zero-max-assertion-age";
+/// A route's configured adapter verifying key is not a canonical ed25519 key in lowercase hex.
+pub const REASON_ROUTE_MALFORMED_ADAPTER_KEY: &str = "provider-route-malformed-adapter-key";
+
+// --- recovery factor verification --------------------------------------------------------
+
+/// Recovery challenged `AdditionalPasskey` without a consumed provider assertion that
+/// performed a passkey ceremony for the subject binding.
+pub const REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED: &str = "recovery-passkey-assertion-required";
+/// The presented provider assertion does not match the recovery subject binding or is not a
+/// passkey ceremony.
+pub const REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH: &str = "recovery-passkey-assertion-mismatch";
 
 // --- session authority configuration ------------------------------------------------------
 
@@ -173,4 +184,10 @@ pub enum AuthnError {
         context: &'static str,
         reason: String,
     },
+    /// A configured snapshot verification key is malformed.
+    #[error("snapshot authority refused: {detail}")]
+    SnapshotAuthorityRefused { detail: String },
+    /// A sealed snapshot signature is missing or does not verify.
+    #[error("snapshot signature invalid: {detail}")]
+    SnapshotSignatureInvalid { detail: String },
 }

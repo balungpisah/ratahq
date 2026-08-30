@@ -223,6 +223,12 @@ pub enum IdentityError {
     /// refused rather than installed as live state.
     #[error("restored identity register is invalid: {detail}")]
     RestoreInvariantViolated { detail: String },
+    /// A configured snapshot verification key is malformed.
+    #[error("snapshot authority refused: {detail}")]
+    SnapshotAuthorityRefused { detail: String },
+    /// A sealed snapshot signature is missing or does not verify.
+    #[error("snapshot signature invalid: {detail}")]
+    SnapshotSignatureInvalid { detail: String },
 }
 
 impl From<ratahq_engine::EngineError> for IdentityError {

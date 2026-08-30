@@ -24,6 +24,7 @@
 #     profile.clone(),
 # )
 # .unwrap();
+# let adapter = AdapterSigner::from_custody_secret([7u8; 32]);
 # let route = ProviderRoute::new(ProviderRouteWire {
 #     provider_namespace: namespace.clone(),
 #     issuer: ProviderIssuerId::new("issuer.one").unwrap(),
@@ -34,6 +35,7 @@
 #     require_user_verification: true,
 #     max_assertion_age_seconds: 120,
 #     accepted_clock_skew_seconds: 5,
+#     adapter_verifying_key_hex: adapter.verifying_key_hex(),
 # })
 # .unwrap();
 # let signer = SessionSigner::from_custody_secret([7u8; 32], key_id.clone());

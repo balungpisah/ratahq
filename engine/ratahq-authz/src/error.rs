@@ -219,4 +219,12 @@ pub enum AuthzError {
     /// Content could not be encoded to its canonical bytes, so no digest exists.
     #[error("canonical serialization failed: {reason}")]
     Serialization { reason: String },
+
+    /// A configured snapshot verification key is malformed.
+    #[error("snapshot authority refused: {detail}")]
+    SnapshotAuthorityRefused { detail: String },
+
+    /// A sealed snapshot signature is missing or does not verify.
+    #[error("snapshot signature invalid: {detail}")]
+    SnapshotSignatureInvalid { detail: String },
 }

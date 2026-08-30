@@ -111,7 +111,7 @@ pub struct AuthnEvent {
 }
 
 /// The append-only log.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AuthnJournal {
     events: Vec<AuthnEvent>,
 }

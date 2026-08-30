@@ -75,9 +75,9 @@
 //!
 //! # What restore does and does not recheck
 //!
-//! [`register::IdentityRegister`] has no `Deserialize`. Rehydration goes through
-//! [`register::IdentityRegister::restore`], which maps a crate-private snapshot into the live
-//! aggregate and then rechecks: that every keyed map is filed under the identity its own record
+//! [`register::IdentityRegister`] has no `Deserialize`. Public rehydration goes through
+//! [`register::IdentityRegister::restore_sealed`], which verifies a domain-separated ed25519
+//! signature and then maps a crate-private snapshot into the live aggregate and rechecks: that every keyed map is filed under the identity its own record
 //! carries (a person under its own subject, a membership under its own membership ID, a binding
 //! under its own binding ID, a merge under its own case), so a lookup can never answer with a
 //! record naming something other than what was asked for; every ordinal counter and every
@@ -91,31 +91,31 @@
 //! It is NOT a proof that the restored aggregate is semantically identical to the one that was
 //! written. It does not replay the event log against the state, does not verify that each
 //! record's epochs are consistent with the events that claim to have advanced them, and does
-//! not check predecessor/successor lineage, merge/split records, or creation routes. A snapshot
-//! that is structurally coherent but historically false is accepted. This crate has no store,
-//! so none of that is exercised against a real one either.
+//! not check predecessor/successor lineage, merge/split records, or creation routes. Signature
+//! verification proves custody of the snapshot signing key and integrity of the bytes, not that
+//! the snapshot is historically true. This crate has no store, so none of that is exercised
+//! against a real one either.
 //!
 //! # THE IN-PROCESS TRUST BOUNDARY
 //!
-//! State this plainly, because two of the crate's mechanisms read like access controls and are
-//! not:
+//! State this plainly, because two residual floors remain even after capability sealing and
+//! snapshot signing:
 //!
-//! - **Every role gate here is an ASSERTION by the caller, not an authenticated fact.**
-//!   [`event::IdentityActor`] has public fields, a public constructor, and `Deserialize`, and
-//!   `require_role` compares nothing but the enum the caller put in it. Any in-process caller
-//!   can present `TenantAdministrator` or `IdentityAdjudicator` and pass every gate that role
-//!   opens. The role split is a MODEL of separation of duties and a record of who claimed to
-//!   act — it is not an enforcement of it, and it stops nobody.
-//! - **Whoever supplies the restore snapshot is the trusted party.**
-//!   [`register::IdentityRegister::restore`] rechecks structure, not history. A caller that can
-//!   hand it bytes can hand it any structurally coherent past.
+//! - **Privileged commands require a minted [`capability::RoleCapability`], not a hand-built
+//!   [`event::IdentityActor`].** Sibling in-process callers can no longer forge
+//!   `TenantAdministrator` or `IdentityAdjudicator` by constructing an actor record. They still
+//!   cannot be stopped from calling privileged methods if whoever holds
+//!   [`capability::ConstitutionalBootstrap`] from [`register::IdentityRegister::new`] grants
+//!   them a capability. That bootstrap holder is the in-process trust root for role minting
+//!   until an owning service binds capabilities to authenticated sessions (`ratahq-authn` /
+//!   `ratahq-authz`, not wired here).
+//! - **Whoever holds the snapshot signing key is the trusted party for restore.** Public callers
+//!   must use [`register::IdentityRegister::restore_sealed`], which verifies a signature before
+//!   structural revalidation. A caller with the signing key can still seal any structurally
+//!   coherent past; verification proves custody and byte integrity, not historical truth.
 //!
-//! So the boundary this crate defends is *inside* the process, and a library cannot defend
-//! against its own caller. Closing this requires an owning service that holds the authoritative
-//! state and authenticates actors before they reach these methods — `ratahq-authn` for who is
-//! calling and `ratahq-authz` for what that principal may do. Neither is wired in. Until one
-//! is, the correct reading of every `require_role` refusal in this crate is "the caller
-//! declared the wrong role", never "an unauthorized party was stopped".
+//! [`event::IdentityActor`] remains on the journal as an audit assertion recorded from a
+//! capability at command time, not as an input gate.
 //!
 //! # Cross-application non-correlation: the honest Level-A scope
 //!
@@ -179,13 +179,16 @@
 //! investigate and repair, never a legitimate way to multiply portable trust and never, by
 //! suspicion alone, evidence of fraud.
 
+pub mod capability;
 pub mod domain;
 pub mod error;
 pub mod event;
 pub mod membership;
 pub mod person;
 pub mod register;
+pub mod snapshot;
 
+pub use capability::{ConstitutionalBootstrap, RoleCapability};
 pub use domain::{
     ApplicationAccountRef, ApplicationId, ApplicationRole, AuthenticatedPrincipal, BindingId,
     BindingKey, ExternalPrincipalRef, HandleDerivationKey, MembershipHandle, MembershipId,
@@ -210,4 +213,7 @@ pub use register::{
     CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, IdentityRegister,
     MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome, MergeRecord, MergedBinding,
     MergedMembership, ResolutionOutcome, SplitAssignment, SplitAuthorization,
+};
+pub use snapshot::{
+    REGISTER_SNAPSHOT_SIGNING_DOMAIN, SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey,
 };
