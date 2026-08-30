@@ -28,8 +28,9 @@ use ratahq_service::{
     RataHqService, RequestedPermission, SealedServiceState, ServiceConfig, ServiceError,
     custody::CustodyMaterial,
     directory::EnrolledPrincipal,
-    service::{Discharged, MaintenanceToken},
+    service::{Discharged, InstanceId, MaintenanceToken},
 };
+use ratahq_store::SnapshotRevision;
 
 // ---------------------------------------------------------------------------------------
 // Fixture. One tenant, one application, one resource, one purpose; three subjects, of which
@@ -83,6 +84,14 @@ const REGISTRY_SECRET: [u8; 32] = [7u8; 32];
 const AUTHENTICATED_AT: UnixSeconds = UnixSeconds::new(1_000);
 const ISSUE_AT: UnixSeconds = UnixSeconds::new(1_010);
 const NOW: UnixSeconds = UnixSeconds::new(1_100);
+
+/// Explicit freshness anchors for the non-durable journeys.
+///
+/// This harness has no store, so it supplies revisions itself — which is the point: every seal
+/// carries a revision in its binding, and a restore names the revision it believes is current.
+/// There is no revision-less path in either direction.
+const EARLIER_REVISION: SnapshotRevision = SnapshotRevision(1);
+const LATER_REVISION: SnapshotRevision = SnapshotRevision(2);
 
 fn profile_id(value: &str) -> AssuranceProfileId {
     AssuranceProfileId::new(value).unwrap()
@@ -138,13 +147,13 @@ fn adapter_signer() -> AdapterSigner {
     AdapterSigner::from_custody_secret([7u8; 32])
 }
 
-fn route() -> ProviderRoute {
+fn route_for(application: &ratahq_authn::ApplicationId) -> ProviderRoute {
     ProviderRoute::new(ProviderRouteWire {
         provider_namespace: namespace(),
         issuer: ProviderIssuerId::new(ISSUER).unwrap(),
-        application: authn_application(),
+        application: application.clone(),
         tenant: authn_tenant(),
-        audience: authn_application(),
+        audience: application.clone(),
         permitted_factor_classes: BTreeSet::from([FactorClass::Passkey]),
         require_user_verification: true,
         max_assertion_age_seconds: 120,
@@ -154,14 +163,18 @@ fn route() -> ProviderRoute {
     .unwrap()
 }
 
-fn assertion(ceremony: &str) -> ProviderAssertion {
+fn route() -> ProviderRoute {
+    route_for(&authn_application())
+}
+
+fn assertion_for(application: &ratahq_authn::ApplicationId, ceremony: &str) -> ProviderAssertion {
     ProviderAssertion {
         schema_version: PROVIDER_ASSERTION_SCHEMA_VERSION.to_owned(),
         provider_namespace: namespace(),
         issuer: ProviderIssuerId::new(ISSUER).unwrap(),
-        application: authn_application(),
+        application: application.clone(),
         tenant: authn_tenant(),
-        audience: authn_application(),
+        audience: application.clone(),
         factor_class: FactorClass::Passkey,
         ceremony: CeremonyId::new(ceremony).unwrap(),
         credential_handle: CredentialHandle::new(CREDENTIAL).unwrap(),
@@ -175,12 +188,27 @@ fn assertion(ceremony: &str) -> ProviderAssertion {
     }
 }
 
+fn assertion(ceremony: &str) -> ProviderAssertion {
+    assertion_for(&authn_application(), ceremony)
+}
+
+fn subject_binding_for(application: &ratahq_authn::ApplicationId, subject: &str) -> SubjectBinding {
+    SubjectBinding::new(SubjectId::new(subject).unwrap(), application.clone())
+}
+
 fn subject_binding(subject: &str) -> SubjectBinding {
-    SubjectBinding::new(SubjectId::new(subject).unwrap(), authn_application())
+    subject_binding_for(&authn_application(), subject)
+}
+
+fn binding_handle_for(
+    application: &ratahq_authn::ApplicationId,
+    subject: &str,
+) -> SubjectBindingHandle {
+    subject_binding_for(application, subject).handle().clone()
 }
 
 fn binding_handle(subject: &str) -> SubjectBindingHandle {
-    subject_binding(subject).handle().clone()
+    binding_handle_for(&authn_application(), subject)
 }
 
 fn principal(actor: &str, role: IdentityActorRole) -> EnrolledPrincipal {
@@ -197,6 +225,7 @@ fn principal(actor: &str, role: IdentityActorRole) -> EnrolledPrincipal {
 fn config(directory_snapshot: [u8; 32]) -> ServiceConfig {
     ServiceConfig {
         operator: OperatorPrincipal::new("operator-principal").unwrap(),
+        instance_id: InstanceId::new("instance-journey-v1").unwrap(),
         control_scope: (authz_tenant(), authz_application()),
         handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
         custody: CustodyMaterial {
@@ -375,12 +404,27 @@ impl Harness {
     /// The whole authentication ceremony, through the public path: an adapter-signed provider
     /// assertion, accepted by the route, spent on a fact, spent in turn on a session.
     fn login(&mut self, subject: &str, ceremony: &str, id_byte: u8) -> IssuedSession {
-        let assertion = assertion(ceremony);
+        self.login_for(&authn_application(), subject, ceremony, id_byte)
+    }
+
+    /// The same ceremony under a named application's route. The route must already be
+    /// registered with the session authority: the harness registers the fixture's own at
+    /// start; any other application registers its own through `session_administration`.
+    fn login_for(
+        &mut self,
+        application: &ratahq_authn::ApplicationId,
+        subject: &str,
+        ceremony: &str,
+        id_byte: u8,
+    ) -> IssuedSession {
+        let assertion = assertion_for(application, ceremony);
         let signature = adapter_signer().sign_assertion(&assertion);
-        let verified = route().accept(&assertion, &signature, ISSUE_AT).unwrap();
+        let verified = route_for(application)
+            .accept(&assertion, &signature, ISSUE_AT)
+            .unwrap();
         let fact = AuthenticationFact::from_verified_assertion(
             verified,
-            &subject_binding(subject),
+            &subject_binding_for(application, subject),
             self.service
                 .session_administration(&self.maintenance)
                 .unwrap(),
@@ -852,7 +896,7 @@ fn sealed_journey() -> (Harness, SessionId, SessionId, SealedServiceState) {
     let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony.0001", 0x71);
     harness.enrol_controller(&administrator.session_id);
     let stranger = harness.login(UNENROLLED_SUBJECT, "ceremony.0002", 0x72);
-    let sealed = harness.service.seal().unwrap();
+    let sealed = harness.service.seal(EARLIER_REVISION).unwrap();
     (
         harness,
         administrator.session_id,
@@ -864,7 +908,8 @@ fn sealed_journey() -> (Harness, SessionId, SessionId, SealedServiceState) {
 #[test]
 fn a_sealed_service_restores_its_directory_and_still_refuses_an_unenrolled_binding() {
     let (harness, administrator, stranger, sealed) = sealed_journey();
-    let mut restored = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed).unwrap();
+    let mut restored =
+        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed, EARLIER_REVISION).unwrap();
 
     assert_eq!(restored.directory(), harness.service.directory());
     for subject in [ADMINISTRATOR_SUBJECT, CONTROLLER_SUBJECT] {
@@ -912,9 +957,12 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
         directory: sealed.directory.clone(),
         registry: sealed.registry.clone(),
         binding_signature_hex: sealed.binding_signature_hex.clone(),
+        revision: sealed.revision,
     };
     tampered.directory.snapshot[0] ^= 0x01;
-    let error = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &tampered).unwrap_err();
+    let error =
+        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &tampered, EARLIER_REVISION)
+            .unwrap_err();
     assert!(
         matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
         "{error:?}"
@@ -923,7 +971,8 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
     // The same untouched snapshot, offered to an operator whose configured directory key is a
     // different key. The snapshot cannot nominate the key that authenticates it.
     let error =
-        RataHqService::restore_sealed(config(FOREIGN_DIRECTORY_SECRET), &sealed).unwrap_err();
+        RataHqService::restore_sealed(config(FOREIGN_DIRECTORY_SECRET), &sealed, EARLIER_REVISION)
+            .unwrap_err();
     assert!(
         matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
         "{error:?}"
@@ -931,7 +980,92 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
 
     // The untouched snapshot under the configured key still restores, so the two refusals
     // above are about the signature and not about the snapshot being unusable.
-    assert!(RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed).is_ok());
+    assert!(
+        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed, EARLIER_REVISION).is_ok()
+    );
+}
+
+/// The freshness anchor: a sealed state restores only at the revision it was sealed at.
+///
+/// Restores are fresh when the store is reachable and the revision is current. In this
+/// non-durable journey the caller IS the party that names the current revision, so the test
+/// names a different one and the restore must refuse — and at the sealed state's own revision
+/// it must succeed, proving the refusal is about the revision and not about the state.
+#[test]
+fn a_sealed_state_restores_only_at_the_revision_it_was_sealed_at() {
+    let (_harness, _administrator, _stranger, sealed) = sealed_journey();
+
+    let error = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed, LATER_REVISION)
+        .unwrap_err();
+    assert!(
+        matches!(error, ServiceError::StaleSealedState { .. }),
+        "a sealed state offered at a revision it was not sealed at must refuse: {error:?}"
+    );
+
+    // The same state at its own revision restores, so the refusal above is the revision
+    // comparison and nothing else.
+    assert!(
+        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed, EARLIER_REVISION).is_ok()
+    );
+}
+
+/// A restored service's maintenance door binds to the RESTORING instance's configured id.
+///
+/// The sealed state carries no instance id — it arrives through the restoring operator's
+/// configuration. A token minted by the sealing instance is therefore foreign to a restore
+/// configured with a different id, even though both instances hold identical custody
+/// secrets, and only a token minted under the restoring instance's own configured id opens
+/// the door. The assertion reads the resulting registry state, not the error that came back.
+#[test]
+fn a_restored_service_binds_its_maintenance_door_to_the_restoring_instance_id() {
+    let (harness, _administrator, _stranger, sealed) = sealed_journey();
+
+    let mut restoring_config = config(DIRECTORY_SECRET);
+    restoring_config.instance_id = InstanceId::new("instance-restored").unwrap();
+    let mut restored =
+        RataHqService::restore_sealed(restoring_config, &sealed, EARLIER_REVISION).unwrap();
+
+    // The attack: spend the sealing instance's token on the restored service's door and, if
+    // it opens, register the attacker's tenant.
+    if let Ok(registry) = restored.registry_administration(&harness.maintenance) {
+        let _ = registry.register_tenant(
+            tenancy::tenant_record_for("tenant-attacker"),
+            ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
+        );
+    }
+
+    // Resulting state: the restored registry holds what was sealed — and nothing more.
+    assert_eq!(
+        restored.registry().tenant_count(),
+        0,
+        "the sealing instance's token must not have opened the restored service's registry"
+    );
+    assert!(
+        restored
+            .registry()
+            .tenant(&ratahq_tenancy::domain::TenantId::new("tenant-attacker").unwrap())
+            .is_none(),
+        "the attacker's tenant must not resolve on the restored service"
+    );
+
+    // A token minted under the restoring instance's OWN configured id opens the door.
+    let mut same_instance_config = config(DIRECTORY_SECRET);
+    same_instance_config.instance_id = InstanceId::new("instance-restored").unwrap();
+    let (_, restoring_token) = RataHqService::start(same_instance_config).unwrap();
+    restored.registry_administration(&restoring_token).unwrap();
+}
+
+/// An instance id that names nothing binds nothing: every instance would derive the same
+/// maintenance-token binding, which is precisely the shared-token defect. So it refuses.
+#[test]
+fn an_empty_instance_id_refuses_because_it_would_bind_nothing() {
+    for candidate in ["", "   ", "\t"] {
+        let error = InstanceId::new(candidate).unwrap_err();
+        assert!(
+            matches!(error, ServiceError::StartRefused { ref detail } if detail.contains("instance id")),
+            "{candidate:?}: {error:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1113,63 +1247,15 @@ mod tenancy {
         .unwrap()
     }
 
-    fn application_record() -> ApplicationRecord {
+    /// A second application, for the honest-scope halves of the suspension journeys: its
+    /// sessions must survive a suspension of the fixture application.
+    pub(super) const OTHER_APPLICATION: &str = "app-ledger-two";
+
+    fn application_record_for(application: &str, owning: &str) -> ApplicationRecord {
         let mut capabilities = BTreeSet::new();
         capabilities.insert(IntegrationCapabilityId::new("submit-claim").unwrap());
         ApplicationRecord::new(ApplicationRecordWire {
-            application: TenantAppId::new(REGISTRY_APP).unwrap(),
-            owning_tenant: TenancyTenantId::new(REGISTRY_TENANT).unwrap(),
-            environment: Environment::Production,
-            display: display(),
-            verified_operator: OperatorReference::new("operator-north").unwrap(),
-            accountable_contacts: BTreeSet::new(),
-            declared_endpoints: BTreeSet::<DeclaredEndpoint>::new(),
-            declared_capabilities: capabilities,
-            consequence_ceiling: ConsequenceClass::Ordinary,
-            quota_profile: quota(),
-            residency_profile: ResidencyProfileId::new("eu").unwrap(),
-            assurance_tier: AssuranceTierId::new("tier-one").unwrap(),
-            effective_policy_version: ratahq_tenancy::domain::PolicyVersion(1),
-            lifecycle_state: ApplicationLifecycleState::Proposed,
-            credential_references: BTreeSet::new(),
-            predecessor: None,
-        })
-        .unwrap()
-    }
-
-    /// A registration request whose `actor_role` is set by the CALLER, deliberately wrongly.
-    /// A `proposed -> review` transition for the registry test application.
-    pub(super) fn review_transition() -> ratahq_tenancy::registry::TransitionApplication {
-        ratahq_tenancy::registry::TransitionApplication {
-            application: TenantAppId::new(REGISTRY_APP).unwrap(),
-            to: ApplicationLifecycleState::InReview,
-            reason: TransitionReason::new("routine").unwrap(),
-            approvals: ratahq_tenancy::lifecycle::RecordedApprovals::none(),
-            actor_role: RegistryRole::TenantApplicationAdministrator,
-            now: TenancySeconds(3_000),
-            reactivation_credential: None,
-            reactivation_rotation_window: None,
-        }
-    }
-
-    pub(super) fn registration(claimed: RegistryRole) -> RegisterApplication {
-        RegisterApplication {
-            record: application_record(),
-            attempt: AttemptId::new("attempt-one").unwrap(),
-            credential: CredentialReference::new(REGISTRY_CREDENTIAL).unwrap(),
-            credential_expires_at: None,
-            now: TenancySeconds(2_000),
-            actor_role: claimed,
-        }
-    }
-
-    /// The registry application owned by an arbitrary tenant, for seeding states in which the
-    /// registry and the authorization registry disagree about ownership.
-    fn application_record_under(owning: &str) -> ApplicationRecord {
-        let mut capabilities = BTreeSet::new();
-        capabilities.insert(IntegrationCapabilityId::new("submit-claim").unwrap());
-        ApplicationRecord::new(ApplicationRecordWire {
-            application: TenantAppId::new(REGISTRY_APP).unwrap(),
+            application: TenantAppId::new(application).unwrap(),
             owning_tenant: TenancyTenantId::new(owning).unwrap(),
             environment: Environment::Production,
             display: display(),
@@ -1187,6 +1273,66 @@ mod tenancy {
             predecessor: None,
         })
         .unwrap()
+    }
+
+    /// A `proposed -> review` transition for the registry test application.
+    pub(super) fn review_transition() -> ratahq_tenancy::registry::TransitionApplication {
+        ratahq_tenancy::registry::TransitionApplication {
+            application: TenantAppId::new(REGISTRY_APP).unwrap(),
+            to: ApplicationLifecycleState::InReview,
+            reason: TransitionReason::new("routine").unwrap(),
+            approvals: ratahq_tenancy::lifecycle::RecordedApprovals::none(),
+            actor_role: RegistryRole::TenantApplicationAdministrator,
+            now: TenancySeconds(3_000),
+            reactivation_credential: None,
+            reactivation_rotation_window: None,
+        }
+    }
+
+    /// One lifecycle transition request for a named application. Approvals are a parameter
+    /// because the machine demands them on some edges and refuses them on none.
+    pub(super) fn transition_for(
+        application: &str,
+        to: ApplicationLifecycleState,
+        at: u64,
+        approvals: ratahq_tenancy::lifecycle::RecordedApprovals,
+    ) -> ratahq_tenancy::registry::TransitionApplication {
+        ratahq_tenancy::registry::TransitionApplication {
+            application: TenantAppId::new(application).unwrap(),
+            to,
+            reason: TransitionReason::new("routine").unwrap(),
+            approvals,
+            actor_role: RegistryRole::TenantApplicationAdministrator,
+            now: TenancySeconds(at),
+            reactivation_credential: None,
+            reactivation_rotation_window: None,
+        }
+    }
+
+    pub(super) fn registration_for(
+        application: &str,
+        owning: &str,
+        claimed: RegistryRole,
+    ) -> RegisterApplication {
+        RegisterApplication {
+            record: application_record_for(application, owning),
+            attempt: AttemptId::new("attempt-one").unwrap(),
+            credential: CredentialReference::new(REGISTRY_CREDENTIAL).unwrap(),
+            credential_expires_at: None,
+            now: TenancySeconds(2_000),
+            actor_role: claimed,
+        }
+    }
+
+    /// A registration request whose `actor_role` is set by the CALLER, deliberately wrongly.
+    pub(super) fn registration(claimed: RegistryRole) -> RegisterApplication {
+        registration_for(REGISTRY_APP, REGISTRY_TENANT, claimed)
+    }
+
+    /// The registry application owned by an arbitrary tenant, for seeding states in which the
+    /// registry and the authorization registry disagree about ownership.
+    fn application_record_under(owning: &str) -> ApplicationRecord {
+        application_record_for(REGISTRY_APP, owning)
     }
 
     pub(super) fn registration_under(owning: &str) -> RegisterApplication {
@@ -1485,6 +1631,275 @@ mod tenancy {
             other => panic!("expected Resolved, got {other:?}"),
         }
     }
+
+    // ---------------------------------------------------------------------------
+    // Suspension ends the suspended application's session capacity — and only its.
+    //
+    // The registry contract refuses a suspended application "new sessions, commands,
+    // queries". Tenancy revokes the credential epoch; the service's typed
+    // `transition_application` completes the revocation by advancing the session
+    // authority's application-family epoch. These journeys are that closure.
+    // ---------------------------------------------------------------------------
+
+    /// Register a tenant and an application in the tenancy registry and bring the application
+    /// to Active, under a session supplied by the caller. The two approvals the machine
+    /// demands on the review -> active edge are recorded here, so the caller does not have to
+    /// know the machine that well.
+    fn bring_to_active(
+        harness: &mut Harness,
+        session: &SessionId,
+        application: &str,
+        tenant: &str,
+    ) {
+        harness
+            .service
+            .register_tenant(
+                session,
+                NOW,
+                &harness.permission_for_target("register-tenant", tenant, application),
+                tenant_record_for(tenant),
+            )
+            .unwrap()
+            .into_outcome();
+        harness
+            .service
+            .register_application(
+                session,
+                NOW,
+                &harness.permission_for_target("register-application", tenant, application),
+                registration_for(
+                    application,
+                    tenant,
+                    RegistryRole::TenantApplicationAdministrator,
+                ),
+            )
+            .unwrap()
+            .into_outcome();
+        for (to, at) in [
+            (ApplicationLifecycleState::InReview, 3_000),
+            (ApplicationLifecycleState::Active, 3_001),
+        ] {
+            let approvals = if to == ApplicationLifecycleState::Active {
+                ratahq_tenancy::lifecycle::RecordedApprovals::new(vec![
+                    ratahq_tenancy::domain::ApprovalReference::new("approver-a").unwrap(),
+                    ratahq_tenancy::domain::ApprovalReference::new("approver-b").unwrap(),
+                ])
+                .unwrap()
+            } else {
+                ratahq_tenancy::lifecycle::RecordedApprovals::none()
+            };
+            harness
+                .service
+                .transition_application(
+                    session,
+                    NOW,
+                    &harness.permission_for_target("transition-application", tenant, application),
+                    transition_for(application, to, at, approvals),
+                )
+                .unwrap()
+                .into_outcome();
+        }
+    }
+
+    /// An UNSPENT authentication fact about the fixture application, admitted at the same
+    /// instant the sessions are issued. It records the epoch that was live when it was
+    /// admitted; a suspension that advances the family epoch must stop it issuing.
+    fn mint_unspent_fact(harness: &mut Harness, ceremony: &str) -> AuthenticationFact {
+        let assertion = assertion(ceremony);
+        let signature = adapter_signer().sign_assertion(&assertion);
+        let verified = route().accept(&assertion, &signature, ISSUE_AT).unwrap();
+        AuthenticationFact::from_verified_assertion(
+            verified,
+            &subject_binding(ADMINISTRATOR_SUBJECT),
+            harness
+                .service
+                .session_administration(&harness.maintenance)
+                .unwrap(),
+            &profile_id(PROFILE),
+        )
+        .unwrap()
+    }
+
+    /// Suspension ends the suspended application's session capacity, and no other
+    /// application's.
+    ///
+    /// Every forbidden act is performed and the resulting STATE asserted — never which error
+    /// came back:
+    ///
+    /// (a) a command driven by an administrator session issued while the application was
+    ///     active must install nothing after suspension — the refused enrolment leaves the
+    ///     directory, the identity register and the registry exactly as they were;
+    /// (b) an UNSPENT fact admitted before suspension must mint no session, and the refusal
+    ///     must not spend it;
+    /// (c) honest scope: a session of ANOTHER application still verifies throughout.
+    #[test]
+    fn probe_a_suspended_application_retains_no_session_capacity() {
+        let mut harness = Harness::start();
+
+        // A session to drive the lifecycle with, then the fixture application goes
+        // Proposed -> InReview -> Active in the tenancy registry.
+        let bootstrap = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-bootstrap", 0x71);
+        bring_to_active(&mut harness, &bootstrap.session_id, APPLICATION, TENANT);
+
+        // The session under test, issued WHILE the application is active, and an unspent fact
+        // admitted at the same instant. Both come into being below the epoch the suspension
+        // must advance.
+        let unspent_fact = mint_unspent_fact(&mut harness, "ceremony-unspent");
+        let presuspension = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-presuspension", 0x72);
+
+        // Honest scope: a second application with its own route, an enrolment under its own
+        // subject binding, and a live session — all while the fixture application is active.
+        let other_application = ratahq_authn::ApplicationId::new(OTHER_APPLICATION).unwrap();
+        harness
+            .service
+            .session_administration(&harness.maintenance)
+            .unwrap()
+            .register_route(route_for(&other_application));
+        harness
+            .service
+            .enrol_principal(
+                &bootstrap.session_id,
+                NOW,
+                &harness.permission_for("enrol-principal"),
+                binding_handle_for(&other_application, CONTROLLER_SUBJECT),
+                principal(CONTROLLER_ACTOR, IdentityActorRole::SubjectController),
+            )
+            .unwrap()
+            .into_outcome();
+        let other = harness.login_for(
+            &other_application,
+            CONTROLLER_SUBJECT,
+            "ceremony-other",
+            0x73,
+        );
+
+        // The state before suspension, to which the refused attempts below must add nothing.
+        let directory_before = harness.service.directory().len();
+        let sessions_before = harness
+            .service
+            .session_administration(&harness.maintenance)
+            .unwrap()
+            .store()
+            .len();
+        let identity_events_before = harness.service.identity().events().len();
+        let tenant_count_before = harness.service.registry().tenant_count();
+
+        // Suspension, through the typed command under test.
+        harness
+            .service
+            .transition_application(
+                &bootstrap.session_id,
+                NOW,
+                &harness.permission_for_target("transition-application", TENANT, APPLICATION),
+                transition_for(
+                    APPLICATION,
+                    ApplicationLifecycleState::Suspended,
+                    3_002,
+                    ratahq_tenancy::lifecycle::RecordedApprovals::none(),
+                ),
+            )
+            .unwrap()
+            .into_outcome();
+        assert_eq!(
+            harness
+                .service
+                .registry()
+                .application(&TenantAppId::new(APPLICATION).unwrap())
+                .unwrap()
+                .lifecycle_state(),
+            ApplicationLifecycleState::Suspended,
+            "the suspension itself must have landed"
+        );
+
+        // (a) The pre-suspension administrator session has lost its capacity: it no longer
+        // verifies, and a command driven by it installs nothing — the directory, the identity
+        // register and the registry all stay exactly as they were.
+        assert!(
+            harness
+                .service
+                .whoami(&presuspension.session_id, NOW)
+                .is_err(),
+            "a session issued while the application was active must not verify after suspension"
+        );
+        let attempt = harness.service.enrol_principal(
+            &presuspension.session_id,
+            NOW,
+            &harness.permission_for("enrol-principal"),
+            binding_handle(NEWCOMER_SUBJECT),
+            principal(NEWCOMER_ACTOR, IdentityActorRole::TenantAdministrator),
+        );
+        assert!(
+            attempt.is_err(),
+            "the suspended application's session must admit no command"
+        );
+        assert!(
+            harness
+                .service
+                .directory()
+                .principal(&binding_handle(NEWCOMER_SUBJECT))
+                .is_none(),
+            "the refused enrolment must have installed nothing"
+        );
+        assert_eq!(
+            harness.service.directory().len(),
+            directory_before,
+            "the refused command must have changed nothing in the directory"
+        );
+        assert_eq!(
+            harness.service.identity().events().len(),
+            identity_events_before,
+            "the refused command must have journalled nothing in the identity register"
+        );
+        assert_eq!(
+            harness.service.registry().tenant_count(),
+            tenant_count_before,
+            "the refused command must have changed nothing in the registry"
+        );
+
+        // (b) The unspent pre-suspension fact mints no session, and the refusal spends
+        // nothing: the ledger still holds the fact unspent, and the store gained no record.
+        let mint = harness.service.open_session(
+            &unspent_fact,
+            SessionId::from_csprng_bytes([0x74; 32]),
+            ISSUE_AT,
+        );
+        assert!(
+            mint.is_err(),
+            "an unspent fact about a suspended application must not issue a session"
+        );
+        let authority = harness
+            .service
+            .session_administration(&harness.maintenance)
+            .unwrap();
+        assert_eq!(
+            authority.store().len(),
+            sessions_before,
+            "the refused issue must have stored no session record"
+        );
+        assert!(
+            !authority.consumption_ledger().is_spent(&unspent_fact),
+            "the refused issue must not have spent the fact"
+        );
+
+        // (c) Honest scope: the other application's session still verifies and resolves its
+        // enrolled principal. The suspension reached one family and no other.
+        assert_eq!(
+            harness.service.whoami(&other.session_id, NOW).unwrap(),
+            principal(CONTROLLER_ACTOR, IdentityActorRole::SubjectController),
+            "a session of another application must be untouched by this suspension"
+        );
+
+        // And the registry's own state is the suspension and nothing more.
+        assert_eq!(
+            harness
+                .service
+                .registry()
+                .application(&TenantAppId::new(APPLICATION).unwrap())
+                .unwrap()
+                .lifecycle_state(),
+            ApplicationLifecycleState::Suspended
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1572,7 +1987,7 @@ fn components_from_two_different_seals_cannot_be_spliced_into_one_restore() {
     let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
     harness.enrol_controller(&administrator.session_id);
 
-    let first = harness.service.seal().unwrap();
+    let first = harness.service.seal(EARLIER_REVISION).unwrap();
 
     // A later state, after withdrawing the controller.
     let permission = harness.permission_for("withdraw-principal");
@@ -1586,7 +2001,7 @@ fn components_from_two_different_seals_cannot_be_spliced_into_one_restore() {
         )
         .unwrap()
         .into_outcome();
-    let second = harness.service.seal().unwrap();
+    let second = harness.service.seal(LATER_REVISION).unwrap();
 
     // The composite: the older directory, everything else from the newer seal.
     let spliced = SealedServiceState {
@@ -1596,17 +2011,23 @@ fn components_from_two_different_seals_cannot_be_spliced_into_one_restore() {
         registry: second.registry.clone(),
         directory: first.directory.clone(),
         binding_signature_hex: second.binding_signature_hex.clone(),
+        revision: second.revision,
     };
 
-    let error = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &spliced).unwrap_err();
+    let error = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &spliced, LATER_REVISION)
+        .unwrap_err();
     assert!(
         matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
         "a spliced composite must not restore: {error:?}"
     );
 
     // Each component of the composite is individually authentic — that is the point.
-    assert!(RataHqService::restore_sealed(config(DIRECTORY_SECRET), &first).is_ok());
-    assert!(RataHqService::restore_sealed(config(DIRECTORY_SECRET), &second).is_ok());
+    assert!(
+        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &first, EARLIER_REVISION).is_ok()
+    );
+    assert!(
+        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &second, LATER_REVISION).is_ok()
+    );
 }
 
 /// A permit scoped to one tenant and application must not authorize a command against another.
@@ -1817,10 +2238,14 @@ fn an_enrolment_permit_outside_the_control_scope_is_refused() {
 // ---------------------------------------------------------------------------
 // Guarantee probes.
 //
-// Each probe performs a forbidden act and then asserts what the service HOLDS — never which
-// error came back. `scripts/falsify_guards.py` reruns them with guards disabled: a probe that
-// stays green under a mutation proves the mutated line does not carry the guarantee, whatever
-// its error message claims. Error variants are proved by the ordinary tests above, not here.
+// Each probe performs a forbidden act and then asserts the resulting state — never WHICH
+// error came back. All probes here read domain state directly, except the restore probe:
+// `restore_sealed` constructs a fresh service, so the forbidden state's absence IS "no
+// service exists", and it asserts that absence through the call's outcome without ever
+// reading the error's identity. `scripts/falsify_guards.py` reruns them with guards
+// disabled: a probe that stays green under a mutation proves the mutated line does not
+// carry the guarantee, whatever its error message claims. Error variants are proved by the
+// ordinary tests above, not here.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1978,12 +2403,15 @@ fn probe_an_out_of_scope_enrolment_permit_enrols_nobody() {
     );
 }
 
+/// Absence probe: `restore_sealed` constructs a fresh service, so the forbidden state's
+/// absence IS "no service exists". The probe reads that absence from the call's outcome and
+/// never reads which error refused.
 #[test]
 fn probe_a_spliced_composite_never_becomes_a_service() {
     let mut harness = Harness::start();
     let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
     harness.enrol_controller(&administrator.session_id);
-    let first = harness.service.seal().unwrap();
+    let first = harness.service.seal(EARLIER_REVISION).unwrap();
 
     let permission = harness.permission_for("withdraw-principal");
     harness
@@ -1996,7 +2424,7 @@ fn probe_a_spliced_composite_never_becomes_a_service() {
         )
         .unwrap()
         .into_outcome();
-    let second = harness.service.seal().unwrap();
+    let second = harness.service.seal(LATER_REVISION).unwrap();
 
     let spliced = SealedServiceState {
         identity: second.identity,
@@ -2005,10 +2433,11 @@ fn probe_a_spliced_composite_never_becomes_a_service() {
         registry: second.registry,
         directory: first.directory,
         binding_signature_hex: second.binding_signature_hex,
+        revision: second.revision,
     };
 
     assert!(
-        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &spliced).is_err(),
+        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &spliced, LATER_REVISION).is_err(),
         "components from two different seals must not restore into one service"
     );
 }

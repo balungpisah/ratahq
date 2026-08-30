@@ -31,8 +31,12 @@ pub enum ServiceError {
     #[error("no principal is enrolled for the presented subject binding")]
     PrincipalNotEnrolled,
 
-    /// A maintenance token minted for one service was presented to another.
-    #[error("this maintenance token belongs to a different service authority")]
+    /// A maintenance token minted by one running instance was presented to another.
+    ///
+    /// The token binds to a digest over the key authority AND the instance id it was minted
+    /// under, so this refusal covers two instances that share custody secrets but were
+    /// configured with distinct instance ids, as well as instances under different keys.
+    #[error("this maintenance token belongs to a different service instance")]
     MaintenanceTokenForeign,
 
     /// The bootstrap door has already been used.
@@ -137,6 +141,18 @@ pub enum ServiceError {
     /// Reading durable state at start-up failed.
     #[error("durable state could not be read at start-up: {detail}")]
     DurableStateUnreadable { detail: String },
+
+    /// A sealed service state's revision is not the store's current revision.
+    ///
+    /// The revision is inside the signed state binding, so it cannot be rewritten without
+    /// invalidating the seal. Restores are fresh when the store is reachable and the revision
+    /// is current: a sealed revision behind the store's would roll durable state back to an
+    /// older one, and a sealed revision the store has never reached belongs to another
+    /// lineage. Both refuse. An unreachable store, or one that holds no snapshot, cannot
+    /// supply a current revision at all, so it refuses the same way — there is no path that
+    /// skips the comparison.
+    #[error("the sealed service state is stale: {detail}")]
+    StaleSealedState { detail: String },
 
     /// The tenant and application registry refused. Carried through unchanged.
     #[error("registry refused: {0}")]

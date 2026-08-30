@@ -295,6 +295,15 @@ author-equals-owner a boundary for any higher state.
   ambiguity while awaiting `COMMIT` is unchanged and documented in the adapter. Deliberately not implemented: rolling memory back to durable state on failure, because
   a command may also have touched the identity register, session authority or decision point,
   none of which are durable — a partial rollback would leave a state no restart could reproduce.
+  Accuracy note (2026-08-31), recorded without advancing any row: restore additionally
+  requires the singleton lifetime record, so snapshots sealed before this session and
+  holding a system-created singleton tenant no longer load. Both shapes refuse on the
+  substantive ground rather than on a parse error: an old-format snapshot recording LIVE
+  singleton ownership refuses because current ownership without the lifetime record is a
+  state no sequence of operations produces, and an old-format snapshot holding a TOMBSTONED
+  singleton application refuses because no lifetime record names the tombstoned application
+  of its singleton former tenant. Each refusal leaves no registry installed. Old-format
+  snapshots that never held a singleton tenant still restore unchanged.
 - **First local step:** implement `stageGenesisRegistry` once the Authority module exists; until
   then this row cannot advance past `documented` on genesis grounds alone.
 

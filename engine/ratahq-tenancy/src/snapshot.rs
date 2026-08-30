@@ -26,7 +26,10 @@
 //!   was handed.
 //! - **There is no freshness.** A sealed snapshot carries no sequence number, no timestamp, and
 //!   no link to the snapshot before it. An old snapshot, correctly signed, verifies forever, so
-//!   replacing current state with a stale seal is a rollback this module cannot detect.
+//!   replacing current state with a stale seal is a rollback this module cannot detect. The
+//!   service layer detects it: `ratahq-service` binds the store revision into its whole-state
+//!   binding and refuses a restore whose revision is not the store's current one — restores are
+//!   fresh when the store is reachable and the revision is current, and not otherwise.
 //! - **It is not a store.** Sealing serializes one process's memory. Nothing here writes,
 //!   replicates, or orders snapshots, and two snapshots of the same registry taken at two
 //!   instants have no defined relationship.
@@ -158,6 +161,21 @@ pub struct RegistrySnapshotDocument {
     #[serde(default)]
     pub(crate) tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
     pub(crate) singleton_owner: BTreeMap<TenantId, ApplicationId>,
+    /// The application each system-created singleton tenant has EVER held, so the "exactly one
+    /// application" upper bound outlives tombstones.
+    ///
+    /// Tombstoning clears current ownership but never this record: the tenant's one application
+    /// is spent forever, and registration refuses it a second. Defaulted, so a snapshot written
+    /// before this field existed still DECODES — but it still loads UNLESS it records singleton
+    /// ownership. Such snapshots refuse on the substantive ground, in both shapes: an
+    /// old-format snapshot holding a LIVE singleton owner refuses because current ownership
+    /// without the lifetime record is a state no sequence of operations produces, and an
+    /// old-format snapshot holding a TOMBSTONED singleton application refuses because no
+    /// lifetime record names the tombstoned application of its singleton former tenant.
+    /// Neither refusal is a parse error; each says why. A pre-field snapshot that never held a
+    /// singleton tenant still restores unchanged.
+    #[serde(default)]
+    pub(crate) singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
 }
 
 /// Serialize a document to the bytes that get signed.
@@ -290,23 +308,23 @@ mod tests {
         }
     }
 
-    /// `ratahq-identity` is not a dependency of this crate, and adding one for a single assertion
-    /// would invert the dependency direction to prove a string is different from another string.
-    /// The other domains are therefore compared as the literals they are declared as; if one of
-    /// them is ever renamed, this test keeps asserting about a domain that no longer exists, which
-    /// is the honest cost of not taking the dependency.
+    /// The registry snapshot domain against the four domains this crate can see without
+    /// inverting dependency direction: identity, and the two service domains. This is a LOCAL
+    /// check over exactly those four literals, not a workspace-wide one — `ratahq-identity`
+    /// (and authn/authz/engine) are not dependencies of this crate, and adding one for a string
+    /// comparison would invert the dependency direction. The other domains are therefore
+    /// compared as the literals they are declared as; if one of them is ever renamed, this test
+    /// keeps asserting about a domain that no longer exists, which is the honest cost of not
+    /// taking the dependency. The true workspace-wide comparison — against the real constants
+    /// of every crate — lives in `ratahq-service`, which depends on all of them
+    /// (`every_signing_domain_in_the_workspace_is_distinct` in `directory_snapshot`).
     #[test]
-    /// Compared against every other signing domain in the workspace, not a chosen two.
-    fn the_signing_domain_differs_from_every_other_in_the_workspace() {
-        // `ratahq-identity` is not a dependency of this crate, so the other domains are
-        // compared as literals. That is weaker than referencing the constants — a rename there
-        // would not break this — so the workspace-wide comparison against the real constants
-        // lives in `ratahq-service`, which depends on both.
+    fn the_snapshot_signing_domain_differs_from_the_other_snapshot_domains() {
         let domains = [
             REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
             "ratahq:identity:register-snapshot:v1",
             "ratahq:service:principal-directory:v1",
-            "ratahq:service:sealed-state-binding:v1",
+            "ratahq:service:sealed-state-binding:v2",
         ];
         for (index, domain) in domains.iter().enumerate() {
             for other in domains.iter().skip(index + 1) {

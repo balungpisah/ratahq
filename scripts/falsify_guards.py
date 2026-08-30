@@ -9,9 +9,12 @@ Grepping the failure output for the refusal's name cannot repair that: `assert_e
 expected value, so the name appears whether or not the code produced it.
 
 This version verifies GUARANTEES. The unit of proof is a PROBE: a test that performs the
-forbidden act and then asserts what the system HOLDS — "the application still belongs to
-tenant-one" — never which error came back. The mutation is only the attack; the probe is the
-judge. Per guarantee:
+forbidden act and then asserts the resulting state — never WHICH error came back. Most probes
+read domain state directly ("the application still belongs to tenant-one"). A few are absence
+probes where the forbidden state IS "no such object exists": restore and seal construct a
+fresh registry or snapshot, so such a probe asserts that absence through the call's outcome —
+the Err IS the absence — without ever reading the error's identity. The mutation is only the
+attack; the probe is the judge. Per guarantee:
 
   1. BASELINE   the probe runs (exactly one test) and passes on unmutated code.
   2. ORACLE     the break set — by default every listed guard at once, or an explicit patch
@@ -36,7 +39,9 @@ Usage:
     python3 scripts/falsify_guards.py --json out.json # also write machine-readable verdicts
 
 Exit status is 0 only when every guarantee is VERIFIED: baseline green, oracle red, every
-error-contract guard caught, every mutation compiled and anchored exactly once.
+error-contract guard caught, every mutation compiled and anchored exactly once. Exit status 3
+means the harness itself lost integrity — a restore failed, the engine tree may still be
+mutated, and every verdict such a run printed is unsound, so the run stops at that point.
 """
 
 from __future__ import annotations
@@ -45,11 +50,29 @@ import argparse
 import dataclasses
 import json
 import pathlib
+import signal
 import subprocess
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 ENGINE = REPO / "engine"
+
+# Every file a mutation has touched, mapped to its pristine content. Updated incrementally as
+# each file is backed up and written, and cleared as each file is restored. Three recovery
+# lines read it: the SIGINT/SIGTERM handler, the main loop's finally on any exception, and
+# every mutated run's own restore. Those cover interrupts and raised errors, but NOT a
+# SIGKILL or a crash mid-write — no handler runs for those, so they can still leave the tree
+# mutated; this map only shrinks that window, it does not close it.
+PENDING_BACKUPS: dict[pathlib.Path, str] = {}
+
+
+class RestoreIntegrityError(RuntimeError):
+    """A restore came back with a non-empty failure list.
+
+    The engine tree may still be mutated, and every verdict produced over a known-mutated
+    tree is unsound — including ones already printed. The run therefore stops at the point
+    of failure and refuses a success exit; continuing would register the mutated content as
+    a later phase's "pristine" backup and corrupt every verdict after it."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,7 +99,9 @@ class Guarantee:
     """One claimed guarantee, the probe that reads it, and the guards said to carry it."""
 
     name: str
-    # "state": the probe asserts observable state and must ignore error variants.
+    # "state": the probe asserts what the system holds after the forbidden act — domain state
+    # directly, or, for absence probes, the non-existence of the forbidden object read from
+    # the call's outcome (restore/seal refuse to construct it). Never which error came back.
     # "error-contract": the claim IS the error variant, so the probe is the variant test.
     kind: str
     crate: str
@@ -221,6 +246,30 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
+    # The session-side half of suspension. `suspension-revokes-credential` above proves the
+    # tenancy registry revokes the credential epoch; this proves the service also advances the
+    # session authority's application-family epoch, so sessions issued before suspension lose
+    # verification, no new session mints from an unspent fact about the suspended application,
+    # and the refused attempts move no state. NOT claimed here: suspension via the maintenance
+    # door (`registry_administration`) does NOT carry this revocation — only the typed
+    # `transition_application` command does — and Decommissioning/Tombstoned deliberately do
+    # not revoke sessions (their contract settles in-flight work; only Suspended ends session
+    # capacity while the record lives).
+    Guarantee(
+        name="suspension-revokes-session-family",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "owning_service_journey"),
+        probe="probe_a_suspended_application_retains_no_session_capacity",
+        guards=(
+            Mutation(
+                name="suspension-revokes-session-family",
+                path="ratahq-service/src/service.rs",
+                old="        if to == ApplicationLifecycleState::Suspended {",
+                new="        if false && to == ApplicationLifecycleState::Suspended {",
+            ),
+        ),
+    ),
     Guarantee(
         name="successor-same-tenant-after-tombstone",
         kind="state",
@@ -282,6 +331,65 @@ GUARANTEES: list[Guarantee] = [
                     "                .retain(|_, owned| owned != &application);"
                 ),
                 new="",
+            ),
+        ),
+    ),
+    # "Exactly one application" enforced on three boundaries, each with its own guard, attacked
+    # in ONE probe. Upper bound, over the tenant's lifetime: after the singleton's application
+    # is tombstoned, a second registration under the same tenant must install nothing, and the
+    # registry must still resolve exactly the original application (as tombstoned). Restart
+    # bound, the same upper bound across the persistence boundary: the lifetime record must
+    # survive seal/restore, and a second registration against the RESTORED registry must still
+    # install nothing. Lower bound, at the persistence boundary: while a singleton tenant still
+    # awaits its application, no snapshot may be produced. The probe's upper- and restart-bound
+    # halves read domain state directly; its lower-bound half is an absence probe — a refused
+    # seal constructs nothing, so the call's Err IS the snapshot's absence, and which error
+    # refused is never read. NOT closed here: the in-memory transient between tenant creation
+    # and application registration is legal; only the persistence boundary is enforced.
+    Guarantee(
+        name="singleton-exactly-one-application",
+        kind="state",
+        crate="ratahq-tenancy",
+        target=("--lib",),
+        probe="probe_singleton_tenants_get_exactly_one_application_over_their_lifetime",
+        guards=(
+            # The lifetime record: registration refuses a second application for a singleton
+            # tenant that ever held one, which is what closes the tombstone-reregister hole.
+            Mutation(
+                name="singleton-lifetime-upper-bound",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "            && let Some(held) ="
+                    " self.singleton_ever_owned.get(tenant.tenant())"
+                ),
+                new=(
+                    "            && false\n"
+                    "            && let Some(held) ="
+                    " self.singleton_ever_owned.get(tenant.tenant())"
+                ),
+            ),
+            # The persistence guard: seal must WRITE the lifetime record into the document, or
+            # a restart loses it — the restored registry would then accept a second
+            # application, and a sealed state holding a singleton tenant would not restore at
+            # all. Emptied at seal time, both happen; the probe's restart half refuses it.
+            Mutation(
+                name="singleton-lifetime-record-at-seal",
+                path="ratahq-tenancy/src/registry.rs",
+                old="            singleton_ever_owned: self.singleton_ever_owned.clone(),",
+                new="            singleton_ever_owned: BTreeMap::new(),",
+            ),
+            # The seal gate: no snapshot while a singleton tenant still awaits its application.
+            Mutation(
+                name="singleton-lower-bound-at-seal",
+                path="ratahq-tenancy/src/registry.rs",
+                old=(
+                    "        if let Some(awaiting) ="
+                    " self.singleton_tenants_without_an_application().first() {"
+                ),
+                new=(
+                    "        if false && let Some(awaiting) ="
+                    " self.singleton_tenants_without_an_application().first() {"
+                ),
             ),
         ),
     ),
@@ -500,6 +608,33 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
+    # The binding proves the five components AND the revision were sealed as one; restore
+    # refuses a sealed revision that is not the store's current one. The claim this carries
+    # is exactly: restores are fresh when the store is reachable and the revision is current.
+    # Two guards, each load-bearing for one form of the attack: the comparison refuses an
+    # older state presented as-is; the revision INSIDE the signed binding refuses the same
+    # state with its revision field rewritten to the store's current one.
+    Guarantee(
+        name="sealed-state-freshness",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "registry_persistence"),
+        probe="probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state",
+        guards=(
+            Mutation(
+                name="sealed-revision-comparison",
+                path="ratahq-service/src/service.rs",
+                old="        if sealed.revision != current_revision {",
+                new="        if false && sealed.revision != current_revision {",
+            ),
+            Mutation(
+                name="sealed-revision-in-binding",
+                path="ratahq-service/src/directory_snapshot.rs",
+                old='    fields.push(format!("revision:{}", revision.0));',
+                new="    let _ = revision;",
+            ),
+        ),
+    ),
     Guarantee(
         name="bootstrap-one-shot",
         kind="state",
@@ -552,8 +687,50 @@ GUARANTEES: list[Guarantee] = [
             Mutation(
                 name="maintenance-token-authority",
                 path="ratahq-service/src/custody.rs",
-                old="        if token.authority() == self.authority_id() {",
-                new="        if true || token.authority() == self.authority_id() {",
+                old="        if token.binding() == self.instance_binding() {",
+                new="        if true || token.binding() == self.instance_binding() {",
+            ),
+        ),
+    ),
+    # Two services started from IDENTICAL custody secrets are the same key authority; they
+    # must still hold distinct maintenance tokens, because they are distinct running
+    # instances. The token binds to a digest over the authority AND the operator-supplied
+    # instance id. What the code holds is exactly: distinct instance ids derive distinct
+    # bindings (distinct derivation inputs cannot collide under the digest). The uniqueness
+    # of instance ids across deployments is NOT code-held — two instances handed the same id
+    # and the same secrets still share a token; that half is deployment-held.
+    Guarantee(
+        name="maintenance-token-instance-binding",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "registry_persistence"),
+        probe="probe_identical_custody_with_distinct_instance_ids_does_not_share_a_token",
+        guards=(
+            # The digest must mix the instance id into the binding — content included — or
+            # identical custody secrets collide back to one shared token.
+            Mutation(
+                name="instance-binding-derivation",
+                path="ratahq-service/src/custody.rs",
+                old=(
+                    "    hasher.update((instance_id.len() as u64).to_be_bytes());\n"
+                    "    hasher.update(instance_id.as_bytes());"
+                ),
+                new="    let _ = instance_id;",
+            ),
+            # The token start() returns must carry the instance binding, not the bare
+            # authority digest, or every instance of one authority shares it again.
+            Mutation(
+                name="instance-binding-issuance",
+                path="ratahq-service/src/service.rs",
+                old="        let binding = custody.instance_binding().to_owned();",
+                new="        let binding = custody.authority_id();",
+            ),
+            # The administration check must compare against THIS instance's binding.
+            Mutation(
+                name="instance-binding-check",
+                path="ratahq-service/src/custody.rs",
+                old="        if token.binding() == self.instance_binding() {",
+                new="        if true || token.binding() == self.instance_binding() {",
             ),
         ),
     ),
@@ -591,25 +768,85 @@ def check_anchors(mutations: tuple[Mutation, ...]) -> str | None:
 
 
 def apply_mutations(mutations: tuple[Mutation, ...]) -> dict[pathlib.Path, str]:
-    """Apply mutations (several may share a file), returning originals for restore."""
+    """Apply mutations (several may share a file), returning originals for restore.
+
+    Each file is registered in PENDING_BACKUPS with its pristine content BEFORE the mutated
+    write, so an interrupt between any two steps leaves every touched file fully recoverable.
+    """
     backups: dict[pathlib.Path, str] = {}
     for mutation in mutations:
         source = mutation.file.read_text()
         if source.count(mutation.old) != mutation.occurrences:
-            restore(backups)
+            failures = restore(backups)
+            if failures:
+                names = ", ".join(str(file) for file in failures)
+                raise RestoreIntegrityError(
+                    f"anchor for {mutation.name!r} did not match and the restore that "
+                    f"followed could not undo the partial apply: {names}"
+                )
             raise RuntimeError(
                 f"anchor for {mutation.name!r} did not match {mutation.occurrences} times"
             )
         backups.setdefault(mutation.file, source)
+        PENDING_BACKUPS.setdefault(mutation.file, source)
         mutation.file.write_text(source.replace(mutation.old, mutation.new))
     return backups
 
 
-def restore(backups: dict[pathlib.Path, str]) -> None:
-    for file, original in backups.items():
-        file.write_text(original)
-        if file.read_text() != original:
-            raise RuntimeError(f"restore of {file} did not round-trip")
+def restore(backups: dict[pathlib.Path, str]) -> list[pathlib.Path]:
+    """Write every pristine content back. A single file's failure must not strand the rest:
+    restore them all, then report. Returns the files that could not be restored.
+
+    The content written is the PRISTINE value — the entry in PENDING_BACKUPS, the first
+    content ever captured for that file — falling back to the captured content only when no
+    pending entry exists. A file counts as restored only when the bytes read back equal that
+    pristine value: a round trip of a later, already-mutated capture would otherwise pop the
+    true pristine from PENDING_BACKUPS while the tree stayed mutated.
+    """
+    failures: list[pathlib.Path] = []
+    for file, original in list(backups.items()):
+        pristine = PENDING_BACKUPS.get(file, original)
+        try:
+            file.write_text(pristine)
+            if file.read_text() != pristine:
+                raise RuntimeError("did not round-trip")
+        except OSError as exc:
+            failures.append(file)
+            print(f"restore of {file} failed: {exc}", file=sys.stderr)
+        except RuntimeError as exc:
+            failures.append(file)
+            print(f"restore of {file} failed: {exc}", file=sys.stderr)
+        else:
+            backups.pop(file, None)
+            PENDING_BACKUPS.pop(file, None)
+    return failures
+
+
+def install_signal_handlers() -> None:
+    """On SIGINT/SIGTERM, undo any in-flight mutation before exiting.
+
+    Install before the first probe runs. Once a signal arrives, further signals are ignored
+    so a second Ctrl-C cannot abort the restore mid-way. Exits 130 (SIGINT) / 143 (SIGTERM),
+    the conventional 128 + signal number.
+    """
+
+    def handler(signum: int, _frame: object) -> None:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            failures = restore(PENDING_BACKUPS)
+        except Exception as exc:  # never die before trying
+            print(f"signal restore failed: {exc}", file=sys.stderr)
+            failures = list(PENDING_BACKUPS)
+        if failures:
+            names = ", ".join(str(file) for file in failures)
+            print(f"interrupted by signal {signum}; COULD NOT restore: {names}", file=sys.stderr)
+        else:
+            print(f"interrupted by signal {signum}; engine tree restored", file=sys.stderr)
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, handler)
+    signal.signal(signal.SIGTERM, handler)
 
 
 # -- probe execution ------------------------------------------------------------------------
@@ -677,7 +914,16 @@ def mutated_probe_run(guarantee: Guarantee, resolved: str, mutations: tuple[Muta
     try:
         return run_probe(guarantee, resolved)
     finally:
-        restore(backups)
+        # restore() clears PENDING_BACKUPS entry by entry; anything still pending afterwards
+        # was a genuine restore failure. A non-empty failure list is run-fatal: the tree may
+        # still be mutated, so every later verdict — and the one just produced — is unsound.
+        failures = restore(backups)
+        if failures:
+            names = ", ".join(str(file) for file in failures)
+            raise RestoreIntegrityError(
+                f"restore failed for: {names}; the engine tree may still be mutated, so no "
+                "verdict from this run can be trusted"
+            )
 
 
 def falsify(guarantee: Guarantee) -> Verdict:
@@ -775,16 +1021,50 @@ def main() -> int:
         print(f"unknown guarantee(s): {', '.join(sorted(unknown))}", file=sys.stderr)
         return 2
 
+    # Before any probe runs: install the interrupt guard. Its scope is exactly SIGINT and
+    # SIGTERM, the two signals the handler can run for. A SIGKILL, or a crash mid-write,
+    # runs no handler and is excepted: those can still leave the tree mutated. Exceptions
+    # are covered separately, by the finally around the loop below.
+    install_signal_handlers()
+
     print(f"falsifying {len(selected)} guarantee(s): baseline, oracle, then each guard alone\n")
     verdicts: list[Verdict] = []
-    for guarantee in selected:
-        verdict = falsify(guarantee)
-        verdicts.append(verdict)
-        guards = ", ".join(f"{name}={label}" for name, label in verdict.guard_labels.items())
-        line = f"  {verdict.status:<12} {verdict.guarantee:<40} {guards or verdict.detail}"
-        print(line)
-        if verdict.guard_labels and verdict.detail:
-            print(f"{'':<15}{verdict.detail}")
+    halted: str | None = None
+    try:
+        for guarantee in selected:
+            verdict = falsify(guarantee)
+            verdicts.append(verdict)
+            guards = ", ".join(
+                f"{name}={label}" for name, label in verdict.guard_labels.items()
+            )
+            line = f"  {verdict.status:<12} {verdict.guarantee:<40} {guards or verdict.detail}"
+            print(line)
+            if verdict.guard_labels and verdict.detail:
+                print(f"{'':<15}{verdict.detail}")
+    except RestoreIntegrityError as exc:
+        halted = str(exc)
+    finally:
+        # On ANY exception out of the loop — anchor failures, unexpected errors, a halted
+        # run — attempt to restore whatever is still pending before exiting, so a raised
+        # error cannot strand a mutated tree the way a silent one would.
+        if PENDING_BACKUPS:
+            leftovers = restore(PENDING_BACKUPS)
+            if leftovers:
+                names = ", ".join(str(file) for file in leftovers)
+                print(
+                    f"FATAL: the engine tree may still be mutated; could not restore: {names}",
+                    file=sys.stderr,
+                )
+
+    if halted:
+        print(f"\nRUN HALTED — HARNESS INTEGRITY LOST: {halted}", file=sys.stderr)
+        print(
+            "Falsification stopped: a verdict produced over a known-mutated tree is "
+            "unsound, so this run reports neither one. Inspect the engine tree before "
+            "running again.",
+            file=sys.stderr,
+        )
+        return 3
 
     if args.json:
         pathlib.Path(args.json).write_text(

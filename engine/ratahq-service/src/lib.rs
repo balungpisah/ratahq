@@ -82,12 +82,30 @@
 //!   bypasses authorization completely. `PersistedService::bootstrap` is the durable form of
 //!   the same door, named so it can be audited.
 //!
+//!   The token binds to a digest over the custody's key authority AND an operator-supplied
+//!   [`service::InstanceId`], and the administration check compares against that
+//!   instance-bound value. What the code holds is exactly: DISTINCT instance ids over
+//!   identical custody secrets derive distinct tokens, because distinct inputs to the digest
+//!   cannot collide. What it does NOT hold is the uniqueness of the ids themselves: two
+//!   deployments handed the SAME id and the same secrets still share a token, and nothing in
+//!   this process can observe the collision. Instance-id uniqueness is deployment-held, not
+//!   code-enforced.
+//!
 //! - **Only the registry survives a restart.** [`persistence::PersistedService`] writes the
 //!   sealed tenant and application registry through to a [`ratahq_store::Store`], so applications
 //!   and tombstoned identifiers outlive the process. Nothing else does: the identity register,
 //!   the session authority, the principal directory and the policy decision point are rebuilt
 //!   empty at start-up. A restarted service has forgotten every session, every enrolment and
 //!   every activated policy, and needs its genesis principal appointed again.
+//!
+//! - **The restore freshness anchor depends on the store.** The whole-state binding signs the
+//!   store revision the state was sealed at, and
+//!   [`service::RataHqService::restore_sealed`] refuses any sealed state whose revision is not
+//!   the store's current one. That claim is exactly: restores are fresh when the store is
+//!   reachable and the revision is current. It is not more: with the store unreachable a
+//!   restore refuses rather than skipping the check, and a writer that bypasses the store's
+//!   revision fence (direct SQL that does not advance the revision) can make a read-back
+//!   "current" revision wrong — the fence binds cooperative writers only.
 //!
 //! - **One writer is assumed, not enforced.** There is no transport, no leader election and no
 //!   deployment. Commits are serialized within one [`persistence::PersistedService`] by `&mut
@@ -107,4 +125,6 @@ pub mod service;
 
 pub use error::ServiceError;
 pub use persistence::PersistedService;
-pub use service::{RataHqService, RequestedPermission, SealedServiceState, ServiceConfig};
+pub use service::{
+    InstanceId, RataHqService, RequestedPermission, SealedServiceState, ServiceConfig,
+};

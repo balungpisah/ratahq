@@ -26,7 +26,11 @@
 //! - An application has exactly one owning tenant, immutable for the whole lifetime of its
 //!   identifier. There is no code path that mutates it; a tenant change registers a successor.
 //! - A tombstoned identifier is never reassigned. The tombstone outlives the record it replaced.
-//! - A system-created singleton tenant owns exactly one application.
+//! - A system-created singleton tenant gets exactly one application over its whole lifetime:
+//!   at most one at any instant, one eventually, and never a second — not even after the
+//!   first is tombstoned. The brief in-memory window between the tenant's creation and its
+//!   application's registration is legal in memory and is closed only at the persistence
+//!   boundary: no snapshot may seal while a singleton tenant still awaits its application.
 //! - A successor inherits nothing — not credentials, not attempt coordinates. The predecessor
 //!   link is provenance and confers no authority.
 //! - A credential reference is bound to one application and one environment, for all time, and
