@@ -2744,6 +2744,46 @@ mod tests {
     // guarantee, whatever its error message claims. Error variants are error-message contracts
     // and are proved by the ordinary tests above, not here.
 
+    /// The same attack after a suspension, which revokes the live credential.
+    ///
+    /// The unsuspended probe below is refused by the credential ledger even with both
+    /// ownership guards gone, which made those guards look individually redundant. They are
+    /// not: revoke the credential first and the ledger has nothing to object to, so the two
+    /// guards are all that stand between the identifier and a new owner.
+    #[test]
+    fn probe_a_move_attempt_after_suspension_leaves_the_original_tenant() {
+        let mut registry = registry_with_one_application();
+        activate(&mut registry, "app-one", 3_000);
+        transition_to(
+            &mut registry,
+            "app-one",
+            ApplicationLifecycleState::Suspended,
+            RecordedApprovals::none(),
+            3_010,
+        )
+        .unwrap();
+        registry
+            .register_tenant(tenant("tenant-two", TenantKind::Ordinary), ADMIN)
+            .unwrap();
+
+        // The attack. Its outcome is ignored; only the state afterwards matters.
+        let _ = registry.register_application(registration(
+            "app-one",
+            "tenant-two",
+            "cred-fresh",
+            "attempt-move",
+        ));
+
+        assert_eq!(
+            registry
+                .application(&app("app-one"))
+                .unwrap()
+                .owning_tenant(),
+            &tenant_id("tenant-one"),
+            "a suspended application must still belong to the tenant that registered it"
+        );
+    }
+
     #[test]
     fn probe_a_move_attempt_leaves_the_application_with_its_original_tenant() {
         let mut registry = registry_with_one_application();
