@@ -2012,3 +2012,71 @@ fn probe_a_spliced_composite_never_becomes_a_service() {
         "components from two different seals must not restore into one service"
     );
 }
+
+/// The branch's central guarantee: a caller cannot name its own role.
+///
+/// The service overwrites the role in the request with the one derived from the verified
+/// session. This probe hands it a forged administrator role from a session that carries a
+/// non-administrator one, then reads the registry: nothing must have been registered.
+///
+/// It exists because deleting the overwrite left the guard manifest entirely green — the
+/// guarantee the whole service exists for had no entry.
+#[test]
+fn probe_a_forged_registry_role_registers_nothing() {
+    let mut harness = Harness::start();
+    let administrator = harness.login(ADMINISTRATOR_SUBJECT, "ceremony-admin", 11);
+    harness
+        .service
+        .register_tenant(
+            &administrator.session_id,
+            NOW,
+            &harness.permission_for_target(
+                "register-tenant",
+                tenancy::REGISTRY_TENANT,
+                tenancy::REGISTRY_APP,
+            ),
+            tenancy::tenant_record(),
+        )
+        .unwrap()
+        .into_outcome();
+
+    // A constitutional policy authority maps to a registry role that may NOT administer.
+    harness
+        .service
+        .enrol_principal(
+            &administrator.session_id,
+            NOW,
+            &harness.permission_for("enrol-principal"),
+            binding_handle(NEWCOMER_SUBJECT),
+            principal(
+                NEWCOMER_ACTOR,
+                IdentityActorRole::ConstitutionalPolicyAuthority,
+            ),
+        )
+        .unwrap()
+        .into_outcome();
+    let policy_authority = harness.login(NEWCOMER_SUBJECT, "ceremony-policy", 13);
+
+    // The attack: claim the administrator role in the request. Outcome ignored.
+    let _ = harness.service.register_application(
+        &policy_authority.session_id,
+        NOW,
+        &harness.permission_for_target(
+            "register-application",
+            tenancy::REGISTRY_TENANT,
+            tenancy::REGISTRY_APP,
+        ),
+        tenancy::registration(ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator),
+    );
+
+    assert!(
+        harness
+            .service
+            .registry()
+            .application(
+                &ratahq_tenancy::domain::ApplicationId::new(tenancy::REGISTRY_APP).unwrap()
+            )
+            .is_none(),
+        "a forged role must register nothing"
+    );
+}

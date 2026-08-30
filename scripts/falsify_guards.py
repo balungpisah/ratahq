@@ -58,10 +58,13 @@ class Mutation:
 
     name: str
     path: str
-    # `old` must appear exactly once in the file: an ambiguous anchor could silently mutate
-    # something other than the line under test.
+    # `old` must appear exactly `occurrences` times: an anchor that matches a different number
+    # than expected could silently mutate something other than the line under test. The default
+    # is one; a guard implemented identically on two paths declares two, so that a future edit
+    # adding or removing a call site fails the anchor check instead of passing quietly.
     old: str
     new: str
+    occurrences: int = 1
 
     @property
     def file(self) -> pathlib.Path:
@@ -96,6 +99,13 @@ IMMUTABLE_OWNER_BRANCH = Mutation(
     new="            if false && existing.owning_tenant() != record.owning_tenant() {",
 )
 
+ALREADY_EXISTS_REFUSAL = Mutation(
+    name="already-exists-refusal",
+    path="ratahq-tenancy/src/registry.rs",
+    old="            return Err(TenancyError::ApplicationAlreadyExists { application });",
+    new="",
+)
+
 GUARANTEES: list[Guarantee] = [
     Guarantee(
         name="tenant-immutability",
@@ -103,21 +113,16 @@ GUARANTEES: list[Guarantee] = [
         crate="ratahq-tenancy",
         target=("--lib",),
         probe="probe_a_move_attempt_leaves_the_application_with_its_original_tenant",
-        guards=(
-            IMMUTABLE_OWNER_BRANCH,
-            Mutation(
-                name="already-exists-refusal",
-                path="ratahq-tenancy/src/registry.rs",
-                old=(
-                    "            return Err(TenancyError::ApplicationAlreadyExists"
-                    " { application });"
-                ),
-                new="",
-            ),
-        ),
-        # Both guards disabled still does not lose immutability — the credential ledger
-        # refuses the re-registration's mint. So the oracle is validated by forcing the
-        # overwrite directly: if the owner ever changed, this probe would see it.
+        guards=(IMMUTABLE_OWNER_BRANCH, ALREADY_EXISTS_REFUSAL),
+        # For an application that still holds a live credential, disabling both ownership
+        # guards does not lose immutability: the ledger refuses the re-registration's mint,
+        # because the reference is already bound. So this guarantee's oracle forces the
+        # overwrite directly.
+        #
+        # That is true only while a credential is live, and an earlier version of this comment
+        # claimed it generally. It is not general: `tenant-immutability-after-suspension`
+        # below covers the case where suspension has revoked the credential, and there the two
+        # guards are the only thing holding the line.
         breaks=(
             Mutation(
                 name="force-owner-overwrite",
@@ -153,6 +158,24 @@ GUARANTEES: list[Guarantee] = [
         target=("--lib",),
         probe="a_registered_application_can_never_be_moved_to_a_different_tenant",
         guards=(IMMUTABLE_OWNER_BRANCH,),
+    ),
+    Guarantee(
+        name="tenant-immutability-after-suspension",
+        kind="state",
+        crate="ratahq-tenancy",
+        target=("--lib",),
+        probe="probe_a_move_attempt_after_suspension_leaves_the_original_tenant",
+        guards=(
+            IMMUTABLE_OWNER_BRANCH,
+            ALREADY_EXISTS_REFUSAL,
+        ),
+        # No forced overwrite here: disabling the two guards is enough to lose the guarantee
+        # once the credential has been revoked, which is exactly what makes this entry worth
+        # having. Neither guard is individually load-bearing — the other still refuses — so
+        # both report BACKSTOPPED while the pair is required. The harness reports that
+        # combination explicitly rather than letting two BACKSTOPPED labels read as "neither
+        # matters".
+        breaks=(IMMUTABLE_OWNER_BRANCH, ALREADY_EXISTS_REFUSAL),
     ),
     Guarantee(
         name="tombstone-reservation",
@@ -411,6 +434,34 @@ GUARANTEES: list[Guarantee] = [
         ),
     ),
     Guarantee(
+        name="registry-role-derivation",
+        kind="state",
+        crate="ratahq-service",
+        target=("--test", "owning_service_journey"),
+        probe="probe_a_forged_registry_role_registers_nothing",
+        # The line that discards the caller's claimed role. Deleting it left every other entry
+        # green, which is why this guarantee is here: the manifest is a list, and a guarantee
+        # absent from it is unverified however green the run looks.
+        guards=(
+            Mutation(
+                name="derived-role-overwrite",
+                path="ratahq-service/src/service.rs",
+                old="                request.actor_role = role;",
+                new="                let _ = role;",
+                occurrences=2,
+            ),
+        ),
+        breaks=(
+            Mutation(
+                name="derived-role-overwrite",
+                path="ratahq-service/src/service.rs",
+                old="                request.actor_role = role;",
+                new="                let _ = role;",
+                occurrences=2,
+            ),
+        ),
+    ),
+    Guarantee(
         name="directory-control-scope",
         kind="state",
         crate="ratahq-service",
@@ -531,8 +582,11 @@ def check_anchors(mutations: tuple[Mutation, ...]) -> str | None:
     """Every anchor must match its pristine file exactly once. Returns a complaint or None."""
     for mutation in mutations:
         count = mutation.file.read_text().count(mutation.old)
-        if count != 1:
-            return f"anchor for {mutation.name!r} matched {count} times; it must match once"
+        if count != mutation.occurrences:
+            return (
+                f"anchor for {mutation.name!r} matched {count} times; "
+                f"it must match {mutation.occurrences}"
+            )
     return None
 
 
@@ -541,9 +595,11 @@ def apply_mutations(mutations: tuple[Mutation, ...]) -> dict[pathlib.Path, str]:
     backups: dict[pathlib.Path, str] = {}
     for mutation in mutations:
         source = mutation.file.read_text()
-        if source.count(mutation.old) != 1:
+        if source.count(mutation.old) != mutation.occurrences:
             restore(backups)
-            raise RuntimeError(f"anchor for {mutation.name!r} did not match exactly once")
+            raise RuntimeError(
+                f"anchor for {mutation.name!r} did not match {mutation.occurrences} times"
+            )
         backups.setdefault(mutation.file, source)
         mutation.file.write_text(source.replace(mutation.old, mutation.new))
     return backups
@@ -742,16 +798,41 @@ def main() -> int:
         if label == "BACKSTOPPED"
     ]
     bad = [v for v in verdicts if not v.ok]
+
+    # A guarantee whose break set IS its guard set, whose oracle went red, and whose guards all
+    # report BACKSTOPPED individually, is held JOINTLY: no single guard matters, the set does.
+    # Reporting those as "a deeper line holds it" would be false — there is no deeper line, and
+    # two BACKSTOPPED labels would read as "neither guard matters" when removing both loses the
+    # guarantee outright.
+    by_name = {g.name: g for g in GUARANTEES}
+    jointly = set()
+    for v in verdicts:
+        spec = by_name.get(v.guarantee)
+        if not (v.ok and spec and spec.guards):
+            continue
+        if {g.name for g in spec.breaks} != {g.name for g in spec.guards}:
+            continue
+        if all(v.guard_labels.get(g.name) == "BACKSTOPPED" for g in spec.guards):
+            jointly.add(v.guarantee)
+    deeper = [(g, n) for (g, n) in backstopped if g not in jointly]
+
     print()
-    if backstopped:
+    if jointly:
+        print("guarantees held JOINTLY (no single guard carries it; the set does):")
+        for name in sorted(jointly):
+            print(f"  {name}")
+        print()
+    if deeper:
         print("guards that do NOT carry their guarantee alone (a deeper line holds it):")
-        for guarantee, guard in backstopped:
+        for guarantee, guard in deeper:
             print(f"  {guarantee}: {guard}")
         print()
     if not bad:
         print(
-            f"ALL_GUARANTEES_FALSIFIED ({len(verdicts)} guarantees: probes proved able to "
-            "detect loss, and every claim labelled by what actually carries it)"
+            f"GUARANTEES_IN_MANIFEST_FALSIFIED ({len(verdicts)} of them: each probe proved "
+            "able to detect loss, and each claim labelled by what carries it).\n"
+            "This is evidence about the guarantees listed here and nothing else. A guarantee "
+            "with no entry is unverified, however green this run is."
         )
         return 0
     print(f"{len(bad)} guarantee(s) are not proved:")
