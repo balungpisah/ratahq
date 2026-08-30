@@ -58,6 +58,7 @@ use crate::{
         ActivatedPolicySet, PolicyRegistry, PolicyRule, PolicySet, ResourceScope, RuleEffect,
     },
     registry::ContextRegistry,
+    snapshot::{SealedPdpSnapshot, SnapshotSigner, SnapshotVerifyingKey, encode_pdp_snapshot},
 };
 
 /// The permission being asked about, independent of who is asking.
@@ -220,6 +221,12 @@ impl PolicyDecisionPoint {
 
     /// Rebuild a decision point from stored state.
     ///
+    /// Production callers should use [`Self::restore_sealed`] instead, which verifies a
+    /// custody-separated ed25519 signature before this path runs. This constructor accepts
+    /// already-decoded components and revalidates structure and admissibility, but an unsigned
+    /// yet coherent snapshot can still roll back policy retirement or other administrative
+    /// history.
+    ///
     /// The cache and the event log deliberately start empty: a cached decision from another
     /// process was taken against freshness positions this process cannot vouch for, and an
     /// event log is an append-only record of what *this* decision point did. Restoring either
@@ -341,6 +348,40 @@ impl PolicyDecisionPoint {
             .delegations
             .restore_revocations(delegations.revoked, delegations.revocation_epoch)?;
         Ok(restored)
+    }
+
+    /// Seal the durable authority state for persistence under a custody-held signing key.
+    ///
+    /// The snapshot covers the context registry, policy registry, and delegation ledger
+    /// (including revocations) — the same components [`Self::restore`] accepts. The decision
+    /// cache and event log are intentionally omitted: they are process-local and start empty on
+    /// restore.
+    pub fn seal(&self, signer: &SnapshotSigner) -> Result<SealedPdpSnapshot, AuthzError> {
+        let snapshot = encode_pdp_snapshot(&self.registry, &self.policies, &self.delegations)?;
+        Ok(SealedPdpSnapshot {
+            snapshot: snapshot.clone(),
+            signature_hex: signer.sign_snapshot(&snapshot),
+        })
+    }
+
+    /// Rehydrate a decision point from a signed snapshot.
+    ///
+    /// Verifies the domain-separated ed25519 signature, then runs the same structural
+    /// revalidation as [`Self::restore`]. Public callers must use this path; unsealed restore is
+    /// for tests and internal callers that already hold validated components.
+    pub fn restore_sealed(
+        sealed: &SealedPdpSnapshot,
+        verifying_key: &SnapshotVerifyingKey,
+    ) -> Result<Self, AuthzError> {
+        if sealed.signature_hex.is_empty() {
+            return Err(AuthzError::SnapshotSignatureInvalid {
+                detail: "signature is missing".to_owned(),
+            });
+        }
+        verifying_key.verify_snapshot(&sealed.snapshot, &sealed.signature_hex)?;
+        let (registry, policies, delegations) =
+            crate::snapshot::decode_pdp_snapshot(&sealed.snapshot)?;
+        Self::restore(registry, policies, delegations)
     }
 
     pub fn registry(&self) -> &ContextRegistry {
@@ -995,5 +1036,157 @@ fn deny(reason: DenyReason, trace: Trace) -> Decision {
     Decision::Deny {
         reason,
         trace: trace.finish(Some(reason)),
+    }
+}
+
+#[cfg(test)]
+mod sealed_snapshot_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::{
+        domain::{ApplicationId, PolicySetId, PolicyVersion, TenantId},
+        snapshot::{PdpSnapshotWire, SnapshotSigner, SnapshotVerifyingKey},
+    };
+
+    fn test_snapshot_authority() -> (SnapshotSigner, SnapshotVerifyingKey) {
+        let secret = [0x44_u8; 32];
+        let signer = SnapshotSigner::from_custody_secret(secret);
+        let verifying =
+            SnapshotVerifyingKey::from_configured_hex(&signer.verification_key_hex()).unwrap();
+        (signer, verifying)
+    }
+
+    fn minimal_pdp() -> PolicyDecisionPoint {
+        let mut pdp = PolicyDecisionPoint::new();
+        {
+            let registry = pdp.registry_mut();
+            registry
+                .register_actor(
+                    ActorId::new("actor-owner").unwrap(),
+                    IdentityCertainty::Canonical,
+                )
+                .unwrap();
+            registry
+                .register_application(
+                    ApplicationId::new("app-evidence").unwrap(),
+                    TenantId::new("tenant-north").unwrap(),
+                )
+                .unwrap();
+            registry.register_action(ActionId::new("read").unwrap());
+            registry.register_purpose(PurposeId::new("audit").unwrap());
+        }
+        let set = PolicySet::new(
+            PolicySetId::new("policy-owner").unwrap(),
+            ApplicationId::new("app-evidence").unwrap(),
+            PolicyVersion(1),
+            vec![PolicyRule {
+                rule: RuleId::new("rule-owner-read").unwrap(),
+                effect: RuleEffect::Permit,
+                actor: ActorId::new("actor-owner").unwrap(),
+                application: ApplicationId::new("app-evidence").unwrap(),
+                resource_class: ResourceClass::new("evidence-receipt").unwrap(),
+                resource_scope: ResourceScope::AnyInstance,
+                action: ActionId::new("read").unwrap(),
+                purpose: PurposeId::new("audit").unwrap(),
+                obligations: BTreeSet::new(),
+            }],
+        )
+        .unwrap();
+        pdp.activate_policy(set).unwrap();
+        pdp
+    }
+
+    #[test]
+    fn sealed_restore_round_trips_a_signed_pdp_snapshot() {
+        let pdp = minimal_pdp();
+
+        let (signer, verifying) = test_snapshot_authority();
+        let sealed = pdp.seal(&signer).unwrap();
+        let restored = PolicyDecisionPoint::restore_sealed(&sealed, &verifying).unwrap();
+
+        assert_eq!(restored.registry(), pdp.registry());
+        assert_eq!(restored.policies(), pdp.policies());
+        assert_eq!(restored.delegations(), pdp.delegations());
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_bad_signature() {
+        let pdp = minimal_pdp();
+        let (signer, verifying) = test_snapshot_authority();
+        let mut sealed = pdp.seal(&signer).unwrap();
+        sealed.signature_hex = "0".repeat(128);
+        assert!(matches!(
+            PolicyDecisionPoint::restore_sealed(&sealed, &verifying).unwrap_err(),
+            AuthzError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_missing_signature() {
+        let pdp = minimal_pdp();
+        let (signer, verifying) = test_snapshot_authority();
+        let mut sealed = pdp.seal(&signer).unwrap();
+        sealed.signature_hex.clear();
+        assert!(matches!(
+            PolicyDecisionPoint::restore_sealed(&sealed, &verifying).unwrap_err(),
+            AuthzError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_valid_signature_from_the_wrong_key() {
+        let pdp = minimal_pdp();
+        let (signer, _verifying) = test_snapshot_authority();
+        let sealed = pdp.seal(&signer).unwrap();
+        let wrong = SnapshotVerifyingKey::from_configured_hex(&{
+            let other = SnapshotSigner::from_custody_secret([0x55_u8; 32]);
+            other.verification_key_hex()
+        })
+        .unwrap();
+        assert!(matches!(
+            PolicyDecisionPoint::restore_sealed(&sealed, &wrong).unwrap_err(),
+            AuthzError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_restore_refuses_an_unsigned_policy_rollback() {
+        let mut pdp = minimal_pdp();
+        let pre_retirement_policies = serde_json::to_string(pdp.policies()).unwrap();
+        pdp.retire_policy(
+            &ApplicationId::new("app-evidence").unwrap(),
+            PolicyVersion(1),
+        )
+        .unwrap();
+
+        let (signer, verifying) = test_snapshot_authority();
+        let sealed = pdp.seal(&signer).unwrap();
+
+        // An unsigned restore can still roll back retirement by grafting pre-retirement policies.
+        let registry = pdp.registry().clone();
+        let policies = PolicyRegistry::restore(&pre_retirement_policies).unwrap();
+        let delegations =
+            StoredDelegationLedger::decode(&serde_json::to_string(pdp.delegations()).unwrap())
+                .unwrap();
+        let rolled_back = PolicyDecisionPoint::restore(registry, policies, delegations).unwrap();
+        assert!(
+            rolled_back
+                .policies()
+                .active(&ApplicationId::new("app-evidence").unwrap())
+                .is_some()
+        );
+
+        // The sealed path refuses the same rollback without a fresh signature.
+        let mut wire: PdpSnapshotWire = serde_json::from_slice(&sealed.snapshot).unwrap();
+        wire.policies = pre_retirement_policies;
+        let tampered = SealedPdpSnapshot {
+            snapshot: serde_json::to_vec(&wire).unwrap(),
+            signature_hex: sealed.signature_hex,
+        };
+        assert!(matches!(
+            PolicyDecisionPoint::restore_sealed(&tampered, &verifying).unwrap_err(),
+            AuthzError::SnapshotSignatureInvalid { .. }
+        ));
     }
 }

@@ -10,13 +10,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_authn::{
-    ApplicationId, AssuranceCatalog, AssuranceProfile, AssuranceProfileId, AuthenticationFact,
-    AuthnError, AuthnEventKind, CeremonyId, CredentialHandle, FactorClass, IssuedSession,
-    PROVIDER_ASSERTION_SCHEMA_VERSION, ProviderAssertion, ProviderIssuerId, ProviderNamespaceId,
-    ProviderRoute, ProviderRouteRegistry, ProviderRouteWire, ProviderVerificationOutcome,
-    RecoveryAttemptId, RecoveryCeremony, RecoveryFactor, RecoveryPolicy, RevocationCause,
-    SessionAuthority, SessionId, SessionRejection, SessionSigner, SessionVerificationKey,
-    SigningKeyId, StepUpBoundary, SubjectBinding, TenantId, UnixSeconds,
+    AdapterSigner, ApplicationId, AssuranceCatalog, AssuranceProfile, AssuranceProfileId,
+    AuthenticationFact, AuthnError, AuthnEventKind, CeremonyId, CredentialHandle, FactorClass,
+    IssuedSession, PROVIDER_ASSERTION_SCHEMA_VERSION, ProviderAssertion, ProviderIssuerId,
+    ProviderNamespaceId, ProviderRoute, ProviderRouteRegistry, ProviderRouteWire,
+    ProviderVerificationOutcome, RecoveryAttemptId, RecoveryCeremony, RecoveryFactor,
+    RecoveryPolicy, RevocationCause, SessionAuthority, SessionId, SessionRejection, SessionSigner,
+    SessionVerificationKey, SigningKeyId, StepUpBoundary, SubjectBinding, TenantId, UnixSeconds,
 };
 use ratahq_engine::SubjectId;
 use sha2::{Digest, Sha256};
@@ -110,6 +110,7 @@ fn catalog() -> AssuranceCatalog {
 }
 
 fn route() -> ProviderRoute {
+    let adapter = adapter_signer();
     ProviderRoute::new(ProviderRouteWire {
         provider_namespace: namespace(NAMESPACE_PASSKEY),
         issuer: ProviderIssuerId::new(ISSUER).unwrap(),
@@ -120,8 +121,13 @@ fn route() -> ProviderRoute {
         require_user_verification: true,
         max_assertion_age_seconds: 120,
         accepted_clock_skew_seconds: 5,
+        adapter_verifying_key_hex: adapter.verifying_key_hex(),
     })
     .unwrap()
+}
+
+fn adapter_signer() -> AdapterSigner {
+    AdapterSigner::from_custody_secret([4u8; 32])
 }
 
 fn assertion(ceremony: &str, credential: &str) -> ProviderAssertion {
@@ -190,9 +196,11 @@ impl Journey {
     }
 
     fn authenticate(&self, subject: &str, ceremony: &str) -> AuthenticationFact {
-        let verified = route()
-            .accept(&assertion(ceremony, "credential.aaa-001"), ISSUE_AT)
-            .unwrap();
+        let route = route();
+        let adapter = adapter_signer();
+        let assertion = assertion(ceremony, "credential.aaa-001");
+        let signature = adapter.sign_assertion(&assertion);
+        let verified = route.accept(&assertion, &signature, ISSUE_AT).unwrap();
         AuthenticationFact::from_verified_assertion(
             verified,
             &binding(subject),
@@ -200,6 +208,42 @@ impl Journey {
             &profile_id(PROFILE_PASSKEY),
         )
         .unwrap()
+    }
+
+    fn recovery_passkey_assertion(
+        &self,
+        ceremony: &str,
+        at: UnixSeconds,
+    ) -> ratahq_authn::VerifiedProviderAssertion {
+        let route = route();
+        let adapter = adapter_signer();
+        let mut assertion = assertion(ceremony, "credential.recovery-passkey");
+        assertion.authenticated_at = at;
+        assertion.assertion_expiry = UnixSeconds::new(at.as_u64() + 300);
+        let signature = adapter.sign_assertion(&assertion);
+        route.accept(&assertion, &signature, at).unwrap()
+    }
+
+    fn challenge_recovery(
+        &mut self,
+        ceremony: &RecoveryCeremony,
+        attempt: &mut ratahq_authn::RecoveryAttempt,
+        factors: BTreeSet<RecoveryFactor>,
+        subject: &str,
+        at: UnixSeconds,
+    ) {
+        let binding = binding(subject);
+        let passkey = if factors.contains(&RecoveryFactor::AdditionalPasskey) {
+            Some(self.recovery_passkey_assertion("recovery.passkey.journey", at))
+        } else {
+            None
+        };
+        let challenged = ceremony
+            .challenge_verified(factors, passkey, &binding)
+            .unwrap();
+        ceremony
+            .challenge_factors(attempt, challenged, &mut self.authority, at)
+            .unwrap();
     }
 
     fn issue(&mut self, fact: &AuthenticationFact, id_byte: u8, at: UnixSeconds) -> IssuedSession {
@@ -336,19 +380,16 @@ fn the_recovery_journey_revokes_existing_sessions_and_refuses_an_assurance_upgra
             UnixSeconds::new(2_000),
         )
         .unwrap();
-    ceremony
-        .challenge_factors(
-            &mut attempt,
-            // A second enrolled passkey is the one approved factor that performs a
-            // user-verifying ceremony, so this recovery can reach a profile that requires it.
-            BTreeSet::from([
-                RecoveryFactor::AdditionalPasskey,
-                RecoveryFactor::PreEnrolledRecoveryCode,
-            ]),
-            &mut journey.authority,
-            UnixSeconds::new(2_010),
-        )
-        .unwrap();
+    journey.challenge_recovery(
+        &ceremony,
+        &mut attempt,
+        BTreeSet::from([
+            RecoveryFactor::AdditionalPasskey,
+            RecoveryFactor::PreEnrolledRecoveryCode,
+        ]),
+        "canonical-subject-0001",
+        UnixSeconds::new(2_010),
+    );
     ceremony
         .quarantine(
             &mut attempt,
@@ -460,18 +501,16 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
             UnixSeconds::new(2_000),
         )
         .unwrap();
-    ceremony
-        .challenge_factors(
-            &mut attempt,
-            // Neither factor is a user-verifying authenticator.
-            BTreeSet::from([
-                RecoveryFactor::PreEnrolledRecoveryCode,
-                RecoveryFactor::DelayedManualReview,
-            ]),
-            &mut journey.authority,
-            UnixSeconds::new(2_010),
-        )
-        .unwrap();
+    journey.challenge_recovery(
+        &ceremony,
+        &mut attempt,
+        BTreeSet::from([
+            RecoveryFactor::PreEnrolledRecoveryCode,
+            RecoveryFactor::DelayedManualReview,
+        ]),
+        "canonical-subject-0001",
+        UnixSeconds::new(2_010),
+    );
     ceremony
         .quarantine(
             &mut attempt,

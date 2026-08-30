@@ -26,7 +26,7 @@
 //! So the record is gated too. [`PersonRecord`]'s authority-bearing fields are `pub(crate)`,
 //! it has no public constructor, and it does not derive `Deserialize` — store rehydration goes
 //! through the crate-private [`StoredPersonRecord`], which only
-//! [`crate::register::IdentityRegister::restore`] can reach and which is revalidated there.
+//! [`crate::register::IdentityRegister::restore_sealed`] can reach and which is revalidated there.
 //! [`PersonRecord::influence_eligibility`] is itself `pub(crate)`. The single public mint is
 //! [`crate::register::IdentityRegister::influence_eligibility`], which looks the subject up in
 //! the register's own map and refuses for every uncertain, non-canonical, uncontrolled, or
@@ -202,7 +202,8 @@ impl ParticipationEpochRecord {
 /// sole input to the portable-influence mint: a publicly constructible record is a forgeable
 /// eligibility token wearing a different hat. It does not derive `Deserialize` for the same
 /// reason; store rehydration goes through the crate-private [`StoredPersonRecord`], reachable
-/// only from [`crate::register::IdentityRegister::restore`], which revalidates it. `Serialize`
+/// only from [`crate::register::IdentityRegister::restore_sealed`] (via its crate-private
+/// unsealed path), which revalidates it. `Serialize`
 /// is retained so a store adapter can journal what this crate wrote — a one-way projection,
 /// never a construction path back in.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -230,7 +231,8 @@ pub(crate) struct StoredParticipationEpochRecord {
 
 /// Crate-private deserialization mirror of [`PersonRecord`], used only when a store adapter
 /// rehydrates an [`crate::register::IdentityRegister`] this crate previously wrote. It is
-/// `pub(crate)`, so it is not a caller-facing construction path, and the register's `restore`
+/// `pub(crate)`, so it is not a caller-facing construction path, and the register's sealed
+/// restore path
 /// revalidates every rehydrated person against the memberships and counters that reference it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -542,7 +544,7 @@ mod tests {
         );
         let encoded = serde_json::to_string(&record).unwrap();
         // A person record is journalled one way. It is NOT publicly parseable: rehydration goes
-        // through the crate-private mirror, which only `IdentityRegister::restore` can reach.
+        // through the crate-private mirror, which only sealed restore can reach.
         let decoded = serde_json::from_str::<StoredPersonRecord>(&encoded)
             .unwrap()
             .into_record();

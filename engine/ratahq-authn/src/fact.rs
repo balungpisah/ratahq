@@ -185,7 +185,8 @@ impl AuthenticationFact {
     ///
     /// ```
     #[doc = include_str!("../doc/mint_fixture.rs")]
-    /// let admitted = route.accept(&assertion, UnixSeconds::new(1_010)).unwrap();
+    /// let signature = adapter.sign_assertion(&assertion);
+    /// let admitted = route.accept(&assertion, &signature, UnixSeconds::new(1_010)).unwrap();
     /// let fact = AuthenticationFact::from_verified_assertion(
     ///     admitted, &binding, &authority, &profile,
     /// )
@@ -198,7 +199,8 @@ impl AuthenticationFact {
     ///
     /// ```compile_fail
     #[doc = include_str!("../doc/mint_fixture.rs")]
-    /// let admitted = route.accept(&assertion, UnixSeconds::new(1_010)).unwrap();
+    /// let signature = adapter.sign_assertion(&assertion);
+    /// let admitted = route.accept(&assertion, &signature, UnixSeconds::new(1_010)).unwrap();
     /// let first = AuthenticationFact::from_verified_assertion(
     ///     admitted, &binding, &authority, &profile,
     /// )
@@ -494,7 +496,7 @@ impl AuthenticationFact {
 /// does not exist yet. A durable, bounded, replicated consumption record — and the question
 /// of how long a spent ceremony must be remembered — belongs to that wave. Nothing here
 /// evidences it.
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FactConsumptionLedger {
     /// Key → the instant the fact was spent.
     consumed: BTreeMap<String, UnixSeconds>,
@@ -533,6 +535,14 @@ impl FactConsumptionLedger {
         for key in fact.consumption_keys() {
             self.consumed.insert(key, at);
         }
+    }
+
+    pub(crate) fn consumed_map(&self) -> &BTreeMap<String, UnixSeconds> {
+        &self.consumed
+    }
+
+    pub(crate) fn from_consumed_map(consumed: BTreeMap<String, UnixSeconds>) -> Self {
+        Self { consumed }
     }
 }
 
@@ -574,7 +584,8 @@ pub(crate) mod fixture {
         let route = route();
         let mut assertion = assertion();
         assertion.ceremony = CeremonyId::new(ceremony).unwrap();
-        let verified = route.accept(&assertion, UnixSeconds::new(1_010)).unwrap();
+        let verified =
+            crate::provider::fixture::accept_assertion(&route, &assertion, UnixSeconds::new(1_010));
         AuthenticationFact::from_verified_assertion(
             verified,
             &binding(),
@@ -663,7 +674,7 @@ mod tests {
         let binding = binding();
         // One admitted assertion mints at most one fact, so each refusal below is exercised
         // against its own admission rather than against a shared borrow.
-        let admitted = || route.accept(&assertion(), NOW).unwrap();
+        let admitted = || crate::provider::fixture::accept_assertion(&route, &assertion(), NOW);
 
         // Declared factor class must be the class the ceremony exercised.
         assert!(matches!(
@@ -725,7 +736,7 @@ mod tests {
         // this test is the positive half of.
         let route = route();
         let authority = authority();
-        let verified = route.accept(&assertion(), NOW).unwrap();
+        let verified = crate::provider::fixture::accept_assertion(&route, &assertion(), NOW);
         let first = AuthenticationFact::from_verified_assertion(
             verified,
             &binding(),
@@ -739,7 +750,7 @@ mod tests {
         // Re-admitting the same assertion is possible — it is the same single-use ceremony —
         // and the second fact is refused at issue by the ceremony key of the authority's
         // ledger, not by chance.
-        let readmitted = route.accept(&assertion(), NOW).unwrap();
+        let readmitted = crate::provider::fixture::accept_assertion(&route, &assertion(), NOW);
         let second = AuthenticationFact::from_verified_assertion(
             readmitted,
             &binding(),
@@ -764,7 +775,13 @@ mod tests {
         let permissive = crate::provider::ProviderRoute::new(wire).unwrap();
         let mut presence_only = assertion();
         presence_only.user_verification = false;
-        let verified = permissive.accept(&presence_only, NOW).unwrap();
+        let verified = permissive
+            .accept(
+                &presence_only,
+                &crate::provider::fixture::sign_assertion(&presence_only),
+                NOW,
+            )
+            .unwrap();
 
         assert!(matches!(
             AuthenticationFact::from_verified_assertion(
@@ -792,7 +809,13 @@ mod tests {
         let route = crate::provider::ProviderRoute::new(wire).unwrap();
         let mut federated = assertion();
         federated.factor_class = FactorClass::ExternalProvider;
-        let verified = route.accept(&federated, NOW).unwrap();
+        let verified = route
+            .accept(
+                &federated,
+                &crate::provider::fixture::sign_assertion(&federated),
+                NOW,
+            )
+            .unwrap();
 
         assert!(matches!(
             AuthenticationFact::from_verified_assertion(

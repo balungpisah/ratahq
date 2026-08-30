@@ -32,21 +32,29 @@
 //! **1. A caller that constructs the evidence is asserting the ceremony happened.** A
 //! [`ProviderAssertion`] is a plain struct with public fields: any code in this process can
 //! write `verification_outcome: VerifiedByExternalVerifier` and invent a
-//! `verifier_evidence_digest`. A [`RecoveryFactor`](recovery::RecoveryFactor) is an enum
-//! variant: any code can name `AdditionalPasskey`, the one factor that establishes user
-//! verification. **This crate verifies no provider signature, no token, no PKCE verifier, no
-//! `state`/`nonce` challenge, and no attestation, and it verifies no recovery factor.** It
+//! `verifier_evidence_digest`. Sibling code **without** the route's configured adapter
+//! verifying key cannot mint a [`VerifiedProviderAssertion`]: [`ProviderRoute::accept`]
+//! requires a domain-separated ed25519 signature. A [`RecoveryFactor`](recovery::RecoveryFactor)
+//! is an enum variant: naming [`recovery::RecoveryFactor::AdditionalPasskey`] without a
+//! consumed [`VerifiedProviderAssertion`] is not expressible through
+//! [`recovery::RecoveryCeremony::challenge_verified`]. **This crate verifies no provider
+//! protocol signature, no token, no PKCE verifier, no `state`/`nonce` challenge, and no
+//! attestation, and it verifies no recovery factor except the passkey path above.** It
 //! bounds and shapes what such an assertion may yield; it does not establish that it is true.
 //! Closing this requires a real provider verifier and real factor verifiers, owned outside
 //! this crate. They do not exist yet.
 //!
-//! **2. Single use is per authority, and an authority is process-local.** The consumption
-//! ledger, revocation state, session store, route registry and journal are private fields of
-//! one [`SessionAuthority`], which is not `Clone`. Within one authority a fact mints at most
-//! one session. Across two processes — or one process before and after a restart — there are
-//! two ledgers, so **one fact can mint one session per process**, and each of those sessions
-//! verifies against the authority that minted it. Closing this requires an owning service with
-//! shared authoritative state (the selected stack's PostgreSQL record). It does not exist yet.
+//! **2. Single use is per authority, and an authority is process-local unless the owning
+//! service seals and restores it.** The consumption ledger, revocation state, session store,
+//! route registry and journal are private fields of one [`SessionAuthority`], which is not
+//! `Clone`. Within one authority a fact mints at most one session. Across two processes — or
+//! two empty [`SessionAuthority::new`] calls — there are two ledgers, so **one fact can mint
+//! one session per process**, and each of those sessions verifies against the authority that
+//! minted it. [`SessionAuthority::restore_sealed`] closes the restart-forgets-spend gap when
+//! the owning service persists a sealed snapshot and keeps the snapshot signing key in
+//! custody outside the store; it does not coordinate separate processes or separate empty
+//! authorities. Closing cross-process single use requires an owning service with shared
+//! authoritative state (the selected stack's PostgreSQL record). It does not exist yet.
 //!
 //! Neither limitation is a formality, and neither is closed by anything below.
 //!
@@ -111,6 +119,7 @@
 //!   from configuration.
 
 pub mod assurance;
+pub mod authority_snapshot;
 pub mod domain;
 pub mod error;
 pub mod fact;
@@ -120,6 +129,10 @@ pub mod recovery;
 pub mod session;
 
 pub use assurance::{AssuranceCatalog, AssuranceCatalogWire, AssuranceProfile, StepUpBoundary};
+pub use authority_snapshot::{
+    AuthoritySnapshotSigner, AuthoritySnapshotVerifyingKey,
+    SESSION_AUTHORITY_SNAPSHOT_SIGNING_DOMAIN, SealedAuthoritySnapshot,
+};
 pub use domain::{
     ApplicationId, AssuranceProfileId, CeremonyId, CredentialHandle, FactorClass, ProviderIssuerId,
     ProviderNamespaceId, RecoveryAttemptId, SUBJECT_BINDING_DOMAIN, SessionEpoch, SigningKeyId,
@@ -134,12 +147,13 @@ pub use journal::{
     AUTHN_JOURNAL_DIGEST_DOMAIN, AUTHN_JOURNAL_GENESIS, AuthnEvent, AuthnEventKind, AuthnJournal,
 };
 pub use provider::{
-    AssertionRejection, PROVIDER_ASSERTION_SCHEMA_VERSION, ProviderAssertion, ProviderRoute,
-    ProviderRouteRegistry, ProviderRouteWire, ProviderVerificationOutcome,
-    VerifiedProviderAssertion,
+    AdapterSigner, AssertionRejection, PROVIDER_ASSERTION_SCHEMA_VERSION,
+    PROVIDER_ASSERTION_SIGNING_DOMAIN, ProviderAssertion, ProviderRoute, ProviderRouteRegistry,
+    ProviderRouteWire, ProviderVerificationOutcome, VerifiedProviderAssertion,
 };
 pub use recovery::{
-    RecoveryAttempt, RecoveryCeremony, RecoveryFactor, RecoveryPolicy, RecoveryState,
+    ChallengedRecoveryFactors, RecoveryAttempt, RecoveryCeremony, RecoveryFactor, RecoveryPolicy,
+    RecoveryState,
 };
 pub use session::{
     IssuedSession, RevocationCause, RevocationState, SESSION_CLAIM_SCHEMA_VERSION,

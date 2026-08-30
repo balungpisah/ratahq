@@ -81,7 +81,7 @@ for name in \
   recovery_cannot_upgrade_assurance_and_says_so_rather_than_clamping \
   verifier_comparison_is_constant_time_and_still_exactly_equality \
   session_identifiers_and_verifiers_keep_secrets_out_of_every_serialized_form \
-  an_assertion_that_is_not_externally_verified_is_refused_by_name \
+  the_outcome_enum_alone_does_not_admit_without_a_signature \
   subject_binding_handles_do_not_correlate_across_applications
 do
   if ! grep -rqE "fn ${name}\(" --include='*.rs' "$crate_src"; then

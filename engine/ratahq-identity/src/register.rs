@@ -1,9 +1,9 @@
 //! The Identity owner's aggregate: ceremonies, lifecycle, resolution, merge, and repair.
 //!
 //! [`IdentityRegister`] is the singular writer for person records, application memberships,
-//! and bindings. Every command checks the role the caller ASSERTED (a model of separation of
-//! duties, not an access control — see the crate-level "THE IN-PROCESS TRUST BOUNDARY"
-//! section), revalidates the registry-resolved tenant
+//! and bindings. Every command checks a bootstrap-minted [`crate::capability::RoleCapability`]
+//! (see the crate-level "THE IN-PROCESS TRUST BOUNDARY" section), revalidates the
+//! registry-resolved tenant
 //! and the exact current participation epoch, applies an explicit state-machine edge, and
 //! appends one [`crate::event::IdentityEvent`]. Nothing here patches state directly: there is
 //! no setter, no restore path, and no administrative override.
@@ -34,6 +34,7 @@ use ratahq_engine::{OperatorPrincipal, SubjectId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    capability::{ConstitutionalBootstrap, RoleCapability, require_capability},
     domain::{
         ApplicationAccountRef, ApplicationId, AuthenticatedPrincipal, BindingId, BindingKey,
         HandleDerivationKey, MembershipHandle, MembershipId, NamespaceVersion,
@@ -41,7 +42,7 @@ use crate::{
         ProviderKind, ProviderSubject, ResolutionCaseId, StoredProviderAdapter, TenantId,
     },
     error::{IdentityError, REASON_INFLUENCE_SUBJECT_UNKNOWN},
-    event::{DependencyFence, IdentityActor, IdentityActorRole, IdentityEvent, IdentityEventKind},
+    event::{DependencyFence, IdentityActorRole, IdentityEvent, IdentityEventKind},
     membership::{
         ApplicationMembershipView, BindingCause, BindingRecord, BindingState, BindingTransition,
         CreationRoute, MembershipRecord, MembershipState, MembershipTransition,
@@ -52,6 +53,7 @@ use crate::{
         PersonRecord, PortableInfluenceEligibility, ResolutionState, StoredPersonRecord,
         UncertaintyState,
     },
+    snapshot::{SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey},
 };
 
 /// Every monotonic counter in this aggregate is bounded by `u64::MAX`. A counter parked at or
@@ -112,7 +114,6 @@ pub enum CeremonyBranch {
 /// rather than parsed from caller-supplied bytes. It keeps `Serialize` for journalling.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CreateOrBindRequest {
-    pub actor: IdentityActor,
     pub authenticated: AuthenticatedPrincipal,
     pub application: ApplicationId,
     pub route: CreationRoute,
@@ -264,7 +265,7 @@ pub struct SplitAuthorization {
 /// It deliberately does not derive `Deserialize`. A derived deserializer would trust arbitrary
 /// bytes to reconstruct the live aggregate, letting a crafted snapshot install duplicate or
 /// dangling reservations, a `next_membership_ordinal` of `u64::MAX`, or a live binding carrying
-/// a forged external key. Rehydration goes through [`IdentityRegister::restore`], which rebuilds
+/// a forged external key. Rehydration goes through [`IdentityRegister::restore_sealed`], which rebuilds
 /// the aggregate from the crate-private snapshot and rechecks the STRUCTURAL invariants listed
 /// on that method before returning it. That is not a proof of historical truth — see `restore`.
 /// It keeps `Serialize` so a store adapter can still journal the register.
@@ -294,7 +295,7 @@ pub struct IdentityRegister {
 }
 
 /// The serialized form of an [`IdentityRegister`]. Deserializing goes through
-/// [`IdentityRegister::restore`], which maps the snapshot into the live aggregate and rechecks
+/// [`IdentityRegister::restore_sealed`], which maps the signed snapshot into the live aggregate and rechecks
 /// its structural invariants, so a structurally invalid register cannot be parsed into
 /// existence. Its `persons` carry [`StoredPersonRecord`] and its `bindings`
 /// [`StoredBindingRecord`], the only rehydration paths for the gated [`PersonRecord`] and
@@ -321,8 +322,11 @@ struct RegisterSnapshot {
 }
 
 impl IdentityRegister {
-    pub fn new(operator: OperatorPrincipal, handle_key: HandleDerivationKey) -> Self {
-        Self {
+    pub fn new(
+        operator: OperatorPrincipal,
+        handle_key: HandleDerivationKey,
+    ) -> (Self, ConstitutionalBootstrap) {
+        let register = Self {
             operator,
             handle_key,
             applications: BTreeMap::new(),
@@ -339,26 +343,42 @@ impl IdentityRegister {
             next_binding_ordinal: 1,
             next_sequence: 1,
             events: Vec::new(),
-        }
+        };
+        (register, ConstitutionalBootstrap::new())
     }
 
-    /// Rehydrate a register a store adapter previously journalled with `serde_json`.
+    /// Seal the register for persistence under a custody-held signing key.
+    pub fn seal(&self, signer: &SnapshotSigner) -> Result<SealedRegisterSnapshot, IdentityError> {
+        let snapshot =
+            serde_json::to_vec(self).map_err(|error| IdentityError::RecordSerialization {
+                reason: error.to_string(),
+            })?;
+        Ok(SealedRegisterSnapshot {
+            snapshot: snapshot.clone(),
+            signature_hex: signer.sign_snapshot(&snapshot),
+        })
+    }
+
+    /// Rehydrate a register from a signed snapshot.
     ///
-    /// Deserialization is not trusted: the snapshot is mapped into the live aggregate and then
-    /// [`Self::validate_invariants`] rechecks every STRUCTURAL invariant the command methods
-    /// maintain — see that method for the exhaustive list. A snapshot with a dangling or
-    /// mismatched reservation, a counter behind the state it must sit ahead of, ANY counter or
-    /// per-record epoch at its ceiling, a handle the register's own deriver would not produce,
-    /// a handle shared by two memberships, an issued-handle set that is not exactly the set of
-    /// membership handles, or a misfiled provider adapter is refused rather than installed.
-    /// This is the only path back into an [`IdentityRegister`] from bytes.
-    ///
-    /// It is NOT a proof that the restored aggregate is the one that was written. It does not
-    /// replay the event log against the state, does not check that a record's epochs match the
-    /// events claiming to have advanced them, and does not validate lineage, merge/split
-    /// records, or creation routes. A snapshot that is structurally coherent but historically
-    /// false is accepted.
-    pub fn restore(serialized: &[u8]) -> Result<Self, IdentityError> {
+    /// Verifies the domain-separated ed25519 signature, then runs the same structural
+    /// revalidation as [`Self::restore`]. Public callers must use this path; unsealed bytes are
+    /// accepted only through the crate-private restore helper used in tests.
+    pub fn restore_sealed(
+        sealed: &SealedRegisterSnapshot,
+        verifying_key: &SnapshotVerifyingKey,
+    ) -> Result<Self, IdentityError> {
+        if sealed.signature_hex.is_empty() {
+            return Err(IdentityError::SnapshotSignatureInvalid {
+                detail: "signature is missing".to_owned(),
+            });
+        }
+        verifying_key.verify_snapshot(&sealed.snapshot, &sealed.signature_hex)?;
+        Self::restore(&sealed.snapshot)
+    }
+
+    /// Rehydrate a register from unsealed bytes. Crate-private: tests and [`Self::restore_sealed`].
+    pub(crate) fn restore(serialized: &[u8]) -> Result<Self, IdentityError> {
         let snapshot: RegisterSnapshot = serde_json::from_slice(serialized).map_err(|error| {
             IdentityError::RecordSerialization {
                 reason: error.to_string(),
@@ -771,12 +791,12 @@ impl IdentityRegister {
     /// never a mutation. Re-registering with the same tenant is idempotent.
     pub fn register_application(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         application: ApplicationId,
         tenant: TenantId,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::TenantAdministrator],
             "register-application",
         )?;
@@ -796,7 +816,7 @@ impl IdentityRegister {
         self.applications
             .insert(application.clone(), tenant.clone());
         self.append(
-            actor,
+            cap,
             IdentityEventKind::ApplicationRegistered,
             EventRefs {
                 application: Some(application),
@@ -832,11 +852,11 @@ impl IdentityRegister {
     /// overwrite that would retarget every key minted under the old declaration.
     pub fn register_provider_adapter(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         config: ProviderAdapterConfig,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[
                 IdentityActorRole::TenantAdministrator,
                 IdentityActorRole::ConstitutionalPolicyAuthority,
@@ -860,13 +880,13 @@ impl IdentityRegister {
     /// old reservation is never silently reused by a new controller.
     pub fn advance_provider_namespace_version(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         provider_kind: &ProviderKind,
         canonical_issuer: &ProviderIssuer,
         namespace_version: NamespaceVersion,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[
                 IdentityActorRole::TenantAdministrator,
                 IdentityActorRole::ConstitutionalPolicyAuthority,
@@ -929,14 +949,14 @@ impl IdentityRegister {
     /// verifying authenticator that does not exist yet.
     pub fn authenticate_provider_assertion(
         &self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         provider_kind: &ProviderKind,
         canonical_issuer: &ProviderIssuer,
         application: &ApplicationId,
         provider_subject: ProviderSubject,
     ) -> Result<AuthenticatedPrincipal, IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::SubjectController],
             "authenticate-provider-assertion",
         )?;
@@ -962,13 +982,13 @@ impl IdentityRegister {
     /// class of check a caller asserts it performed.
     pub fn authenticate_account_login(
         &self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         account: ApplicationAccountRef,
         application: &ApplicationId,
         proof_class: ProofClass,
     ) -> Result<AuthenticatedPrincipal, IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::SubjectController],
             "authenticate-account-login",
         )?;
@@ -1078,10 +1098,11 @@ impl IdentityRegister {
     /// one branch is recorded.
     pub fn create_or_bind(
         &mut self,
+        cap: &RoleCapability,
         request: CreateOrBindRequest,
     ) -> Result<CeremonyRecord, IdentityError> {
-        require_role(
-            &request.actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::SubjectController],
             "create-or-bind",
         )?;
@@ -1093,7 +1114,7 @@ impl IdentityRegister {
         match request.branch.clone() {
             CeremonyBranch::RejectOrDefer { reason_class } => {
                 self.append(
-                    &request.actor,
+                    cap,
                     IdentityEventKind::CeremonyBranchRecorded {
                         branch: BRANCH_REJECT_OR_DEFER.to_owned(),
                     },
@@ -1117,12 +1138,13 @@ impl IdentityRegister {
                 })
             }
             CeremonyBranch::BindExistingPerson { subject } => {
-                self.bind_existing_person(&request, &tenant, subject)
+                self.bind_existing_person(cap, &request, &tenant, subject)
             }
             CeremonyBranch::CreateProvisionalPerson {
                 subject,
                 participation_epoch,
             } => self.create_person_branch(
+                cap,
                 &request,
                 &tenant,
                 subject,
@@ -1136,6 +1158,7 @@ impl IdentityRegister {
                 case,
                 decision,
             } => self.create_person_branch(
+                cap,
                 &request,
                 &tenant,
                 subject,
@@ -1148,6 +1171,7 @@ impl IdentityRegister {
 
     fn bind_existing_person(
         &mut self,
+        cap: &RoleCapability,
         request: &CreateOrBindRequest,
         tenant: &TenantId,
         subject: SubjectId,
@@ -1209,7 +1233,7 @@ impl IdentityRegister {
                 None
             } else {
                 Some(self.attach_binding(
-                    &request.actor,
+                    cap,
                     &existing,
                     request.authenticated.key().clone(),
                     request.authenticated.proof_class(),
@@ -1219,7 +1243,7 @@ impl IdentityRegister {
             };
             let outcome = self.outcome_for(&existing);
             self.append(
-                &request.actor,
+                cap,
                 IdentityEventKind::CeremonyBranchRecorded {
                     branch: BRANCH_BIND_EXISTING_PERSON.to_owned(),
                 },
@@ -1251,14 +1275,10 @@ impl IdentityRegister {
         } else {
             BindingState::Active
         };
-        let membership = self.join_application(
-            &request.actor,
-            &subject,
-            &request.application,
-            request.route,
-        )?;
+        let membership =
+            self.join_application(cap, &subject, &request.application, request.route)?;
         let binding = self.attach_binding(
-            &request.actor,
+            cap,
             &membership,
             request.authenticated.key().clone(),
             request.authenticated.proof_class(),
@@ -1267,7 +1287,7 @@ impl IdentityRegister {
         )?;
         let outcome = self.outcome_for(&membership);
         self.append(
-            &request.actor,
+            cap,
             IdentityEventKind::CeremonyBranchRecorded {
                 branch: BRANCH_BIND_EXISTING_PERSON.to_owned(),
             },
@@ -1294,8 +1314,10 @@ impl IdentityRegister {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_person_branch(
         &mut self,
+        cap: &RoleCapability,
         request: &CreateOrBindRequest,
         tenant: &TenantId,
         subject: SubjectId,
@@ -1347,7 +1369,7 @@ impl IdentityRegister {
         self.require_sequence_headroom(if risk.is_some() { 5 } else { 4 })?;
         self.persons.insert(subject.clone(), person);
         self.append(
-            &request.actor,
+            cap,
             IdentityEventKind::PersonCreated,
             EventRefs {
                 subject: Some(subject.clone()),
@@ -1360,7 +1382,7 @@ impl IdentityRegister {
         )?;
         if let Some((case, decision)) = &risk {
             self.append(
-                &request.actor,
+                cap,
                 IdentityEventKind::ResolutionCaseOpened {
                     case: case.clone(),
                     state: match decision {
@@ -1379,7 +1401,7 @@ impl IdentityRegister {
             )?;
         }
         let membership = self.open_membership(
-            &request.actor,
+            cap,
             &subject,
             &request.application,
             tenant,
@@ -1388,7 +1410,7 @@ impl IdentityRegister {
             request.route,
         )?;
         let binding = self.attach_binding(
-            &request.actor,
+            cap,
             &membership,
             request.authenticated.key().clone(),
             request.authenticated.proof_class(),
@@ -1401,7 +1423,7 @@ impl IdentityRegister {
         )?;
         let outcome = self.outcome_for(&membership);
         self.append(
-            &request.actor,
+            cap,
             IdentityEventKind::CeremonyBranchRecorded {
                 branch: branch.to_owned(),
             },
@@ -1438,13 +1460,13 @@ impl IdentityRegister {
     /// authority.
     pub fn join_application(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         application: &ApplicationId,
         route: CreationRoute,
     ) -> Result<MembershipId, IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::SubjectController],
             "join-application",
         )?;
@@ -1484,7 +1506,7 @@ impl IdentityRegister {
             MembershipState::Provisional
         };
         self.open_membership(
-            actor,
+            cap,
             subject,
             application,
             &tenant,
@@ -1502,11 +1524,11 @@ impl IdentityRegister {
     /// complete. No membership becomes active before this.
     pub fn activate_participation_epoch(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::ConstitutionalPolicyAuthority],
             "activate-participation-epoch",
         )?;
@@ -1523,7 +1545,7 @@ impl IdentityRegister {
         person.participation.status = ParticipationEpochStatus::Active;
         person.person_epoch = person_epoch;
         self.append(
-            actor,
+            cap,
             IdentityEventKind::ParticipationEpochStatusChanged {
                 before: before.as_token().to_owned(),
                 after: "active".to_owned(),
@@ -1543,11 +1565,11 @@ impl IdentityRegister {
     /// duplicate review. It is never automatic and never a side effect of activity.
     pub fn canonicalize_person(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::IdentityAdjudicator],
             "canonicalize-person",
         )?;
@@ -1574,7 +1596,7 @@ impl IdentityRegister {
         person.disposition = PersonDisposition::Canonical;
         person.person_epoch = person_epoch;
         self.append(
-            actor,
+            cap,
             IdentityEventKind::PersonDispositionChanged {
                 before: "provisional".to_owned(),
                 after: "canonical".to_owned(),
@@ -1595,13 +1617,13 @@ impl IdentityRegister {
     /// [`Self::transition_membership`].
     pub fn open_resolution_case(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         case: ResolutionCaseId,
         decision: DuplicateRiskDecision,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::IdentityAdjudicator],
             "open-resolution-case",
         )?;
@@ -1623,7 +1645,7 @@ impl IdentityRegister {
         person.person_epoch = person_epoch;
         let state = person.resolution.as_token();
         self.append(
-            actor,
+            cap,
             IdentityEventKind::ResolutionCaseOpened {
                 case,
                 state: state.to_owned(),
@@ -1643,12 +1665,12 @@ impl IdentityRegister {
     /// becomes available again only if every other predicate also passes.
     pub fn close_resolution_case(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         case: &ResolutionCaseId,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::IdentityAdjudicator],
             "close-resolution-case",
         )?;
@@ -1665,7 +1687,7 @@ impl IdentityRegister {
         person.resolution = ResolutionState::Settled;
         person.person_epoch = person_epoch;
         self.append(
-            actor,
+            cap,
             IdentityEventKind::ResolutionCaseClosed {
                 case: case.clone(),
                 state: state.to_owned(),
@@ -1686,12 +1708,12 @@ impl IdentityRegister {
     /// the exhaustive dependency fence.
     pub fn record_compromise(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         reason_class: &str,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[
                 IdentityActorRole::IdentityAdjudicator,
                 IdentityActorRole::ConstitutionalPolicyAuthority,
@@ -1707,7 +1729,7 @@ impl IdentityRegister {
         person.control = ControlState::Compromised;
         person.person_epoch = person_epoch;
         self.append(
-            actor,
+            cap,
             IdentityEventKind::PersonControlChanged {
                 before: before.as_token().to_owned(),
                 after: "compromised".to_owned(),
@@ -1720,17 +1742,17 @@ impl IdentityRegister {
             reason_class,
             DependencyFence::EXHAUSTIVE,
         )?;
-        self.fence_subject(actor, subject, reason_class, true)
+        self.fence_subject(cap, subject, reason_class, true)
     }
 
     /// Begin a recovery ceremony. Control is held, not restored; nothing reactivates here.
     pub fn begin_recovery(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::SubjectController],
             "begin-recovery",
         )?;
@@ -1741,7 +1763,7 @@ impl IdentityRegister {
         person.control = ControlState::RecoveryHeld;
         person.person_epoch = person_epoch;
         self.append(
-            actor,
+            cap,
             IdentityEventKind::PersonControlChanged {
                 before: before.as_token().to_owned(),
                 after: "recovery-held".to_owned(),
@@ -1772,22 +1794,22 @@ impl IdentityRegister {
     /// relations contradicted.
     pub fn complete_recovery(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
     ) -> Result<(), IdentityError> {
         let mut working = self.clone();
-        working.apply_complete_recovery(actor, subject)?;
+        working.apply_complete_recovery(cap, subject)?;
         *self = working;
         Ok(())
     }
 
     fn apply_complete_recovery(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             &[IdentityActorRole::IdentityAdjudicator],
             "complete-recovery",
         )?;
@@ -1824,7 +1846,7 @@ impl IdentityRegister {
         person.control = ControlState::Controlled;
         person.person_epoch = person_epoch;
         self.append(
-            actor,
+            cap,
             IdentityEventKind::PersonControlChanged {
                 before: "recovery-held".to_owned(),
                 after: "controlled".to_owned(),
@@ -1852,7 +1874,7 @@ impl IdentityRegister {
             let application = membership.application.clone();
             let tenant = membership.tenant.clone();
             self.append(
-                actor,
+                cap,
                 IdentityEventKind::MembershipBindingEpochFenced {
                     state: state.as_token().to_owned(),
                 },
@@ -1885,13 +1907,13 @@ impl IdentityRegister {
     /// participation epoch is active.
     pub fn transition_membership(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         membership_id: &MembershipId,
         transition: MembershipTransition,
         reason_class: &str,
     ) -> Result<MembershipState, IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             required_membership_roles(transition),
             transition.as_token(),
         )?;
@@ -1948,7 +1970,7 @@ impl IdentityRegister {
                 .remove(&pair_key(&membership.subject, &membership.application));
         }
         self.append(
-            actor,
+            cap,
             IdentityEventKind::MembershipTransitioned {
                 transition,
                 before: membership.state.as_token().to_owned(),
@@ -2012,7 +2034,7 @@ impl IdentityRegister {
     /// untouched.
     pub fn leave_application(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         application: &ApplicationId,
     ) -> Result<MembershipId, IdentityError> {
@@ -2026,14 +2048,14 @@ impl IdentityRegister {
         // One departure transition plus one revoke per binding the departure will fence.
         self.require_sequence_headroom(1 + self.live_bindings_of(&membership_id).len() as u64)?;
         self.transition_membership(
-            actor,
+            cap,
             &membership_id,
             MembershipTransition::Leave,
             "authorized-departure",
         )?;
         for binding_id in self.live_bindings_of(&membership_id) {
             self.transition_binding(
-                actor,
+                cap,
                 &binding_id,
                 BindingTransition::Revoke,
                 "departure-fence",
@@ -2046,11 +2068,11 @@ impl IdentityRegister {
     /// never become current again.
     pub fn close_departure(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         membership_id: &MembershipId,
     ) -> Result<(), IdentityError> {
         self.transition_membership(
-            actor,
+            cap,
             membership_id,
             MembershipTransition::CloseTermination,
             "departure-closed",
@@ -2065,12 +2087,12 @@ impl IdentityRegister {
     /// Add a binding to an existing pair-reserving membership under fresh exact proof.
     pub fn link_binding(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         application: &ApplicationId,
         authenticated: &AuthenticatedPrincipal,
     ) -> Result<BindingId, IdentityError> {
-        require_role(actor, &[IdentityActorRole::SubjectController], "link")?;
+        require_capability(cap, &[IdentityActorRole::SubjectController], "link")?;
         authenticated.require_application(application)?;
         let person = self
             .persons
@@ -2093,7 +2115,7 @@ impl IdentityRegister {
                 membership: pair_key(subject, application),
             })?;
         self.attach_binding(
-            actor,
+            cap,
             &membership_id,
             authenticated.key().clone(),
             authenticated.proof_class(),
@@ -2107,11 +2129,11 @@ impl IdentityRegister {
     /// person remain unless separately transitioned.
     pub fn unlink_binding(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         binding_id: &BindingId,
     ) -> Result<(), IdentityError> {
-        require_role(actor, &[IdentityActorRole::SubjectController], "unlink")?;
-        self.transition_binding(actor, binding_id, BindingTransition::Revoke, "unlinked")
+        require_capability(cap, &[IdentityActorRole::SubjectController], "unlink")?;
+        self.transition_binding(cap, binding_id, BindingTransition::Revoke, "unlinked")
     }
 
     /// Apply one named binding transition. Terminal binding state is never undone.
@@ -2129,13 +2151,13 @@ impl IdentityRegister {
     /// with `BindingKeyReserved`.
     pub fn transition_binding(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         binding_id: &BindingId,
         transition: BindingTransition,
         reason_class: &str,
     ) -> Result<(), IdentityError> {
-        require_role(
-            actor,
+        require_capability(
+            cap,
             required_binding_roles(transition),
             transition.as_token(),
         )?;
@@ -2203,7 +2225,7 @@ impl IdentityRegister {
             binding_mut.binding_epoch = binding_epoch;
         }
         self.append(
-            actor,
+            cap,
             IdentityEventKind::BindingTransitioned {
                 transition,
                 before: binding.state.as_token().to_owned(),
@@ -2236,7 +2258,7 @@ impl IdentityRegister {
     /// before/after manifest is retained as a [`MergeRecord`] so the merge is repairable.
     pub fn merge_persons(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         authorization: MergeAuthorization,
     ) -> Result<MergeRecord, IdentityError> {
         // All-or-nothing. The merge threads many individually authorized transitions together;
@@ -2245,17 +2267,17 @@ impl IdentityRegister {
         // that a refusal partway through mutates nothing, rather than leaving a membership
         // superseded and its pair reservation dropped with no MergeRecord to repair from.
         let mut working = self.clone();
-        let record = working.apply_merge(actor, authorization)?;
+        let record = working.apply_merge(cap, authorization)?;
         *self = working;
         Ok(record)
     }
 
     fn apply_merge(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         authorization: MergeAuthorization,
     ) -> Result<MergeRecord, IdentityError> {
-        require_role(actor, &[IdentityActorRole::IdentityAdjudicator], "merge")?;
+        require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "merge")?;
         let MergeAuthorization {
             case,
             continuing,
@@ -2334,7 +2356,7 @@ impl IdentityRegister {
             }
             let source_bindings = self.live_bindings_of(&source.membership_id);
             self.transition_membership(
-                actor,
+                cap,
                 &source.membership_id,
                 MembershipTransition::Supersede,
                 "merged-into-continuing-person",
@@ -2344,7 +2366,7 @@ impl IdentityRegister {
                     // The continuing relation stays current with advanced epochs. Nothing is
                     // copied into it.
                     let advanced =
-                        self.advance_epochs(actor, &existing_id, "merge-advanced-epochs")?;
+                        self.advance_epochs(cap, &existing_id, "merge-advanced-epochs")?;
                     memberships.push(MergedMembership {
                         origin_subject: continuing.clone(),
                         origin_membership: existing_id.clone(),
@@ -2361,7 +2383,7 @@ impl IdentityRegister {
                 }
                 None => {
                     let successor = self.open_membership(
-                        actor,
+                        cap,
                         &continuing,
                         &source.application,
                         &source.tenant,
@@ -2398,13 +2420,13 @@ impl IdentityRegister {
                 })?;
                 if rebind.contains(&binding_id) {
                     self.transition_binding(
-                        actor,
+                        cap,
                         &binding_id,
                         BindingTransition::Transfer,
                         "merge-rebind-source",
                     )?;
                     let new_binding = self.attach_binding(
-                        actor,
+                        cap,
                         &target,
                         record.key.clone(),
                         record.proof_class,
@@ -2430,7 +2452,7 @@ impl IdentityRegister {
                     // already-quarantined source binding aborted the whole merge midway.
                     if record.state == BindingState::Active {
                         self.transition_binding(
-                            actor,
+                            cap,
                             &binding_id,
                             BindingTransition::Quarantine,
                             "merge-unresolved-binding",
@@ -2485,7 +2507,7 @@ impl IdentityRegister {
         };
         self.merges.insert(case.clone(), record.clone());
         self.append(
-            actor,
+            cap,
             IdentityEventKind::PersonsMerged { case },
             EventRefs {
                 subject: Some(continuing),
@@ -2508,23 +2530,23 @@ impl IdentityRegister {
     /// restored person comes back uncontrolled and provisional in every application.
     pub fn split_merge(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         authorization: SplitAuthorization,
     ) -> Result<(), IdentityError> {
         // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
         // on full success, so a refusal during the mutation phase mutates nothing.
         let mut working = self.clone();
-        working.apply_split(actor, authorization)?;
+        working.apply_split(cap, authorization)?;
         *self = working;
         Ok(())
     }
 
     fn apply_split(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         authorization: SplitAuthorization,
     ) -> Result<(), IdentityError> {
-        require_role(actor, &[IdentityActorRole::IdentityAdjudicator], "split")?;
+        require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "split")?;
         let SplitAuthorization {
             case,
             merge_case,
@@ -2601,16 +2623,16 @@ impl IdentityRegister {
             })?;
             match (assignment, merged.outcome.clone()) {
                 (SplitAssignment::RemainsWith { .. }, MergeMembershipOutcome::RemainedCurrent) => {
-                    self.advance_epochs(actor, &merged.origin_membership, "split-advanced-epochs")?;
+                    self.advance_epochs(cap, &merged.origin_membership, "split-advanced-epochs")?;
                 }
                 (SplitAssignment::AssignTo { subject }, outcome) => {
-                    self.restore_person_for_split(actor, subject, &case)?;
+                    self.restore_person_for_split(cap, subject, &case)?;
                     let predecessor = match outcome {
                         MergeMembershipOutcome::SupersededWithSuccessor {
                             successor_membership,
                         } => {
                             self.transition_membership(
-                                actor,
+                                cap,
                                 &successor_membership,
                                 MembershipTransition::Supersede,
                                 "erroneous-merge-repair",
@@ -2628,7 +2650,7 @@ impl IdentityRegister {
                         })?;
                     let tenant = self.owning_tenant(&merged.application)?;
                     let restored = self.open_membership(
-                        actor,
+                        cap,
                         subject,
                         &merged.application,
                         &tenant,
@@ -2651,7 +2673,7 @@ impl IdentityRegister {
                         next_membership_state(record.state, MembershipTransition::Suspend).is_some()
                     }) {
                         self.transition_membership(
-                            actor,
+                            cap,
                             &ambiguous,
                             MembershipTransition::Suspend,
                             "split-ambiguous-relation",
@@ -2664,7 +2686,7 @@ impl IdentityRegister {
                             .is_some_and(|record| record.state == BindingState::Active)
                         {
                             self.transition_binding(
-                                actor,
+                                cap,
                                 &binding_id,
                                 BindingTransition::Quarantine,
                                 "split-ambiguous-binding",
@@ -2696,7 +2718,7 @@ impl IdentityRegister {
                         .is_some_and(|record| !record.state.is_terminal())
                     {
                         self.transition_binding(
-                            actor,
+                            cap,
                             &new_binding,
                             BindingTransition::Revoke,
                             "split-revoked-rebound-binding",
@@ -2729,7 +2751,7 @@ impl IdentityRegister {
                             .is_some_and(|record| record.state.holds_reservation())
                     {
                         self.transition_binding(
-                            actor,
+                            cap,
                             &merged_binding.origin_binding,
                             BindingTransition::Revoke,
                             "split-released-quarantined-binding",
@@ -2744,7 +2766,7 @@ impl IdentityRegister {
         }
         self.splits.insert(case.clone());
         self.append(
-            actor,
+            cap,
             IdentityEventKind::ErroneousMergeSplit { case },
             EventRefs {
                 subject: Some(merge.continuing.clone()),
@@ -2758,7 +2780,7 @@ impl IdentityRegister {
 
     fn restore_person_for_split(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         case: &ResolutionCaseId,
     ) -> Result<(), IdentityError> {
@@ -2777,7 +2799,7 @@ impl IdentityRegister {
         person.restored_by_split = Some(case.clone());
         person.person_epoch = person_epoch;
         self.append(
-            actor,
+            cap,
             IdentityEventKind::PersonDispositionChanged {
                 before: before.to_owned(),
                 after: "canonical".to_owned(),
@@ -2822,7 +2844,7 @@ impl IdentityRegister {
     /// still invalidates everything derived from it.
     fn advance_epochs(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         membership_id: &MembershipId,
         reason_class: &str,
     ) -> Result<MembershipState, IdentityError> {
@@ -2849,7 +2871,7 @@ impl IdentityRegister {
         let application = record.application.clone();
         let tenant = record.tenant.clone();
         self.append(
-            actor,
+            cap,
             IdentityEventKind::MembershipEpochsAdvanced {
                 state: state.as_token().to_owned(),
             },
@@ -2908,7 +2930,7 @@ impl IdentityRegister {
     #[allow(clippy::too_many_arguments)]
     fn open_membership(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         application: &ApplicationId,
         tenant: &TenantId,
@@ -3005,7 +3027,7 @@ impl IdentityRegister {
         self.pair_reservations
             .insert(reservation, membership_id.clone());
         self.append(
-            actor,
+            cap,
             IdentityEventKind::MembershipCreated {
                 state: state.as_token().to_owned(),
             },
@@ -3026,7 +3048,7 @@ impl IdentityRegister {
 
     fn attach_binding(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         membership_id: &MembershipId,
         key: BindingKey,
         proof_class: ProofClass,
@@ -3082,7 +3104,7 @@ impl IdentityRegister {
         );
         self.key_reservations.insert(canonical, binding_id.clone());
         self.append(
-            actor,
+            cap,
             IdentityEventKind::BindingCreated {
                 state: state.as_token().to_owned(),
             },
@@ -3104,7 +3126,7 @@ impl IdentityRegister {
 
     fn fence_subject(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         subject: &SubjectId,
         reason_class: &str,
         quarantine_bindings: bool,
@@ -3121,7 +3143,7 @@ impl IdentityRegister {
             .collect();
         for membership_id in affected {
             self.transition_membership(
-                actor,
+                cap,
                 &membership_id,
                 MembershipTransition::Suspend,
                 reason_class,
@@ -3134,7 +3156,7 @@ impl IdentityRegister {
                         .is_some_and(|binding| binding.state == BindingState::Active)
                     {
                         self.transition_binding(
-                            actor,
+                            cap,
                             &binding_id,
                             BindingTransition::Quarantine,
                             reason_class,
@@ -3202,7 +3224,7 @@ impl IdentityRegister {
     /// of the whole command rather than a partial write.
     fn append(
         &mut self,
-        actor: &IdentityActor,
+        cap: &RoleCapability,
         kind: IdentityEventKind,
         refs: EventRefs,
         reason_class: &str,
@@ -3212,7 +3234,7 @@ impl IdentityRegister {
         self.next_sequence = checked_advance(sequence, "sequence")?;
         self.events.push(IdentityEvent {
             sequence,
-            actor: actor.clone(),
+            actor: cap.actor(),
             kind,
             subject: refs.subject,
             application: refs.application,
@@ -3308,31 +3330,6 @@ fn fence_for(transition: MembershipTransition) -> DependencyFence {
     }
 }
 
-/// Compare the role the caller ASSERTED against the roles a transition models as competent to
-/// apply it.
-///
-/// This is not an access control. [`IdentityActor`] is caller-constructed, so this function can
-/// only ever check that the caller declared a role the command models — never that the caller
-/// holds it. A refusal here means "the caller declared the wrong role", not "an unauthorized
-/// party was stopped". See the crate-level "THE IN-PROCESS TRUST BOUNDARY" section.
-fn require_role(
-    actor: &IdentityActor,
-    allowed: &'static [IdentityActorRole],
-    action: &'static str,
-) -> Result<(), IdentityError> {
-    if allowed.contains(&actor.role) {
-        return Ok(());
-    }
-    Err(IdentityError::AuthorityInsufficient {
-        action,
-        required: allowed
-            .first()
-            .map(IdentityActorRole::as_token)
-            .unwrap_or("none"),
-        presented: actor.role.as_token(),
-    })
-}
-
 /// A relation the merge superseded has no current holder, so it cannot "remain" with anyone.
 /// The adjudicator must assign it to its origin human or mark it ambiguous.
 fn remains_with_superseded(
@@ -3358,6 +3355,7 @@ mod tests {
     use crate::domain::{
         AccountNamespace, ActorRef, ApplicationUserId, NamespaceScopeKind, ProviderAdapterConfig,
     };
+    use crate::event::IdentityActor;
 
     const TENANT: &str = "tenant-one";
     const APP_A: &str = "app-one";
@@ -3379,30 +3377,108 @@ mod tests {
         ResolutionCaseId::new(value).unwrap()
     }
 
-    fn actor(role: IdentityActorRole) -> IdentityActor {
-        IdentityActor::new(role, ActorRef::new("actor-1").unwrap())
+    const TEST_ACTOR_REF: &str = "actor-1";
+
+    fn test_bootstrap() -> &'static ConstitutionalBootstrap {
+        static BOOT: std::sync::OnceLock<ConstitutionalBootstrap> = std::sync::OnceLock::new();
+        BOOT.get_or_init(ConstitutionalBootstrap::new)
     }
 
-    fn controller() -> IdentityActor {
-        actor(IdentityActorRole::SubjectController)
+    fn mint(role: IdentityActorRole) -> RoleCapability {
+        test_bootstrap().grant(role, ActorRef::new(TEST_ACTOR_REF).unwrap())
     }
 
-    fn adjudicator() -> IdentityActor {
-        actor(IdentityActorRole::IdentityAdjudicator)
+    fn controller() -> RoleCapability {
+        mint(IdentityActorRole::SubjectController)
     }
 
-    fn policy() -> IdentityActor {
-        actor(IdentityActorRole::ConstitutionalPolicyAuthority)
+    fn adjudicator() -> RoleCapability {
+        mint(IdentityActorRole::IdentityAdjudicator)
     }
 
-    fn registry() -> IdentityActor {
-        actor(IdentityActorRole::TenantAdministrator)
+    fn policy() -> RoleCapability {
+        mint(IdentityActorRole::ConstitutionalPolicyAuthority)
     }
 
-    /// The actor that legitimately holds this transition, so a test of the state machine
-    /// never accidentally tests the authority check instead.
-    fn authorized_for(transition: MembershipTransition) -> IdentityActor {
-        actor(required_membership_roles(transition)[0])
+    fn registry() -> RoleCapability {
+        mint(IdentityActorRole::TenantAdministrator)
+    }
+
+    fn authorized_for(transition: MembershipTransition) -> RoleCapability {
+        mint(required_membership_roles(transition)[0])
+    }
+
+    struct RegisterHarness {
+        register: IdentityRegister,
+        _bootstrap: ConstitutionalBootstrap,
+    }
+
+    impl RegisterHarness {
+        fn new() -> Self {
+            let (mut register, bootstrap) = IdentityRegister::new(
+                OperatorPrincipal::new("operator-principal").unwrap(),
+                HandleDerivationKey::new("operator-handle-key").unwrap(),
+            );
+            for app in [APP_A, APP_B] {
+                register
+                    .register_application(
+                        &registry(),
+                        application(app),
+                        TenantId::new(TENANT).unwrap(),
+                    )
+                    .unwrap();
+            }
+            register
+                .register_provider_adapter(
+                    &registry(),
+                    ProviderAdapterConfig {
+                        provider_kind: provider_kind(),
+                        canonical_issuer: provider_issuer(),
+                        namespace_scope_kind: NamespaceScopeKind::Application,
+                        namespace_version: NamespaceVersion::new("v1").unwrap(),
+                        sector: None,
+                    },
+                )
+                .unwrap();
+            Self {
+                register,
+                _bootstrap: bootstrap,
+            }
+        }
+
+        fn create_or_bind(
+            &mut self,
+            request: CreateOrBindRequest,
+        ) -> Result<CeremonyRecord, IdentityError> {
+            self.register.create_or_bind(&controller(), request)
+        }
+    }
+
+    impl std::ops::Deref for RegisterHarness {
+        type Target = IdentityRegister;
+        fn deref(&self) -> &Self::Target {
+            &self.register
+        }
+    }
+
+    impl std::ops::DerefMut for RegisterHarness {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.register
+        }
+    }
+
+    fn test_snapshot_authority() -> (SnapshotSigner, SnapshotVerifyingKey) {
+        let secret = [0x22_u8; 32];
+        let signer = SnapshotSigner::from_custody_secret(secret);
+        let verifying =
+            SnapshotVerifyingKey::from_configured_hex(&signer.verification_key_hex()).unwrap();
+        (signer, verifying)
+    }
+
+    fn restore_sealed_roundtrip(register: &IdentityRegister) -> IdentityRegister {
+        let (signer, verifying) = test_snapshot_authority();
+        let sealed = register.seal(&signer).unwrap();
+        IdentityRegister::restore_sealed(&sealed, &verifying).unwrap()
     }
 
     fn provider_kind() -> ProviderKind {
@@ -3470,46 +3546,20 @@ mod tests {
         oauth_login(register, app, provider_subject).key().clone()
     }
 
-    fn register() -> IdentityRegister {
-        let mut register = IdentityRegister::new(
-            OperatorPrincipal::new("operator-principal").unwrap(),
-            HandleDerivationKey::new("operator-handle-key").unwrap(),
-        );
-        for app in [APP_A, APP_B] {
-            register
-                .register_application(
-                    &registry(),
-                    application(app),
-                    TenantId::new(TENANT).unwrap(),
-                )
-                .unwrap();
-        }
-        register
-            .register_provider_adapter(
-                &registry(),
-                ProviderAdapterConfig {
-                    provider_kind: provider_kind(),
-                    canonical_issuer: provider_issuer(),
-                    namespace_scope_kind: NamespaceScopeKind::Application,
-                    namespace_version: NamespaceVersion::new("v1").unwrap(),
-                    sector: None,
-                },
-            )
-            .unwrap();
-        register
+    fn register() -> RegisterHarness {
+        RegisterHarness::new()
     }
 
     /// Direct signup: create a provisional person plus its first provisional membership.
     fn direct_signup(
-        register: &mut IdentityRegister,
+        harness: &mut RegisterHarness,
         who: &str,
         app: &str,
         user: &str,
     ) -> CeremonyRecord {
-        let authenticated = account_login(register, app, user, ProofClass::ApplicationCredential);
-        register
+        let authenticated = account_login(harness, app, user, ProofClass::ApplicationCredential);
+        harness
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated,
                 application: application(app),
                 route: CreationRoute::DirectSignup,
@@ -3522,14 +3572,14 @@ mod tests {
     }
 
     /// Carry a freshly created provisional person all the way to an active membership.
-    fn activate_person(register: &mut IdentityRegister, who: &str, membership: &MembershipId) {
-        register
+    fn activate_person(harness: &mut RegisterHarness, who: &str, membership: &MembershipId) {
+        harness
             .activate_participation_epoch(&policy(), &subject(who))
             .unwrap();
-        register
+        harness
             .canonicalize_person(&adjudicator(), &subject(who))
             .unwrap();
-        register
+        harness
             .transition_membership(
                 &controller(),
                 membership,
@@ -3540,14 +3590,14 @@ mod tests {
     }
 
     fn settled_person(
-        register: &mut IdentityRegister,
+        harness: &mut RegisterHarness,
         who: &str,
         app: &str,
         user: &str,
     ) -> MembershipId {
-        let record = direct_signup(register, who, app, user);
+        let record = direct_signup(harness, who, app, user);
         let membership = record.membership.clone().unwrap();
-        activate_person(register, who, &membership);
+        activate_person(harness, who, &membership);
         membership
     }
 
@@ -3589,7 +3639,6 @@ mod tests {
         let mut register = register();
         let record = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: oauth_login(&register, APP_A, "provider-sub-1"),
                 application: application(APP_A),
                 route: CreationRoute::Oauth,
@@ -3624,7 +3673,6 @@ mod tests {
         let mut register = register();
         let record = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_A,
@@ -3655,7 +3703,6 @@ mod tests {
         let first = settled_person(&mut register, "alice", APP_A, "user-1");
         let record = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_B,
@@ -3768,7 +3815,6 @@ mod tests {
             .unwrap();
         let record = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_A,
@@ -3807,7 +3853,6 @@ mod tests {
         // person and never a silent bind.
         let error = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_A,
@@ -3839,7 +3884,6 @@ mod tests {
         direct_signup(&mut register, "alice", APP_A, "user-1");
         let error = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_B,
@@ -3889,26 +3933,28 @@ mod tests {
             }
         );
         // An unregistered application has no owning tenant, so no membership can exist.
-        let mut fresh = IdentityRegister::new(
+        let (mut fresh, _) = IdentityRegister::new(
             OperatorPrincipal::new("operator-principal").unwrap(),
             HandleDerivationKey::new("operator-handle-key").unwrap(),
         );
         let error = fresh
-            .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
-                authenticated: account_login(
-                    &register,
-                    APP_A,
-                    "user-1",
-                    ProofClass::ApplicationCredential,
-                ),
-                application: application(APP_A),
-                route: CreationRoute::DirectSignup,
-                branch: CeremonyBranch::CreateProvisionalPerson {
-                    subject: subject("alice"),
-                    participation_epoch: epoch("epoch-alice"),
+            .create_or_bind(
+                &controller(),
+                CreateOrBindRequest {
+                    authenticated: account_login(
+                        &register,
+                        APP_A,
+                        "user-1",
+                        ProofClass::ApplicationCredential,
+                    ),
+                    application: application(APP_A),
+                    route: CreationRoute::DirectSignup,
+                    branch: CeremonyBranch::CreateProvisionalPerson {
+                        subject: subject("alice"),
+                        participation_epoch: epoch("epoch-alice"),
+                    },
                 },
-            })
+            )
             .unwrap_err();
         assert_eq!(
             error,
@@ -3957,7 +4003,6 @@ mod tests {
         let mut register = register();
         let record = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: oauth_login(&register, APP_A, "provider-sub-2"),
                 application: application(APP_A),
                 route: CreationRoute::Oauth,
@@ -4147,12 +4192,13 @@ mod tests {
     fn link_adds_a_binding_and_unlink_revokes_only_that_principal() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let oauth = oauth_login(&register, APP_A, "provider-sub-1");
         let linked = register
             .link_binding(
                 &controller(),
                 &subject("alice"),
                 &application(APP_A),
-                &oauth_login(&register, APP_A, "provider-sub-1"),
+                &oauth,
             )
             .unwrap();
         assert_eq!(register.binding(&linked).unwrap().cause, BindingCause::Link);
@@ -4194,24 +4240,20 @@ mod tests {
         settled_person(&mut register, "alice", APP_B, "user-1b");
         settled_person(&mut register, "bob", APP_B, "user-2b");
         // Alice holds the reservation for one exact adapter-minted external key.
+        let shared = oauth_login(&register, APP_B, "provider-sub-shared");
         register
             .link_binding(
                 &controller(),
                 &subject("alice"),
                 &application(APP_B),
-                &oauth_login(&register, APP_B, "provider-sub-shared"),
+                &shared,
             )
             .unwrap();
         // Bob presents the same exact key in the same application. It is reserved to at most
         // one subject, so the link refuses — and the refusal names only what bob presented,
         // never the canonical subject that holds it.
         let error = register
-            .link_binding(
-                &controller(),
-                &subject("bob"),
-                &application(APP_B),
-                &oauth_login(&register, APP_B, "provider-sub-shared"),
-            )
+            .link_binding(&controller(), &subject("bob"), &application(APP_B), &shared)
             .unwrap_err();
         assert!(matches!(error, IdentityError::BindingKeyReserved { .. }));
         assert!(!error.to_string().contains("alice"));
@@ -4223,7 +4265,6 @@ mod tests {
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
         register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_B,
@@ -4297,7 +4338,6 @@ mod tests {
         // The same human proves the same legitimate account key again.
         let record = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_A,
@@ -4336,12 +4376,13 @@ mod tests {
     fn compromise_suspends_every_membership_and_quarantines_every_binding() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let oauth = oauth_login(&register, APP_A, "provider-sub-1");
         let binding = register
             .link_binding(
                 &controller(),
                 &subject("alice"),
                 &application(APP_A),
-                &oauth_login(&register, APP_A, "provider-sub-1"),
+                &oauth,
             )
             .unwrap();
         register
@@ -4464,12 +4505,11 @@ mod tests {
 
     /// Two canonical records for one human: `alice` in both applications, `alias` in APP_B
     /// only, with `alias` under an open suspected-duplicate case.
-    fn merge_fixture() -> (IdentityRegister, MembershipId, MembershipId, MembershipId) {
+    fn merge_fixture() -> (RegisterHarness, MembershipId, MembershipId, MembershipId) {
         let mut register = register();
         let alice_a = settled_person(&mut register, "alice", APP_A, "user-1");
         let alice_b = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_B,
@@ -4497,8 +4537,8 @@ mod tests {
         (register, alice_a, alice_b, alias_b)
     }
 
-    fn merge(register: &mut IdentityRegister, rebind: BTreeSet<BindingId>) -> MergeRecord {
-        register
+    fn merge(harness: &mut RegisterHarness, rebind: BTreeSet<BindingId>) -> MergeRecord {
+        harness
             .merge_persons(
                 &adjudicator(),
                 MergeAuthorization {
@@ -4649,7 +4689,7 @@ mod tests {
         // Support-only approval is impossible: the role is checked too.
         assert!(matches!(
             register
-                .merge_persons(&actor(IdentityActorRole::SupportPersonnel), authorization)
+                .merge_persons(&mint(IdentityActorRole::SupportPersonnel), authorization)
                 .unwrap_err(),
             IdentityError::AuthorityInsufficient { .. }
         ));
@@ -5063,7 +5103,7 @@ mod tests {
             assert_eq!(
                 register
                     .transition_membership(
-                        &actor(role),
+                        &mint(role),
                         &membership,
                         MembershipTransition::Suspend,
                         "attempted",
@@ -5075,22 +5115,26 @@ mod tests {
                     presented: role.as_token(),
                 }
             );
+            let authenticated = account_login(
+                &register,
+                APP_B,
+                "user-x",
+                ProofClass::ApplicationCredential,
+            );
             assert!(matches!(
                 register
-                    .create_or_bind(CreateOrBindRequest {
-                        actor: actor(role),
-                        authenticated: account_login(
-                            &register,
-                            APP_B,
-                            "user-x",
-                            ProofClass::ApplicationCredential
-                        ),
-                        application: application(APP_B),
-                        route: CreationRoute::DirectSignup,
-                        branch: CeremonyBranch::BindExistingPerson {
-                            subject: subject("alice"),
+                    .register
+                    .create_or_bind(
+                        &mint(role),
+                        CreateOrBindRequest {
+                            authenticated,
+                            application: application(APP_B),
+                            route: CreationRoute::DirectSignup,
+                            branch: CeremonyBranch::BindExistingPerson {
+                                subject: subject("alice"),
+                            },
                         },
-                    })
+                    )
                     .unwrap_err(),
                 IdentityError::AuthorityInsufficient { .. }
             ));
@@ -5109,7 +5153,6 @@ mod tests {
         assert_eq!(
             register
                 .create_or_bind(CreateOrBindRequest {
-                    actor: controller(),
                     authenticated: account_login(
                         &register,
                         APP_B,
@@ -5140,7 +5183,6 @@ mod tests {
         settled_person(&mut register, "alice", APP_A, "user-1");
         register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_B,
@@ -5220,10 +5262,10 @@ mod tests {
         };
         let first = build();
         let second = build();
-        assert_eq!(first, second);
+        assert_eq!(*first, *second);
         assert_eq!(
-            serde_json::to_vec(&first).unwrap(),
-            serde_json::to_vec(&second).unwrap()
+            serde_json::to_vec(&*first).unwrap(),
+            serde_json::to_vec(&*second).unwrap()
         );
         for (index, event) in first.events().iter().enumerate() {
             assert_eq!(event.sequence, index as u64 + 1);
@@ -5242,11 +5284,11 @@ mod tests {
     fn the_register_round_trips_through_serde_and_refuses_unknown_fields() {
         let (mut register, _a, _b, _c) = merge_fixture();
         merge(&mut register, BTreeSet::new());
-        let encoded = serde_json::to_vec(&register).unwrap();
+        let encoded = serde_json::to_vec(&*register).unwrap();
         // The live aggregate no longer derives Deserialize: rehydration goes through `restore`,
         // which revalidates every invariant before returning the register.
-        let decoded = IdentityRegister::restore(&encoded).unwrap();
-        assert_eq!(register, decoded);
+        let decoded = restore_sealed_roundtrip(&register);
+        assert_eq!(register.register, decoded);
         let tampered = String::from_utf8(encoded)
             .unwrap()
             .replace("{\"operator\"", "{\"smuggled\":1,\"operator\"");
@@ -5256,7 +5298,7 @@ mod tests {
         // still pass with `validate_invariants` deleted entirely — the review called that out
         // as vacuous. So tamper with REAL invariants instead, each of which serde is perfectly
         // happy to parse and only the revalidation can catch.
-        let snapshot = serde_json::to_value(&register).unwrap();
+        let snapshot = serde_json::to_value(&*register).unwrap();
         let refuse = |value: &serde_json::Value, why: &str| {
             let outcome = IdentityRegister::restore(&serde_json::to_vec(value).unwrap());
             let Err(error) = outcome else {
@@ -5394,6 +5436,14 @@ mod tests {
         assert!(
             !implements_deserialize!(BindingKey),
             "a binding key wraps the unforgeable external key and must not be parseable"
+        );
+        assert!(
+            !implements_deserialize!(RoleCapability),
+            "privileged commands must take a bootstrap-minted capability, not a parsed token"
+        );
+        assert!(
+            !implements_deserialize!(ConstitutionalBootstrap),
+            "the bootstrap trust root must not be rehydrated from bytes"
         );
         // The live aggregate and its request carry those tokens and must not be parseable either.
         assert!(!implements_deserialize!(IdentityRegister));
@@ -5623,7 +5673,6 @@ mod tests {
         let alice_a = settled_person(&mut register, "alice", APP_A, "user-1a");
         let alice_b = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_B,
@@ -5644,7 +5693,6 @@ mod tests {
         let alias_a = settled_person(&mut register, "alias", APP_A, "user-2a");
         let alias_b = register
             .create_or_bind(CreateOrBindRequest {
-                actor: controller(),
                 authenticated: account_login(
                     &register,
                     APP_B,
@@ -5680,7 +5728,7 @@ mod tests {
             )
             .unwrap();
 
-        let before = serde_json::to_vec(&register).unwrap();
+        let before = serde_json::to_vec(&*register).unwrap();
         let error = register
             .merge_persons(
                 &adjudicator(),
@@ -5696,7 +5744,7 @@ mod tests {
 
         // Nothing moved: not the state it had already superseded, not the epochs it had already
         // advanced, not the pair reservation it had already dropped, and not the event log.
-        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+        assert_eq!(serde_json::to_vec(&*register).unwrap(), before);
         assert_eq!(
             register.membership(&alias_a).unwrap().state,
             MembershipState::Active
@@ -5865,7 +5913,7 @@ mod tests {
     fn restore_refuses_snapshots_that_violate_invariants() {
         let (mut register, _a, _b, _c) = merge_fixture();
         merge(&mut register, BTreeSet::new());
-        let snapshot = serde_json::to_value(&register).unwrap();
+        let snapshot = serde_json::to_value(&*register).unwrap();
 
         // A counter behind the state it must sit ahead of.
         let mut behind = snapshot.clone();
@@ -5900,37 +5948,38 @@ mod tests {
         let mut register = register();
         settled_person(&mut register, "alice", APP_A, "user-1");
         // Park the binding counter one below its ceiling; the snapshot is otherwise valid.
-        let mut snapshot = serde_json::to_value(&register).unwrap();
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
         snapshot["next_binding_ordinal"] = serde_json::json!(u64::MAX - 1);
-        let mut register =
+        register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        // The first allocation consumes u64::MAX - 1 and leaves the counter at the ceiling.
+        let login_one = account_login(
+            &register,
+            APP_A,
+            "user-ceiling-1",
+            ProofClass::ApplicationCredential,
+        );
         register
             .link_binding(
                 &controller(),
                 &subject("alice"),
                 &application(APP_A),
-                &account_login(
-                    &register,
-                    APP_A,
-                    "user-ceiling-1",
-                    ProofClass::ApplicationCredential,
-                ),
+                &login_one,
             )
             .unwrap();
         // The next allocation would overflow, so it refuses instead of wrapping.
+        let login_two = account_login(
+            &register,
+            APP_A,
+            "user-ceiling-2",
+            ProofClass::ApplicationCredential,
+        );
         assert_eq!(
             register
                 .link_binding(
                     &controller(),
                     &subject("alice"),
                     &application(APP_A),
-                    &account_login(
-                        &register,
-                        APP_A,
-                        "user-ceiling-2",
-                        ProofClass::ApplicationCredential
-                    ),
+                    &login_two,
                 )
                 .unwrap_err(),
             IdentityError::OrdinalCeilingReached { counter: "binding" }
@@ -5991,6 +6040,15 @@ mod tests {
         );
 
         // Half two: the split releases it, so the restored human can prove the key again.
+        let alice_origin = register
+            .merge_record(&case("case-merge"))
+            .unwrap()
+            .memberships
+            .iter()
+            .find(|merged| merged.origin_subject == subject("alice"))
+            .unwrap()
+            .origin_membership
+            .clone();
         register
             .split_merge(
                 &adjudicator(),
@@ -6005,15 +6063,7 @@ mod tests {
                             },
                         ),
                         (
-                            register
-                                .merge_record(&case("case-merge"))
-                                .unwrap()
-                                .memberships
-                                .iter()
-                                .find(|merged| merged.origin_subject == subject("alice"))
-                                .unwrap()
-                                .origin_membership
-                                .clone(),
+                            alice_origin,
                             SplitAssignment::RemainsWith {
                                 subject: subject("alice"),
                             },
@@ -6046,7 +6096,7 @@ mod tests {
         let mut register = register();
         settled_person(&mut register, "alice", APP_A, "user-1");
         settled_person(&mut register, "bob", APP_A, "user-2");
-        let snapshot = serde_json::to_value(&register).unwrap();
+        let snapshot = serde_json::to_value(&*register).unwrap();
 
         // Two memberships, one handle. Serde parses this happily; only re-derivation catches it.
         let mut shared = snapshot.clone();
@@ -6115,7 +6165,7 @@ mod tests {
             .unwrap();
 
         // A ceiling binding epoch is refused at restore outright.
-        let mut snapshot = serde_json::to_value(&register).unwrap();
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
         snapshot["memberships"][membership.as_str()]["binding_epoch"] = serde_json::json!(u64::MAX);
         assert!(matches!(
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap_err(),
@@ -6126,7 +6176,7 @@ mod tests {
         // it. The second relation-fencing advance would overflow, so the whole command refuses.
         snapshot["memberships"][membership.as_str()]["binding_epoch"] =
             serde_json::json!(u64::MAX - 1);
-        let mut register =
+        register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
         register
             .complete_recovery(&adjudicator(), &subject("alice"))
@@ -6136,12 +6186,12 @@ mod tests {
             u64::MAX
         );
 
-        let before = serde_json::to_vec(&register).unwrap();
+        let before = serde_json::to_vec(&*register).unwrap();
         register
             .begin_recovery(&controller(), &subject("alice"))
             .unwrap();
         let control_before = register.person(&subject("alice")).unwrap().control;
-        let staged = serde_json::to_vec(&register).unwrap();
+        let staged = serde_json::to_vec(&*register).unwrap();
         assert_ne!(staged, before);
         assert_eq!(
             register
@@ -6157,7 +6207,7 @@ mod tests {
             register.person(&subject("alice")).unwrap().control,
             control_before
         );
-        assert_eq!(serde_json::to_vec(&register).unwrap(), staged);
+        assert_eq!(serde_json::to_vec(&*register).unwrap(), staged);
     }
 
     /// MAJOR 5, the person-epoch half: a ceiling person epoch is refused at restore, and every
@@ -6166,7 +6216,7 @@ mod tests {
     fn every_person_epoch_advance_is_checked_before_any_mutation() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        let mut snapshot = serde_json::to_value(&register).unwrap();
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
         snapshot["persons"]["alice"]["person_epoch"] = serde_json::json!(u64::MAX);
         assert!(matches!(
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap_err(),
@@ -6174,7 +6224,7 @@ mod tests {
         ));
 
         snapshot["persons"]["alice"]["person_epoch"] = serde_json::json!(u64::MAX - 1);
-        let mut register =
+        register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
         // One advance fits.
         register
@@ -6190,7 +6240,7 @@ mod tests {
             u64::MAX
         );
         // The next does not, and refuses without touching the resolution state or the log.
-        let before = serde_json::to_vec(&register).unwrap();
+        let before = serde_json::to_vec(&*register).unwrap();
         assert_eq!(
             register
                 .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-1"))
@@ -6199,7 +6249,7 @@ mod tests {
                 counter: "person-epoch"
             }
         );
-        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+        assert_eq!(serde_json::to_vec(&*register).unwrap(), before);
         assert_eq!(
             register
                 .person(&subject("alice"))
@@ -6209,7 +6259,7 @@ mod tests {
             "contested"
         );
         // Membership epochs are guarded the same way.
-        let mut membership_snapshot = serde_json::to_value(&register).unwrap();
+        let mut membership_snapshot = serde_json::to_value(&*register).unwrap();
         membership_snapshot["memberships"][membership.as_str()]["membership_epoch"] =
             serde_json::json!(u64::MAX);
         assert!(matches!(
@@ -6222,7 +6272,7 @@ mod tests {
     /// neither holds a reservation and neither is reachable through `pair_reservations` or
     /// `key_reservations`. That is exactly the shape in which a key/record identity mismatch
     /// escapes every OTHER structural check, which is why the map-key test uses it.
-    fn departed_fixture() -> (IdentityRegister, MembershipId, BindingId) {
+    fn departed_fixture() -> (RegisterHarness, MembershipId, BindingId) {
         let mut register = register();
         let record = direct_signup(&mut register, "alice", APP_A, "user-1");
         let membership = record.membership.clone().unwrap();
@@ -6255,7 +6305,7 @@ mod tests {
         let mut register = register();
         let _ = settled_person(&mut register, "alice", APP_A, "user-1");
         let _ = settled_person(&mut register, "alias", APP_B, "user-2b");
-        let mut persons = serde_json::to_value(&register).unwrap();
+        let mut persons = serde_json::to_value(&*register).unwrap();
         persons["persons"]["alias"]["subject"] = serde_json::json!("alice");
         assert!(matches!(
             IdentityRegister::restore(&serde_json::to_vec(&persons).unwrap()).unwrap_err(),
@@ -6263,7 +6313,7 @@ mod tests {
         ));
 
         let (departed, membership, binding) = departed_fixture();
-        let snapshot = serde_json::to_value(&departed).unwrap();
+        let snapshot = serde_json::to_value(&*departed).unwrap();
 
         // A membership record filed under a key that is not its own membership identifier.
         let mut memberships = snapshot.clone();
@@ -6294,7 +6344,7 @@ mod tests {
         // A merge record filed under a case identifier other than the one it names.
         let (mut merged, _a, _b, _c) = merge_fixture();
         merge(&mut merged, BTreeSet::new());
-        let mut merges = serde_json::to_value(&merged).unwrap();
+        let mut merges = serde_json::to_value(&*merged).unwrap();
         merges["merges"]["case-merge"]["case"] = serde_json::json!("case-other");
         assert!(matches!(
             IdentityRegister::restore(&serde_json::to_vec(&merges).unwrap()).unwrap_err(),
@@ -6309,8 +6359,8 @@ mod tests {
     /// the ceiling so the register it produces is still restorable.
     #[test]
     fn the_rejoin_ordinal_advance_refuses_at_its_ceiling() {
-        let (register, membership, _binding) = departed_fixture();
-        let mut snapshot = serde_json::to_value(&register).unwrap();
+        let (mut register, membership, _binding) = departed_fixture();
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
 
         // A rejoin ordinal parked AT the ceiling is refused outright, like every other counter.
         let mut parked = snapshot.clone();
@@ -6335,21 +6385,21 @@ mod tests {
                 *entry = serde_json::json!(fresh);
             }
         }
-        let mut register =
+        register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
 
         // The rejoin would have to allocate `u64::MAX`, so it refuses — and mutates nothing.
-        let before = serde_json::to_vec(&register).unwrap();
+        let before = serde_json::to_vec(&*register).unwrap();
+        let authenticated = account_login(
+            &register,
+            APP_A,
+            "user-1",
+            ProofClass::ApplicationCredential,
+        );
         assert_eq!(
             register
                 .create_or_bind(CreateOrBindRequest {
-                    actor: controller(),
-                    authenticated: account_login(
-                        &register,
-                        APP_A,
-                        "user-1",
-                        ProofClass::ApplicationCredential,
-                    ),
+                    authenticated,
                     application: application(APP_A),
                     route: CreationRoute::DirectSignup,
                     branch: CeremonyBranch::BindExistingPerson {
@@ -6361,7 +6411,7 @@ mod tests {
                 counter: "rejoin-ordinal"
             }
         );
-        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+        assert_eq!(serde_json::to_vec(&*register).unwrap(), before);
     }
 
     /// M5.2: `register_application` inserted the registry fact and only THEN discovered the
@@ -6373,9 +6423,9 @@ mod tests {
     fn register_application_refuses_atomically_at_the_sequence_ceiling() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        let mut snapshot = serde_json::to_value(&register).unwrap();
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
         snapshot["next_sequence"] = serde_json::json!(u64::MAX - 1);
-        let mut register =
+        register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
 
         // The last journal slot is consumable.
@@ -6388,7 +6438,7 @@ mod tests {
             .unwrap();
 
         // The next registration has no slot. It must refuse AND leave no application installed.
-        let before = serde_json::to_vec(&register).unwrap();
+        let before = serde_json::to_vec(&*register).unwrap();
         assert_eq!(
             register
                 .register_application(
@@ -6401,9 +6451,9 @@ mod tests {
                 counter: "sequence"
             }
         );
-        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+        assert_eq!(serde_json::to_vec(&*register).unwrap(), before);
         assert!(
-            serde_json::to_value(&register).unwrap()["applications"]
+            serde_json::to_value(&*register).unwrap()["applications"]
                 .get("app-four")
                 .is_none()
         );
@@ -6424,18 +6474,19 @@ mod tests {
 
         // The same discipline holds for the other command classes at the same ceiling: each
         // refuses on the journal budget rather than after writing its state change.
+        let login_nine = account_login(
+            &register,
+            APP_A,
+            "user-9",
+            ProofClass::ApplicationCredential,
+        );
         let refusals = [
             register
                 .link_binding(
                     &controller(),
                     &subject("alice"),
                     &application(APP_A),
-                    &account_login(
-                        &register,
-                        APP_A,
-                        "user-9",
-                        ProofClass::ApplicationCredential,
-                    ),
+                    &login_nine,
                 )
                 .map(|_| ())
                 .unwrap_err(),
@@ -6468,6 +6519,90 @@ mod tests {
                 }
             );
         }
-        assert_eq!(serde_json::to_vec(&register).unwrap(), before);
+        assert_eq!(serde_json::to_vec(&*register).unwrap(), before);
+    }
+
+    #[test]
+    fn sealed_restore_round_trips_a_signed_register_snapshot() {
+        let (mut register, _a, _b, _c) = merge_fixture();
+        merge(&mut register, BTreeSet::new());
+        let restored = restore_sealed_roundtrip(&register);
+        assert_eq!(register.register, restored);
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_bad_signature() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let (signer, verifying) = test_snapshot_authority();
+        let mut sealed = register.seal(&signer).unwrap();
+        sealed.signature_hex = "0".repeat(128);
+        assert!(matches!(
+            IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err(),
+            IdentityError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_missing_signature() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let (signer, verifying) = test_snapshot_authority();
+        let mut sealed = register.seal(&signer).unwrap();
+        sealed.signature_hex.clear();
+        assert!(matches!(
+            IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err(),
+            IdentityError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_restore_refuses_a_valid_signature_from_the_wrong_key() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let (signer, _verifying) = test_snapshot_authority();
+        let sealed = register.seal(&signer).unwrap();
+        let wrong = SnapshotVerifyingKey::from_configured_hex(&{
+            let other = SnapshotSigner::from_custody_secret([0x33_u8; 32]);
+            other.verification_key_hex()
+        })
+        .unwrap();
+        assert!(matches!(
+            IdentityRegister::restore_sealed(&sealed, &wrong).unwrap_err(),
+            IdentityError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    /// A hand-built [`IdentityActor`] with an admin role cannot reach privileged commands:
+    /// they take [`RoleCapability`], which has no public constructor. Minting through bootstrap
+    /// remains the residual floor — whoever receives [`ConstitutionalBootstrap`] from
+    /// [`IdentityRegister::new`] is the in-process trust root.
+    #[test]
+    fn role_capability_closes_self_asserted_admin_forgery() {
+        let (_register, bootstrap) = IdentityRegister::new(
+            OperatorPrincipal::new("operator-principal").unwrap(),
+            HandleDerivationKey::new("operator-handle-key").unwrap(),
+        );
+        let forged_actor = IdentityActor::new(
+            IdentityActorRole::TenantAdministrator,
+            ActorRef::new(TEST_ACTOR_REF).unwrap(),
+        );
+        let cap = bootstrap.grant(IdentityActorRole::SubjectController, forged_actor.actor_ref);
+        assert!(
+            require_capability(
+                &cap,
+                &[IdentityActorRole::TenantAdministrator],
+                "register-application"
+            )
+            .is_err()
+        );
+        let admin_cap = bootstrap.grant(
+            IdentityActorRole::TenantAdministrator,
+            ActorRef::new(TEST_ACTOR_REF).unwrap(),
+        );
+        assert_eq!(
+            admin_cap.actor().role,
+            IdentityActorRole::TenantAdministrator
+        );
     }
 }

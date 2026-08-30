@@ -36,12 +36,16 @@
 //! # IN-PROCESS TRUST BOUNDARY
 //!
 //! What the paragraph above buys is bounded, and the bound must be stated: single use holds
-//! **per authority, and therefore per process**. Two processes, or one process restarted, hold
-//! two ledgers and two revocation states, so one authentication fact can mint **one session
-//! per process** and a restart forgets every spend. Nothing in this crate coordinates them.
-//! Closing that requires an owning service with shared authoritative state, which does not
-//! exist yet. See also [`crate::provider`]: a caller that constructs the provider assertion is
-//! asserting the ceremony happened, and no cryptographic proof of it is verified here.
+//! **per authority, and therefore per process unless the owning service seals and restores**.
+//! Two processes, or two empty [`SessionAuthority::new`] calls, hold two ledgers and two
+//! revocation states, so one authentication fact can mint **one session per process** and a
+//! restart that constructs a fresh empty authority forgets every spend. [`SessionAuthority::restore_sealed`]
+//! closes the restart gap when the service persists a signed snapshot and keeps snapshot-key
+//! custody outside the store; it does not make two separate processes or two empty authorities
+//! share one ledger. Closing cross-process single use requires an owning service with shared
+//! authoritative state, which does not exist yet. See also [`crate::provider`]: a caller that
+//! constructs the provider assertion is asserting the ceremony happened, and no cryptographic
+//! proof of it is verified here.
 //!
 //! # Revocation propagates two ways
 //!
@@ -91,6 +95,10 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     assurance::AssuranceCatalog,
+    authority_snapshot::{
+        AuthoritySnapshotSigner, AuthoritySnapshotVerifyingKey, AuthoritySnapshotWire,
+        SealedAuthoritySnapshot,
+    },
     domain::{
         ApplicationId, AssuranceProfileId, FactorClass, SessionEpoch, SigningKeyId,
         SubjectBindingHandle, TenantId, UnixSeconds, canonical_message, decode_hex, digest_of,
@@ -358,6 +366,11 @@ impl SessionVerificationKey {
     pub fn key_id(&self) -> &SigningKeyId {
         &self.key_id
     }
+
+    /// The public half, as lowercase hex for verification configuration and snapshot wire.
+    pub fn verification_key_hex(&self) -> String {
+        encode_hex(self.key.as_bytes())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -366,7 +379,7 @@ impl SessionVerificationKey {
 
 /// The authoritative server-side record. The claim and signature are immutable after issue;
 /// `last_used_at` is the mutable server state the idle bound is measured against.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub claim: SessionClaim,
     pub signature_hex: String,
@@ -378,7 +391,7 @@ pub struct SessionRecord {
 /// Owned by exactly one [`SessionAuthority`] and readable through
 /// [`SessionAuthority::store`]. There is no public constructor and no API that accepts one,
 /// so a caller cannot present a store of its own choosing to a lifecycle transition.
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SessionStore {
     records: BTreeMap<SessionIdVerifier, SessionRecord>,
 }
@@ -438,7 +451,7 @@ pub enum RevocationCause {
 /// one: a caller-supplied "current state" is not current state, and a hand-built one whose
 /// family epoch sat *above* the live epoch used to let a fact be minted with an epoch that no
 /// later revocation could displace.
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RevocationState {
     application_epochs: BTreeMap<ApplicationId, SessionEpoch>,
     binding_epochs: BTreeMap<SubjectBindingHandle, SessionEpoch>,
@@ -714,6 +727,91 @@ impl SessionAuthority {
     /// The chained event log of every transition this authority has taken.
     pub fn journal(&self) -> &AuthnJournal {
         &self.journal
+    }
+
+    /// Seal this authority for persistence under a custody-held signing key.
+    pub fn seal(
+        &self,
+        signer: &AuthoritySnapshotSigner,
+    ) -> Result<SealedAuthoritySnapshot, AuthnError> {
+        let wire = self.snapshot_wire();
+        let snapshot =
+            serde_json::to_vec(&wire).map_err(|error| AuthnError::CanonicalEncoding {
+                context: "session-authority-snapshot",
+                reason: error.to_string(),
+            })?;
+        let signature_hex = signer.sign_snapshot(&snapshot);
+        Ok(SealedAuthoritySnapshot {
+            snapshot,
+            signature_hex,
+        })
+    }
+
+    /// Rehydrate an authority from a signed snapshot.
+    ///
+    /// Verifies the domain-separated ed25519 signature, then rebuilds routes, catalog, and
+    /// verification key from wire form so registry fingerprints are re-derived and malformed
+    /// configuration is refused. Public callers must use this path; unsealed bytes are accepted
+    /// only through the crate-private [`restore`] helper used in tests.
+    pub fn restore_sealed(
+        sealed: &SealedAuthoritySnapshot,
+        verifying_key: &AuthoritySnapshotVerifyingKey,
+    ) -> Result<Self, AuthnError> {
+        if sealed.signature_hex.is_empty() {
+            return Err(AuthnError::SnapshotSignatureInvalid {
+                detail: "signature is missing".to_owned(),
+            });
+        }
+        verifying_key.verify_snapshot(&sealed.snapshot, &sealed.signature_hex)?;
+        Self::restore(&sealed.snapshot)
+    }
+
+    /// Rehydrate an authority from unsealed bytes. Crate-private: tests and [`Self::restore_sealed`].
+    pub(crate) fn restore(serialized: &[u8]) -> Result<Self, AuthnError> {
+        let wire: AuthoritySnapshotWire = serde_json::from_slice(serialized).map_err(|error| {
+            AuthnError::SnapshotAuthorityRefused {
+                detail: format!("snapshot bytes are not a valid authority snapshot: {error}"),
+            }
+        })?;
+        if wire.max_authentication_fact_age_seconds == 0 {
+            return Err(AuthnError::SessionAuthorityRefused {
+                reason_class: REASON_SESSION_ZERO_MAX_FACT_AGE,
+                detail: "a zero maximum authentication-fact age is never satisfiable".to_owned(),
+            });
+        }
+        let verification_key = SessionVerificationKey::from_configured_hex(
+            &wire.session_verification_key_hex,
+            wire.session_verification_key_id,
+        )?;
+        let catalog = AssuranceCatalog::try_from(wire.catalog)?;
+        let mut routes = ProviderRouteRegistry::new();
+        for route_wire in wire.routes {
+            routes.register(ProviderRoute::new(route_wire)?);
+        }
+        Ok(Self {
+            verification_key,
+            catalog,
+            max_authentication_fact_age_seconds: wire.max_authentication_fact_age_seconds,
+            routes,
+            store: wire.store,
+            revocations: wire.revocations,
+            consumed: FactConsumptionLedger::from_consumed_map(wire.fact_consumption_ledger),
+            journal: wire.journal,
+        })
+    }
+
+    fn snapshot_wire(&self) -> AuthoritySnapshotWire {
+        AuthoritySnapshotWire {
+            session_verification_key_id: self.verification_key.key_id().clone(),
+            session_verification_key_hex: self.verification_key.verification_key_hex(),
+            catalog: self.catalog.clone().into(),
+            max_authentication_fact_age_seconds: self.max_authentication_fact_age_seconds,
+            routes: self.routes.routes_wire(),
+            store: self.store.clone(),
+            revocations: self.revocations.clone(),
+            fact_consumption_ledger: self.consumed.consumed_map().clone(),
+            journal: self.journal.clone(),
+        }
     }
 
     pub(crate) fn journal_mut(&mut self) -> &mut AuthnJournal {
@@ -1454,6 +1552,7 @@ mod tests {
 
     use super::{fixture::*, *};
     use crate::{
+        authority_snapshot::{AuthoritySnapshotSigner, AuthoritySnapshotVerifyingKey},
         fact::fixture::{fact, fact_from},
         journal::AuthnEventKind,
         provider::fixture::registry,
@@ -2368,10 +2467,14 @@ mod tests {
         // This test records a LIMITATION rather than a guarantee, because pretending it is
         // closed would be the dishonest half of the previous claim.
         //
-        // Single use holds per authority. An authority is a process-local value, so a second
-        // process — or the same process after a restart — holds a second, empty consumption
-        // ledger, and the same fact mints one session there too. Closing this needs shared
-        // authoritative state owned by a service, which does not exist yet.
+        // Single use holds per authority. An empty [`SessionAuthority::new`] is still a second
+        // realm: a second process, a second call to `::new`, or a restart that does not
+        // [`SessionAuthority::restore_sealed`] holds a second, empty consumption ledger, and
+        // the same fact mints one session there too. Sealed restore is how an owning service
+        // keeps one realm across restart when it persists a signed snapshot and keeps snapshot-key
+        // custody outside the store; it does not coordinate two separate empty authorities.
+        // Closing cross-process single use needs shared authoritative state owned by a service,
+        // which does not exist yet.
         let mut world = world();
         let fact = fact_from(&world.authority, "ceremony.two-processes");
         assert!(issue_fact(&mut world, &fact, 0x31, ISSUE_AT).is_ok());
@@ -2400,6 +2503,87 @@ mod tests {
         );
         assert_eq!(world.authority.store().len(), 1);
         assert_eq!(elsewhere.authority.store().len(), 1);
+    }
+
+    fn snapshot_signer() -> AuthoritySnapshotSigner {
+        AuthoritySnapshotSigner::from_custody_secret([9u8; 32])
+    }
+
+    fn snapshot_verifying(signer: &AuthoritySnapshotSigner) -> AuthoritySnapshotVerifyingKey {
+        AuthoritySnapshotVerifyingKey::from_configured_hex(&signer.verification_key_hex()).unwrap()
+    }
+
+    #[test]
+    fn sealed_authority_roundtrip_preserves_consumption_ledger() {
+        let mut world = world();
+        let fact = fact_from(&world.authority, "ceremony.sealed-roundtrip");
+        issue_fact(&mut world, &fact, 0x41, ISSUE_AT).unwrap();
+
+        let ledger_len = world.authority.consumption_ledger().len();
+        assert!(world.authority.consumption_ledger().is_spent(&fact));
+
+        let signer = snapshot_signer();
+        let verifying = snapshot_verifying(&signer);
+        let sealed = world.authority.seal(&signer).unwrap();
+        let restored = SessionAuthority::restore_sealed(&sealed, &verifying).unwrap();
+
+        assert_eq!(restored.consumption_ledger().len(), ledger_len);
+        assert!(restored.consumption_ledger().is_spent(&fact));
+    }
+
+    #[test]
+    fn sealed_authority_restore_refuses_replayed_fact() {
+        let mut world = world();
+        let fact = fact_from(&world.authority, "ceremony.sealed-replay");
+        issue_fact(&mut world, &fact, 0x42, ISSUE_AT).unwrap();
+
+        let snapshot_signer = snapshot_signer();
+        let verifying = snapshot_verifying(&snapshot_signer);
+        let sealed = world.authority.seal(&snapshot_signer).unwrap();
+        let mut restored_world = World {
+            authority: SessionAuthority::restore_sealed(&sealed, &verifying).unwrap(),
+            signer: signer("primary", KEY_ID),
+        };
+
+        assert!(matches!(
+            issue_fact(&mut restored_world, &fact, 0x43, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_FACT_REPLAYED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sealed_authority_bad_signature_refused() {
+        let world = world();
+        let signer = snapshot_signer();
+        let verifying = snapshot_verifying(&signer);
+        let sealed = world.authority.seal(&signer).unwrap();
+        let mut tampered = sealed;
+        tampered.signature_hex = "00".repeat(128);
+
+        assert!(matches!(
+            SessionAuthority::restore_sealed(&tampered, &verifying).unwrap_err(),
+            AuthnError::SnapshotSignatureInvalid { .. }
+        ));
+    }
+
+    #[test]
+    fn sealed_authority_wrong_key_refused() {
+        let world = world();
+        let signer = snapshot_signer();
+        let sealed = world.authority.seal(&signer).unwrap();
+        let wrong_signer = AuthoritySnapshotSigner::from_custody_secret([10u8; 32]);
+        let wrong = AuthoritySnapshotVerifyingKey::from_configured_hex(
+            &wrong_signer.verification_key_hex(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            SessionAuthority::restore_sealed(&sealed, &wrong).unwrap_err(),
+            AuthnError::SnapshotSignatureInvalid { .. }
+        ));
     }
 
     #[test]
