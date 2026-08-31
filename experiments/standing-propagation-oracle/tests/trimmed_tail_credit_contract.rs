@@ -27,17 +27,22 @@
 //!   anchor-normalization effect and is measured separately;
 //! - the price is real and recorded: balanced honest support keeps only its
 //!   non-dominant tail, and one honest voice still credits nothing;
-//! - collusion or one node minting several anchor-group labels still defeats
-//!   the quorum from its own mass; that counterexample is preserved, not
-//!   hidden.
+//! - collusion across genuinely distinct nodes still defeats the quorum and
+//!   remains byte-identical to honest corroboration; that counterexample is
+//!   preserved, not hidden. The former one-node-several-labels witness is now
+//!   refused by oracle validation before any artifact exists (duplicate
+//!   anchor designation), and the refusal is regression-tested below.
 //!
-//! The oracle is unchanged; everything here is test-side bookkeeping over
-//! recorded trace atoms. No production or library source changes.
+//! The trimmed-tail credit rule itself is test-side bookkeeping over recorded
+//! trace atoms. The only oracle change since this experiment froze is the
+//! narrow manifest-validation invariant that each node holds at most one
+//! anchor designation; its refusal of this file's former label witness is
+//! regression-tested below, and no trimmed-tail mathematics changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_standing_propagation_oracle::{
-    execute,
+    OracleError, execute,
     model::{
         Anchor, ArtifactEnvelope, ControlDisposition, Edge, InputKind, METHOD_FAMILY, Manifest,
         ModeScope, Node, Parameters, ResourceBudget, SCHEMA_VERSION,
@@ -183,7 +188,9 @@ fn arm(honest_supporters: usize, attacked: bool, bystander: bool) -> Manifest {
 
 /// The lone-captured cell where the one captured node registers `labels`
 /// anchor entries under distinct self-chosen anchor-group strings. No honest
-/// edge reaches the target; every credited mass is the captured node's own.
+/// edge reaches the target; any mass would be the captured node's own. For
+/// `labels >= 2` the oracle now refuses this manifest at validation before
+/// producing any artifact; the fixture exists to pin that refusal.
 fn lone_capture_label_sybil_arm(labels: usize) -> Manifest {
     assert!(labels >= 1);
     let coordinates = ["honest-1", "honest-2", "captured", TARGET];
@@ -693,7 +700,7 @@ fn honest_utility_cost_is_quantified() {
 }
 
 // --------------------------------------------------------------------------
-// 8. Collusion and the preserved single-node label-sybil counterexample.
+// 8. Collusion and the refused single-node label-sybil witness.
 // --------------------------------------------------------------------------
 
 #[test]
@@ -722,34 +729,35 @@ fn collusion_below_quorum_zero_and_at_quorum_indistinguishable() {
         credited
     );
 
-    // The strongest surviving counterexample on the raw quarantined-oracle
-    // manifest seam, preserved rather than hidden: one captured node
-    // registers two anchor entries under distinct self-chosen anchor-group
-    // labels and defeats quorum 2 alone on the canonical zero-support cell.
-    // The canonical adapter and production engine derive group identity and
-    // reject duplicate subject designations; this fixture demonstrates what
-    // any future direct-manifest consumer must continue to prevent. The
-    // credit is still bounded by the node's own injected mass (1/32 of 1/16).
-    let sybil = run(&lone_capture_label_sybil_arm(2));
-    let sybil_contributions = attribute(&sybil, TARGET);
-    assert_eq!(sybil_contributions.len(), 2);
-    for label in 0..2 {
-        assert_eq!(
-            sybil_contributions[&format!("anchor-group:captured-{label}")],
-            Rational::new(1, 32)
-        );
-    }
-    let sybil_raw = terminal_value(&sybil, TARGET);
-    let sybil_credit = trimmed_tail_credit(&sybil_contributions, 2);
-    assert_eq!(sybil_raw, Rational::new(1, 16));
-    assert_eq!(
-        sybil_credit,
-        Rational::new(1, 32),
-        "one node with two labels mints positive credit where the canonical cell demands zero"
+    // The former label witness on the raw quarantined-oracle manifest seam,
+    // inverted into a refusal regression: one captured node registering two
+    // anchor entries under distinct self-chosen anchor-group labels is
+    // refused by oracle validation before any artifact exists. It previously
+    // credited 1/32 at quorum 2 on the canonical zero-support cell. The
+    // canonical adapter and production engine derive group identity and
+    // reject duplicate subject designations; the quarantined oracle now
+    // refuses the same malformed input at its own public seam. This refusal
+    // is not capture detection: hidden control across genuinely distinct
+    // nodes remains byte-identical and indistinguishable above.
+    let sybil = lone_capture_label_sybil_arm(2);
+    let refusal = execute(&sybil).unwrap_err();
+    assert!(
+        matches!(refusal, OracleError::Invalid(_)),
+        "the label witness must be a typed Invalid refusal: {refusal}"
     );
     assert!(
-        sybil_credit <= sybil_raw,
-        "the label sybil converts only the node's own mass, never more"
+        refusal
+            .to_string()
+            .contains("duplicate anchor designation for node captured"),
+        "the refusal must carry the stable duplicate-designation message: {refusal}"
+    );
+    // The refusal generalizes beyond the minimal two-label witness.
+    let wider = lone_capture_label_sybil_arm(3);
+    assert!(
+        execute(&wider)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate anchor designation for node captured")
     );
 }
 

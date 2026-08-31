@@ -5,7 +5,7 @@ use std::{
 
 use pretty_assertions::assert_eq;
 use ratahq_standing_propagation_oracle::{
-    execute,
+    OracleError, execute,
     model::{
         Anchor, ControlDisposition, Edge, InputKind, METHOD_FAMILY, Manifest, ModeScope, Node,
         Parameters, ResourceBudget, SCHEMA_VERSION, StopReason,
@@ -406,4 +406,101 @@ fn refuses_unknown_control_anchor_cap_conflict_and_unknown_json_fields() {
         .unwrap()
         .insert("runtime_override".into(), serde_json::json!(true));
     assert!(serde_json::from_value::<Manifest>(serialized).is_err());
+}
+
+/// The public execution seam must return a typed `Invalid` refusal and no
+/// artifact for any manifest that designates the same node as an anchor more
+/// than once, whatever the second entry changes.
+fn assert_duplicate_anchor_refusal(manifest: &Manifest) {
+    let error = execute(manifest).unwrap_err();
+    assert!(
+        matches!(error, OracleError::Invalid(_)),
+        "a duplicate anchor designation must be a typed Invalid refusal: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate anchor designation for node a"),
+        "the refusal must carry the stable duplicate-designation message: {error}"
+    );
+}
+
+#[test]
+fn refuses_duplicate_anchor_designation_for_one_node() {
+    // An identical second entry refuses; execute returns no artifact.
+    let mut identical = base_manifest();
+    identical.anchors.push(identical.anchors[0].clone());
+    assert_duplicate_anchor_refusal(&identical);
+
+    // The same node under a different anchor-group label refuses.
+    let mut relabeled = base_manifest();
+    relabeled.anchors.push(Anchor {
+        anchor_group: "synthetic-anchor:second-label".into(),
+        ..relabeled.anchors[0].clone()
+    });
+    assert_duplicate_anchor_refusal(&relabeled);
+
+    // The same node under a different dependency ID refuses.
+    let mut redeped = base_manifest();
+    redeped.anchors.push(Anchor {
+        dependency_id: "anchor-dependency:second".into(),
+        ..redeped.anchors[0].clone()
+    });
+    assert_duplicate_anchor_refusal(&redeped);
+
+    // The same node with a different raw weight refuses: no silent
+    // max-weight selection.
+    let mut reweighted = base_manifest();
+    reweighted.anchors.push(Anchor {
+        raw_weight: q("1/4"),
+        ..reweighted.anchors[0].clone()
+    });
+    assert_duplicate_anchor_refusal(&reweighted);
+
+    // Reordering the two entries refuses with the same error class and message.
+    let mut reordered = base_manifest();
+    let first = reordered.anchors[0].clone();
+    reordered.anchors = vec![
+        Anchor {
+            anchor_group: "synthetic-anchor:second-label".into(),
+            ..first.clone()
+        },
+        first,
+    ];
+    assert_duplicate_anchor_refusal(&reordered);
+}
+
+#[test]
+fn distinct_anchor_nodes_remain_accepted_and_conserved() {
+    // Two genuinely distinct anchor nodes execute through the public seam
+    // with exact conserved normalization and quarantine intact.
+    let mut manifest = base_manifest();
+    manifest
+        .nodes
+        .push(node("b", "principal:b", "principal:b", "1"));
+    manifest.anchors.push(Anchor {
+        node: "b".into(),
+        anchor_group: "synthetic-anchor:b".into(),
+        dependency_id: "anchor-dependency:b".into(),
+        raw_weight: q("1"),
+    });
+    let result = execute(&manifest).unwrap();
+    assert!(!result.artifact.production_authorized);
+    assert_eq!(
+        result.artifact.publication_state,
+        "quarantined-internal-experiment"
+    );
+    assert_eq!(result.artifact.anchor_vector["a"], q("1/2"));
+    assert_eq!(result.artifact.anchor_vector["b"], q("1/2"));
+    assert_eq!(
+        Rational::sum(result.artifact.anchor_vector.values()),
+        q("1")
+    );
+
+    // The canonical one-anchor manifest still executes to its pinned shape.
+    let canonical = execute(&base_manifest()).unwrap();
+    assert_eq!(canonical.artifact.contraction_l1, q("1/4"));
+    assert_eq!(canonical.artifact.anchor_vector["a"], q("1"));
+    assert_eq!(node_value(&canonical.artifact, 0, "a"), q("1/2"));
+    assert_eq!(node_value(&canonical.artifact, 1, "t"), q("1/8"));
 }

@@ -262,11 +262,18 @@ fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Node>, OracleError> 
     if manifest.anchors.is_empty() {
         return Err(OracleError::Invalid("anchor set must be nonempty".into()));
     }
+    let mut anchor_nodes = BTreeSet::new();
     for anchor in &manifest.anchors {
         if !nodes.contains_key(&anchor.node) {
             return Err(OracleError::Invalid(format!(
                 "anchor {} references unknown node {}",
                 anchor.anchor_group, anchor.node
+            )));
+        }
+        if !anchor_nodes.insert(anchor.node.clone()) {
+            return Err(OracleError::Invalid(format!(
+                "duplicate anchor designation for node {}",
+                anchor.node
             )));
         }
         if anchor.anchor_group.is_empty() || anchor.dependency_id.is_empty() {
