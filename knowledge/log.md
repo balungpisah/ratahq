@@ -1,5 +1,10 @@
 # Knowledge update log
 
+## 2026-08-31
+
+* **Quorum-credit falsification**: A six-scenario test-only probe computes exact consumer credit over the oracle's conserved anchor-group attribution. Quorum 2 reaches zero on the canonical lone captured-anchor cell while retaining the positive raw trace, but it also zeros honest single-source support. Two colluders remain indistinguishable from two honest groups, and a captured quorum-completing voice unlocks credited gain `1/12` against raw gain `1/48`; raising the quorum relocates the completion jackpot. The focused ledger closes 7/7 with 46 directly dependent tests. This is an abstention/credit rule and attack-cost dial, not capture detection, production wiring or a reversal of the direct-evidence/no-propagation decision.
+* **PostgreSQL 18.6 parity independently replayed**: The current 14-test `ratahq-store-postgres` semantic suite executed—not skipped—against a disposable `postgres:18.6` container and passed 14/14. The container was removed after the run. This closes the local validation caveat only; it does not advance a production-readiness row or establish deployment, failover, backup or restore behavior.
+
 ## 2026-08-29
 
 * **Standing successor v6 independent custody design**: An isolated read-only architecture audit of exact target `677e3fa` returns the verdict that the current repository boundary cannot support genuinely independent custody. Reconciliation with RFC 9180 corrects the relayed design: X25519 is not a signature key, HPKE supplies no replay prevention, and releasing plaintext seed to an operator-controlled process cannot prove one execution. The selected boundary adds an independent executor (optionally strengthened by attested confidential computation), countersigned trust anchors and witness split-view detection. `stored_claim_evidence_replays_into_two_live_process_capabilities` confirms V6R-BLK-02 without credential, key, receipt, nonce, signature, world, coordinate, authorization or protected-state access. This is a design input to a future exact-target review, not that review, and approves nothing.
