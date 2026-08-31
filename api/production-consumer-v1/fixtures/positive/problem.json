@@ -1,0 +1,1 @@
+{"type":"https://api.ratahq.test/problems/v1/malformed-request","title":"Bad Request","status":400,"code":"malformed-request","detail":"request refused","request_id":"rqh-0000000000000001"}

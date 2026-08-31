@@ -1,0 +1,23 @@
+{
+  "artifact_version": 1,
+  "reviews": [
+    {
+      "reviewer": "Carver",
+      "scope": "consumer-security-protocol",
+      "path": "readiness-evidence/production-consumer-path/reviews/security.md",
+      "sha256": "44f23aeb7ec662c9d74b8e1cd04356e880e55c2689036860a344a013b5e9ef3e",
+      "line_count": 14,
+      "verdict": "FIT_TO_CLOSE",
+      "findings": {"blocker": 0, "major": 0, "minor": 0, "note": 0}
+    },
+    {
+      "reviewer": "Raman",
+      "scope": "durability-process-operations",
+      "path": "readiness-evidence/production-consumer-path/reviews/durability.md",
+      "sha256": "f85f0e76da6c6772a8a335c506e4c821f0328ea585936a6cbc7051b2c2c0fa87",
+      "line_count": 14,
+      "verdict": "FIT_TO_CLOSE",
+      "findings": {"blocker": 0, "major": 0, "minor": 0, "note": 2}
+    }
+  ]
+}

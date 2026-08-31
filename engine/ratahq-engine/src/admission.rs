@@ -89,6 +89,7 @@ use crate::{
 /// Domain separator for the receipt signing message. It is part of the signed bytes, so a
 /// signature produced for any other RataHQ message cannot be replayed as a control receipt.
 pub const RECEIPT_SIGNING_DOMAIN: &str = "ratahq:control-receipt:v1";
+pub const RECEIPT_AUDIT_DIGEST_DOMAIN: &str = "ratahq:signed-control-receipt-audit:v1";
 
 /// Bytes of an ed25519 verification key, as a lowercase hex string of this length.
 const VERIFICATION_KEY_BYTES: usize = 32;
@@ -296,7 +297,9 @@ pub struct SignedControlReceipt {
 ///
 /// There is no public constructor and no `Deserialize`. The only way to obtain one is
 /// [`AuthorityPolicy::verify_receipt`], so a caller cannot hand admission an unverified
-/// assertion by building a struct literal or by parsing JSON.
+/// assertion by building a struct literal or by parsing JSON. Internally, the policy-set audit
+/// may materialize this value from its same-pass signed-receipt classification so that verified
+/// base provenance is reused rather than cryptographically checked once per requested subject.
 ///
 /// Authenticity is not truth: a verified receipt says the named issuer really made this
 /// assertion, never that the assertion is correct.
@@ -330,6 +333,8 @@ impl VerifiedControlReceipt {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReceiptRejection {
+    /// The receipt names a subject outside the exact requested population.
+    SubjectNotRequested,
     /// The issuer appears in no authority group of this policy. An actor-supplied identity
     /// is not an authority, whatever it asserts.
     IssuerNotAuthorized,
@@ -337,9 +342,44 @@ pub enum ReceiptRejection {
     MalformedSignature,
     /// The signature does not verify under the policy's key for that issuer.
     SignatureInvalid,
+    /// A configured issuer literally named itself as the subject.
+    SelfIssuer,
+    /// The signed evidence epoch differs from the requested subject's exact policy epoch.
+    EvidenceEpochMismatch,
+    /// The signed policy scope differs from the requested subject's exact policy scope.
+    PolicyScopeMismatch,
     /// The receipt was verified under a different policy's keys. Verification does not
     /// transfer between policies, whatever identifiers they share.
     ForeignPolicy,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "status", rename_all = "kebab-case")]
+pub enum SignedReceiptDisposition {
+    Admitted { authority_group: AuthorityGroupId },
+    Rejected { reason: ReceiptRejection },
+}
+
+/// Exact bounded audit for one distinct complete signed receipt. Exact duplicate bytes collapse
+/// here only for reporting; `occurrence_count` preserves how many supplied occurrences existed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedReceiptAudit {
+    pub signed_receipt_sha256: String,
+    pub occurrence_count: u64,
+    pub content_evidence_sha256: String,
+    pub subject: SubjectId,
+    pub issuer: IssuerId,
+    pub disposition: SignedReceiptDisposition,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionPolicyAudit {
+    pub policy_sha256: String,
+    pub evidence_epoch: EvidenceEpochId,
+    pub policy_scope: PolicyScopeId,
+    pub required_distinct_authority_groups: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +564,57 @@ impl AuthorityPolicy {
     fn fingerprint(&self) -> String {
         let bytes = serde_json::to_vec(&self.wire).unwrap_or_default();
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn audit(&self) -> AdmissionPolicyAudit {
+        AdmissionPolicyAudit {
+            policy_sha256: format!("sha256:{}", self.fingerprint()),
+            evidence_epoch: self.wire.evidence_epoch.clone(),
+            policy_scope: self.wire.policy_scope.clone(),
+            required_distinct_authority_groups: self.wire.required_distinct_authority_groups,
+        }
+    }
+
+    fn audit_signed_receipt(&self, signed: &SignedControlReceipt) -> SignedReceiptDisposition {
+        #[cfg(test)]
+        AUDIT_CLASSIFICATION_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+        let Some((authority_group, key)) = self.issuers.get(&signed.content.issuer) else {
+            return SignedReceiptDisposition::Rejected {
+                reason: ReceiptRejection::IssuerNotAuthorized,
+            };
+        };
+        let Some(signature_bytes) = decode_hex::<SIGNATURE_BYTES>(&signed.signature_hex) else {
+            return SignedReceiptDisposition::Rejected {
+                reason: ReceiptRejection::MalformedSignature,
+            };
+        };
+        let signature = Signature::from_bytes(&signature_bytes);
+        if key
+            .verify_strict(&signed.content.signing_message(), &signature)
+            .is_err()
+        {
+            return SignedReceiptDisposition::Rejected {
+                reason: ReceiptRejection::SignatureInvalid,
+            };
+        }
+        if signed.content.issuer.as_str() == self.wire.subject.as_str() {
+            return SignedReceiptDisposition::Rejected {
+                reason: ReceiptRejection::SelfIssuer,
+            };
+        }
+        if signed.content.evidence_epoch != self.wire.evidence_epoch {
+            return SignedReceiptDisposition::Rejected {
+                reason: ReceiptRejection::EvidenceEpochMismatch,
+            };
+        }
+        if signed.content.policy_scope != self.wire.policy_scope {
+            return SignedReceiptDisposition::Rejected {
+                reason: ReceiptRejection::PolicyScopeMismatch,
+            };
+        }
+        SignedReceiptDisposition::Admitted {
+            authority_group: authority_group.clone(),
+        }
     }
 
     /// Verify then admit. Receipts that fail verification are skipped, exactly as an
@@ -813,6 +904,18 @@ pub struct AdmittedControlSet {
     pub subjects: Vec<AdmittedSubjectControl>,
 }
 
+/// Complete deterministic provenance for one admission run. Each subject's inspectable audit
+/// and its fail-closed control coordinate are derived from the same `Admission` value, so a
+/// caller cannot accidentally report a second verification pass as provenance for the first.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionAudit {
+    pub admissions: BTreeMap<SubjectId, Admission>,
+    pub controls: AdmittedControlSet,
+    pub policies: BTreeMap<SubjectId, AdmissionPolicyAudit>,
+    pub signed_receipts: Vec<SignedReceiptAudit>,
+}
+
 // ---------------------------------------------------------------------------
 // Policy set.
 // ---------------------------------------------------------------------------
@@ -828,6 +931,11 @@ pub struct AdmittedControlSet {
 pub struct AdmissionPolicySet {
     policies: BTreeMap<SubjectId, AuthorityPolicy>,
     operator_principal: OperatorPrincipal,
+}
+
+#[cfg(test)]
+thread_local! {
+    static AUDIT_CLASSIFICATION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl From<AdmissionPolicySet> for BTreeMap<SubjectId, AuthorityPolicy> {
@@ -905,6 +1013,15 @@ impl AdmissionPolicySet {
         requested: &[SubjectId],
         receipts: &[SignedControlReceipt],
     ) -> Result<AdmittedControlSet, EngineError> {
+        Ok(self.audit_dispositions(requested, receipts)?.controls)
+    }
+
+    /// Derive controls and the complete per-subject receipt audit in one deterministic pass.
+    pub fn audit_dispositions(
+        &self,
+        requested: &[SubjectId],
+        receipts: &[SignedControlReceipt],
+    ) -> Result<AdmissionAudit, EngineError> {
         if requested.is_empty() {
             return Err(EngineError::EmptySubjectSet);
         }
@@ -916,24 +1033,133 @@ impl AdmissionPolicySet {
                 });
             }
         }
-        let subjects = population
-            .iter()
-            .map(|subject| {
-                let policy =
-                    self.policies
-                        .get(subject)
-                        .ok_or_else(|| EngineError::AdmissionRefused {
-                            subject: subject.to_string(),
-                            reason_class: REASON_ADMISSION_POLICY_ABSENT.to_owned(),
-                        })?;
-                policy.subject_control(receipts)
+        let mut policies = BTreeMap::new();
+        for subject in &population {
+            let policy =
+                self.policies
+                    .get(subject)
+                    .ok_or_else(|| EngineError::AdmissionRefused {
+                        subject: subject.to_string(),
+                        reason_class: REASON_ADMISSION_POLICY_ABSENT.to_owned(),
+                    })?;
+            policies.insert(subject.clone(), policy.audit());
+        }
+        let mut distinct = BTreeMap::<String, (&SignedControlReceipt, u64)>::new();
+        for receipt in receipts {
+            let digest = signed_receipt_digest(receipt);
+            distinct
+                .entry(digest)
+                .and_modify(|(_, occurrences)| *occurrences = occurrences.saturating_add(1))
+                .or_insert((receipt, 1));
+        }
+        // A receipt is bound to exactly one signed subject. Classify each distinct complete
+        // signed value once under that subject's policy, then reuse the annotation for both the
+        // per-subject admission and the run-level provenance. Exact byte duplicates retain an
+        // occurrence count but never repeat signature verification.
+        let classified = distinct
+            .into_iter()
+            .map(|(signed_receipt_sha256, (receipt, occurrence_count))| {
+                let disposition = if !population.contains(&receipt.content.subject) {
+                    SignedReceiptDisposition::Rejected {
+                        reason: ReceiptRejection::SubjectNotRequested,
+                    }
+                } else {
+                    self.policies.get(&receipt.content.subject).map_or(
+                        SignedReceiptDisposition::Rejected {
+                            reason: ReceiptRejection::SubjectNotRequested,
+                        },
+                        |policy| policy.audit_signed_receipt(receipt),
+                    )
+                };
+                (
+                    signed_receipt_sha256,
+                    receipt,
+                    occurrence_count,
+                    disposition,
+                )
             })
-            .collect::<Result<Vec<_>, EngineError>>()?;
-        Ok(AdmittedControlSet {
-            operator_principal: self.operator_principal.clone(),
-            subjects,
+            .collect::<Vec<_>>();
+        let mut admissions = BTreeMap::new();
+        let mut subjects = Vec::with_capacity(population.len());
+        for subject in &population {
+            let policy =
+                self.policies
+                    .get(subject)
+                    .ok_or_else(|| EngineError::AdmissionRefused {
+                        subject: subject.to_string(),
+                        reason_class: REASON_ADMISSION_POLICY_ABSENT.to_owned(),
+                    })?;
+            let fingerprint = policy.fingerprint();
+            let mut verified = Vec::new();
+            let mut cryptographic_rejections = BTreeMap::<ReceiptRejection, u64>::new();
+            for (_, receipt, occurrence_count, disposition) in &classified {
+                if &receipt.content.subject != subject {
+                    continue;
+                }
+                match disposition {
+                    SignedReceiptDisposition::Admitted { .. } => {
+                        verified.push(VerifiedControlReceipt {
+                            content: receipt.content.clone(),
+                            verifying_policy_fingerprint: fingerprint.clone(),
+                        })
+                    }
+                    SignedReceiptDisposition::Rejected { reason }
+                        if matches!(
+                            reason,
+                            ReceiptRejection::IssuerNotAuthorized
+                                | ReceiptRejection::MalformedSignature
+                                | ReceiptRejection::SignatureInvalid
+                        ) =>
+                    {
+                        *cryptographic_rejections.entry(*reason).or_default() += *occurrence_count;
+                    }
+                    SignedReceiptDisposition::Rejected { .. } => {}
+                }
+            }
+            let mut admission = policy.admit_verified(&verified);
+            for (reason, count) in cryptographic_rejections {
+                *admission.rejected_receipts.entry(reason).or_default() += count;
+            }
+            subjects.push(admission.clone().into_subject_control(policy)?);
+            admissions.insert(subject.clone(), admission);
+        }
+        let signed_receipts = classified
+            .into_iter()
+            .map(
+                |(signed_receipt_sha256, receipt, occurrence_count, disposition)| {
+                    SignedReceiptAudit {
+                        signed_receipt_sha256,
+                        occurrence_count,
+                        content_evidence_sha256: receipt.content.evidence_digest(),
+                        subject: receipt.content.subject.clone(),
+                        issuer: receipt.content.issuer.clone(),
+                        disposition,
+                    }
+                },
+            )
+            .collect();
+        Ok(AdmissionAudit {
+            admissions,
+            controls: AdmittedControlSet {
+                operator_principal: self.operator_principal.clone(),
+                subjects,
+            },
+            policies,
+            signed_receipts,
         })
     }
+}
+
+fn signed_receipt_digest(receipt: &SignedControlReceipt) -> String {
+    let mut hasher = Sha256::new();
+    for field in std::iter::once(RECEIPT_AUDIT_DIGEST_DOMAIN)
+        .chain(receipt.content.identity_fields())
+        .chain(std::iter::once(receipt.signature_hex.as_str()))
+    {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    format!("sha256:{:x}", hasher.finalize())
 }
 
 // ---------------------------------------------------------------------------
@@ -2161,6 +2387,236 @@ mod tests {
                 .len(),
             64
         );
+    }
+
+    #[test]
+    fn admission_audit_and_controls_share_one_deterministic_decision() {
+        let policy = standard_policy();
+        let set =
+            AdmissionPolicySet::new(BTreeMap::from([(subject(SUBJECT), policy.clone())])).unwrap();
+        let corpus = two_group_corpus();
+        let audit = set
+            .audit_dispositions(&[subject(SUBJECT)], &corpus)
+            .unwrap();
+        assert_eq!(
+            audit.controls,
+            set.dispositions(&[subject(SUBJECT)], &corpus).unwrap()
+        );
+        let admission = audit.admissions.get(&subject(SUBJECT)).unwrap();
+        assert_eq!(admission.admitted_count(), 2);
+        for receipt in &corpus {
+            let admitted = admission
+                .admitted
+                .get(&receipt.content.evidence_digest())
+                .unwrap();
+            assert_eq!(admitted.issuer, receipt.content.issuer);
+        }
+        let first = serde_json::to_vec(&audit).unwrap();
+        let reordered = set
+            .audit_dispositions(
+                &[subject(SUBJECT)],
+                &corpus.iter().cloned().rev().collect::<Vec<_>>(),
+            )
+            .unwrap();
+        assert_eq!(first, serde_json::to_vec(&reordered).unwrap());
+    }
+
+    #[test]
+    fn every_signed_receipt_occurrence_has_one_exact_bounded_classification() {
+        let policy = policy_with(
+            SUBJECT,
+            &[
+                (GROUP_ALPHA, &[ALPHA_ONE, ALPHA_TWO]),
+                (GROUP_BETA, &[BETA_ONE]),
+                ("authority-group.self", &[SUBJECT]),
+            ],
+            2,
+        );
+        let set =
+            AdmissionPolicySet::new(BTreeMap::from([(subject(SUBJECT), policy.clone())])).unwrap();
+        let alpha = independence(ALPHA_ONE, SUBJECT);
+        let beta = independence(BETA_ONE, SUBJECT);
+        let outside = independence(ALPHA_ONE, OTHER_SUBJECT);
+        let unauthorized = independence(UNLISTED, SUBJECT);
+        let mut malformed = independence(ALPHA_TWO, SUBJECT);
+        malformed.signature_hex = "not-hex".to_owned();
+        let mut invalid = independence(ALPHA_TWO, SUBJECT);
+        invalid.signature_hex = "00".repeat(64);
+        let self_issuer = independence(SUBJECT, SUBJECT);
+        let stale = receipt_in(
+            ALPHA_TWO,
+            SUBJECT,
+            STALE_EPOCH,
+            SCOPE,
+            AssertedControl::Independent,
+        );
+        let wrong_scope = receipt_in(
+            ALPHA_TWO,
+            SUBJECT,
+            EPOCH,
+            WRONG_SCOPE,
+            AssertedControl::Independent,
+        );
+        let corpus = vec![
+            alpha.clone(),
+            beta,
+            outside,
+            unauthorized,
+            malformed,
+            invalid.clone(),
+            self_issuer,
+            stale,
+            wrong_scope,
+            alpha.clone(),
+        ];
+        let audit = set
+            .audit_dispositions(&[subject(SUBJECT)], &corpus)
+            .unwrap();
+        assert_eq!(audit.signed_receipts.len(), 9);
+        assert_eq!(
+            audit
+                .signed_receipts
+                .iter()
+                .map(|entry| entry.occurrence_count)
+                .sum::<u64>(),
+            corpus.len() as u64
+        );
+        let reasons = audit
+            .signed_receipts
+            .iter()
+            .filter_map(|entry| match entry.disposition {
+                SignedReceiptDisposition::Rejected { reason } => Some(reason),
+                SignedReceiptDisposition::Admitted { .. } => None,
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            reasons,
+            BTreeSet::from([
+                ReceiptRejection::SubjectNotRequested,
+                ReceiptRejection::IssuerNotAuthorized,
+                ReceiptRejection::MalformedSignature,
+                ReceiptRejection::SignatureInvalid,
+                ReceiptRejection::SelfIssuer,
+                ReceiptRejection::EvidenceEpochMismatch,
+                ReceiptRejection::PolicyScopeMismatch,
+            ])
+        );
+        let duplicate = audit
+            .signed_receipts
+            .iter()
+            .find(|entry| entry.content_evidence_sha256 == alpha.content.evidence_digest())
+            .unwrap();
+        assert_eq!(duplicate.occurrence_count, 2);
+        assert_eq!(
+            duplicate.signed_receipt_sha256,
+            signed_receipt_digest(&alpha)
+        );
+        assert!(matches!(
+            duplicate.disposition,
+            SignedReceiptDisposition::Admitted { ref authority_group }
+                if authority_group.as_str() == GROUP_ALPHA
+        ));
+        let invalid_audit = audit
+            .signed_receipts
+            .iter()
+            .find(|entry| entry.signed_receipt_sha256 == signed_receipt_digest(&invalid))
+            .unwrap();
+        assert_eq!(
+            invalid_audit.disposition,
+            SignedReceiptDisposition::Rejected {
+                reason: ReceiptRejection::SignatureInvalid
+            }
+        );
+        let policy_audit = audit.policies.get(&subject(SUBJECT)).unwrap();
+        assert_eq!(
+            policy_audit.policy_sha256,
+            format!("sha256:{}", policy.fingerprint())
+        );
+        assert_eq!(policy_audit.evidence_epoch, epoch(EPOCH));
+        assert_eq!(policy_audit.policy_scope, scope(SCOPE));
+        assert_eq!(policy_audit.required_distinct_authority_groups, 2);
+        assert_eq!(
+            audit.controls.subjects[0].disposition,
+            AdmittedDisposition::KnownIndependent
+        );
+        let bytes = serde_json::to_vec(&audit).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(&invalid.signature_hex));
+        let reversed = set
+            .audit_dispositions(
+                &[subject(SUBJECT)],
+                &corpus.iter().cloned().rev().collect::<Vec<_>>(),
+            )
+            .unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&reversed).unwrap());
+    }
+
+    #[test]
+    fn audit_classification_is_once_per_distinct_receipt_not_per_subject() {
+        let subjects = [SUBJECT, OTHER_SUBJECT, "synthetic-00011"];
+        let policies = subjects
+            .iter()
+            .map(|name| {
+                (
+                    subject(name),
+                    policy_with(name, &[(GROUP_ALPHA, &[ALPHA_ONE])], 1),
+                )
+            })
+            .collect();
+        let set = AdmissionPolicySet::new(policies).unwrap();
+        let first = independence(ALPHA_ONE, subjects[0]);
+        let second = independence(ALPHA_ONE, subjects[1]);
+        let third = independence(ALPHA_ONE, subjects[2]);
+        let mut malformed = independence(ALPHA_ONE, subjects[2]);
+        malformed.signature_hex = "not-hex".to_owned();
+        let corpus = vec![
+            first.clone(),
+            second,
+            first,
+            third,
+            malformed.clone(),
+            malformed,
+        ];
+
+        AUDIT_CLASSIFICATION_COUNT.with(|count| count.set(0));
+        let requested = subjects
+            .iter()
+            .map(|name| subject(name))
+            .collect::<Vec<_>>();
+        let audit = set.audit_dispositions(&requested, &corpus).unwrap();
+        let classifications = AUDIT_CLASSIFICATION_COUNT.with(std::cell::Cell::get);
+
+        assert_eq!(
+            classifications, 4,
+            "one classification per distinct signed value"
+        );
+        assert_eq!(audit.signed_receipts.len(), 4);
+        assert_eq!(
+            audit
+                .signed_receipts
+                .iter()
+                .map(|receipt| receipt.occurrence_count)
+                .sum::<u64>(),
+            corpus.len() as u64
+        );
+        assert!(
+            audit.controls.subjects.iter().all(|control| matches!(
+                control.disposition,
+                AdmittedDisposition::KnownIndependent
+            ))
+        );
+        assert_eq!(
+            audit.admissions[&subject(subjects[2])]
+                .rejected_receipts
+                .get(&ReceiptRejection::MalformedSignature),
+            Some(&2)
+        );
+        for name in &subjects[..2] {
+            assert!(
+                audit.admissions[&subject(name)]
+                    .rejected_receipts
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

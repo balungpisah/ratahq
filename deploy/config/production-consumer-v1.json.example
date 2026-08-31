@@ -1,0 +1,40 @@
+{
+  "config_version": 1,
+  "listen_address": "0.0.0.0:8791",
+  "public_issuer": "https://ratahq.example.invalid",
+  "public_audience": "ratahq-production-consumer-v1",
+  "operator_id": "replace-with-governed-operator-id",
+  "instance_id": "replace-with-stable-instance-id",
+  "custody_bundle": {
+    "path": "/run/secrets/ratahq/custody-bundle.json",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "genesis_plan": {
+    "path": "/run/config/ratahq/genesis-plan.json",
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "attempt": "genesis-attempt-one"
+  },
+  "management_bootstrap": {
+    "path": "/run/secrets/ratahq/management-bootstrap.json",
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "assurance_catalog": {
+    "profiles": {
+      "assurance.passkey.v1": {
+        "profile": "assurance.passkey.v1",
+        "factor_class": "passkey",
+        "permitted_provider_namespaces": ["namespace.first-party"],
+        "requires_user_verification": true,
+        "absolute_session_lifetime_seconds": 3600,
+        "idle_session_lifetime_seconds": 900,
+        "rank": 10,
+        "step_up_boundaries": ["export"]
+      }
+    },
+    "recovery_assurance_ceiling": "assurance.passkey.v1"
+  },
+  "max_authentication_fact_age_seconds": 300,
+  "provider_routes": [],
+  "max_request_bytes": 1048576,
+  "shutdown_grace_seconds": 30
+}

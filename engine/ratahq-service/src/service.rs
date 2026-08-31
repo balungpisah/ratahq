@@ -24,6 +24,8 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use ratahq_authn::domain::UnixSeconds;
 use ratahq_authn::{
     AssuranceCatalog, RevocationCause,
@@ -42,7 +44,8 @@ use ratahq_authz::{
 };
 use ratahq_engine::OperatorPrincipal;
 use ratahq_tenancy::{
-    domain::{ApplicationLifecycleState, RegistryRole},
+    GenesisPlanDigest, GenesisRegistryPlan,
+    domain::{ApplicationLifecycleState, AttemptId, RegistryRole},
     registry::ApplicationRegistry,
 };
 
@@ -54,6 +57,7 @@ use ratahq_identity::{
 };
 
 use crate::{
+    client_auth::{ClientAuthAuthority, ClientAuthState},
     custody::{CustodyMaterial, ServiceCustody},
     directory::{EnrolledPrincipal, PrincipalDirectory},
     directory_snapshot::SealedDirectorySnapshot,
@@ -102,6 +106,37 @@ impl InstanceId {
     }
 }
 
+/// One local operator approval fixed in startup configuration before durable genesis can run.
+///
+/// This is deliberately configuration, not an external-custody claim: it proves only that the
+/// caller of [`crate::persistence::PersistedService::genesis`] submitted the exact attempt and
+/// complete tenancy plan selected by the local operator at startup. Fields are private and the
+/// digest is computed by the checked constructor, so neither coordinate can be substituted after
+/// configuration is built.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalGenesisApproval {
+    attempt: AttemptId,
+    plan_digest: GenesisPlanDigest,
+}
+
+impl LocalGenesisApproval {
+    /// Approve exactly `attempt` and the complete canonical digest of `plan`.
+    pub fn new(attempt: AttemptId, plan: &GenesisRegistryPlan) -> Result<Self, ServiceError> {
+        Ok(Self {
+            attempt,
+            plan_digest: plan.canonical_digest()?,
+        })
+    }
+
+    pub fn attempt(&self) -> &AttemptId {
+        &self.attempt
+    }
+
+    pub fn plan_digest(&self) -> &GenesisPlanDigest {
+        &self.plan_digest
+    }
+}
+
 /// Everything the service needs to start. All of it is operator-supplied configuration; none of
 /// it comes from an artifact the service later reads.
 pub struct ServiceConfig {
@@ -119,6 +154,11 @@ pub struct ServiceConfig {
     /// dimension — a permit for *any* tenant authorized them. Naming the control scope in
     /// configuration gives them one without inventing policy the contracts do not state.
     pub control_scope: (TenantId, ApplicationId),
+    /// The optional, exact local approval that permits this startup to perform durable genesis.
+    ///
+    /// `None` is appropriate for a service that will not initialize a durable registry. It makes
+    /// [`crate::persistence::PersistedService::genesis`] refuse before staging any candidate.
+    pub local_genesis_approval: Option<LocalGenesisApproval>,
     pub handle_key: HandleDerivationKey,
     pub custody: CustodyMaterial,
     pub assurance_catalog: AssuranceCatalog,
@@ -203,7 +243,15 @@ pub struct RataHqService {
     pdp: PolicyDecisionPoint,
     directory: PrincipalDirectory,
     registry: ApplicationRegistry,
+    client_auth: ClientAuthAuthority,
+    pending_operation: Option<PendingOperation>,
     custody: ServiceCustody,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingOperation {
+    pub record: ratahq_store::OperationRecord,
+    pub prune_before_unix_seconds: u64,
 }
 
 impl std::fmt::Debug for RataHqService {
@@ -253,6 +301,8 @@ impl RataHqService {
                 pdp: PolicyDecisionPoint::new(),
                 directory: PrincipalDirectory::new(),
                 registry: ApplicationRegistry::new(),
+                client_auth: ClientAuthAuthority::new(),
+                pending_operation: None,
                 custody,
             },
             MaintenanceToken { binding },
@@ -262,6 +312,53 @@ impl RataHqService {
     /// The public verification halves of the service's keys, for an operator to record.
     pub fn published_verification_keys(&self) -> crate::custody::PublishedVerificationKeys {
         self.custody.published_verification_keys()
+    }
+
+    pub(crate) fn client_authority(&self) -> &ClientAuthAuthority {
+        &self.client_auth
+    }
+
+    pub(crate) fn client_authority_mut(&mut self) -> &mut ClientAuthAuthority {
+        &mut self.client_auth
+    }
+
+    pub(crate) fn stage_pending_operation(
+        &mut self,
+        pending: PendingOperation,
+    ) -> Result<(), ServiceError> {
+        if self.pending_operation.replace(pending).is_some() {
+            return Err(ServiceError::StartRefused {
+                detail: "one service command attempted to publish multiple operation results"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Register a consumer application after the workload-management authority has already
+    /// authenticated and fixed the role. No caller-supplied role reaches this seam.
+    pub(crate) fn registry_consumer_registration(
+        &mut self,
+        request: ratahq_tenancy::registry::RegisterApplication,
+    ) -> Result<ratahq_tenancy::domain::ApplicationId, ServiceError> {
+        Ok(self.registry.register_application(request)?)
+    }
+
+    pub(crate) fn registry_consumer_tenant_registration(
+        &mut self,
+        record: ratahq_tenancy::record::TenantRecord,
+    ) -> Result<(), ServiceError> {
+        Ok(self.registry.register_tenant(
+            record,
+            ratahq_tenancy::domain::RegistryRole::TenantApplicationAdministrator,
+        )?)
+    }
+
+    pub(crate) fn registry_consumer_transition(
+        &mut self,
+        request: ratahq_tenancy::registry::TransitionApplication,
+    ) -> Result<(), ServiceError> {
+        Ok(self.registry.transition(request)?)
     }
 
     /// Read-only view of the enrolled principals.
@@ -636,24 +733,20 @@ impl RataHqService {
         self.registry.clone()
     }
 
-    /// Reinstall a checkpoint taken by [`Self::registry_checkpoint`].
+    /// Install a detached registry candidate after its exact sealed bytes are known durable.
     ///
-    /// Takes no signature because the value never left this process — it is the registry this
-    /// service held moments ago, not bytes from anywhere. Restoring bytes still goes through
-    /// [`Self::install_restored_registry`], which verifies.
-    pub(crate) fn rollback_registry(&mut self, checkpoint: ApplicationRegistry) {
-        self.registry = checkpoint;
+    /// Keeping this operation synchronous is important: the genesis candidate never becomes
+    /// resolvable through [`Self::registry`] while a store future is pending or cancellable.
+    pub(crate) fn install_registry_candidate(&mut self, candidate: ApplicationRegistry) {
+        self.registry = candidate;
     }
 
-    /// Seal just the registry, for the durable write path.
-    ///
-    /// Separate from [`Self::seal`] because the store persists the registry alone: sealing the
-    /// whole service to write one component would be wasted work and would imply the rest is
-    /// durable, which it is not.
-    pub(crate) fn seal_registry(
+    /// Seal a detached candidate without first exposing it as live service state.
+    pub(crate) fn seal_registry_candidate(
         &self,
+        candidate: &ApplicationRegistry,
     ) -> Result<ratahq_tenancy::snapshot::SealedRegistrySnapshot, ServiceError> {
-        Ok(self.registry.seal(self.custody.registry_snapshot())?)
+        Ok(candidate.seal(self.custody.registry_snapshot())?)
     }
 
     /// Install a registry restored from durable state, verifying it under configured custody.
@@ -679,9 +772,17 @@ impl RataHqService {
     /// `revision` is the durable store revision this state is anchored to — the one the caller
     /// last read from or wrote to the store. It is a field of the signed binding, not metadata
     /// beside it, so restore can refuse a sealed state whose revision is not current: the
-    /// signature proves the five components and this revision were sealed as one.
+    /// signature proves the six components and this revision were sealed as one.
     pub fn seal(
         &self,
+        revision: ratahq_store::SnapshotRevision,
+    ) -> Result<SealedServiceState, ServiceError> {
+        self.seal_with_registry(&self.registry, revision)
+    }
+
+    fn seal_with_registry(
+        &self,
+        registry: &ApplicationRegistry,
         revision: ratahq_store::SnapshotRevision,
     ) -> Result<SealedServiceState, ServiceError> {
         let Self {
@@ -689,7 +790,6 @@ impl RataHqService {
             sessions,
             pdp,
             directory,
-            registry,
             custody,
             ..
         } = self;
@@ -704,6 +804,12 @@ impl RataHqService {
         let sessions_sealed = sessions.seal(custody.authn_snapshot())?;
         let decisions_sealed = pdp.seal(custody.authz_snapshot())?;
         let registry_sealed = registry.seal(custody.registry_snapshot())?;
+        let client_authority =
+            serde_json::to_vec(&self.client_auth.snapshot()).map_err(|error| {
+                ServiceError::StartRefused {
+                    detail: format!("the client authority did not serialize: {error}"),
+                }
+            })?;
 
         let binding_signature_hex = custody.directory_snapshot().sign_message(
             &crate::directory_snapshot::state_binding_message(
@@ -713,6 +819,7 @@ impl RataHqService {
                     &decisions_sealed.snapshot,
                     &directory_bytes,
                     &registry_sealed.snapshot,
+                    &client_authority,
                 ],
                 revision,
             ),
@@ -723,6 +830,7 @@ impl RataHqService {
             sessions: sessions_sealed,
             decisions: decisions_sealed,
             registry: registry_sealed,
+            client_authority,
             directory: SealedDirectorySnapshot {
                 snapshot: directory_bytes,
                 signature_hex,
@@ -730,6 +838,118 @@ impl RataHqService {
             binding_signature_hex,
             revision,
         })
+    }
+
+    /// Stage one arbitrary service command as a sealed candidate and restore the live checkpoint.
+    ///
+    /// The returned candidate is not installed. Persistence may await safely after this returns:
+    /// cancellation leaves the live service at `current_revision`, while the wrapper remains
+    /// poisoned until the durable outcome is reconciled.
+    pub(crate) fn stage_command<Outcome>(
+        &mut self,
+        current_revision: ratahq_store::SnapshotRevision,
+        candidate_revision: ratahq_store::SnapshotRevision,
+        command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
+    ) -> Result<(Outcome, SealedServiceState, Option<PendingOperation>), ServiceError> {
+        let checkpoint = self.seal(current_revision)?;
+        self.pending_operation = None;
+        let genesis_before = self.registry.genesis_disposition().cloned();
+
+        let outcome = match command(self) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.install_sealed_candidate(&checkpoint, current_revision)?;
+                return Err(error);
+            }
+        };
+
+        if self.registry.genesis_disposition() != genesis_before.as_ref() {
+            self.install_sealed_candidate(&checkpoint, current_revision)?;
+            return Err(ServiceError::GenesisDispositionChanged);
+        }
+
+        let candidate = match self.seal(candidate_revision) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                self.install_sealed_candidate(&checkpoint, current_revision)?;
+                return Err(error);
+            }
+        };
+        let pending_operation = self.pending_operation.take();
+        self.install_sealed_candidate(&checkpoint, current_revision)?;
+        Ok((outcome, candidate, pending_operation))
+    }
+
+    /// Verify and atomically install every component of a staged service state.
+    pub(crate) fn install_sealed_candidate(
+        &mut self,
+        sealed: &SealedServiceState,
+        expected_revision: ratahq_store::SnapshotRevision,
+    ) -> Result<(), ServiceError> {
+        if sealed.revision != expected_revision {
+            return Err(ServiceError::StaleSealedState {
+                detail: format!(
+                    "sealed at revision {} but installation expected revision {}",
+                    sealed.revision, expected_revision
+                ),
+            });
+        }
+
+        self.custody.directory_verifying()?.verify_message(
+            &crate::directory_snapshot::state_binding_message(
+                [
+                    &sealed.identity.snapshot,
+                    &sealed.sessions.snapshot,
+                    &sealed.decisions.snapshot,
+                    &sealed.directory.snapshot,
+                    &sealed.registry.snapshot,
+                    &sealed.client_authority,
+                ],
+                sealed.revision,
+            ),
+            &sealed.binding_signature_hex,
+        )?;
+        self.custody
+            .directory_verifying()?
+            .verify_snapshot(&sealed.directory.snapshot, &sealed.directory.signature_hex)?;
+
+        let directory: PrincipalDirectory = serde_json::from_slice(&sealed.directory.snapshot)
+            .map_err(|error| ServiceError::DirectorySignatureInvalid {
+                detail: format!("the verified directory snapshot did not parse: {error}"),
+            })?;
+        let identity = IdentityRegister::restore_sealed(
+            &sealed.identity,
+            &ratahq_identity::snapshot::SnapshotVerifyingKey::from_configured_hex(
+                &self.custody.identity_snapshot().verification_key_hex(),
+            )?,
+        )?;
+        let sessions = SessionAuthority::restore_sealed(
+            &sealed.sessions,
+            &ratahq_authn::authority_snapshot::AuthoritySnapshotVerifyingKey::from_configured_hex(
+                &self.custody.authn_snapshot().verification_key_hex(),
+            )?,
+        )?;
+        let pdp = PolicyDecisionPoint::restore_sealed(
+            &sealed.decisions,
+            &ratahq_authz::snapshot::SnapshotVerifyingKey::from_configured_hex(
+                &self.custody.authz_snapshot().verification_key_hex(),
+            )?,
+        )?;
+        let registry = ApplicationRegistry::restore_sealed(
+            &sealed.registry,
+            &self.custody.registry_verifying()?,
+        )?;
+        let client_auth = restore_client_authority(&sealed.client_authority)?;
+
+        self.identity = identity;
+        self.sessions = sessions;
+        self.pdp = pdp;
+        self.directory = directory;
+        self.registry = registry;
+        self.client_auth = client_auth;
+        // Pending operation bytes are transaction-local and are never sealed into authority.
+        self.pending_operation = None;
+        Ok(())
     }
 
     /// Rehydrate a service from sealed state, under freshly established custody.
@@ -790,6 +1010,7 @@ impl RataHqService {
                     &sealed.decisions.snapshot,
                     &sealed.directory.snapshot,
                     &sealed.registry.snapshot,
+                    &sealed.client_authority,
                 ],
                 sealed.revision,
             ),
@@ -822,6 +1043,7 @@ impl RataHqService {
                 &custody.authz_snapshot().verification_key_hex(),
             )?,
         )?;
+        let client_auth = restore_client_authority(&sealed.client_authority)?;
 
         // This is sound ONLY because `ConstitutionalBootstrap` is a stateless unit type, so a
         // bootstrap taken from a throwaway register mints the same capabilities as one taken
@@ -844,20 +1066,34 @@ impl RataHqService {
                 &sealed.registry,
                 &custody.registry_verifying()?,
             )?,
+            client_auth,
+            pending_operation: None,
             custody,
         })
     }
 }
 
+fn restore_client_authority(bytes: &[u8]) -> Result<ClientAuthAuthority, ServiceError> {
+    let state: ClientAuthState =
+        serde_json::from_slice(bytes).map_err(|error| ServiceError::StartRefused {
+            detail: format!("the bound client authority did not decode: {error}"),
+        })?;
+    Ok(ClientAuthAuthority::restore(state)?)
+}
+
 /// Every sealed component of the service's state, signed under the service's keys.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SealedServiceState {
     pub identity: ratahq_identity::snapshot::SealedRegisterSnapshot,
     pub sessions: ratahq_authn::authority_snapshot::SealedAuthoritySnapshot,
     pub decisions: ratahq_authz::snapshot::SealedPdpSnapshot,
     pub directory: SealedDirectorySnapshot,
     pub registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot,
-    /// A signature over the digests of all five components together, AND the revision.
+    /// Canonical client registration, grant, replay and token authority bytes. These bytes are
+    /// not trusted alone: their digest is covered by `binding_signature_hex` and restore parses
+    /// them only after that six-component binding verifies.
+    pub client_authority: Vec<u8>,
+    /// A signature over the digests of all six components together, AND the revision.
     ///
     /// Each component proves it was sealed by this operator. Only this proves they were sealed
     /// at the same moment. Without it, components signed at different times can be spliced —
@@ -870,6 +1106,70 @@ pub struct SealedServiceState {
     /// check that silently skips itself. The revision is a field of the signed binding message,
     /// so this value cannot be rewritten without invalidating `binding_signature_hex`.
     pub revision: ratahq_store::SnapshotRevision,
+}
+
+const SEALED_SERVICE_STATE_FORMAT_VERSION: u32 = 4;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SealedServiceStateWire {
+    format_version: u32,
+    identity: ratahq_identity::snapshot::SealedRegisterSnapshot,
+    sessions: ratahq_authn::authority_snapshot::SealedAuthoritySnapshot,
+    decisions: ratahq_authz::snapshot::SealedPdpSnapshot,
+    directory: SealedDirectorySnapshot,
+    registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot,
+    client_authority: Vec<u8>,
+    binding_signature_hex: String,
+    revision: u64,
+}
+
+impl SealedServiceState {
+    /// Encode the complete opaque store payload. The explicit version makes legacy-incomplete
+    /// and future formats fail closed instead of being interpreted as current authority.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ServiceError> {
+        serde_json::to_vec(&SealedServiceStateWire {
+            format_version: SEALED_SERVICE_STATE_FORMAT_VERSION,
+            identity: self.identity.clone(),
+            sessions: self.sessions.clone(),
+            decisions: self.decisions.clone(),
+            directory: self.directory.clone(),
+            registry: self.registry.clone(),
+            client_authority: self.client_authority.clone(),
+            binding_signature_hex: self.binding_signature_hex.clone(),
+            revision: self.revision.0,
+        })
+        .map_err(|error| ServiceError::StartRefused {
+            detail: format!("the complete sealed service state did not serialize: {error}"),
+        })
+    }
+
+    /// Decode the complete opaque store payload. Cryptographic and semantic revalidation still
+    /// happens in [`RataHqService::restore_sealed`] or `install_sealed_candidate`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ServiceError> {
+        let wire: SealedServiceStateWire =
+            serde_json::from_slice(bytes).map_err(|error| ServiceError::StartRefused {
+                detail: format!("the complete sealed service state did not decode: {error}"),
+            })?;
+        if wire.format_version != SEALED_SERVICE_STATE_FORMAT_VERSION {
+            return Err(ServiceError::StartRefused {
+                detail: format!(
+                    "sealed service state format version {} is unsupported; expected {}",
+                    wire.format_version, SEALED_SERVICE_STATE_FORMAT_VERSION
+                ),
+            });
+        }
+        Ok(Self {
+            identity: wire.identity,
+            sessions: wire.sessions,
+            decisions: wire.decisions,
+            directory: wire.directory,
+            registry: wire.registry,
+            client_authority: wire.client_authority,
+            binding_signature_hex: wire.binding_signature_hex,
+            revision: ratahq_store::SnapshotRevision(wire.revision),
+        })
+    }
 }
 
 /// What a command produced, together with the obligations its permit named.
@@ -981,10 +1281,11 @@ impl RataHqService {
     ///
     /// This is the pipeline for registry commands, but it is not the *only* way to reach the
     /// registry: [`Self::registry_administration`] hands out `&mut` access to a holder of a
-    /// [`MaintenanceToken`], and bootstrap needs that. What this method guarantees is narrower
-    /// and worth stating exactly — a caller *without* the token has no mutable path to the
-    /// registry, and every command that goes through here has its action authorized and its
-    /// role derived rather than supplied.
+    /// [`MaintenanceToken`] for explicit local-custody post-handoff maintenance. Typed durable
+    /// genesis does not receive or expose that token. What this method guarantees is narrower
+    /// and worth stating exactly — a caller *without* the token has no mutable maintenance path
+    /// to the registry, and every command that goes through here has its action authorized and
+    /// its role derived rather than supplied.
     pub(crate) fn admit_registry<Outcome>(
         &mut self,
         presented: &SessionId,

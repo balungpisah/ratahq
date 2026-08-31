@@ -227,6 +227,7 @@ fn config(directory_snapshot: [u8; 32]) -> ServiceConfig {
         operator: OperatorPrincipal::new("operator-principal").unwrap(),
         instance_id: InstanceId::new("instance-journey-v1").unwrap(),
         control_scope: (authz_tenant(), authz_application()),
+        local_genesis_approval: None,
         handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
         custody: CustodyMaterial {
             identity_snapshot: IDENTITY_SECRET,
@@ -956,6 +957,7 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
         decisions: sealed.decisions.clone(),
         directory: sealed.directory.clone(),
         registry: sealed.registry.clone(),
+        client_authority: sealed.client_authority.clone(),
         binding_signature_hex: sealed.binding_signature_hex.clone(),
         revision: sealed.revision,
     };
@@ -2009,6 +2011,7 @@ fn components_from_two_different_seals_cannot_be_spliced_into_one_restore() {
         sessions: second.sessions.clone(),
         decisions: second.decisions.clone(),
         registry: second.registry.clone(),
+        client_authority: second.client_authority.clone(),
         directory: first.directory.clone(),
         binding_signature_hex: second.binding_signature_hex.clone(),
         revision: second.revision,
@@ -2431,6 +2434,7 @@ fn probe_a_spliced_composite_never_becomes_a_service() {
         sessions: second.sessions,
         decisions: second.decisions,
         registry: second.registry,
+        client_authority: second.client_authority,
         directory: first.directory,
         binding_signature_hex: second.binding_signature_hex,
         revision: second.revision,

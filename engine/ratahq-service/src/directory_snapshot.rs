@@ -118,12 +118,12 @@ impl DirectorySnapshotVerifyingKey {
 
 /// Domain separator for the signature that binds a whole sealed service state together.
 ///
-/// `v2` because the signed payload gained the durable revision field: a `v1` binding signed
-/// only the five component digests, which proves the five were sealed together but not WHEN
-/// in the store's history — a complete older state still restored. The revision is a field
-/// of the signed message, not metadata beside it, so it cannot be stripped or rewritten
-/// while the signature still verifies.
-pub const SERVICE_STATE_SIGNING_DOMAIN: &str = "ratahq:service:sealed-state-binding:v2";
+/// `v5` binds the bounded multi-package and lifecycle authority. `v4` bound the
+/// bounded-retention/high-water authority after operation result bytes moved to the atomic store
+/// row. `v3` added client authority as a sixth digest.
+/// `v2` added the durable revision to the original five-component binding. A v2 signature
+/// therefore cannot authenticate a v3 composite with workload authority silently omitted.
+pub const SERVICE_STATE_SIGNING_DOMAIN: &str = "ratahq:service:sealed-state-binding:v5";
 
 /// A directory snapshot plus its detached signature.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -136,18 +136,18 @@ pub struct SealedDirectorySnapshot {
 /// The message that binds every component of a sealed service state to the others.
 ///
 /// Each component already carries its own signature, which proves that component was sealed by
-/// this operator. It does not prove the five were sealed *together*. Without this binding, a
+/// this operator. It does not prove the six were sealed *together*. Without this binding, a
 /// directory from an older snapshot can be spliced onto a newer session authority: every
 /// signature verifies individually, and a principal withdrawn in the newer state is restored
 /// with authority it no longer has.
 ///
 /// Nor does it prove the composite is *current*, which is why the store revision is a field of
-/// the signed message: sealing binds the five digests to the revision the durable row held at
+/// the signed message: sealing binds the six digests to the revision the durable row held at
 /// sealing time, and restore recomputes the same message from the sealed state's own revision.
 /// A revision outside the binding could be stripped while every signature still verified, and
 /// a complete OLDER state would restore.
 pub(crate) fn state_binding_message(
-    components: [&[u8]; 5],
+    components: [&[u8]; 6],
     revision: ratahq_store::SnapshotRevision,
 ) -> Vec<u8> {
     let mut fields: Vec<String> = components

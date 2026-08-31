@@ -1,0 +1,1 @@
+{"created_at_unix_seconds":1,"expected_client_epoch":1,"expected_key_epoch":1,"expected_grant_epoch":1,"action":{"action":"rotate-key","key_id":"key-two","verifying_key":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}}

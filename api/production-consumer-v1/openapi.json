@@ -1,0 +1,86 @@
+{
+  "openapi": "3.1.2",
+  "info": {
+    "title": "RataHQ Production Consumer API",
+    "version": "1.0.0-candidate",
+    "description": "Bounded authenticated workload onboarding and trust-manifest computation. Production admission is not implied."
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "servers": [{"url": "/api/v1"}],
+  "paths": {
+    "/token": {
+      "post": {
+        "operationId": "exchangeWorkloadToken",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/token-request.schema.json"}}}},
+        "responses": {
+          "200": {"description": "Opaque access token", "content": {"application/json": {"schema": {"$ref": "schemas/token-response.schema.json"}}}},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "415": {"$ref": "#/components/responses/Problem"},
+          "429": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/management/applications": {
+      "post": {
+        "operationId": "onboardApplicationWorkload",
+        "security": [{"workloadBearer": []}],
+        "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/management-onboarding-request.schema.json"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/OnboardingOperation"}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "409": {"$ref": "#/components/responses/Problem"}, "413": {"$ref": "#/components/responses/Problem"}, "415": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}, "429": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/management/operations/{operation_id}": {
+      "get": {
+        "operationId": "getManagementOperation",
+        "security": [{"workloadBearer": []}],
+        "parameters": [{"$ref": "#/components/parameters/OperationId"}],
+        "responses": {"200": {"$ref": "#/components/responses/OnboardingOperation"}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/management/clients/{client_id}/lifecycle": {
+      "post": {
+        "operationId":"manageClientLifecycle","security":[{"workloadBearer":[]}],
+        "parameters":[{"$ref":"#/components/parameters/ClientId"},{"$ref":"#/components/parameters/IdempotencyKey"}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/client-lifecycle-request.schema.json"}}}},
+        "responses":{"200":{"$ref":"#/components/responses/LifecycleOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"429":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}
+      }
+    },
+    "/management/client-lifecycle-operations/{operation_id}": {
+      "get":{"operationId":"getClientLifecycleOperation","security":[{"workloadBearer":[]}],"parameters":[{"$ref":"#/components/parameters/OperationId"}],"responses":{"200":{"$ref":"#/components/responses/LifecycleOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/trust/operations": {
+      "post": {
+        "operationId": "submitTrustInput",
+        "security": [{"workloadBearer": []}],
+        "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/trust-submission-request.schema.json"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/TrustOperation"}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "409": {"$ref": "#/components/responses/Problem"}, "413": {"$ref": "#/components/responses/Problem"}, "415": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}, "429": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    },
+    "/trust/operations/{operation_id}": {
+      "get": {
+        "operationId": "getTrustOperation",
+        "security": [{"workloadBearer": []}],
+        "parameters": [{"$ref": "#/components/parameters/OperationId"}],
+        "responses": {"200": {"$ref": "#/components/responses/TrustOperation"}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"workloadBearer": {"type": "http", "scheme": "bearer"}},
+    "parameters": {
+      "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": true, "description": "Opaque client-generated key with at least 128 bits from a CSPRNG; syntax alone cannot establish entropy.", "schema": {"type": "string", "minLength": 22, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}},
+      "OperationId": {"name": "operation_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+      "ClientId": {"name":"client_id","in":"path","required":true,"schema":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"}}
+    },
+    "responses": {
+      "Problem": {"description": "Typed refusal", "content": {"application/problem+json": {"schema": {"$ref": "schemas/problem.schema.json"}}}},
+      "OnboardingOperation":{"description":"Completed durable onboarding projection","content":{"application/json":{"schema":{"$ref":"schemas/onboarding-operation-response.schema.json"}}}},
+      "LifecycleOperation":{"description":"Completed durable lifecycle projection","content":{"application/json":{"schema":{"$ref":"schemas/lifecycle-operation-response.schema.json"}}}},
+      "TrustOperation":{"description":"Completed durable trust projection","content":{"application/json":{"schema":{"$ref":"schemas/trust-operation-response.schema.json"}}}}
+    }
+  }
+}

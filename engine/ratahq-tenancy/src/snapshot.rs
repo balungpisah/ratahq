@@ -43,6 +43,7 @@ use sha2::{Digest, Sha256};
 use crate::credential::CredentialLedger;
 use crate::domain::{ApplicationId, AttemptId, TenantId};
 use crate::error::TenancyError;
+use crate::genesis::GenesisRegistryState;
 use crate::lifecycle::LifecycleHistory;
 use crate::record::{ApplicationRecord, TenantRecord};
 
@@ -176,6 +177,11 @@ pub struct RegistrySnapshotDocument {
     /// singleton tenant still restores unchanged.
     #[serde(default)]
     pub(crate) singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
+    /// `None` only while decoding a snapshot written before this field existed. Restore classifies
+    /// a missing field from the registry contents, while every newly sealed snapshot writes an
+    /// explicit state.
+    #[serde(default)]
+    pub(crate) genesis: Option<GenesisRegistryState>,
 }
 
 /// Serialize a document to the bytes that get signed.

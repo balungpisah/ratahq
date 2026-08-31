@@ -745,3 +745,428 @@ Depth: tree 4   Mode: orchestrated protocol implementation
 - 2026-08-31: The quorum-credit experiment closes 7/7. Six test-only scenarios show that quorum 2 credits the canonical lone captured-anchor cell exactly zero while preserving its positive raw trace, but necessarily excludes honest single-source support; two colluders pass quorum 2 exactly like two honest groups, and a captured quorum-completing voice unlocks `1/12` credited gain against `1/48` raw gain. The 46-test dependent chain passes. No library source changes, production wiring, algorithm selection or reversal of the direct-evidence/no-propagation decision follows.
 - 2026-08-31: The trimmed-tail repair experiment closes 12/12 after independent validation strengthens the evaluator counterfactual and narrows a repeated-label attack to the raw quarantined-oracle manifest seam. Ten scenarios and 473,865 exact-rational additions show that adding contribution `x` increases trimmed-tail credit by at most `x`; the captured quorum-completion jump falls from `1/12` to its own `1/24` contribution. Honest single-source credit remains zero, balanced two-source support retains half, threshold collusion remains indistinguishable, and the candidate remains test-only and unselected. The direct-evidence/no-propagation decision is unchanged.
 - 2026-08-31: The preserved raw-manifest label witness is hardened at the quarantined oracle's own seam. Manifest validation now requires each anchor node to appear at most once; any second designation of the same node returns a typed `Invalid` refusal (`duplicate anchor designation for node <node>`) before execution, regardless of anchor-group label, dependency ID, raw weight, or placement, with no silent deduplication. The former trimmed-tail two-label witness (previously `1/32` credit at quorum 2 from one captured node) is inverted into a refusal regression; five duplicate-form refusals, a distinct-node acceptance, and the pinned one-hop digest are added. This is one narrow malformed-manifest refusal invariant, not capture detection, Sybil resistance or production readiness: hidden control across genuinely distinct nodes remains byte-identical and unresolved, trimmed-tail/quorum mathematics are unchanged, quarantine and production-authorization behavior are unchanged, and the production engine's pre-existing per-subject uniqueness seam (`engine/ratahq-engine/src/pipeline.rs`, `canonical_anchors` refusing `EngineError::DuplicateAnchorDesignation`) is cited and left unmodified.
+
+## Minimal durable genesis/bootstrap path
+
+### Contract
+
+Implement the smallest honest epoch-one path needed to create the first management tenant and
+application through the owning service. The durable registry is the publication boundary. A caller
+supplies one checked `GenesisRegistryPlan` plus its attempt identity; startup configuration has already
+fixed the one locally approved attempt and complete-plan digest. Only after those values match does
+the service derive and consume an opaque, attempt- and plan-bound `GenesisCapability` internally.
+One atomic registry transition installs exactly one
+tenant and one application, persists a non-reopenable genesis disposition, and returns a receipt
+only after the durable snapshot is known to have committed. The `PersistedService` genesis API
+returns none of the capability, maintenance token, mutable registry, or a general bootstrap
+closure. The lower-level in-process `RataHqService` still has its pre-existing maintenance token
+and mutable registry administration seam; that is the explicitly scoped local-custody floor below.
+
+The path is local custody only. It does not claim an independent Root Release Authority, external
+custodians, real operator proof, a production identity provider, or a multi-owner ceremony. Those
+remain explicit release-integration dependencies behind this seam, not blockers to implementing
+and falsifying the local state machine.
+
+Local custody also means a holder of the configured registry signing secret plus direct store
+access can construct and write state outside the service. The capability and genesis gates protect
+the owning service's supported interface; they are not claimed to defend the service from its own
+custodian or a direct database writer.
+
+### Shared names, ownership, and refusal rules
+
+- `GenesisRegistryPlan`: deployment/genesis identity, expiry, and the exact tenant, application,
+  first credential reference, and credential expiry to install. `AttemptId` is the separate
+  one-shot coordinate bound beside the plan digest in approval, capability, disposition, and
+  receipt. Expiry is checked against the service call's supplied `now`; this local library does
+  not claim a trusted wall clock, and that limitation remains explicit until deployment supplies
+  one.
+- `LocalGenesisApproval`: startup configuration fixed before the call, bound to the one allowed
+  attempt and canonical complete-plan digest. It is honest local operator approval, not external
+  custody or independent authorization.
+- `GenesisCapability`: opaque, non-cloneable, non-deserializable, privately minted by the owning
+  service only after the call matches `LocalGenesisApproval`, then consumed by the transition.
+- `GenesisReceipt`: immutable attempt, plan digest, tenant, application, and the original durable
+  publication revision, which is stored in the genesis disposition rather than reconstructed from
+  a constant.
+- Tenancy owns the durable genesis disposition and registry invariants. Service owns capability
+  minting/consumption, atomic persistence, commit ambiguity handling, and the public entry point.
+- Same attempt plus the same complete-plan digest is idempotent and returns the already committed
+  receipt without re-executing. The same attempt with changed content, every different second
+  attempt, a partially initialized registry, expired plan, seal failure, revision conflict, or
+  unobservable durable outcome refuses without opening an alternate initialization path.
+- The store contract assigns the next registry revision exactly (`None -> 1`, `Some(r) -> r+1`).
+  Genesis records that predicted publication revision inside the staged disposition and requires
+  the write result/readback to match it. This also permits a safely restored legacy-empty row to
+  publish genesis at its real next revision without reopening any legacy non-empty registry.
+- Any non-successful persistence outcome rolls the in-memory genesis transition back before the
+  service can be observed. An unobservable outcome poisons the process and is resolved only by
+  restart/readback; it is never presented as either committed or safely retryable.
+- Genesis is applied to a staged registry clone. The live `RataHqService` installs that clone only
+  after an acknowledged or exact-byte readback-confirmed commit, so cancellation and every failure
+  path leave ordinary resolution unable to observe the candidate state.
+- The public generic `commit` path refuses while the durable registry has not completed genesis;
+  otherwise a separately obtained maintenance token plus an arbitrary commit closure could bypass
+  the typed entry point even after the old `bootstrap` method was removed.
+- Post-handoff maintenance administration remains an explicit local-custody residual floor of the
+  existing service. This task does not pretend to solve governance of ordinary administration;
+  it proves only that no supported service path can create or reopen genesis outside the typed
+  operation.
+- Successful handoff is irreversible across restart. The management application receives only its
+  declared registry capabilities; genesis itself grants no evidence, propagation, rating, subject,
+  disclosure, or search authority.
+
+### Depth tree
+
+1. Durable genesis/bootstrap path
+   1.1 Tenancy-owned genesis transition and snapshot revalidation
+       - gate: `gates/genesis-bootstrap/leaf-tenancy.md`
+   1.2 Owning-service capability and atomic durable entry point
+       - gate: `gates/genesis-bootstrap/leaf-service.md`
+   1.3 Adversarial integration, documentation correction, and whole-workspace validation
+       - gate: `gates/genesis-bootstrap/branch-integration.md`
+
+### File ownership
+
+- Tenancy leaf: `engine/ratahq-tenancy/**` only.
+- Service leaf: `engine/ratahq-service/**` only; it consumes the tenancy leaf's public seam.
+- Integration branch: `PLAN.md`, readiness evidence/docs, and genesis gate ledgers; production-code
+  repairs go back to the owning leaf rather than being patched around in documentation.
+
+### Status log
+
+- 2026-08-31: Contract and three executable gate ledgers written before implementation under the
+  `unlazy` discipline. The existing generic persisted bootstrap closure is treated as migration
+  input, not the target API: the completed public path must be typed and bounded.
+- 2026-08-31: Initial tenancy checkpoint centrally replayed at 7/7 gates: five focused genesis scenarios plus
+  153 library tests pass, and strict clippy is clean. The checked plan now binds deployment and
+  genesis identities, the exact tenant/application, first credential and both expiry fields; the
+  transition persists a signed-snapshot-revalidated disposition and treats exact retry as
+  idempotent while refusing changed or second attempts. Service capability and durable publication
+  remain the active leaf.
+- 2026-08-31: A fresh cold review found one upgrade defect in the tenancy leaf: a valid non-empty
+  snapshot written before the genesis field existed would refuse startup. The accepted repair
+  distinguishes an absent legacy field from an explicit state: missing+empty becomes eligible,
+  missing+nonempty restores as permanently genesis-ineligible, and explicit
+  never-attempted+nonempty still refuses. At that checkpoint the focused 5, full 158, and strict
+  clippy passed.
+- 2026-08-31: Publication revision is now a checked nonzero value persisted inside the signed
+  genesis disposition and returned unchanged by retry/restart; the service binds it to the Store
+  contract's exact next revision rather than guessing revision 1. A second cold review found that
+  service persistence still confused legacy-ineligible state with fresh state. The accepted repair
+  adds `ApplicationRegistry::requires_genesis()` so legacy-established registries remain ordinarily
+  maintainable without reopening genesis. Tenancy is 9/9 gates with 153 unit + 7 integration tests.
+- 2026-08-31: The owning service now requires startup-fixed `LocalGenesisApproval`, privately
+  consumes the matching capability, stages on a detached registry, and installs only after an
+  acknowledged or exact-readback-confirmed commit. Its 97 tests include revision exhaustion,
+  lost acknowledgement plus failed readback, cancellation before/after commit, legacy revision
+  2+ publication, exact retry after later writes, and legacy ordinary persistence. Strict clippy
+  is clean. A configured disposable PostgreSQL 18 container passed all 14 adapter semantics tests
+  without skips; final whole-branch adversarial closure remains active.
+- 2026-08-31: Genesis/bootstrap integration closes after two final independent read-only reviews
+  return fit-to-close with no supported-interface defect. All 26 scoped gates are met (9 tenancy,
+  10 service, 7 integration). The configured locked workspace passes 637 tests, including a real
+  PostgreSQL adapter run rather than a silent skip; strict workspace clippy, fmt, repository gates,
+  OKF coverage, and patch hygiene pass. This closes the maximal on-box local state machine only:
+  external custody, independently accountable approval, trusted deployment time, and a deployed
+  genesis/restart rehearsal remain release-integration dependencies, not reopened local blockers.
+
+## Production Consumer Path v1
+
+Depth: tree 5   Mode: unlazy orchestrated   NeuroArxiv mode: brownfield
+
+### Consumer contract
+
+This stage creates the first supported platform-consumer journey through a real process, the
+owning service, the repository-approved engine boundary, and PostgreSQL. It does not rename the
+localhost operator shell as a public API and does not promote any quarantined experiment.
+
+- **Process boundary:** the production binary uses `PostgresStore`, starts or restores the owning
+  service, completes the exact startup-approved durable genesis plan, and exposes versioned
+  `/api/v1` REST/JSON operations under the repository-selected OpenAPI 3.1.2 and JSON Schema
+  2020-12 contract bundle. The existing operator shell may remain testable, but it is not a
+  consumer path and its shared token authorizes no `/v1` operation.
+- **Authentication boundary:** a confidential client authenticates at the token endpoint with one
+  strict `private_key_jwt` profile. Issuer and subject are the registered client, audience is the
+  exact configured token endpoint, the algorithm/key are registry-selected rather than
+  input-selected, lifetime is bounded, and `jti` is mandatory and consumed atomically. The result
+  is a high-entropy opaque, short-lived, revocable token whose verifier and current authority live
+  only in server-side durable state. Client authentication grants no operation authority by itself.
+- **Authorization boundary:** every token and protected request resolves one exact client,
+  workload principal, application, owning tenant, environment, audience, purpose, scope, key
+  epoch, mandate/grant epoch, policy/root epoch and expiry. The workload variant has no fake human,
+  membership or subject. Missing, stale, ambiguous, revoked or cross-context authority refuses.
+- **Bootstrap boundary:** local startup configuration may install only the exact first management
+  client/workload mandate and minimum policy bound to the completed genesis application. The
+  maintenance capability remains process-private, is never accepted by HTTP, and is not needed by
+  any post-handoff management or consumer operation. External custody, independent approval and a
+  real operator ceremony remain release-integration dependencies.
+- **Onboarding boundary:** the authenticated and authorized management workload can consume one
+  of a bounded set of exact startup-approved tenant/application/client/workload packages through
+  one typed service operation. The service derives tenant, authority and ownership; the request
+  cannot name an acting role, choose a tenant, create an unapproved package or overwrite a server
+  record. Each package is independently one-use and the process proof includes two live tenants.
+- **Input boundary:** control/evidence/snapshot submissions have explicit byte, item, identifier,
+  rational and service-retention limits. The service derives all tenant/application/consumer
+  coordinates and rejects unknown fields, malformed content, foreign targets and unbounded work.
+- **Computation boundary:** the service invokes only the production engine's approved deterministic
+  roster, evidence-admission and snapshot-to-manifest rules. Because the repository decision is
+  direct evidence/no propagation and every production manifest withholds execution, the v1 result
+  is a typed `abstained/propagation-not-authorized` outcome containing two deliberately separate
+  deterministic streams: the receipt-level evidence-admission audit and the first-party-roster
+  derived manifest with its exact digest, direct observation edges, exclusions, control
+  dispositions, source coordinates and versions. Evidence admission never creates manifest edges.
+  The result contains no propagated score, terminal attribution or consumer-supplied execution
+  artifact.
+- **Operation boundary:** every mutation is scoped by `(client, application, tenant, API major,
+  operation kind, idempotency key)` and a canonical semantic fingerprint. Same key and fingerprint
+  returns the original durable result; different meaning conflicts. Staged immutable inputs are
+  not externally visible before the operation result is durable. Ambiguous acknowledgement is
+  reconciled by exact readback, never treated as absence.
+- **Durability boundary:** complete authoritative service state (registry, identity, sessions,
+  principal directory, policy, client/token/replay state) is sealed as one revision-bound
+  composite and restored only after signature, binding and PostgreSQL revision checks. The exact
+  operation result, including its derived manifest and complete bounded admission provenance,
+  survives process and PostgreSQL restart. This v1 consumer path does not separately retain raw
+  HTTP request inputs or evidence. Cooperative writers are fenced; direct SQL remains outside the
+  supported interface and deployment roles must deny it.
+- **Isolation boundary:** no request accepts an authoritative tenant/application coordinate from
+  the caller. Storage keys are application-scoped; reads are authorized before existence is
+  disclosed. Cross-tenant/application replays return a non-enumerating typed refusal.
+- **Refusal boundary:** malformed, unauthenticated, denied, stale, conflict, rate-limited,
+  dependency-unavailable, categorically-prohibited and abstaining outcomes have stable machine
+  codes and safe details. Production-authority forgery and artifact upload are categorically
+  refused on the consumer surface.
+
+### NeuroArxiv decision gate
+
+Mechanism: confidential subjectless workload authentication for a narrow OAuth-style API, with
+replay-safe restart and authorization kept separate. Constraints are Rust/Axum/PostgreSQL, no
+general identity provider, no bearer JWT authorization, no workload refresh token, and a small
+reversible integration surface.
+
+Searches covered `cs.CR` and `cs.NI`, OAuth client authentication, proof of possession,
+sender-constrained tokens, formal OAuth security and token replay over an unrestricted foundational
+window. Three papers were read in isolated agents at abstract level:
+
+- Fett, Kuesters and Schmitz, [A Comprehensive Formal Security Analysis of OAuth
+  2.0](https://arxiv.org/abs/1601.01229), score 8/10. Strength: it separates and formally states
+  authorization, authentication and session-integrity properties, including client credentials.
+  Trap: its abstract does not select `private_key_jwt`, persistence or RataHQ bindings.
+- Fett, Hosseyni and Kuesters, [An Extensive Formal Security Analysis of the OpenID Financial-grade
+  API](https://arxiv.org/abs/1901.11520), score 7/10. Strength: hardening-feature composition must be
+  modeled as a complete profile, not assumed safe individually. Trap: the abstract cannot justify
+  a concrete client method or deployment profile.
+- Teodori, [NEBULA: A Language-Independent Specification for Opaque Rotating Refresh
+  Tokens](https://arxiv.org/abs/2608.04115), score 5/10. Strength: server-side opaque credentials and
+  compare-and-set replay state have executable cross-language evidence. Trap: refresh tokens are
+  forbidden for this RataHQ workload profile, so only the state-transition pattern transfers.
+
+Selected path: one strict RFC 7523 `private_key_jwt` client-authentication profile plus opaque
+server-side access tokens and mandatory replay storage. This is an inference from the repository's
+selected asymmetric methods and the papers' profile-separation/state-machine lessons. RFC 7523 is
+the wire authority; its optional replay protection is tightened to mandatory by RataHQ's existing
+one-use requirement. mTLS loses for v1 because certificate termination, forwarding and lifecycle
+are deployment/ingress choices still open in the repository. DPoP loses because the repository
+keeps it a counter-candidate pending nonce, replay-cache, URI/method and proxy gates. Refresh-token
+rotation loses because workload refresh is categorically forbidden. Blockchain-backed tokens lose
+because they add an external consensus system without solving a measured repository gap.
+
+Preserve the existing authn/authz/tenancy engines and signed state formats. Add a narrow workload
+authority and persistence seam, strict transport adapter, and executable protocol fixtures. Rollback
+disables `/api/v1` and leaves the prior operator shell and durable records intact; it never reinterprets
+new records through the operator token. Load-bearing risk: a bespoke JWT profile can accidentally
+accept algorithm/key/claim ambiguity, so the implementation must parse into an untrusted wire form,
+select the registered algorithm/key before signature validation, reject duplicates/unknown fields,
+consume `jti` atomically and pass negative mutation fixtures. Open evidence thread: arXiv abstracts
+do not establish library-level JOSE correctness or deployment TLS custody; official standards,
+dependency review and later external security review remain required.
+
+### Public service seam
+
+The API leaf consumes only these owning-service concepts; transport types do not enter engine or
+store code:
+
+- `ClientAssertionRequest -> TokenOutcome` for strict confidential-client authentication and
+  workload-grant evaluation;
+- `ManagementOnboardingCommand -> OperationView<OnboardingResult>` for a bounded tenant,
+  application, client and workload package;
+- `ConsumerSubmissionCommand -> OperationView<TrustResult>` where `TrustResult` is either the
+  deterministic manifest/provenance plus typed abstention or a stable refusal;
+- `get_operation(authenticated_context, operation_id) -> OperationView` for retry/recovery.
+
+The store owns opaque sealed-service snapshots and application-scoped operation records. The
+consumer operation result contains the derived manifest and complete bounded admission provenance;
+pre-existing generic engine-input/manifest tables are not evidence that this consumer path writes
+raw inputs separately. The service owns validation, authentication, authorization, command
+fingerprints, result meaning and restore revalidation. The API owns HTTP
+extraction/status/problem mapping only.
+
+### Receipt-provenance repair decision
+
+The fresh consumer-security review falsified the first provenance shape: admitted receipts were
+identified by digest, but rejected receipts were only aggregated by reason and several
+applicability failures disappeared entirely. That cannot support the contract's claim that every
+submitted receipt has complete attribution. Because the repair changes the public result protocol,
+the decision was reopened through the NeuroArxiv brownfield method before implementation.
+
+- Lee, Ludaescher and Glavic, [Approximate Summaries for Why and Why-not
+  Provenance](https://arxiv.org/abs/2002.00084), establishes the completeness-versus-size tradeoff
+  for why/why-not provenance. Its approximate summaries are rejected here: v1 inputs are already
+  bounded, and approximation would contradict exact receipt attribution.
+- Calautti et al., [The Complexity of Why-Provenance for Datalog
+  Queries](https://arxiv.org/abs/2303.12773), treats input witnesses as the basis of an explanation
+  and warns that recursive provenance can be intractable. RataHQ's admission rule is bounded and
+  non-recursive, so an exact one-pass ledger is preferable to a recursive explanation graph.
+- Thazhath, Michalak and Hoang, [Harpocrates](https://arxiv.org/abs/2211.04741), motivates
+  fine-grained, integrity-preserving audit records while minimizing disclosure. Its blockchain and
+  zero-knowledge machinery are rejected because RataHQ already has one atomic, digest-verified
+  durable operation result and no measured need for external consensus or public verification.
+
+Selected repair: preserve the approved admission decision algorithm, but make its audit output
+exact. Every distinct submitted signed receipt receives a digest over its complete canonical signed
+form, an occurrence count, its content evidence digest, and exactly one admitted or typed rejected
+disposition. Rejections distinguish unknown requested subject, unauthorized issuer, malformed or
+invalid signature, literal self-issuer, evidence-epoch mismatch and policy-scope mismatch. Each
+requested subject also carries the exact policy fingerprint, evidence epoch, policy scope and
+threshold used for its result. Exact duplicate receipts remain collapsed for authority and are
+represented by their occurrence count; no raw signature or verifying key is returned. The bounded
+input ceiling bounds this ledger, and the durable operation bytes remain its integrity/restart
+anchor. A subject's legacy `rejected_receipts` aggregate counts only receipts whose signed subject
+is that subject; it never repeats an Alice signature failure in Bob's audit. Cross-subject and
+out-of-population receipts remain visible exactly once in the run-level signed-receipt ledger. This
+v1 audit-semantic clarification permits one cryptographic classification per distinct signed value
+without changing any admission disposition or control coordinate. Verification must prove one
+classification per distinct signed value, deterministic reordering/collapse semantics, unchanged
+decisions, closed schema parity, and byte-identical retry/restart.
+
+The same review also found that process-global retention capacities permitted one valid client to
+deny service to every other tenant. A second NeuroArxiv search compared multi-tenant resource
+isolation approaches. Griggs et al., [Delta Fair
+Sharing](https://arxiv.org/abs/2601.20030), frames isolation as bounding a well-behaved client's
+delay in receiving its fair share; Kunjir et al., [ROBUS](https://arxiv.org/abs/1504.06736), shows
+that shared finite resources require an explicitly multi-tenant allocation policy; and Thimmaraju
+et al., [MTS](https://arxiv.org/abs/2403.01862), emphasizes compartmentalization and complete
+mediation for tenant isolation. Dynamic schedulers, randomized allocation and new infrastructure
+compartments are rejected for this small sealed state machine. The selected bounded repair retains
+the global hard ceilings and adds deterministic per-client shares derived from the startup-fixed
+number of eligible client packages (including management). A client that exhausts its share is
+refused without consuming another client's reserved share; pruning and global ceilings still
+apply. Verification must saturate tenant A's operation, assertion and token shares independently
+and prove tenant B remains usable before and after restart.
+
+### Depth tree and ownership
+
+1. Production Consumer Path v1 ................................ `gates/production-consumer-v1/root.md`
+   1.1 Durable authority and replay state ...................... `gates/production-consumer-v1/node-authority.md`
+       1.1.1 Complete sealed service-state persistence ......... `gates/production-consumer-v1/leaf-service-state.md`
+       1.1.2 Strict client assertion/token authority ........... `gates/production-consumer-v1/leaf-client-auth.md`
+       1.1.3 PostgreSQL operation/replay persistence ............ `gates/production-consumer-v1/leaf-postgres.md`
+       1.1.4 Supported client lifecycle ......................... `gates/production-consumer-v1/leaf-client-lifecycle.md`
+   1.2 Consumer command and computation path ................... `gates/production-consumer-v1/node-consumer.md`
+       1.2.1 Owning-service onboarding and consumer command ..... `gates/production-consumer-v1/leaf-consumer-service.md`
+       1.2.2 Versioned HTTP contract and process binary ......... `gates/production-consumer-v1/leaf-api.md`
+       1.2.3 Authoritative public contract ....................... `gates/production-consumer-v1/leaf-public-contract.md`
+       1.2.4 Complete provenance and typed refusal ............... `gates/production-consumer-v1/leaf-provenance.md`
+       1.2.5 Two-live-tenant isolation ........................... `gates/production-consumer-v1/leaf-multitenant.md`
+   1.3 Release-candidate integration ........................... `gates/production-consumer-v1/node-release.md`
+       1.3.1 Real PostgreSQL process/restart journey ............ `gates/production-consumer-v1/leaf-process.md`
+       1.3.2 Operational packaging and readiness truth .......... `gates/production-consumer-v1/leaf-operations.md`
+       1.3.3 Two fresh adversarial reviews and repairs .......... `gates/production-consumer-v1/leaf-review.md`
+
+File ownership is disjoint during implementation:
+
+- Service-state leaf owns `engine/ratahq-service/src/persistence.rs`, service-state-specific tests,
+  and only the serialization derives/accessors needed for the composite snapshot.
+- Client-auth leaf owns new `engine/ratahq-service/src/client_auth.rs` and its focused tests.
+- PostgreSQL leaf owns `engine/ratahq-store/**`, `engine/ratahq-store-postgres/**`, and migrations.
+- Consumer-service leaf owns new `engine/ratahq-service/src/consumer.rs`, its tests, and minimal
+  exports/error additions in `ratahq-service`; shared `lib.rs`/`error.rs` edits are integrated by
+  the driver after leaf completion.
+- API leaf owns `engine/ratahq-api/src/lib.rs`, `error.rs`, `extract.rs`, new DTO/schema modules and
+  router-level tests; it does not own `main.rs`.
+- Process leaf owns `engine/ratahq-api/src/main.rs`, the process test and
+  `scripts/production-consumer/`.
+- Operations leaf owns new deployment/runbook/readiness artifacts in `deploy/`,
+  `knowledge/operations/` and `readiness-evidence/production-consumer-path/`.
+- The driver owns workspace manifests/lockfile, `PLAN.md`, root/branch gates, README/readiness-index
+  truth, cross-lane integration decisions and every final validation run.
+
+### Status log
+
+- 2026-08-31: Read-only audit found three disconnected layers: an in-memory shared-token operator
+  shell, an owning service with real in-process authority but registry-only persistence, and a real
+  PostgreSQL adapter unused by the process. No current process test crosses all three.
+- 2026-08-31: Algorithm audit fixes the production result at deterministic manifest derivation plus
+  typed `propagation-not-authorized` abstention. Consumer-supplied execution artifacts, numerical
+  comparators and the quarantined oracle remain outside the consumer surface.
+- 2026-08-31: Brownfield NeuroArxiv plus the repository protocol decisions select the narrow
+  `private_key_jwt`/opaque-token path above. Contract and executable Depth Tree are recorded before
+  implementation.
+- 2026-08-31: A retention audit found that permanently retaining every consumed assertion `jti`
+  avoids replay after clock rollback but contradicts the repository's finite record-retention
+  contract. A bounded NeuroArxiv follow-up found only mechanism-level support for retaining nonces
+  across a declared freshness window (for example, the temporary-access protocol in
+  [Distributed Deep Learning In Open Collaborations](https://arxiv.org/abs/2106.10207) retains a
+  nonce for twice its accepted clock window); the formal OAuth papers do not establish a safe
+  deletion horizon under arbitrary rollback. No cleanup default is therefore promoted yet. The
+  local release gate must combine a finite assertion lifetime, a persisted time-health/rollback
+  bound, and deletion only after the resulting non-replay horizon, or remain fail-closed at a
+  bounded replay-capacity limit. External retention policy cannot substitute for that local
+  mechanism, and operations documentation keeps it as an open local blocker until executable.
+- 2026-08-31: Atomic outcome integration decision. [Reliable State Machines](https://arxiv.org/abs/1902.09502)
+  supports persisting state and the per-input outcome as one recoverable transition;
+  [Building on Quicksand](https://arxiv.org/abs/0909.1788) is the counterexample against split
+  asynchronous publication; the [event-sourcing survey](https://arxiv.org/abs/2104.01146) warns
+  that adopting a new event log would add evolution and privacy burden. Selected mechanism: one
+  Store operation atomically compares the service revision, publishes the exact sealed candidate
+  and inserts the immutable scoped result, or returns the already-stored exact result without
+  advancing state. Result bodies leave the sealed client-authority component; only bounded
+  replay metadata and the monotonic retention anchor remain service-owned. No outbox, background
+  mirror, or second source of truth is introduced.
+- 2026-08-31: Retention decision. Consumer mutations carry a creation timestamp inside their
+  canonical fingerprint. Service-owned sealed configuration fixes maximum request age, maximum
+  future skew, replay horizon and capacity. A sealed clock high-water mark advances with durable
+  consequential transitions and refuses later mutation timestamps below that anchor. Read-only
+  authorization compares against the last durable anchor but does not persist a newer rejected
+  observation; deployment must therefore supply a non-rollback wall clock and alert on time-health
+  faults. Expired keys remain as bounded stale tombstones until their proven horizon, after
+  which state and PostgreSQL rows may be deleted atomically; an old request always refuses stale
+  and is never re-executed. Capacity refuses before mutation when no record is safely reclaimable.
+  This claims no locally created trusted wall clock: deployment time remains an external release
+  dependency.
+- 2026-08-31: PostgreSQL restart hard-problem escalation followed two unsuccessful serial repair
+  attempts. Three independent read-only lanes reproduced the failure, derived a mechanism, and
+  attacked the proposed guarantee. The deterministic first fault is the process gate's anonymous
+  Docker host-port mapping: `docker stop`/`start` changed the published endpoint while the running
+  API correctly retained its original database URL. A fixed-port control passed with the existing
+  SQLx pool, so timeout and pool-replacement proposals are rejected for that defect. The selected
+  gate repair allocates an explicit loopback port with bounded bind-race retries and proves the
+  published endpoint is byte-identical across restart. The falsifier also exposed a separate
+  production invariant: an outage-interrupted durable mutation intentionally poisons the in-memory
+  service until authoritative restart reconciliation, while readiness treated a busy service lock
+  as healthy and liveness could leave the pod stranded forever. The selected smallest safe repair
+  never clears ambiguous poison in place: busy means not-ready, runtime readiness proves writable
+  primary/DML posture, and unresolved poison terminates the process so the deployment supervisor or
+  process harness restarts from signed durable state. A regression must attempt a mutation during
+  outage, prove no false-ready interval, relaunch, reconcile the exact retry, accept a fresh write,
+  and repeat readback after another process restart. In-process poison clearing, longer waits, and
+  SELECT-only readiness are explicitly rejected.
+- 2026-08-31: Credential-lifecycle and multi-tenant contract audit reopened the protocol decision
+  gate. The OAuth formal analysis above requires authentication and authorization properties to
+  remain separate; Li, Safavi-Naini and Fong's
+  [capability authorization system](https://arxiv.org/abs/2211.04980) reinforces that access
+  tokens are bounded capabilities whose use remains subject to authorization context; workload
+  federation literature such as
+  [Avirneni](https://arxiv.org/abs/2504.14760) supports short-lived workload credentials but does
+  not define RataHQ tenant administration. Repository evidence already settles the smallest
+  credential repair: a currently authorized management workload may replace or disable only a
+  client in its own derived tenant, with expected client/key/grant epochs, atomic sealed-state
+  publication, and automatic invalidation of old assertions and tokens through the existing epoch
+  revalidation. Direct token deletion, bearer self-rotation, cross-tenant management, refresh
+  tokens, and a new identity provider lose. No repository evidence authorizes an ordinary tenant
+  manager to choose or create an arbitrary foreign tenant. The existing exact startup-approval
+  pattern supplies a narrower capability: startup seals a bounded set of complete one-use
+  tenant/application packages, and the management request may select only a package identifier
+  while the service derives every tenant and authority coordinate. V1 uses that mechanism for the
+  two-live-tenant proof; open-ended tenant administration remains unavailable rather than becoming
+  an optimistic super-tenant default.

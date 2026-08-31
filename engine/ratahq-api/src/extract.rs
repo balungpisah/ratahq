@@ -4,7 +4,7 @@
 use axum::{
     Json,
     extract::{FromRequest, FromRequestParts, Query, Request, rejection::JsonRejection},
-    http::{header::AUTHORIZATION, request::Parts},
+    http::{HeaderName, StatusCode, header, header::AUTHORIZATION, request::Parts},
 };
 use ratahq_store::Store;
 use serde::de::DeserializeOwned;
@@ -15,6 +15,47 @@ use crate::{AppState, error::ApiError};
 /// so a handler that names it cannot be reached without the gate having run.
 #[derive(Clone, Copy, Debug)]
 pub struct OperatorAuth;
+
+/// The one canonical consequential-request key. It is transport metadata rather than part of a
+/// domain-shaped JSON body, and duplicate header lines are refused rather than coalesced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IdempotencyKey(String);
+
+impl IdempotencyKey {
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl<S> FromRequestParts<S> for IdempotencyKey
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let name = HeaderName::from_static("idempotency-key");
+        let values = parts.headers.get_all(&name);
+        let mut iter = values.iter();
+        let value = iter.next().ok_or_else(|| ApiError::MalformedRequest {
+            reason: "Idempotency-Key header is required".to_owned(),
+        })?;
+        if iter.next().is_some() {
+            return Err(ApiError::MalformedRequest {
+                reason: "Idempotency-Key header must appear exactly once".to_owned(),
+            });
+        }
+        let value = value.to_str().map_err(|_| ApiError::MalformedRequest {
+            reason: "Idempotency-Key header is not valid ASCII".to_owned(),
+        })?;
+        if ratahq_service::validate_idempotency_key(value).is_err() {
+            return Err(ApiError::MalformedRequest {
+                reason: "Idempotency-Key must be 22..128 URL-safe opaque characters".to_owned(),
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
 
 /// Compare two byte strings without an early exit on the first differing byte.
 ///
@@ -73,13 +114,49 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let Json(value) =
-            Json::<T>::from_request(request, state)
-                .await
-                .map_err(|rejection: JsonRejection| ApiError::MalformedRequest {
-                    reason: rejection.body_text(),
-                })?;
+        let Json(value) = Json::<T>::from_request(request, state)
+            .await
+            .map_err(map_json_rejection)?;
         Ok(Self(value))
+    }
+}
+
+/// Consumer JSON extraction accepts exactly `application/json` (with no content-sniffed or
+/// structured-suffix alternative) before invoking serde. Endpoint-specific `DefaultBodyLimit`
+/// layers run before this extractor reads the body.
+#[derive(Debug)]
+pub struct StrictJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for StrictJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let content_type = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(ApiError::UnsupportedMediaType)?;
+        if !content_type.eq_ignore_ascii_case("application/json") {
+            return Err(ApiError::UnsupportedMediaType);
+        }
+        let Json(value) = Json::<T>::from_request(request, state)
+            .await
+            .map_err(map_json_rejection)?;
+        Ok(Self(value))
+    }
+}
+
+fn map_json_rejection(rejection: JsonRejection) -> ApiError {
+    match rejection.status() {
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => ApiError::UnsupportedMediaType,
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::PayloadTooLarge,
+        _ => ApiError::MalformedRequest {
+            reason: rejection.body_text(),
+        },
     }
 }
 

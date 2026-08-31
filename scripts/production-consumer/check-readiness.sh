@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+READINESS="$REPO_ROOT/operations/production-consumer-v1.md"
+
+fail() {
+    printf 'PRODUCTION_CONSUMER_READINESS_REFUSED: %s\n' "$*" >&2
+    exit 1
+}
+
+validate_readiness() {
+    local file=$1
+    [ -f "$file" ] || return 1
+    local required
+    for required in \
+        '^## Readiness truth and release dependencies$' \
+        'only closed when its' \
+        'leaf-service-state' \
+        'leaf-client-auth' \
+        'leaf-postgres' \
+        'leaf-consumer-service' \
+        'leaf-api' \
+        'leaf-process' \
+        'leaf-operations' \
+        'leaf-review' \
+        'node-authority' \
+        'node-consumer' \
+        'node-release' \
+        'G119' \
+        'G122' \
+        'propagation-not-authorized' \
+        'Hidden control and collusion remain observationally' \
+        'Real environment deployment evidence' \
+        'Independently governed production custody and approval' \
+        'Provider/ingress integration' \
+        'Independent security and privacy review' \
+        'Governed release admission' \
+        'future repository-approved propagation algorithm' \
+        'prevent a claim of actual production admission'; do
+        rg -q -- "$required" "$file" || return 1
+    done
+}
+
+validate_readiness "$READINESS" || fail 'readiness boundary or dependency list is incomplete'
+
+tmp_dir=$(mktemp -d)
+trap 'rm -rf -- "$tmp_dir"' EXIT
+sed '/Provider\/ingress integration/d' "$READINESS" >"$tmp_dir/no-ingress.md"
+! validate_readiness "$tmp_dir/no-ingress.md" || fail 'missing external dependency mutation was accepted'
+
+if rg -n -i '(is|are|now|fully)[[:space:]-]+production[- ]ready|production admission (is|has been) (approved|complete)' \
+    "$READINESS"; then
+    fail 'readiness document overclaims production admission'
+fi
+
+printf 'PRODUCTION_CONSUMER_READINESS_OK\n'

@@ -8,8 +8,8 @@
 //! credential, so it is safe to print in a refusal. No variant carries credential bytes.
 
 use crate::domain::{
-    ApplicationId, ApplicationLifecycleState, ConsequenceClass, CredentialEpoch, Environment,
-    QuotaClass, RegistryRole, TenantId, UnixSeconds,
+    ApplicationId, ApplicationLifecycleState, AttemptId, ConsequenceClass, CredentialEpoch,
+    Environment, QuotaClass, RegistryRole, TenantId, UnixSeconds,
 };
 
 /// Why the registry refused.
@@ -85,6 +85,36 @@ pub enum TenancyError {
     /// The same attempt with different content. Retry must be byte-identical to be a retry.
     #[error("attempt {attempt} was already recorded with different content")]
     AttemptDigestMismatch { attempt: String },
+
+    // -- genesis -------------------------------------------------------------------------
+    #[error("the tenancy genesis plan is malformed: {detail}")]
+    GenesisPlanMalformed { detail: String },
+
+    #[error("the tenancy genesis plan expired at {expires_at}; current time is {now}")]
+    GenesisPlanExpired {
+        expires_at: UnixSeconds,
+        now: UnixSeconds,
+    },
+
+    #[error("the tenancy genesis plan digest mismatches: expected {expected}, computed {computed}")]
+    GenesisPlanDigestMismatch { expected: String, computed: String },
+
+    #[error("the tenancy genesis publication revision must be nonzero, not {revision}")]
+    GenesisPublicationRevisionInvalid { revision: u64 },
+
+    #[error(
+        "the tenancy genesis publication revision mismatches: expected {expected}, presented {presented}"
+    )]
+    GenesisPublicationRevisionMismatch { expected: u64, presented: u64 },
+
+    #[error("tenancy genesis requires a wholly empty registry")]
+    GenesisRegistryNotEmpty,
+
+    #[error("tenancy genesis was already consumed by attempt {attempt}")]
+    GenesisAlreadyCompleted { attempt: AttemptId },
+
+    #[error("this registry is permanently ineligible for genesis after an ordinary mutation")]
+    GenesisPermanentlyIneligible,
 
     // -- environment and isolation -------------------------------------------------------
     #[error(

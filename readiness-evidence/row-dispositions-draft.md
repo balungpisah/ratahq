@@ -72,8 +72,8 @@ Across the 38 rows dispositioned here (rows 30 and 31 are excluded — they are 
 
 | Blocker category | Rows | Row numbers |
 | --- | --- | --- |
-| Real deployment | 14 | 18, 19, 22, 23, 24, 25, 26, 27, 32, 35, 36, 38, 39, 40 |
-| Implementation stage pending | 10 | 2, 7, 8, 12, 14, 15, 20, 21, 28, 29 |
+| Real deployment | 15 | 8, 18, 19, 22, 23, 24, 25, 26, 27, 32, 35, 36, 38, 39, 40 |
+| Implementation stage pending | 9 | 2, 7, 12, 14, 15, 20, 21, 28, 29 |
 | External party | 10 | 4, 5, 9, 10, 11, 16, 17, 33, 34, 37 |
 | Governance decision | 4 | 1, 3, 6, 13 |
 | **Total** | **38** | |
@@ -83,7 +83,7 @@ Partial evidence: 19 of 38 rows point at at least one real repository artifact; 
 **Reclassification, 2026-08-30.** Rows 9, 10 and 11 moved from *implementation stage pending* to
 *external party*. Their modules are built — `engine/ratahq-identity` (79 tests),
 `engine/ratahq-authn` (83), `engine/ratahq-authz` (81) — and the owning service
-`engine/ratahq-service` (18) now holds the state and keys those crates documented that they could
+`engine/ratahq-service` now holds the state and keys those crates documented that they could
 not hold for themselves. What blocks each row is no longer code: it is independent review, a real
 identity provider, and a second accountable person. **No row state changed.** All three remain
 `documented`; a built module is not an advanced row, and the ledger's separation rules make
@@ -221,14 +221,18 @@ author-equals-owner a boundary for any higher state.
 
 - **Row:** Architecture / tenant onboarding and offboarding
 - **State:** `documented`
-- **Blocking dependency:** *Implementation stage pending*, but for a narrower reason than before. The
-  registry module is now built — `engine/ratahq-tenancy` (108 tests) — with `registerOrTransition` and
+- **Blocking dependency:** *Real deployment*. The local state machine is now implemented, but the
+  production admission evidence still needs independently administered custody/approval, real operator proof,
+  and a deployed genesis-and-restart rehearsal. The registry module is built —
+  `engine/ratahq-tenancy` — with `registerOrTransition` and
   `resolveApplication`, the immutable exactly-one `ApplicationId -> TenantId` ownership invariant, the
-  full lifecycle table, credential epochs, and tombstones. What is still missing is **the genesis
-  ceremony**: `stageGenesisRegistry` needs an Authority-module capability and root transition
-  context that do not exist, so every genesis release-blocking failure in the contract is
-  untested rather than satisfied. The persistence loop is now closed (below). Secondary: real
-  deployment, for the orphan-access and orphan-data checks the gate requires; and one scoping
+  full lifecycle table, credential epochs, and tombstones. The local genesis seam now exists:
+  `ApplicationRegistry::stage_genesis_registry` owns the non-reopenable transition, while
+  `PersistedService::genesis` matches a startup-fixed `LocalGenesisApproval`, privately mints and
+  consumes `GenesisCapability`, stages the exact management pair, and returns only after atomic
+  durable publication or exact-byte readback proves the commit. This is local custody, not proof
+  that the operator was independently entitled to approve genesis. Remaining deployment work
+  includes the orphan-access and orphan-data checks the gate requires; and one scoping
   limit worth stating — only the registry is durable, so a restarted service has forgotten every
   session, enrolment and activated policy.
 - **Partial evidence already in the repo:** substantial. `engine/ratahq-tenancy` enforces, with a
@@ -250,10 +254,13 @@ author-equals-owner a boundary for any higher state.
   `engine/ratahq-store-postgres/migrations/0002_registry_snapshots.sql`, `bytea`, replace-whole,
   journalled, SERIALIZABLE), verified 9/9 against a real PostgreSQL 18.6 container on
   2026-08-30. The store deliberately does not interpret the bytes it holds. **The registry's
-  caller-supplied-role floor is closed** when the registry is held by `ratahq-service`: every
-  mutating command routes through `admit_registry`, which derives the registry role from the
-  verified session's enrolment and discards whatever role the caller wrote in its request. All
-  three were falsified — guard broken, paired test confirmed failing.
+  caller-supplied-role floor is closed for ordinary commands** when the registry is held by
+  `ratahq-service`: the ordinary path routes through `admit_registry`, which derives the registry
+  role from the verified session's enrolment and discards whatever role the caller wrote in its
+  request. The explicitly separate maintenance-token administration seam still hands the local
+  custodian mutable registry access and bypasses that pipeline; it is a documented residual floor,
+  not part of the ordinary-command claim. All three ordinary-path guards were falsified — guard
+  broken, paired test confirmed failing.
   The loop closed the same day. `PersistedService` (`engine/ratahq-service/src/persistence.rs`)
   owns the synchronous service and the async `Store` and is the only place they meet: a command
   runs in memory, the registry is sealed, and the sealed bytes are written before the caller is
@@ -290,6 +297,13 @@ author-equals-owner a boundary for any higher state.
   PostgreSQL 18.6 container, including a genuinely concurrent two-writer race with exactly one
   winner, and falsified against that same real database — remove the compare-and-set and four
   tests fail, the race test among them.
+  The minimal genesis path adds an exact revision-bound receipt: the staged signed disposition
+  records the store revision it must be published at, the store contract assigns exactly the next
+  revision, and retry/restart returns the stored original revision rather than guessing. Exact replay
+  is idempotent; changed content, another attempt, partial/non-empty state, approval mismatch,
+  expiration, definite failure, ambiguous unobservable outcome, and cancellation are refusal or
+  restart-settlement cases exercised by focused tenancy/service tests. A safe legacy-empty snapshot
+  may publish at its actual next revision; a legacy non-empty registry is permanently ineligible.
   One honest cost remains recorded in the module: if the read-back itself fails, nothing in
   process can determine whether the change landed, and only a restart settles it. Commit
   ambiguity while awaiting `COMMIT` is unchanged and documented in the adapter. Deliberately not implemented: rolling memory back to durable state on failure, because
@@ -304,8 +318,9 @@ author-equals-owner a boundary for any higher state.
   singleton application refuses because no lifetime record names the tombstoned application
   of its singleton former tenant. Each refusal leaves no registry installed. Old-format
   snapshots that never held a singleton tenant still restore unchanged.
-- **First local step:** implement `stageGenesisRegistry` once the Authority module exists; until
-  then this row cannot advance past `documented` on genesis grounds alone.
+- **First deployment step:** provide the startup `LocalGenesisApproval` from independently governed
+  operator configuration and rehearse genesis, lost acknowledgement, restart, and recovery against
+  the deployed store. This row does not advance merely because the local mechanism exists.
 
 ## 9. Identity and access / canonical human, membership, and conflict lifecycle
 
@@ -320,7 +335,7 @@ author-equals-owner a boundary for any higher state.
   external-account bindings, merge and erroneous-merge split with a laundering refusal, recovery, and
   compromise. Privileged commands take a minted `capability::RoleCapability`, not a caller-built
   `IdentityActor`, and public rehydration goes through `restore_sealed`. Since the owning service exists
-  (`engine/ratahq-service`, 18 tests), the bootstrap that mints those capabilities is held by the service
+  (`engine/ratahq-service`), the bootstrap that mints those capabilities is held by the service
   rather than by whichever caller constructed the register. What remains open is stated in that crate's
   residual-floor section: keys live in process memory, and the genesis seam appoints the first
   administrator without an in-process check.

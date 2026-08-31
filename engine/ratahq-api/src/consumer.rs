@@ -1,0 +1,847 @@
+//! Supported `/api/v1` consumer transport.
+//!
+//! Handlers decode bounded HTTP values, acquire the one durable owning service, and call exactly
+//! one service operation. They never reach the engine, store, custody material, maintenance
+//! token, or authority records directly.
+
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    middleware,
+    routing::{get, post},
+};
+use ratahq_service::{
+    PersistedService, ServiceError,
+    client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, TokenEntropy},
+    consumer::{MANAGEMENT_SCOPE, SUBMISSION_SCOPE},
+};
+use ratahq_store::Store;
+use tokio::sync::Mutex;
+
+use crate::{
+    auth::BearerToken,
+    dto::{
+        CanonicalOperationResponse, ConsumerSubmissionRequest, ManagementOnboardingRequest,
+        TokenRequest, TokenResponse,
+    },
+    error::ApiError,
+    extract::{IdempotencyKey, StrictJson},
+    security,
+};
+
+pub const MAX_TOKEN_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
+
+/// Closed supported-consumer problem vocabulary. Operator-shell-only `ApiError` variants are
+/// deliberately absent. The middleware, contract checker, and mapping tests all consume this
+/// one table so an unregistered detail can only fail closed to `serialization`.
+pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
+    ("malformed-request", 400),
+    ("invalid-client", 401),
+    ("invalid-token", 401),
+    ("access-denied", 403),
+    ("access_token_scope_insufficient", 403),
+    ("workload_authority_revoked", 403),
+    ("not-found", 404),
+    ("operation-not-found", 404),
+    ("method-not-allowed", 405),
+    ("idempotency-conflict", 409),
+    ("idempotency-window-stale", 409),
+    ("client_registration_conflict", 409),
+    ("workload_authority_stale", 409),
+    ("client-lifecycle-stale", 409),
+    ("authority-stale", 409),
+    ("permit-stale", 409),
+    ("payload-too-large", 413),
+    ("unsupported-media-type", 415),
+    ("application-onboarding-closed", 422),
+    ("client-lifecycle-epoch-exhausted", 422),
+    ("request-refused", 422),
+    ("application-onboarding-not-approved", 422),
+    ("client-lifecycle-self-refused", 422),
+    ("application-context-invalid", 422),
+    ("application-context-mismatch", 422),
+    ("application-not-active", 422),
+    ("input-bound-exceeded", 422),
+    ("idempotency-key-invalid", 422),
+    ("first-party-roster-entry-absent", 422),
+    ("engine-duplicate-subject", 422),
+    ("engine-empty-subject-set", 422),
+    ("admission-no-admissible-evidence", 422),
+    ("admission-policy-absent", 422),
+    ("admission-authority-threshold-unmet", 422),
+    ("engine-empty-anchor-set", 422),
+    ("engine-unknown-anchor-subject", 422),
+    ("engine-duplicate-anchor-designation", 422),
+    ("engine-non-positive-anchor-weight", 422),
+    ("engine-unknown-observation-endpoint", 422),
+    ("engine-self-observation", 422),
+    ("engine-unobserved-count", 422),
+    ("engine-conflicting-duplicate-observation", 422),
+    ("operation-capacity-exhausted", 429),
+    ("assertion-replay-capacity-exhausted", 429),
+    ("access-token-capacity-exhausted", 429),
+    ("dependency-unavailable", 503),
+    ("serialization", 500),
+];
+
+pub(crate) fn consumer_problem_status(code: &str) -> Option<StatusCode> {
+    CONSUMER_PROBLEM_CODES
+        .iter()
+        .find_map(|(candidate, status)| (*candidate == code).then_some(*status))
+        .and_then(|status| StatusCode::from_u16(status).ok())
+}
+
+#[derive(Debug)]
+pub struct ConsumerAppState<S: Store> {
+    service: Arc<Mutex<PersistedService<S>>>,
+    problem_base: security::ProblemTypeBase,
+}
+
+impl<S: Store> ConsumerAppState<S> {
+    pub fn new(service: PersistedService<S>, public_issuer: &str) -> Result<Self, &'static str> {
+        Ok(Self {
+            service: Arc::new(Mutex::new(service)),
+            problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+        })
+    }
+
+    /// The process driver may retain the same durable owner while assembling one combined
+    /// operator/consumer router. No maintenance capability is part of this value.
+    pub fn from_shared(
+        service: Arc<Mutex<PersistedService<S>>>,
+        public_issuer: &str,
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            service,
+            problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+        })
+    }
+
+    pub fn shared_service(&self) -> &Arc<Mutex<PersistedService<S>>> {
+        &self.service
+    }
+}
+
+impl<S: Store> Clone for ConsumerAppState<S> {
+    fn clone(&self) -> Self {
+        Self {
+            service: Arc::clone(&self.service),
+            problem_base: self.problem_base.clone(),
+        }
+    }
+}
+
+/// The supported consumer router. It contains no operator-shell routes and has no maintenance
+/// header or request field.
+pub fn consumer_router<S: Store + 'static>(state: ConsumerAppState<S>) -> Router {
+    build_consumer_router(state, MAX_COMMAND_BODY_BYTES)
+}
+
+/// Build the supported router under a deployment-configured total body ceiling. A runtime may
+/// lower the repository maximum but cannot raise it or disable it with zero.
+pub fn consumer_router_with_limit<S: Store + 'static>(
+    state: ConsumerAppState<S>,
+    max_request_bytes: usize,
+) -> Result<Router, &'static str> {
+    if max_request_bytes == 0 || max_request_bytes > MAX_COMMAND_BODY_BYTES {
+        return Err("consumer request limit must be between 1 byte and 1 MiB");
+    }
+    Ok(build_consumer_router(state, max_request_bytes))
+}
+
+fn build_consumer_router<S: Store + 'static>(
+    state: ConsumerAppState<S>,
+    max_request_bytes: usize,
+) -> Router {
+    let token = Router::new()
+        .route("/token", post(exchange_token::<S>))
+        .layer(DefaultBodyLimit::max(
+            max_request_bytes.min(MAX_TOKEN_BODY_BYTES),
+        ));
+    let protected = Router::new()
+        .route("/management/applications", post(onboard_application::<S>))
+        .route(
+            "/management/clients/{client_id}/lifecycle",
+            post(manage_client_lifecycle::<S>),
+        )
+        .route(
+            "/management/operations/{operation_id}",
+            get(get_onboarding_operation::<S>),
+        )
+        .route(
+            "/management/client-lifecycle-operations/{operation_id}",
+            get(get_client_lifecycle_operation::<S>),
+        )
+        .route("/trust/operations", post(submit_trust::<S>))
+        .route(
+            "/trust/operations/{operation_id}",
+            get(get_trust_operation::<S>),
+        )
+        .layer(DefaultBodyLimit::max(max_request_bytes));
+
+    Router::new()
+        .nest("/api/v1", token.merge(protected))
+        .fallback(|| async {
+            ApiError::NotFound {
+                resource: "route".to_owned(),
+            }
+        })
+        .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
+        .layer(middleware::from_fn_with_state(
+            state.problem_base.clone(),
+            security::harden_consumer_response,
+        ))
+        .with_state(state)
+}
+
+async fn exchange_token<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    StrictJson(request): StrictJson<TokenRequest>,
+) -> Result<Json<TokenResponse>, ApiError> {
+    if request.client_assertion_type != CLIENT_ASSERTION_TYPE {
+        return Err(ApiError::TypedRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            code: "invalid-client",
+            detail: "client authentication refused".to_owned(),
+        });
+    }
+    let now = unix_now()?;
+    let mut entropy = [0_u8; 32];
+    getrandom::fill(&mut entropy).map_err(|_| ApiError::DependencyUnavailable)?;
+    let entropy =
+        TokenEntropy::from_csprng(entropy).map_err(|_| ApiError::DependencyUnavailable)?;
+    let assertion_type = request.client_assertion_type;
+    let client_id = request.client_id;
+    let assertion = request.client_assertion;
+    let mut service = state.service.lock().await;
+    let outcome = service
+        .commit(move |owner| {
+            owner.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: &client_id,
+                    client_assertion_type: &assertion_type,
+                    client_assertion: &assertion,
+                },
+                entropy,
+                now,
+            )
+        })
+        .await
+        .map_err(map_token_error)?;
+    Ok(Json(TokenResponse {
+        access_token: outcome.access_token,
+        token_type: outcome.token_type.to_owned(),
+        expires_at: outcome.expires_at,
+        scope: outcome.scope,
+    }))
+}
+
+async fn onboard_application<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<ManagementOnboardingRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let now = unix_now()?;
+    let token = token.expose_to_service().to_owned();
+    let command = request.into_command(idempotency_key.into_inner());
+    let mut service = state.service.lock().await;
+    service
+        .commit(move |owner| owner.onboard_workload(&token, command, now))
+        .await
+        .map(CanonicalOperationResponse::from)
+        .map_err(map_protected_error)
+}
+
+async fn submit_trust<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<ConsumerSubmissionRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let now = unix_now()?;
+    let token = token.expose_to_service().to_owned();
+    let command = request.into_command(idempotency_key.into_inner());
+    let mut service = state.service.lock().await;
+    service
+        .commit(move |owner| owner.submit_trust_input(&token, command, now))
+        .await
+        .map(CanonicalOperationResponse::from)
+        .map_err(map_protected_error)
+}
+
+async fn manage_client_lifecycle<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    Path(client_id): Path<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<crate::dto::ClientLifecycleRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let now = unix_now()?;
+    let token = token.expose_to_service().to_owned();
+    let command = request.into_command(idempotency_key.into_inner(), client_id);
+    let mut service = state.service.lock().await;
+    service
+        .commit(move |owner| owner.manage_client_lifecycle(&token, command, now))
+        .await
+        .map(CanonicalOperationResponse::from)
+        .map_err(map_protected_error)
+}
+
+async fn get_onboarding_operation<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    Path(operation_id): Path<String>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    get_operation::<S, ratahq_service::OnboardingResult>(
+        &state,
+        &token,
+        &operation_id,
+        MANAGEMENT_SCOPE,
+    )
+    .await
+}
+
+async fn get_trust_operation<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    Path(operation_id): Path<String>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    get_operation::<S, ratahq_service::TrustResult>(&state, &token, &operation_id, SUBMISSION_SCOPE)
+        .await
+}
+
+async fn get_client_lifecycle_operation<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    Path(operation_id): Path<String>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    get_operation::<S, ratahq_service::ClientLifecycleResult>(
+        &state,
+        &token,
+        &operation_id,
+        MANAGEMENT_SCOPE,
+    )
+    .await
+}
+
+async fn get_operation<S: Store, T: serde::de::DeserializeOwned>(
+    state: &ConsumerAppState<S>,
+    token: &BearerToken,
+    operation_id: &str,
+    required_scope: &str,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    if operation_id.len() != 64
+        || !operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ApiError::MalformedRequest {
+            reason: "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
+        });
+    }
+    let now = unix_now()?;
+    let service = state.service.lock().await;
+    service
+        .get_consumer_operation::<T>(token.expose_to_service(), operation_id, required_scope, now)
+        .await
+        .map_err(map_protected_error)?
+        .map(CanonicalOperationResponse::from)
+        .ok_or_else(operation_not_found)
+}
+
+fn operation_not_found() -> ApiError {
+    ApiError::TypedRefusal {
+        status: StatusCode::NOT_FOUND,
+        code: "operation-not-found",
+        detail: "operation is unavailable in this authority context".to_owned(),
+    }
+}
+
+fn unix_now() -> Result<u64, ApiError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| ApiError::DependencyUnavailable)
+}
+
+fn map_token_error(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::ClientAuth(
+            ClientAuthError::InvalidEntropy
+            | ClientAuthError::EntropyCollision
+            | ClientAuthError::UnsupportedStateVersion
+            | ClientAuthError::InvalidOperation
+            | ClientAuthError::BootstrapMismatch
+            | ClientAuthError::RetentionPolicyMissing
+            | ClientAuthError::ClockRollback,
+        )
+        | ServiceError::PersistenceFailed { .. }
+        | ServiceError::PersistenceConflict { .. }
+        | ServiceError::PersistenceUnobservable { .. }
+        | ServiceError::Poisoned
+        | ServiceError::DurableStateUnreadable { .. } => ApiError::DependencyUnavailable,
+        ServiceError::ClientAuth(
+            reason @ (ClientAuthError::ReplayCapacity | ClientAuthError::TokenCapacity),
+        ) => ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: reason.code(),
+            detail: "credential issuance capacity is exhausted".to_owned(),
+        },
+        ServiceError::ClientAuth(
+            ClientAuthError::InvalidRegistration
+            | ClientAuthError::RegistrationConflict
+            | ClientAuthError::UnsupportedAssertionType
+            | ClientAuthError::UnknownClient
+            | ClientAuthError::ClientDisabled
+            | ClientAuthError::MalformedAssertion
+            | ClientAuthError::InvalidBase64
+            | ClientAuthError::InvalidHeader
+            | ClientAuthError::InvalidClaims
+            | ClientAuthError::AlgorithmMismatch
+            | ClientAuthError::KeyMismatch
+            | ClientAuthError::InvalidRegisteredKey
+            | ClientAuthError::InvalidSignature
+            | ClientAuthError::IssuerSubjectMismatch
+            | ClientAuthError::AudienceMismatch
+            | ClientAuthError::InvalidAssertionTime
+            | ClientAuthError::AssertionReplay
+            | ClientAuthError::StaleAuthentication
+            | ClientAuthError::InvalidGrant
+            | ClientAuthError::AuthorityRevoked
+            | ClientAuthError::StaleAuthority
+            | ClientAuthError::InvalidToken
+            | ClientAuthError::TokenRevoked
+            | ClientAuthError::TokenExpired
+            | ClientAuthError::ContextMismatch
+            | ClientAuthError::InsufficientScope
+            | ClientAuthError::OperationConflict
+            | ClientAuthError::OnboardingClosed
+            | ClientAuthError::OperationStale
+            | ClientAuthError::OperationCapacity
+            | ClientAuthError::LifecycleStale
+            | ClientAuthError::LifecycleEpochExhausted,
+        ) => ApiError::TypedRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            code: "invalid-client",
+            detail: "client authentication refused".to_owned(),
+        },
+        ServiceError::ConsumerRefused { .. }
+        | ServiceError::SessionRefused { .. }
+        | ServiceError::PrincipalNotEnrolled
+        | ServiceError::MaintenanceTokenForeign
+        | ServiceError::GenesisRequired
+        | ServiceError::GenesisApprovalMissing
+        | ServiceError::GenesisApprovalMismatch
+        | ServiceError::GenesisCapabilityMismatch
+        | ServiceError::GenesisPublicationRevisionMismatch { .. }
+        | ServiceError::GenesisPublicationRevisionExhausted { .. }
+        | ServiceError::GenesisDispositionChanged
+        | ServiceError::ActionMismatch { .. }
+        | ServiceError::TargetMismatch { .. }
+        | ServiceError::RoleNotCompetent { .. }
+        | ServiceError::AuthorizationDenied { .. }
+        | ServiceError::PermitStale { .. }
+        | ServiceError::EnrolmentRefused { .. }
+        | ServiceError::Identity(_)
+        | ServiceError::Authn(_)
+        | ServiceError::Authz(_)
+        | ServiceError::Tenancy(_) => ApiError::TypedRefusal {
+            status: StatusCode::UNAUTHORIZED,
+            code: "invalid-client",
+            detail: "client authentication refused".to_owned(),
+        },
+        ServiceError::CustodyRefused { .. }
+        | ServiceError::StartRefused { .. }
+        | ServiceError::DirectorySignatureInvalid { .. }
+        | ServiceError::StaleSealedState { .. } => ApiError::DependencyUnavailable,
+    }
+}
+
+fn map_protected_error(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::ClientAuth(reason) => map_protected_client_error(reason),
+        ServiceError::ConsumerRefused { code, detail } => match consumer_problem_status(code) {
+            Some(status) => ApiError::TypedRefusal {
+                status,
+                code,
+                detail,
+            },
+            None => ApiError::TypedRefusal {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "request-refused",
+                detail: "request refused".to_owned(),
+            },
+        },
+        ServiceError::PersistenceFailed { .. }
+        | ServiceError::PersistenceConflict { .. }
+        | ServiceError::PersistenceUnobservable { .. }
+        | ServiceError::Poisoned
+        | ServiceError::DurableStateUnreadable { .. }
+        | ServiceError::StartRefused { .. } => ApiError::DependencyUnavailable,
+        ServiceError::AuthorizationDenied { .. }
+        | ServiceError::ActionMismatch { .. }
+        | ServiceError::TargetMismatch { .. }
+        | ServiceError::RoleNotCompetent { .. }
+        | ServiceError::PrincipalNotEnrolled
+        | ServiceError::SessionRefused { .. } => ApiError::TypedRefusal {
+            status: StatusCode::FORBIDDEN,
+            code: "access-denied",
+            detail: "operation is not authorized".to_owned(),
+        },
+        ServiceError::PermitStale { .. } => ApiError::TypedRefusal {
+            status: StatusCode::CONFLICT,
+            code: "permit-stale",
+            detail: "operation authority became stale before the effect".to_owned(),
+        },
+        ServiceError::CustodyRefused { .. }
+        | ServiceError::DirectorySignatureInvalid { .. }
+        | ServiceError::StaleSealedState { .. } => ApiError::DependencyUnavailable,
+        ServiceError::MaintenanceTokenForeign
+        | ServiceError::GenesisRequired
+        | ServiceError::GenesisApprovalMissing
+        | ServiceError::GenesisApprovalMismatch
+        | ServiceError::GenesisCapabilityMismatch
+        | ServiceError::GenesisPublicationRevisionMismatch { .. }
+        | ServiceError::GenesisPublicationRevisionExhausted { .. }
+        | ServiceError::GenesisDispositionChanged
+        | ServiceError::EnrolmentRefused { .. }
+        | ServiceError::Identity(_)
+        | ServiceError::Authn(_)
+        | ServiceError::Authz(_)
+        | ServiceError::Tenancy(_) => ApiError::TypedRefusal {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "request-refused",
+            detail: "request refused".to_owned(),
+        },
+    }
+}
+
+fn map_protected_client_error(reason: ClientAuthError) -> ApiError {
+    match reason {
+        ClientAuthError::InvalidToken
+        | ClientAuthError::TokenRevoked
+        | ClientAuthError::TokenExpired
+        | ClientAuthError::UnknownClient
+        | ClientAuthError::ClientDisabled => ApiError::InvalidAccessToken,
+        ClientAuthError::ContextMismatch => operation_not_found(),
+        reason @ (ClientAuthError::InsufficientScope | ClientAuthError::AuthorityRevoked) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::FORBIDDEN,
+                code: reason.code(),
+                detail: "operation is not authorized".to_owned(),
+            }
+        }
+        reason @ (ClientAuthError::StaleAuthority | ClientAuthError::LifecycleStale) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::CONFLICT,
+                code: reason.code(),
+                detail: "workload authority is stale".to_owned(),
+            }
+        }
+        reason @ (ClientAuthError::OperationConflict
+        | ClientAuthError::OperationStale
+        | ClientAuthError::RegistrationConflict) => ApiError::TypedRefusal {
+            status: StatusCode::CONFLICT,
+            code: reason.code(),
+            detail: "the request conflicts with durable authority or replay state".to_owned(),
+        },
+        reason @ (ClientAuthError::OperationCapacity
+        | ClientAuthError::ReplayCapacity
+        | ClientAuthError::TokenCapacity) => ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: reason.code(),
+            detail: "the bounded authority capacity is exhausted".to_owned(),
+        },
+        ClientAuthError::ClockRollback
+        | ClientAuthError::UnsupportedStateVersion
+        | ClientAuthError::BootstrapMismatch
+        | ClientAuthError::RetentionPolicyMissing
+        | ClientAuthError::InvalidEntropy
+        | ClientAuthError::EntropyCollision => ApiError::DependencyUnavailable,
+        reason @ (ClientAuthError::OnboardingClosed | ClientAuthError::LifecycleEpochExhausted) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: reason.code(),
+                detail: "request refused by current client authority".to_owned(),
+            }
+        }
+        ClientAuthError::InvalidRegistration
+        | ClientAuthError::UnsupportedAssertionType
+        | ClientAuthError::MalformedAssertion
+        | ClientAuthError::InvalidBase64
+        | ClientAuthError::InvalidHeader
+        | ClientAuthError::InvalidClaims
+        | ClientAuthError::AlgorithmMismatch
+        | ClientAuthError::KeyMismatch
+        | ClientAuthError::InvalidRegisteredKey
+        | ClientAuthError::InvalidSignature
+        | ClientAuthError::IssuerSubjectMismatch
+        | ClientAuthError::AudienceMismatch
+        | ClientAuthError::InvalidAssertionTime
+        | ClientAuthError::AssertionReplay
+        | ClientAuthError::InvalidGrant
+        | ClientAuthError::StaleAuthentication
+        | ClientAuthError::InvalidOperation => ApiError::TypedRefusal {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "request-refused",
+            detail: "request refused".to_owned(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_client_mapping(
+        reason: ClientAuthError,
+        token: (StatusCode, &'static str),
+        protected: (StatusCode, &'static str),
+    ) {
+        assert_eq!(
+            map_token_error(ServiceError::ClientAuth(reason.clone())).status_and_kind(),
+            token,
+            "token mapping for {}",
+            reason.code()
+        );
+        assert_eq!(
+            map_protected_error(ServiceError::ClientAuth(reason.clone())).status_and_kind(),
+            protected,
+            "protected mapping for {}",
+            reason.code()
+        );
+        for (status, code) in [token, protected] {
+            assert_eq!(consumer_problem_status(code), Some(status));
+        }
+    }
+
+    #[test]
+    fn credential_existence_failures_collapse_to_non_enumerating_codes() {
+        for reason in [
+            ClientAuthError::UnknownClient,
+            ClientAuthError::ClientDisabled,
+            ClientAuthError::InvalidSignature,
+            ClientAuthError::AssertionReplay,
+        ] {
+            assert_eq!(
+                map_token_error(ServiceError::ClientAuth(reason)).status_and_kind(),
+                (StatusCode::UNAUTHORIZED, "invalid-client")
+            );
+        }
+        assert_eq!(
+            map_token_error(ServiceError::ClientAuth(ClientAuthError::UnknownClient)),
+            map_token_error(ServiceError::ConsumerRefused {
+                code: "application-not-active",
+                detail: "must not reveal registered state".to_owned(),
+            })
+        );
+        for reason in [
+            ClientAuthError::InvalidToken,
+            ClientAuthError::TokenRevoked,
+            ClientAuthError::TokenExpired,
+        ] {
+            assert_eq!(
+                map_protected_error(ServiceError::ClientAuth(reason)).status_and_kind(),
+                (StatusCode::UNAUTHORIZED, "invalid-token")
+            );
+        }
+    }
+
+    #[test]
+    fn every_client_auth_error_has_an_exact_safe_consumer_mapping() {
+        use ClientAuthError as C;
+        let invalid_client = (StatusCode::UNAUTHORIZED, "invalid-client");
+        let dependency = (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable");
+        let invalid_token = (StatusCode::UNAUTHORIZED, "invalid-token");
+        let request_refused = (StatusCode::UNPROCESSABLE_ENTITY, "request-refused");
+        for reason in [
+            C::InvalidRegistration,
+            C::UnsupportedAssertionType,
+            C::MalformedAssertion,
+            C::InvalidBase64,
+            C::InvalidHeader,
+            C::InvalidClaims,
+            C::AlgorithmMismatch,
+            C::KeyMismatch,
+            C::InvalidRegisteredKey,
+            C::InvalidSignature,
+            C::IssuerSubjectMismatch,
+            C::AudienceMismatch,
+            C::InvalidAssertionTime,
+            C::AssertionReplay,
+            C::InvalidGrant,
+        ] {
+            assert_client_mapping(reason, invalid_client, request_refused);
+        }
+        for reason in [C::OnboardingClosed, C::LifecycleEpochExhausted] {
+            let protected = (StatusCode::UNPROCESSABLE_ENTITY, reason.code());
+            assert_client_mapping(reason, invalid_client, protected);
+        }
+        assert_client_mapping(C::InvalidOperation, dependency, request_refused);
+        assert_client_mapping(
+            C::RegistrationConflict,
+            invalid_client,
+            (StatusCode::CONFLICT, C::RegistrationConflict.code()),
+        );
+        for reason in [
+            C::UnknownClient,
+            C::ClientDisabled,
+            C::InvalidToken,
+            C::TokenRevoked,
+            C::TokenExpired,
+        ] {
+            assert_client_mapping(reason, invalid_client, invalid_token);
+        }
+        assert_client_mapping(
+            C::ContextMismatch,
+            invalid_client,
+            (StatusCode::NOT_FOUND, "operation-not-found"),
+        );
+        for reason in [C::InsufficientScope, C::AuthorityRevoked] {
+            let protected = (StatusCode::FORBIDDEN, reason.code());
+            assert_client_mapping(reason, invalid_client, protected);
+        }
+        assert_client_mapping(C::StaleAuthentication, invalid_client, request_refused);
+        for reason in [C::StaleAuthority, C::LifecycleStale] {
+            let protected = (StatusCode::CONFLICT, reason.code());
+            assert_client_mapping(reason, invalid_client, protected);
+        }
+        for reason in [C::OperationConflict, C::OperationStale] {
+            let protected = (StatusCode::CONFLICT, reason.code());
+            assert_client_mapping(reason, invalid_client, protected);
+        }
+        for reason in [C::ReplayCapacity, C::TokenCapacity] {
+            let capacity = (StatusCode::TOO_MANY_REQUESTS, reason.code());
+            assert_client_mapping(reason, capacity, capacity);
+        }
+        assert_client_mapping(
+            C::OperationCapacity,
+            invalid_client,
+            (StatusCode::TOO_MANY_REQUESTS, C::OperationCapacity.code()),
+        );
+        for reason in [
+            C::InvalidEntropy,
+            C::EntropyCollision,
+            C::UnsupportedStateVersion,
+            C::BootstrapMismatch,
+            C::RetentionPolicyMissing,
+            C::ClockRollback,
+        ] {
+            assert_client_mapping(reason, dependency, dependency);
+        }
+    }
+
+    #[test]
+    fn consumer_refusal_codes_are_registered_or_collapse_fail_closed() {
+        let exact = map_protected_error(ServiceError::ConsumerRefused {
+            code: "engine-empty-anchor-set",
+            detail: "specific safe detail".to_owned(),
+        });
+        assert_eq!(
+            exact.status_and_kind(),
+            (StatusCode::UNPROCESSABLE_ENTITY, "engine-empty-anchor-set")
+        );
+        let unknown = map_protected_error(ServiceError::ConsumerRefused {
+            code: "future-unreviewed-code",
+            detail: "must not become public".to_owned(),
+        });
+        assert_eq!(
+            unknown.status_and_kind(),
+            (StatusCode::UNPROCESSABLE_ENTITY, "request-refused")
+        );
+        assert!(!unknown.to_string().contains("must not become public"));
+    }
+
+    #[test]
+    fn reachable_service_error_groups_have_exact_registered_mappings() {
+        for error in [
+            ServiceError::PersistenceFailed {
+                detail: "x".to_owned(),
+            },
+            ServiceError::PersistenceConflict {
+                detail: "x".to_owned(),
+            },
+            ServiceError::PersistenceUnobservable {
+                detail: "x".to_owned(),
+            },
+            ServiceError::Poisoned,
+            ServiceError::DurableStateUnreadable {
+                detail: "x".to_owned(),
+            },
+            ServiceError::StartRefused {
+                detail: "x".to_owned(),
+            },
+            ServiceError::CustodyRefused {
+                detail: "x".to_owned(),
+            },
+            ServiceError::DirectorySignatureInvalid {
+                detail: "x".to_owned(),
+            },
+            ServiceError::StaleSealedState {
+                detail: "x".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                map_protected_error(error).status_and_kind(),
+                (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
+            );
+        }
+        for error in [
+            ServiceError::ActionMismatch {
+                action: "submit",
+                presented: "view".to_owned(),
+            },
+            ServiceError::TargetMismatch {
+                action: "submit",
+                authorized: "application-a".to_owned(),
+                attempted: "application-b".to_owned(),
+            },
+            ServiceError::RoleNotCompetent {
+                action: "submit",
+                presented: "viewer",
+            },
+            ServiceError::AuthorizationDenied {
+                action: "submit",
+                reason: "denied".to_owned(),
+            },
+            ServiceError::PrincipalNotEnrolled,
+        ] {
+            assert_eq!(
+                map_protected_error(error).status_and_kind(),
+                (StatusCode::FORBIDDEN, "access-denied")
+            );
+        }
+        for error in [
+            ServiceError::MaintenanceTokenForeign,
+            ServiceError::GenesisRequired,
+            ServiceError::GenesisApprovalMissing,
+            ServiceError::GenesisApprovalMismatch,
+            ServiceError::GenesisCapabilityMismatch,
+            ServiceError::GenesisDispositionChanged,
+            ServiceError::EnrolmentRefused {
+                detail: "x".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                map_protected_error(error).status_and_kind(),
+                (StatusCode::UNPROCESSABLE_ENTITY, "request-refused")
+            );
+        }
+        assert_eq!(
+            map_protected_error(ServiceError::PermitStale {
+                action: "submit",
+                staleness: ratahq_authz::decision::PermitStaleness::ContextEpochMoved,
+            })
+            .status_and_kind(),
+            (StatusCode::CONFLICT, "permit-stale")
+        );
+    }
+}

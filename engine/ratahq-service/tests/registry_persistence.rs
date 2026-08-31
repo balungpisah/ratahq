@@ -22,15 +22,17 @@ use ratahq_engine::{
 };
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
-    PersistedService, ServiceConfig, ServiceError,
+    LocalGenesisApproval, PersistedService, ServiceConfig, ServiceError,
     custody::CustodyMaterial,
-    service::{InstanceId, MaintenanceToken, RataHqService},
+    service::{InstanceId, RataHqService},
 };
 use ratahq_store::{
-    JournalRecord, SealedRegistrySnapshot, SnapshotRevision, Store, StoreError,
-    StoredRegistrySnapshot, memory::InMemoryStore,
+    AtomicServiceOperationOutcome, JournalRecord, OperationKey, OperationRecord,
+    SealedRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
+    StoredRegistrySnapshot, StoredServiceSnapshot, memory::InMemoryStore,
 };
 use ratahq_tenancy::{
+    GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
     domain::{
         ApplicationId, ApplicationLifecycleState, AssuranceTierId, AttemptId, ConsequenceClass,
         CredentialReference, Environment, IntegrationCapabilityId, OperatorReference,
@@ -42,7 +44,7 @@ use ratahq_tenancy::{
         ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
         QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
     },
-    registry::{RegisterApplication, TransitionApplication},
+    registry::TransitionApplication,
 };
 
 const OPERATOR: &str = "operator-principal";
@@ -57,6 +59,13 @@ fn config() -> ServiceConfig {
         control_scope: (
             ratahq_authz::TenantId::new("tenant-control").unwrap(),
             ratahq_authz::ApplicationId::new("app-control").unwrap(),
+        ),
+        local_genesis_approval: Some(
+            LocalGenesisApproval::new(
+                AttemptId::new("attempt-genesis-durable").unwrap(),
+                &genesis_plan(),
+            )
+            .unwrap(),
         ),
         handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
         custody: CustodyMaterial {
@@ -160,38 +169,41 @@ fn application_record() -> ApplicationRecord {
     .unwrap()
 }
 
-fn registration() -> RegisterApplication {
-    RegisterApplication {
-        record: application_record(),
-        attempt: AttemptId::new("attempt-durable").unwrap(),
-        credential: CredentialReference::new(CREDENTIAL).unwrap(),
-        credential_expires_at: None,
-        now: TenancySeconds(2_000),
-        actor_role: RegistryRole::TenantApplicationAdministrator,
-    }
+fn genesis_plan() -> GenesisRegistryPlan {
+    let credential = CredentialReference::new(CREDENTIAL).unwrap();
+    let mut wire: ApplicationRecordWire = application_record().into();
+    wire.credential_references = std::collections::BTreeSet::from([credential.clone()]);
+    GenesisRegistryPlan::new(
+        GenesisDeploymentId::new("deployment-durable").unwrap(),
+        GenesisIdentity::new("genesis-durable").unwrap(),
+        tenant_record(),
+        ApplicationRecord::new(wire).unwrap(),
+        credential,
+        None,
+        TenancySeconds(10_000),
+    )
+    .unwrap()
 }
 
-/// Register a tenant and an application directly on the service.
-///
-/// These tests are about the durable boundary, not the session pipeline — which
-/// `owning_service_journey.rs` covers — so they drive the registry through the service's own
-/// `&mut` registry administration rather than standing up a full login ceremony.
-fn seed(service: &mut RataHqService, maintenance: &MaintenanceToken) -> Result<(), ServiceError> {
-    service
-        .registry_administration(maintenance)?
-        .register_tenant(
-            tenant_record(),
-            RegistryRole::TenantApplicationAdministrator,
-        )?;
-    service
-        .registry_administration(maintenance)?
-        .register_application(registration())?;
-    Ok(())
+async fn genesis_service(store_service: &mut PersistedService<TestStore>) {
+    genesis_result(store_service).await.unwrap();
+}
+
+async fn genesis_result(
+    store_service: &mut PersistedService<TestStore>,
+) -> Result<ratahq_service::DurableGenesisReceipt, ServiceError> {
+    store_service
+        .genesis(
+            genesis_plan(),
+            AttemptId::new("attempt-genesis-durable").unwrap(),
+            TenancySeconds(2_000),
+        )
+        .await
 }
 
 fn tombstone(
     service: &mut RataHqService,
-    maintenance: &MaintenanceToken,
+    maintenance: &ratahq_service::service::MaintenanceToken,
 ) -> Result<(), ServiceError> {
     for (to, at) in [
         (ApplicationLifecycleState::Decommissioning, 3_000),
@@ -318,6 +330,87 @@ impl Store for TestStore {
         self.inner.get_registry_snapshot(operator).await
     }
 
+    async fn put_service_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        *self.put_calls.lock().unwrap() += 1;
+        let fault = *self.fault.lock().unwrap();
+        let injected = || StoreError::Backend {
+            reason: "injected write failure".to_owned(),
+        };
+        match fault {
+            Fault::None => {
+                self.inner
+                    .put_service_snapshot(operator, snapshot, expected)
+                    .await
+            }
+            Fault::CommitThenReportFailure => {
+                self.inner
+                    .put_service_snapshot(operator, snapshot, expected)
+                    .await?;
+                Err(injected())
+            }
+            Fault::FailWithoutCommitting | Fault::FailAndBlindObservation => Err(injected()),
+            Fault::BlindObservationOnly => {
+                self.inner
+                    .put_service_snapshot(operator, snapshot, expected)
+                    .await
+            }
+            Fault::FailTimes(remaining) => {
+                if remaining == 0 {
+                    self.inner
+                        .put_service_snapshot(operator, snapshot, expected)
+                        .await
+                } else {
+                    *self.fault.lock().unwrap() = Fault::FailTimes(remaining - 1);
+                    Err(injected())
+                }
+            }
+        }
+    }
+
+    async fn get_service_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+        let fault = *self.fault.lock().unwrap();
+        if fault == Fault::FailAndBlindObservation || fault == Fault::BlindObservationOnly {
+            return Err(StoreError::Backend {
+                reason: "injected read failure".to_owned(),
+            });
+        }
+        self.inner.get_service_snapshot(operator).await
+    }
+
+    async fn put_service_snapshot_and_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        self.inner
+            .put_service_snapshot_and_operation(
+                operator,
+                snapshot,
+                expected,
+                operation,
+                prune_before_unix_seconds,
+            )
+            .await
+    }
+    async fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.inner.get_operation(operator, key).await
+    }
+
     async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
         self.inner.put_roster(roster).await
     }
@@ -374,7 +467,7 @@ async fn a_registered_application_and_its_owning_tenant_survive_a_restart() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
     }
 
     // A genuinely new service over the same store.
@@ -397,12 +490,10 @@ async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        // One bootstrap call: the door is one-shot, so everything genesis needs happens in it.
+        genesis_service(&mut service).await;
+        let (_same_instance, maintenance) = RataHqService::start(config()).unwrap();
         service
-            .bootstrap(|service, maintenance| {
-                seed(service, maintenance)?;
-                tombstone(service, maintenance)
-            })
+            .commit(|service| tombstone(service, &maintenance))
             .await
             .unwrap();
     }
@@ -424,8 +515,8 @@ async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
         "the record is gone; only the reservation remains"
     );
     // That the reservation still REFUSES a re-registration is proved on a restored registry in
-    // `ratahq-tenancy`: attempting it here would need either a bootstrap, which is now refused
-    // on non-empty state, or a session, which does not survive a restart.
+    // `ratahq-tenancy`: attempting it here would need either post-handoff maintenance or a
+    // session, which does not survive a restart.
 }
 
 #[tokio::test]
@@ -445,15 +536,15 @@ async fn a_failed_durable_write_poisons_the_service_rather_than_serving_divergen
         .unwrap();
 
     store.start_failing();
-    let error = service.bootstrap(seed).await.unwrap_err();
+    let error = genesis_result(&mut service).await.unwrap_err();
     assert!(
         matches!(error, ServiceError::PersistenceFailed { .. }),
         "{error:?}"
     );
     assert!(service.is_poisoned());
 
-    // The command DID take effect in memory. That is exactly why the service must stop.
-    assert_eq!(service.service().registry().tenant_count(), 1);
+    // The candidate stayed detached even though the instance must stop.
+    assert_eq!(service.service().registry().tenant_count(), 0);
 
     let next = service.commit(|_| Ok(())).await.unwrap_err();
     assert!(matches!(next, ServiceError::Poisoned), "{next:?}");
@@ -467,8 +558,8 @@ async fn a_poisoned_services_lost_work_is_gone_after_the_restart_that_clears_it(
             .await
             .unwrap();
         store.start_failing();
-        service.bootstrap(seed).await.unwrap_err();
-        assert_eq!(service.service().registry().tenant_count(), 1);
+        genesis_result(&mut service).await.unwrap_err();
+        assert_eq!(service.service().registry().tenant_count(), 0);
     }
 
     let restarted = PersistedService::start(config(), store).await.unwrap();
@@ -487,22 +578,8 @@ async fn a_command_that_refuses_writes_nothing_and_does_not_poison() {
         .await
         .unwrap();
 
-    let error = service
-        .bootstrap(|service, maintenance| {
-            service
-                .registry_administration(maintenance)?
-                .register_application(registration())
-                .map_err(ServiceError::from)
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            ServiceError::Tenancy(ratahq_tenancy::TenancyError::TenantNotFound { .. })
-        ),
-        "{error:?}"
-    );
+    let error = service.commit(|_| Ok(())).await.unwrap_err();
+    assert!(matches!(error, ServiceError::GenesisRequired), "{error:?}");
     assert!(!service.is_poisoned());
     assert!(
         store
@@ -523,7 +600,7 @@ async fn durable_state_that_does_not_verify_refuses_at_start_rather_than_startin
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
     }
 
     let error = PersistedService::start(config_with_foreign_registry_key(), store.clone())
@@ -568,7 +645,7 @@ async fn nothing_but_the_registry_survives_a_restart() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
         assert!(service.service().directory().is_empty());
     }
 
@@ -605,7 +682,7 @@ async fn a_write_that_commits_and_then_reports_failure_is_recognised_as_success(
         .unwrap();
 
     store.set_fault(Fault::CommitThenReportFailure);
-    service.bootstrap(seed).await.unwrap();
+    genesis_service(&mut service).await;
 
     assert!(
         !service.is_poisoned(),
@@ -627,7 +704,7 @@ async fn a_transient_write_failure_is_retried_rather_than_poisoning() {
         .unwrap();
 
     store.set_fault(Fault::FailTimes(1));
-    service.bootstrap(seed).await.unwrap();
+    genesis_service(&mut service).await;
 
     assert!(!service.is_poisoned());
     assert!(
@@ -645,7 +722,7 @@ async fn a_confirmed_absent_change_refuses_with_the_variant_that_proves_absence(
         .unwrap();
 
     store.set_fault(Fault::FailWithoutCommitting);
-    let error = service.bootstrap(seed).await.unwrap_err();
+    let error = genesis_result(&mut service).await.unwrap_err();
 
     assert!(
         matches!(error, ServiceError::PersistenceFailed { .. }),
@@ -668,7 +745,7 @@ async fn an_unobservable_store_refuses_with_a_variant_that_claims_nothing() {
         .unwrap();
 
     store.set_fault(Fault::FailAndBlindObservation);
-    let error = service.bootstrap(seed).await.unwrap_err();
+    let error = genesis_result(&mut service).await.unwrap_err();
 
     assert!(
         matches!(error, ServiceError::PersistenceUnobservable { .. }),
@@ -682,9 +759,9 @@ async fn an_unobservable_store_refuses_with_a_variant_that_claims_nothing() {
 // second service against the same operator row.
 // ---------------------------------------------------------------------------
 
-/// Two services, one durable row. Without the fence the second silently discards the first.
+/// Two services submitting the exact same genesis treat the durable bytes as idempotent.
 #[tokio::test]
-async fn a_second_writer_is_fenced_out_rather_than_clobbering_the_first() {
+async fn an_overlapping_exact_genesis_observes_the_same_durable_publication() {
     let store = TestStore::default();
 
     let mut first = PersistedService::start(config(), store.clone())
@@ -695,27 +772,13 @@ async fn a_second_writer_is_fenced_out_rather_than_clobbering_the_first() {
         .await
         .unwrap();
 
-    first.bootstrap(seed).await.unwrap();
+    genesis_service(&mut first).await;
     assert_eq!(first.revision(), Some(ratahq_store::SnapshotRevision(1)));
 
-    let error = second
-        .bootstrap(|service, maintenance| {
-            service
-                .registry_administration(maintenance)?
-                .register_tenant(
-                    tenant_record(),
-                    RegistryRole::TenantApplicationAdministrator,
-                )
-                .map_err(ServiceError::from)
-        })
-        .await
-        .unwrap_err();
-
-    assert!(
-        matches!(error, ServiceError::PersistenceConflict { .. }),
-        "the second writer must be fenced, not merged: {error:?}"
-    );
-    assert!(second.is_poisoned());
+    let receipt = genesis_result(&mut second).await.unwrap();
+    assert_eq!(receipt.publication_revision(), SnapshotRevision(1));
+    assert!(!second.is_poisoned());
+    assert_eq!(second.service().registry().application_count(), 1);
 
     // The first writer's state is intact and still at its own revision.
     let durable = store
@@ -736,6 +799,11 @@ async fn a_second_writer_is_fenced_out_rather_than_clobbering_the_first() {
 #[tokio::test]
 async fn a_fenced_write_is_not_retried_because_retrying_is_the_clobber() {
     let store = TestStore::default();
+    let mut genesis = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    genesis_service(&mut genesis).await;
+    drop(genesis);
     let mut first = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
@@ -743,7 +811,19 @@ async fn a_fenced_write_is_not_retried_because_retrying_is_the_clobber() {
         .await
         .unwrap();
 
-    first.bootstrap(seed).await.unwrap();
+    let (_same_instance, maintenance) = RataHqService::start(config()).unwrap();
+    first
+        .commit(|service| {
+            service
+                .registry_administration(&maintenance)?
+                .register_tenant(
+                    second_tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )
+                .map_err(ServiceError::from)
+        })
+        .await
+        .unwrap();
     let calls_before = store.put_calls();
 
     second.commit(|_| Ok(())).await.unwrap_err();
@@ -763,7 +843,7 @@ async fn each_successful_commit_advances_the_durable_revision() {
         .unwrap();
 
     assert_eq!(service.revision(), None);
-    service.bootstrap(seed).await.unwrap();
+    genesis_service(&mut service).await;
     assert_eq!(service.revision(), Some(ratahq_store::SnapshotRevision(1)));
 
     // Identical content still advances: the fence tracks writes, not changes.
@@ -787,6 +867,11 @@ async fn each_successful_commit_advances_the_durable_revision() {
 #[tokio::test]
 async fn a_fenced_write_is_reported_as_a_conflict_without_needing_to_observe_the_store() {
     let store = TestStore::default();
+    let mut genesis = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    genesis_service(&mut genesis).await;
+    drop(genesis);
     let mut first = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
@@ -794,7 +879,19 @@ async fn a_fenced_write_is_reported_as_a_conflict_without_needing_to_observe_the
         .await
         .unwrap();
 
-    first.bootstrap(seed).await.unwrap();
+    let (_same_instance, maintenance) = RataHqService::start(config()).unwrap();
+    first
+        .commit(|service| {
+            service
+                .registry_administration(&maintenance)?
+                .register_tenant(
+                    second_tenant_record(),
+                    RegistryRole::TenantApplicationAdministrator,
+                )
+                .map_err(ServiceError::from)
+        })
+        .await
+        .unwrap();
     store.set_fault(Fault::BlindObservationOnly);
 
     let error = second.commit(|_| Ok(())).await.unwrap_err();
@@ -814,20 +911,22 @@ async fn a_multi_effect_command_that_refuses_leaves_nothing_for_a_later_commit_t
         .await
         .unwrap();
 
+    genesis_service(&mut service).await;
+    let (_same_instance, maintenance) = RataHqService::start(config()).unwrap();
     let error = service
-        .bootstrap(|service, maintenance| {
+        .commit(|service| {
             // First effect succeeds.
             service
-                .registry_administration(maintenance)?
+                .registry_administration(&maintenance)?
                 .register_tenant(
-                    tenant_record(),
+                    second_tenant_record(),
                     RegistryRole::TenantApplicationAdministrator,
                 )?;
             // Second refuses: the same tenant, again.
             service
-                .registry_administration(maintenance)?
+                .registry_administration(&maintenance)?
                 .register_tenant(
-                    tenant_record(),
+                    second_tenant_record(),
                     RegistryRole::TenantApplicationAdministrator,
                 )?;
             Ok(())
@@ -848,7 +947,7 @@ async fn a_multi_effect_command_that_refuses_leaves_nothing_for_a_later_commit_t
     );
     assert_eq!(
         service.service().registry().tenant_count(),
-        0,
+        1,
         "the succeeded-then-refused effect must have been rolled back"
     );
 
@@ -858,7 +957,7 @@ async fn a_multi_effect_command_that_refuses_leaves_nothing_for_a_later_commit_t
     let restarted = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(
         restarted.service().registry().tenant_count(),
-        0,
+        1,
         "an effect from a refused command must never become durable"
     );
 }
@@ -902,62 +1001,71 @@ async fn a_maintenance_token_from_one_service_does_not_open_another() {
     }
 }
 
-/// Bootstrap is a genesis door, not a permanent one.
+/// Typed genesis is idempotent only for the exact committed attempt and plan.
 #[tokio::test]
-async fn bootstrap_is_one_shot_and_refuses_every_later_call() {
+async fn genesis_is_exactly_idempotent_and_refuses_a_second_attempt() {
     let store = TestStore::default();
     let mut service = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
 
-    service.bootstrap(seed).await.unwrap();
+    let first = genesis_result(&mut service).await.unwrap();
+    let retry = genesis_result(&mut service).await.unwrap();
+    assert_eq!(retry, first);
 
-    let error = service.bootstrap(|_, _| Ok(())).await.unwrap_err();
+    let error = service
+        .genesis(
+            genesis_plan(),
+            AttemptId::new("attempt-genesis-other").unwrap(),
+            TenancySeconds(2_000),
+        )
+        .await
+        .unwrap_err();
     assert!(
-        matches!(error, ServiceError::BootstrapAlreadyUsed),
-        "the bypass must not stay open for the life of the process: {error:?}"
+        matches!(error, ServiceError::GenesisApprovalMismatch),
+        "a second attempt must not reopen genesis: {error:?}"
     );
 
     // The ordinary pipeline still works — closing the door does not close the service.
     assert!(service.commit(|_| Ok(())).await.is_ok());
 }
 
-/// A refused bootstrap has still spent its one chance. A door that reopens on failure is not
-/// one-shot: a caller could retry until it succeeded.
+/// Validation refusal occurs before a candidate exists and does not poison a later valid call.
 #[tokio::test]
-async fn a_refused_bootstrap_does_not_reopen_the_door() {
+async fn a_pre_stage_genesis_refusal_does_not_poison_the_instance() {
     let store = TestStore::default();
     let mut service = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
 
-    service
-        .bootstrap(|_, _| {
-            Err::<(), _>(ServiceError::EnrolmentRefused {
-                detail: "declined on purpose".to_owned(),
-            })
-        })
+    let error = service
+        .genesis(
+            genesis_plan(),
+            AttemptId::new("attempt-genesis-durable").unwrap(),
+            TenancySeconds(10_001),
+        )
         .await
         .unwrap_err();
-
-    let error = service.bootstrap(seed).await.unwrap_err();
     assert!(
-        matches!(error, ServiceError::BootstrapAlreadyUsed),
+        matches!(
+            error,
+            ServiceError::Tenancy(ratahq_tenancy::TenancyError::GenesisPlanExpired { .. })
+        ),
         "{error:?}"
     );
+    assert!(!service.is_poisoned());
+    genesis_service(&mut service).await;
 }
 
-/// A restart used to reopen bootstrap: `start` mints a fresh token, and "consumed" lived only
-/// in the dropped object. Genesis is a property of the durable state, not of one object's
-/// history.
+/// Genesis is a property of durable state, not of one object's history.
 #[tokio::test]
-async fn a_restart_does_not_reopen_bootstrap_over_bootstrapped_state() {
+async fn a_restart_does_not_reopen_genesis_over_committed_state() {
     let store = TestStore::default();
     {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
     }
 
     // A genuinely new process over the same durable state.
@@ -967,34 +1075,30 @@ async fn a_restart_does_not_reopen_bootstrap_over_bootstrapped_state() {
     assert_eq!(
         restarted.service().registry().tenant_count(),
         1,
-        "the restart loaded the bootstrapped state"
+        "the restart loaded the genesis state"
     );
 
     let error = restarted
-        .bootstrap(|service, maintenance| {
-            service
-                .registry_administration(maintenance)?
-                .register_tenant(
-                    tenant_record(),
-                    RegistryRole::TenantApplicationAdministrator,
-                )
-                .map_err(ServiceError::from)
-        })
+        .genesis(
+            genesis_plan(),
+            AttemptId::new("attempt-after-restart").unwrap(),
+            TenancySeconds(2_000),
+        )
         .await
         .unwrap_err();
 
     assert!(
-        matches!(error, ServiceError::BootstrapAlreadyUsed),
-        "a restart must not hand out a second bootstrap: {error:?}"
+        matches!(error, ServiceError::GenesisApprovalMismatch),
+        "a restart must not admit a second genesis: {error:?}"
     );
 }
 
-/// The door is open on genuinely empty state, or bootstrap could never happen at all.
+/// The typed genesis operation is open on genuinely empty durable state.
 #[tokio::test]
-async fn bootstrap_is_open_on_empty_durable_state() {
+async fn genesis_is_open_on_empty_durable_state() {
     let store = TestStore::default();
     let mut service = PersistedService::start(config(), store).await.unwrap();
-    assert!(service.bootstrap(seed).await.is_ok());
+    assert!(genesis_result(&mut service).await.is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,7 +1140,7 @@ async fn a_sealed_state_restores_when_its_revision_is_the_stores_current_one() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
         service.seal_state().unwrap()
     };
 
@@ -1056,7 +1160,7 @@ async fn an_older_sealed_state_refuses_once_the_store_revision_has_moved_on() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
         service.seal_state().unwrap()
     };
 
@@ -1088,7 +1192,7 @@ async fn a_sealed_state_restore_refuses_when_the_store_cannot_be_read() {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
         service.seal_state().unwrap()
     };
 
@@ -1112,7 +1216,7 @@ async fn a_sealed_state_restore_refuses_against_a_store_that_holds_nothing() {
         let mut service = PersistedService::start(config(), TestStore::default())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
         service.seal_state().unwrap()
     };
 
@@ -1165,44 +1269,39 @@ fn second_tenant_record() -> TenantRecord {
 }
 
 #[tokio::test]
-async fn probe_a_restart_leaves_no_bootstrap_bypass_to_spend() {
+async fn probe_a_restart_leaves_no_genesis_bypass_to_spend() {
     let store = TestStore::default();
     {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
     }
 
-    // The attack: a genuinely new process over the same durable state spends bootstrap again
-    // to register a second tenant with no session and no permit. Outcome ignored; only the
-    // state afterwards matters.
+    // The attack: a genuinely new process over the same durable state submits another genesis
+    // attempt. Outcome ignored; only the state afterwards matters.
     let mut restarted = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
     let _ = restarted
-        .bootstrap(|service, maintenance| {
-            service
-                .registry_administration(maintenance)?
-                .register_tenant(
-                    second_tenant_record(),
-                    RegistryRole::TenantApplicationAdministrator,
-                )
-                .map_err(ServiceError::from)
-        })
+        .genesis(
+            genesis_plan(),
+            AttemptId::new("attempt-probe-second").unwrap(),
+            TenancySeconds(2_000),
+        )
         .await;
 
     assert_eq!(
         restarted.service().registry().tenant_count(),
         1,
-        "the restarted service must hold only the tenant from the real bootstrap"
+        "the restarted service must hold only the tenant from the real genesis"
     );
 
     let after = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(
         after.service().registry().tenant_count(),
         1,
-        "nothing from the second bootstrap attempt may be durable"
+        "nothing from the second genesis attempt may be durable"
     );
 }
 
@@ -1213,13 +1312,16 @@ async fn probe_a_refused_commands_effects_never_become_durable() {
         .await
         .unwrap();
 
-    // The attack: a command that mutates and then refuses.
+    genesis_service(&mut service).await;
+    let (_same_instance, maintenance) = RataHqService::start(config()).unwrap();
+
+    // The attack: an ordinary post-genesis command that mutates and then refuses.
     let _ = service
-        .bootstrap(|service, maintenance| {
+        .commit(|service| {
             service
-                .registry_administration(maintenance)?
+                .registry_administration(&maintenance)?
                 .register_tenant(
-                    tenant_record(),
+                    second_tenant_record(),
                     RegistryRole::TenantApplicationAdministrator,
                 )?;
             Err::<(), _>(ServiceError::EnrolmentRefused {
@@ -1230,7 +1332,7 @@ async fn probe_a_refused_commands_effects_never_become_durable() {
 
     assert_eq!(
         service.service().registry().tenant_count(),
-        0,
+        1,
         "the refused command's effect must be rolled back in memory"
     );
 
@@ -1240,7 +1342,7 @@ async fn probe_a_refused_commands_effects_never_become_durable() {
     let restarted = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(
         restarted.service().registry().tenant_count(),
-        0,
+        1,
         "an effect from a refused command must never become durable"
     );
 }
@@ -1372,7 +1474,7 @@ async fn probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
-        service.bootstrap(seed).await.unwrap();
+        genesis_service(&mut service).await;
         service.seal_state().unwrap()
     };
 

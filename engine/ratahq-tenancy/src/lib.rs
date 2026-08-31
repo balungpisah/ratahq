@@ -7,7 +7,7 @@
 //!
 //! # Shape
 //!
-//! Four modules, each of which can be read on its own:
+//! Five modules, each of which can be read on its own:
 //!
 //! - [`record`] — the tenant and application records, which cannot be constructed in an invalid
 //!   shape. Deserialization goes through the same checked constructor, so a record that arrived
@@ -16,6 +16,9 @@
 //!   [`domain::ApplicationLifecycleState`]. Pure: it holds no records and no credentials.
 //! - [`credential`] — credential epochs by reference, rotation, and revocation. It stores no
 //!   secret and returns none.
+//! - [`genesis`] — the one checked, non-reopenable tenancy transition that installs the exact
+//!   first management tenant/application pair and records its complete-plan digest and durable
+//!   publication revision.
 //! - [`registry`] — the composition, and the only place the invariants *between* records live.
 //!
 //! # The release-blocking invariants
@@ -51,11 +54,12 @@
 //! - **Operator verification and approval independence are recorded, not checked.** A "verified
 //!   operator" is a claim this crate stores. Two distinct approval references are two distinct
 //!   strings, which is not two people.
-//! - **There is no genesis ceremony.** `stageGenesisRegistry` requires an Authority-module
-//!   capability, a root transition context, a quarantine that does not resolve through ordinary
-//!   lookup, and an irreversible handoff. None of those modules exist, so none of that is here
-//!   and the first registration is an ordinary one. Every genesis release-blocking failure in
-//!   the contract is therefore untested, not satisfied.
+//! - **Only the tenancy-owned genesis transition is here.** It atomically installs the exact
+//!   management pair and records a signed-snapshot-persistent, non-reopenable disposition with
+//!   its intended publication revision. `ratahq-service` owns the prior local-approval check,
+//!   private capability consumption, detached staging, and durable revision/readback cross-check.
+//!   This crate makes no claim about external custody, independent approval, or cross-owner
+//!   atomicity.
 //! - **Nothing is persisted.** One process's memory. The contract promises strong consistency
 //!   on the owned aggregate and that identifiers and tombstones survive restore; both are
 //!   properties of a store, and there is no store here. No revision race, no concurrency.
@@ -69,10 +73,15 @@
 pub mod credential;
 pub mod domain;
 pub mod error;
+pub mod genesis;
 pub mod lifecycle;
 pub mod record;
 pub mod registry;
 pub mod snapshot;
 
 pub use error::TenancyError;
+pub use genesis::{
+    GenesisDeploymentId, GenesisDisposition, GenesisIdentity, GenesisOwnerReceipt,
+    GenesisPlanDigest, GenesisPublicationRevision, GenesisRegistryPlan, GenesisRegistryRequest,
+};
 pub use registry::{ApplicationContext, ApplicationRegistry, ResolutionOutcome};

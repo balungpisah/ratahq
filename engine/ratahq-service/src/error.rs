@@ -39,9 +39,42 @@ pub enum ServiceError {
     #[error("this maintenance token belongs to a different service instance")]
     MaintenanceTokenForeign,
 
-    /// The bootstrap door has already been used.
-    #[error("bootstrap is one-shot and has already been used; use the authorized commands")]
-    BootstrapAlreadyUsed,
+    /// Ordinary durable commands cannot create the registry's initial state. Genesis must be
+    /// completed through the typed, plan-bound operation first.
+    #[error("the durable registry has not completed typed genesis")]
+    GenesisRequired,
+
+    /// This startup was not configured with a local approval for durable genesis.
+    #[error("this service startup has no local genesis approval")]
+    GenesisApprovalMissing,
+
+    /// The public call did not match the exact locally approved attempt and complete plan.
+    #[error("the genesis attempt or complete plan does not match local startup approval")]
+    GenesisApprovalMismatch,
+
+    /// The private capability did not match the attempt and complete-plan digest it authorized.
+    #[error("the private genesis capability does not match this attempt and plan")]
+    GenesisCapabilityMismatch,
+
+    /// The store acknowledged or revealed a different revision from the exact publication
+    /// revision staged into the durable genesis disposition.
+    #[error(
+        "genesis was staged for publication revision {expected}, but the store returned {found}"
+    )]
+    GenesisPublicationRevisionMismatch {
+        expected: ratahq_store::SnapshotRevision,
+        found: ratahq_store::SnapshotRevision,
+    },
+
+    /// The current durable row cannot advance to another publication revision.
+    #[error("registry revision {current} is exhausted; genesis cannot predict a next revision")]
+    GenesisPublicationRevisionExhausted {
+        current: ratahq_store::SnapshotRevision,
+    },
+
+    /// An ordinary command attempted to alter the immutable completed genesis disposition.
+    #[error("an ordinary command attempted to change the immutable genesis disposition")]
+    GenesisDispositionChanged,
 
     /// The permission presented authorizes a different action than the command performs.
     ///
@@ -104,6 +137,15 @@ pub enum ServiceError {
     /// A wave-one library refused. Carried through unchanged.
     #[error("authorization refused: {0}")]
     Authz(#[from] AuthzError),
+
+    /// Confidential workload authentication or authorization refused with its stable reason.
+    #[error("client authority refused: {0}")]
+    ClientAuth(#[from] crate::client_auth::ClientAuthError),
+
+    /// Stable consumer-command refusal. `code` is transport-safe and remains unchanged when
+    /// details gain precision.
+    #[error("consumer request refused ({code}): {detail}")]
+    ConsumerRefused { code: &'static str, detail: String },
 
     /// A durable write failed, and reading the store back CONFIRMED the change is not there.
     ///

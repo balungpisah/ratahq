@@ -79,8 +79,11 @@
 //!   All three now require a [`service::MaintenanceToken`], returned once by
 //!   [`service::RataHqService::start`], so the bypass is reachable only from the code that
 //!   started the service and every use of it is greppable — but a holder of that token
-//!   bypasses authorization completely. `PersistedService::bootstrap` is the durable form of
-//!   the same door, named so it can be audited.
+//!   bypasses authorization completely. Durable initialization does not expose that token:
+//!   startup instead fixes one checked [`service::LocalGenesisApproval`] over an exact attempt
+//!   and complete-plan digest. [`persistence::PersistedService::genesis`] accepts a typed plan
+//!   and attempt only when they match that prior local approval. This is local operator
+//!   configuration, not a claim of external custody or independent governance.
 //!
 //!   The token binds to a digest over the custody's key authority AND an operator-supplied
 //!   [`service::InstanceId`], and the administration check compares against that
@@ -91,12 +94,11 @@
 //!   this process can observe the collision. Instance-id uniqueness is deployment-held, not
 //!   code-enforced.
 //!
-//! - **Only the registry survives a restart.** [`persistence::PersistedService`] writes the
-//!   sealed tenant and application registry through to a [`ratahq_store::Store`], so applications
-//!   and tombstoned identifiers outlive the process. Nothing else does: the identity register,
-//!   the session authority, the principal directory and the policy decision point are rebuilt
-//!   empty at start-up. A restarted service has forgotten every session, every enrolment and
-//!   every activated policy, and needs its genesis principal appointed again.
+//! - **Complete authoritative state survives a restart.** [`persistence::PersistedService`]
+//!   writes one revision-bound composite containing registry, identity, session, directory,
+//!   policy and confidential-workload authority. Startup verifies every component and the
+//!   six-way binding before installation; legacy registry-only rows remain an explicit migration
+//!   input until the first complete command publishes the complete format.
 //!
 //! - **The restore freshness anchor depends on the store.** The whole-state binding signs the
 //!   store revision the state was sealed at, and
@@ -116,6 +118,8 @@
 //! The first four are the honest successors to the wave-one `IN-PROCESS TRUST BOUNDARY` notes.
 //! They are smaller than what those notes described, and they are not gone.
 
+pub mod client_auth;
+pub mod consumer;
 pub mod custody;
 pub mod directory;
 pub mod directory_snapshot;
@@ -123,8 +127,20 @@ pub mod error;
 pub mod persistence;
 pub mod service;
 
+pub use client_auth::{
+    MAX_CONSUMER_IDENTIFIER_BYTES, MAX_IDEMPOTENCY_KEY_BYTES, MIN_IDEMPOTENCY_KEY_BYTES,
+    RetentionPolicy, validate_consumer_identifier, validate_idempotency_key,
+};
+
+pub use consumer::{
+    ABSTENTION_PROPAGATION_NOT_AUTHORIZED, ApplicationActivationDecision, ApprovedConsumerPackage,
+    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult,
+    ConsumerSubmissionCommand, HIDDEN_CONTROL_LIMITATION, InitialManagementAuthority,
+    ManagementOnboardingCommand, OnboardingResult, OperationView, SnapshotInput, TrustResult,
+};
 pub use error::ServiceError;
-pub use persistence::PersistedService;
+pub use persistence::{DurableGenesisReceipt, PersistedService};
 pub use service::{
-    InstanceId, RataHqService, RequestedPermission, SealedServiceState, ServiceConfig,
+    InstanceId, LocalGenesisApproval, RataHqService, RequestedPermission, SealedServiceState,
+    ServiceConfig,
 };

@@ -1,0 +1,23 @@
+-- Template only. Run as the database owner after migrations, substituting psql variables.
+-- No password or connection URL belongs in this file.
+\set ON_ERROR_STOP on
+REVOKE CREATE ON SCHEMA :"ratahq_schema" FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA :"ratahq_schema" FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA :"ratahq_schema" FROM PUBLIC;
+GRANT USAGE ON SCHEMA :"ratahq_schema" TO :"ratahq_runtime_role";
+GRANT SELECT, INSERT ON TABLE
+  :"ratahq_schema".journal,
+  :"ratahq_schema".snapshots,
+  :"ratahq_schema".manifests,
+  :"ratahq_schema".artifacts
+TO :"ratahq_runtime_role";
+GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".rosters TO :"ratahq_runtime_role";
+-- UPDATE privilege is required by PostgreSQL for the store's SELECT ... FOR UPDATE/KEY SHARE
+-- locks; the supported store path still issues no UPDATE statement.
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  :"ratahq_schema".registry_snapshots,
+  :"ratahq_schema".service_snapshots,
+  :"ratahq_schema".operations
+TO :"ratahq_runtime_role";
+GRANT SELECT ON TABLE :"ratahq_schema"._sqlx_migrations TO :"ratahq_runtime_role";
+REVOKE INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema"._sqlx_migrations FROM :"ratahq_runtime_role";

@@ -1,0 +1,1848 @@
+#![allow(clippy::unwrap_used)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ratahq_authn::{
+    AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
+    ProviderRouteRegistry, StepUpBoundary,
+};
+use ratahq_engine::{
+    AdmissionPolicySet, AnchorDesignation, AssertedControl, AuthorityGroup, AuthorityGroupId,
+    AuthorityPolicy, ControlReceiptContent, ControllerId, DisplayAnnex, EvidenceEpochId,
+    FirstPartyControlRoster, IssuerId, Observation, OperatorPrincipal, PolicyScopeId,
+    RECEIPT_AUDIT_DIGEST_DOMAIN, Rational, ReceiptRejection, SignedControlReceipt,
+    SignedReceiptDisposition, SnapshotEpoch, SubjectId,
+};
+use ratahq_identity::HandleDerivationKey;
+use ratahq_service::{
+    ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
+    ClientLifecycleCommand, ConsumerSubmissionCommand, InitialManagementAuthority,
+    LocalGenesisApproval, ManagementOnboardingCommand, PersistedService, RetentionPolicy,
+    ServiceConfig, ServiceError, SnapshotInput,
+    client_auth::{
+        CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, TokenEntropy,
+        WorkloadGrant,
+    },
+    custody::CustodyMaterial,
+    service::InstanceId,
+};
+use ratahq_store::InMemoryStore;
+use ratahq_tenancy::{
+    GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
+    domain::{
+        ApplicationId, ApplicationLifecycleState, ApprovalReference, AssuranceTierId, AttemptId,
+        ConsequenceClass, CredentialReference, Environment, IntegrationCapabilityId,
+        OperatorReference, PolicyVersion, QuotaClass, QuotaProfileId, ResidencyProfileId, TenantId,
+        TenantKind, TransitionReason, UnixSeconds,
+    },
+    lifecycle::RecordedApprovals,
+    record::{
+        ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
+        QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+    },
+};
+use sha2::{Digest, Sha256};
+
+const NOW: u64 = 1_800_000_000;
+const OPERATOR: &str = "operator-consumer-path";
+const TENANT: &str = "tenant-management";
+const MANAGEMENT_APPLICATION: &str = "application-management";
+const MANAGEMENT_CLIENT: &str = "client-management";
+const CONSUMER_CLIENT: &str = "client-consumer";
+const CONSUMER_APPLICATION: &str = "application-consumer";
+
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn quota() -> QuotaProfile {
+    QuotaProfile::new(QuotaProfileWire {
+        profile: QuotaProfileId::new("quota-consumer-v1").unwrap(),
+        ceilings: QuotaClass::ALL
+            .into_iter()
+            .map(|class| (class, 100))
+            .collect(),
+    })
+    .unwrap()
+}
+
+fn application_wire(application: &str, tenant: &str, credential: &str) -> ApplicationRecordWire {
+    ApplicationRecordWire {
+        application: ApplicationId::new(application).unwrap(),
+        owning_tenant: TenantId::new(tenant).unwrap(),
+        environment: Environment::Production,
+        display: DisplayMetadata::new(DisplayMetadataWire {
+            display_name: "Consumer application".to_owned(),
+            description: String::new(),
+        })
+        .unwrap(),
+        verified_operator: OperatorReference::new("operator-custodian").unwrap(),
+        accountable_contacts: BTreeSet::new(),
+        declared_endpoints: BTreeSet::new(),
+        declared_capabilities: BTreeSet::from([
+            IntegrationCapabilityId::new("trust-submit").unwrap()
+        ]),
+        consequence_ceiling: ConsequenceClass::Ordinary,
+        quota_profile: quota(),
+        residency_profile: ResidencyProfileId::new("global").unwrap(),
+        assurance_tier: AssuranceTierId::new("tier-one").unwrap(),
+        effective_policy_version: PolicyVersion(1),
+        lifecycle_state: ApplicationLifecycleState::Proposed,
+        credential_references: BTreeSet::from([CredentialReference::new(credential).unwrap()]),
+        predecessor: None,
+    }
+}
+
+fn tenant_wire(tenant: &str) -> TenantRecordWire {
+    TenantRecordWire {
+        tenant: TenantId::new(tenant).unwrap(),
+        kind: TenantKind::Ordinary,
+        display: DisplayMetadata::new(DisplayMetadataWire {
+            display_name: "Management tenant".to_owned(),
+            description: String::new(),
+        })
+        .unwrap(),
+        accountable_operator: OperatorReference::new("operator-custodian").unwrap(),
+        created_at: UnixSeconds(1_000),
+    }
+}
+
+fn plan() -> GenesisRegistryPlan {
+    let credential = CredentialReference::new("credential-management-v1").unwrap();
+    let tenant = TenantRecord::new(tenant_wire(TENANT)).unwrap();
+    let application = ApplicationRecord::new(application_wire(
+        MANAGEMENT_APPLICATION,
+        TENANT,
+        credential.as_str(),
+    ))
+    .unwrap();
+    GenesisRegistryPlan::new(
+        GenesisDeploymentId::new("deployment-consumer-path").unwrap(),
+        GenesisIdentity::new("identity-consumer-path").unwrap(),
+        tenant,
+        application,
+        credential,
+        None,
+        UnixSeconds(NOW + 10_000),
+    )
+    .unwrap()
+}
+
+fn config() -> ServiceConfig {
+    let profile = AssuranceProfileId::new("assurance.passkey.v1").unwrap();
+    ServiceConfig {
+        operator: OperatorPrincipal::new(OPERATOR).unwrap(),
+        instance_id: InstanceId::new("instance-consumer-path").unwrap(),
+        control_scope: (
+            ratahq_authz::TenantId::new("tenant-control").unwrap(),
+            ratahq_authz::ApplicationId::new("application-control").unwrap(),
+        ),
+        local_genesis_approval: Some(
+            LocalGenesisApproval::new(AttemptId::new("attempt-consumer-path").unwrap(), &plan())
+                .unwrap(),
+        ),
+        handle_key: HandleDerivationKey::new("consumer-path-handle-key").unwrap(),
+        custody: CustodyMaterial {
+            identity_snapshot: [1; 32],
+            authn_snapshot: [2; 32],
+            authz_snapshot: [3; 32],
+            session_signing: [4; 32],
+            directory_snapshot: [5; 32],
+            registry_snapshot: [6; 32],
+            session_signing_key_id: "session-key.v1".to_owned(),
+        },
+        assurance_catalog: AssuranceCatalog::new(
+            BTreeMap::from([(
+                profile.clone(),
+                AssuranceProfile {
+                    profile: profile.clone(),
+                    factor_class: FactorClass::Passkey,
+                    permitted_provider_namespaces: BTreeSet::from([ProviderNamespaceId::new(
+                        "namespace.first-party",
+                    )
+                    .unwrap()]),
+                    requires_user_verification: true,
+                    absolute_session_lifetime_seconds: 3_600,
+                    idle_session_lifetime_seconds: 900,
+                    rank: 10,
+                    step_up_boundaries: BTreeSet::from([StepUpBoundary::Export]),
+                },
+            )]),
+            profile,
+        )
+        .unwrap(),
+        max_authentication_fact_age_seconds: 300,
+        provider_routes: ProviderRouteRegistry::default(),
+    }
+}
+
+fn roster() -> FirstPartyControlRoster {
+    FirstPartyControlRoster {
+        operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
+        entries: BTreeMap::from([
+            (
+                SubjectId::new("alice").unwrap(),
+                ControllerId::new("alice-owner").unwrap(),
+            ),
+            (
+                SubjectId::new("bob").unwrap(),
+                ControllerId::new("bob-owner").unwrap(),
+            ),
+        ]),
+    }
+}
+
+fn admission_policies() -> AdmissionPolicySet {
+    let issuer_key = signing_key(31).verifying_key();
+    let issuer = IssuerId::new("issuer-control").unwrap();
+    let group = AuthorityGroupId::new("authority-one").unwrap();
+    let policies = ["alice", "bob"]
+        .into_iter()
+        .map(|subject| {
+            let subject = SubjectId::new(subject).unwrap();
+            let policy = AuthorityPolicy::new(
+                OperatorPrincipal::new(OPERATOR).unwrap(),
+                subject.clone(),
+                EvidenceEpochId::new("evidence-v1").unwrap(),
+                PolicyScopeId::new("policy-v1").unwrap(),
+                BTreeMap::from([(
+                    group.clone(),
+                    AuthorityGroup {
+                        members: BTreeMap::from([(
+                            issuer.clone(),
+                            issuer_key
+                                .as_bytes()
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect(),
+                        )]),
+                    },
+                )]),
+                1,
+            )
+            .unwrap();
+            (subject, policy)
+        })
+        .collect();
+    AdmissionPolicySet::new(policies).unwrap()
+}
+
+fn initial_authority() -> InitialManagementAuthority {
+    InitialManagementAuthority {
+        registration: RegisteredWorkloadClient {
+            client_id: MANAGEMENT_CLIENT.to_owned(),
+            token_endpoint_audience: "https://api.ratahq.test/v1/token".to_owned(),
+            key_id: "management-key".to_owned(),
+            verifying_key: signing_key(11).verifying_key().to_bytes(),
+            enabled: true,
+            client_epoch: 1,
+            key_epoch: 1,
+            workload_id: "workload-management".to_owned(),
+            application_id: MANAGEMENT_APPLICATION.to_owned(),
+            tenant_id: TENANT.to_owned(),
+            environment: "production".to_owned(),
+            credential_reference: "credential-management-v1".to_owned(),
+        },
+        grant: WorkloadGrant {
+            client_id: MANAGEMENT_CLIENT.to_owned(),
+            workload_id: "workload-management".to_owned(),
+            application_id: MANAGEMENT_APPLICATION.to_owned(),
+            tenant_id: TENANT.to_owned(),
+            environment: "production".to_owned(),
+            audience: "ratahq-consumer-api".to_owned(),
+            purpose: "consumer-management".to_owned(),
+            scopes: vec!["management-onboard".to_owned()],
+            mandate_epoch: 1,
+            grant_epoch: 1,
+            policy_root_epoch: 1,
+            expires_at: NOW + 3_600,
+        },
+        approved_packages: vec![ApprovedConsumerPackage {
+            tenant_template: tenant_wire(TENANT),
+            application_template: application_wire(
+                CONSUMER_APPLICATION,
+                TENANT,
+                "credential-consumer-v1",
+            ),
+            registration: RegisteredWorkloadClient {
+                client_id: CONSUMER_CLIENT.to_owned(),
+                token_endpoint_audience: "https://api.ratahq.test/v1/token".to_owned(),
+                key_id: "consumer-key".to_owned(),
+                verifying_key: signing_key(12).verifying_key().to_bytes(),
+                enabled: true,
+                client_epoch: 1,
+                key_epoch: 1,
+                workload_id: "workload-consumer".to_owned(),
+                application_id: CONSUMER_APPLICATION.to_owned(),
+                tenant_id: TENANT.to_owned(),
+                environment: "production".to_owned(),
+                credential_reference: "credential-consumer-v1".to_owned(),
+            },
+            grant: WorkloadGrant {
+                client_id: CONSUMER_CLIENT.to_owned(),
+                workload_id: "workload-consumer".to_owned(),
+                application_id: CONSUMER_APPLICATION.to_owned(),
+                tenant_id: TENANT.to_owned(),
+                environment: "production".to_owned(),
+                audience: "ratahq-consumer-api".to_owned(),
+                purpose: "trust-computation".to_owned(),
+                scopes: vec!["trust-submit".to_owned()],
+                mandate_epoch: 1,
+                grant_epoch: 1,
+                policy_root_epoch: 1,
+                expires_at: NOW + 3_600,
+            },
+            roster: roster(),
+            admission_policies: admission_policies(),
+            activation: ApplicationActivationDecision {
+                approvals: RecordedApprovals::new([
+                    ApprovalReference::new("consumer-approval-one").unwrap(),
+                    ApprovalReference::new("consumer-approval-two").unwrap(),
+                ])
+                .unwrap(),
+                reason: TransitionReason::new("reviewed-consumer-onboarding").unwrap(),
+                effective_at: NOW - 2,
+            },
+            application_registration_at: NOW - 3,
+            application_credential_expires_at: NOW + 3_600,
+        }],
+        management_activation: ApplicationActivationDecision {
+            approvals: RecordedApprovals::new([
+                ApprovalReference::new("management-approval-one").unwrap(),
+                ApprovalReference::new("management-approval-two").unwrap(),
+            ])
+            .unwrap(),
+            reason: TransitionReason::new("reviewed-management-activation").unwrap(),
+            effective_at: NOW - 10,
+        },
+        retention_policy: RetentionPolicy {
+            idempotency_max_age_seconds: 600,
+            idempotency_max_future_skew_seconds: 10,
+            replay_horizon_seconds: 610,
+            max_operations: 128,
+            max_assertion_replays: 128,
+            max_tokens: 128,
+        },
+    }
+}
+
+fn second_tenant_package() -> ApprovedConsumerPackage {
+    let mut package = initial_authority().approved_packages.remove(0);
+    package.tenant_template = tenant_wire("tenant-secondary");
+    package.application_template = application_wire(
+        "application-secondary",
+        "tenant-secondary",
+        "credential-secondary-v1",
+    );
+    package.registration.client_id = "client-secondary".to_owned();
+    package.registration.key_id = "secondary-key".to_owned();
+    package.registration.verifying_key = signing_key(16).verifying_key().to_bytes();
+    package.registration.workload_id = "workload-secondary".to_owned();
+    package.registration.application_id = "application-secondary".to_owned();
+    package.registration.tenant_id = "tenant-secondary".to_owned();
+    package.registration.credential_reference = "credential-secondary-v1".to_owned();
+    package.grant.client_id = "client-secondary".to_owned();
+    package.grant.workload_id = "workload-secondary".to_owned();
+    package.grant.application_id = "application-secondary".to_owned();
+    package.grant.tenant_id = "tenant-secondary".to_owned();
+    package.activation = ApplicationActivationDecision {
+        approvals: RecordedApprovals::new([
+            ApprovalReference::new("secondary-approval-one").unwrap(),
+            ApprovalReference::new("secondary-approval-two").unwrap(),
+        ])
+        .unwrap(),
+        reason: TransitionReason::new("reviewed-secondary-onboarding").unwrap(),
+        effective_at: NOW - 2,
+    };
+    package
+}
+
+async fn initialized() -> PersistedService<InMemoryStore> {
+    let store = InMemoryStore::new();
+    initialized_with(store, initial_authority()).await
+}
+
+async fn initialized_with(
+    store: InMemoryStore,
+    authority: InitialManagementAuthority,
+) -> PersistedService<InMemoryStore> {
+    let mut service = genesis_only(store).await;
+    service
+        .commit(|service| service.install_initial_management_authority(authority))
+        .await
+        .unwrap();
+    service
+}
+
+async fn initialized_two_tenants(
+    store: InMemoryStore,
+    retention_policy: RetentionPolicy,
+    manager_entropy: u8,
+) -> PersistedService<InMemoryStore> {
+    let mut authority = initial_authority();
+    authority.retention_policy = retention_policy;
+    authority.approved_packages.push(second_tenant_package());
+    let mut service = initialized_with(store, authority).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-noisy-neighbor",
+        manager_entropy,
+    )
+    .await;
+    service
+        .commit(|service| {
+            service.onboard_workload(&manager, onboarding("share-first-onboard"), NOW)
+        })
+        .await
+        .unwrap();
+    service
+        .commit(|service| {
+            service.onboard_workload(
+                &manager,
+                ManagementOnboardingCommand {
+                    idempotency_key: "share-second-onboard-01".to_owned(),
+                    created_at_unix_seconds: NOW,
+                    application_id: "application-secondary".to_owned(),
+                },
+                NOW,
+            )
+        })
+        .await
+        .unwrap();
+    service
+}
+
+async fn genesis_only(store: InMemoryStore) -> PersistedService<InMemoryStore> {
+    let mut service = PersistedService::start(config(), store).await.unwrap();
+    service
+        .genesis(
+            plan(),
+            AttemptId::new("attempt-consumer-path").unwrap(),
+            UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    service
+}
+
+fn jwt(client: &str, kid: &str, seed: u8, jti: &str) -> String {
+    let header = format!(r#"{{"alg":"EdDSA","kid":"{kid}","typ":"JWT"}}"#);
+    let claims = format!(
+        r#"{{"iss":"{client}","sub":"{client}","aud":"https://api.ratahq.test/v1/token","iat":{NOW},"exp":{},"jti":"{jti}"}}"#,
+        NOW + 120
+    );
+    let header = base64url(header.as_bytes());
+    let claims = base64url(claims.as_bytes());
+    let input = format!("{header}.{claims}");
+    let signature = signing_key(seed).sign(input.as_bytes());
+    format!("{input}.{}", base64url(&signature.to_bytes()))
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut output = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        output.push(char::from(TABLE[((word >> 18) & 63) as usize]));
+        output.push(char::from(TABLE[((word >> 12) & 63) as usize]));
+        if chunk.len() > 1 {
+            output.push(char::from(TABLE[((word >> 6) & 63) as usize]));
+        }
+        if chunk.len() > 2 {
+            output.push(char::from(TABLE[(word & 63) as usize]));
+        }
+    }
+    output
+}
+
+async fn token(
+    service: &mut PersistedService<InMemoryStore>,
+    client: &'static str,
+    kid: &'static str,
+    seed: u8,
+    jti: &str,
+    entropy: u8,
+) -> String {
+    let assertion = jwt(client, kid, seed, jti);
+    service
+        .commit(|service| {
+            service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: client,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &assertion,
+                },
+                TokenEntropy::from_csprng([entropy; 32]).unwrap(),
+                NOW,
+            )
+        })
+        .await
+        .unwrap()
+        .access_token
+}
+
+fn onboarding(key: &str) -> ManagementOnboardingCommand {
+    ManagementOnboardingCommand {
+        idempotency_key: format!("test_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        application_id: CONSUMER_APPLICATION.to_owned(),
+    }
+}
+
+async fn onboarded() -> (PersistedService<InMemoryStore>, String) {
+    let mut service = initialized().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-one",
+        41,
+    )
+    .await;
+    service
+        .commit(|service| service.onboard_workload(&manager, onboarding("onboard-one"), NOW))
+        .await
+        .unwrap();
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-one",
+        42,
+    )
+    .await;
+    (service, consumer)
+}
+
+fn evidence(subject: &str) -> SignedControlReceipt {
+    let content = ControlReceiptContent {
+        issuer: IssuerId::new("issuer-control").unwrap(),
+        subject: SubjectId::new(subject).unwrap(),
+        evidence_epoch: EvidenceEpochId::new("evidence-v1").unwrap(),
+        policy_scope: PolicyScopeId::new("policy-v1").unwrap(),
+        asserted_control: AssertedControl::Independent,
+    };
+    let signature = signing_key(31).sign(&content.signing_message());
+    SignedControlReceipt {
+        content,
+        signature_hex: signature
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    }
+}
+
+fn signed_receipt_digest(receipt: &SignedControlReceipt) -> String {
+    let asserted = match &receipt.content.asserted_control {
+        AssertedControl::Independent => ("independent", ""),
+        AssertedControl::CommonControl { controller } => ("common-control", controller.as_str()),
+    };
+    let fields = [
+        RECEIPT_AUDIT_DIGEST_DOMAIN,
+        receipt.content.issuer.as_str(),
+        receipt.content.subject.as_str(),
+        receipt.content.evidence_epoch.as_str(),
+        receipt.content.policy_scope.as_str(),
+        asserted.0,
+        asserted.1,
+        receipt.signature_hex.as_str(),
+    ];
+    let mut hasher = Sha256::new();
+    for field in fields {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+fn submission(key: &str) -> ConsumerSubmissionCommand {
+    ConsumerSubmissionCommand {
+        idempotency_key: format!("test_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        expected_grant_epoch: 1,
+        snapshot: SnapshotInput {
+            snapshot_epoch: SnapshotEpoch::new("snapshot-v1").unwrap(),
+            subjects: vec![
+                SubjectId::new("alice").unwrap(),
+                SubjectId::new("bob").unwrap(),
+            ],
+            anchors: vec![AnchorDesignation {
+                subject: SubjectId::new("alice").unwrap(),
+                raw_weight: Rational::new(1, 1),
+            }],
+            observations: vec![Observation {
+                source: SubjectId::new("alice").unwrap(),
+                target: SubjectId::new("bob").unwrap(),
+                dependency: ratahq_engine::DependencyId::new("dependency-one").unwrap(),
+                affirmative: 3,
+                adverse: 1,
+            }],
+            display: DisplayAnnex::default(),
+        },
+        evidence: vec![evidence("alice"), evidence("bob")],
+    }
+}
+
+#[tokio::test]
+async fn management_onboards_and_consumers_cannot_widen_authority() {
+    let mut service = initialized().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-c1",
+        51,
+    )
+    .await;
+    let mut unapproved = onboarding("unapproved-app");
+    unapproved.application_id = "application-unapproved".to_owned();
+    assert!(matches!(
+        service
+            .commit(|service| service.onboard_workload(&manager, unapproved, NOW))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "application-onboarding-not-approved",
+            ..
+        })
+    ));
+    let result = service
+        .commit(|service| service.onboard_workload(&manager, onboarding("onboard-c1"), NOW))
+        .await
+        .unwrap();
+    assert_eq!(result.result.application_id, CONSUMER_APPLICATION);
+    assert_eq!(result.result.tenant_id, TENANT);
+    assert!(
+        service
+            .service()
+            .registry()
+            .application(&ApplicationId::new(CONSUMER_APPLICATION).unwrap())
+            .is_some()
+    );
+    let second = onboarding("second-package");
+    assert!(matches!(
+        service.commit(|service| service.onboard_workload(&manager, second, NOW)).await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "application-onboarding-closed"
+    ));
+
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-c1",
+        52,
+    )
+    .await;
+    let denied = service
+        .commit(|service| service.onboard_workload(&consumer, onboarding("self-onboard"), NOW))
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, ServiceError::ClientAuth(_)));
+
+    let mut forged = serde_json::to_value(onboarding("forged-authority")).unwrap();
+    forged
+        .as_object_mut()
+        .unwrap()
+        .insert("tenant_id".to_owned(), serde_json::json!("tenant-foreign"));
+    forged.as_object_mut().unwrap().insert(
+        "scopes".to_owned(),
+        serde_json::json!(["management-onboard"]),
+    );
+    forged.as_object_mut().unwrap().insert(
+        "actor_role".to_owned(),
+        serde_json::json!("constitutional-authority"),
+    );
+    assert!(serde_json::from_value::<ManagementOnboardingCommand>(forged).is_err());
+}
+
+#[tokio::test]
+async fn bounded_admission_and_service_derived_coordinates_fail_closed() {
+    let (mut service, consumer) = onboarded().await;
+    let mut oversized = submission("oversized");
+    oversized.evidence = vec![evidence("alice"); 4_097];
+    assert!(matches!(
+        service
+            .commit(|service| service.submit_trust_input(&consumer, oversized, NOW))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "input-bound-exceeded",
+            ..
+        })
+    ));
+    let accepted = service
+        .commit(|service| service.submit_trust_input(&consumer, submission("bounded"), NOW))
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.result.manifest.mechanism.consumer_id.as_str(),
+        CONSUMER_APPLICATION
+    );
+}
+
+#[tokio::test]
+async fn computation_returns_deterministic_manifest_and_typed_abstention() {
+    let (mut service, consumer) = onboarded().await;
+    let first = service
+        .commit(|service| service.submit_trust_input(&consumer, submission("deterministic"), NOW))
+        .await
+        .unwrap();
+    let retry = service
+        .commit(|service| service.submit_trust_input(&consumer, submission("deterministic"), NOW))
+        .await
+        .unwrap();
+    assert_eq!(first.result_bytes, retry.result_bytes);
+    assert_eq!(first.result.abstention_reason, "propagation-not-authorized");
+    assert_eq!(
+        first.result.manifest.mechanism.execution_authorization,
+        ratahq_engine::ExecutionAuthorization::Withheld
+    );
+    assert!(first.result.limitation.contains("hidden common control"));
+}
+
+#[tokio::test]
+async fn retry_conflict_stale_and_isolation_outcomes_are_typed() {
+    let (mut service, consumer) = onboarded().await;
+    let original = service
+        .commit(|service| service.submit_trust_input(&consumer, submission("retry"), NOW))
+        .await
+        .unwrap();
+    let retry = service
+        .commit(|service| service.submit_trust_input(&consumer, submission("retry"), NOW))
+        .await
+        .unwrap();
+    assert_eq!(original.result_bytes, retry.result_bytes);
+
+    let mut changed = submission("retry");
+    changed.snapshot.observations[0].affirmative = 4;
+    assert!(matches!(
+        service.commit(|service| service.submit_trust_input(&consumer, changed, NOW)).await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-conflict"
+    ));
+    let mut stale = submission("stale");
+    stale.expected_grant_epoch = 9;
+    assert!(matches!(
+        service
+            .commit(|service| service.submit_trust_input(&consumer, stale, NOW))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "authority-stale",
+            ..
+        })
+    ));
+    assert!(
+        service
+            .get_consumer_operation::<ratahq_service::TrustResult>(
+                &consumer,
+                &original.result.operation_id,
+                "trust-submit",
+                NOW
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut old_request = submission("old-window");
+    old_request.created_at_unix_seconds = NOW - 601;
+    assert!(matches!(
+        service.commit(|service| service.submit_trust_input(&consumer, old_request, NOW)).await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
+    ));
+    let mut future_request = submission("future-window");
+    future_request.created_at_unix_seconds = NOW + 11;
+    assert!(matches!(
+        service.commit(|service| service.submit_trust_input(&consumer, future_request, NOW)).await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
+    ));
+    assert!(matches!(
+        service.commit(|service| service.submit_trust_input("not-a-token", submission("malformed"), NOW)).await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_invalid"
+    ));
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-cross",
+        61,
+    )
+    .await;
+    assert!(matches!(
+        service.get_consumer_operation::<ratahq_service::TrustResult>(
+            &manager, &original.result.operation_id, "management-onboard", NOW
+        ).await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
+    ));
+    assert!(matches!(
+        service.get_consumer_operation::<ratahq_service::TrustResult>(
+            &consumer, &original.result.operation_id, "trust-submit", NOW - 1
+        ).await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "clock-rollback-refused"
+    ));
+}
+
+fn lifecycle_command(key: &str, action: ClientLifecycleAction) -> ClientLifecycleCommand {
+    ClientLifecycleCommand {
+        idempotency_key: format!("test_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        client_id: CONSUMER_CLIENT.to_owned(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action,
+    }
+}
+
+#[tokio::test]
+async fn management_lifecycle_rotates_and_revokes_durably() {
+    let mut service = initialized().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-lifecycle-one",
+        71,
+    )
+    .await;
+    service
+        .commit(|service| service.onboard_workload(&manager, onboarding("lifecycle-onboard"), NOW))
+        .await
+        .unwrap();
+    let old_token = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-before-rotation",
+        72,
+    )
+    .await;
+
+    let rotated = service
+        .commit(|service| {
+            service.manage_client_lifecycle(
+                &manager,
+                lifecycle_command(
+                    "rotate-consumer",
+                    ClientLifecycleAction::RotateKey {
+                        key_id: "consumer-key-v2".to_owned(),
+                        verifying_key: signing_key(13).verifying_key().to_bytes(),
+                    },
+                ),
+                NOW,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(rotated.result.key_epoch, 2);
+    assert!(matches!(
+        service
+            .commit(|service| service.submit_trust_input(&old_token, submission("old-token"), NOW))
+            .await,
+        Err(ServiceError::ClientAuth(_))
+    ));
+    let old_assertion = jwt(
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "old-key-after-rotation",
+    );
+    assert!(matches!(
+        service
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &old_assertion,
+                },
+                TokenEntropy::from_csprng([73; 32]).unwrap(),
+                NOW,
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(_))
+    ));
+    let new_token = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key-v2",
+        13,
+        "consumer-after-rotation",
+        74,
+    )
+    .await;
+    service
+        .commit(|service| service.submit_trust_input(&new_token, submission("new-token"), NOW))
+        .await
+        .unwrap();
+
+    let mut disable =
+        lifecycle_command("disable-consumer", ClientLifecycleAction::DisableAuthority);
+    disable.expected_key_epoch = 2;
+    let disabled = service
+        .commit(|service| service.manage_client_lifecycle(&manager, disable, NOW))
+        .await
+        .unwrap();
+    assert_eq!(
+        (disabled.result.client_epoch, disabled.result.grant_epoch),
+        (2, 2)
+    );
+    assert!(!disabled.result.enabled);
+    assert!(matches!(
+        service
+            .commit(|service| service.submit_trust_input(
+                &new_token,
+                submission("revoked-token"),
+                NOW
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(_))
+    ));
+}
+
+#[tokio::test]
+async fn lifecycle_retry_conflict_and_restart_are_exact() {
+    let store = InMemoryStore::new();
+    let mut service = initialized_with(store.clone(), initial_authority()).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-lifecycle-restart",
+        75,
+    )
+    .await;
+    service
+        .commit(|service| service.onboard_workload(&manager, onboarding("restart-lifecycle"), NOW))
+        .await
+        .unwrap();
+    let command = lifecycle_command(
+        "restart-rotation",
+        ClientLifecycleAction::RotateKey {
+            key_id: "consumer-key-restarted".to_owned(),
+            verifying_key: signing_key(14).verifying_key().to_bytes(),
+        },
+    );
+    let first = service
+        .commit(|service| service.manage_client_lifecycle(&manager, command.clone(), NOW))
+        .await
+        .unwrap();
+    let replay = service
+        .commit(|service| service.manage_client_lifecycle(&manager, command.clone(), NOW))
+        .await
+        .unwrap();
+    assert_eq!(first.result_bytes, replay.result_bytes);
+    let mut conflict = command.clone();
+    conflict.action = ClientLifecycleAction::RotateKey {
+        key_id: "different-key".to_owned(),
+        verifying_key: signing_key(15).verifying_key().to_bytes(),
+    };
+    assert!(matches!(
+        service
+            .commit(|service| service.manage_client_lifecycle(&manager, conflict, NOW))
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-conflict"
+    ));
+    drop(service);
+
+    let mut restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let after_restart = restarted
+        .commit(|service| service.manage_client_lifecycle(&manager, command, NOW))
+        .await
+        .unwrap();
+    assert_eq!(first.result_bytes, after_restart.result_bytes);
+    let token_before_disable = token(
+        &mut restarted,
+        CONSUMER_CLIENT,
+        "consumer-key-restarted",
+        14,
+        "new-key-after-restart",
+        76,
+    )
+    .await;
+    let mut disable = lifecycle_command("restart-disable", ClientLifecycleAction::DisableAuthority);
+    disable.expected_key_epoch = 2;
+    let disabled = restarted
+        .commit(|service| service.manage_client_lifecycle(&manager, disable.clone(), NOW))
+        .await
+        .unwrap();
+    drop(restarted);
+    let mut after_disable = PersistedService::start(config(), store).await.unwrap();
+    let disabled_replay = after_disable
+        .commit(|service| service.manage_client_lifecycle(&manager, disable, NOW))
+        .await
+        .unwrap();
+    assert_eq!(disabled.result_bytes, disabled_replay.result_bytes);
+    assert!(matches!(
+        after_disable
+            .commit(|service| service.submit_trust_input(
+                &token_before_disable,
+                submission("disabled-after-restart"),
+                NOW,
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(_))
+    ));
+    let disabled_assertion = jwt(
+        CONSUMER_CLIENT,
+        "consumer-key-restarted",
+        14,
+        "disabled-assertion-after-restart",
+    );
+    assert!(matches!(
+        after_disable
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &disabled_assertion,
+                },
+                TokenEntropy::from_csprng([80; 32]).unwrap(),
+                NOW,
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(_))
+    ));
+}
+
+#[tokio::test]
+async fn lifecycle_authority_is_tenant_scoped_and_fail_closed() {
+    let mut authority = initial_authority();
+    authority.approved_packages[0]
+        .grant
+        .scopes
+        .push("management-onboard".to_owned());
+    authority.approved_packages.push(second_tenant_package());
+    let mut service = initialized_with(InMemoryStore::new(), authority).await;
+    let bootstrap_manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "bootstrap-manager-authority",
+        84,
+    )
+    .await;
+    service
+        .commit(|service| {
+            service.onboard_workload(
+                &bootstrap_manager,
+                onboarding("manager-package-onboard"),
+                NOW,
+            )
+        })
+        .await
+        .unwrap();
+    service
+        .commit(|service| {
+            service.onboard_workload(
+                &bootstrap_manager,
+                ManagementOnboardingCommand {
+                    idempotency_key: "foreign-package-onboard-01".to_owned(),
+                    created_at_unix_seconds: NOW,
+                    application_id: "application-secondary".to_owned(),
+                },
+                NOW,
+            )
+        })
+        .await
+        .unwrap();
+    let manager = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "second-manager-authority",
+        85,
+    )
+    .await;
+
+    let mut self_target = lifecycle_command(
+        "self-target-refusal",
+        ClientLifecycleAction::DisableAuthority,
+    );
+    self_target.client_id = CONSUMER_CLIENT.to_owned();
+    assert!(matches!(
+        service
+            .commit(|service| service.manage_client_lifecycle(&manager, self_target, NOW))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "client-lifecycle-self-refused",
+            ..
+        })
+    ));
+    let stale = ClientLifecycleCommand {
+        idempotency_key: "stale-manager-target-001".to_owned(),
+        created_at_unix_seconds: NOW,
+        client_id: MANAGEMENT_CLIENT.to_owned(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 9,
+        expected_grant_epoch: 1,
+        action: ClientLifecycleAction::DisableAuthority,
+    };
+    assert!(matches!(
+        service
+            .commit(|service| service.manage_client_lifecycle(&manager, stale, NOW))
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "client-lifecycle-stale"
+    ));
+    let unknown = ClientLifecycleCommand {
+        idempotency_key: "unknown-manager-target-01".to_owned(),
+        created_at_unix_seconds: NOW,
+        client_id: "client-does-not-exist".to_owned(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action: ClientLifecycleAction::DisableAuthority,
+    };
+    assert!(matches!(
+        service
+            .commit(|service| service.manage_client_lifecycle(&manager, unknown, NOW))
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
+    ));
+    let cross_tenant = ClientLifecycleCommand {
+        idempotency_key: "cross-tenant-target-0001".to_owned(),
+        created_at_unix_seconds: NOW,
+        client_id: "client-secondary".to_owned(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action: ClientLifecycleAction::DisableAuthority,
+    };
+    assert!(matches!(
+        service
+            .commit(|service| service.manage_client_lifecycle(&manager, cross_tenant, NOW))
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
+    ));
+    token(
+        &mut service,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "cross-tenant-unmutated",
+        86,
+    )
+    .await;
+
+    let rotate_initial_manager = ClientLifecycleCommand {
+        idempotency_key: "rotate-initial-manager-01".to_owned(),
+        created_at_unix_seconds: NOW,
+        client_id: MANAGEMENT_CLIENT.to_owned(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action: ClientLifecycleAction::RotateKey {
+            key_id: "management-key-v2".to_owned(),
+            verifying_key: signing_key(17).verifying_key().to_bytes(),
+        },
+    };
+    service
+        .commit(|service| service.manage_client_lifecycle(&manager, rotate_initial_manager, NOW))
+        .await
+        .unwrap();
+    token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key-v2",
+        17,
+        "rotated-initial-manager",
+        87,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_rotated_key_and_noncanonical_idempotency_refuse() {
+    let mut service = initialized().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-malformed-rotation",
+        77,
+    )
+    .await;
+    service
+        .commit(|service| service.onboard_workload(&manager, onboarding("malformed-onboard"), NOW))
+        .await
+        .unwrap();
+    let invalid_key = (0_u8..=u8::MAX)
+        .map(|byte| [byte; 32])
+        .find(|candidate| VerifyingKey::from_bytes(candidate).is_err())
+        .unwrap();
+    let malformed = lifecycle_command(
+        "malformed-rotation",
+        ClientLifecycleAction::RotateKey {
+            key_id: "malformed-key".to_owned(),
+            verifying_key: invalid_key,
+        },
+    );
+    assert!(matches!(
+        service
+            .commit(|service| service.manage_client_lifecycle(&manager, malformed, NOW))
+            .await,
+        Err(ServiceError::ClientAuth(_))
+    ));
+    let mut short = onboarding("valid-before-short");
+    short.idempotency_key = "too-short".to_owned();
+    assert!(matches!(
+        service
+            .commit(|service| service.onboard_workload(&manager, short, NOW))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "idempotency-key-invalid",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn complete_admission_provenance_is_deterministic_and_durable() {
+    let store = InMemoryStore::new();
+    let mut service = initialized_with(store.clone(), initial_authority()).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-provenance",
+        78,
+    )
+    .await;
+    service
+        .commit(|service| service.onboard_workload(&manager, onboarding("provenance-onboard"), NOW))
+        .await
+        .unwrap();
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-provenance",
+        79,
+    )
+    .await;
+    let mut command = submission("complete-provenance");
+    let mut rejected = evidence("alice");
+    rejected.signature_hex = "00".repeat(64);
+    let rejected_signed_digest = signed_receipt_digest(&rejected);
+    let rejected_content_digest = rejected.content.evidence_digest();
+    command.evidence.extend([rejected.clone(), rejected]);
+    let first = service
+        .commit(|service| service.submit_trust_input(&consumer, command.clone(), NOW))
+        .await
+        .unwrap();
+    assert_eq!(first.result.evidence_admission.admissions.len(), 2);
+    for (subject, admission) in &first.result.evidence_admission.admissions {
+        assert_eq!(admission.admitted_count(), 1);
+        assert_eq!(admission.authority_group_count(), 1);
+        let invalid_count = admission
+            .rejected_receipts
+            .get(&ratahq_engine::ReceiptRejection::SignatureInvalid);
+        if subject.as_str() == "alice" {
+            assert_eq!(invalid_count, Some(&2));
+        } else {
+            assert_eq!(invalid_count, None);
+        }
+        let digest = evidence(subject.as_str()).content.evidence_digest();
+        let receipt = admission.admitted.get(&digest).unwrap();
+        assert_eq!(receipt.issuer.as_str(), "issuer-control");
+        assert_eq!(receipt.authority_group.as_str(), "authority-one");
+        let control = first
+            .result
+            .evidence_admission
+            .controls
+            .subjects
+            .iter()
+            .find(|control| &control.subject == subject)
+            .unwrap();
+        assert_eq!(control.disposition, admission.disposition);
+    }
+    assert_eq!(first.result.evidence_admission.policies.len(), 2);
+    for policy in first.result.evidence_admission.policies.values() {
+        assert!(policy.policy_sha256.starts_with("sha256:"));
+        assert_eq!(policy.policy_sha256.len(), 71);
+        assert_eq!(policy.evidence_epoch.as_str(), "evidence-v1");
+        assert_eq!(policy.policy_scope.as_str(), "policy-v1");
+        assert_eq!(policy.required_distinct_authority_groups, 1);
+    }
+    assert_eq!(first.result.evidence_admission.signed_receipts.len(), 3);
+    assert_eq!(
+        first
+            .result
+            .evidence_admission
+            .signed_receipts
+            .iter()
+            .map(|receipt| receipt.occurrence_count)
+            .sum::<u64>(),
+        4
+    );
+    let rejected_audit = first
+        .result
+        .evidence_admission
+        .signed_receipts
+        .iter()
+        .find(|receipt| receipt.signed_receipt_sha256 == rejected_signed_digest)
+        .unwrap();
+    assert_eq!(rejected_audit.occurrence_count, 2);
+    assert_eq!(
+        rejected_audit.content_evidence_sha256,
+        rejected_content_digest
+    );
+    assert_eq!(rejected_audit.issuer.as_str(), "issuer-control");
+    assert_eq!(rejected_audit.subject.as_str(), "alice");
+    assert_eq!(
+        rejected_audit.disposition,
+        SignedReceiptDisposition::Rejected {
+            reason: ReceiptRejection::SignatureInvalid,
+        }
+    );
+    for admitted in first
+        .result
+        .evidence_admission
+        .signed_receipts
+        .iter()
+        .filter(|receipt| receipt.signed_receipt_sha256 != rejected_signed_digest)
+    {
+        assert_eq!(admitted.occurrence_count, 1);
+        assert_eq!(admitted.issuer.as_str(), "issuer-control");
+        assert_eq!(
+            admitted.disposition,
+            SignedReceiptDisposition::Admitted {
+                authority_group: AuthorityGroupId::new("authority-one").unwrap(),
+            }
+        );
+    }
+    assert!(
+        !String::from_utf8(first.result_bytes.clone())
+            .unwrap()
+            .contains(&"00".repeat(64))
+    );
+    drop(service);
+    let mut restarted = PersistedService::start(config(), store).await.unwrap();
+    let replay = restarted
+        .commit(|service| service.submit_trust_input(&consumer, command, NOW))
+        .await
+        .unwrap();
+    assert_eq!(first.result_bytes, replay.result_bytes);
+}
+
+#[tokio::test]
+async fn two_live_tenants_are_mutually_isolated() {
+    let mut authority = initial_authority();
+    authority.approved_packages.push(second_tenant_package());
+    let mut service = initialized_with(InMemoryStore::new(), authority).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-two-tenants",
+        81,
+    )
+    .await;
+    service
+        .commit(|service| service.onboard_workload(&manager, onboarding("tenant-one-onboard"), NOW))
+        .await
+        .unwrap();
+    service
+        .commit(|service| {
+            service.onboard_workload(
+                &manager,
+                ManagementOnboardingCommand {
+                    idempotency_key: "tenant-two-onboard-0001".to_owned(),
+                    created_at_unix_seconds: NOW,
+                    application_id: "application-secondary".to_owned(),
+                },
+                NOW,
+            )
+        })
+        .await
+        .unwrap();
+    let first_token = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "first-tenant-client",
+        82,
+    )
+    .await;
+    let second_token = token(
+        &mut service,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "second-tenant-client",
+        83,
+    )
+    .await;
+    let command = submission("same-request-key");
+    let first = service
+        .commit(|service| service.submit_trust_input(&first_token, command.clone(), NOW))
+        .await
+        .unwrap();
+    let second = service
+        .commit(|service| service.submit_trust_input(&second_token, command, NOW))
+        .await
+        .unwrap();
+    assert_ne!(first.result.operation_id, second.result.operation_id);
+    assert_eq!(first.result.tenant_id, TENANT);
+    assert_eq!(second.result.tenant_id, "tenant-secondary");
+    assert_eq!(
+        first.result.manifest.mechanism.consumer_id.as_str(),
+        CONSUMER_APPLICATION
+    );
+    assert_eq!(
+        second.result.manifest.mechanism.consumer_id.as_str(),
+        "application-secondary"
+    );
+    assert!(matches!(
+        service
+            .get_consumer_operation::<ratahq_service::TrustResult>(
+                &second_token,
+                &first.result.operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
+    ));
+    assert!(matches!(
+        service
+            .get_consumer_operation::<ratahq_service::TrustResult>(
+                &first_token,
+                &second.result.operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
+    ));
+}
+
+#[tokio::test]
+async fn bounded_onboarding_packages_are_exact_and_one_use() {
+    let mut empty = genesis_only(InMemoryStore::new()).await;
+    let mut no_packages = initial_authority();
+    no_packages.approved_packages.clear();
+    assert!(matches!(
+        empty
+            .commit(|service| service.install_initial_management_authority(no_packages))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "application-onboarding-package-bound",
+            ..
+        })
+    ));
+
+    let mut over = genesis_only(InMemoryStore::new()).await;
+    let mut too_many = initial_authority();
+    too_many.approved_packages = vec![too_many.approved_packages[0].clone(); 257];
+    assert!(matches!(
+        over.commit(|service| service.install_initial_management_authority(too_many))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "application-onboarding-package-bound",
+            ..
+        })
+    ));
+
+    let mut duplicate = genesis_only(InMemoryStore::new()).await;
+    let mut duplicated = initial_authority();
+    duplicated
+        .approved_packages
+        .push(duplicated.approved_packages[0].clone());
+    assert!(matches!(
+        duplicate
+            .commit(|service| service.install_initial_management_authority(duplicated))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "application-onboarding-package-conflict",
+            ..
+        })
+    ));
+
+    let mut incoherent = genesis_only(InMemoryStore::new()).await;
+    let mut mismatched = initial_authority();
+    mismatched.approved_packages[0].registration.tenant_id = "tenant-forged".to_owned();
+    assert!(matches!(
+        incoherent
+            .commit(|service| service.install_initial_management_authority(mismatched))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "management-authority-incoherent",
+            ..
+        }) | Err(ServiceError::ClientAuth(_))
+    ));
+
+    let mut authority = initial_authority();
+    authority.approved_packages.push(second_tenant_package());
+    let mut service = initialized_with(InMemoryStore::new(), authority).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-package-bounds",
+        88,
+    )
+    .await;
+    let first = onboarding("first-package-once");
+    service
+        .commit(|service| service.onboard_workload(&manager, first.clone(), NOW))
+        .await
+        .unwrap();
+    let mut first_again = first;
+    first_again.idempotency_key = "first-package-second-use".to_owned();
+    assert!(matches!(
+        service
+            .commit(|service| service.onboard_workload(&manager, first_again, NOW))
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "application-onboarding-closed"
+    ));
+    let second = ManagementOnboardingCommand {
+        idempotency_key: "second-package-once-001".to_owned(),
+        created_at_unix_seconds: NOW,
+        application_id: "application-secondary".to_owned(),
+    };
+    service
+        .commit(|service| service.onboard_workload(&manager, second.clone(), NOW))
+        .await
+        .unwrap();
+    let mut second_again = second;
+    second_again.idempotency_key = "second-package-second-use".to_owned();
+    assert!(matches!(
+        service
+            .commit(|service| service.onboard_workload(&manager, second_again, NOW))
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "application-onboarding-closed"
+    ));
+}
+
+#[tokio::test]
+async fn cross_tenant_replay_and_management_refuse_without_mutation() {
+    let mut authority = initial_authority();
+    authority.approved_packages[0]
+        .grant
+        .scopes
+        .push("management-onboard".to_owned());
+    authority.approved_packages.push(second_tenant_package());
+    let mut service = initialized_with(InMemoryStore::new(), authority).await;
+    let bootstrap = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "bootstrap-cross-tenant",
+        89,
+    )
+    .await;
+    service
+        .commit(|service| {
+            service.onboard_workload(&bootstrap, onboarding("cross-first-onboard"), NOW)
+        })
+        .await
+        .unwrap();
+    service
+        .commit(|service| {
+            service.onboard_workload(
+                &bootstrap,
+                ManagementOnboardingCommand {
+                    idempotency_key: "cross-second-onboard-01".to_owned(),
+                    created_at_unix_seconds: NOW,
+                    application_id: "application-secondary".to_owned(),
+                },
+                NOW,
+            )
+        })
+        .await
+        .unwrap();
+    let first_token = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "cross-first-client",
+        90,
+    )
+    .await;
+    let second_token = token(
+        &mut service,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "cross-second-client",
+        91,
+    )
+    .await;
+    let command = submission("shared-cross-replay");
+    let first = service
+        .commit(|service| service.submit_trust_input(&first_token, command.clone(), NOW))
+        .await
+        .unwrap();
+    let second = service
+        .commit(|service| service.submit_trust_input(&second_token, command.clone(), NOW))
+        .await
+        .unwrap();
+    let first_replay = service
+        .commit(|service| service.submit_trust_input(&first_token, command.clone(), NOW))
+        .await
+        .unwrap();
+    let second_replay = service
+        .commit(|service| service.submit_trust_input(&second_token, command.clone(), NOW))
+        .await
+        .unwrap();
+    assert_eq!(first.result_bytes, first_replay.result_bytes);
+    assert_eq!(second.result_bytes, second_replay.result_bytes);
+    assert_ne!(first.result.operation_id, second.result.operation_id);
+    for (foreign_token, operation_id) in [
+        (&first_token, &second.result.operation_id),
+        (&second_token, &first.result.operation_id),
+    ] {
+        assert!(matches!(
+            service
+                .get_consumer_operation::<ratahq_service::TrustResult>(
+                    foreign_token,
+                    operation_id,
+                    "trust-submit",
+                    NOW,
+                )
+                .await,
+            Err(ServiceError::ClientAuth(error))
+                if error.code() == "access_token_context_mismatch"
+        ));
+    }
+    let cross_target = ClientLifecycleCommand {
+        idempotency_key: "cross-tenant-lifecycle-01".to_owned(),
+        created_at_unix_seconds: NOW,
+        client_id: "client-secondary".to_owned(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action: ClientLifecycleAction::DisableAuthority,
+    };
+    let mut absent_target = cross_target.clone();
+    absent_target.idempotency_key = "absent-target-lifecycle-1".to_owned();
+    absent_target.client_id = "client-absent".to_owned();
+    for refused in [cross_target, absent_target] {
+        assert!(matches!(
+            service
+                .commit(|service| service.manage_client_lifecycle(&first_token, refused, NOW))
+                .await,
+            Err(ServiceError::ClientAuth(error))
+                if error.code() == "access_token_context_mismatch"
+        ));
+    }
+    service
+        .commit(|service| {
+            service.submit_trust_input(&second_token, submission("foreign-still-active"), NOW)
+        })
+        .await
+        .unwrap();
+}
+
+fn share_policy(
+    max_operations: usize,
+    max_assertion_replays: usize,
+    max_tokens: usize,
+) -> RetentionPolicy {
+    RetentionPolicy {
+        idempotency_max_age_seconds: 600,
+        idempotency_max_future_skew_seconds: 10,
+        replay_horizon_seconds: 610,
+        max_operations,
+        max_assertion_replays,
+        max_tokens,
+    }
+}
+
+#[tokio::test]
+async fn per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors() {
+    // Operations: three startup-fixed eligible clients divide six slots into two each.
+    let operation_store = InMemoryStore::new();
+    let mut operations =
+        initialized_two_tenants(operation_store.clone(), share_policy(6, 9, 9), 101).await;
+    let first_token = token(
+        &mut operations,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "operation-share-first",
+        102,
+    )
+    .await;
+    let second_token = token(
+        &mut operations,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "operation-share-second",
+        103,
+    )
+    .await;
+    for key in ["operation-share-a-one", "operation-share-a-two"] {
+        operations
+            .commit(|service| service.submit_trust_input(&first_token, submission(key), NOW))
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        operations
+            .commit(|service| service.submit_trust_input(
+                &first_token,
+                submission("operation-share-a-three"),
+                NOW,
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "operation-capacity-exhausted"
+    ));
+    operations
+        .commit(|service| {
+            service.submit_trust_input(&second_token, submission("operation-share-b-one"), NOW)
+        })
+        .await
+        .unwrap();
+    drop(operations);
+    let mut operations = PersistedService::start(config(), operation_store)
+        .await
+        .unwrap();
+    operations
+        .commit(|service| {
+            service.submit_trust_input(&second_token, submission("operation-share-b-two"), NOW)
+        })
+        .await
+        .unwrap();
+
+    // Assertion replays: A exhausts its two-entry share; B retains both of its entries across
+    // restart. Token capacity is deliberately larger so the refusal names assertion capacity.
+    let assertion_store = InMemoryStore::new();
+    let mut assertions =
+        initialized_two_tenants(assertion_store.clone(), share_policy(9, 6, 9), 104).await;
+    for (jti, entropy) in [
+        ("assertion-share-a-one", 105),
+        ("assertion-share-a-two", 106),
+    ] {
+        token(
+            &mut assertions,
+            CONSUMER_CLIENT,
+            "consumer-key",
+            12,
+            jti,
+            entropy,
+        )
+        .await;
+    }
+    let third_assertion = jwt(
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "assertion-share-a-three",
+    );
+    assert!(matches!(
+        assertions
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &third_assertion,
+                },
+                TokenEntropy::from_csprng([107; 32]).unwrap(),
+                NOW,
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(error))
+            if error.code() == "assertion-replay-capacity-exhausted"
+    ));
+    token(
+        &mut assertions,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "assertion-share-b-one",
+        108,
+    )
+    .await;
+    drop(assertions);
+    let mut assertions = PersistedService::start(config(), assertion_store)
+        .await
+        .unwrap();
+    token(
+        &mut assertions,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "assertion-share-b-two",
+        109,
+    )
+    .await;
+
+    // Tokens: replay capacity is deliberately larger so A's third exact authentication reaches
+    // and is refused by its two-token share; B remains issuable before and after restart.
+    let token_store = InMemoryStore::new();
+    let mut tokens = initialized_two_tenants(token_store.clone(), share_policy(9, 9, 6), 110).await;
+    for (jti, entropy) in [("token-share-a-one", 111), ("token-share-a-two", 112)] {
+        token(
+            &mut tokens,
+            CONSUMER_CLIENT,
+            "consumer-key",
+            12,
+            jti,
+            entropy,
+        )
+        .await;
+    }
+    let third_token_assertion = jwt(CONSUMER_CLIENT, "consumer-key", 12, "token-share-a-three");
+    assert!(matches!(
+        tokens
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &third_token_assertion,
+                },
+                TokenEntropy::from_csprng([113; 32]).unwrap(),
+                NOW,
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(error))
+            if error.code() == "access-token-capacity-exhausted"
+    ));
+    token(
+        &mut tokens,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "token-share-b-one",
+        114,
+    )
+    .await;
+    drop(tokens);
+    let mut tokens = PersistedService::start(config(), token_store)
+        .await
+        .unwrap();
+    token(
+        &mut tokens,
+        "client-secondary",
+        "secondary-key",
+        16,
+        "token-share-b-two",
+        115,
+    )
+    .await;
+}

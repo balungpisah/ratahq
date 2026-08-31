@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+API_SRC="$REPO_ROOT/engine/ratahq-api/src"
+RUNBOOK="$REPO_ROOT/operations/production-consumer-v1.md"
+
+fail() {
+    printf 'PRODUCTION_CONSUMER_CONTRACT_REFUSED: %s\n' "$*" >&2
+    exit 1
+}
+
+for pattern in '/api/v1' '/healthz' '/readyz' 'propagation-not-authorized'; do
+    rg -q -- "$pattern" "$API_SRC" "$RUNBOOK" || fail "public contract missing $pattern"
+done
+rg -q 'Idempotency-Key' "$REPO_ROOT/engine/ratahq-api/src/extract.rs" || \
+    fail 'consequential request idempotency is not carried by the supported header'
+rg -q 'RATAHQ_CONFIG_PATH' "$API_SRC" || fail 'versioned config is not wired'
+rg -q 'RATAHQ_DATABASE_URL' "$API_SRC" || fail 'PostgreSQL configuration is not wired'
+rg -q -- '--migrate-only|migrate-only' "$API_SRC" || fail 'migrate-only mode is not wired'
+if rg -q 'RATAHQ_OPERATOR_TOKEN|InMemoryStore::new' "$API_SRC/main.rs"; then
+    fail 'normal binary retains test/operator bypass'
+fi
+
+printf 'PRODUCTION_CONSUMER_CONTRACT_OK\n'

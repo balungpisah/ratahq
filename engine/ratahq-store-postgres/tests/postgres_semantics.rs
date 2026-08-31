@@ -34,7 +34,8 @@ use ratahq_engine::{
     SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
 };
 use ratahq_store::{
-    SealedRegistrySnapshot, SnapshotRevision, Store, StoreError, StoreEvent, bytes_sha256,
+    AtomicServiceOperationOutcome, OperationKey, OperationRecord, SealedRegistrySnapshot,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -116,6 +117,393 @@ async fn harness() -> Option<Harness> {
         schema,
         store,
     })
+}
+
+/// Production-consumer persistence is a real PostgreSQL admission boundary. New coverage must
+/// never turn an absent database into a green result: callers either configure the database or
+/// receive an explicit failing test with the required variable in its message.
+async fn required_harness() -> Harness {
+    let Some(harness) = harness().await else {
+        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
+    };
+    harness
+}
+
+#[tokio::test]
+async fn explicit_migration_and_runtime_verification_are_separated() {
+    let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
+        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
+    };
+    let admin = PgPool::connect(&url).await.unwrap();
+    let schema = unique_schema_name();
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+
+    assert!(
+        PostgresStore::connect_runtime_with_options(options.clone())
+            .await
+            .is_err(),
+        "the runtime role must not create an absent migration table"
+    );
+    PostgresStore::migrate_with_options(options.clone())
+        .await
+        .unwrap();
+    PostgresStore::connect_runtime_with_options(options.clone())
+        .await
+        .unwrap()
+        .close()
+        .await;
+
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE TABLE \"{schema}\".migration_backup AS SELECT * FROM \
+         \"{schema}\"._sqlx_migrations WHERE version = 4"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM \"{schema}\"._sqlx_migrations WHERE version = 4"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    assert!(
+        PostgresStore::connect_runtime_with_options(options.clone())
+            .await
+            .is_err(),
+        "an outdated migration set must refuse runtime startup"
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO \"{schema}\"._sqlx_migrations SELECT * FROM \
+         \"{schema}\".migration_backup"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP TABLE \"{schema}\".migration_backup"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\"._sqlx_migrations SET checksum = decode(repeat('00', 48), 'hex') \
+         WHERE version = 1"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    assert!(
+        PostgresStore::connect_runtime_with_options(options)
+            .await
+            .is_err(),
+        "a modified applied migration must refuse runtime startup"
+    );
+
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+#[tokio::test]
+async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
+    let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
+        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
+    };
+    let admin = PgPool::connect(&url).await.unwrap();
+    let schema = unique_schema_name();
+    let role = format!(
+        "ratahq_runtime_{}_{}",
+        std::process::id(),
+        SCHEMA_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let password = "ratahq_readiness_test_only";
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let admin_options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    PostgresStore::migrate_with_options(admin_options.clone())
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    for statement in [
+        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\""),
+        format!("GRANT SELECT ON \"{schema}\"._sqlx_migrations TO \"{role}\""),
+        format!("GRANT SELECT, INSERT ON \"{schema}\".journal TO \"{role}\""),
+        format!("GRANT SELECT, INSERT, DELETE ON \"{schema}\".rosters TO \"{role}\""),
+        format!("GRANT SELECT, INSERT ON \"{schema}\".snapshots TO \"{role}\""),
+        format!("GRANT SELECT, INSERT ON \"{schema}\".manifests TO \"{role}\""),
+        format!("GRANT SELECT, INSERT ON \"{schema}\".artifacts TO \"{role}\""),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registry_snapshots TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots TO \"{role}\""
+        ),
+        format!("GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".operations TO \"{role}\""),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+    let runtime_options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .username(&role)
+        .password(password)
+        .options([("search_path", schema.as_str())]);
+    let store = PostgresStore::connect_runtime_with_options(runtime_options.clone())
+        .await
+        .unwrap();
+    store.check_runtime_readiness().await.unwrap();
+    let readiness_operator = OperatorPrincipal::new("operator-readiness-control").unwrap();
+    let registry_revision = store
+        .put_registry_snapshot(
+            &readiness_operator,
+            &sealed(b"readiness-registry-one", "readiness-signature-one"),
+            None,
+        )
+        .await
+        .unwrap();
+    let registry_revision = store
+        .put_registry_snapshot(
+            &readiness_operator,
+            &sealed(b"readiness-registry-two", "readiness-signature-two"),
+            Some(registry_revision),
+        )
+        .await
+        .unwrap();
+    let service_revision = store
+        .put_service_snapshot(
+            &readiness_operator,
+            &service_snapshot(b"readiness-service-one"),
+            Some(registry_revision),
+        )
+        .await
+        .unwrap();
+    store
+        .put_service_snapshot_and_operation(
+            &readiness_operator,
+            &service_snapshot(b"readiness-service-two"),
+            service_revision,
+            &operation(),
+            0,
+        )
+        .await
+        .unwrap();
+    store.close().await;
+
+    for (table, privilege) in [
+        ("journal", "SELECT"),
+        ("journal", "INSERT"),
+        ("rosters", "SELECT"),
+        ("rosters", "INSERT"),
+        ("rosters", "DELETE"),
+        ("snapshots", "SELECT"),
+        ("snapshots", "INSERT"),
+        ("manifests", "SELECT"),
+        ("manifests", "INSERT"),
+        ("artifacts", "SELECT"),
+        ("artifacts", "INSERT"),
+        ("registry_snapshots", "SELECT"),
+        ("registry_snapshots", "INSERT"),
+        ("registry_snapshots", "UPDATE"),
+        ("registry_snapshots", "DELETE"),
+        ("service_snapshots", "SELECT"),
+        ("service_snapshots", "INSERT"),
+        ("service_snapshots", "UPDATE"),
+        ("service_snapshots", "DELETE"),
+        ("operations", "SELECT"),
+        ("operations", "INSERT"),
+        ("operations", "UPDATE"),
+        ("operations", "DELETE"),
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "REVOKE {privilege} ON \"{schema}\".{table} FROM \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        let store = PostgresStore::connect_runtime_with_options(runtime_options.clone())
+            .await
+            .unwrap();
+        assert!(
+            store.check_runtime_readiness().await.is_err(),
+            "revoking {privilege} on {table} must refuse readiness"
+        );
+        store.close().await;
+        sqlx::query(AssertSqlSafe(format!(
+            "GRANT {privilege} ON \"{schema}\".{table} TO \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+
+    for (table, privilege) in [
+        ("journal", "UPDATE"),
+        ("journal", "DELETE"),
+        ("rosters", "UPDATE"),
+        ("snapshots", "UPDATE"),
+        ("snapshots", "DELETE"),
+        ("manifests", "UPDATE"),
+        ("manifests", "DELETE"),
+        ("artifacts", "UPDATE"),
+        ("artifacts", "DELETE"),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "journal",
+            "rosters",
+            "snapshots",
+            "manifests",
+            "artifacts",
+            "registry_snapshots",
+            "service_snapshots",
+            "operations",
+        ]
+        .into_iter()
+        .flat_map(|table| {
+            ["TRUNCATE", "REFERENCES", "TRIGGER"]
+                .into_iter()
+                .map(move |privilege| (table, privilege))
+        }),
+    ) {
+        sqlx::query(AssertSqlSafe(format!(
+            "GRANT {privilege} ON \"{schema}\".{table} TO \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        let store = PostgresStore::connect_runtime_with_options(runtime_options.clone())
+            .await
+            .unwrap();
+        assert!(
+            store.check_runtime_readiness().await.is_err(),
+            "granting forbidden {privilege} on {table} must refuse readiness"
+        );
+        store.close().await;
+        sqlx::query(AssertSqlSafe(format!(
+            "REVOKE {privilege} ON \"{schema}\".{table} FROM \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT CREATE ON SCHEMA \"{schema}\" TO \"{role}\""
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let store = PostgresStore::connect_runtime_with_options(runtime_options.clone())
+        .await
+        .unwrap();
+    assert!(store.check_runtime_readiness().await.is_err());
+    store.close().await;
+    sqlx::query(AssertSqlSafe(format!(
+        "REVOKE CREATE ON SCHEMA \"{schema}\" FROM \"{role}\""
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    for (granted, revoked) in [
+        ("CREATEDB", "NOCREATEDB"),
+        ("CREATEROLE", "NOCREATEROLE"),
+        ("REPLICATION", "NOREPLICATION"),
+        ("BYPASSRLS", "NOBYPASSRLS"),
+        ("SUPERUSER", "NOSUPERUSER"),
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER ROLE \"{role}\" WITH {granted}"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        let store = PostgresStore::connect_runtime_with_options(runtime_options.clone())
+            .await
+            .unwrap();
+        assert!(
+            store.check_runtime_readiness().await.is_err(),
+            "granting forbidden role attribute {granted} must refuse readiness"
+        );
+        store.close().await;
+        sqlx::query(AssertSqlSafe(format!(
+            "ALTER ROLE \"{role}\" WITH {revoked}"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+
+    for privilege in [
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "TRUNCATE",
+        "REFERENCES",
+        "TRIGGER",
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "GRANT {privilege} ON \"{schema}\"._sqlx_migrations TO \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        let store = PostgresStore::connect_runtime_with_options(runtime_options.clone())
+            .await
+            .unwrap();
+        assert!(store.check_runtime_readiness().await.is_err());
+        store.close().await;
+        sqlx::query(AssertSqlSafe(format!(
+            "REVOKE {privilege} ON \"{schema}\"._sqlx_migrations FROM \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    let read_only_options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .username(&role)
+        .password(password)
+        .options([
+            ("search_path", schema.as_str()),
+            ("default_transaction_read_only", "on"),
+        ]);
+    let store = PostgresStore::connect_runtime_with_options(read_only_options)
+        .await
+        .unwrap();
+    assert!(store.check_runtime_readiness().await.is_err());
+    store.close().await;
+
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!("DROP ROLE \"{role}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
 }
 
 // --------------------------------------------------------------------------
@@ -239,6 +627,307 @@ fn sealed(bytes: &[u8], signature: &str) -> SealedRegistrySnapshot {
         snapshot_bytes: bytes.to_vec(),
         signature_hex: signature.to_owned(),
     }
+}
+
+fn service_snapshot(bytes: &[u8]) -> SealedServiceSnapshot {
+    SealedServiceSnapshot {
+        snapshot_bytes: bytes.to_vec(),
+    }
+}
+
+fn digest(letter: char) -> String {
+    format!("sha256:{}", letter.to_string().repeat(64))
+}
+
+fn operation() -> OperationRecord {
+    OperationRecord {
+        key: OperationKey {
+            client_id: "client.one".to_owned(),
+            application_id: "application.one".to_owned(),
+            tenant_id: "tenant.one".to_owned(),
+            api_major: "v1".to_owned(),
+            operation_kind: "consumer-submission".to_owned(),
+            idempotency_key: "idem-1".to_owned(),
+        },
+        operation_id: "operation.1".to_owned(),
+        semantic_fingerprint_sha256: digest('b'),
+        created_at_unix_seconds: 100,
+        result_bytes: b"exact-result-v1".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn migration_preserves_registry_and_adds_complete_consumer_state() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-principal").unwrap();
+
+    // The legacy registry lineage remains readable after 0004. Service cutover seeds its
+    // revision from that exact row, so 0004 extends rather than rewrites genesis state.
+    let registry = sealed(b"legacy-registry", "aa11");
+    assert_eq!(
+        store
+            .put_registry_snapshot(&operator, &registry, None)
+            .await
+            .unwrap(),
+        SnapshotRevision(1)
+    );
+    assert_eq!(
+        store
+            .put_service_snapshot(
+                &operator,
+                &service_snapshot(b"complete-service-state"),
+                Some(SnapshotRevision(1)),
+            )
+            .await
+            .unwrap(),
+        SnapshotRevision(2)
+    );
+    assert_eq!(
+        store
+            .get_registry_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot,
+        registry
+    );
+    assert!(matches!(
+        store
+            .put_registry_snapshot(
+                &operator,
+                &sealed(b"partial-registry", "bb22"),
+                Some(SnapshotRevision(1))
+            )
+            .await,
+        Err(StoreError::RevisionConflict { found: Some(2), .. })
+    ));
+    let service_table_present: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+         WHERE table_schema = $1 AND table_name = 'service_snapshots')",
+    )
+    .bind(&harness.schema)
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert!(
+        service_table_present,
+        "migration 0004 must add service snapshots"
+    );
+    let dead_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = $1 AND table_name = ANY($2)",
+    )
+    .bind(&harness.schema)
+    .bind(vec!["client_assertion_replays", "opaque_tokens", "current_authorities"])
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        dead_tables, 0,
+        "migration must contain only actual-path authority storage"
+    );
+    let operation_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'operations' ORDER BY column_name",
+    )
+    .bind(&harness.schema)
+    .fetch_all(&harness.admin)
+    .await
+    .unwrap();
+    assert!(
+        operation_columns
+            .iter()
+            .any(|column| column == "operator_principal")
+    );
+    assert!(
+        operation_columns
+            .iter()
+            .any(|column| column == "created_at_unix_seconds")
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator_a = OperatorPrincipal::new("operator-a").unwrap();
+    let operator_b = OperatorPrincipal::new("operator-b").unwrap();
+    let initial = service_snapshot(b"initial-service");
+    for operator in [&operator_a, &operator_b] {
+        assert_eq!(
+            store
+                .put_service_snapshot(operator, &initial, None)
+                .await
+                .unwrap(),
+            SnapshotRevision(1)
+        );
+    }
+
+    let operation_a = operation();
+    let candidate_a = service_snapshot(b"operator-a-candidate");
+    let (first, second) = tokio::join!(
+        store.put_service_snapshot_and_operation(
+            &operator_a,
+            &candidate_a,
+            SnapshotRevision(1),
+            &operation_a,
+            0,
+        ),
+        store.put_service_snapshot_and_operation(
+            &operator_a,
+            &candidate_a,
+            SnapshotRevision(1),
+            &operation_a,
+            0,
+        ),
+    );
+    let outcomes = [first.unwrap(), second.unwrap()];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(
+                outcome,
+                AtomicServiceOperationOutcome::Committed {
+                    revision: SnapshotRevision(2)
+                }
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, AtomicServiceOperationOutcome::Existing { revision: SnapshotRevision(2), operation: existing } if **existing == operation_a))
+            .count(),
+        1
+    );
+
+    let mut changed_replay = operation_a.clone();
+    changed_replay.semantic_fingerprint_sha256 = digest('c');
+    changed_replay.result_bytes = b"changed-result".to_vec();
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator_a,
+                &candidate_a,
+                SnapshotRevision(1),
+                &changed_replay,
+                0,
+            )
+            .await,
+        Err(StoreError::IdempotencyConflict { .. })
+    ));
+
+    let operation_b = OperationRecord {
+        operation_id: "operation.b".to_owned(),
+        semantic_fingerprint_sha256: digest('d'),
+        created_at_unix_seconds: 200,
+        result_bytes: b"operator-b-result".to_vec(),
+        ..operation_a.clone()
+    };
+    assert_eq!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator_b,
+                &service_snapshot(b"operator-b-candidate"),
+                SnapshotRevision(1),
+                &operation_b,
+                1_000,
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(2)
+        }
+    );
+    assert_eq!(
+        store
+            .get_operation(&operator_a, &operation_a.key)
+            .await
+            .unwrap(),
+        Some(operation_a.clone())
+    );
+    assert_eq!(
+        store
+            .get_operation(&operator_b, &operation_b.key)
+            .await
+            .unwrap(),
+        Some(operation_b.clone())
+    );
+
+    for invalid in [0, i64::MAX as u64 + 1] {
+        let invalid_operation = OperationRecord {
+            key: OperationKey {
+                idempotency_key: format!("invalid-{invalid}"),
+                ..operation_a.key.clone()
+            },
+            created_at_unix_seconds: invalid,
+            ..operation_a.clone()
+        };
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation(
+                    &operator_a,
+                    &service_snapshot(b"must-not-commit"),
+                    SnapshotRevision(2),
+                    &invalid_operation,
+                    0,
+                )
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+    }
+    let uppercase_digest = OperationRecord {
+        key: OperationKey {
+            idempotency_key: "invalid-uppercase-digest".to_owned(),
+            ..operation_a.key.clone()
+        },
+        semantic_fingerprint_sha256: format!("sha256:{}", "A".repeat(64)),
+        ..operation_a.clone()
+    };
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator_a,
+                &service_snapshot(b"must-not-commit"),
+                SnapshotRevision(2),
+                &uppercase_digest,
+                0,
+            )
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    assert_eq!(
+        store
+            .get_service_snapshot(&operator_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        SnapshotRevision(2)
+    );
+
+    let url = env::var("RATAHQ_TEST_DATABASE_URL").unwrap();
+    let options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .options([("search_path", harness.schema.as_str())]);
+    let restarted = PostgresStore::connect_with_options(options).await.unwrap();
+    assert_eq!(
+        restarted
+            .get_operation(&operator_a, &operation_a.key)
+            .await
+            .unwrap(),
+        Some(operation_a)
+    );
+    assert_eq!(
+        restarted
+            .get_operation(&operator_b, &operation_b.key)
+            .await
+            .unwrap(),
+        Some(operation_b)
+    );
+    restarted.close().await;
+    harness.teardown().await;
 }
 
 #[tokio::test]

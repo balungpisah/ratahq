@@ -2,15 +2,12 @@
 //!
 //! # Standing of this crate
 //!
-//! This is a **dated evaluation implementation** under the PostgreSQL authoritative
-//! persistence and transaction decision, evaluated against PostgreSQL 18.6 as the dated
-//! baseline and SQLx 0.9 as the preferred client. The decision card selects PostgreSQL
-//! conceptually and explicitly does **not** authorize production deployment; the ecosystem
-//! snapshot admits SQLx as the *preferred spike client* whose production admission still
-//! requires cancellation, commit-ambiguity, type-mapping, migration, TLS, pooling, and
-//! failure evidence that this crate does not yet supply. Nothing here is an availability,
-//! durability, or performance claim, and passing the semantic suite below is evidence of
-//! contract parity only.
+//! This is the locally verified PostgreSQL implementation of the authoritative Store contract.
+//! It provides explicit migration/runtime separation, exact migration verification, bounded
+//! runtime-readiness checks, revision fencing, and atomic service-state/operation publication.
+//! Those are on-box guarantees, not production admission: deployment TLS/custody, availability,
+//! performance, independently governed approval, and external review still require real release
+//! evidence.
 //!
 //! # Semantics
 //!
@@ -74,28 +71,27 @@
 //! - A delete-and-reinsert by another SQL writer resets the revision to its default, which is
 //!   ABA: a stale expectation can match a row that is not the row it was taken from.
 //!
-//! Closing this needs a trigger that forces monotonic advance, or a privilege boundary that
-//! stops anything but this adapter writing the table. Neither exists here.
+//! [`PostgresStore::check_runtime_readiness`] verifies that the serving role has only SELECT on
+//! the migration ledger and the bounded DML its tables require. Deployment must still ensure no
+//! separate role or direct SQL tool writes these rows; the fence protects cooperative writers,
+//! not a database owner that deliberately bypasses it.
 //!
-//! # Commit ambiguity — known gap
+//! # Commit ambiguity and exact reconciliation
 //!
 //! If the connection is lost, cancelled, or errors **while awaiting `COMMIT`**, this
-//! adapter surfaces [`StoreError::Backend`] and **the operation may or may not have
-//! applied**. SQLx rolls an in-progress transaction back on drop, but that is local cleanup
-//! and is not proof that a sent `COMMIT` did not commit. This crate does not yet model the
-//! decision card's `UnknownCommit` outcome, and exact once-semantics — operation receipts,
-//! idempotency keys, `effect-commit-pending`/`reconciling` phases — are deferred to the
-//! receipts work that card describes. Callers must not treat a `Backend` error as proof of
-//! rollback; the safe recovery is to re-read the affected key. Digest-keyed puts are
-//! naturally safe to repeat: repeating an identical put is idempotent by construction.
+//! adapter surfaces [`StoreError::Backend`] and **the operation may or may not have applied**.
+//! SQLx rollback-on-drop is not proof that a sent `COMMIT` did not land. The owning service
+//! therefore performs exact snapshot and immutable-operation readback; a matching pair settles
+//! success, a divergent pair conflicts, and unavailable observation poisons the process until
+//! restart reloads durable truth. The adapter itself does not claim an external commit oracle.
 //!
 //! # Connection
 //!
-//! [`PostgresStore::connect`] takes an **operator-supplied** URL and runs the embedded
-//! migrations against it. No default, fallback, or implicit local database is embedded
-//! anywhere in this crate: if the operator supplies no URL, there is no store. Objects are
-//! created unqualified, so the operator also chooses the schema through the URL's
-//! `search_path` option.
+//! [`PostgresStore::migrate`] applies schema changes under deployment authority;
+//! [`PostgresStore::connect_runtime`] never migrates and verifies exact embedded checksums.
+//! [`PostgresStore::check_runtime_readiness`] additionally proves a writable primary and the
+//! minimal current-schema runtime DML grants while requiring the migration ledger to be
+//! SELECT-only. No default or fallback database is embedded.
 
 use std::{
     future::Future,
@@ -109,8 +105,11 @@ use ratahq_engine::{
     OperatorPrincipal,
 };
 use ratahq_store::{
-    JournalRecord, SealedRegistrySnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
-    StoredRegistrySnapshot, bytes_sha256, check_sealed_registry_snapshot, content_sha256,
+    AtomicServiceOperationOutcome, JournalRecord, OperationKey, OperationRecord,
+    SealedRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
+    StoredRegistrySnapshot, StoredServiceSnapshot, bytes_sha256, check_operation,
+    check_operation_key, check_sealed_registry_snapshot, check_sealed_service_snapshot,
+    content_sha256,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -147,31 +146,208 @@ impl PostgresStore {
         Self::connect_with_options(options).await
     }
 
+    /// Apply the embedded migration set and close the database pool without constructing a
+    /// serving store. Deployment can grant this one-shot process DDL while keeping the runtime
+    /// role limited to DML.
+    pub async fn migrate(url: &str) -> Result<(), StoreError> {
+        let options = PgConnectOptions::from_str(url).map_err(|error| StoreError::Backend {
+            reason: format!("postgres url rejected: {error}"),
+        })?;
+        Self::migrate_with_options(options).await
+    }
+
+    pub async fn migrate_with_options(options: PgConnectOptions) -> Result<(), StoreError> {
+        let pool = connect_pool(options).await?;
+        let result = run_migrations(&pool).await;
+        pool.close().await;
+        result
+    }
+
+    /// Connect for normal serving without issuing any schema-changing statement. Startup
+    /// verifies the exact embedded migration versions and checksums first, so an empty, stale,
+    /// modified, or newer schema refuses rather than failing later on an arbitrary request.
+    pub async fn connect_runtime(url: &str) -> Result<Self, StoreError> {
+        let options = PgConnectOptions::from_str(url).map_err(|error| StoreError::Backend {
+            reason: format!("postgres url rejected: {error}"),
+        })?;
+        Self::connect_runtime_with_options(options).await
+    }
+
+    pub async fn connect_runtime_with_options(
+        options: PgConnectOptions,
+    ) -> Result<Self, StoreError> {
+        let pool = connect_pool(options).await?;
+        if let Err(error) = verify_runtime_migrations(&pool).await {
+            pool.close().await;
+            return Err(error);
+        }
+        Ok(Self { pool })
+    }
+
     /// Connect using explicit SQLx connect options, then run the embedded migrations.
     ///
     /// This exists for callers that must set connection options a URL cannot carry
     /// conveniently — principally tests, which pin a per-run `search_path`. It leaks the
     /// SQLx type deliberately rather than reimplementing a URL parser.
     pub async fn connect_with_options(options: PgConnectOptions) -> Result<Self, StoreError> {
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(options)
-            .await
-            .map_err(|error| StoreError::Backend {
-                reason: format!("postgres connection failed: {error}"),
-            })?;
-        MIGRATOR
-            .run(&pool)
-            .await
-            .map_err(|error| StoreError::Backend {
-                reason: format!("migration failed: {error}"),
-            })?;
+        let pool = connect_pool(options).await?;
+        run_migrations(&pool).await?;
         Ok(Self { pool })
     }
 
     /// Close the pool, waiting for checked-out connections to be returned.
     pub async fn close(&self) {
         self.pool.close().await;
+    }
+
+    /// Verify that this already-migrated runtime connection is attached to a writable primary
+    /// with exactly the table privileges used by the supported Store path. The probe performs
+    /// no domain writes and explicitly rolls its read-only metadata transaction back.
+    pub async fn check_runtime_readiness(&self) -> Result<(), StoreError> {
+        verify_runtime_migrations(&self.pool).await?;
+        let mut transaction = self.pool.begin().await.map_err(readiness_error)?;
+        let primary: bool = sqlx::query_scalar("SELECT NOT pg_is_in_recovery()")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+        let writable: bool =
+            sqlx::query_scalar("SELECT current_setting('transaction_read_only') = 'off'")
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(readiness_error)?;
+        if !primary || !writable {
+            return Err(StoreError::Backend {
+                reason: "runtime readiness refused: PostgreSQL endpoint is not a writable primary"
+                    .to_owned(),
+            });
+        }
+
+        let forbidden_role_attributes: (bool, bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls \
+             FROM pg_roles WHERE rolname = current_user",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+        if forbidden_role_attributes.0
+            || forbidden_role_attributes.1
+            || forbidden_role_attributes.2
+            || forbidden_role_attributes.3
+            || forbidden_role_attributes.4
+        {
+            return Err(StoreError::Backend {
+                reason:
+                    "runtime readiness refused: role has a forbidden PostgreSQL authority attribute"
+                        .to_owned(),
+            });
+        }
+
+        const REQUIRED: &[(&str, &[&str])] = &[
+            ("journal", &["SELECT", "INSERT"]),
+            ("rosters", &["SELECT", "INSERT", "DELETE"]),
+            ("snapshots", &["SELECT", "INSERT"]),
+            ("manifests", &["SELECT", "INSERT"]),
+            ("artifacts", &["SELECT", "INSERT"]),
+            (
+                "registry_snapshots",
+                &["SELECT", "INSERT", "UPDATE", "DELETE"],
+            ),
+            (
+                "service_snapshots",
+                &["SELECT", "INSERT", "UPDATE", "DELETE"],
+            ),
+            ("operations", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
+        ];
+        const TABLE_PRIVILEGES: &[&str] = &[
+            "SELECT",
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "TRUNCATE",
+            "REFERENCES",
+            "TRIGGER",
+        ];
+        let schema_usage: bool = sqlx::query_scalar(
+            "SELECT has_schema_privilege(current_user, current_schema(), 'USAGE')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+        let schema_create: bool = sqlx::query_scalar(
+            "SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+        if !schema_usage || schema_create {
+            return Err(StoreError::Backend {
+                reason: "runtime readiness refused: schema must grant USAGE without CREATE"
+                    .to_owned(),
+            });
+        }
+        for (table, privileges) in REQUIRED {
+            let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(*table)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(readiness_error)?;
+            if !exists {
+                return Err(StoreError::Backend {
+                    reason: format!("runtime readiness refused: required table {table} is absent"),
+                });
+            }
+            for privilege in TABLE_PRIVILEGES {
+                let granted: bool =
+                    sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
+                        .bind(*table)
+                        .bind(*privilege)
+                        .fetch_one(&mut *transaction)
+                        .await
+                        .map_err(readiness_error)?;
+                let required = privileges.contains(privilege);
+                if granted != required {
+                    return Err(StoreError::Backend {
+                        reason: if required {
+                            format!("runtime readiness refused: missing {privilege} on {table}")
+                        } else {
+                            format!("runtime readiness refused: forbidden {privilege} on {table}")
+                        },
+                    });
+                }
+            }
+        }
+        let migrations_select: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege(current_user, '_sqlx_migrations', 'SELECT')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+        let mut migrations_extra = false;
+        for privilege in [
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "TRUNCATE",
+            "REFERENCES",
+            "TRIGGER",
+        ] {
+            let granted: bool = sqlx::query_scalar(
+                "SELECT has_table_privilege(current_user, '_sqlx_migrations', $1)",
+            )
+            .bind(privilege)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+            migrations_extra |= granted;
+        }
+        if !migrations_select || migrations_extra {
+            return Err(StoreError::Backend {
+                reason: "runtime readiness refused: migration ledger must be SELECT-only"
+                    .to_owned(),
+            });
+        }
+        transaction.rollback().await.map_err(readiness_error)?;
+        Ok(())
     }
 
     /// Run one attempt inside a `SERIALIZABLE` transaction, retrying the complete attempt on
@@ -219,6 +395,79 @@ impl PostgresStore {
         transaction.commit().await?;
         Ok(value)
     }
+}
+
+fn readiness_error(error: sqlx::Error) -> StoreError {
+    StoreError::Backend {
+        reason: format!("runtime readiness check failed: {error}"),
+    }
+}
+
+async fn connect_pool(options: PgConnectOptions) -> Result<PgPool, StoreError> {
+    PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await
+        .map_err(|error| StoreError::Backend {
+            reason: format!("postgres connection failed: {error}"),
+        })
+}
+
+async fn run_migrations(pool: &PgPool) -> Result<(), StoreError> {
+    MIGRATOR
+        .run(pool)
+        .await
+        .map_err(|error| StoreError::Backend {
+            reason: format!("migration failed: {error}"),
+        })
+}
+
+async fn verify_runtime_migrations(pool: &PgPool) -> Result<(), StoreError> {
+    let applied =
+        sqlx::query("SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .map_err(|error| StoreError::Backend {
+                reason: format!("runtime migration verification failed: {error}"),
+            })?;
+    let expected: Vec<_> = MIGRATOR.iter().collect();
+    if applied.len() != expected.len() {
+        return Err(StoreError::Backend {
+            reason: format!(
+                "runtime migration verification failed: expected {} applied migrations, found {}",
+                expected.len(),
+                applied.len()
+            ),
+        });
+    }
+    for (row, migration) in applied.iter().zip(expected) {
+        let version: i64 = row
+            .try_get("version")
+            .map_err(|error| StoreError::Backend {
+                reason: format!("runtime migration version could not be read: {error}"),
+            })?;
+        let checksum: Vec<u8> = row
+            .try_get("checksum")
+            .map_err(|error| StoreError::Backend {
+                reason: format!("runtime migration checksum could not be read: {error}"),
+            })?;
+        let success: bool = row
+            .try_get("success")
+            .map_err(|error| StoreError::Backend {
+                reason: format!("runtime migration disposition could not be read: {error}"),
+            })?;
+        if version != migration.version
+            || checksum.as_slice() != migration.checksum.as_ref()
+            || !success
+        {
+            return Err(StoreError::Backend {
+                reason: format!(
+                    "runtime migration verification failed at version {version}: embedded version/checksum/success does not match"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Boxed future returned by one transaction attempt body.
@@ -318,6 +567,22 @@ fn verify_content_digest<T: Serialize>(
     }
 }
 
+/// Fail-closed integrity gate for opaque `bytea` values. Unlike JSON records, these bytes
+/// deliberately have no store-owned schema, but a digest witness still detects storage
+/// corruption before the adapter returns them to the owning service.
+fn verify_bytes_digest(bytes: &[u8], expected: &str, label: &str) -> Result<(), StoreError> {
+    let recomputed = bytes_sha256(bytes);
+    if recomputed == expected {
+        Ok(())
+    } else {
+        Err(StoreError::Backend {
+            reason: format!(
+                "stored {label} bytes digest mismatch: expected {expected}, recomputed {recomputed}"
+            ),
+        })
+    }
+}
+
 /// Translate a journal page request into database bounds, or `None` when no row can match.
 fn journal_bounds(after_sequence: u64, limit: usize) -> Option<(i64, i64)> {
     if limit == 0 {
@@ -355,7 +620,7 @@ fn revision_from_row(stored: i64) -> Result<SnapshotRevision, StoreError> {
     u64::try_from(stored)
         .map(SnapshotRevision)
         .map_err(|_| StoreError::Backend {
-            reason: format!("stored registry snapshot row has non-positive revision {stored}"),
+            reason: format!("stored revision is non-positive: {stored}"),
         })
 }
 
@@ -365,9 +630,7 @@ fn revision_from_row(stored: i64) -> Result<SnapshotRevision, StoreError> {
 /// revision that cannot be represented is a refusal to write, never a silently wrapped value.
 fn revision_for_row(revision: SnapshotRevision) -> Result<i64, StoreError> {
     i64::try_from(revision.0).map_err(|_| StoreError::Backend {
-        reason: format!(
-            "registry snapshot revision {revision} is beyond the representable column range"
-        ),
+        reason: format!("revision {revision} is beyond the representable column range"),
     })
 }
 
@@ -483,6 +746,22 @@ impl Store for PostgresStore {
                 signature.clone(),
             );
             Box::pin(async move {
+                // Service-state cutover is one-way. Once a complete snapshot exists it is
+                // the sole revision authority; accepting a legacy registry write would let
+                // a partial state overwrite the service's complete durable lineage.
+                let service_revision: Option<i64> = sqlx::query_scalar(
+                    "SELECT revision FROM service_snapshots \
+                     WHERE operator_principal = $1 FOR KEY SHARE",
+                )
+                .bind(&operator)
+                .fetch_optional(&mut *connection)
+                .await?;
+                if let Some(service_revision) = service_revision {
+                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
+                        expected: expected.map(|revision| revision.0),
+                        found: Some(revision_from_row(service_revision)?.0),
+                    }));
+                }
                 // The compare half of the compare-and-set, read inside the same SERIALIZABLE
                 // transaction as the write so no one can slip a revision in between. `FOR
                 // UPDATE` locks an existing row outright; when the row is absent there is
@@ -597,6 +876,326 @@ impl Store for PostgresStore {
             },
             revision: revision_from_row(stored_revision)?,
         }))
+    }
+
+    async fn put_service_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        check_sealed_service_snapshot(snapshot)?;
+        let operator = operator.to_string();
+        let bytes = snapshot.snapshot_bytes.clone();
+        let digest = bytes_sha256(&bytes);
+        let recorded_at = now_unix_seconds()?;
+
+        self.in_serializable_transaction(move |connection| {
+            let (operator, bytes, digest) = (operator.clone(), bytes.clone(), digest.clone());
+            Box::pin(async move {
+                // Read the complete row first. Only before it exists may the legacy
+                // registry revision seed this row's one-way cutover.
+                let service_current: Option<i64> = sqlx::query_scalar(
+                    "SELECT revision FROM service_snapshots \
+                     WHERE operator_principal = $1 FOR UPDATE",
+                )
+                .bind(&operator)
+                .fetch_optional(&mut *connection)
+                .await?;
+                let service_current = service_current.map(revision_from_row).transpose()?;
+                let current = match service_current {
+                    Some(revision) => Some(revision),
+                    None => sqlx::query_scalar(
+                        "SELECT revision FROM registry_snapshots \
+                         WHERE operator_principal = $1 FOR KEY SHARE",
+                    )
+                    .bind(&operator)
+                    .fetch_optional(&mut *connection)
+                    .await?
+                    .map(revision_from_row)
+                    .transpose()?,
+                };
+                if current != expected {
+                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
+                        expected: expected.map(|revision| revision.0),
+                        found: current.map(|revision| revision.0),
+                    }));
+                }
+                let next = SnapshotRevision(match current {
+                    Some(revision) => {
+                        revision
+                            .0
+                            .checked_add(1)
+                            .ok_or_else(|| StoreError::Backend {
+                                reason: "service snapshot revision numbering is exhausted"
+                                    .to_owned(),
+                            })?
+                    }
+                    None => 1,
+                });
+                let next_column = revision_for_row(next)?;
+                sqlx::query("DELETE FROM service_snapshots WHERE operator_principal = $1")
+                    .bind(&operator)
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO service_snapshots \
+                     (operator_principal, snapshot_bytes, snapshot_sha256, revision) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(&operator)
+                .bind(&bytes)
+                .bind(&digest)
+                .bind(next_column)
+                .execute(&mut *connection)
+                .await?;
+                append_journal(
+                    connection,
+                    recorded_at,
+                    StoreEvent::ServiceSnapshotReplaced {
+                        operator_principal: operator,
+                        service_snapshot_sha256: digest,
+                    },
+                )
+                .await?;
+                Ok(next)
+            })
+        })
+        .await
+    }
+
+    async fn get_service_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+        let row = sqlx::query(
+            "SELECT snapshot_bytes, snapshot_sha256, revision FROM service_snapshots \
+             WHERE operator_principal = $1",
+        )
+        .bind(operator.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let bytes: Vec<u8> = row.try_get("snapshot_bytes").map_err(read_failed)?;
+        let digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;
+        let revision: i64 = row.try_get("revision").map_err(read_failed)?;
+        verify_bytes_digest(&bytes, &digest, "service snapshot")?;
+        Ok(Some(StoredServiceSnapshot {
+            snapshot: SealedServiceSnapshot {
+                snapshot_bytes: bytes,
+            },
+            revision: revision_from_row(revision)?,
+        }))
+    }
+
+    async fn put_service_snapshot_and_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        check_sealed_service_snapshot(snapshot)?;
+        check_operation(operation)?;
+        let operator = operator.to_string();
+        let bytes = snapshot.snapshot_bytes.clone();
+        let snapshot_digest = bytes_sha256(&bytes);
+        let operation = operation.clone();
+        let result_digest = bytes_sha256(&operation.result_bytes);
+        let cutoff =
+            i64::try_from(prune_before_unix_seconds).map_err(|_| StoreError::RecordRefused {
+                reason: "operation retention cutoff is not PostgreSQL-representable".to_owned(),
+            })?;
+        let recorded_at = now_unix_seconds()?;
+        self.in_serializable_transaction(move |connection| {
+            let operator = operator.clone();
+            let bytes = bytes.clone();
+            let snapshot_digest = snapshot_digest.clone();
+            let operation = operation.clone();
+            let result_digest = result_digest.clone();
+            Box::pin(async move {
+                let key = &operation.key;
+                // Operation disposition precedes the revision fence. This makes a committed
+                // request retryable with its original exact result even after unrelated
+                // operator state has advanced.
+                let existing = sqlx::query(
+                    "SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
+                     FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 AND tenant_id = $4 \
+                     AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 FOR UPDATE",
+                )
+                .bind(&operator)
+                .bind(&key.client_id)
+                .bind(&key.application_id)
+                .bind(&key.tenant_id)
+                .bind(&key.api_major)
+                .bind(&key.operation_kind)
+                .bind(&key.idempotency_key)
+                .fetch_optional(&mut *connection)
+                .await?;
+                let service_current: Option<i64> = sqlx::query_scalar(
+                    "SELECT revision FROM service_snapshots WHERE operator_principal = $1 FOR UPDATE",
+                )
+                .bind(&operator)
+                .fetch_optional(&mut *connection)
+                .await?;
+                let current = match service_current {
+                    Some(revision) => Some(revision_from_row(revision)?),
+                    None => sqlx::query_scalar(
+                        "SELECT revision FROM registry_snapshots WHERE operator_principal = $1 FOR KEY SHARE",
+                    )
+                    .bind(&operator)
+                    .fetch_optional(&mut *connection)
+                    .await?
+                    .map(revision_from_row)
+                    .transpose()?,
+                };
+                if let Some(row) = existing {
+                    let fingerprint: String = row.try_get("semantic_fingerprint_sha256").map_err(read_failed)?;
+                    if fingerprint != operation.semantic_fingerprint_sha256 {
+                        return Err(AttemptError::Refused(StoreError::IdempotencyConflict {
+                            key: key.idempotency_key.clone(),
+                        }));
+                    }
+                    let result_bytes: Vec<u8> = row.try_get("result_bytes").map_err(read_failed)?;
+                    let stored_result_digest: String = row.try_get("result_sha256").map_err(read_failed)?;
+                    verify_bytes_digest(&result_bytes, &stored_result_digest, "operation result")?;
+                    let existing = OperationRecord {
+                        key: key.clone(),
+                        operation_id: row.try_get("operation_id").map_err(read_failed)?,
+                        semantic_fingerprint_sha256: fingerprint,
+                        created_at_unix_seconds: u64::try_from(
+                            row.try_get::<i64, _>("created_at_unix_seconds").map_err(read_failed)?,
+                        )
+                        .map_err(|_| StoreError::Backend {
+                            reason: "stored operation creation time is negative".to_owned(),
+                        })?,
+                        result_bytes,
+                    };
+                    check_operation(&existing)?;
+                    let revision = current.ok_or_else(|| StoreError::Backend {
+                        reason: "operation exists without an operator service revision".to_owned(),
+                    })?;
+                    return Ok(AtomicServiceOperationOutcome::Existing {
+                        revision,
+                        operation: Box::new(existing),
+                    });
+                }
+                if current != Some(expected) {
+                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
+                        expected: Some(expected.0),
+                        found: current.map(|revision| revision.0),
+                    }));
+                }
+                let next = SnapshotRevision(expected.0.checked_add(1).ok_or_else(|| StoreError::Backend {
+                    reason: "service snapshot revision numbering is exhausted".to_owned(),
+                })?);
+                sqlx::query(
+                    "DELETE FROM operations WHERE operator_principal = $1 AND created_at_unix_seconds < $2",
+                )
+                    .bind(&operator)
+                    .bind(cutoff)
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query("DELETE FROM service_snapshots WHERE operator_principal = $1")
+                    .bind(&operator)
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query(
+                    "INSERT INTO service_snapshots (operator_principal, snapshot_bytes, snapshot_sha256, revision) VALUES ($1, $2, $3, $4)",
+                )
+                .bind(&operator)
+                .bind(&bytes)
+                .bind(&snapshot_digest)
+                .bind(revision_for_row(next)?)
+                .execute(&mut *connection)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                )
+                .bind(&operator)
+                .bind(&key.client_id)
+                .bind(&key.application_id)
+                .bind(&key.tenant_id)
+                .bind(&key.api_major)
+                .bind(&key.operation_kind)
+                .bind(&key.idempotency_key)
+                .bind(&operation.operation_id)
+                .bind(&operation.semantic_fingerprint_sha256)
+                .bind(i64::try_from(operation.created_at_unix_seconds).map_err(|_| StoreError::RecordRefused {
+                    reason: "operation creation time is not PostgreSQL-representable".to_owned(),
+                })?)
+                .bind(&operation.result_bytes)
+                .bind(&result_digest)
+                .execute(&mut *connection)
+                .await?;
+                append_journal(
+                    connection,
+                    recorded_at,
+                    StoreEvent::ServiceSnapshotReplaced {
+                        operator_principal: operator,
+                        service_snapshot_sha256: snapshot_digest,
+                    },
+                )
+                .await?;
+                Ok(AtomicServiceOperationOutcome::Committed { revision: next })
+            })
+        })
+        .await
+    }
+
+    async fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        check_operation_key(key)?;
+        let row = sqlx::query(
+            "SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
+             FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 AND tenant_id = $4 \
+             AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7",
+        )
+        .bind(operator.as_str())
+        .bind(&key.client_id)
+        .bind(&key.application_id)
+        .bind(&key.tenant_id)
+        .bind(&key.api_major)
+        .bind(&key.operation_kind)
+        .bind(&key.idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let operation_id: String = row.try_get("operation_id").map_err(read_failed)?;
+        let fingerprint: String = row
+            .try_get("semantic_fingerprint_sha256")
+            .map_err(read_failed)?;
+        let result_bytes: Vec<u8> = row.try_get("result_bytes").map_err(read_failed)?;
+        let result_sha256: String = row.try_get("result_sha256").map_err(read_failed)?;
+        verify_bytes_digest(&result_bytes, &result_sha256, "operation result")?;
+        let operation = OperationRecord {
+            key: key.clone(),
+            operation_id,
+            semantic_fingerprint_sha256: fingerprint,
+            created_at_unix_seconds: u64::try_from(
+                row.try_get::<i64, _>("created_at_unix_seconds")
+                    .map_err(read_failed)?,
+            )
+            .map_err(|_| StoreError::Backend {
+                reason: "stored operation creation time is negative".to_owned(),
+            })?,
+            result_bytes,
+        };
+        check_operation(&operation).map_err(|error| StoreError::Backend {
+            reason: format!("stored operation row is invalid: {error}"),
+        })?;
+        Ok(Some(operation))
     }
 
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {

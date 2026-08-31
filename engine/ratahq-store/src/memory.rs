@@ -6,7 +6,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -16,14 +16,19 @@ use ratahq_engine::{
 };
 
 use crate::{
-    JournalRecord, SealedRegistrySnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
-    StoredRegistrySnapshot, bytes_sha256, check_sealed_registry_snapshot, content_sha256,
+    AtomicServiceOperationOutcome, JournalRecord, OperationKey, OperationRecord,
+    SealedRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
+    StoredRegistrySnapshot, StoredServiceSnapshot, bytes_sha256, check_operation,
+    check_operation_key, check_sealed_registry_snapshot, check_sealed_service_snapshot,
+    content_sha256,
 };
 
 #[derive(Default)]
 struct State {
     rosters: BTreeMap<String, FirstPartyControlRoster>,
     registry_snapshots: BTreeMap<String, StoredRegistrySnapshot>,
+    service_snapshots: BTreeMap<String, StoredServiceSnapshot>,
+    operations: BTreeMap<(String, OperationKey), OperationRecord>,
     snapshots: BTreeMap<(String, String), (String, ObservationSnapshot)>,
     manifests: BTreeMap<String, MechanismManifest>,
     artifacts: BTreeMap<String, ExecutionArtifact>,
@@ -31,9 +36,9 @@ struct State {
 }
 
 /// Process-local reference implementation of [`Store`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct InMemoryStore {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 impl InMemoryStore {
@@ -107,6 +112,12 @@ impl Store for InMemoryStore {
         let recorded_at = now_unix_seconds()?;
         let operator = operator.to_string();
         self.with_state(|state| {
+            if let Some(stored) = state.service_snapshots.get(&operator) {
+                return Err(StoreError::RevisionConflict {
+                    expected: expected.map(|revision| revision.0),
+                    found: Some(stored.revision.0),
+                });
+            }
             let current = state
                 .registry_snapshots
                 .get(&operator)
@@ -151,6 +162,160 @@ impl Store for InMemoryStore {
         operator: &OperatorPrincipal,
     ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
         self.with_state(|state| state.registry_snapshots.get(operator.as_str()).cloned())
+    }
+
+    async fn put_service_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        check_sealed_service_snapshot(snapshot)?;
+        let digest = bytes_sha256(&snapshot.snapshot_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let operator = operator.to_string();
+        self.with_state(|state| {
+            let current = state
+                .service_snapshots
+                .get(&operator)
+                .map(|stored| stored.revision)
+                .or_else(|| {
+                    state
+                        .registry_snapshots
+                        .get(&operator)
+                        .map(|stored| stored.revision)
+                });
+            if current != expected {
+                return Err(StoreError::RevisionConflict {
+                    expected: expected.map(|revision| revision.0),
+                    found: current.map(|revision| revision.0),
+                });
+            }
+            let next = SnapshotRevision(
+                current
+                    .map_or(Some(1), |revision| revision.0.checked_add(1))
+                    .ok_or_else(|| StoreError::Backend {
+                        reason: "service snapshot revision numbering is exhausted".to_owned(),
+                    })?,
+            );
+            state.service_snapshots.insert(
+                operator.clone(),
+                StoredServiceSnapshot {
+                    snapshot: snapshot.clone(),
+                    revision: next,
+                },
+            );
+            append(
+                state,
+                recorded_at,
+                StoreEvent::ServiceSnapshotReplaced {
+                    operator_principal: operator,
+                    service_snapshot_sha256: digest,
+                },
+            );
+            Ok(next)
+        })?
+    }
+
+    async fn get_service_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+        self.with_state(|state| state.service_snapshots.get(operator.as_str()).cloned())
+    }
+
+    async fn put_service_snapshot_and_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        check_sealed_service_snapshot(snapshot)?;
+        check_operation(operation)?;
+        let operator = operator.to_string();
+        let snapshot = snapshot.clone();
+        let operation = operation.clone();
+        let recorded_at = now_unix_seconds()?;
+        let digest = bytes_sha256(&snapshot.snapshot_bytes);
+        self.with_state(|state| {
+            let operation_storage_key = (operator.clone(), operation.key.clone());
+            let current = state
+                .service_snapshots
+                .get(&operator)
+                .map(|stored| stored.revision)
+                .or_else(|| {
+                    state
+                        .registry_snapshots
+                        .get(&operator)
+                        .map(|stored| stored.revision)
+                });
+            if let Some(existing) = state.operations.get(&operation_storage_key) {
+                if existing.semantic_fingerprint_sha256 != operation.semantic_fingerprint_sha256 {
+                    return Err(StoreError::IdempotencyConflict {
+                        key: operation.key.idempotency_key.clone(),
+                    });
+                }
+                let revision = current.ok_or_else(|| StoreError::Backend {
+                    reason: "operation exists without an operator service revision".to_owned(),
+                })?;
+                return Ok(AtomicServiceOperationOutcome::Existing {
+                    revision,
+                    operation: Box::new(existing.clone()),
+                });
+            }
+            if current != Some(expected) {
+                return Err(StoreError::RevisionConflict {
+                    expected: Some(expected.0),
+                    found: current.map(|revision| revision.0),
+                });
+            }
+            let next =
+                SnapshotRevision(
+                    expected
+                        .0
+                        .checked_add(1)
+                        .ok_or_else(|| StoreError::Backend {
+                            reason: "service snapshot revision numbering is exhausted".to_owned(),
+                        })?,
+                );
+            state.operations.retain(|(stored_operator, _), record| {
+                stored_operator != &operator
+                    || record.created_at_unix_seconds >= prune_before_unix_seconds
+            });
+            state.operations.insert(operation_storage_key, operation);
+            state.service_snapshots.insert(
+                operator.clone(),
+                StoredServiceSnapshot {
+                    snapshot,
+                    revision: next,
+                },
+            );
+            append(
+                state,
+                recorded_at,
+                StoreEvent::ServiceSnapshotReplaced {
+                    operator_principal: operator,
+                    service_snapshot_sha256: digest,
+                },
+            );
+            Ok(AtomicServiceOperationOutcome::Committed { revision: next })
+        })?
+    }
+
+    async fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        check_operation_key(key)?;
+        self.with_state(|state| {
+            state
+                .operations
+                .get(&(operator.to_string(), key.clone()))
+                .cloned()
+        })
     }
 
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
@@ -747,5 +912,265 @@ mod tests {
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].sequence, 2);
         assert!(store.journal(3, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn production_consumer_records_are_fenced_exact_and_replay_safe() {
+        let store = InMemoryStore::new();
+        let principal = operator("operator-principal");
+        store
+            .put_registry_snapshot(&principal, &sealed(b"legacy", "aa11"), None)
+            .await
+            .unwrap();
+        let service = SealedServiceSnapshot {
+            snapshot_bytes: b"complete-service-state".to_vec(),
+        };
+        assert_eq!(
+            store
+                .put_service_snapshot(&principal, &service, Some(SnapshotRevision(1)))
+                .await
+                .unwrap(),
+            SnapshotRevision(2)
+        );
+        assert_eq!(
+            store
+                .get_service_snapshot(&principal)
+                .await
+                .unwrap()
+                .unwrap()
+                .snapshot,
+            service
+        );
+        assert!(matches!(
+            store
+                .put_registry_snapshot(
+                    &principal,
+                    &sealed(b"partial", "bb22"),
+                    Some(SnapshotRevision(1))
+                )
+                .await,
+            Err(StoreError::RevisionConflict { found: Some(2), .. })
+        ));
+
+        let key = OperationKey {
+            client_id: "client.one".to_owned(),
+            application_id: "application.one".to_owned(),
+            tenant_id: "tenant.one".to_owned(),
+            api_major: "v1".to_owned(),
+            operation_kind: "consumer-submission".to_owned(),
+            idempotency_key: "idem-1".to_owned(),
+        };
+        let operation = OperationRecord {
+            key: key.clone(),
+            operation_id: "operation.1".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "b".repeat(64)),
+            created_at_unix_seconds: 100,
+            result_bytes: b"exact-result".to_vec(),
+        };
+        let candidate = SealedServiceSnapshot {
+            snapshot_bytes: b"complete-service-v2".to_vec(),
+        };
+        let (first, second) = tokio::join!(
+            store.put_service_snapshot_and_operation(
+                &principal,
+                &candidate,
+                SnapshotRevision(2),
+                &operation,
+                0,
+            ),
+            store.put_service_snapshot_and_operation(
+                &principal,
+                &candidate,
+                SnapshotRevision(2),
+                &operation,
+                0,
+            ),
+        );
+        let outcomes = [first.unwrap(), second.unwrap()];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(
+                    outcome,
+                    AtomicServiceOperationOutcome::Committed {
+                        revision: SnapshotRevision(3)
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, AtomicServiceOperationOutcome::Existing { revision: SnapshotRevision(3), operation: existing } if **existing == operation))
+                .count(),
+            1
+        );
+        let mut conflict = operation.clone();
+        conflict.semantic_fingerprint_sha256 = format!("sha256:{}", "c".repeat(64));
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation(
+                    &principal,
+                    &candidate,
+                    SnapshotRevision(2),
+                    &conflict,
+                    0,
+                )
+                .await,
+            Err(StoreError::IdempotencyConflict { .. })
+        ));
+        assert_eq!(
+            store.get_operation(&principal, &key).await.unwrap(),
+            Some(operation)
+        );
+    }
+
+    #[tokio::test]
+    async fn atomic_operations_are_operator_partitioned_and_pruned_locally() {
+        let store = InMemoryStore::new();
+        let operator_a = OperatorPrincipal::new("operator-a").unwrap();
+        let operator_b = OperatorPrincipal::new("operator-b").unwrap();
+        let initial = SealedServiceSnapshot {
+            snapshot_bytes: b"initial".to_vec(),
+        };
+        for operator in [&operator_a, &operator_b] {
+            assert_eq!(
+                store
+                    .put_service_snapshot(operator, &initial, None)
+                    .await
+                    .unwrap(),
+                SnapshotRevision(1)
+            );
+        }
+        let key = OperationKey {
+            client_id: "client.one".to_owned(),
+            application_id: "application.one".to_owned(),
+            tenant_id: "tenant.one".to_owned(),
+            api_major: "v1".to_owned(),
+            operation_kind: "consumer-submission".to_owned(),
+            idempotency_key: "same-key".to_owned(),
+        };
+        let operation_a = OperationRecord {
+            key: key.clone(),
+            operation_id: "operation.a".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+            created_at_unix_seconds: 10,
+            result_bytes: b"result-a".to_vec(),
+        };
+        let operation_b = OperationRecord {
+            operation_id: "operation.b".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "b".repeat(64)),
+            created_at_unix_seconds: 20,
+            result_bytes: b"result-b".to_vec(),
+            ..operation_a.clone()
+        };
+        let candidate = SealedServiceSnapshot {
+            snapshot_bytes: b"candidate".to_vec(),
+        };
+        store
+            .put_service_snapshot_and_operation(
+                &operator_a,
+                &candidate,
+                SnapshotRevision(1),
+                &operation_a,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .put_service_snapshot_and_operation(
+                &operator_b,
+                &candidate,
+                SnapshotRevision(1),
+                &operation_b,
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_operation(&operator_a, &key).await.unwrap(),
+            Some(operation_a.clone())
+        );
+        assert_eq!(
+            store.get_operation(&operator_b, &key).await.unwrap(),
+            Some(operation_b.clone())
+        );
+
+        let newer = OperationRecord {
+            key: OperationKey {
+                idempotency_key: "new-key".to_owned(),
+                ..key.clone()
+            },
+            operation_id: "operation.a.new".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "c".repeat(64)),
+            created_at_unix_seconds: 200,
+            result_bytes: b"result-new".to_vec(),
+        };
+        store
+            .put_service_snapshot_and_operation(
+                &operator_a,
+                &SealedServiceSnapshot {
+                    snapshot_bytes: b"candidate-2".to_vec(),
+                },
+                SnapshotRevision(2),
+                &newer,
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get_operation(&operator_a, &key).await.unwrap(), None);
+        assert_eq!(
+            store.get_operation(&operator_b, &key).await.unwrap(),
+            Some(operation_b)
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_creation_time_validator_is_postgres_safe() {
+        let base = OperationRecord {
+            key: OperationKey {
+                client_id: "client".to_owned(),
+                application_id: "application".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "submission".to_owned(),
+                idempotency_key: "key".to_owned(),
+            },
+            operation_id: "operation".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "d".repeat(64)),
+            created_at_unix_seconds: 1,
+            result_bytes: b"result".to_vec(),
+        };
+        assert!(check_operation(&base).is_ok());
+        for invalid in [0, i64::MAX as u64 + 1] {
+            let operation = OperationRecord {
+                created_at_unix_seconds: invalid,
+                ..base.clone()
+            };
+            assert!(matches!(
+                check_operation(&operation),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        let uppercase_digest = OperationRecord {
+            semantic_fingerprint_sha256: format!("sha256:{}", "A".repeat(64)),
+            ..base.clone()
+        };
+        assert!(matches!(
+            check_operation(&uppercase_digest),
+            Err(StoreError::RecordRefused { .. })
+        ));
+        let empty_lookup_key = OperationKey {
+            idempotency_key: String::new(),
+            ..base.key
+        };
+        let store = InMemoryStore::new();
+        assert!(matches!(
+            store
+                .get_operation(&operator("operator"), &empty_lookup_key)
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
     }
 }

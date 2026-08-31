@@ -15,14 +15,27 @@ path = "src/main.rs"
 
 [dependencies]
 ratahq-engine.workspace = true
+ratahq-authn.workspace = true
+ratahq-authz.workspace = true
+ratahq-identity.workspace = true
+ratahq-service = { path = "../ratahq-service" }
 ratahq-store.workspace = true
+ratahq-store-postgres = { path = "../ratahq-store-postgres" }
+ratahq-tenancy.workspace = true
 axum.workspace = true
+getrandom = "0.4"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "signal"] }
+tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
+num-rational.workspace = true
+ratahq-authn.workspace = true
+ratahq-identity.workspace = true
+ratahq-tenancy.workspace = true
 tower.workspace = true
 
 [lints.rust]

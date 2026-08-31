@@ -546,6 +546,26 @@ impl ApplicationRecord {
     pub fn check_narrows(&self, superior: &SuperiorConstraint) -> Result<(), TenancyError> {
         superior.admits(&self.declaration())
     }
+
+    /// Whether this is the same registration installed by genesis, allowing only the lifecycle
+    /// mirror to have advanced through the registry's transition machine.
+    pub(crate) fn matches_genesis_origin(&self, initial: &Self) -> bool {
+        self.wire.application == initial.wire.application
+            && self.wire.owning_tenant == initial.wire.owning_tenant
+            && self.wire.environment == initial.wire.environment
+            && self.wire.display == initial.wire.display
+            && self.wire.verified_operator == initial.wire.verified_operator
+            && self.wire.accountable_contacts == initial.wire.accountable_contacts
+            && self.wire.declared_endpoints == initial.wire.declared_endpoints
+            && self.wire.declared_capabilities == initial.wire.declared_capabilities
+            && self.wire.consequence_ceiling == initial.wire.consequence_ceiling
+            && self.wire.quota_profile == initial.wire.quota_profile
+            && self.wire.residency_profile == initial.wire.residency_profile
+            && self.wire.assurance_tier == initial.wire.assurance_tier
+            && self.wire.effective_policy_version == initial.wire.effective_policy_version
+            && self.wire.credential_references == initial.wire.credential_references
+            && self.wire.predecessor == initial.wire.predecessor
+    }
 }
 
 /// `Debug` prints no credential reference and no display text of unbounded provenance beyond

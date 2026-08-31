@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:management-onboarding-request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["created_at_unix_seconds", "application_id"],
+  "properties": {
+    "created_at_unix_seconds": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},
+    "application_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"}
+  }
+}

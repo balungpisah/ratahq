@@ -1,12 +1,11 @@
-//! Operator HTTP shell for the RataHQ first-party engine.
+//! HTTP adapters for the RataHQ owning service and its legacy local operator shell.
 //!
 //! # What this crate is
 //!
-//! A **small operator tool**: an HTTP adapter that lets one operator drive the engine and
-//! its store from a local process. It is routing, extraction and response mapping and
-//! nothing else. No domain rule lives in a handler: every acceptance, refusal, digest,
-//! disposition, attribution and score in a response was produced by [`ratahq_engine`] or by
-//! a [`ratahq_store::Store`] implementation, and refusal text passes through verbatim.
+//! This crate contains two deliberately separate adapters. [`consumer::consumer_router`] is the
+//! supported `/api/v1` consumer surface and calls only a durable `ratahq-service` owner. [`router`] is
+//! the pre-existing localhost operator shell that directly drives the engine and store. Both are
+//! routing, extraction and response mapping; domain decisions stay in their owning layers.
 //!
 //! Per the runtime decision (`knowledge/architecture/runtime-http-and-worker-execution-decision.md`),
 //! Tokio 1.x is the one runtime and Axum 0.8.x is the HTTP adapter. Axum owns routing,
@@ -15,13 +14,9 @@
 //!
 //! # What this crate is NOT
 //!
-//! It is **not** the public application API. The contracts in
-//! `knowledge/architecture/application-api-and-event-contract.md` and
-//! `knowledge/architecture/api-schema-evolution-and-retention.md` describe a future
-//! public-facing API with its own compatibility, versioning, retention and event
-//! obligations. This shell conforms to none of them and claims none of them: its request
-//! and response bodies are the engine and store types' own serde forms, and they will
-//! change whenever those types change.
+//! The unversioned routes below are **not** the supported application API. Their request and
+//! response bodies remain the engine and store types' own serde forms. They are retained as a
+//! local operator diagnostic surface only; their shared token grants no `/api/v1` authority.
 //!
 //! # Authentication: interim, and stated as such
 //!
@@ -48,8 +43,12 @@
 //! | POST | `/scores` | [`ArtifactRequest`] | `AnchorRelativeScores` |
 //! | GET | `/journal?after=&limit=` | — | [`JournalPage`] |
 
+pub mod auth;
+pub mod consumer;
+pub mod dto;
 pub mod error;
 pub mod extract;
+pub mod security;
 
 use std::sync::Arc;
 
@@ -57,6 +56,7 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
+    middleware,
     routing::{get, post, put},
 };
 use ratahq_engine::{
@@ -184,15 +184,8 @@ pub fn router<S: Store + 'static>(state: AppState<S>) -> Router {
                 resource: "route".to_owned(),
             }
         })
-        .method_not_allowed_fallback(|| async {
-            (
-                axum::http::StatusCode::METHOD_NOT_ALLOWED,
-                axum::Json(serde_json::json!({
-                    "error": "method not allowed for this route",
-                    "kind": "method-not-allowed",
-                })),
-            )
-        })
+        .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
+        .layer(middleware::from_fn(security::harden_response))
         .with_state(state)
 }
 

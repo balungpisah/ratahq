@@ -642,3 +642,25 @@ ABANDON: G115 Deferred release dependency, not a local-development blocker. Reop
   EXPECT: /ALL MET/
   EVIDENCE: 0/4 met, with real findings recorded in place of `pending`. I1 is partial: V6R-BLK-03/04/05 and every Major and Minor are repaired at the mechanism level; execution-wire, capability-containment and trust-anchor-candidate leaves each pass 4/4, but BLK-01/02 remain at the independent system boundary and the unchanged internal replay witness preserves BLK-02 evidence. I2 is partial: v6 custody 7/7, execution wire 3/3, trust-anchor candidate 3/3, world 12/12 and interpretation 5/5 pass, but no positive end-to-end branch exists. I3 is absent: the candidate schema can bind approver, custodian, executor and witness claims, yet there is no v6 fixture or real pinned independent key. I4 is absent: self-declared distinct organizations plus valid signatures prove key possession, not administrative independence or fresh exact-target approval. Refusal is preserved in the v6 leaf ledgers even when the root workflow defers this release track.
 ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisite. Reopen after a local owning path and fixture exist, run an isolated exact-commit subagent review on-box, and require real external evidence only for the custody/administration claims.
+
+## Production Consumer Path v1
+
+- [x] G119: Complete authoritative service and client/replay state survive restart under one signed, revision-fenced durable lineage.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-authority.md
+  EXPECT: /ALL MET/
+  EVIDENCE: 2026-08-31 production-consumer authority node reported ALL MET (6/6) after locked workspace and real PostgreSQL reruns.
+
+- [x] G120: A supported authenticated and authorized consumer command produces only the repository-approved deterministic manifest plus typed fail-closed abstention.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-consumer.md
+  EXPECT: /ALL MET/
+  EVIDENCE: 2026-08-31 production-consumer command/API node reported ALL MET (7/7), with exact provenance and threshold-refusal tests green.
+
+- [x] G121: A real spawned process and real PostgreSQL prove genesis, onboarding, isolation, bounded admission, retry/conflict and restart recovery without a consumer maintenance bypass.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-release.md
+  EXPECT: /ALL MET/
+  EVIDENCE: 2026-08-31 release node reported ALL MET (6/6); real PostgreSQL passed 18/18 and all three spawned-process tests passed with success sentinels.
+
+- [x] G122: Every locally actionable Production Consumer Path v1 leaf and integration branch is met with no silent PostgreSQL skip.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/root.md
+  EXPECT: /ALL MET/
+  EVIDENCE: 2026-08-31 root reported ALL MET (5/5); every one of 13 leaf ledgers and all three integration nodes report ALL MET.

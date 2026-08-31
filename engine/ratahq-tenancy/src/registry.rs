@@ -35,9 +35,9 @@
 //!   checked. "Verified operator" in the contract means a human verified them; this records the
 //!   claim.
 //! - **Approvals are counted, not authenticated.** Two distinct references are two strings.
-//! - **No genesis ceremony.** `stageGenesisRegistry` needs an Authority-module capability and a
-//!   root transition context, and neither module exists. There is no quarantine, no visibility
-//!   pointer, and no handoff here; the first registration is an ordinary one.
+//! - **Only this owner's genesis transition is here.** [`Self::stage_genesis_registry`] installs
+//!   and dispositions the exact tenancy plan. The owning service still owes private capability
+//!   validation, cross-owner quarantine/visibility, handoff, and durable persistence.
 //! - **No persistence, no revision race, no concurrency.** One process's memory. The
 //!   contract's strong-consistency promise is a property of a store, and there is none.
 //! - **No quota enforcement.** Ceilings are recorded and readable; nothing meters against them.
@@ -54,6 +54,9 @@ use crate::{
         RegistryRole, TenantId, TenantKind, UnixSeconds,
     },
     error::TenancyError,
+    genesis::{
+        GenesisDisposition, GenesisOwnerReceipt, GenesisRegistryRequest, GenesisRegistryState,
+    },
     lifecycle::{CredentialEpochSignal, LifecycleHistory, LifecycleTransition, RecordedApprovals},
     record::{ApplicationRecord, QuotaProfile, TenantRecord},
     snapshot::{
@@ -200,6 +203,9 @@ pub struct ApplicationRegistry {
     /// refuses a second for the tenant's whole lifetime. Without it, tombstone-then-reregister
     /// would install two applications over one singleton tenant's lifetime.
     singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
+    /// Whether this namespace can still perform genesis, completed it, or was made permanently
+    /// ineligible by a legacy ordinary mutation.
+    genesis: GenesisRegistryState,
 }
 
 impl ApplicationRegistry {
@@ -237,6 +243,131 @@ impl ApplicationRegistry {
 
     pub fn application_count(&self) -> usize {
         self.applications.len()
+    }
+
+    /// The immutable completed disposition, if genesis was performed through the typed seam.
+    pub fn genesis_disposition(&self) -> Option<&GenesisDisposition> {
+        self.genesis.disposition()
+    }
+
+    /// Whether this namespace is genuinely fresh and must complete typed genesis before ordinary
+    /// durable mutation.
+    ///
+    /// A legacy-established non-empty registry has no typed completed disposition, but it is not
+    /// fresh: restore classifies it as permanently genesis-ineligible. Returning `false` for that
+    /// state lets an owning persistence layer continue ordinary operation without reopening the
+    /// one-time genesis transition.
+    pub fn requires_genesis(&self) -> bool {
+        self.genesis.requires_genesis()
+    }
+
+    // -- genesis -------------------------------------------------------------------------
+
+    /// Atomically install the exact first management tenant/application pair.
+    ///
+    /// This is intentionally not a capability validator. The owning service must consume its
+    /// private local attempt-and-plan-bound capability before invoking this owner transition.
+    /// Once any disposition or ordinary mutation exists, this seam never opens again.
+    pub fn stage_genesis_registry(
+        &mut self,
+        request: GenesisRegistryRequest,
+    ) -> Result<GenesisOwnerReceipt, TenancyError> {
+        let GenesisRegistryRequest {
+            plan,
+            attempt,
+            publication_revision,
+            expected_plan_digest,
+            now,
+        } = request;
+        let computed = plan.canonical_digest()?;
+        if expected_plan_digest != computed {
+            return Err(TenancyError::GenesisPlanDigestMismatch {
+                expected: expected_plan_digest.as_str().to_owned(),
+                computed: computed.as_str().to_owned(),
+            });
+        }
+
+        match &self.genesis {
+            GenesisRegistryState::Completed(disposition)
+                if disposition.attempt() == &attempt
+                    && disposition.plan_digest() == &computed
+                    && disposition.publication_revision() == publication_revision =>
+            {
+                return Ok(disposition.receipt());
+            }
+            GenesisRegistryState::Completed(disposition)
+                if disposition.attempt() == &attempt && disposition.plan_digest() == &computed =>
+            {
+                return Err(TenancyError::GenesisPublicationRevisionMismatch {
+                    expected: disposition.publication_revision().get(),
+                    presented: publication_revision.get(),
+                });
+            }
+            GenesisRegistryState::Completed(disposition) if disposition.attempt() == &attempt => {
+                return Err(TenancyError::GenesisPlanDigestMismatch {
+                    expected: disposition.plan_digest().as_str().to_owned(),
+                    computed: computed.as_str().to_owned(),
+                });
+            }
+            GenesisRegistryState::Completed(disposition) => {
+                return Err(TenancyError::GenesisAlreadyCompleted {
+                    attempt: disposition.attempt().clone(),
+                });
+            }
+            GenesisRegistryState::LegacyIneligible => {
+                return Err(TenancyError::GenesisPermanentlyIneligible);
+            }
+            GenesisRegistryState::NeverAttempted => {}
+        }
+        if !self.is_completely_empty() {
+            return Err(TenancyError::GenesisRegistryNotEmpty);
+        }
+        if now > plan.expires_at() {
+            return Err(TenancyError::GenesisPlanExpired {
+                expires_at: plan.expires_at(),
+                now,
+            });
+        }
+        if now < plan.tenant().created_at() {
+            return Err(TenancyError::GenesisPlanMalformed {
+                detail: format!(
+                    "supplied evaluation time {now} precedes management tenant creation at {}",
+                    plan.tenant().created_at()
+                ),
+            });
+        }
+
+        // Mint into a detached ledger. Even an expiry refusal therefore leaves the aggregate
+        // byte-for-byte unchanged; only the fully validated ledger is installed below.
+        let mut credentials = self.credentials.clone();
+        credentials.mint(MintRequest {
+            application: plan.application().application().clone(),
+            environment: plan.application().environment(),
+            reference: plan.initial_credential().clone(),
+            created_at: now,
+            expires_at: plan.credential_expires_at(),
+            rotation_window: None,
+        })?;
+
+        // Everything fallible is complete. The remaining assignments replace nothing because
+        // the full aggregate was proved empty, so this block is the atomic state transition.
+        let tenant = plan.tenant().clone();
+        let application = plan.application().clone();
+        let application_id = application.application().clone();
+        let disposition =
+            GenesisDisposition::complete(attempt, publication_revision, computed, plan);
+        let receipt = disposition.receipt();
+
+        self.tenants.insert(tenant.tenant().clone(), tenant);
+        self.histories.insert(
+            application_id.clone(),
+            LifecycleHistory::new(application_id.clone()),
+        );
+        self.applications.insert(application_id, application);
+        self.credentials = credentials;
+        self.genesis = GenesisRegistryState::Completed(Box::new(disposition));
+
+        Ok(receipt)
     }
 
     // -- tenants -------------------------------------------------------------------------
@@ -280,6 +411,7 @@ impl ApplicationRegistry {
                 limit: MAX_TENANTS,
             });
         }
+        self.genesis.note_ordinary_mutation();
         self.tenants.insert(record.tenant().clone(), record);
         Ok(())
     }
@@ -816,6 +948,7 @@ impl ApplicationRegistry {
             singleton_owner: self.singleton_owner.clone(),
             singleton_ever_owned: self.singleton_ever_owned.clone(),
             tombstoned_tenant: self.tombstoned_tenant.clone(),
+            genesis: Some(self.genesis.clone()),
         };
         let bytes = encode_document(&document)?;
         let signature_hex = signer.sign_snapshot(&bytes);
@@ -859,6 +992,7 @@ impl ApplicationRegistry {
             singleton_owner,
             singleton_ever_owned,
             tombstoned_tenant,
+            genesis,
         } = document;
 
         if tenants.len() > MAX_TENANTS
@@ -870,6 +1004,85 @@ impl ApplicationRegistry {
                 detail: "a collection in the snapshot exceeds the registry's declared bounds"
                     .to_owned(),
             });
+        }
+
+        let collections_are_empty = tenants.is_empty()
+            && applications.is_empty()
+            && histories.is_empty()
+            && credentials.application_count() == 0
+            && tombstones.is_empty()
+            && attempts.is_empty()
+            && tombstoned_tenant.is_empty()
+            && singleton_owner.is_empty()
+            && singleton_ever_owned.is_empty();
+        let genesis = match genesis {
+            None if collections_are_empty => GenesisRegistryState::NeverAttempted,
+            None => GenesisRegistryState::LegacyIneligible,
+            Some(genesis) => genesis,
+        };
+        match &genesis {
+            GenesisRegistryState::NeverAttempted if !collections_are_empty => {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: "non-empty registry has no durable genesis or legacy disposition"
+                        .to_owned(),
+                });
+            }
+            GenesisRegistryState::LegacyIneligible if collections_are_empty => {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: "empty registry claims a prior ordinary mutation; genesis eligibility cannot be reconstructed"
+                        .to_owned(),
+                });
+            }
+            GenesisRegistryState::Completed(disposition) => {
+                let planned_tenant = disposition.plan().tenant();
+                let planned_application = disposition.plan().application();
+                if tenants.get(planned_tenant.tenant()) != Some(planned_tenant) {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "genesis tenant {} is missing or contradicts its immutable plan",
+                            planned_tenant.tenant()
+                        ),
+                    });
+                }
+                let live_origin_matches = applications
+                    .get(planned_application.application())
+                    .is_some_and(|current| current.matches_genesis_origin(planned_application));
+                let terminal_origin_matches = tombstones
+                    .contains(planned_application.application())
+                    && tombstoned_tenant.get(planned_application.application())
+                        == Some(planned_tenant.tenant());
+                if !live_origin_matches && !terminal_origin_matches {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "genesis application {} is neither its planned live registration nor its terminal tombstone",
+                            planned_application.application()
+                        ),
+                    });
+                }
+                if attempts.contains_key(disposition.attempt()) {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "genesis attempt {} is reused by the ordinary attempt ledger",
+                            disposition.attempt()
+                        ),
+                    });
+                }
+                let initial_epoch =
+                    credentials.epoch(planned_application.application(), CredentialEpoch(1));
+                if !initial_epoch.is_some_and(|epoch| {
+                    epoch.reference() == disposition.plan().initial_credential()
+                        && epoch.environment() == planned_application.environment()
+                        && epoch.expires_at() == disposition.plan().credential_expires_at()
+                }) {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "genesis application {} does not retain its exact planned initial credential epoch",
+                            planned_application.application()
+                        ),
+                    });
+                }
+            }
+            GenesisRegistryState::NeverAttempted | GenesisRegistryState::LegacyIneligible => {}
         }
 
         for (id, record) in &applications {
@@ -1196,6 +1409,7 @@ impl ApplicationRegistry {
             singleton_owner,
             singleton_ever_owned,
             tombstoned_tenant,
+            genesis,
         })
     }
 
@@ -1203,6 +1417,16 @@ impl ApplicationRegistry {
 
     /// Has this attempt been seen? `Ok(Some(_))` is an idempotent replay of the same content.
     fn replay(&self, attempt: &AttemptId, digest: &str) -> Result<Option<()>, TenancyError> {
+        if self
+            .genesis
+            .disposition()
+            .is_some_and(|disposition| disposition.attempt() == attempt)
+        {
+            return Err(TenancyError::AttemptConflict {
+                attempt: attempt.as_str().to_owned(),
+                detail: "the coordinate is permanently reserved by genesis".to_owned(),
+            });
+        }
         match self.attempts.get(attempt) {
             None => Ok(None),
             Some(recorded) if recorded == digest => Ok(Some(())),
@@ -1221,6 +1445,18 @@ impl ApplicationRegistry {
         }
         self.attempts.insert(attempt, digest);
         Ok(())
+    }
+
+    fn is_completely_empty(&self) -> bool {
+        self.tenants.is_empty()
+            && self.applications.is_empty()
+            && self.histories.is_empty()
+            && self.credentials.application_count() == 0
+            && self.tombstones.is_empty()
+            && self.attempts.is_empty()
+            && self.tombstoned_tenant.is_empty()
+            && self.singleton_owner.is_empty()
+            && self.singleton_ever_owned.is_empty()
     }
 }
 

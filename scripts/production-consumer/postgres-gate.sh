@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Real-PostgreSQL admission gate for Production Consumer Path v1.
+#
+# This script deliberately does not accept an already configured database URL. It creates a
+# uniquely named, tmpfs-backed PostgreSQL container so the evidence cannot accidentally come
+# from a developer database and so teardown removes no persistent database resource.
+set -Eeuo pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPOSITORY_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+ENGINE_ROOT="$REPOSITORY_ROOT/engine"
+POSTGRES_IMAGE=${RATAHQ_GATE_POSTGRES_IMAGE:-postgres:16.15-alpine}
+RUN_STAMP=$(date -u +%Y%m%d%H%M%S)
+CONTAINER_NAME="ratahq-pcv1-postgres-${RUN_STAMP}-$$"
+CONTAINER_LABEL="ratahq.production-consumer.gate=${RUN_STAMP}-$$"
+DATABASE_USER=ratahq_gate
+DATABASE_NAME=ratahq_gate
+DATABASE_PASSWORD=ratahq_gate_only_password
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-pcv1-postgres.XXXXXX")
+TEST_OUTPUT="$WORK_DIR/postgres-tests.out"
+
+refuse() {
+    printf 'PRODUCTION_CONSUMER_POSTGRES_REFUSED: %s\n' "$1" >&2
+    exit 1
+}
+
+run_bounded() {
+    local seconds=$1
+    shift
+    perl -e '
+        my $seconds = shift @ARGV;
+        $SIG{ALRM} = sub { die "command exceeded ${seconds}s timeout\n" };
+        alarm $seconds;
+        exec @ARGV or die "exec failed: $!\n";
+    ' "$seconds" "$@"
+}
+
+cleanup() {
+    local recorded_label
+    if command -v docker >/dev/null 2>&1 \
+        && run_bounded 15 docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+        recorded_label=$(run_bounded 15 docker container inspect \
+            --format '{{ index .Config.Labels "ratahq.production-consumer.gate" }}' \
+            "$CONTAINER_NAME" 2>/dev/null || true)
+        if [ "$recorded_label" = "${CONTAINER_LABEL#*=}" ]; then
+            DOCKER_CLIENT_TIMEOUT=30 run_bounded 30 docker rm --force \
+                "$CONTAINER_NAME" >/dev/null 2>&1 || \
+                printf 'warning: exact gate container cleanup failed: %s\n' "$CONTAINER_NAME" >&2
+        else
+            printf 'warning: refusing to remove container with mismatched ownership label: %s\n' \
+                "$CONTAINER_NAME" >&2
+        fi
+    fi
+    rm -rf -- "$WORK_DIR"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+command -v docker >/dev/null 2>&1 || refuse 'docker is not installed'
+command -v perl >/dev/null 2>&1 || refuse 'perl is required for bounded commands'
+run_bounded 30 docker info >/dev/null 2>&1 || refuse 'docker daemon is unavailable'
+
+if run_bounded 15 docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
+    refuse "generated container name already exists: $CONTAINER_NAME"
+fi
+
+printf '%s\n' "starting disposable PostgreSQL container from $POSTGRES_IMAGE"
+run_bounded 300 docker run --detach --rm \
+    --name "$CONTAINER_NAME" \
+    --label "$CONTAINER_LABEL" \
+    --publish 127.0.0.1::5432 \
+    --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev,size=512m \
+    --env "POSTGRES_USER=$DATABASE_USER" \
+    --env "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
+    --env "POSTGRES_DB=$DATABASE_NAME" \
+    "$POSTGRES_IMAGE" >/dev/null || refuse 'disposable PostgreSQL container did not start'
+
+ready=0
+server_version=
+for _attempt in $(seq 1 90); do
+    if server_version=$(run_bounded 5 docker exec "$CONTAINER_NAME" psql \
+        --host 127.0.0.1 --username "$DATABASE_USER" --dbname "$DATABASE_NAME" \
+        --tuples-only --no-align --command 'SHOW server_version;' 2>/dev/null \
+        | tr -d '[:space:]') && [ -n "$server_version" ]; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+if [ "$ready" -ne 1 ]; then
+    run_bounded 15 docker logs "$CONTAINER_NAME" >&2 || true
+    refuse 'PostgreSQL did not become ready within 90 seconds'
+fi
+
+published_port=$(run_bounded 15 docker port "$CONTAINER_NAME" 5432/tcp | sed -n '1s/.*://p')
+case "$published_port" in
+    '' | *[!0-9]*) refuse 'Docker did not report a numeric PostgreSQL host port' ;;
+esac
+
+printf '%s\n' "PostgreSQL $server_version is ready on an ephemeral loopback port"
+
+database_url="postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@127.0.0.1:${published_port}/${DATABASE_NAME}"
+set +e
+(
+    cd "$ENGINE_ROOT"
+    export RATAHQ_TEST_DATABASE_URL="$database_url"
+    export RATAHQ_REQUIRE_POSTGRES=1
+    run_bounded 1200 cargo test --locked -p ratahq-store-postgres \
+        --test postgres_semantics -- --nocapture
+) 2>&1 | tee "$TEST_OUTPUT"
+test_status=${PIPESTATUS[0]}
+set -e
+[ "$test_status" -eq 0 ] || refuse "PostgreSQL adapter suite failed with status $test_status"
+
+if grep -Fq 'skipped: RATAHQ_TEST_DATABASE_URL unset' "$TEST_OUTPUT"; then
+    refuse 'PostgreSQL adapter suite reported its environment skip path'
+fi
+if grep -Eq 'test result: ok\. 0 passed|[1-9][0-9]* ignored|[1-9][0-9]* filtered out' "$TEST_OUTPUT"; then
+    refuse 'PostgreSQL adapter suite had no executed tests or skipped/filtered coverage'
+fi
+grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' \
+    "$TEST_OUTPUT" || refuse 'PostgreSQL adapter suite emitted no complete nonzero test summary'
+
+for required_test in \
+    migration_preserves_registry_and_adds_complete_consumer_state \
+    atomic_service_operation_is_concurrent_partitioned_and_restart_durable \
+    concurrent_registry_snapshot_writers_leave_exactly_one_winner; do
+    grep -Eq "test ${required_test}( \.\.\.|\.\.\.) ok" "$TEST_OUTPUT" || \
+        refuse "required PostgreSQL test did not execute successfully: $required_test"
+done
+
+printf '%s\n' 'PRODUCTION_CONSUMER_POSTGRES_OK'

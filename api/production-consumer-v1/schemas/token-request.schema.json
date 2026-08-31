@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:token-request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["client_id", "client_assertion_type", "client_assertion"],
+  "properties": {
+    "client_id": {"$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"},
+    "client_assertion_type": {"const": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
+    "client_assertion": {"type": "string", "minLength": 1, "maxLength": 8192}
+  }
+}

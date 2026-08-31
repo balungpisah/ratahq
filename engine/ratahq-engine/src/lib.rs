@@ -42,16 +42,23 @@ pub mod revocation;
 pub mod roster;
 
 pub use admission::{
-    Admission, AdmissionBudgetClass, AdmissionPolicySet, AdmittedControlSet, AdmittedDisposition,
-    AdmittedReceipt, AdmittedSubjectControl, AssertedControl, AuthorityGroup, AuthorityGroupId,
-    AuthorityPolicy, ControlReceiptContent, EvidenceEpochId, IssuerId, PolicyScopeId,
-    ReceiptRejection, SignedControlReceipt, VerifiedControlReceipt,
+    Admission, AdmissionAudit, AdmissionBudgetClass, AdmissionPolicyAudit, AdmissionPolicySet,
+    AdmittedControlSet, AdmittedDisposition, AdmittedReceipt, AdmittedSubjectControl,
+    AssertedControl, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControlReceiptContent,
+    EvidenceEpochId, IssuerId, PolicyScopeId, RECEIPT_AUDIT_DIGEST_DOMAIN, ReceiptRejection,
+    SignedControlReceipt, SignedReceiptAudit, SignedReceiptDisposition, VerifiedControlReceipt,
 };
 pub use attribution::{AnchorContribution, AttributionSet, TerminalAttribution, attribute};
 pub use domain::{
     BudgetClass, ControlDisposition, ControllerId, OperatorPrincipal, SubjectControl, SubjectId,
 };
-pub use error::EngineError;
+pub use error::{
+    EngineError, REASON_ADMISSION_AMBIGUOUS_ISSUER, REASON_ADMISSION_MALFORMED_KEY,
+    REASON_ADMISSION_NO_ADMISSIBLE_EVIDENCE, REASON_ADMISSION_POLICY_ABSENT,
+    REASON_ADMISSION_POLICY_SUBJECT_MISMATCH, REASON_ADMISSION_THRESHOLD_UNMET,
+    REASON_ADMISSION_VACUOUS_THRESHOLD, REASON_OPERATOR_PRINCIPAL_DISAGREEMENT,
+    REASON_ROSTER_ENTRY_ABSENT,
+};
 pub use execution::{
     EXECUTION_ARTIFACT_SCHEMA_VERSION, ExecutionArtifact, NodeTerminal, PrincipalBudgetSink,
     SinkTerminal, SourceHopReceipt, TraceAtom,

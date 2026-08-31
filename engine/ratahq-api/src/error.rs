@@ -8,7 +8,7 @@
 
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use ratahq_engine::EngineError;
@@ -16,10 +16,17 @@ use ratahq_store::StoreError;
 use serde::Serialize;
 use thiserror::Error;
 
-/// The JSON problem body every failure produces: the verbatim message and a stable machine
-/// kind. There is no third shape and no HTML error page.
+/// The JSON problem body every failure produces. `kind` and `error` retain the operator shell's
+/// original compatibility fields; `type`, `title`, `status`, `code` and `detail` form the stable
+/// RFC 9457-style consumer representation.
 #[derive(Debug, Serialize)]
 pub struct ProblemBody {
+    #[serde(rename = "type")]
+    pub problem_type: String,
+    pub title: &'static str,
+    pub status: u16,
+    pub code: &'static str,
+    pub detail: String,
     pub error: String,
     pub kind: &'static str,
 }
@@ -30,6 +37,30 @@ pub enum ApiError {
     /// token this process was started with.
     #[error("operator token missing or invalid")]
     Unauthorized,
+    #[error("method not allowed for this route")]
+    MethodNotAllowed,
+    /// A consumer bearer token is absent or is not the one bounded opaque credential shape.
+    /// Deliberately says nothing about whether a token, client, tenant or operation exists.
+    #[error("access token missing or invalid")]
+    InvalidAccessToken,
+    /// The consumer endpoint accepts JSON and no content-sniffed alternative.
+    #[error("content type must be application/json")]
+    UnsupportedMediaType,
+    /// Body size is checked before deserialization or domain work.
+    #[error("request body exceeds the endpoint limit")]
+    PayloadTooLarge,
+    /// Stable service-owned refusal after transport decoding. The code is deliberately separate
+    /// from the human detail so wording can become more precise without breaking clients.
+    #[error("{detail}")]
+    TypedRefusal {
+        status: StatusCode,
+        code: &'static str,
+        detail: String,
+    },
+    /// Durable state could not be established. Backend detail is logged at the boundary and is
+    /// never returned to the consumer.
+    #[error("service dependency unavailable")]
+    DependencyUnavailable,
     /// The requested record does not exist. Named so the operator knows which lookup missed.
     #[error("{resource} not found")]
     NotFound { resource: String },
@@ -54,6 +85,16 @@ impl ApiError {
     pub fn status_and_kind(&self) -> (StatusCode, &'static str) {
         match self {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            Self::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method-not-allowed"),
+            Self::InvalidAccessToken => (StatusCode::UNAUTHORIZED, "invalid-token"),
+            Self::UnsupportedMediaType => {
+                (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported-media-type")
+            }
+            Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload-too-large"),
+            Self::TypedRefusal { status, code, .. } => (*status, code),
+            Self::DependencyUnavailable => {
+                (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
+            }
             Self::NotFound { .. } => (StatusCode::NOT_FOUND, "not-found"),
             Self::InvalidPath { .. } | Self::MalformedRequest { .. } => {
                 (StatusCode::BAD_REQUEST, "malformed-request")
@@ -66,6 +107,9 @@ impl ApiError {
             }
             Self::Store(StoreError::ImmutableConflict { .. }) => {
                 (StatusCode::CONFLICT, "immutable-conflict")
+            }
+            Self::Store(StoreError::IdempotencyConflict { .. }) => {
+                (StatusCode::CONFLICT, "idempotency-conflict")
             }
             // Another writer advanced the row. The submitted content was fine and nothing was
             // written, so this is a conflict to resolve by re-reading, not a refusal of content
@@ -95,6 +139,27 @@ impl IntoResponse for ApiError {
         } else {
             self.to_string()
         };
-        (status, Json(ProblemBody { error, kind })).into_response()
+        let title = status.canonical_reason().unwrap_or("Request refused");
+        // The supported consumer middleware replaces this with the configured public issuer.
+        // Keeping the adapter hostname-free prevents an invented deployment identifier escaping.
+        let problem_type = "about:blank".to_owned();
+        let mut response = (
+            status,
+            Json(ProblemBody {
+                problem_type,
+                title,
+                status: status.as_u16(),
+                code: kind,
+                detail: error.clone(),
+                error,
+                kind,
+            }),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        response
     }
 }

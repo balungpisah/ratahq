@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:problem",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["type", "title", "status", "code", "detail", "request_id"],
+  "properties": {
+    "type": {"type": "string", "maxLength": 2304, "pattern": "^https://[^/?#@\\s]+/problems/v1/[a-z0-9_-]+$"},
+    "title": {"type": "string", "minLength": 1, "maxLength": 128},
+    "status": {"type": "integer", "minimum": 400, "maximum": 599},
+    "code": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-z0-9_-]+$"},
+    "detail": {"type": "string", "maxLength": 2048},
+    "request_id": {"type":"string","pattern":"^rqh-[0-9a-f]{16}$"}
+  }
+}
