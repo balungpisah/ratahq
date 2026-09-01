@@ -57,3 +57,8 @@ technical advancement package because its frozen runner lacked the private held-
 capability. Durable consumption and replay refusal make that failure terminal. The later runner
 repair is not evidence about people or an authorization; the contextual production channel remains
 abstained until a newly frozen campaign and all external validity/governance gates pass.
+
+The approved replacement campaign subsequently completed and terminally rejected the candidate on
+its prospectively frozen coverage, aggregate-harm, and matched-cell-harm criteria. Passing direct-
+preservation, positive-credit, anchor-sweep, and cohort checks cannot offset those failures. No
+technical advancement package exists, and the production contextual channel remains abstained.

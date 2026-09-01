@@ -13,17 +13,20 @@ The frozen development candidate is
   sufficiency, confidence, coverage, lineage, and typed abstention. It is not a universal trust,
   worth, reliability, or ranking score.
 
-The first preregistered synthetic held-out capability was consumed once. Execution failed because
-the frozen runner reached the public adapter's intentional held-out refusal without a custody-only
-capability. No measurements or technical advancement package were created. The failure is terminal
-for that preregistration; production remains `propagation-not-authorized`. A repaired runner exists
-only as post-failure development and requires a new implementation freeze, concealed campaign,
-preregistration, and explicit one-use execution approval.
+The first preregistered synthetic held-out capability was consumed once and failed at a frozen
+runner/adapter capability mismatch. An explicitly approved replacement bound the repaired runner and
+unchanged development evidence before access, completed exactly once, and produced an immutable
+technical `fail`. Direct preservation, positive-credit gating, anchor-count execution, and cohort
+non-harm passed. Coverage was 24/365 against a 28/371 floor; aggregate Brier harm was
+`255399/94514560` against zero; and worst-cell harm was `65/2048` against `1/40`. Replay refused and
+the concealed seed was destroyed. No technical advancement package exists, and production remains
+`propagation-not-authorized`.
 
 ## Inputs required before any external pilot discussion
 
-1. A passing, independently auditable synthetic technical advancement package from a newly frozen
-   and preregistered campaign. The failed campaign cannot be reinterpreted or rerun.
+1. A materially different candidate supported by independent new development evidence, then a
+   passing, independently auditable synthetic package from a newly frozen and preregistered concealed
+   campaign. Neither failed campaign can be reinterpreted, tuned against, or rerun.
 2. A declared social-use proposition and limited-reversible use boundary: no essential-opportunity
    ranking, shortlisting, suppression, directory access, bulk access, or universal person score.
 3. A representative sampling frame for intended populations and contexts, including legitimate

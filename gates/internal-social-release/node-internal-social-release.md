@@ -5,9 +5,9 @@
 - [x] IR2: Control, source-owner, revocation, exit, re-entry, deletion, and unknown-control abstention compose with the selected candidate.
   EVIDENCE: signed canonical authority and gameplay history tests pass across all named lifecycle states; hidden common control remains an explicit unresolved limitation.
 - [x] IR3: The final candidate and complete evaluation contract are immutably preregistered before held-out access.
-  EVIDENCE: implementation freeze `ab85cd1b5f70baabc60f98d866107a08cbc40d7f`, preregistration commit `676bce2`, and preflight `outcome_accessed: false` establish chronology.
+  EVIDENCE: repaired implementation freeze `7b02404398a99f6cbd2afa5d66ec19800a10fa95`, replacement authority/preregistration commit `9c105c1`, preregistration digest `5eb1a369e8ebf2be42c57d34b3561fb3802f39ca8a0a4650d58989edc8570799`, and preflight `outcome_accessed: false` establish chronology.
 - [x] IR4: The one-use synthetic held-out campaign has an immutable pass/fail disposition and complete audit lineage.
-  EVIDENCE: marker, authority, preregistration and failure digests are bound in the failure artifact; the terminal disposition is `terminal-rejection-no-tuning-no-rerun`, no measurements/package exist, replay refused, and the seed was destroyed.
+  EVIDENCE: replacement marker `8e28767a442d37da2f4285d330aad4b248f6e5e5c561100c72f49693a09a0d4d`, result `bde46eff276758aa931bf13cefcc74a01b5cf82ecd337d574de25c519c762d46`, and interpretation `cea72a5ee313f0963ce1555b9eb1ae1ceb0da0d2d9e8e60e8a71bbee84fa860e` bind the complete measurements and immutable `fail`; replay refused and the seed was destroyed.
 - [x] IR5: Production integration is prepared, monitored, rollback-capable, and still inactive pending the deferred external phase.
   EVIDENCE: exact technical/external release validation and rollback tests pass; current consumer remains typed abstention with zero coverage and unchanged direct evidence.
 - [x] IR6: Full experiment, engine, public-contract, documentation, deterministic replay, and diff-hygiene checks pass.

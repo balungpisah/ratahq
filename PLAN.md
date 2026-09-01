@@ -1290,3 +1290,13 @@ Depth: tree 3   Mode: solo implementation plus separate adversarial review
   the consumed campaign. A new implementation freeze, concealed campaign, preregistration, and
   explicit one-use approval are required before another synthetic verdict. Production remains
   `propagation-not-authorized`; representative validity and every external gate remain false/pending.
+- 2026-09-01: The approved replacement synthetic campaign was preregistered against repaired commit
+  `7b02404398a99f6cbd2afa5d66ec19800a10fa95` before access and completed exactly once. Direct
+  evidence remained byte-identical, all 2/4/6-anchor cells executed, no publication lacked positive
+  trace-derived credit, and cohort Brier harm was zero. The candidate nevertheless fails three
+  frozen conjunctive requirements: publication coverage is 24/365 versus the 28/371 floor,
+  aggregate Brier harm is `255399/94514560` versus zero, and worst matched-cell harm is `65/2048`
+  versus `1/40`. Replay refused and the concealed seed was destroyed. The immutable disposition is
+  `terminal-rejection-no-tuning-no-rerun`; no technical advancement package, external pilot,
+  representative-validity claim, or production authorization exists. Production retains direct
+  evidence plus typed `propagation-not-authorized` contextual abstention.

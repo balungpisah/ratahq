@@ -54,3 +54,11 @@ No two leaves may edit the same source file. Shared exports in `src/lib.rs`, agg
   public non-evaluation smoke execution and preserves detailed future campaign failures. A new
   concealed campaign still requires a new implementation freeze, preregistration, and explicit
   one-use approval. Production remains inactive.
+- 2026-09-01: The explicitly approved replacement campaign bound repaired commit
+  `7b02404398a99f6cbd2afa5d66ec19800a10fa95` and unchanged development evidence before access.
+  Its preflight recorded `outcome_accessed: false`; its one-use marker was consumed and replay
+  refused. The immutable result is `fail`: direct evidence was byte-preserved, all anchor counts ran,
+  and no zero-credit publication occurred, but 24/365 coverage missed the 28/371 floor, aggregate
+  Brier harm `255399/94514560` exceeded zero, and worst-cell harm `65/2048` exceeded `1/40`.
+  The concealed seed is destroyed. No technical advancement, representative validity, external
+  pilot, or production authority exists; the candidate is terminally rejected without tuning.

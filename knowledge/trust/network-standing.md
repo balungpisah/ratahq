@@ -78,3 +78,9 @@ synthetic campaign failed at the runner/adapter capability seam after durable co
 created no technical advancement package. That execution cannot be rerun or reinterpreted. A
 post-failure runner repair does not change the production boundary: Common standing remains
 unavailable until a new preregistered synthetic pass and every independent external gate succeed.
+
+The separately approved repaired-runner campaign then completed and rejected the candidate: direct
+preservation, positive-credit gating, anchor sweep, and cohort non-harm passed, but frozen coverage,
+aggregate non-harm, and worst-cell harm failed. The concealed campaign is consumed and cannot become
+tuning data. Common standing therefore remains unavailable and production remains direct evidence
+with no propagation.
