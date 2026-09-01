@@ -221,6 +221,28 @@ readiness, preserve the failed database for evidence, restore the last verified 
 new database, and repeat the governed admission process. Consumer requests accepted after the
 backup require reconciliation; they cannot be declared rolled back.
 
+### Deferred contextual-orientation release authority
+
+Contextual orientation has no production activation path in v1. The service always emits
+`propagation-not-authorized`, zero coverage, the selected candidate identity, and null technical
+package, external authorization, method-release, and parameter-set lineage. Consumer input and a
+local synthetic pass cannot populate those slots or authorize representative validity.
+
+A future release must authenticate both the byte-exact technical advancement package frozen
+before held-out access for `social-r1of2-d1-l4-trim2--confidence-n4-delta1of20` and separately
+supplied external production authorization bound to that package digest. The latter requires a
+current epoch, validity window, and active lifecycle. Absence, technical failure, digest drift,
+expiry/not-yet-valid time, stale epoch, monitoring rollback, unknown control, or a rolled-back,
+revoked, or deleted authorization must alert and remain abstained. Never repair these states by
+editing a response, database row, fixture, mounted artifact, or consumer request.
+
+Monitor contextual status/reason, coverage, all lineage slots, authority freshness/lifecycle,
+package digest, and direct-evidence receipt/result-byte replay equality. Alert on any `available`
+response before a separately reviewed activation release, nonzero coverage while abstained,
+populated authorization lineage while unauthorized, or direct-evidence change under contextual
+rollback. Rollback withdraws contextual authority and caches, leaves direct admission semantics
+and exact durable replay untouched, and requires a newer externally governed authorization.
+
 ## Readiness truth and release dependencies
 
 Locally engineered candidate scope consists of durable genesis, sealed service-state

@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -43,6 +44,213 @@ pub struct FirstPartyControlRoster {
 pub struct ControlDispositionSet {
     pub operator_principal: OperatorPrincipal,
     pub subjects: Vec<SubjectControl>,
+}
+
+/// Domain separation for operator-authenticated control snapshots.
+pub const CONTROL_AUTHORITY_SIGNING_DOMAIN: &str = "ratahq:operator-control-authority:v1";
+/// Honest boundary: signatures authenticate declarations; they cannot reveal undeclared
+/// common control or collusion.
+pub const HIDDEN_COMMON_CONTROL_LIMITATION: &str =
+    "hidden-common-control-is-not-observable-from-authenticated-roster-evidence";
+
+/// A subject's operator-declared lifecycle at one monotonically increasing epoch.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectLifecycle {
+    pub epoch: u64,
+    pub state: LifecycleState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LifecycleState {
+    Active,
+    Revoked,
+    Exited,
+    Deleted,
+}
+
+/// Operator-authored source of truth. Lifecycle coverage must equal roster coverage for
+/// active subjects; inactive subjects remain as tombstones and have no controller entry.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlAuthoritySnapshot {
+    pub operator_principal: OperatorPrincipal,
+    pub authority_epoch: u64,
+    pub controllers: BTreeMap<SubjectId, ControllerId>,
+    pub lifecycle: BTreeMap<SubjectId, SubjectLifecycle>,
+}
+
+/// Wire representation accepted from storage/transport. It is not authoritative until
+/// verified against an operator-held key and installed into [`CanonicalControlAuthority`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedControlAuthoritySnapshot {
+    pub snapshot: ControlAuthoritySnapshot,
+    pub signature_hex: String,
+}
+
+/// Canonical authenticated authority. There is deliberately no consumer/controller setter:
+/// authority is installed only by verifying an operator signature.
+#[derive(Clone, Debug)]
+pub struct CanonicalControlAuthority {
+    operator_principal: OperatorPrincipal,
+    verification_key: VerifyingKey,
+    installed: Option<ControlAuthoritySnapshot>,
+}
+
+impl CanonicalControlAuthority {
+    pub fn new(
+        operator_principal: OperatorPrincipal,
+        verification_key: [u8; 32],
+    ) -> Result<Self, EngineError> {
+        let verification_key = VerifyingKey::from_bytes(&verification_key).map_err(|error| {
+            EngineError::ArtifactRefused {
+                reason: format!("invalid operator control-authority key: {error}"),
+            }
+        })?;
+        Ok(Self {
+            operator_principal,
+            verification_key,
+            installed: None,
+        })
+    }
+
+    /// Verify and atomically install a newer snapshot. Equal/older authority epochs,
+    /// lifecycle rollback, missing tombstones, and reactivation without a fresh subject
+    /// epoch all refuse; the previously installed authority remains unchanged.
+    pub fn install(&mut self, signed: &SignedControlAuthoritySnapshot) -> Result<(), EngineError> {
+        let candidate = &signed.snapshot;
+        if candidate.operator_principal != self.operator_principal {
+            return Err(control_refusal(
+                "snapshot names a different operator principal",
+            ));
+        }
+        verify_control_signature(&self.verification_key, signed)?;
+        validate_snapshot(candidate)?;
+        if let Some(current) = &self.installed {
+            if candidate.authority_epoch <= current.authority_epoch {
+                return Err(control_refusal("authority epoch is not strictly newer"));
+            }
+            for (subject, previous) in &current.lifecycle {
+                let next = candidate.lifecycle.get(subject).ok_or_else(|| {
+                    control_refusal("a prior lifecycle record was removed instead of tombstoned")
+                })?;
+                if next.epoch < previous.epoch {
+                    return Err(control_refusal("subject lifecycle epoch moved backwards"));
+                }
+                if previous.state != LifecycleState::Active
+                    && next.state == LifecycleState::Active
+                    && next.epoch <= previous.epoch
+                {
+                    return Err(control_refusal("re-entry lacks a fresh lifecycle epoch"));
+                }
+                if previous.state != next.state && next.epoch <= previous.epoch {
+                    return Err(control_refusal("lifecycle transition lacks a fresh epoch"));
+                }
+            }
+        }
+        self.installed = Some(candidate.clone());
+        Ok(())
+    }
+
+    /// Derive control only from the currently installed authenticated authority.
+    pub fn dispositions(
+        &self,
+        requested: &[SubjectId],
+    ) -> Result<ControlDispositionSet, EngineError> {
+        let snapshot = self
+            .installed
+            .as_ref()
+            .ok_or_else(|| control_refusal("no authenticated control authority is installed"))?;
+        for subject in requested {
+            let lifecycle = snapshot.lifecycle.get(subject).ok_or_else(|| {
+                control_refusal("requested subject has unknown lifecycle authority")
+            })?;
+            if lifecycle.state != LifecycleState::Active {
+                return Err(control_refusal(
+                    "requested subject is inactive and cannot retain contextual influence",
+                ));
+            }
+        }
+        FirstPartyControlRoster {
+            operator_principal: snapshot.operator_principal.clone(),
+            entries: snapshot.controllers.clone(),
+        }
+        .dispositions(requested)
+    }
+
+    pub fn installed_snapshot(&self) -> Option<&ControlAuthoritySnapshot> {
+        self.installed.as_ref()
+    }
+}
+
+fn control_refusal(reason: &str) -> EngineError {
+    EngineError::ArtifactRefused {
+        reason: format!("control authority refused: {reason}"),
+    }
+}
+
+fn signing_bytes(snapshot: &ControlAuthoritySnapshot) -> Result<Vec<u8>, EngineError> {
+    let encoded =
+        serde_json::to_vec(snapshot).map_err(|error| control_refusal(&error.to_string()))?;
+    let mut message =
+        Vec::with_capacity(CONTROL_AUTHORITY_SIGNING_DOMAIN.len() + 8 + encoded.len());
+    message.extend_from_slice(CONTROL_AUTHORITY_SIGNING_DOMAIN.as_bytes());
+    message.extend_from_slice(&(encoded.len() as u64).to_be_bytes());
+    message.extend_from_slice(&encoded);
+    Ok(message)
+}
+
+fn verify_control_signature(
+    key: &VerifyingKey,
+    signed: &SignedControlAuthoritySnapshot,
+) -> Result<(), EngineError> {
+    let bytes =
+        decode_hex(&signed.signature_hex).ok_or_else(|| control_refusal("malformed signature"))?;
+    let signature =
+        Signature::from_slice(&bytes).map_err(|_| control_refusal("malformed signature"))?;
+    key.verify_strict(&signing_bytes(&signed.snapshot)?, &signature)
+        .map_err(|_| control_refusal("operator signature verification failed"))
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return None;
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).ok())
+        .collect()
+}
+
+fn validate_snapshot(snapshot: &ControlAuthoritySnapshot) -> Result<(), EngineError> {
+    if snapshot.authority_epoch == 0 {
+        return Err(control_refusal("authority epoch must be positive"));
+    }
+    for (subject, lifecycle) in &snapshot.lifecycle {
+        if lifecycle.epoch == 0 {
+            return Err(control_refusal("subject lifecycle epoch must be positive"));
+        }
+        let has_controller = snapshot.controllers.contains_key(subject);
+        if (lifecycle.state == LifecycleState::Active) != has_controller {
+            return Err(control_refusal(
+                "active subjects require controllers and inactive subjects require tombstones",
+            ));
+        }
+    }
+    if snapshot
+        .controllers
+        .keys()
+        .any(|subject| !snapshot.lifecycle.contains_key(subject))
+    {
+        return Err(control_refusal("controller lacks lifecycle authority"));
+    }
+    Ok(())
 }
 
 impl FirstPartyControlRoster {
@@ -130,6 +338,7 @@ impl FirstPartyControlRoster {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use ed25519_dalek::{Signer, SigningKey};
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -151,6 +360,161 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    fn authority_snapshot(
+        authority_epoch: u64,
+        records: &[(&str, &str, u64, LifecycleState)],
+    ) -> ControlAuthoritySnapshot {
+        ControlAuthoritySnapshot {
+            operator_principal: OperatorPrincipal::new("operator-principal").unwrap(),
+            authority_epoch,
+            controllers: records
+                .iter()
+                .filter(|(_, _, _, state)| *state == LifecycleState::Active)
+                .map(|(name, controller, _, _)| {
+                    (subject(name), ControllerId::new(*controller).unwrap())
+                })
+                .collect(),
+            lifecycle: records
+                .iter()
+                .map(|(name, _, epoch, state)| {
+                    (
+                        subject(name),
+                        SubjectLifecycle {
+                            epoch: *epoch,
+                            state: *state,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn signed(
+        key: &SigningKey,
+        snapshot: ControlAuthoritySnapshot,
+    ) -> SignedControlAuthoritySnapshot {
+        let signature = key.sign(&signing_bytes(&snapshot).unwrap());
+        SignedControlAuthoritySnapshot {
+            snapshot,
+            signature_hex: signature
+                .to_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        }
+    }
+
+    fn canonical_authority(key: &SigningKey) -> CanonicalControlAuthority {
+        CanonicalControlAuthority::new(
+            OperatorPrincipal::new("operator-principal").unwrap(),
+            key.verifying_key().to_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn canonical_authenticated_replay_is_deterministic_and_collapses_common_control() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let snapshot = authority_snapshot(
+            1,
+            &[
+                ("alice", "shared", 1, LifecycleState::Active),
+                ("bob", "shared", 1, LifecycleState::Active),
+                ("carol", "solo", 1, LifecycleState::Active),
+            ],
+        );
+        let document = signed(&key, snapshot);
+        let encoded = serde_json::to_vec(&document).unwrap();
+        let replay: SignedControlAuthoritySnapshot = serde_json::from_slice(&encoded).unwrap();
+        let mut first = canonical_authority(&key);
+        let mut second = canonical_authority(&key);
+        first.install(&document).unwrap();
+        second.install(&replay).unwrap();
+        let requested = [subject("bob"), subject("alice"), subject("carol")];
+        let one = first.dispositions(&requested).unwrap();
+        let two = second.dispositions(&requested).unwrap();
+        assert_eq!(one, two);
+        assert_eq!(one.subjects[0].budget_key, one.subjects[1].budget_key);
+        assert_eq!(one.subjects[0].budget_class, BudgetClass::CommonControl);
+        assert_eq!(
+            HIDDEN_COMMON_CONTROL_LIMITATION,
+            "hidden-common-control-is-not-observable-from-authenticated-roster-evidence"
+        );
+    }
+
+    #[test]
+    fn consumer_mutation_unknown_control_and_unsigned_authority_refuse() {
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let mut document = signed(
+            &key,
+            authority_snapshot(1, &[("alice", "owner", 1, LifecycleState::Active)]),
+        );
+        document.snapshot.controllers.insert(
+            subject("alice"),
+            ControllerId::new("consumer-asserted-owner").unwrap(),
+        );
+        let mut authority = canonical_authority(&key);
+        assert!(authority.install(&document).is_err());
+        assert!(authority.dispositions(&[subject("alice")]).is_err());
+
+        let valid = signed(
+            &key,
+            authority_snapshot(1, &[("alice", "owner", 1, LifecycleState::Active)]),
+        );
+        authority.install(&valid).unwrap();
+        assert!(authority.dispositions(&[subject("unknown")]).is_err());
+    }
+
+    #[test]
+    fn revocation_exit_deletion_and_reentry_require_fresh_signed_epochs() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let mut authority = canonical_authority(&key);
+        authority
+            .install(&signed(
+                &key,
+                authority_snapshot(1, &[("alice", "owner", 1, LifecycleState::Active)]),
+            ))
+            .unwrap();
+
+        for (authority_epoch, lifecycle_epoch, state) in [
+            (2, 2, LifecycleState::Revoked),
+            (3, 3, LifecycleState::Exited),
+            (4, 4, LifecycleState::Deleted),
+        ] {
+            authority
+                .install(&signed(
+                    &key,
+                    authority_snapshot(
+                        authority_epoch,
+                        &[("alice", "owner", lifecycle_epoch, state)],
+                    ),
+                ))
+                .unwrap();
+            assert!(authority.dispositions(&[subject("alice")]).is_err());
+        }
+
+        let stale_reentry = signed(
+            &key,
+            authority_snapshot(5, &[("alice", "owner", 4, LifecycleState::Active)]),
+        );
+        assert!(authority.install(&stale_reentry).is_err());
+        assert!(authority.dispositions(&[subject("alice")]).is_err());
+
+        authority
+            .install(&signed(
+                &key,
+                authority_snapshot(5, &[("alice", "owner", 5, LifecycleState::Active)]),
+            ))
+            .unwrap();
+        assert!(authority.dispositions(&[subject("alice")]).is_ok());
+
+        let rollback = signed(
+            &key,
+            authority_snapshot(4, &[("alice", "owner", 6, LifecycleState::Active)]),
+        );
+        assert!(authority.install(&rollback).is_err());
     }
 
     #[test]

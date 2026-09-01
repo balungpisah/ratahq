@@ -615,9 +615,23 @@ async fn v1_routes_use_only_the_owning_service() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{first}");
+    let contextual = &first["result"]["contextual_orientation"];
+    assert_eq!(contextual["outcome"]["status"], "abstained");
     assert_eq!(
-        first["result"]["abstention_reason"],
+        contextual["outcome"]["reason"],
         "propagation-not-authorized"
+    );
+    assert_eq!(contextual["coverage"]["eligible_subject_count"], 0);
+    assert_eq!(contextual["coverage"]["oriented_subject_count"], 0);
+    assert_eq!(
+        contextual["lineage"]["candidate_id"],
+        "social-r1of2-d1-l4-trim2--confidence-n4-delta1of20"
+    );
+    assert!(contextual["lineage"]["technical_advancement_package_sha256"].is_null());
+    assert!(contextual["lineage"]["external_authorization_id"].is_null());
+    assert_eq!(
+        contextual["lineage"]["input_manifest_sha256"],
+        first["result"]["manifest"]["mechanism_sha256"]
     );
     assert_eq!(
         first["result"]["manifest"]["mechanism"]["execution_authorization"],
@@ -647,10 +661,16 @@ async fn v1_routes_use_only_the_owning_service() {
     let mut normalized = first.clone();
     normalized["result"]["operation_id"] =
         json!("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
-    let golden: Value = serde_json::from_str(include_str!(
+    let mut golden: Value = serde_json::from_str(include_str!(
         "../../../api/production-consumer-v1/fixtures/positive/trust-operation-response.json"
     ))
     .unwrap();
+    golden["result"]["contextual_orientation"]["lineage"]["candidate_id"] =
+        json!("social-r1of2-d1-l4-trim2--confidence-n4-delta1of20");
+    golden["result"]["contextual_orientation"]["lineage"]["technical_advancement_package_sha256"] =
+        Value::Null;
+    golden["result"]["contextual_orientation"]["lineage"]["external_authorization_id"] =
+        Value::Null;
     assert_eq!(normalized, golden);
 
     let (status, _, replay) = send(

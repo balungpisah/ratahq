@@ -690,7 +690,7 @@ async fn bounded_admission_and_service_derived_coordinates_fail_closed() {
 }
 
 #[tokio::test]
-async fn computation_returns_deterministic_manifest_and_typed_abstention() {
+async fn computation_separates_direct_evidence_from_contextual_abstention() {
     let (mut service, consumer) = onboarded().await;
     let first = service
         .commit(|service| service.submit_trust_input(&consumer, submission("deterministic"), NOW))
@@ -701,12 +701,48 @@ async fn computation_returns_deterministic_manifest_and_typed_abstention() {
         .await
         .unwrap();
     assert_eq!(first.result_bytes, retry.result_bytes);
-    assert_eq!(first.result.abstention_reason, "propagation-not-authorized");
+    assert_eq!(
+        first.result.evidence_admission,
+        retry.result.evidence_admission
+    );
+    assert_eq!(
+        first.result.contextual_orientation.outcome,
+        ratahq_service::ContextualOrientationOutcome::Abstained {
+            reason: ratahq_service::ContextualAbstentionReason::PropagationNotAuthorized,
+            limitations: vec![
+                ratahq_service::ContextualOrientationLimitation::HiddenCommonControl,
+                ratahq_service::ContextualOrientationLimitation::RepresentativeValidityUnestablished,
+            ],
+        }
+    );
+    assert_eq!(
+        first
+            .result
+            .contextual_orientation
+            .lineage
+            .input_manifest_sha256,
+        first.result.manifest.mechanism_sha256
+    );
+    assert_eq!(
+        first
+            .result
+            .contextual_orientation
+            .coverage
+            .eligible_subject_count,
+        0
+    );
+    assert_eq!(
+        first
+            .result
+            .contextual_orientation
+            .coverage
+            .oriented_subject_count,
+        0
+    );
     assert_eq!(
         first.result.manifest.mechanism.execution_authorization,
         ratahq_engine::ExecutionAuthorization::Withheld
     );
-    assert!(first.result.limitation.contains("hidden common control"));
 }
 
 #[tokio::test]

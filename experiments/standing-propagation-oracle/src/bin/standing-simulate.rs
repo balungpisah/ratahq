@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use ratahq_standing_propagation_oracle::simulator::run_structural_suite;
+use ratahq_standing_propagation_oracle::gameplay::run_gameplay_suite;
 
 fn main() -> ExitCode {
     match run() {
@@ -13,7 +13,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let report = run_structural_suite()?;
+    let report = run_gameplay_suite()?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

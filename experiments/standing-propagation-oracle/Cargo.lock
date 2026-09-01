@@ -277,6 +277,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratahq-engine"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "ratahq-standing-propagation-oracle"
 version = "0.1.0"
 dependencies = [
@@ -285,6 +299,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "pretty_assertions",
+ "ratahq-engine",
  "rustix",
  "serde",
  "serde_json",

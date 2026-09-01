@@ -1170,3 +1170,103 @@ File ownership is disjoint during implementation:
   while the service derives every tenant and authority coordinate. V1 uses that mechanism for the
   two-live-tenant proof; open-ended tenant administration remains unavailable rather than becoming
   an optimistic super-tenant default.
+
+## Standing gameplay behavioral completion
+
+Depth: tree 3   Mode: solo implementation plus separate adversarial review
+
+### Contract
+
+- Replace the structural-only SP-01–SP-22 accounting report with a deterministic synthetic
+  behavioral falsification report; preserve the isolated experimental boundary.
+- Every scenario owns frozen matched-world inputs, exact measures and units, prospective comparison
+  rules, thresholds, harm ceilings, and a categorical safe disposition.
+- Behavioral completion means the synthetic contract was executed completely. It does not mean the
+  candidate passed, real populations are safe, or propagation is authorized.
+- The strictest material effect governs. Any failed, unknown, missing, stale, incomparable, privacy-
+  unsafe, or over-ceiling result retains `direct-evidence/no-propagation`; benefits never offset harm.
+- SP-04's existing exact captured-anchor failure remains evidence and must not be tuned away.
+- Real-population validation, affected-party/model-risk review, and production authorization remain
+  external release gates even after all locally executable scenario evidence is complete.
+
+### Tree
+
+- 12 Complete executable standing gameplay evidence ............. `gates/standing-gameplay/leaf-behavioral-suite.md`
+  - 12.1 Define canonical behavioral report and decision algebra .. GP1–GP3
+  - 12.2 Execute frozen matched fixtures for SP-01–SP-22 .......... GP1–GP2
+  - 12.3 Add deterministic CLI, mutation and aggregate checks ..... GP3–GP4
+  - 12.4 Obtain separate adversarial implementation review ........ GP5
+  - 12.5 Preserve external release and real-population boundary ... GP6
+
+### Status log
+
+- 2026-08-31: Work opened after the structural harness was confirmed to execute only seven scenario
+  fragments and intentionally report 0/22 behaviorally complete. Existing successor worlds,
+  comparators, exact rational arithmetic and fail-closed disposition semantics will be reused where
+  they fit; no held-out/protected state or production surface is authorized.
+- 2026-08-31: The deterministic gameplay suite now executes all 22 synthetic matched-world
+  contracts with exact report arithmetic, independent measure/mutation obligations, and forged-report
+  refusal. The canonical census is 11 pass, 8 fail and 3 unavailable; captured-anchor failure and all
+  unavailable material effects retain no propagation. Focused formatting, Clippy, six contract tests,
+  deterministic digest and adversarial checker mutations pass. Independent re-review reports zero
+  Blockers and zero Majors. This closes synthetic-local evidence only: affected-party review,
+  representative-population validation and production authorization remain external and pending.
+- 2026-09-01: A deeper requirement audit invalidated the earlier candidate-level interpretation:
+  the gameplay modules execute local fixture machines rather than `ContextualTypedLipschiTrust-Exp-1`,
+  several thresholds are unsupported development constants, SP-05 reverses attacker-cost direction,
+  SP-08 confounds behavior with window choice, SP-14 pins an unexplained delta, and SP-22 treats an
+  expected empty denominator as candidate unavailability. The prior 11/8/3 census is fixture evidence,
+  not an algorithm result. Repair is reopened under `gates/standing-gameplay-repair/`; no threshold may
+  be called prospective without a later immutable pre-result freeze.
+- 2026-09-01: The repair retains the typed finite-depth, capacity-bounded candidate and adds an
+  execution adapter for explicit common control, unknown-control refusal, assurance abstention,
+  expiry, and same-epoch exclusion. The v4 report separates fixture diagnostics from 17 real
+  candidate/comparator executions, records the SP-01 1,000-identity capability gap, and classifies
+  SP-22's empty denominator as not applicable. The honest fixture census is 13 pass, 7 fail and 2
+  unavailable; these are falsification outcomes, not candidate acceptance. Focused gates pass, the
+  full Rust oracle suite passes 225/225, deterministic pinned outputs match digest
+  `133821b8a16917393473806f6f9eb7ee557222dfdc694e05713299b1b6d99a58`, and independent re-review
+  reports zero Blockers, Majors or Minors. Production remains direct evidence/no propagation.
+- 2026-09-01: A matched synthetic-population campaign now executes five families by four replicates
+  in separate training and development splits, all 22 non-anchor targets, and nine methods for 3,960
+  rows per split. Training-only calibration feeds development-only candidate-derived Brier, utility,
+  coverage, calibration, confident-error and cohort outcomes. After enforcing the frozen graph
+  availability estimand independently of candidate output, the candidate beats or ties all three safe
+  baselines on the conjunctive development metrics; its utility Brier delta against direct-only and
+  Bayesian-direct is `-3726859/3387510720` (lower is better). This is a descriptive development pass,
+  not authorization. Three static-population scenarios are directly modeled; nineteen dynamic,
+  control-specific, or richer-outcome scenarios remain explicit campaign gaps. No held-out cell or
+  production authority was accessed.
+- 2026-09-01: The first scenario-specific population extension executes eight exact matched
+  control/treatment cells for SP-01 identity budgets and SP-03 dense common-control coalitions. All
+  nine methods execute before evaluator truth is joined, and the report separately counts declared,
+  active, and anchor-reachable controlled identities so inert synthetic identities cannot masquerade
+  as attack evidence. Active common-control treatments reduce candidate orientation but increase raw
+  orientation Brier in some mixed-truth cells; no prospective harm ceiling exists, so this is a
+  diagnostic rather than a pass. The 1,000-identity, source-owner-concentration, and bridge-ablation
+  dimensions remain explicitly not evaluable. Behaviorally complete scenarios, held-out cells,
+  prospective thresholds, advancement, and production authorization remain zero/false.
+- 2026-09-01: A constrained socially useful Passport parameter selector now evaluates 32 exact
+  combinations of restart, decay, depth, and raw/quorum/trimmed-tail/direct-preserving credit. It
+  fits calibration on training populations and requires aggregate, marginalized/noncohort, and all
+  20 matched development cells to avoid Brier and coverage harm against no-propagation, direct-only,
+  and Bayesian-direct. Raw propagation fails captured-anchor credit, quorum credit fails bounded
+  completion gain, and trimmed-tail variants are sparse and still harm at least one matched cell;
+  the direct-preserving hybrid raises positive credit to at most `21/440` but also fails matched-cell
+  no-harm. No development-grid candidate is eligible. Social usefulness, representative validity,
+  prospective thresholds, held-out evidence, advancement, and production authority remain false;
+  no-propagation is retained rather than tuning around the failed cells.
+- 2026-09-01: The Passport correction now keeps admitted direct evidence and contextual Common
+  orientation as noninterchangeable channels. The production API carries typed context, coverage,
+  input-manifest/method/parameter lineage, confidence/graph-evidence-sufficiency vocabulary, and available
+  versus abstained outcomes; because propagation remains unauthorized it emits zero orientations and
+  a typed `propagation-not-authorized` abstention without changing direct admission or manifest
+  derivation. A new training-only, context-specific development selector evaluates 24 propagation
+  structures by four confidence policies over 396 cold-start targets. The selected development
+  candidate is trimmed-tail-2 (`restart=1/2`, `decay=1`, `depth=1`, training-bin count 4, calibrated
+  distance from neutral at least `1/10`): it publishes
+  60 orientations, abstains on 336, improves aggregate/each-cohort Brier over neutral, and stays within
+  the explicit development ceilings of `1/40` worst-cell Brier harm and `1/8` cohort coverage gap.
+  Those ceilings were not prospectively frozen and hidden common control remains unestablished, so
+  this is a preregistration candidate only; held-out, representative-validity, advancement, and
+  production authorization remain zero/false.

@@ -828,14 +828,19 @@ fn process_proves_result_retry_conflict_restart_and_recovery() {
     assert_eq!(operation_a.body, retry.body);
     let value: Value = serde_json::from_slice(&operation_a.body).unwrap();
     assert_eq!(
-        value["result"]["abstention_reason"],
+        value["result"]["contextual_orientation"]["outcome"]["status"],
+        "abstained"
+    );
+    assert_eq!(
+        value["result"]["contextual_orientation"]["outcome"]["reason"],
         "propagation-not-authorized"
     );
-    assert!(
-        value["result"]["limitation"]
-            .as_str()
-            .unwrap()
-            .contains("hidden common control")
+    assert_eq!(
+        value["result"]["contextual_orientation"]["outcome"]["limitations"],
+        serde_json::json!([
+            "hidden-common-control",
+            "representative-validity-unestablished"
+        ])
     );
     let admissions = value["result"]["evidence_admission"]["admissions"]
         .as_object()

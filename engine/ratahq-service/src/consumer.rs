@@ -3,8 +3,8 @@
 //! This module deliberately stops at the repository-approved boundary: signed evidence is
 //! admitted under service-held policy, the first-party roster independently derives the
 //! manifest, and execution remains withheld. There is no admitted-evidence-to-roster bridge in
-//! production, so this code keeps both provenance streams separate and returns a typed
-//! `propagation-not-authorized` abstention instead of inventing a score.
+//! production, so this code keeps direct evidence and contextual orientation separate and makes
+//! the latter explicitly abstain instead of inventing a score.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,10 +37,6 @@ use crate::{
 
 pub const MANAGEMENT_SCOPE: &str = "management-onboard";
 pub const SUBMISSION_SCOPE: &str = "trust-submit";
-pub const ABSTENTION_PROPAGATION_NOT_AUTHORIZED: &str = "propagation-not-authorized";
-pub const HIDDEN_CONTROL_LIMITATION: &str =
-    "declared control cannot distinguish hidden common control or collusion";
-
 const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const MAX_SUBJECTS: usize = 1_024;
 const MAX_ANCHORS: usize = 1_024;
@@ -236,6 +232,111 @@ pub struct ConsumerSubmissionCommand {
     pub evidence: Vec<SignedControlReceipt>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextualOrientationPurpose {
+    SocialColdStart,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextualOrientationMode {
+    CommonStanding,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextualOrientationContext {
+    pub purpose: ContextualOrientationPurpose,
+    pub mode: ContextualOrientationMode,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextualOrientationCoverage {
+    pub eligible_subject_count: usize,
+    pub oriented_subject_count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextualOrientationLineage {
+    pub input_manifest_sha256: String,
+    pub candidate_id: String,
+    pub technical_advancement_package_sha256: Option<String>,
+    pub external_authorization_id: Option<String>,
+    pub method_release: Option<String>,
+    pub parameter_set_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrientationBand {
+    Cautionary,
+    Indeterminate,
+    Supportive,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConfidenceBand {
+    Low,
+    Moderate,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphEvidenceSufficiency {
+    Sparse,
+    Adequate,
+    Strong,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectContextualOrientation {
+    pub orientation: OrientationBand,
+    pub confidence: ConfidenceBand,
+    pub graph_evidence_sufficiency: GraphEvidenceSufficiency,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextualAbstentionReason {
+    PropagationNotAuthorized,
+    InsufficientEvidence,
+    ConfidenceBelowThreshold,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextualOrientationLimitation {
+    HiddenCommonControl,
+    RepresentativeValidityUnestablished,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ContextualOrientationOutcome {
+    Available {
+        orientations: BTreeMap<String, SubjectContextualOrientation>,
+    },
+    Abstained {
+        reason: ContextualAbstentionReason,
+        limitations: Vec<ContextualOrientationLimitation>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextualOrientationChannel {
+    pub context: ContextualOrientationContext,
+    pub coverage: ContextualOrientationCoverage,
+    pub lineage: ContextualOrientationLineage,
+    pub outcome: ContextualOrientationOutcome,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustResult {
@@ -246,8 +347,7 @@ pub struct TrustResult {
     pub tenant_id: String,
     pub evidence_admission: AdmissionAudit,
     pub manifest: MechanismManifest,
-    pub abstention_reason: String,
-    pub limitation: String,
+    pub contextual_orientation: ContextualOrientationChannel,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -729,6 +829,31 @@ impl RataHqService {
         let manifest = snapshot
             .to_mechanism_manifest(&authority.roster)
             .map_err(engine_refusal)?;
+        let contextual_orientation = ContextualOrientationChannel {
+            context: ContextualOrientationContext {
+                purpose: ContextualOrientationPurpose::SocialColdStart,
+                mode: ContextualOrientationMode::CommonStanding,
+            },
+            coverage: ContextualOrientationCoverage {
+                eligible_subject_count: 0,
+                oriented_subject_count: 0,
+            },
+            lineage: ContextualOrientationLineage {
+                input_manifest_sha256: manifest.mechanism_sha256.clone(),
+                candidate_id: crate::TWO_CHANNEL_CANDIDATE_ID.to_owned(),
+                technical_advancement_package_sha256: None,
+                external_authorization_id: None,
+                method_release: None,
+                parameter_set_id: None,
+            },
+            outcome: ContextualOrientationOutcome::Abstained {
+                reason: ContextualAbstentionReason::PropagationNotAuthorized,
+                limitations: vec![
+                    ContextualOrientationLimitation::HiddenCommonControl,
+                    ContextualOrientationLimitation::RepresentativeValidityUnestablished,
+                ],
+            },
+        };
         let result = TrustResult {
             operation_id: operation_key.clone(),
             client_id: workload.client_id.clone(),
@@ -737,8 +862,7 @@ impl RataHqService {
             tenant_id: workload.tenant_id.clone(),
             evidence_admission,
             manifest,
-            abstention_reason: ABSTENTION_PROPAGATION_NOT_AUTHORIZED.to_owned(),
-            limitation: HIDDEN_CONTROL_LIMITATION.to_owned(),
+            contextual_orientation,
         };
         store_view(
             self,

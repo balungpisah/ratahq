@@ -32,7 +32,7 @@ one_hop = json.loads(pathlib.Path(sys.argv[2]).read_text())
 suite = json.loads(pathlib.Path(sys.argv[3]).read_text())
 
 expected_oracle = (crate / "fixtures/one-hop.expected.sha256").read_text().strip()
-expected_suite = (crate / "fixtures/structural-suite.expected.sha256").read_text().strip()
+expected_suite = (crate / "fixtures/gameplay-suite.expected.sha256").read_text().strip()
 assert one_hop["artifact_sha256"] == expected_oracle
 assert suite["report_sha256"] == expected_suite
 
@@ -45,11 +45,17 @@ for iteration in artifact["iterations"]:
 
 report = suite["report"]
 assert report["scenario_count"] == 22
-assert report["structurally_exercised_count"] == 7
-assert report["behaviorally_complete_count"] == 0
-assert report["requires_preregistration_count"] == 22
+assert report["synthetic_fixture_complete_count"] == 22
+assert report["fixture_passed_count"] == 13
+assert report["fixture_failed_count"] == 7
+assert report["fixture_unavailable_count"] == 2
+assert report["candidate_development_scenario_count"] == 15
+assert report["candidate_execution_count"] == 17
+assert report["held_out_candidate_evidence_count"] == 0
+assert report["prospective_threshold_count"] == 0
 assert report["production_authorized"] is False
-assert all(scenario["missing_evidence"] for scenario in report["scenarios"])
+assert report["real_population_safety_established"] is False
+assert all(scenario["remaining_external_evidence"] for scenario in report["scenarios"])
 assert [scenario["scenario_id"] for scenario in report["scenarios"]] == [
     f"SP-{index:02d}" for index in range(1, 23)
 ]

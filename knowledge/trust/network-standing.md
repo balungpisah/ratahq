@@ -56,6 +56,8 @@ Every result includes:
 - lifecycle state and refresh conditions; and
 - a human-legible reason trace to path classes, semantic mappings, and permitted evidence.
 
+These fields travel in a channel separate from admitted direct evidence. A Passport may display both channels nearby, but Common standing cannot overwrite, calibrate, summarize, or downgrade the direct-evidence channel. The contextual channel reports eligible population and published-orientation coverage separately, binds confidence to its declared context and training lineage, and uses typed abstention for insufficient graph evidence, insufficient training support, confidence below the frozen threshold, or unavailable authorization. An abstention is not a low orientation, and contextual confidence is not evidence sufficiency.
+
 ## Comparison and compression
 
 A percentile could communicate relative position within a declared compatible population, but only if the population, sampling boundary, ties, missing communities, time, and method version are defensible. It is not intrinsically milder: readers can still mistake percentile for universal merit, and the value can change when the cohort changes while the subject's evidence does not. Bands, categories, profiles, and narratives have different failure modes. No form is selected.

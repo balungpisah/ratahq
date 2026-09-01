@@ -120,6 +120,7 @@
 
 pub mod client_auth;
 pub mod consumer;
+pub mod contextual_release;
 pub mod custody;
 pub mod directory;
 pub mod directory_snapshot;
@@ -132,11 +133,21 @@ pub use client_auth::{
     RetentionPolicy, validate_consumer_identifier, validate_idempotency_key,
 };
 
+pub use contextual_release::{
+    ContextualReleaseAuthority, ContextualReleaseRefusal, ExternalAuthorizationLifecycle,
+    ExternalProductionAuthorization, FrozenTechnicalAdvancement, TWO_CHANNEL_CANDIDATE_ID,
+    TWO_CHANNEL_PREREGISTRATION_SCHEMA,
+};
+
 pub use consumer::{
-    ABSTENTION_PROPAGATION_NOT_AUTHORIZED, ApplicationActivationDecision, ApprovedConsumerPackage,
-    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult,
-    ConsumerSubmissionCommand, HIDDEN_CONTROL_LIMITATION, InitialManagementAuthority,
-    ManagementOnboardingCommand, OnboardingResult, OperationView, SnapshotInput, TrustResult,
+    ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
+    ClientLifecycleCommand, ClientLifecycleResult, ConfidenceBand, ConsumerSubmissionCommand,
+    ContextualAbstentionReason, ContextualOrientationChannel, ContextualOrientationContext,
+    ContextualOrientationCoverage, ContextualOrientationLimitation, ContextualOrientationLineage,
+    ContextualOrientationMode, ContextualOrientationOutcome, ContextualOrientationPurpose,
+    GraphEvidenceSufficiency, InitialManagementAuthority, ManagementOnboardingCommand,
+    OnboardingResult, OperationView, OrientationBand, SnapshotInput, SubjectContextualOrientation,
+    TrustResult,
 };
 pub use error::ServiceError;
 pub use persistence::{DurableGenesisReceipt, PersistedService};
