@@ -21,6 +21,7 @@ use crate::{
         Parameters, ResourceBudget, SCHEMA_VERSION,
     },
     rational::Rational,
+    two_channel_synthetic_execution::HeldoutRunCapability,
 };
 
 pub const CANDIDATE_OUTPUT_SCHEMA_VERSION: &str = "ratahq.standing-candidate-world-output.v1";
@@ -77,7 +78,23 @@ struct CanonicalEvidence<'a> {
 /// Convert the canonical mechanism surface of a synthetic world to the exact,
 /// unchanged pilot-1 manifest.
 pub fn world_to_candidate_manifest(world: &WorldArtifact) -> Result<Manifest, OracleError> {
-    let mechanism = validate_and_canonicalize(world)?;
+    world_to_candidate_manifest_inner(world, false)
+}
+
+/// The same adapter behind the consumed synthetic-held-out capability. Keeping this crate-private
+/// preserves the public refusal while allowing the one-use custodian to execute its sealed cells.
+pub(crate) fn world_to_candidate_manifest_for_heldout(
+    world: &WorldArtifact,
+    _capability: &HeldoutRunCapability,
+) -> Result<Manifest, OracleError> {
+    world_to_candidate_manifest_inner(world, true)
+}
+
+fn world_to_candidate_manifest_inner(
+    world: &WorldArtifact,
+    heldout_authorized: bool,
+) -> Result<Manifest, OracleError> {
+    let mechanism = validate_and_canonicalize(world, heldout_authorized)?;
     let snapshot_digest = mechanism_digest(world, &mechanism)?;
 
     let nodes = mechanism
@@ -178,7 +195,7 @@ pub fn execute_candidate_world(
     world: &WorldArtifact,
     target: &str,
 ) -> Result<CandidateWorldOutput, OracleError> {
-    let mechanism = validate_and_canonicalize(world)?;
+    let mechanism = validate_and_canonicalize(world, false)?;
     if !mechanism
         .subjects
         .binary_search_by(|node| node.as_str().cmp(target))
@@ -233,13 +250,16 @@ struct CanonicalMechanism<'a> {
     excluded_negative_count: usize,
 }
 
-fn validate_and_canonicalize(world: &WorldArtifact) -> Result<CanonicalMechanism<'_>, OracleError> {
+fn validate_and_canonicalize(
+    world: &WorldArtifact,
+    heldout_authorized: bool,
+) -> Result<CanonicalMechanism<'_>, OracleError> {
     // A held-out successor world may reach the rejected Pilot-1 candidate only through the
     // crate-owned sealed run path. This public adapter intentionally has no authority parameter,
     // so an artifact carrying the canonical held-out label must fail before any manifest or
     // candidate output is computed. Training, development, and the runner's private quarantined
     // projection remain available for deterministic synthetic testing.
-    if world.spec.split_label == "held-out" {
+    if world.spec.split_label == "held-out" && !heldout_authorized {
         return Err(OracleError::Refused(
             "public candidate-world adapter has no held-out run capability".into(),
         ));

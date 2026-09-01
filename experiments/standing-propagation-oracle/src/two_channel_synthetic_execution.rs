@@ -22,14 +22,17 @@ use crate::{
 const AVAILABLE: u8 = 0;
 const CONSUMED: u8 = 1;
 
+/// Unforgeable outside this module; created only after the one-use custody boundary is consumed.
+pub(crate) struct HeldoutRunCapability(());
+
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum SyntheticExecutionError {
     #[error("synthetic internal authority, custody, or lineage refused")]
     AuthorityRefused,
     #[error("held-out capability was already consumed")]
     AlreadyConsumed,
-    #[error("held-out campaign failed after capability consumption")]
-    CampaignFailed,
+    #[error("held-out campaign failed after capability consumption: {0}")]
+    CampaignFailed(String),
     #[error("held-out result violates immutable preregistered interpretation")]
     InterpretationFailed,
 }
@@ -135,8 +138,7 @@ impl SyntheticHeldoutCustody {
         self.state
             .compare_exchange(AVAILABLE, CONSUMED, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| SyntheticExecutionError::AlreadyConsumed)?;
-        let measurements =
-            campaign(&self.seed_secret).map_err(|_| SyntheticExecutionError::CampaignFailed)?;
+        let measurements = campaign(&self.seed_secret)?;
         interpret(preregistration, digest, measurements)
     }
 
@@ -146,8 +148,9 @@ impl SyntheticHeldoutCustody {
         authority_document: &[u8],
     ) -> Result<ImmutableInterpretation, SyntheticExecutionError> {
         self.execute_once(preregistration, authority_document, |seed| {
-            let result = run_selected_synthetic_heldout(seed)
-                .map_err(|_| SyntheticExecutionError::CampaignFailed)?;
+            let capability = HeldoutRunCapability(());
+            let result = run_selected_synthetic_heldout(seed, &capability)
+                .map_err(|error| SyntheticExecutionError::CampaignFailed(error.to_string()))?;
             Ok(HeldoutMeasurements {
                 direct_evidence_before_sha256: result.direct_evidence_before_sha256,
                 direct_evidence_after_sha256: result.direct_evidence_after_sha256,
@@ -211,8 +214,9 @@ impl SyntheticHeldoutCustody {
             .and_then(|()| file.sync_all())
             .map_err(|_| SyntheticExecutionError::AuthorityRefused)?;
 
-        let result = run_selected_synthetic_heldout(&self.seed_secret)
-            .map_err(|_| SyntheticExecutionError::CampaignFailed)?;
+        let capability = HeldoutRunCapability(());
+        let result = run_selected_synthetic_heldout(&self.seed_secret, &capability)
+            .map_err(|error| SyntheticExecutionError::CampaignFailed(error.to_string()))?;
         let measurements = HeldoutMeasurements {
             direct_evidence_before_sha256: result.direct_evidence_before_sha256,
             direct_evidence_after_sha256: result.direct_evidence_after_sha256,
@@ -327,9 +331,11 @@ mod tests {
         );
         assert_eq!(
             custody.execute_once(&p, b"internal approval", |_| Err(
-                SyntheticExecutionError::CampaignFailed
+                SyntheticExecutionError::CampaignFailed("diagnostic failure".into())
             )),
-            Err(SyntheticExecutionError::CampaignFailed)
+            Err(SyntheticExecutionError::CampaignFailed(
+                "diagnostic failure".into()
+            ))
         );
         assert_eq!(
             custody.execute_once(&p, b"internal approval", |_| unreachable!()),
@@ -352,5 +358,11 @@ mod tests {
             .unwrap();
         assert_eq!(result.verdict, "fail");
         assert_eq!(result.disposition, "terminal-rejection-no-tuning-no-rerun");
+    }
+
+    #[test]
+    fn selected_runner_completes_for_a_public_non_evaluation_smoke_seed() {
+        run_selected_synthetic_heldout("public-runner-smoke-seed-v1", &HeldoutRunCapability(()))
+            .unwrap();
     }
 }

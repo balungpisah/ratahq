@@ -20,13 +20,14 @@ use crate::{
     rational::Rational,
     social_parameter_selection::{
         AttackConstraintReport, BaselineConstraintReport, CreditRule, SocialParameterSet,
-        candidate_rows, compare_baseline, evaluate_attack_constraints, execute_candidate_world,
-        parameter_grid,
+        candidate_rows, compare_baseline, evaluate_attack_constraints,
+        execute_heldout_candidate_world, parameter_grid,
     },
     successor_analysis::{
         self, AnalysisSplit, CalibrationBin, CohortMetrics, EvaluatedRow, MethodCalibration,
         MethodId, MethodMetrics, RawAnalysisRow,
     },
+    two_channel_synthetic_execution::HeldoutRunCapability,
 };
 
 pub const TWO_CHANNEL_SCHEMA: &str = "ratahq.two-channel-passport.development.v1";
@@ -263,6 +264,7 @@ pub fn selected_synthetic_heldout_commitments(
 
 pub(crate) fn run_selected_synthetic_heldout(
     seed_secret: &str,
+    capability: &HeldoutRunCapability,
 ) -> Result<SelectedHeldoutEvaluation, OracleError> {
     let (canonical_cell_set_sha256, _) = selected_synthetic_heldout_commitments(seed_secret)?;
     let (parameters, policy, _) = selected_gameplay_orientation(
@@ -277,12 +279,12 @@ pub(crate) fn run_selected_synthetic_heldout(
         let world = crate::experiment_world::generate_world(&spec).map_err(invalid)?;
         anchor_counts.insert(spec.anchor_count);
         direct_material.push((spec.match_id.clone(), world.evidence.clone()));
-        raw_rows.extend(execute_candidate_world(
-            AnalysisSplit::HeldOut,
+        raw_rows.extend(execute_heldout_candidate_world(
             spec.family.clone(),
             heldout_replicate(&spec.match_id)?,
             &world,
             &parameters,
+            capability,
         )?);
     }
     let direct_evidence_before_sha256 = digest(&direct_material)?;

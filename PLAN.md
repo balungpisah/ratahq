@@ -1270,3 +1270,23 @@ Depth: tree 3   Mode: solo implementation plus separate adversarial review
   Those ceilings were not prospectively frozen and hidden common control remains unestablished, so
   this is a preregistration candidate only; held-out, representative-validity, advancement, and
   production authorization remain zero/false.
+- 2026-09-01: The completed internal correction expands the two-channel search to 48 propagation
+  structures × four confidence policies and requires positive trace-derived raw credit before
+  publication. The selected development candidate is
+  `social-r1of2-d1-l4-trim2--confidence-n4-delta1of20`; it publishes 28/371 and abstains on 343/371.
+  Every one of the 22 matched gameplay treatments satisfies the `1/40` development induced-
+  orientation harm ceiling. The separate 13 pass / 7 fail / 2 unavailable fixture census remains a
+  mechanism diagnostic rather than contradictory candidate evidence.
+- 2026-09-01: Commit `ab85cd1b5f70baabc60f98d866107a08cbc40d7f` and exact development,
+  gameplay, 20-cell, concealed-seed, parameter, threshold and terminal-rejection commitments were
+  preregistered before outcome access. The one-use marker was consumed, after which the frozen runner
+  returned `CampaignFailed`: its selected path called the public adapter's intentional held-out
+  refusal without a custody-only capability. No measurement, interpretation, or technical advancement
+  package exists; replay refuses and the concealed seed was destroyed. This preregistration is
+  terminally rejected, not a failed fairness result.
+- 2026-09-01: Post-failure development preserves the public held-out refusal and adds an unforgeable
+  private capability issued only after custody consumption, plus a public non-evaluation full-runner
+  smoke test and detailed future campaign errors. The repair passes that smoke path but cannot alter
+  the consumed campaign. A new implementation freeze, concealed campaign, preregistration, and
+  explicit one-use approval are required before another synthetic verdict. Production remains
+  `propagation-not-authorized`; representative validity and every external gate remain false/pending.

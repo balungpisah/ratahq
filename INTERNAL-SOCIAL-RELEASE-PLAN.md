@@ -36,3 +36,21 @@ No two leaves may edit the same source file. Shared exports in `src/lib.rs`, agg
 ## Status log
 
 - 2026-09-01: Program opened with explicit approval for all internal work and the one-time synthetic held-out execution. Existing two-channel development candidate and production abstention remain the baseline.
+- 2026-09-01: Development reran 48 propagation structures × 4 confidence policies. The corrected
+  candidate `social-r1of2-d1-l4-trim2--confidence-n4-delta1of20` requires positive trace-derived raw
+  credit, publishes 28/371 cold-start orientations, and abstains on 343/371. All 22 matched gameplay
+  outcomes satisfy the `1/40` development harm ceiling. The older 13/7/2 fixture census remains an
+  honest diagnostic of rejected/noncandidate mechanisms.
+- 2026-09-01: Commit `ab85cd1b5f70baabc60f98d866107a08cbc40d7f` and exact development,
+  gameplay, cell-set, seed, parameter, threshold, and rejection commitments were preregistered before
+  outcome access. Preflight recorded the marker absent and `outcome_accessed: false`.
+- 2026-09-01: The authorized one-use execution durably consumed its marker and then returned
+  `CampaignFailed`. A public non-evaluation smoke seed confirmed the frozen runner had called the
+  intentionally refusing public held-out adapter without a custody-only capability. No measurement,
+  interpretation, or technical advancement package exists; replay refuses, the concealed seed was
+  destroyed, and the preregistration's terminal no-tuning/no-rerun disposition controls.
+- 2026-09-01: Post-failure development preserves the public refusal and introduces an unforgeable
+  crate-private capability created only after custody consumption. The complete runner now passes a
+  public non-evaluation smoke execution and preserves detailed future campaign failures. A new
+  concealed campaign still requires a new implementation freeze, preregistration, and explicit
+  one-use approval. Production remains inactive.

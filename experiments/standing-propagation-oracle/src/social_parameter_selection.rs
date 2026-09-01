@@ -12,7 +12,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     OracleError,
-    candidate_world_adapter::{CANDIDATE_MAX_ITERATIONS, world_to_candidate_manifest},
+    candidate_world_adapter::{
+        CANDIDATE_MAX_ITERATIONS, world_to_candidate_manifest,
+        world_to_candidate_manifest_for_heldout,
+    },
     comparators::{self, ComparatorMethod, ComparatorParameters},
     execute,
     experiment_world::{ObservationStatus, WorldArtifact, WorldFamily, generate_world},
@@ -28,6 +31,7 @@ use crate::{
         self, AnalysisSplit, AvailabilityEvidence, CohortMetrics, EvaluatedRow, MethodId,
         MethodMetrics, PopulationInput, RawAnalysisRow,
     },
+    two_channel_synthetic_execution::HeldoutRunCapability,
 };
 
 pub const SOCIAL_SELECTION_SCHEMA: &str =
@@ -289,6 +293,41 @@ pub(crate) fn execute_candidate_world(
     world: &WorldArtifact,
     parameters: &SocialParameterSet,
 ) -> Result<Vec<RawAnalysisRow>, OracleError> {
+    execute_candidate_world_with_manifest(
+        split,
+        family,
+        replicate,
+        world,
+        parameters,
+        world_to_candidate_manifest(world)?,
+    )
+}
+
+pub(crate) fn execute_heldout_candidate_world(
+    family: WorldFamily,
+    replicate: u32,
+    world: &WorldArtifact,
+    parameters: &SocialParameterSet,
+    capability: &HeldoutRunCapability,
+) -> Result<Vec<RawAnalysisRow>, OracleError> {
+    execute_candidate_world_with_manifest(
+        AnalysisSplit::HeldOut,
+        family,
+        replicate,
+        world,
+        parameters,
+        world_to_candidate_manifest_for_heldout(world, capability)?,
+    )
+}
+
+fn execute_candidate_world_with_manifest(
+    split: AnalysisSplit,
+    family: WorldFamily,
+    replicate: u32,
+    world: &WorldArtifact,
+    parameters: &SocialParameterSet,
+    mut manifest: Manifest,
+) -> Result<Vec<RawAnalysisRow>, OracleError> {
     let focal = world
         .cohorts
         .anchors
@@ -296,7 +335,6 @@ pub(crate) fn execute_candidate_world(
         .min()
         .ok_or_else(|| invalid("population world has no anchor"))?
         .clone();
-    let mut manifest = world_to_candidate_manifest(world)?;
     apply_parameters(&mut manifest, parameters);
     let artifact = execute(&manifest)?.artifact;
     let final_nodes = artifact

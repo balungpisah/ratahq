@@ -41,10 +41,10 @@ fn campaign_reports_candidate_derived_safe_baseline_deltas() {
                     && comparison.cohort.reference == comparison.overall.reference
             })
     );
-    assert!(envelope.report.candidate_beats_or_ties_all_safe_baselines);
+    assert!(!envelope.report.candidate_beats_or_ties_all_safe_baselines);
     assert_eq!(
         envelope.report.development_outcome,
-        "passed-safe-baseline-conjunction"
+        "failed-safe-baseline-conjunction"
     );
 }
 

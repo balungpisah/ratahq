@@ -1,0 +1,56 @@
+# Two-channel Passport external handoff boundary
+
+Status: blocked internal handoff inventory. This is not an external pilot approval, independent
+review, representative-population finding, production authorization, or deployment instruction.
+
+## Current internal disposition
+
+The frozen development candidate is
+`social-r1of2-d1-l4-trim2--confidence-n4-delta1of20`. Its two channels remain separate:
+
+- admitted direct evidence is authoritative and byte-preserved; and
+- contextual Common-standing orientation is a social-cold-start prior with context, graph-evidence
+  sufficiency, confidence, coverage, lineage, and typed abstention. It is not a universal trust,
+  worth, reliability, or ranking score.
+
+The first preregistered synthetic held-out capability was consumed once. Execution failed because
+the frozen runner reached the public adapter's intentional held-out refusal without a custody-only
+capability. No measurements or technical advancement package were created. The failure is terminal
+for that preregistration; production remains `propagation-not-authorized`. A repaired runner exists
+only as post-failure development and requires a new implementation freeze, concealed campaign,
+preregistration, and explicit one-use execution approval.
+
+## Inputs required before any external pilot discussion
+
+1. A passing, independently auditable synthetic technical advancement package from a newly frozen
+   and preregistered campaign. The failed campaign cannot be reinterpreted or rerun.
+2. A declared social-use proposition and limited-reversible use boundary: no essential-opportunity
+   ranking, shortlisting, suppression, directory access, bulk access, or universal person score.
+3. A representative sampling frame for intended populations and contexts, including legitimate
+   sparse, newcomer, marginalized, pseudonymous, low-activity, language/accessibility, and dense
+   community conditions. Simulation is not a substitute for this frame.
+4. Independently assessed outcomes that measure useful introduction/coordination value and harms;
+   candidate output, popularity, exposure, or engagement cannot validate themselves.
+5. Prospectively approved aggregate, cohort, and matched-context utility/harm thresholds,
+   uncertainty rules, minimum support and coverage, drift limits, and strict failed/unknown/missing
+   dispositions. Passing averages cannot offset a material cohort or context breach.
+6. Affected-party participation that can challenge omitted harms, cohorts, presentation semantics,
+   privacy effects, contest paths, and remedy. The operator cannot select its own representatives.
+7. Independent model-risk, privacy, security, accessibility, and governance review with conflicts,
+   expiry, veto, suspension, and appeal recorded.
+8. Person-facing comprehension tests proving that people distinguish direct evidence from contextual
+   orientation, confidence from evidence sufficiency, and abstention from a low or adverse score.
+9. Lawful data, outcome, retention, disclosure, and research authority; privacy-safe evaluation
+   metadata; no hidden-link inference or person-level attack classification.
+10. Shadow monitoring and incident exercises for coverage/cohort harm, calibration and confident
+    error, anchor/control concentration, topology and population drift, privacy loss, rollback,
+    correction, notice, contest, and remedy.
+
+## Separate production prerequisites
+
+Even a successful external pilot cannot self-authorize production. Production additionally needs a
+current external authorization bound to the exact technical package, method/parameter release,
+population and purpose scope, authority epoch, validity window, monitoring policy, and active
+lifecycle. Missing, stale, foreign, revoked, deleted, rolled-back, unknown-control, or monitoring-
+breached authority keeps the contextual channel abstained. Direct evidence remains usable and
+unchanged throughout contextual refusal, shutdown, and rollback.

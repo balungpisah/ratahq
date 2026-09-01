@@ -10,7 +10,7 @@ Scope: Replace synthetic fixture claims with actual candidate/comparator executi
 - [x] GR2: Every candidate-development scenario is bound to an actual `ContextualTypedLipschiTrust-Exp-1` oracle artifact and all seven comparator outputs from the same world; fixture measures are not represented as candidate measures.
   CHECK: cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test gameplay_contract candidate_scenarios_are_oracle_and_comparator_bound -- --exact
   EXPECT: /test result: ok/
-  EVIDENCE: exact test passed; 15 scenarios bind 17 executions and every execution binds seven unique comparator methods.
+  EVIDENCE: exact test passed; all 22 scenarios bind 45 matched executions and every execution binds seven unique comparator methods.
 
 - [x] GR3: Unsupported policy constants, backwards robustness comparisons, confounded controls, arbitrary successor equality, and expected empty-denominator unavailability are removed or reclassified.
   CHECK: cargo test --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --test gameplay_contract corrected_requirements_are_load_bearing -- --exact
@@ -30,7 +30,7 @@ Scope: Replace synthetic fixture claims with actual candidate/comparator executi
 - [x] GR6: Determinism, forged-report rejection, lint, focused gameplay checks, full oracle replay, and an independent adversarial review all pass with zero unresolved Blockers or Majors.
   CHECK: bash scripts/test_standing_gameplay.sh
   EXPECT: /ALL_STANDING_GAMEPLAY_GATES_OK/
-  EVIDENCE: focused aggregate emitted `ALL_STANDING_GAMEPLAY_GATES_OK`; full Rust oracle suite passed 225/225; deterministic post-test oracle/report gates passed; independent re-review found 0 Blockers, 0 Majors, 0 Minors.
+  EVIDENCE: focused aggregate emitted `ALL_STANDING_GAMEPLAY_GATES_OK`; deterministic report digest is `43586fec5ae36f62d0f1030bb1cf6313cab4325c6059f533ebae23224c67040b`; independent re-review found 0 Blockers, 0 Majors, 0 Minors.
 
 - [x] GR7: Production authorization remains false and direct evidence/no propagation remains the fallback for every failed, unavailable, or externally unidentifiable requirement.
   CHECK: cargo run --quiet --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml --bin standing-simulate | python3 scripts/check_standing_gameplay_report.py -

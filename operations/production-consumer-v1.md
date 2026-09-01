@@ -236,6 +236,12 @@ expiry/not-yet-valid time, stale epoch, monitoring rollback, unknown control, or
 revoked, or deleted authorization must alert and remain abstained. Never repair these states by
 editing a response, database row, fixture, mounted artifact, or consumer request.
 
+The first preregistered synthetic execution produced no technical advancement package: its one-use
+marker was consumed before a runner/adapter capability mismatch returned `CampaignFailed`. That
+preregistration is terminally rejected and cannot satisfy this release boundary. The post-failure
+runner repair is development only; it requires a new freeze, concealed campaign, preregistration,
+single-execution approval, and passing package before external review can begin.
+
 Monitor contextual status/reason, coverage, all lineage slots, authority freshness/lifecycle,
 package digest, and direct-evidence receipt/result-byte replay equality. Alert on any `available`
 response before a separately reviewed activation release, nonzero coverage while abstained,
