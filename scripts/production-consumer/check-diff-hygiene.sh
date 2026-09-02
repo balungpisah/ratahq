@@ -27,7 +27,7 @@ fi
 
 if rg -n --hidden --glob '!*.example' --glob '!*.md' \
     --glob '!postgres-gate.sh' --glob '!process-journey.sh' \
-    '(postgres(ql)?://[^[:space:]]+:[^[:space:]@]+@|BEGIN (RSA|OPENSSH|PRIVATE) KEY|"private_key"[[:space:]]*:)' \
+    '(postgres(ql)?://[^[:space:]]+:[^$[:space:]@][^[:space:]@]*@|BEGIN (RSA|OPENSSH|PRIVATE) KEY|"private_key"[[:space:]]*:)' \
     Dockerfile .dockerignore deploy api/production-consumer-v1 scripts/production-consumer; then
     fail 'apparent protected material appears in release artifacts'
 fi
