@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-gate_check="/Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs"
+gate_check="$repo_dir/scripts/check_gate_status.py"
 crate_manifest="$repo_dir/experiments/standing-propagation-oracle/Cargo.toml"
 fixture="experiments/standing-propagation-oracle/fixtures/falsification-pilot-v2.preregistration.json"
 freeze_commit="89658b3797c4587da0fc0e6294c0e92ecfff7ab2"
@@ -13,7 +13,7 @@ trap 'rm -rf "$test_root"' EXIT HUP INT TERM
 
 cd "$repo_dir"
 
-node "$gate_check" --status \
+python3 "$gate_check" --status \
   gates/standing-comparator-readiness/leaf-research-contract.md \
   gates/standing-comparator-readiness/leaf-comparators.md \
   gates/standing-comparator-readiness/leaf-worlds-outcomes.md \

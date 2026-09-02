@@ -23,7 +23,7 @@ Scope: Prove the complete consumer contract across a spawned binary and a real P
   EVIDENCE: The final J1 run executed `process_refuses_all_negative_cases_without_bypass` once: 1 passed, 0 failed, 0 ignored in 5.00s; the gate's source scan found no maintenance-token or direct-SQL normal path.
 
 - [x] J5: Invalid public identity and overprivileged runtime posture refuse before any genesis/bootstrap write, corrected startup succeeds, and an unexpected HTTP server completion terminates the process path.
-  CHECK: cd engine && cargo test --locked -p ratahq-api --bin ratahq-api tests::completed_server_task_wins_the_stop_arbiter -- --exact && cd .. && scripts/production-consumer/process-journey.sh process_refuses_all_negative_cases_without_bypass >/dev/null && echo PCV1_J5_OK
+  CHECK: scripts/production-consumer/run-named-test.sh ratahq-api bin ratahq-api tests::completed_server_task_wins_the_stop_arbiter && scripts/production-consumer/process-journey.sh process_refuses_all_negative_cases_without_bypass >/dev/null && echo PCV1_J5_OK
   EXPECT: PCV1_J5_OK
   EVIDENCE: 2026-08-31 final process gate ran all three exact spawned-binary tests and emitted `PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK`; invalid issuers and migration-owner runtime posture left registry/service state absent before corrected startup. The exact server-arbiter unit passed, proving unexpected HTTP task completion wins the stop select.
 

@@ -4,7 +4,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 BUNDLE="$REPO/knowledge"
-GATE_CHECK=/Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs
+GATE_CHECK="$REPO/scripts/check_gate_status.py"
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-all-gates.XXXXXX")
 trap 'rm -rf -- "$TEST_ROOT"' EXIT HUP INT TERM
 
@@ -24,7 +24,7 @@ grep -Fq 'FINAL REVIEW ARTIFACT: verified' "$TEST_ROOT/review.out"
 python3 scripts/check_gate_wiring.py --current-status >"$TEST_ROOT/root-gates.out"
 grep -Fq 'SUBSTANTIVE ROOT GATES: all marked' "$TEST_ROOT/root-gates.out"
 
-node "$GATE_CHECK" --status \
+python3 "$GATE_CHECK" --status \
     gates/review-rectification/leaf-governance-reliance.md \
     gates/review-rectification/leaf-standing-disclosure.md \
     gates/review-rectification/leaf-semantics-propagation.md \

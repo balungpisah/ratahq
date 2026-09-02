@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-gate_check="/Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs"
+gate_check="$repo_dir/scripts/check_gate_status.py"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/ratahq-successor-review.XXXXXX")"
 trap 'rm -rf "$test_root"' EXIT HUP INT TERM
 
@@ -18,7 +18,7 @@ grep -Fq 'HELD-OUT EXECUTION: unauthorized' "$test_root/review.out"
 python3 scripts/test_standing_successor_review_checks.py >"$test_root/mutations.out"
 grep -Fq 'STANDING_SUCCESSOR_REVIEW_CHECK_TESTS_OK 10 mutations' "$test_root/mutations.out"
 
-node "$gate_check" --status \
+python3 "$gate_check" --status \
   gates/standing-successor-cold-review/leaf-prior-art-audit.md \
   gates/standing-successor-cold-review/leaf-code-audit.md \
   gates/standing-successor-cold-review/leaf-protocol-audit.md >"$test_root/leaves.out"

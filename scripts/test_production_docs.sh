@@ -4,7 +4,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 BUNDLE="$REPO/knowledge"
-GATE_CHECK=/Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs
+GATE_CHECK="$REPO/scripts/check_gate_status.py"
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-production-gates.XXXXXX")
 trap 'rm -rf -- "$TEST_ROOT"' EXIT HUP INT TERM
 
@@ -22,7 +22,7 @@ grep -Fq 'PRODUCTION READINESS DOCUMENTATION: complete' "$TEST_ROOT/readiness.ou
 bash scripts/test_production_readiness_checks.sh >"$TEST_ROOT/readiness-tests.out"
 grep -Fq 'PRODUCTION_READINESS_CHECK_TESTS_OK' "$TEST_ROOT/readiness-tests.out"
 
-node "$GATE_CHECK" --status \
+python3 "$GATE_CHECK" --status \
     gates/production-readiness/leaf-platform-identity.md \
     gates/production-readiness/leaf-security-data-governance.md \
     gates/production-readiness/leaf-delivery-operations.md \

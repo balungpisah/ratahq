@@ -33,7 +33,7 @@ The decision follows the [primary language research](../prior-art/primary-langua
 
 ## Mandatory Rust profile
 
-1. **Stable compiler only.** The evaluation spike starts from Rust 1.98.0 and Rust 2024 edition. A separately recorded minimum supported Rust version and upgrade cadence are required before implementation acceptance; nightly-only language features are prohibited on production paths.
+1. **Stable compiler only.** The implemented Cargo roots and container build pin Rust 1.97.1 with Rust 2024 edition. A separately recorded minimum supported Rust version and upgrade cadence are required before production acceptance; nightly-only language features are prohibited on production paths.
 2. **One workspace, one primary language.** First-party production application code is Rust. A second production language requires the complete existing polyglot admission packet and cannot be smuggled in as an adapter, sidecar, generated service, migration tool, or “temporary” worker.
 3. **Safe first-party baseline.** Workspace lints set `unsafe_code = "forbid"` for first-party crates. Any future exception requires an isolated deep boundary, documented safety invariant, necessity proof, model/test evidence, dependency and platform review, named owner, and removal path.
 4. **Typed domain before framework types.** `TenantId`, `ApplicationId`, `SubjectId`, principal namespaces, root/session epochs, revisions, watermarks, purposes, propositions, consequence classes, decisions, phases, and lifecycle states receive explicit opaque types or enums. Strings, integers, JSON values, generic maps, and ORM rows cannot serve as interchangeable domain identities.

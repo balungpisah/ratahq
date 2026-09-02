@@ -32,18 +32,20 @@ cargo --version
 # ---------------------------------------------------------------------------
 # 1. Engine workspace: the whole thing, every crate, every target.
 #
-# The PostgreSQL parity suite inside this workspace SKIPS (green, without
-# executing) when RATAHQ_TEST_DATABASE_URL is unset. A skip is not evidence.
-# The gate reports which of the two runs this is so a reader is never misled.
+# PostgreSQL tests fail closed when RATAHQ_TEST_DATABASE_URL is unset. When no
+# operator-supplied URL is present, the production-consumer workspace gate owns
+# a disposable Docker PostgreSQL instance and runs the whole workspace against
+# it. An explicit URL remains useful for an already isolated test database.
 # ---------------------------------------------------------------------------
 if [ -n "${RATAHQ_TEST_DATABASE_URL:-}" ]; then
   echo "--- engine workspace suite (PostgreSQL parity ENABLED) ---"
   postgres_note="postgres parity suite EXECUTED against RATAHQ_TEST_DATABASE_URL"
+  cargo test --locked --manifest-path "$engine_manifest"
 else
-  echo "--- engine workspace suite (PostgreSQL parity SKIPPED: RATAHQ_TEST_DATABASE_URL unset) ---"
-  postgres_note="postgres parity suite SKIPPED — not evidence; set RATAHQ_TEST_DATABASE_URL to capture it"
+  echo "--- engine workspace suite (disposable PostgreSQL parity ENABLED) ---"
+  "$repository_root/scripts/production-consumer/workspace-gate.sh"
+  postgres_note="postgres parity suite EXECUTED against disposable Docker PostgreSQL"
 fi
-cargo test --locked --manifest-path "$engine_manifest"
 
 # ---------------------------------------------------------------------------
 # 2. Representative subset of the experiments contract suites.

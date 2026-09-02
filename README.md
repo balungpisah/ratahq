@@ -1,6 +1,8 @@
 # RataHQ
 
-RataHQ is currently a knowledge-first project. Its product foundation lives in the [OKF 0.2 knowledge bundle](knowledge/index.md); no production architecture or implementation language is selected.
+RataHQ combines an [OKF 0.2 knowledge bundle](knowledge/index.md) with a Rust 2024 modular-monolith implementation in [`engine/`](engine/). Rust 1.97.1 is pinned in both Cargo roots and in the container build. PostgreSQL is the authoritative persistence implementation, and the supported consumer API is packaged by the root [`Dockerfile`](Dockerfile) with Kubernetes manifests under [`deploy/kubernetes/`](deploy/kubernetes/).
+
+This is an integrated local release candidate, not a production-readiness claim. The readiness ledger still records deployment, monitoring, operational ownership, and external review dependencies that cannot be established by local tests.
 
 The north star is: **trust earned somewhere should help a person begin somewhere new**. RataHQ explores a global trust substrate within one system—a durable ledger, derived typed graph, and contextual projections—without creating a universal score of human worth. A job-market passport is one edge application.
 
@@ -23,4 +25,32 @@ python3 scripts/check_review_rectification.py knowledge --check all
 bash scripts/test_rebase_checks.sh
 ```
 
-The full current-gate runner is `bash scripts/test_all_gates.sh`. Its wiring check is deliberately non-circular: it verifies the immutable independent-review artifact, substantive root-gate state, four current leaf ledgers, selected textual and mutation-based regression alarms, and structural checks separately. These automated checks establish inventory and declared anchors, not semantic consistency; immutable human review owns that judgment. The runner becomes green only after the fresh independent-review gate is evidenced. Historical `gates/*.md` files are machine-marked and excluded from current readiness. Draft cards record real open questions; they are not authorization to invent an answer during implementation. The three readiness axes on every concept distinguish agreed law from mechanism selection and evidence maturity.
+## Build and verification
+
+Prerequisites are Git, Python 3, Rustup, Docker, Bash, `curl`, `jq`, `perl`, and `rg`. Check the pinned toolchain and locked dependency graphs with:
+
+```sh
+bash scripts/bootstrap-dev.sh
+```
+
+Run the engine's static checks from the repository root:
+
+```sh
+cargo fmt --manifest-path engine/Cargo.toml --all -- --check
+cargo clippy --manifest-path engine/Cargo.toml --workspace --all-targets --all-features -- -D warnings
+cargo check --manifest-path engine/Cargo.toml --workspace --all-targets
+```
+
+The executable aggregate gates are:
+
+```sh
+bash scripts/test_all_gates.sh
+bash scripts/test_production_docs.sh
+bash scripts/test_readiness_gates.sh
+python3 scripts/check_contextual_passport_v2_phase5.py --all
+bash scripts/production-consumer/run-scoped-gates.sh all
+```
+
+The readiness and production-consumer aggregates create disposable PostgreSQL containers and fail if Docker is unavailable or a database test does not execute. Filtered release-ledger tests use `scripts/production-consumer/run-named-test.sh`, which refuses Cargo's otherwise-successful zero-test result. These same aggregates run in GitHub Actions.
+
+The current knowledge-gate runner is deliberately non-circular: it verifies immutable independent-review artifacts, substantive root-gate state, current leaf ledgers, mutation alarms, and structural checks separately. Automated checks establish inventory and declared anchors, not semantic consistency; immutable human review owns that judgment. Historical `gates/*.md` files are machine-marked and excluded from current readiness. Draft cards record real open questions, not implementation authorization.

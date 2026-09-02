@@ -217,12 +217,13 @@ against an actual PostgreSQL instance.
 | Absent records read as `None` | Absence surfacing as an error or a default record | `absent_records_read_as_none` |
 | Concurrent appends keep the sequence gapless | Two concurrent writers producing a gap or a duplicate sequence number | `concurrent_appends_keep_the_sequence_gapless` |
 
-### Limitation — this layer skips by default, and a skip is not evidence
+### Historical limitation — repaired in the current gate
 
-Every test in this suite **passes without running** when `RATAHQ_TEST_DATABASE_URL` is unset.
-The suite prints a skip notice (`"skipped: RATAHQ_TEST_DATABASE_URL unset"`) and reports
-green, so that a machine with no PostgreSQL still runs the workspace suite clean. The
-crate's own header says it plainly: *a skipped run is not evidence of anything.*
+At this evidence object's original baseline, every test in this suite **passed without
+running** when `RATAHQ_TEST_DATABASE_URL` was unset. That historical capture remains
+non-evidence for PostgreSQL. The current suite instead fails closed when the URL is absent,
+and `scripts/readiness/verification_layered.sh` provisions a disposable Docker PostgreSQL
+instance before running the whole workspace when no explicit isolated URL is supplied.
 
 Consequences recorded honestly:
 
@@ -233,8 +234,8 @@ Consequences recorded honestly:
   `RATAHQ_TEST_DATABASE_URL` set is captured and attached.
 - Once the operator points the suite at a database, a broken database is a real failure, not
   a skip. The gate does not weaken in that direction.
-- The gate script `scripts/readiness/verification_layered.sh` reports whether the variable
-  was set, so a reader can tell which of the two runs they are looking at.
+- The gate script reports whether it used an explicit isolated URL or its disposable Docker
+  PostgreSQL path; neither current path reports a skip as success.
 
 ## 11. API — operator shell, authentication and error mapping
 

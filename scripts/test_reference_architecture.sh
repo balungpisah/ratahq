@@ -4,7 +4,7 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 BUNDLE="$REPO/knowledge"
-GATE_CHECK=/Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs
+GATE_CHECK="$REPO/scripts/check_gate_status.py"
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-reference-architecture-gates.XXXXXX")
 trap 'rm -rf -- "$TEST_ROOT"' EXIT HUP INT TERM
 
@@ -25,7 +25,7 @@ grep -Fq 'REFERENCE_ARCHITECTURE_CHECK_TESTS_OK' "$TEST_ROOT/reference-tests.out
 python3 scripts/test_reference_architecture_review_checks.py >"$TEST_ROOT/review-checker-tests.out" 2>&1
 grep -Fq 'OK' "$TEST_ROOT/review-checker-tests.out"
 
-node "$GATE_CHECK" --status \
+python3 "$GATE_CHECK" --status \
     gates/reference-architecture/leaf-foundations-modules.md \
     gates/reference-architecture/leaf-state-derivation.md \
     gates/reference-architecture/leaf-privacy-projection.md \

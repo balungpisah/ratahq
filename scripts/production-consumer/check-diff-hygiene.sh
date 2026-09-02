@@ -20,9 +20,8 @@ git diff --cached --quiet -- \
 status=$(git status --short --untracked-files=all -- \
     ':(exclude).qoder/**' \
     ':(exclude).commandcode/**')
-[ -n "$status" ] || fail 'expected authoritative dirty worktree unexpectedly appears clean'
 
-if printf '%s\n' "$status" | rg -q '(^|[[:space:]])(\.qoder|\.commandcode)/'; then
+if [ -n "$status" ] && printf '%s\n' "$status" | rg -q '(^|[[:space:]])(\.qoder|\.commandcode)/'; then
     fail 'forbidden tool-owned path appears in scoped status'
 fi
 

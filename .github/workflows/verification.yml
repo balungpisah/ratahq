@@ -1,0 +1,70 @@
+name: Verification
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-and-documentation:
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt, clippy
+      - name: Rust formatting, lint, and check
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo check --workspace --all-targets
+        working-directory: engine
+      - name: Knowledge and production documentation gates
+        run: |
+          bash scripts/test_all_gates.sh
+          bash scripts/test_production_docs.sh
+
+  contextual-passport:
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt, clippy
+      - name: Contextual Passport Phase 5 aggregate
+        run: python3 scripts/check_contextual_passport_v2_phase5.py --all
+
+  production-consumer:
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt, clippy
+      - name: Complete production-consumer gate set
+        run: bash scripts/production-consumer/run-scoped-gates.sh all
+
+  readiness:
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt, clippy
+      - name: Implemented readiness-row gates
+        run: bash scripts/test_readiness_gates.sh

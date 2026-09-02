@@ -90,11 +90,11 @@ The four blocker categories, with the full row-by-row detail in the dispositions
   separation between the party that runs the service and the party that holds the keys. This
   is a deliberate, documented floor (`engine/ratahq-service/src/lib.rs`), not an oversight,
   and it is why row 17 (cryptographic custody) is unaffected by the service's existence.
-- The Postgres semantic suite is database-gated: without `RATAHQ_TEST_DATABASE_URL` it
-  passes as skips, and the verification gate says so in its output. A real-database run
-  (PostgreSQL 18.1 in a throwaway container, 7/7) was captured again on 2026-08-30 at this
-  report's baseline and is recorded in `PLAN.md`; a machine without Docker re-verifies
-  only the in-memory reference.
+- The historical Postgres semantic capture skipped without `RATAHQ_TEST_DATABASE_URL` and
+  remains non-evidence. The current suite fails closed when the URL is absent; the verification
+  gate now provisions disposable Docker PostgreSQL and executes the whole workspace. A machine
+  without Docker therefore fails this row gate rather than reporting partial verification as
+  green.
 
 ## Re-establishing this report
 

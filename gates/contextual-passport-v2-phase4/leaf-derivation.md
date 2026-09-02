@@ -25,10 +25,10 @@ relaxation of `propagation-not-authorized`.
   EVIDENCE: 2026-09-02 refusal runner executed 12 named invariant tests, every parameter-bound mutation, post-outcome declaration and continuity-key refusals, stewardship overlap refusal, and four full-derivation matched attack classes; emitted CPV2_PHASE4_REFUSALS_OK.
 
 - [x] CP4-4: Phase 4 and the workspace pass formatting, strict lint, check, service/store/Postgres
-  library tests, and the aggregate suite has only the documented twelve environment-gated failures.
+  library tests, and the aggregate suite has only the documented seventeen environment-gated failures.
   CHECK: python3 scripts/check_contextual_passport_v2_phase4.py --workspace
   EXPECT: CPV2_PHASE4_WORKSPACE_OK
-  EVIDENCE: 2026-09-02 workspace runner passed fmt, workspace clippy -D warnings, workspace check, service/store/Postgres library suites, and recognized exactly the documented 12 absent-environment failures in the no-fail-fast aggregate.
+  EVIDENCE: 2026-09-02 workspace runner passed fmt, workspace clippy -D warnings, workspace check, service/store/Postgres library suites, and recognized exactly the documented 17 absent-environment failures in the no-fail-fast aggregate.
 
 - [x] CP4-5: All current repository gates and the Phase 3 disposable-Postgres gate still pass, with
   clean diff hygiene and unchanged production `propagation-not-authorized` behavior.

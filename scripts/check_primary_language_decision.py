@@ -110,7 +110,7 @@ def check_decision(bundle: Path, errors: list[str]) -> None:
         "Rust is RataHQ's one primary production language": "exact decision",
         "modular monolith": "initial topology",
         "one Cargo workspace": "workspace boundary",
-        "Rust 1.98.0": "starting evaluation toolchain",
+        "Rust 1.97.1": "implemented pinned toolchain",
         "Rust 2024 edition": "edition",
         'unsafe_code = "forbid"': "safe first-party baseline",
         "Typed domain before framework types": "domain modeling rule",

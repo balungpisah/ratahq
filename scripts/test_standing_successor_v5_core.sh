@@ -4,12 +4,12 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 crate_manifest="$repo_dir/experiments/standing-propagation-oracle/Cargo.toml"
 fixture="$repo_dir/experiments/standing-propagation-oracle/fixtures/falsification-pilot-v5.preregistration.json"
-gate_check="/Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs"
+gate_check="$repo_dir/scripts/check_gate_status.py"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/ratahq-successor-v5-core.XXXXXX")"
 trap 'rm -rf "$test_root"' EXIT HUP INT TERM
 
 cd "$repo_dir"
-node "$gate_check" --status \
+python3 "$gate_check" --status \
   gates/standing-successor-v5/leaf-sealed-authority.md \
   gates/standing-successor-v5/leaf-seed-computation.md \
   gates/standing-successor-v5/leaf-report-control.md >"$test_root/leaves.out"

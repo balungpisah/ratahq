@@ -243,7 +243,7 @@ An external dependency never excuses leaving safe local preparation undone insid
 - [x] G45: Rust is selected as exactly one primary production language under a stable, safe-first-party, typed-domain profile with explicit Gleam and Clojure dispositions.
   CHECK: python3 scripts/check_primary_language_decision.py knowledge --check decision
   EXPECT: /PRIMARY LANGUAGE DECISION: Rust/
-  EVIDENCE: The decision checker verifies Rust, the modular-monolith Cargo workspace, Rust 1.98.0/2024 evaluation baseline, `unsafe_code = "forbid"`, typed domain and failures, deterministic kernel, both rejected alternatives, bounded Kani role, and reassessment/expiry.
+  EVIDENCE: The decision checker verifies Rust, the modular-monolith Cargo workspace, the implemented Rust 1.97.1 pin with Rust 2024 edition, `unsafe_code = "forbid"`, typed domain and failures, deterministic kernel, both rejected alternatives, bounded Kani role, and reassessment/expiry.
 
 - [x] G46: The language decision does not authorize implementation, any unselected stack component, production readiness, or a second language without full admission evidence.
   CHECK: python3 scripts/check_primary_language_decision.py knowledge --check boundary
@@ -677,7 +677,7 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
 - [x] G124: The Contextual Passport v2 Phase 4 reliability and stewardship derivation leaf is met; meeting it authorizes no Phase 5, production activation, external pilot, person-facing output, or relaxation of `propagation-not-authorized`.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/contextual-passport-v2-phase4/leaf-derivation.md
   EXPECT: /ALL MET/
-  EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): 28 named Phase 4 tests, durable precommit and continuity binding, multi-handle-roster isolation, deterministic conservative arithmetic with closed-form references, twelve invariant and all parameter-bound refusals, workspace strict checks with only the twelve documented environment failures, all current gates green, and Phase 3 disposable PostgreSQL 23/23 with zero skips. Derivation only; no production authorization.
+  EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): 28 named Phase 4 tests, durable precommit and continuity binding, multi-handle-roster isolation, deterministic conservative arithmetic with closed-form references, twelve invariant and all parameter-bound refusals, workspace strict checks with only the seventeen documented environment failures, all current gates green, and Phase 3 disposable PostgreSQL 23/23 with zero skips. Derivation only; no production authorization.
 
 ## Contextual Passport v2 Phase 5
 

@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bundle="$repo_dir/knowledge"
-gate_check="/Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs"
+gate_check="$repo_dir/scripts/check_gate_status.py"
 test_root="$(mktemp -d "${TMPDIR:-/tmp}/ratahq-standing-gates.XXXXXX")"
 trap 'rm -rf "$test_root"' EXIT HUP INT TERM
 
@@ -39,14 +39,14 @@ grep -Fq 'STANDING PROPAGATION REVIEW: verified' "$test_root/review.out"
 grep -Fq 'REVIEW BLOCKERS: 0' "$test_root/review.out"
 grep -Fq 'REVIEW MAJORS: 0' "$test_root/review.out"
 
-node "$gate_check" --status \
+python3 "$gate_check" --status \
   gates/standing-propagation/leaf-research-selection.md \
   gates/standing-propagation/leaf-computation-parameters.md \
   gates/standing-propagation/leaf-release-governance.md \
   gates/standing-propagation/leaf-monitoring-simulation.md >"$test_root/leaves.out"
 grep -Fq 'ALL MET (' "$test_root/leaves.out"
 
-node "$gate_check" --status \
+python3 "$gate_check" --status \
   gates/standing-propagation/node-integration-review.md >"$test_root/integration-node.out"
 grep -Fq 'ALL MET (7 met)' "$test_root/integration-node.out"
 

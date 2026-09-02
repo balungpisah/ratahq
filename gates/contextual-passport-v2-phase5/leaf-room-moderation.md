@@ -30,7 +30,7 @@ activation, external pilot, person-facing numeric weight, or relaxation of
   EXPECT: CPV2_PHASE5_BUDGETS_OK
   EVIDENCE: 2026-09-02 budget runner passed all six named cap/grouping tests, independently exercising shared-control, principal, and reciprocal caps plus real Ed25519 tenant-bound governor authentication.
 
-- [x] CP5-5: Workspace and all prior Contextual Passport gates pass with only the documented twelve
+- [x] CP5-5: Workspace and all prior Contextual Passport gates pass with only the documented seventeen
   environment-gated failures and unchanged production abstention.
   CHECK: python3 scripts/check_contextual_passport_v2_phase5.py --all
   EXPECT: CPV2_PHASE5_ALL_OK

@@ -16,15 +16,15 @@ python3 scripts/check_integration_protocol_decision.py knowledge --check all >/d
 bash scripts/test_integration_protocol_decision_checks.sh >/dev/null
 python3 scripts/okf_lint.py knowledge --check-index-coverage >/dev/null
 bash scripts/test_reference_architecture.sh >/dev/null
-node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status \
+python3 scripts/check_gate_status.py --status \
   gates/technology-selection/leaf-primary-language.md >/dev/null
-node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status \
+python3 scripts/check_gate_status.py --status \
   gates/technology-selection/leaf-authoritative-persistence.md >/dev/null
-node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status \
+python3 scripts/check_gate_status.py --status \
   gates/technology-selection/leaf-runtime-execution.md >/dev/null
-node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status \
+python3 scripts/check_gate_status.py --status \
   gates/technology-selection/leaf-authentication-crypto.md >/dev/null
-node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status \
+python3 scripts/check_gate_status.py --status \
   gates/technology-selection/leaf-integration-protocol.md >/dev/null
 if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' knowledge --glob '!**/references/**' >/dev/null; then
   echo "incomplete marker found" >&2

@@ -1,0 +1,28 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - docker-compose-v2
+  - docker.io
+  - git
+  - jq
+
+users:
+  - default
+  - name: sabrang
+    groups: [sudo, docker]
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+      - ${admin_ssh_public_key}
+
+ssh_pwauth: false
+disable_root: true
+
+runcmd:
+  - systemctl enable --now docker
+  - install -d -o sabrang -g sabrang /opt/sabrang/ratahq /opt/sabrang/raya /opt/sabrang/rakan /opt/sabrang/backups
+
+final_message: "Sabrang development base host ready"

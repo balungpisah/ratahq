@@ -5,3 +5,14 @@ __pycache__/
 .unlazy-hook-state.json
 .commandcode/
 .qoder/
+
+# Local OpenTofu state, plans, and provider data.
+**/.terraform/
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfplan
+**/terraform.tfvars
+
+# Development deployment secrets and generated authority artifacts.
+deploy/development/.env
+deploy/development/runtime/

@@ -1,0 +1,11 @@
+{$DEVELOPMENT_DOMAIN} {
+	handle /healthz {
+		reverse_proxy ratahq:8791
+	}
+	handle /readyz {
+		reverse_proxy ratahq:8791
+	}
+	handle {
+		respond 404
+	}
+}

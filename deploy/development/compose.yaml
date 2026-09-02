@@ -1,0 +1,113 @@
+name: sabrang-development
+
+services:
+  postgres:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ratahq
+      POSTGRES_USER: ratahq_migration
+      POSTGRES_PASSWORD: ${RATAHQ_MIGRATION_PASSWORD}
+      RATAHQ_RUNTIME_PASSWORD: ${RATAHQ_RUNTIME_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ratahq_migration -d ratahq"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./create-runtime-role.sh:/docker-entrypoint-initdb.d/10-create-runtime-role.sh:ro
+    networks:
+      - backend
+
+  migrate:
+    build:
+      context: ../..
+    image: ratahq:development
+    command: ["--migrate-only"]
+    environment:
+      RATAHQ_DATABASE_URL: postgresql://ratahq_migration:${RATAHQ_MIGRATION_PASSWORD}@postgres:5432/ratahq
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - backend
+    restart: "no"
+
+  grant-runtime:
+    image: postgres:17-bookworm
+    command:
+      - sh
+      - -ec
+      - >-
+        psql "postgresql://ratahq_migration:$${RATAHQ_MIGRATION_PASSWORD}@postgres:5432/ratahq"
+        --set=ratahq_schema=public
+        --set=ratahq_runtime_role=ratahq_runtime
+        --set=ratahq_migration_role=ratahq_migration
+        --file=/deployment/least-privilege.sql.example
+    environment:
+      RATAHQ_MIGRATION_PASSWORD: ${RATAHQ_MIGRATION_PASSWORD}
+    volumes:
+      - ../sql/least-privilege.sql.example:/deployment/least-privilege.sql.example:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - backend
+    restart: "no"
+
+  ratahq:
+    image: ratahq:development
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    environment:
+      RATAHQ_CONFIG_PATH: /run/config/ratahq/runtime.json
+      RATAHQ_DATABASE_URL: postgresql://ratahq_runtime:${RATAHQ_RUNTIME_PASSWORD}@postgres:5432/ratahq
+    volumes:
+      - ./runtime/runtime.json:/run/config/ratahq/runtime.json:ro
+      - ./runtime/genesis-plan.json:/run/config/ratahq/genesis-plan.json:ro
+      - ./runtime/custody.json:/run/secrets/ratahq/custody.json:ro
+      - ./runtime/management-bootstrap.json:/run/secrets/ratahq/management-bootstrap.json:ro
+    depends_on:
+      grant-runtime:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8791/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    networks:
+      - backend
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    environment:
+      DEVELOPMENT_DOMAIN: ${DEVELOPMENT_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      ratahq:
+        condition: service_healthy
+    networks:
+      - backend
+      - edge
+
+networks:
+  backend:
+    internal: true
+  edge:
+
+volumes:
+  postgres-data:
+  caddy-data:
+  caddy-config:

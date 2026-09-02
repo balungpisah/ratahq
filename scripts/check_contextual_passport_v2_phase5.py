@@ -87,7 +87,7 @@ def check_workspace() -> int:
     )
     if status != 0 or "CPV2_PHASE4_WORKSPACE_OK" not in output:
         return fail("Phase 4 workspace gate failed after Phase 5", output)
-    print("Phase 5 workspace checks preserve the documented twelve environment gates")
+    print("Phase 5 workspace checks preserve the documented seventeen environment gates")
     print("CPV2_PHASE5_WORKSPACE_OK")
     return 0
 

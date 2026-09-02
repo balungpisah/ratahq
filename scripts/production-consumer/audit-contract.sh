@@ -74,15 +74,41 @@ checks = re.findall(r"^  CHECK: (.+)$", ledger, flags=re.MULTILINE)
 if not checks:
     raise SystemExit("PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: no executable CHECK commands")
 for check in checks:
+    if re.search(r"\bcargo test\b.*\s--\s+--exact(?:\s|$)", check):
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: direct filtered cargo test can pass "
+            "without executing a test; use run-named-test.sh"
+        )
     for script in re.findall(r"scripts/production-consumer/[A-Za-z0-9._/-]+\.sh", check):
         path = root / script
         if not path.is_file() or not (path.stat().st_mode & 0o111):
             raise SystemExit(
                 f"PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: missing executable {script}"
             )
-    match = re.search(r"--test ([A-Za-z0-9_-]+) ([A-Za-z0-9_:]+)", check)
-    if match:
-        target, test = match.groups()
+    for match in re.finditer(
+        r"run-named-test\.sh\s+([A-Za-z0-9_-]+)\s+(?:(test|bin)\s+([A-Za-z0-9_-]+)|(lib))\s+([A-Za-z0-9_:]+)",
+        check,
+    ):
+        package, test_kind, target, _, test = match.groups()
+        if test_kind == "test":
+            candidates = list((root / "engine").glob(f"{package}/tests/{target}.rs"))
+        elif test_kind == "bin":
+            candidates = list((root / "engine" / package / "src").rglob("*.rs"))
+        else:
+            candidates = list((root / "engine" / package / "src").rglob("*.rs"))
+        function_name = test.rsplit("::", 1)[-1]
+        if not candidates or not any(
+            re.search(rf"\bfn\s+{re.escape(function_name)}\b", path.read_text())
+            for path in candidates
+        ):
+            target_label = target if test_kind else "lib"
+            raise SystemExit(
+                "PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: CHECK names absent test "
+                f"{package}::{target_label}::{test}"
+            )
+    legacy = re.search(r"--test ([A-Za-z0-9_-]+) ([A-Za-z0-9_:]+)", check)
+    if legacy:
+        target, test = legacy.groups()
         candidates = list((root / "engine").glob(f"*/tests/{target}.rs"))
         if not candidates or not any(re.search(rf"\bfn\s+{re.escape(test)}\b", p.read_text()) for p in candidates):
             raise SystemExit(

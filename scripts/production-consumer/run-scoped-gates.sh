@@ -14,7 +14,7 @@ usage: scripts/production-consumer/run-scoped-gates.sh GATE [GATE ...]
 
 GATE is one of:
   postgres  contract  public-contract  surface  config  packaging  runbook
-  readiness  diff-hygiene  process  contract-audit  all
+  readiness  reviews  diff-hygiene  process  contract-audit  all
 EOF
 }
 
@@ -28,6 +28,7 @@ script_for_gate() {
         packaging) printf '%s\n' check-packaging.sh ;;
         runbook) printf '%s\n' check-runbook.sh ;;
         readiness) printf '%s\n' check-readiness.sh ;;
+        reviews) printf '%s\n' check-reviews.sh ;;
         diff-hygiene) printf '%s\n' check-diff-hygiene.sh ;;
         process) printf '%s\n' process-journey.sh ;;
         contract-audit) printf '%s\n' audit-contract.sh ;;
@@ -43,7 +44,7 @@ fi
 selected=()
 for requested in "$@"; do
     if [ "$requested" = all ]; then
-        selected=(postgres contract public-contract surface config packaging runbook readiness diff-hygiene process contract-audit)
+        selected=(postgres contract public-contract surface config packaging runbook readiness reviews diff-hygiene process contract-audit)
         break
     fi
     script_for_gate "$requested" >/dev/null || {
