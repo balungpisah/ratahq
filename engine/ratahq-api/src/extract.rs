@@ -121,9 +121,9 @@ where
     }
 }
 
-/// Consumer JSON extraction accepts exactly `application/json` (with no content-sniffed or
-/// structured-suffix alternative) before invoking serde. Endpoint-specific `DefaultBodyLimit`
-/// layers run before this extractor reads the body.
+/// Consumer JSON extraction accepts the `application/json` media type, including valid media-type
+/// parameters, but no content-sniffed or structured-suffix alternative. Endpoint-specific
+/// `DefaultBodyLimit` layers run before this extractor reads the body.
 #[derive(Debug)]
 pub struct StrictJson<T>(pub T);
 
@@ -140,7 +140,11 @@ where
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .ok_or(ApiError::UnsupportedMediaType)?;
-        if !content_type.eq_ignore_ascii_case("application/json") {
+        let media_type = content_type
+            .split_once(';')
+            .map_or(content_type, |(media_type, _)| media_type)
+            .trim();
+        if !media_type.eq_ignore_ascii_case("application/json") {
             return Err(ApiError::UnsupportedMediaType);
         }
         let Json(value) = Json::<T>::from_request(request, state)
