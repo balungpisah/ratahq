@@ -1070,6 +1070,253 @@ fn process_refuses_all_negative_cases_without_bypass() {
     fixture.stop();
 }
 
+/// Backup, isolated restore and restart rehearsal exactly as the runbook prescribes: one
+/// transactionally consistent dump of the whole database, restored into a new database (never
+/// over the source), started by the exact same binary with references whose digests match the
+/// restored authority, admitted to readiness only after migration and sealed-state verification,
+/// then checked with deterministic read/retry/conflict/replay assertions across a graceful restart.
+#[test]
+fn process_proves_backup_restore_into_isolated_database() {
+    let _guard = JOURNEY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut source = Fixture::start("j6");
+    let manager = access_token(&source.manager_token("manager-j6"));
+    assert_eq!(onboard(&source, &manager, "onboard-j6").status, 200);
+    let consumer = access_token(&source.consumer_token("consumer-j6"));
+    let accepted = submit(&source, &consumer, "restore-a-j6", 3);
+    assert_eq!(accepted.status, 200, "{:?}", accepted.body);
+    let accepted_json: Value = serde_json::from_slice(&accepted.body).unwrap();
+    let operation_id = accepted_json["result"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let operation_path = format!("/api/v1/trust/operations/{operation_id}");
+
+    let container = std::env::var("RATAHQ_PROCESS_POSTGRES_CONTAINER")
+        .expect("RATAHQ_PROCESS_POSTGRES_CONTAINER is required; restore rehearsal never skips");
+    let dump = docker_output(
+        &container,
+        &[
+            "pg_dump",
+            "--username",
+            "ratahq_process",
+            "--format=custom",
+            "--no-password",
+            "ratahq_process",
+        ],
+        None,
+    );
+    assert!(dump.len() > 1024, "backup dump is implausibly small");
+    let dump_digest = sha256(&dump);
+    assert_eq!(dump_digest.len(), 64);
+
+    let restore_database = "ratahq_process_restore_j6";
+    docker_output(
+        &container,
+        &[
+            "dropdb",
+            "--username",
+            "ratahq_process",
+            "--if-exists",
+            restore_database,
+        ],
+        None,
+    );
+    docker_output(
+        &container,
+        &["createdb", "--username", "ratahq_process", restore_database],
+        None,
+    );
+    docker_output(
+        &container,
+        &[
+            "pg_restore",
+            "--username",
+            "ratahq_process",
+            "--dbname",
+            restore_database,
+            "--exit-on-error",
+            "--no-password",
+        ],
+        Some(&dump),
+    );
+
+    let restored_root = std::env::temp_dir().join(format!(
+        "ratahq-process-restored-j6-{}-{}",
+        std::process::id(),
+        source.now
+    ));
+    fs::create_dir(&restored_root).unwrap();
+    let restored_address = format!("127.0.0.1:{}", free_port());
+    let restored_config =
+        write_fixture_files(&restored_root, &restored_address, &source.names, source.now);
+    let source_config_json: Value =
+        serde_json::from_slice(&fs::read(&source.config).unwrap()).unwrap();
+    let restored_config_json: Value =
+        serde_json::from_slice(&fs::read(&restored_config).unwrap()).unwrap();
+    for reference in ["custody_bundle", "genesis_plan", "management_bootstrap"] {
+        assert_eq!(
+            source_config_json[reference]["sha256"], restored_config_json[reference]["sha256"],
+            "restored {reference} digest must match the source authority"
+        );
+    }
+    let mut restored = Fixture {
+        root: restored_root,
+        config: restored_config,
+        database_url: with_database(&source.database_url, restore_database),
+        migration_database_url: with_database(&source.migration_database_url, restore_database),
+        address: restored_address,
+        names: source.names.clone(),
+        now: source.now,
+        child: None,
+    };
+    restored.launch();
+
+    let restored_consumer = access_token(&restored.consumer_token("consumer-restored-j6"));
+    assert_eq!(
+        restored.consumer_token("consumer-j6").status,
+        401,
+        "assertion replay records did not survive the restore"
+    );
+    let restored_read = request(
+        &restored.address,
+        "GET",
+        &operation_path,
+        Some(&restored_consumer),
+        None,
+    )
+    .unwrap();
+    assert_eq!(restored_read.status, 200, "{:?}", restored_read.body);
+    let restored_json: Value = serde_json::from_slice(&restored_read.body).unwrap();
+    assert_eq!(restored_json["result"], accepted_json["result"]);
+
+    let restored_retry = submit(&restored, &restored_consumer, "restore-a-j6", 3);
+    assert_eq!(restored_retry.status, 200, "{:?}", restored_retry.body);
+    assert_eq!(restored_retry.body, accepted.body);
+    assert_eq!(
+        submit(&restored, &restored_consumer, "restore-a-j6", 4).status,
+        409
+    );
+    let unknown = request(
+        &restored.address,
+        "GET",
+        &format!("/api/v1/trust/operations/{}", "0".repeat(64)),
+        Some(&restored_consumer),
+        None,
+    )
+    .unwrap();
+    assert_eq!(unknown.status, 404);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unknown.body).unwrap()["code"],
+        "operation-not-found"
+    );
+
+    let metrics = request(&restored.address, "GET", "/metrics", None, None).unwrap();
+    assert_eq!(metrics.status, 200);
+    let exposition = String::from_utf8(metrics.body).unwrap();
+    for required in [
+        "ratahq_readiness{component=\"database\"} 1",
+        "ratahq_readiness{component=\"clock\"} 1",
+        "ratahq_http_requests_total{route=\"/api/v1/trust/operations/{operation_id}\",method=\"GET\",status=\"200\"}",
+        "ratahq_http_problems_total{code=\"operation-not-found\"} 1",
+        "ratahq_http_problems_total{code=\"idempotency-conflict\"} 1",
+        "ratahq_http_problems_total{code=\"invalid-client\"} 1",
+    ] {
+        assert!(
+            exposition.contains(required),
+            "missing {required} in:\n{exposition}"
+        );
+    }
+    assert!(!exposition.contains(&operation_id));
+    assert!(!exposition.contains(&restored.database_url));
+
+    restored.restart_process();
+    let restored_after_restart = request(
+        &restored.address,
+        "GET",
+        &operation_path,
+        Some(&access_token(
+            &restored.consumer_token("consumer-restored-again-j6"),
+        )),
+        None,
+    )
+    .unwrap();
+    assert_eq!(restored_after_restart.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&restored_after_restart.body).unwrap()["result"],
+        accepted_json["result"]
+    );
+
+    let source_after = request(
+        &source.address,
+        "GET",
+        &operation_path,
+        Some(&consumer),
+        None,
+    )
+    .unwrap();
+    assert_eq!(source_after.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&source_after.body).unwrap()["result"],
+        accepted_json["result"]
+    );
+    let source_retry = submit(&source, &consumer, "restore-a-j6", 3);
+    assert_eq!(source_retry.body, accepted.body);
+
+    restored.stop();
+    source.stop();
+    docker_output(
+        &container,
+        &[
+            "dropdb",
+            "--username",
+            "ratahq_process",
+            "--if-exists",
+            restore_database,
+        ],
+        None,
+    );
+}
+
+fn docker_output(container: &str, arguments: &[&str], stdin: Option<&[u8]>) -> Vec<u8> {
+    let mut command = Command::new("docker");
+    command.arg("exec");
+    if stdin.is_some() {
+        command.arg("--interactive");
+    }
+    command.arg(container).args(arguments);
+    command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    if let Some(bytes) = stdin {
+        let mut handle = child.stdin.take().unwrap();
+        let bytes = bytes.to_vec();
+        thread::spawn(move || {
+            let _ = handle.write_all(&bytes);
+        });
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "docker exec {} failed: {}",
+        arguments.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn with_database(url: &str, database: &str) -> String {
+    let (prefix, _) = url.rsplit_once('/').expect("database URL has a path");
+    format!("{prefix}/{database}")
+}
+
 fn assert_config_refusal_is_redacted() {
     let database_url = std::env::var("RATAHQ_PROCESS_DATABASE_URL").unwrap();
     let now = SystemTime::now()

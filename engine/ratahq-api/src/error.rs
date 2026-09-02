@@ -134,7 +134,11 @@ impl IntoResponse for ApiError {
         // names), not the operator's refusal vocabulary: log the detail server-side and
         // return a generic body. Every other error passes its exact text through.
         let error = if matches!(self, Self::Store(StoreError::Backend { .. })) {
-            eprintln!("ratahq-api backend failure: {self}");
+            crate::telemetry::log(
+                crate::telemetry::Level::Error,
+                "backend-failure",
+                &[("detail", serde_json::Value::from(self.to_string()))],
+            );
             "storage backend unavailable".to_owned()
         } else {
             self.to_string()

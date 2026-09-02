@@ -1,0 +1,16 @@
+# Example Prometheus configuration for one RataHQ deployment. Copy, adapt the target, and keep the
+# scrape on the internal network: `/metrics` is never published through the edge.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yaml
+
+scrape_configs:
+  - job_name: ratahq
+    metrics_path: /metrics
+    static_configs:
+      # Docker Compose: the service name on the internal `backend` network.
+      - targets: ["ratahq:8791"]
+    # Kubernetes alternative: use kubernetes_sd_configs on the `ratahq` Service port `http`.

@@ -1,0 +1,536 @@
+//! Process telemetry: structured logs, request observation and a Prometheus exposition.
+//!
+//! Everything here is deliberately dependency-free and bounded. Log lines are one JSON object
+//! per line on standard error with a closed set of static field names. Metric labels come only
+//! from the router's matched path template, the HTTP method class, the response status and the
+//! closed consumer problem vocabulary, so cardinality cannot be driven by a caller. No header,
+//! body, path parameter, database URL, token or custody value is ever recorded.
+
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    io::Write as _,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    body::{Body, to_bytes},
+    extract::{MatchedPath, Request},
+    http::{Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use serde_json::{Map, Value};
+
+/// Longest string value a log field may carry. Longer values are truncated, never dropped
+/// silently, so a diagnostic stays recognisable without becoming a payload channel.
+const MAX_FIELD_CHARS: usize = 256;
+
+/// Problem bodies are small; anything larger is not one of ours and is left untouched.
+const MAX_PROBLEM_BYTES: usize = 64 * 1024;
+
+/// Fixed request-duration histogram buckets in seconds.
+pub const DURATION_BUCKETS: [f64; 10] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+
+/// Readiness components exported as `ratahq_readiness{component=...}` gauges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Component {
+    Accepting,
+    Database,
+    Service,
+    Clock,
+}
+
+impl Component {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Accepting => "accepting",
+            Self::Database => "database",
+            Self::Service => "service",
+            Self::Clock => "clock",
+        }
+    }
+
+    const ALL: [Self; 4] = [Self::Accepting, Self::Database, Self::Service, Self::Clock];
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Emit one structured log line. `event` is a static, closed identifier; fields are bounded.
+pub fn log(level: Level, event: &'static str, fields: &[(&'static str, Value)]) {
+    let mut object = Map::new();
+    object.insert("ts".to_owned(), Value::from(unix_seconds_f64()));
+    object.insert("level".to_owned(), Value::from(level.label()));
+    object.insert("event".to_owned(), Value::from(event));
+    for (name, value) in fields {
+        object.insert((*name).to_owned(), bound_value(value));
+    }
+    let line = Value::Object(object).to_string();
+    let stderr = std::io::stderr();
+    let mut handle = stderr.lock();
+    let _ = handle.write_all(line.as_bytes());
+    let _ = handle.write_all(b"\n");
+}
+
+fn bound_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) if text.chars().count() > MAX_FIELD_CHARS => {
+            let mut truncated: String = text.chars().take(MAX_FIELD_CHARS).collect();
+            truncated.push_str("...[truncated]");
+            Value::String(truncated)
+        }
+        Value::Array(_) | Value::Object(_) => Value::String("[unsupported]".to_owned()),
+        other => other.clone(),
+    }
+}
+
+fn unix_seconds_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |duration| duration.as_secs_f64())
+}
+
+#[derive(Default)]
+struct Histogram {
+    buckets: [u64; DURATION_BUCKETS.len()],
+    count: u64,
+    sum: f64,
+}
+
+impl Histogram {
+    fn observe(&mut self, seconds: f64) {
+        for (index, bound) in DURATION_BUCKETS.iter().enumerate() {
+            if seconds <= *bound {
+                self.buckets[index] += 1;
+            }
+        }
+        self.count += 1;
+        self.sum += seconds;
+    }
+}
+
+#[derive(Default)]
+struct RequestTables {
+    requests: BTreeMap<(String, &'static str, u16), u64>,
+    problems: BTreeMap<String, u64>,
+    durations: BTreeMap<String, Histogram>,
+}
+
+/// Process-wide metric registry. Counters only increase; gauges reflect the latest observation.
+pub struct Metrics {
+    tables: Mutex<RequestTables>,
+    readiness: [AtomicU64; Component::ALL.len()],
+    clock_drift_millis: AtomicI64,
+    clock_steps_backward: AtomicU64,
+    clock_steps_forward: AtomicU64,
+    process_start_seconds: f64,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        Self {
+            tables: Mutex::new(RequestTables::default()),
+            readiness: Default::default(),
+            clock_drift_millis: AtomicI64::new(0),
+            clock_steps_backward: AtomicU64::new(0),
+            clock_steps_forward: AtomicU64::new(0),
+            process_start_seconds: unix_seconds_f64(),
+        }
+    }
+
+    fn tables(&self) -> std::sync::MutexGuard<'_, RequestTables> {
+        self.tables
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn record_request(&self, route: &str, method: &Method, status: StatusCode, seconds: f64) {
+        let mut tables = self.tables();
+        *tables
+            .requests
+            .entry((route.to_owned(), method_class(method), status.as_u16()))
+            .or_insert(0) += 1;
+        tables
+            .durations
+            .entry(route.to_owned())
+            .or_default()
+            .observe(seconds);
+    }
+
+    pub fn record_problem(&self, code: &str) {
+        let code = if crate::consumer::consumer_problem_status(code).is_some() {
+            code
+        } else {
+            "unregistered"
+        };
+        *self.tables().problems.entry(code.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn set_readiness(&self, component: Component, healthy: bool) {
+        self.readiness[component as usize].store(u64::from(healthy), Ordering::Release);
+    }
+
+    pub fn readiness(&self, component: Component) -> bool {
+        self.readiness[component as usize].load(Ordering::Acquire) == 1
+    }
+
+    pub fn record_clock_drift(&self, drift_millis: i64) {
+        self.clock_drift_millis
+            .store(drift_millis, Ordering::Release);
+    }
+
+    pub fn record_clock_step(&self, drift_millis: i64) {
+        if drift_millis < 0 {
+            self.clock_steps_backward.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.clock_steps_forward.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Render the Prometheus text exposition (version 0.0.4).
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_build_info Build identity of the running process.\n# TYPE ratahq_build_info gauge\nratahq_build_info{{version=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_process_start_time_seconds Unix time at which the process started.\n# TYPE ratahq_process_start_time_seconds gauge\nratahq_process_start_time_seconds {}",
+            self.process_start_seconds
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_readiness Readiness component state; 1 is healthy.\n# TYPE ratahq_readiness gauge"
+        );
+        for component in Component::ALL {
+            let _ = writeln!(
+                out,
+                "ratahq_readiness{{component=\"{}\"}} {}",
+                component.label(),
+                u8::from(self.readiness(component))
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_clock_drift_seconds Last observed wall-clock drift relative to the monotonic clock since start.\n# TYPE ratahq_clock_drift_seconds gauge\nratahq_clock_drift_seconds {}",
+            self.clock_drift_millis.load(Ordering::Acquire) as f64 / 1000.0
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_clock_steps_total Wall-clock steps beyond tolerance detected since start.\n# TYPE ratahq_clock_steps_total counter\nratahq_clock_steps_total{{direction=\"backward\"}} {}\nratahq_clock_steps_total{{direction=\"forward\"}} {}",
+            self.clock_steps_backward.load(Ordering::Relaxed),
+            self.clock_steps_forward.load(Ordering::Relaxed)
+        );
+
+        let tables = self.tables();
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_http_requests_total Consumer HTTP requests by matched route, method and status.\n# TYPE ratahq_http_requests_total counter"
+        );
+        for ((route, method, status), count) in &tables.requests {
+            let _ = writeln!(
+                out,
+                "ratahq_http_requests_total{{route=\"{}\",method=\"{method}\",status=\"{status}\"}} {count}",
+                escape(route)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_http_problems_total Typed problem responses by closed consumer code.\n# TYPE ratahq_http_problems_total counter"
+        );
+        for (code, count) in &tables.problems {
+            let _ = writeln!(
+                out,
+                "ratahq_http_problems_total{{code=\"{}\"}} {count}",
+                escape(code)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_http_request_duration_seconds Consumer request latency by matched route.\n# TYPE ratahq_http_request_duration_seconds histogram"
+        );
+        for (route, histogram) in &tables.durations {
+            let route = escape(route);
+            for (index, bound) in DURATION_BUCKETS.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "ratahq_http_request_duration_seconds_bucket{{route=\"{route}\",le=\"{bound}\"}} {}",
+                    histogram.buckets[index]
+                );
+            }
+            let _ = writeln!(
+                out,
+                "ratahq_http_request_duration_seconds_bucket{{route=\"{route}\",le=\"+Inf\"}} {}",
+                histogram.count
+            );
+            let _ = writeln!(
+                out,
+                "ratahq_http_request_duration_seconds_sum{{route=\"{route}\"}} {}",
+                histogram.sum
+            );
+            let _ = writeln!(
+                out,
+                "ratahq_http_request_duration_seconds_count{{route=\"{route}\"}} {}",
+                histogram.count
+            );
+        }
+        out
+    }
+}
+
+fn escape(label: &str) -> String {
+    label
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn method_class(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        Method::PATCH => "PATCH",
+        _ => "OTHER",
+    }
+}
+
+static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
+
+/// The one process registry.
+pub fn metrics() -> &'static Metrics {
+    &METRICS
+}
+
+/// Route label for requests that matched no route template.
+pub const UNMATCHED_ROUTE: &str = "unmatched";
+
+/// Outermost consumer middleware. It records the matched route template, method class, status,
+/// latency and, for typed problems, the closed problem code; then emits one request log line.
+/// It never reads request headers or bodies and never records path parameter values.
+pub async fn observe_request(request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = request.method().clone();
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or(UNMATCHED_ROUTE, MatchedPath::as_str)
+        .to_owned();
+    let response = next.run(request).await;
+    let status = response.status();
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let (response, code) = extract_problem_code(response).await;
+    let seconds = started.elapsed().as_secs_f64();
+
+    let registry = metrics();
+    registry.record_request(&route, &method, status, seconds);
+    if let Some(code) = &code {
+        registry.record_problem(code);
+    }
+    let level = if status.is_server_error() {
+        Level::Error
+    } else if status.is_client_error() {
+        Level::Warn
+    } else {
+        Level::Info
+    };
+    log(
+        level,
+        "http-request",
+        &[
+            ("request_id", Value::from(request_id)),
+            ("method", Value::from(method_class(&method))),
+            ("route", Value::from(route)),
+            ("status", Value::from(status.as_u16())),
+            ("code", Value::from(code)),
+            (
+                "duration_ms",
+                Value::from((seconds * 1000.0).round().max(0.0) as u64),
+            ),
+        ],
+    );
+    response
+}
+
+async fn extract_problem_code(response: Response) -> (Response, Option<String>) {
+    let is_problem = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value == "application/problem+json");
+    if !is_problem {
+        return (response, None);
+    }
+    let (parts, body) = response.into_parts();
+    match to_bytes(body, MAX_PROBLEM_BYTES).await {
+        Ok(bytes) => {
+            let code = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| value.get("code")?.as_str().map(str::to_owned));
+            (Response::from_parts(parts, Body::from(bytes)), code)
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Some("serialization".to_owned()),
+        ),
+    }
+}
+
+/// `GET /metrics` handler. Plain text, never cached, no caller-influenced content.
+pub async fn metrics_handler() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        metrics().render(),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use axum::{Router, middleware, routing::get};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[test]
+    fn log_fields_are_bounded_and_flat() {
+        let long = "x".repeat(MAX_FIELD_CHARS + 10);
+        assert!(matches!(
+            bound_value(&Value::from(long)),
+            Value::String(text) if text.ends_with("...[truncated]")
+                && text.chars().count() == MAX_FIELD_CHARS + "...[truncated]".len()
+        ));
+        assert_eq!(
+            bound_value(&serde_json::json!({"nested": true})),
+            Value::from("[unsupported]")
+        );
+        assert_eq!(bound_value(&Value::from(7)), Value::from(7));
+    }
+
+    #[test]
+    fn histogram_is_cumulative() {
+        let mut histogram = Histogram::default();
+        histogram.observe(0.003);
+        histogram.observe(0.3);
+        histogram.observe(9.0);
+        assert_eq!(histogram.count, 3);
+        assert_eq!(histogram.buckets[0], 1);
+        assert_eq!(histogram.buckets[6], 2);
+        assert_eq!(histogram.buckets[DURATION_BUCKETS.len() - 1], 2);
+    }
+
+    #[test]
+    fn unregistered_problem_codes_collapse_to_one_label() {
+        let registry = Metrics::new();
+        registry.record_problem("invalid-client");
+        registry.record_problem("caller-chosen-junk");
+        registry.record_problem("another-junk");
+        let rendered = registry.render();
+        assert!(rendered.contains("ratahq_http_problems_total{code=\"invalid-client\"} 1"));
+        assert!(rendered.contains("ratahq_http_problems_total{code=\"unregistered\"} 2"));
+        assert!(!rendered.contains("caller-chosen-junk"));
+    }
+
+    #[test]
+    fn readiness_and_clock_gauges_render() {
+        let registry = Metrics::new();
+        registry.set_readiness(Component::Database, true);
+        registry.record_clock_drift(-2500);
+        registry.record_clock_step(-2500);
+        let rendered = registry.render();
+        assert!(rendered.contains("ratahq_readiness{component=\"database\"} 1"));
+        assert!(rendered.contains("ratahq_readiness{component=\"clock\"} 0"));
+        assert!(rendered.contains("ratahq_clock_drift_seconds -2.5"));
+        assert!(rendered.contains("ratahq_clock_steps_total{direction=\"backward\"} 1"));
+    }
+
+    #[tokio::test]
+    async fn middleware_labels_by_route_template_not_path_value() {
+        let app = Router::new()
+            .route(
+                "/things/{id}",
+                get(|| async {
+                    crate::error::ApiError::TypedRefusal {
+                        status: StatusCode::NOT_FOUND,
+                        code: "operation-not-found",
+                        detail: "unavailable".to_owned(),
+                    }
+                }),
+            )
+            .layer(middleware::from_fn(observe_request));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/things/secret-value-1234")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "operation-not-found"
+        );
+        let rendered = metrics().render();
+        assert!(rendered.contains(
+            "ratahq_http_requests_total{route=\"/things/{id}\",method=\"GET\",status=\"404\"}"
+        ));
+        assert!(rendered.contains("ratahq_http_problems_total{code=\"operation-not-found\"}"));
+        assert!(!rendered.contains("secret-value-1234"));
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_is_plain_text_and_uncached() {
+        let response = metrics_handler().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("ratahq_build_info")
+        );
+    }
+}

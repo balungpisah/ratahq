@@ -14,6 +14,10 @@ The process accepts exactly two bootstrap environment variables:
   real deployment, and must not appear in the JSON, logs, image, ConfigMap, command line, or
   incident record.
 
+One optional tuning variable, `RATAHQ_CLOCK_STEP_TOLERANCE_MILLIS`, exists for evidence runs
+only (see "Time health"). It carries no secret and no authority; a production deployment leaves
+it unset.
+
 The version 1 JSON requires `listen_address`, HTTPS `public_issuer`, non-empty
 `public_audience`, governed `operator_id`, stable `instance_id`, `custody_bundle`,
 `genesis_plan`, `management_bootstrap`, `max_request_bytes`, and
@@ -114,6 +118,50 @@ counts, shutdown duration, restart recovery, and migration compatibility. Alerts
 bounded and redact authorization headers, client assertions, database URLs, request bodies,
 custody material, and bootstrap content.
 
+### Exported signals
+
+The process emits exactly two telemetry channels; neither carries a header, body, path value,
+token, custody value or database URL, and the gate
+`scripts/production-consumer/check-observability.sh` refuses a build that would.
+
+- **Structured logs** on standard error, one JSON object per line with `ts`, `level`, `event`
+  and a closed field set. Lifecycle events: `startup-begin`, `startup-database-verified`,
+  `startup-service-restored`, `startup-genesis-settled`,
+  `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
+  `database-health-changed`, `service-poisoned`, `clock-stepped`, `backend-failure`,
+  `shutdown-begin` (with `reason`), `shutdown-complete` (with `shutdown_ms` and `outcome`), and
+  `process-refused`. Every consumer request logs one `http-request` event carrying
+  `request_id`, `method`, the matched `route` template, `status`, the typed problem `code` when
+  refused, and `duration_ms`. Ship these lines as-is; do not parse or enrich them at the edge.
+- **`GET /metrics`** on the process listener in Prometheus text format. It is never published by
+  the edge; scrape it from the deployment network only (`deploy/observability/prometheus.yaml.example`).
+  Exported series: `ratahq_build_info`, `ratahq_process_start_time_seconds`,
+  `ratahq_readiness{component="accepting|database|service|clock"}`,
+  `ratahq_clock_drift_seconds`, `ratahq_clock_steps_total{direction}`,
+  `ratahq_http_requests_total{route,method,status}`, `ratahq_http_problems_total{code}` over the
+  closed consumer problem vocabulary, and the `ratahq_http_request_duration_seconds` histogram
+  by route. Unregistered codes collapse into one `unregistered` label so a caller cannot grow
+  cardinality.
+
+`deploy/observability/alerts.yaml` holds the alert rules bound to those series: target down,
+readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
+authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
+exhaustion, oversized requests, dependency failures, 5xx responses and p99 latency. Load them
+unchanged; extend them only with rules over exported series. The contextual-orientation
+abstention invariant cannot be read from counters alone: deploy a synthetic prober that reads a
+known operation and exports `ratahq_contextual_probe_abstained`, which the shipped rule requires.
+
+### Time health
+
+The process compares wall-clock progress against its monotonic clock every 500 ms. A step larger
+than the tolerance (2000 ms by default; `RATAHQ_CLOCK_STEP_TOLERANCE_MILLIS` may set 100 through
+60000 for evidence runs) is a `clock-stepped` event: readiness withdraws, `ratahq_readiness{component="clock"}`
+drops to 0, `ratahq_clock_steps_total` increments, and the process exits nonzero after graceful
+shutdown so the supervisor relaunches it through the full startup reconciliation. Slew is
+tolerated because every sample re-baselines. Treat a clock step as a host time-synchronisation
+incident, not as noise: assertion windows, token expiry, idempotency ages and retention horizons
+all depend on the wall clock. Do not widen the tolerance to silence the alert.
+
 The v1 process proof starts two exact, startup-approved consumer packages under distinct live
 tenants. It proves that callers cannot supply or forge a tenant coordinate and that either
 valid consumer receives the same non-enumerating `operation-not-found` refusal when reading the
@@ -211,6 +259,19 @@ independent graceful API restart. It does not claim abrupt
 PostgreSQL crash recovery or storage-corruption recovery; those require deployment-specific
 failure injection, infrastructure evidence, and governed restore rehearsal.
 
+The same gate rehearses this section's restore procedure end to end
+(`process_proves_backup_restore_into_isolated_database`): it takes one custom-format `pg_dump`
+of the live database while the source instance keeps serving, restores it into a new isolated
+database, starts the exact same binary against it with references whose digests equal the
+source authority, and admits readiness only after migration and sealed-state verification. It
+then proves the restored instance refuses a previously consumed assertion (replay records
+survived), returns the byte-identical durable result for a read and for an identical retry,
+refuses the same key with a changed body, returns the non-enumerating `operation-not-found` for
+an unknown operation, exposes `ratahq_readiness{component="database"} 1`, survives a graceful
+restart with equal reads, and leaves the source instance's results untouched. The rehearsal
+proves the procedure and the binary's behaviour under it; it does not prove a production
+backup's encryption, custody, retention, or timing. Those remain deployment evidence.
+
 ## Rollback
 
 An image rollback is permitted only when the older binary explicitly accepts the installed
@@ -266,6 +327,22 @@ The complete local ledger is `leaf-service-state`, `leaf-client-auth`, `leaf-pos
 through G122. A release packet records each gate's command, sentinel, and final evidence;
 unchecked or pending evidence remains open even when adjacent tests pass.
 
+### Image provenance
+
+`.github/workflows/release-image.yml` builds the locked release image, pushes it to
+`ghcr.io/<owner>/ratahq` by digest, attaches a BuildKit SPDX SBOM and SLSA provenance
+attestation, signs the digest with Sigstore keyless signing, independently verifies that
+signature, scans the pushed image for fixed CRITICAL/HIGH vulnerabilities, and uploads
+`image-digest-record.json` with the digest, tags, source commit, workflow run, attestation and
+signature status. Deployments pin `ghcr.io/<owner>/ratahq@sha256:...` from that record and
+never a tag; `deploy/kubernetes/ratahq.yaml` ships with a placeholder that must be replaced.
+Verify before admission with
+`cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '^https://github.com/<owner>/ratahq/.github/workflows/release-image.yml@' <pinned reference>`.
+Keyless signing publishes the workflow identity and digest to the public Rekor log; the release
+owners must accept that or replace it with a custody-held signing key before the first governed
+release. The workflow is release-integration evidence only once it has run for the exact
+candidate digest; its existence in the repository proves nothing.
+
 The approved computation boundary derives the deterministic manifest and provenance using
 repository-approved rules. Propagation remains production-unauthorized, so the supported
 result is the explicit typed abstention `propagation-not-authorized`, not an invented trust
@@ -278,7 +355,12 @@ local completion:
 
 1. Real environment deployment evidence: image registry provenance, target PostgreSQL/TLS,
    ingress, DNS, certificate, non-rollback wall-clock/time-health controls, observability,
-   backup/restore and restart rehearsal.
+   backup/restore and restart rehearsal. The repository now supplies the mechanisms (the
+   release-image workflow, `/metrics` and structured logs with alert rules, the in-process clock
+   step monitor, and the executable restore rehearsal), but each becomes evidence only when it
+   has been run against the real host: a signed digest for the exact candidate, a scraping
+   Prometheus with the rules loaded and paging someone, a restore of a real encrypted backup
+   into an isolated database, and a time-synchronised host observed over time.
 2. Independently governed production custody and approval for the protected custody bundle,
    genesis intent, management bootstrap and any rotation ceremony.
 3. Provider/ingress integration that enforces the intended network, certificate and secret

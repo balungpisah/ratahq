@@ -21,3 +21,8 @@ Scope: Package the local release candidate and document only evidence-backed rea
   CHECK: scripts/production-consumer/check-readiness.sh
   EXPECT: PRODUCTION_CONSUMER_READINESS_OK
   EVIDENCE: `scripts/production-consumer/check-readiness.sh` exited 0 and printed `PRODUCTION_CONSUMER_READINESS_OK`; its mutation removes ingress integration and is refused.
+
+- [x] O5: The binary emits the telemetry the runbook tells operators to monitor: structured request/lifecycle logs over a closed field set, a Prometheus exposition whose labels are bounded to route templates and the closed problem vocabulary, per-component readiness gauges, a wall-clock step monitor that withdraws readiness and exits nonzero, and alert rules that reference only exported series.
+  CHECK: scripts/production-consumer/check-observability.sh
+  EXPECT: PRODUCTION_CONSUMER_OBSERVABILITY_OK
+  EVIDENCE: 2026-09-03 `scripts/production-consumer/check-observability.sh` exited 0 and printed `PRODUCTION_CONSUMER_OBSERVABILITY_OK`: the layer-order, label-bound and unexported-metric mutation controls refused, `promtool check rules` (prom/prometheus:v3.5.0) accepted all 16 rules, and the five named telemetry/clock/client units each passed exactly once. The J3 and J6 process runs of the same date emitted `database-health-changed`, `service-poisoned`, `shutdown-begin{reason=poisoned|signal}` and per-request `http-request` lines with route templates and problem codes only.

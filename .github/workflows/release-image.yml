@@ -1,0 +1,162 @@
+name: Release image
+
+# Builds the locked release image, pushes it to GHCR by digest, attaches a BuildKit SBOM and
+# SLSA provenance attestation, signs the digest with Sigstore keyless signing, scans it, verifies
+# the signature it just produced, and records the resulting digest packet as a workflow artifact.
+#
+# The digest recorded here is the only identifier a deployment may pin. Tags are convenience
+# names; `deploy/kubernetes/ratahq.yaml` and the Compose stack must reference
+# `ghcr.io/<owner>/ratahq@sha256:...` from `image-digest-record.json`.
+#
+# Sigstore keyless signing writes the signing identity (this repository and workflow) and the
+# image digest to the public Rekor transparency log. That is a governance decision for a private
+# repository; switch to a custody-held key (`cosign sign --key`) if the release owners refuse it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: release-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build-sign-scan:
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    timeout-minutes: 90
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up BuildKit
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=long,prefix=sha-
+            type=ref,event=tag
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build, attest and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Refuse an unrecorded digest
+        run: |
+          case "${{ steps.build.outputs.digest }}" in
+            sha256:[0-9a-f]*) ;;
+            *) echo "build did not report an image digest" >&2; exit 1 ;;
+          esac
+
+      - name: Verify SBOM and provenance attestations are attached
+        run: |
+          docker buildx imagetools inspect "$IMAGE@${{ steps.build.outputs.digest }}" \
+            --format '{{ json .SBOM }}' | jq -e 'if type == "object" then (.SPDX // .[]?.SPDX) != null else false end' >/dev/null
+          docker buildx imagetools inspect "$IMAGE@${{ steps.build.outputs.digest }}" \
+            --format '{{ json .Provenance }}' | jq -e 'if type == "object" then (.SLSA // .[]?.SLSA) != null else false end' >/dev/null
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4
+
+      - name: Sign the image digest (keyless)
+        env:
+          COSIGN_YES: "true"
+        run: cosign sign --recursive "$IMAGE@${{ steps.build.outputs.digest }}"
+
+      - name: Verify the signature independently of the signing step
+        run: |
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${{ github.repository }}/\.github/workflows/release-image\.yml@" \
+            "$IMAGE@${{ steps.build.outputs.digest }}" >cosign-verify.json
+
+      - name: Scan the pushed image for known vulnerabilities
+        uses: aquasecurity/trivy-action@0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          format: json
+          output: trivy-report.json
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          vuln-type: os,library
+
+      - name: Record the release digest packet
+        if: always()
+        run: |
+          [ -s cosign-verify.json ] || echo '[]' >cosign-verify.json
+          [ -s trivy-report.json ] || echo '{"note":"scan did not run"}' >trivy-report.json
+          jq -n \
+            --arg image "$IMAGE" \
+            --arg digest "${{ steps.build.outputs.digest }}" \
+            --arg tags "${{ steps.meta.outputs.tags }}" \
+            --arg commit "${{ github.sha }}" \
+            --arg ref "${{ github.ref }}" \
+            --arg run "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --arg scan_status "${{ job.status }}" \
+            --slurpfile verify cosign-verify.json \
+            '{
+              image: $image,
+              digest: $digest,
+              pinned_reference: ($image + "@" + $digest),
+              tags: ($tags | split("\n") | map(select(length > 0))),
+              source_commit: $commit,
+              source_ref: $ref,
+              workflow_run: $run,
+              attestations: ["sbom:spdx", "provenance:slsa-mode-max"],
+              signature: {scheme: "sigstore-keyless", verified: (($verify[0] // []) | length > 0)},
+              vulnerability_scan: {tool: "trivy", severities: ["CRITICAL", "HIGH"], ignore_unfixed: true, job_status: $scan_status}
+            }' >image-digest-record.json
+          {
+            echo '## Release image'
+            echo
+            echo '```json'
+            cat image-digest-record.json
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-digest-record-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 400
+          path: |
+            image-digest-record.json
+            cosign-verify.json
+            trivy-report.json

@@ -32,7 +32,7 @@ use crate::{
     },
     error::ApiError,
     extract::{IdempotencyKey, StrictJson},
-    security,
+    security, telemetry,
 };
 
 pub const MAX_TOKEN_BODY_BYTES: usize = 16 * 1024;
@@ -198,6 +198,9 @@ fn build_consumer_router<S: Store + 'static>(
             state.problem_base.clone(),
             security::harden_consumer_response,
         ))
+        // Outermost: observes the hardened response, so the recorded status, request id and
+        // problem code are exactly what the caller received.
+        .layer(middleware::from_fn(telemetry::observe_request))
         .with_state(state)
 }
 

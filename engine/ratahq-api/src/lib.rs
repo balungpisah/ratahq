@@ -49,6 +49,7 @@ pub mod dto;
 pub mod error;
 pub mod extract;
 pub mod security;
+pub mod telemetry;
 
 use std::sync::Arc;
 

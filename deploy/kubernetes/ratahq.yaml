@@ -1,6 +1,11 @@
 # Operator-supplied prerequisites (not defined here): ConfigMaps ratahq-config and
 # ratahq-genesis-plan; Secrets ratahq-custody and ratahq-database. See the runbook for exact
 # keys and custody boundaries.
+#
+# `ratahq:v1-local-build` is a placeholder. A governed deployment replaces both image fields with
+# the signed digest reference recorded by `.github/workflows/release-image.yml`
+# (`ghcr.io/<owner>/ratahq@sha256:...`) and verifies it with cosign before applying. Never pin a
+# tag. Scrape `GET /metrics` on the Service port `http` from inside the cluster only.
 apiVersion: batch/v1
 kind: Job
 metadata:

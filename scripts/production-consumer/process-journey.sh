@@ -193,6 +193,7 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         process_proves_genesis_onboarding_auth_and_bounded_isolation \
         process_proves_result_retry_conflict_restart_and_recovery \
         process_refuses_all_negative_cases_without_bypass \
+        process_proves_backup_restore_into_isolated_database \
         migration_preserves_registry_and_adds_complete_consumer_state \
         atomic_service_operation_is_concurrent_partitioned_and_restart_durable; do
         # `--nocapture` lets a spawned process write between Cargo's test name and its final
@@ -214,6 +215,7 @@ tests=(
     process_proves_genesis_onboarding_auth_and_bounded_isolation
     process_proves_result_retry_conflict_restart_and_recovery
     process_refuses_all_negative_cases_without_bypass
+    process_proves_backup_restore_into_isolated_database
 )
 
 if [ "$#" -gt 1 ]; then
@@ -224,7 +226,8 @@ if [ "$#" -eq 1 ]; then
     case "$selected_test" in
         process_proves_genesis_onboarding_auth_and_bounded_isolation | \
         process_proves_result_retry_conflict_restart_and_recovery | \
-        process_refuses_all_negative_cases_without_bypass)
+        process_refuses_all_negative_cases_without_bypass | \
+        process_proves_backup_restore_into_isolated_database)
             tests=("$selected_test")
             ;;
         *) refuse "unsupported process test: $selected_test" ;;

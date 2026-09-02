@@ -1,0 +1,171 @@
+# Prometheus alerting rules for the RataHQ Production Consumer Path v1 process.
+#
+# Every rule below is bound to a metric the binary actually exports from `GET /metrics`
+# (`engine/ratahq-api/src/telemetry.rs`). Labels are drawn only from the router's route templates,
+# method classes, status codes and the closed consumer problem vocabulary, so no rule can leak a
+# request body, header, token, path parameter or database URL into an alert.
+#
+# Scrape `/metrics` on the process listener from inside the deployment network only. The public
+# edge (`deploy/development/Caddyfile`) never forwards it.
+groups:
+  - name: ratahq-availability
+    rules:
+      - alert: RataHQTargetDown
+        expr: up{job="ratahq"} == 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "RataHQ process is not scrapeable"
+          runbook: operations/production-consumer-v1.md#steady-state-operation
+
+      - alert: RataHQNotAccepting
+        expr: ratahq_readiness{component="accepting"} == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "RataHQ has withdrawn from readiness"
+          description: "The instance is running but not admitting traffic. Check database, service and clock components."
+          runbook: operations/production-consumer-v1.md#steady-state-operation
+
+      - alert: RataHQDatabaseUnhealthy
+        expr: ratahq_readiness{component="database"} == 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "RataHQ cannot verify its PostgreSQL runtime posture"
+          description: "The periodic writable-primary and least-privilege check failed. Readiness is withdrawn until it recovers."
+          runbook: operations/production-consumer-v1.md#database-preparation-and-least-privilege
+
+      - alert: RataHQServicePoisoned
+        expr: ratahq_readiness{component="service"} == 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "RataHQ owning service is poisoned; the process is exiting for supervisor restart"
+          description: "A durable write became ambiguous. Do not edit rows; let the supervisor relaunch and reconcile by idempotency key."
+          runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
+
+  - name: ratahq-clock
+    rules:
+      - alert: RataHQClockStepped
+        expr: increase(ratahq_clock_steps_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "Host wall clock stepped beyond tolerance ({{ $labels.direction }})"
+          description: "The process withdrew readiness and exited nonzero. Investigate host time synchronisation before the supervisor's relaunch is trusted."
+          runbook: operations/production-consumer-v1.md#steady-state-operation
+
+      - alert: RataHQClockDrifting
+        expr: abs(ratahq_clock_drift_seconds) > 0.5
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Wall clock is drifting against the monotonic clock"
+          description: "Sustained drift below the step tolerance still indicates broken time synchronisation."
+
+  - name: ratahq-refusals
+    rules:
+      - alert: RataHQAuthenticationRefusalSurge
+        expr: sum(rate(ratahq_http_problems_total{code=~"invalid-client|invalid-token"}[5m])) > 1
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained client authentication refusals"
+          description: "More than one refusal per second for ten minutes. Check for a misconfigured or compromised workload credential."
+          runbook: operations/production-consumer-v1.md#rotation-and-revocation
+
+      - alert: RataHQAuthorizationOrIsolationRefusals
+        expr: sum(rate(ratahq_http_problems_total{code=~"access-denied|access_token_scope_insufficient|workload_authority_revoked|operation-not-found"}[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained authorization, revoked-authority or cross-tenant read refusals"
+          runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
+
+      - alert: RataHQStaleAuthorityRefusals
+        expr: sum(rate(ratahq_http_problems_total{code=~"authority-stale|workload_authority_stale|client-lifecycle-stale|permit-stale|idempotency-window-stale"}[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained stale-authority refusals; a caller is retrying with outdated epochs"
+          runbook: operations/production-consumer-v1.md#rotation-and-revocation
+
+      - alert: RataHQIdempotencyConflicts
+        expr: increase(ratahq_http_problems_total{code="idempotency-conflict"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: warn
+        annotations:
+          summary: "A caller reused an idempotency key with a different request"
+          description: "Preserve the refusal and investigate the caller. Never delete the prior operation."
+          runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
+
+      - alert: RataHQCapacityExhausted
+        expr: increase(ratahq_http_problems_total{code=~".*-capacity-exhausted"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "Retention-bounded capacity ({{ $labels.code }}) is exhausted"
+          description: "The service-owned retention policy is saturating. Do not delete rows by hand; review the configured bounds."
+
+      - alert: RataHQRequestSizeRefusals
+        expr: sum(rate(ratahq_http_problems_total{code="payload-too-large"}[5m])) > 0.5
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained oversized-request refusals"
+
+      - alert: RataHQDependencyUnavailable
+        expr: sum(rate(ratahq_http_problems_total{code="dependency-unavailable"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Consumer requests are failing on a backend dependency"
+
+      - alert: RataHQServerErrors
+        expr: sum(rate(ratahq_http_requests_total{status=~"5.."}[5m])) > 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "RataHQ is returning 5xx responses"
+
+  - name: ratahq-latency
+    rules:
+      - alert: RataHQSlowRequests
+        expr: |
+          histogram_quantile(0.99, sum by (le, route) (rate(ratahq_http_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "p99 latency above one second on {{ $labels.route }}"
+
+  - name: ratahq-contextual-orientation
+    rules:
+      # The v1 service must always abstain. A non-abstaining response cannot be observed through
+      # metrics alone; this rule exists so the deployment does not silently lack the control the
+      # runbook demands. Pair it with a synthetic probe that asserts
+      # `contextual_orientation.outcome.reason == "propagation-not-authorized"` on a known operation.
+      - alert: RataHQContextualProbeMissing
+        expr: absent(ratahq_contextual_probe_abstained)
+        for: 30m
+        labels:
+          severity: warn
+        annotations:
+          summary: "No synthetic probe is asserting contextual-orientation abstention"
+          description: "Deploy the probe and export ratahq_contextual_probe_abstained{instance} = 1 when the abstention holds, 0 otherwise."
+          runbook: operations/production-consumer-v1.md#deferred-contextual-orientation-release-authority

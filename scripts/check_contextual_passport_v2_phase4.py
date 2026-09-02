@@ -65,6 +65,7 @@ ALLOWED_WORKSPACE_FAILURES = {
     "process_proves_genesis_onboarding_auth_and_bounded_isolation",
     "process_proves_result_retry_conflict_restart_and_recovery",
     "process_refuses_all_negative_cases_without_bypass",
+    "process_proves_backup_restore_into_isolated_database",
     "explicit_migration_and_runtime_verification_are_separated",
     "runtime_readiness_requires_primary_writable_and_least_privilege_dml",
     "migration_preserves_registry_and_adds_complete_consumer_state",
