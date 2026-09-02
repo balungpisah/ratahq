@@ -601,6 +601,7 @@ are executable and passing.
 - [x] Keep raw consumer content external by default and enforce protected-reference access.
 - [x] Enforce application handles, canonical continuity, shared control budgets, and nondisclosure.
 - [x] Prove rebuild, replay, rollback, stale snapshot, and erasure/tombstone behavior.
+- [x] Phase 3 gate `G123` executable and passing; signed off by the repository owner on 2026-09-02.
 
 ### Phase 4 — Reliability and stewardship derivation
 
@@ -840,9 +841,10 @@ comparator selection, no v2 database-served score, API, fixture, parameter, proj
 behavior exists, the `DurableEvidenceLedger` and `UnifiedEvidenceLedger` remain an admission and
 persistence boundary only and derive no score, and production still returns direct evidence plus
 typed `propagation-not-authorized`. The next permitted action is Phase 4 reliability and stewardship
-derivation, permitted only once the Phase 3 gate is executable and passing and signed off; the gate
-is executable and passing as of 2026-09-02, and sign-off is a separate governance act that this
-document does not perform. The review-hardening round recorded above is hardening only: it
+derivation, permitted only once the Phase 3 gate is executable and passing and signed off. The gate
+is executable and passing as of 2026-09-02 (`G123`, leaf 5/5, commit `11a8469`), and the repository
+owner signed Phase 3 off on 2026-09-02. Phase 4 may therefore begin. The sign-off covers the Phase 3
+internal foundation only; it is not a production, pilot, or external authorization. The review-hardening round recorded above is hardening only: it
 authorizes no Phase 4, no production activation, and no external pilot. Approval of this plan, the
 research decision, or the Phase 1, Phase 2, or Phase 3 implementation does not authorize a concealed
 evaluation, external pilot, person-facing contextual output, production activation, or relaxation of

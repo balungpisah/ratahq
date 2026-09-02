@@ -1393,3 +1393,7 @@ Depth: tree 3   Mode: solo implementation plus separate adversarial review
   adapter suite 23/23 with no skips. Hardening only: it authorizes no Phase 4, no production
   activation, and no external pilot, and the direct-evidence/`propagation-not-authorized` boundary
   is unchanged.
+- 2026-09-02: Phase 3 signed off by the repository owner after `G123` passed 5/5 and commit
+  `11a8469` landed. Phase 4 reliability and stewardship derivation is the next permitted action,
+  starting from the Phase 0 research candidate. Internal sign-off only; no production, pilot, or
+  external authorization.
