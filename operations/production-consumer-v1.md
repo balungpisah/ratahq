@@ -373,3 +373,11 @@ local completion:
 
 These dependencies prevent a claim of actual production admission. They do not erase locally
 passing engineering evidence, and locally passing tests do not satisfy them.
+
+The repository-owned preparation for those dependencies lives under
+`operations/production-admission/`: the engineering procedure names the exact real-environment
+evidence to collect, the operations agreement supplies role/rota/escalation/access/rotation/
+break-glass templates, and the governance contract supplies independent-review, custody-ceremony,
+and signed-admission records. `scripts/production-admission/check-all.sh` verifies that these
+mechanisms and templates are complete and that their tracked status remains `NOT_ADMITTED` while
+external evidence and assignments are absent.

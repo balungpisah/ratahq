@@ -49,6 +49,7 @@ bash scripts/test_production_docs.sh
 bash scripts/test_readiness_gates.sh
 python3 scripts/check_contextual_passport_v2_phase5.py --all
 bash scripts/production-consumer/run-scoped-gates.sh all
+bash scripts/production-admission/check-all.sh
 ```
 
 The readiness and production-consumer aggregates create disposable PostgreSQL containers and fail if Docker is unavailable or a database test does not execute. Filtered release-ledger tests use `scripts/production-consumer/run-named-test.sh`, which refuses Cargo's otherwise-successful zero-test result. These same aggregates run in GitHub Actions.
@@ -69,3 +70,12 @@ engine/target/debug/ratahq-consumer --help
 The [development deployment guide](deploy/development/README.md) documents the public route policy,
 SSH-tunneled management workflow, and key-custody boundary. Browser frontends are not trusted
 clients: Raya and Rakan must keep RataHQ private keys and bearer tokens in their backends.
+
+## Production admission
+
+The repository includes an executable [engineering evidence procedure](operations/production-admission/engineering.md),
+[operations agreement](operations/production-admission/operations.md), and
+[governance contract](operations/production-admission/governance.md). Their machine-readable
+[status ledger](operations/production-admission/evidence.json) intentionally reports
+`NOT_ADMITTED`: templates and locally passing mechanisms do not establish real-host evidence,
+assigned operators, independent review, governed custody, or accountable signatures.

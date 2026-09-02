@@ -685,3 +685,25 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/contextual-passport-v2-phase5/leaf-room-moderation.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): service 134/134 with 13 required tests, exact newcomer/control baselines and independently proven individual/control/principal/reciprocal bonus caps, frozen pre-vote epochs, strict policy/Passport separation, governor-authenticated grouping, byte-identical replay, workspace strict checks, all prior gates, and Phase 3 disposable PostgreSQL 23/23. Projection only; no Phase 6 or production authorization.
+
+## Production admission preparation
+
+- [x] G126: Every repository-owned engineering mechanism and real-environment evidence check needed for admission is executable without treating an unrun mechanism as evidence.
+  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/leaf-engineering.md
+  EXPECT: /ALL MET/
+  EVIDENCE: The engineering leaf reports `ALL MET (3 met)`: Compose configuration validates with pinned Prometheus/Alertmanager tools; live private containers became healthy, loaded 5 groups/16 rules and one Alertmanager; the 19-control evidence ledger and fail-closed mutation checks pass. Real host/image/clock/alert/backup evidence remains pending.
+
+- [x] G127: On-call, escalation, communications, access review, rotation, break-glass, and governed key custody have complete operating templates that expose all unassigned human decisions.
+  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/leaf-operations.md
+  EXPECT: /ALL MET/
+  EVIDENCE: The operations leaf reports `ALL MET (3 met)` for a complete agreement and machine-checked roster. Eleven primary/alternate assignments, real channels, acceptances, inventories and drill receipts are intentionally `UNASSIGNED` and continue to block admission.
+
+- [x] G128: Independent review, custody ceremony, and signed admission have complete governance contracts that cannot self-attest independence or approval.
+  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/leaf-governance.md
+  EXPECT: /ALL MET/
+  EVIDENCE: The governance leaf reports `ALL MET (3 met)` for separate security/privacy review, three custody-ceremony, and exact-artifact signed-admission contracts. The template is fixed to reject, all prerequisites are false, and no identities or signatures are asserted.
+
+- [x] G129: Production-admission preparation is complete while actual admission remains fail-closed pending external evidence, named operators, independent reviewers, and accountable signatures.
+  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/root.md
+  EXPECT: /ALL MET/
+  EVIDENCE: The preparation root reports `ALL MET (4 met)` and the aggregate reports `PRODUCTION_ADMISSION_PREPARATION_OK` together with `PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED`. This closes repository preparation only, not any human or real-environment release gate.

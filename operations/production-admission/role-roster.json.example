@@ -1,0 +1,75 @@
+{
+  "document_status": "TEMPLATE_NOT_ADMISSION_EVIDENCE",
+  "admission_status": "NOT_ADMITTED",
+  "environment": "UNASSIGNED",
+  "service": "ratahq-production-consumer-v1",
+  "effective_at": "UNASSIGNED",
+  "expires_at": "UNASSIGNED",
+  "timezone": "UNASSIGNED",
+  "operations_agreement_version": "UNASSIGNED",
+  "accountable_roles": {
+    "operations_owner": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "on_call": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "incident_commander": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "technical_lead": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "communications_lead": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "scribe": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "access_owner": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "secret_custodian_a": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "secret_custodian_b": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "security_privacy_lead": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" },
+    "release_approver": { "primary": "UNASSIGNED", "alternate": "UNASSIGNED", "primary_acceptance_ref": "UNASSIGNED", "alternate_acceptance_ref": "UNASSIGNED" }
+  },
+  "on_call_rota": {
+    "coverage_window": "UNASSIGNED",
+    "schedule_system_ref": "UNASSIGNED",
+    "primary_schedule_ref": "UNASSIGNED",
+    "secondary_schedule_ref": "UNASSIGNED",
+    "escalation_policy_ref": "UNASSIGNED",
+    "last_acceptance_evidence_ref": "UNASSIGNED",
+    "next_review_at": "UNASSIGNED"
+  },
+  "communications": {
+    "paging_receiver_ref": "UNASSIGNED",
+    "private_incident_channel_ref": "UNASSIGNED",
+    "private_channel_access_review_ref": "UNASSIGNED",
+    "public_status_channel_ref": "UNASSIGNED",
+    "public_status_publisher_identity_ref": "UNASSIGNED",
+    "legal_regulatory_escalation_ref": "UNASSIGNED",
+    "provider_escalation_ref": "UNASSIGNED"
+  },
+  "control_records": {
+    "access_inventory_ref": "UNASSIGNED",
+    "last_access_review_evidence_ref": "UNASSIGNED",
+    "next_access_review_at": "UNASSIGNED",
+    "secret_inventory_ref": "UNASSIGNED",
+    "last_secret_review_evidence_ref": "UNASSIGNED",
+    "next_secret_review_at": "UNASSIGNED",
+    "break_glass_capability_ref": "UNASSIGNED",
+    "break_glass_last_drill_evidence_ref": "UNASSIGNED",
+    "bootstrap_manager_transfer_procedure_ref": "UNASSIGNED",
+    "bootstrap_manager_last_drill_evidence_ref": "UNASSIGNED",
+    "evidence_store_ref": "UNASSIGNED",
+    "retention_policy_ref": "UNASSIGNED"
+  },
+  "drills": {
+    "paging_escalation_last_evidence_ref": "UNASSIGNED",
+    "incident_command_handoff_last_evidence_ref": "UNASSIGNED",
+    "communications_redaction_last_evidence_ref": "UNASSIGNED",
+    "access_revocation_last_evidence_ref": "UNASSIGNED",
+    "secret_rotation_last_evidence_ref": "UNASSIGNED",
+    "break_glass_last_evidence_ref": "UNASSIGNED",
+    "bootstrap_manager_transfer_last_evidence_ref": "UNASSIGNED",
+    "backup_restore_reconciliation_last_evidence_ref": "UNASSIGNED",
+    "next_due_at": "UNASSIGNED",
+    "open_corrective_actions_ref": "UNASSIGNED"
+  },
+  "approval": {
+    "operations_owner_signature_ref": "UNASSIGNED",
+    "security_privacy_lead_signature_ref": "UNASSIGNED",
+    "release_approver_signature_ref": "UNASSIGNED",
+    "approved_at": "UNASSIGNED",
+    "review_trigger_record_ref": "UNASSIGNED"
+  },
+  "admission_rule": "Templates, UNASSIGNED values, missing alternates, unaccepted schedules, unprovisioned channels, and absent drill evidence do not satisfy production admission."
+}

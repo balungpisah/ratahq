@@ -1,9 +1,10 @@
 # Development deployment
 
-This Compose stack runs RataHQ, PostgreSQL, and a restricted HTTPS consumer edge on one development
-host. It is a trial environment, not production-admission evidence. PostgreSQL traffic remains on
-an internal Docker network. Private client keys are generated and retained by each workload; they
-never enter the repository, bootstrap document, server, or proxy.
+This Compose stack runs RataHQ, PostgreSQL, Prometheus, Alertmanager, and a restricted HTTPS consumer
+edge on one development host. It is a trial environment, not production-admission evidence.
+PostgreSQL and observability traffic remain on an internal Docker network. Private client keys are
+generated and retained by each workload; they never enter the repository, bootstrap document,
+server, or proxy.
 
 ## Edge policy
 
@@ -75,3 +76,10 @@ curl --fail --silent --show-error "https://${DEVELOPMENT_DOMAIN}/readyz"
 The first PostgreSQL initialization creates separate migration and runtime roles. The migration
 container applies embedded migrations, and the one-shot grant container removes schema creation
 rights and grants only the runtime table contract before RataHQ starts.
+
+Prometheus scrapes the internal `/metrics` endpoint, loads
+`deploy/observability/alerts.yaml`, and sends firing alerts to Alertmanager. Neither service has a
+host port or public Caddy route. The shipped Alertmanager receiver retains alerts for local
+inspection but deliberately pages nobody. Before production admission, replace it in the governed
+deployment with the assigned paging receiver, send a synthetic alert through the complete route,
+and retain the receiver acknowledgement in the production evidence packet.

@@ -1414,3 +1414,29 @@ Depth: tree 3   Mode: solo implementation plus separate adversarial review
   grouping under the continuity governor, and carries complete replay lineage. The 13 required tests
   run within a 134/134 service suite and gate `G125` is 5/5. Phase 5 projection only; authorizes no
   Phase 6, production activation, external pilot, or relaxation of `propagation-not-authorized`.
+
+## Production admission preparation
+
+Depth: tree 4   Mode: orchestrated
+
+### Contract
+
+- Repository work may make a control executable or a decision fillable; it cannot claim that CI ran, DNS resolves, a certificate is live, a real encrypted backup restored, an alert paged a person, an operator accepted duty, an independent reviewer approved, or a custody/admission ceremony occurred.
+- Prometheus and Alertmanager are part of the development-host stack, remain internal, load the shipped rules/configuration, persist their state, and expose health only through Docker health checks.
+- Evidence is machine-readable, exact-artifact-bound, timestamped, and fail-closed. Missing, expired, malformed, self-attested, or mismatched evidence remains pending.
+- Operations artifacts name accountable role fields, alternates, channels, schedules, escalation timers, dual-control actions, abort conditions, drills, and retained records. Unassigned fields block admission.
+- Governance artifacts require independent security/privacy dispositions, separated custody roles, an exact candidate/evidence packet, expiry/re-review triggers, and accountable signatures. Templates are never signatures.
+- No push, workflow dispatch, DNS change, production host action, production backup access, key movement, external notification, or signature is performed without explicit approval and credentials.
+
+### Tree
+
+- 15 Prepare all production-admission groups without false completion .... G126–G129
+  - 15.1 Wire engineering controls and evidence validation ............... `gates/production-admission/leaf-engineering.md`
+  - 15.2 Prepare accountable operating agreements and procedures ......... `gates/production-admission/leaf-operations.md`
+  - 15.3 Prepare independent governance and ceremony contracts ........... `gates/production-admission/leaf-governance.md`
+  - 15.4 Integrate status truth, checks, documentation, and handoff ........ `gates/production-admission/root.md`
+
+### Status log
+
+- 2026-09-02: Opened production-admission preparation after the local consumer candidate closed observability, clock, restore-rehearsal, image-workflow, and client-error mechanisms but still lacked real-host evidence, assigned operations, independent review, governed custody, and signed admission.
+- 2026-09-02: Repository preparation closed at G126–G129. Prometheus and Alertmanager configuration passed pinned-tool checks and a live private-container startup loaded 5 rule groups/16 rules with one active Alertmanager. Complete operations and governance templates, a 19-control status ledger, and fail-closed mutation checks now pass. Actual status remains `NOT_ADMITTED`: 13 external controls still require a signed image, real host/TLS/clock/alert/backup evidence, accepted operators and channels, drills and governed key custody, independent security/privacy reviews, a custody ceremony, and accountable admission signatures.

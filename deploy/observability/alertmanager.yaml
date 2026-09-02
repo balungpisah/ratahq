@@ -1,0 +1,17 @@
+# Development receiver only. It proves routing and retains alerts in Alertmanager's UI/API; it
+# does not page a human. Production admission requires replacing this receiver with a governed
+# paging integration and preserving a successful delivery receipt.
+route:
+  receiver: development-retained-alerts
+  group_by: [alertname, instance]
+  group_wait: 10s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: development-retained-alerts
+
+inhibit_rules:
+  - source_matchers: ['severity="page"']
+    target_matchers: ['severity="warn"']
+    equal: [alertname, instance]

@@ -76,11 +76,12 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Refuse an unrecorded digest
+        shell: bash
         run: |
-          case "${{ steps.build.outputs.digest }}" in
-            sha256:[0-9a-f]*) ;;
-            *) echo "build did not report an image digest" >&2; exit 1 ;;
-          esac
+          if [[ ! "${{ steps.build.outputs.digest }}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "build did not report an exact sha256 image digest" >&2
+            exit 1
+          fi
 
       - name: Verify SBOM and provenance attestations are attached
         run: |
