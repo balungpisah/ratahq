@@ -129,6 +129,7 @@ pub mod error;
 pub mod evidence_contracts;
 pub mod evidence_persistence;
 pub mod persistence;
+pub mod reliability_derivation;
 pub mod service;
 
 pub use client_auth::{
@@ -205,6 +206,17 @@ pub use consumer::{
 };
 pub use error::ServiceError;
 pub use persistence::{DurableGenesisReceipt, PersistedService};
+pub use reliability_derivation::{
+    AdverseMaterialSummary, BaselineMode, CalibrationRule, DerivationCaps, DerivedReliability,
+    DisabledSuccessor, ExactContextFallback, MappingLineage, PASSPORT_DERIVATION_PARAMETER_SCHEMA,
+    PassportDerivationParameterSet, PassportDerivationParameterSetContent, PublishedReliability,
+    RELIABILITY_METHOD_ID, RELIABILITY_SNAPSHOT_SCHEMA, ReliabilityAbstentionReason,
+    ReliabilityComparators, ReliabilityCounts, ReliabilityDerivationError,
+    ReliabilityDerivationInput, ReliabilityKey, ReliabilitySnapshot, ReliabilitySnapshotContent,
+    SnapshotRecordLineage, StewardshipDeclaration, StewardshipKind, StewardshipSummary,
+    TRIAL_ELIGIBILITY_DECLARATION_SCHEMA, TrialEligibilityDeclaration,
+    TrialEligibilityDeclarationContent, derive_reliability_snapshot, verify_snapshot,
+};
 pub use service::{
     InstanceId, LocalGenesisApproval, RataHqService, RequestedPermission, SealedServiceState,
     ServiceConfig,

@@ -2,8 +2,8 @@
 
 Status: Phase 0 research decision recorded; Phase 1 contract implementation complete; Phase 2
 evidence objects and lifecycle implementation complete; Phase 3 persistence and authorization
-implementation complete; Phase 4 reliability and stewardship derivation may begin only once the
-Phase 3 gates are signed off.
+implementation complete; Phase 4 reliability and stewardship derivation complete and gated; Phase 5
+remains unauthorized.
 
 Date frozen for reread: 2026-09-01.
 
@@ -605,12 +605,12 @@ are executable and passing.
 
 ### Phase 4 — Reliability and stewardship derivation
 
-- [ ] Implement the selected conservative reliability candidate families with exact/reproducible
+- [x] Implement the selected conservative reliability candidate families with exact/reproducible
       arithmetic where practical.
-- [ ] Implement favorable/adverse separation, uncertainty, minimum support, calibration, recency,
+- [x] Implement favorable/adverse separation, uncertainty, minimum support, calibration, recency,
       default-disabled transfer/decay successors, independence, and group caps.
-- [ ] Implement separately bounded field stewardship without double counting.
-- [ ] Materialize only reproducible Reliability Snapshots with complete lineage.
+- [x] Implement separately bounded field stewardship without double counting.
+- [x] Materialize only reproducible Reliability Snapshots with complete lineage.
 
 ### Phase 5 — Room moderation projection
 
@@ -836,16 +836,42 @@ suite ran 23/23 with zero skips. The executable Phase 3 gate is
 `gates/contextual-passport-v2-phase3/leaf-persistence.md` (root `G123`), run by
 `scripts/check_contextual_passport_v2_phase3.py`.
 
-Nothing from Phase 4 onward has been implemented: no reliability or stewardship derivation, no
-comparator selection, no v2 database-served score, API, fixture, parameter, projection, or production
-behavior exists, the `DurableEvidenceLedger` and `UnifiedEvidenceLedger` remain an admission and
-persistence boundary only and derive no score, and production still returns direct evidence plus
-typed `propagation-not-authorized`. The next permitted action is Phase 4 reliability and stewardship
-derivation, permitted only once the Phase 3 gate is executable and passing and signed off. The gate
-is executable and passing as of 2026-09-02 (`G123`, leaf 5/5, commit `11a8469`), and the repository
-owner signed Phase 3 off on 2026-09-02. Phase 4 may therefore begin. The sign-off covers the Phase 3
-internal foundation only; it is not a production, pilot, or external authorization. The review-hardening round recorded above is hardening only: it
-authorizes no Phase 4, no production activation, and no external pilot. Approval of this plan, the
-research decision, or the Phase 1, Phase 2, or Phase 3 implementation does not authorize a concealed
-evaluation, external pilot, person-facing contextual output, production activation, or relaxation of
-the current `propagation-not-authorized` result.
+Phase 4 is implemented additively in `engine/ratahq-service/src/reliability_derivation.rs`, with the
+arithmetic and trial-input decision frozen first in
+`CONTEXTUAL-PASSPORT-V2-PHASE-4-DESIGN.md`. `PassportDerivationParameterSet` is the immutable,
+digest-bound `ratahq-passport-derivation-parameters/1` wire object. It admits the research grid
+`kappa ∈ {1, 2, 5, 10}`, `delta ∈ {0.05, 0.10}`, and three declared baseline modes; freezes
+bounded-precision Beta/Wilson evaluation; keeps recency/decay and vocabulary transfer disabled and
+the stewardship bonus at zero; and bounds every support, interval, context, mapping, cap, monitoring,
+and replay parameter. Exact `Rational` arithmetic governs counts, posterior means, caps, budgets,
+calibration deltas, and publication comparisons. Non-rational Beta quantiles and Wilson bounds use a
+frozen deterministic bounded evaluation and become outward-rounded rational grid values before any
+decision or snapshot field.
+
+The derivation reads a current governor-authenticated `EvidenceStateManifest`, authenticated available
+records through a crate-private read-only `DurableEvidenceLedger` cut, and the authenticated canonical
+continuity roster. Digest-bound trial declarations supply structured treatment, confounding,
+censoring, selective-resolution, and self-influence facts that Phase 2 did not encode; each complete
+declaration digest must be precommitted in the immutable assessment's durable protected references
+and ledger-ingested before the outcome, so post-outcome caller assertions are refused. Every typed
+assessment/outcome/terminal-resolution reference, digest, timestamp, context, authority, provenance,
+dependency, lifecycle state, and source membership handle is cross-checked against durable truth; the
+maturity denominator is computed from the durable cut rather than accepted from the caller. Copies collapse
+to one dependency cluster, all five cap classes bound effective support, unknown or plural source
+control abstains, and `shared_control_budget` is invoked only through the restricted safety requestor.
+Missing or inconclusive evidence is never failure or adverse evidence. Favorable and adverse material
+remain separate, adverse material has no numeric score, and stewardship remains an outcome-supported
+separate class whose overlap with a reliability outcome is refused and whose bonus is fixed to zero.
+
+`ReliabilitySnapshot` is the digest-bound `ratahq-reliability-snapshot/1` in-memory materialization. It
+carries complete record, method, parameter, vocabulary, mapping, control-roster, dependency-cluster,
+cutoff/epoch, evidence-manifest, and code-build lineage plus its complete replay input;
+`verify_snapshot` re-reads durable truth and requires byte-identical derivation. There is no snapshot
+store, API, fixture, database-served score, projection, or production path. The Phase 4 runner is
+`scripts/check_contextual_passport_v2_phase4.py`, its leaf is
+`gates/contextual-passport-v2-phase4/leaf-derivation.md`, and root gate `G124` is 5/5. Twenty-seven named
+Phase 4 tests cover deterministic arithmetic, exact-cut replay, all twelve anti-circularity invariants,
+all governed parameter bounds, durable trial precommit and continuity binding, stewardship double
+counting, four full-derivation matched attack classes, closed-form arithmetic references, and the Phase
+7 comparators. Phase 4 derivation only; authorizes no Phase 5, no production activation, no
+external pilot, and no relaxation of `propagation-not-authorized`.

@@ -639,7 +639,7 @@ pub enum PersistedRecord {
 }
 
 impl PersistedRecord {
-    fn record_ref(&self) -> EvidenceRecordRef {
+    pub(crate) fn record_ref(&self) -> EvidenceRecordRef {
         match self {
             Self::Event { wire } => wire.record_ref(),
             Self::Assessment { wire } => wire.record_ref(),
@@ -663,7 +663,7 @@ impl PersistedRecord {
         }
     }
 
-    fn content_digest(&self) -> &str {
+    pub(crate) fn content_digest(&self) -> &str {
         match self {
             Self::Event { wire } => wire.content_digest(),
             Self::Assessment { wire } => wire.content_digest(),
@@ -782,6 +782,19 @@ struct PersistedEvidenceEntry {
     protected_references: Vec<ProtectedContentReference>,
     retention: RetentionPolicy,
     record: PersistedRecord,
+}
+
+/// Read-only durable input for the Phase 4 derivation module. It deliberately carries only
+/// authenticated, available records and their admitted field classes; it is not a second ledger
+/// and exposes no mutation or persistence path.
+#[derive(Clone, Debug)]
+pub(crate) struct DerivationLedgerRecord {
+    pub(crate) ingested_at_unix_seconds: u64,
+    pub(crate) provenance: EvidenceProvenance,
+    pub(crate) authority: RecordAuthorityDeclaration,
+    pub(crate) protected_references: Vec<ProtectedContentReference>,
+    pub(crate) record: PersistedRecord,
+    pub(crate) status: LifecycleStatus,
 }
 
 /// One durable lifecycle transition as stored. Retention/erasure disposition is a record-level
@@ -1326,6 +1339,45 @@ impl<S: Store> DurableEvidenceLedger<S> {
         };
         let entry = decode_evidence_entry(&record_bytes)?;
         authorize_inspection(requestor, entry.record.envelope(), &entry.authority)
+    }
+
+    /// Return one authenticated read-only cut for the Phase 4 derivation module. Erased records
+    /// are omitted because their non-reconstructing tombstones cannot establish trial semantics;
+    /// a declaration that names one therefore fails its ledger cross-check rather than becoming
+    /// adverse evidence. Rebuild already authenticated the same rows before this ledger opened.
+    pub(crate) async fn derivation_records(
+        &self,
+    ) -> Result<Vec<DerivationLedgerRecord>, EvidencePersistenceError> {
+        let mut derived = Vec::new();
+        for row in self.store.list_evidence_records().await? {
+            let EvidencePayload::Available { record_bytes } = row.payload else {
+                continue;
+            };
+            let entry = decode_evidence_entry(&record_bytes)?;
+            let reference = entry.record.record_ref();
+            let status = self
+                .view
+                .status(&reference)
+                .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
+            derived.push(DerivationLedgerRecord {
+                ingested_at_unix_seconds: entry.ingested_at_unix_seconds,
+                provenance: entry.provenance,
+                authority: entry.authority,
+                protected_references: entry.protected_references,
+                record: entry.record,
+                status,
+            });
+        }
+        derived.sort_by_key(|record| record.record.record_ref());
+        Ok(derived)
+    }
+
+    /// Open the authenticated continuity roster for an internal Phase 4 run. Keeping this
+    /// crate-private preserves the Phase 3 nondisclosure boundary; no caller receives it.
+    pub(crate) async fn derivation_continuity_roster(
+        &self,
+    ) -> Result<Option<CanonicalContinuityRosterWire>, EvidencePersistenceError> {
+        open_continuity_roster(&self.store, &self.keys, &self.tenant_id).await
     }
 }
 

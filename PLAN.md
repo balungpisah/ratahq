@@ -1397,3 +1397,12 @@ Depth: tree 3   Mode: solo implementation plus separate adversarial review
   `11a8469` landed. Phase 4 reliability and stewardship derivation is the next permitted action,
   starting from the Phase 0 research candidate. Internal sign-off only; no production, pilot, or
   external authorization.
+- 2026-09-02: Contextual Passport v2 Phase 4 landed as an additive internal derivation module with
+  the design decision frozen first, immutable digest-bound parameter and snapshot wires, exact
+  rational decision arithmetic, deterministic outward-rounded Beta/Wilson bounds, authenticated
+  durable-ledger trial extraction, dependency/control budgets and all five cap classes, complete
+  typed abstention, favorable/adverse separation, zero-bonus stewardship with overlap refusal,
+  complete replay lineage, explicit Phase 7 comparators, durable trial precommit and source-continuity
+  binding, a ledger-derived maturity denominator, 27 named tests, and executable 5/5 gate
+  `G124`. Phase 4 derivation only; authorizes no Phase 5, no production activation, no external
+  pilot, and no relaxation of `propagation-not-authorized`.
