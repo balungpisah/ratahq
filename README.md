@@ -54,3 +54,18 @@ bash scripts/production-consumer/run-scoped-gates.sh all
 The readiness and production-consumer aggregates create disposable PostgreSQL containers and fail if Docker is unavailable or a database test does not execute. Filtered release-ledger tests use `scripts/production-consumer/run-named-test.sh`, which refuses Cargo's otherwise-successful zero-test result. These same aggregates run in GitHub Actions.
 
 The current knowledge-gate runner is deliberately non-circular: it verifies immutable independent-review artifacts, substantive root-gate state, current leaf ledgers, mutation alarms, and structural checks separately. Automated checks establish inventory and declared anchors, not semantic consistency; immutable human review owns that judgment. Historical `gates/*.md` files are machine-marked and excluded from current readiness. Draft cards record real open questions, not implementation authorization.
+
+## Consumer integration
+
+The `ratahq-consumer` binary generates workload-held Ed25519 credentials, exchanges
+`private_key_jwt` assertions, activates operator-preapproved applications, and submits or retrieves
+trust operations. Build it with:
+
+```sh
+cargo build --manifest-path engine/Cargo.toml --locked -p ratahq-consumer-client
+engine/target/debug/ratahq-consumer --help
+```
+
+The [development deployment guide](deploy/development/README.md) documents the public route policy,
+SSH-tunneled management workflow, and key-custody boundary. Browser frontends are not trusted
+clients: Raya and Rakan must keep RataHQ private keys and bearer tokens in their backends.

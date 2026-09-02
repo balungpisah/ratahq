@@ -16,3 +16,4 @@ __pycache__/
 # Development deployment secrets and generated authority artifacts.
 deploy/development/.env
 deploy/development/runtime/
+deploy/development/credentials/

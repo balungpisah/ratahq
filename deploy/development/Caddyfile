@@ -1,10 +1,48 @@
 {$DEVELOPMENT_DOMAIN} {
+	# The development edge is intentionally a workload API, not a browser API. Caddy adds no
+	# CORS policy, never exposes management routes, and rejects bodies above the runtime ceiling.
+	request_body {
+		max_size 1MiB
+	}
+	header {
+		-Server
+		Cache-Control "no-store"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+	}
+
 	handle /healthz {
 		reverse_proxy ratahq:8791
 	}
 	handle /readyz {
 		reverse_proxy ratahq:8791
 	}
+
+	@token_exchange {
+		method POST
+		path /api/v1/token
+	}
+	handle @token_exchange {
+		reverse_proxy ratahq:8791
+	}
+
+	@trust_submit {
+		method POST
+		path /api/v1/trust/operations
+	}
+	handle @trust_submit {
+		reverse_proxy ratahq:8791
+	}
+
+	@trust_read {
+		method GET
+		path_regexp trust_operation ^/api/v1/trust/operations/[0-9a-f]{64}$
+	}
+	handle @trust_read {
+		reverse_proxy ratahq:8791
+	}
+
 	handle {
 		respond 404
 	}

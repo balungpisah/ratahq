@@ -11,6 +11,7 @@ members = [
     "ratahq-tenancy",
     "ratahq-api",
     "ratahq-cli",
+    "ratahq-consumer-client",
 ]
 
 [workspace.package]
@@ -37,3 +38,7 @@ axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 pretty_assertions = "1"
+base64 = "0.22"
+getrandom = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+url = "2"

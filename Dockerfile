@@ -7,6 +7,7 @@ COPY engine/ratahq-api ./engine/ratahq-api
 COPY engine/ratahq-authn ./engine/ratahq-authn
 COPY engine/ratahq-authz ./engine/ratahq-authz
 COPY engine/ratahq-cli ./engine/ratahq-cli
+COPY engine/ratahq-consumer-client ./engine/ratahq-consumer-client
 COPY engine/ratahq-engine ./engine/ratahq-engine
 COPY engine/ratahq-identity ./engine/ratahq-identity
 COPY engine/ratahq-service ./engine/ratahq-service

@@ -14,6 +14,8 @@ engine/*
 !engine/ratahq-authz/**
 !engine/ratahq-cli/
 !engine/ratahq-cli/**
+!engine/ratahq-consumer-client/
+!engine/ratahq-consumer-client/**
 !engine/ratahq-engine/
 !engine/ratahq-engine/**
 !engine/ratahq-identity/

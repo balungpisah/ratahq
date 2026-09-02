@@ -1,0 +1,28 @@
+[package]
+name = "ratahq-consumer-client"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Strict private_key_jwt client and CLI for RataHQ workloads"
+
+[[bin]]
+name = "ratahq-consumer"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+ratahq-service = { path = "../ratahq-service" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
