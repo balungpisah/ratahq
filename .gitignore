@@ -3,3 +3,5 @@ __pycache__/
 .DS_Store
 **/target/
 .unlazy-hook-state.json
+.commandcode/
+.qoder/
