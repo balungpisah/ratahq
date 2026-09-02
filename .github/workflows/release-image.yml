@@ -12,9 +12,10 @@ name: Release image
 # image digest to the public Rekor transparency log. That is a governance decision for a private
 # repository; switch to a custody-held key (`cosign sign --key`) if the release owners refuse it.
 
+# Release candidates are deliberate: a `v*` tag or a manual dispatch. Ordinary pushes to `main`
+# must not publish signed images, or the Rekor log fills with digests nobody intends to deploy.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
