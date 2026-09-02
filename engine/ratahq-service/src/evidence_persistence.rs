@@ -1,0 +1,5013 @@
+//! Contextual Passport v2 Phase 3: durable evidence persistence and authorization.
+//!
+//! This module extends the Phase 2 admission boundary into authoritative persistence. It does
+//! not create a rival person-balance store, an API surface, a fixture, a parameter, or any
+//! production behavior: persistence runs through the existing [`Store`] contract, admission
+//! rules stay exactly the Phase 2 ones, and production still returns direct evidence plus the
+//! typed `propagation-not-authorized` result. Nothing here authorizes a concealed evaluation,
+//! an external pilot, person-facing contextual output, or production activation.
+//!
+//! # What Phase 3 adds
+//!
+//! - **Durable evidence through the authoritative boundary.** [`DurableEvidenceLedger`] wraps
+//!   the Phase 2 [`UnifiedEvidenceLedger`] admission view with write-ahead persistence: every
+//!   submission is fully admitted on a probe view first, then stored as one immutable
+//!   digest-witnessed row plus its delivery binding and journal event, and only then applied
+//!   to the live view. A store refusal leaves the view untouched; a store/view divergence
+//!   fails closed and demands a rebuild.
+//! - **Signature authentication.** Phase 2 format-verified `signature_sha256` only. Phase 3
+//!   binds it: [`EvidenceKeyRegistry`] holds governed, once-established ed25519 verifying keys
+//!   per `(tenant, membership handle)` signer identity and per tenant continuity governor, and
+//!   every submission must carry a hex signature that (1) hashes to the declared
+//!   `signature_sha256` and (2) verifies strictly over the canonical content bytes. An unknown
+//!   signer, a reused key across identities, or a failed verification is refused.
+//! - **The deferred Section 6 field classes, persisted:** provenance with an always-refused
+//!   propagated-or-inferred channel; digest-only protected references with verification;
+//!   observation opportunity as a governed identifier; authority scope with bounded purposes,
+//!   conflicts, and ledger-grounded independence dependencies; ledger-stamped ingestion time
+//!   kept distinct from occurrence time; and retention/erasure disposition records.
+//! - **Erasure with non-reconstructing tombstones.** An erasure transition persists first,
+//!   then the record payload is replaced by a minimal tombstone preserving identity,
+//!   lifecycle coordinates, the original content digest, and invalidation safety. Delivery
+//!   bindings survive erasure, so a redelivery stays a duplicate and a fresh delivery identity
+//!   can never resurrect an erased record. Rebuild completes a pending erasure whose
+//!   transition survived a crash.
+//! - **Rebuild, replay, rollback, and stale-snapshot refusal.** [`DurableEvidenceLedger::open`]
+//!   reconstructs the admission view by revalidating stored records at their stamped ingestion
+//!   time and replaying stored transitions, cross-checked against the gapless journal and the
+//!   delivery bindings; anything inconsistent is refused, never validated away.
+//!   [`EvidenceStateManifest`] seals journal high water and an exact state digest so a
+//!   regressed journal is a rollback refusal and a non-reproducing snapshot is stale.
+//! - **Canonical continuity with nondisclosure.** [`CanonicalContinuityRosterWire`] is a
+//!   governor-signed, forward-only, tenant-scoped partition of application membership handles
+//!   into internal control groups. [`shared_control_budget`] answers only *how many* distinct
+//!   influence budgets a set of handles occupies — never which handle shares with which, never
+//!   a group identity. Unknown, contested, or insufficient continuity evidence fails closed as
+//!   unavailable and never becomes suspicion or adverse evidence.
+//! - **Inspection authorization.** [`authorize_inspection`] enforces the Phase 1 visibility
+//!   defaults as a fail-closed matrix, and [`verify_protected_content`] grants protected
+//!   reference access only to bytes that re-derive the declared digest. Raw consumer content
+//!   remains external by default: no schema in this module can carry it.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use ratahq_store::{
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord, SealedContinuityRoster,
+    Store, StoreError, StoreEvent, StoredContinuityRoster,
+};
+use ratahq_tenancy::domain::{ApplicationId, TenantId};
+
+use crate::context_contracts::{RegisteredPurposeId, VisibilityDefault};
+use crate::evidence_contracts::{
+    AssessmentWire, BoundaryActionWire, DeliveryOutcome, EvidenceContractError, EvidenceEnvelope,
+    EvidenceLifecycleTransitionWire, EvidenceRecordRef, IdempotencyKey, LedgerRecordState,
+    LifecycleStatus, MembershipHandle, OutcomeWire, PortableClaimWire, ResolutionWire,
+    SafetyReportWire, TransitionId, TransitionKind, TypedInteractionEventWire,
+    UnifiedEvidenceLedger, UpstreamFactId, require_digest, validate_identifier,
+};
+
+pub const EVIDENCE_PERSISTENCE_ENTRY_SCHEMA: &str = "ratahq-evidence-persistence-entry/1";
+pub const EVIDENCE_TRANSITION_ENTRY_SCHEMA: &str = "ratahq-evidence-transition-entry/1";
+pub const EVIDENCE_TOMBSTONE_SCHEMA: &str = "ratahq-evidence-tombstone/1";
+pub const EVIDENCE_STATE_MANIFEST_SCHEMA: &str = "ratahq-evidence-state-manifest/1";
+pub const CANONICAL_CONTINUITY_ROSTER_SCHEMA: &str = "ratahq-canonical-continuity-roster/1";
+
+/// A governed parameter: one record authority declaration may name at most this many purposes.
+pub const MAX_AUTHORITY_PURPOSES: usize = 8;
+/// A governed parameter: declared authority conflicts are bounded like purposes.
+pub const MAX_AUTHORITY_CONFLICTS: usize = 8;
+/// A governed parameter: declared independence dependencies are bounded, and each must be
+/// grounded in the ledger so a fabricated dependency cannot manufacture independence.
+pub const MAX_INDEPENDENCE_DEPENDENCIES: usize = 16;
+/// A governed parameter: protected references are bounded; raw content never crosses here.
+pub const MAX_PROTECTED_REFERENCES: usize = 8;
+/// A governed parameter: one continuity roster is bounded well past any plausible tenant and
+/// stays inside the store's sealed-roster byte bound.
+pub const MAX_CONTINUITY_ENTRIES: usize = 16_384;
+
+/// Journal paging granularity for rebuild and manifest reads.
+const JOURNAL_PAGE: usize = 512;
+
+#[derive(Debug, Error)]
+pub enum EvidencePersistenceError {
+    #[error("evidence contract refusal: {0}")]
+    Contract(EvidenceContractError),
+    #[error("store refusal: {0}")]
+    Store(StoreError),
+    #[error("serialization failed: {0}")]
+    Serialization(String),
+    #[error("no signer key is established for this actor identity")]
+    UnknownSigner,
+    #[error("signature is not 64 bytes of lowercase hex")]
+    InvalidSignatureEncoding,
+    #[error("signature digest does not bind the presented signature bytes")]
+    SignatureDigestMismatch,
+    #[error("signature verification failed against the established key")]
+    SignatureVerificationFailed,
+    #[error("a signer identity is established exactly once")]
+    SignerAlreadyEstablished,
+    #[error("one verifying key cannot serve two distinct signer identities")]
+    VerifyingKeyReuse,
+    #[error("verifying key is the zero key or not a valid curve point")]
+    InvalidVerifyingKey,
+    #[error("propagated or inferred values never re-enter the ledger as direct truth")]
+    PropagatedProvenanceRefused,
+    #[error("declared independence dependency is not grounded in the ledger")]
+    UnknownAuthorityDependency,
+    #[error("a purpose cannot be both authorized and conflicted")]
+    AuthorityPurposeConflict,
+    #[error("{artifact} collection {field} is outside its governed bounds")]
+    CollectionBound {
+        artifact: &'static str,
+        field: &'static str,
+    },
+    #[error("stored ledger does not reconstruct: {reason}")]
+    CorruptLedger { reason: String },
+    #[error("store and admission view diverged; the ledger must be rebuilt")]
+    LedgerViewDiverged,
+    #[error("journal history regressed behind the manifest high water")]
+    RollbackRefused,
+    #[error("snapshot does not reproduce exactly from its declared inputs")]
+    StaleSnapshotRefused,
+    #[error("continuity roster versions only move forward")]
+    RosterVersionRefused,
+    #[error("one membership handle appears twice in a continuity roster")]
+    RosterHandleDuplicate,
+    #[error("no continuity governor key is established for this tenant")]
+    UnknownContinuityGovernor,
+    #[error("continuity evidence for this handle is unknown, contested, or insufficient")]
+    ContinuityUnavailable,
+    #[error("inspection is refused under the record visibility scope")]
+    InspectionRefused,
+    #[error("presented content does not match the protected reference digest")]
+    ProtectedContentMismatch,
+    #[error("stored manifest does not deserialize or binds the wrong schema")]
+    MalformedManifest,
+    #[error("manifest was sealed for a different tenant ledger")]
+    ForeignManifestRefused,
+    #[error("manifest does not carry a valid governor signature")]
+    ManifestUnauthenticated,
+    #[error("ledger-stamped ingestion time regressed behind the durable high water")]
+    IngestionTimeRegressed,
+}
+
+impl From<EvidenceContractError> for EvidencePersistenceError {
+    fn from(error: EvidenceContractError) -> Self {
+        Self::Contract(error)
+    }
+}
+
+impl From<StoreError> for EvidencePersistenceError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+// --------------------------------------------------------------------------
+// Deferred Section 6 field classes, now durable
+// --------------------------------------------------------------------------
+
+/// Where a record's claimed content came from. Anti-circularity invariant 4 is a refusal, not
+/// a comment: a propagated or inferred value never re-enters the Evidence Ledger as direct
+/// truth, so that channel is refused at admission without exception.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProvenanceChannel {
+    DirectObservation,
+    ConsumerDeclaration,
+    PropagatedOrInferred,
+}
+
+/// A governed identifier naming one bounded opportunity to observe, distinct from the
+/// occurrence time and the ledger-stamped ingestion time.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct ObservationOpportunityId(String);
+
+impl ObservationOpportunityId {
+    pub fn new(value: impl Into<String>) -> Result<Self, EvidenceContractError> {
+        let value = value.into();
+        validate_identifier("observation_opportunity_id", &value)?;
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ObservationOpportunityId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ObservationOpportunityId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Provenance, evidence references, and observation opportunity — the first deferred Section 6
+/// field class. Persisted with every record; the propagated channel is refused at admission.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceProvenance {
+    pub channel: ProvenanceChannel,
+    pub source_application_id: ApplicationId,
+    pub observation_opportunity_id: ObservationOpportunityId,
+}
+
+/// A digest-only reference to raw consumer content that remains external by default. The
+/// reference can prove content on inspection; it can never carry or reconstruct it here.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedContentReference {
+    pub content_sha256: String,
+    pub custodian_application_id: ApplicationId,
+}
+
+/// Authority scope, purposes, conflicts, and independence dependencies — the second deferred
+/// Section 6 field class. Independence dependencies must be grounded in the ledger: each is
+/// either the record's own upstream fact or a dependency the ledger already knows.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordAuthorityDeclaration {
+    pub purposes: BTreeSet<RegisteredPurposeId>,
+    pub conflicts: BTreeSet<RegisteredPurposeId>,
+    pub independence_dependencies: BTreeSet<UpstreamFactId>,
+}
+
+/// The declared retention policy for one record — the third deferred Section 6 field class.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetentionPolicy {
+    RetainedUntilExpiry,
+    ErasureObligated,
+}
+
+/// The retention/erasure disposition record: what was declared, or the stamped coordinates of
+/// a completed erasure. Returned by [`DurableEvidenceLedger::retention_disposition`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum RetentionDisposition {
+    Declared {
+        policy: RetentionPolicy,
+    },
+    Erased {
+        erased_at_unix_seconds: u64,
+        erasure_transition_id: TransitionId,
+    },
+}
+
+// --------------------------------------------------------------------------
+// Signature authentication (deferred to Phase 3 by Section 21 — now implemented)
+// --------------------------------------------------------------------------
+
+/// One accountable signer identity: a tenant plus the application-scoped membership handle the
+/// evidence envelope names. Canonical person identifiers are never involved.
+type SignerIdentity = (TenantId, MembershipHandle);
+
+/// The governed in-process key registry for evidence signers and continuity governors.
+///
+/// Establishment is a governance act, analogous to service custody: it happens in this
+/// process, once per identity, and is deliberately not persisted by this module — a rebuilt
+/// process must be re-established by governance before it can authenticate anything, which is
+/// the fail-closed direction. Refusals: an identity is established exactly once; one verifying
+/// key may not serve two distinct identities (shared keys make accountability ambiguous); and
+/// the all-zero key is refused like every other invalid curve point.
+#[derive(Clone, Debug, Default)]
+pub struct EvidenceKeyRegistry {
+    signers: BTreeMap<SignerIdentity, [u8; 32]>,
+    signer_key_owners: BTreeMap<[u8; 32], SignerIdentity>,
+    governors: BTreeMap<String, [u8; 32]>,
+    governor_key_owners: BTreeMap<[u8; 32], String>,
+}
+
+impl EvidenceKeyRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Establish the verifying key for one evidence signer identity. Once only.
+    pub fn establish_signer(
+        &mut self,
+        tenant_id: TenantId,
+        actor_handle: MembershipHandle,
+        verifying_key: [u8; 32],
+    ) -> Result<(), EvidencePersistenceError> {
+        let key = checked_verifying_key(&verifying_key)?;
+        let identity = (tenant_id, actor_handle);
+        if self.signers.contains_key(&identity) {
+            return Err(EvidencePersistenceError::SignerAlreadyEstablished);
+        }
+        if self.signer_key_owners.contains_key(&key) {
+            return Err(EvidencePersistenceError::VerifyingKeyReuse);
+        }
+        self.signer_key_owners.insert(key, identity.clone());
+        self.signers.insert(identity, key);
+        Ok(())
+    }
+
+    /// Establish the verifying key for one tenant's continuity governor. Once only.
+    pub fn establish_continuity_governor(
+        &mut self,
+        tenant_id: TenantId,
+        verifying_key: [u8; 32],
+    ) -> Result<(), EvidencePersistenceError> {
+        let key = checked_verifying_key(&verifying_key)?;
+        let tenant = tenant_id.as_str().to_owned();
+        if self.governors.contains_key(&tenant) {
+            return Err(EvidencePersistenceError::SignerAlreadyEstablished);
+        }
+        if self.governor_key_owners.contains_key(&key) {
+            return Err(EvidencePersistenceError::VerifyingKeyReuse);
+        }
+        self.governor_key_owners.insert(key, tenant.clone());
+        self.governors.insert(tenant, key);
+        Ok(())
+    }
+
+    /// Authenticate one submission: the presented signature must hash to the wire's declared
+    /// `signature_sha256` and verify strictly over the canonical content bytes under the key
+    /// established for exactly this signer identity.
+    fn verify_signer_signature(
+        &self,
+        tenant_id: &TenantId,
+        actor_handle: &MembershipHandle,
+        content_bytes: &[u8],
+        signature_hex: &str,
+        declared_signature_sha256: &str,
+    ) -> Result<(), EvidencePersistenceError> {
+        let signature_bytes = decode_signature_hex(signature_hex)
+            .ok_or(EvidencePersistenceError::InvalidSignatureEncoding)?;
+        if sha256_hex(&signature_bytes) != declared_signature_sha256 {
+            return Err(EvidencePersistenceError::SignatureDigestMismatch);
+        }
+        let key_bytes = self
+            .signers
+            .get(&(tenant_id.clone(), actor_handle.clone()))
+            .ok_or(EvidencePersistenceError::UnknownSigner)?;
+        verify_strict(key_bytes, content_bytes, &signature_bytes)
+    }
+
+    /// Authenticate one continuity roster under the tenant's governor key.
+    fn verify_governor_signature(
+        &self,
+        tenant_id: &TenantId,
+        content_bytes: &[u8],
+        signature_hex: &str,
+        declared_signature_sha256: &str,
+    ) -> Result<(), EvidencePersistenceError> {
+        let signature_bytes = decode_signature_hex(signature_hex)
+            .ok_or(EvidencePersistenceError::InvalidSignatureEncoding)?;
+        if sha256_hex(&signature_bytes) != declared_signature_sha256 {
+            return Err(EvidencePersistenceError::SignatureDigestMismatch);
+        }
+        let key_bytes = self
+            .governors
+            .get(tenant_id.as_str())
+            .ok_or(EvidencePersistenceError::UnknownContinuityGovernor)?;
+        verify_strict(key_bytes, content_bytes, &signature_bytes)
+    }
+
+    /// Authenticate a governor seal that carries no separate declared digest — the state
+    /// manifest signs its canonical content bytes directly. Refuses an unencodable signature,
+    /// an unestablished governor, or a signature that does not verify, exactly like the roster
+    /// path; a manifest with no governor behind it is unauthenticated, never trusted.
+    fn verify_governor_seal(
+        &self,
+        tenant_id: &TenantId,
+        content_bytes: &[u8],
+        signature_hex: &str,
+    ) -> Result<(), EvidencePersistenceError> {
+        let signature_bytes = decode_signature_hex(signature_hex)
+            .ok_or(EvidencePersistenceError::ManifestUnauthenticated)?;
+        let key_bytes = self
+            .governors
+            .get(tenant_id.as_str())
+            .ok_or(EvidencePersistenceError::ManifestUnauthenticated)?;
+        verify_strict(key_bytes, content_bytes, &signature_bytes)
+            .map_err(|_| EvidencePersistenceError::ManifestUnauthenticated)
+    }
+}
+
+fn checked_verifying_key(key: &[u8; 32]) -> Result<[u8; 32], EvidencePersistenceError> {
+    if key.iter().all(|byte| *byte == 0) || VerifyingKey::from_bytes(key).is_err() {
+        return Err(EvidencePersistenceError::InvalidVerifyingKey);
+    }
+    Ok(*key)
+}
+
+fn verify_strict(
+    key_bytes: &[u8; 32],
+    content_bytes: &[u8],
+    signature_bytes: &[u8; 64],
+) -> Result<(), EvidencePersistenceError> {
+    // The key was validated at establishment; re-validating keeps this path fail-closed even
+    // if a future edit weakens establishment.
+    let key = VerifyingKey::from_bytes(key_bytes)
+        .map_err(|_| EvidencePersistenceError::InvalidVerifyingKey)?;
+    key.verify_strict(content_bytes, &Signature::from_bytes(signature_bytes))
+        .map_err(|_| EvidencePersistenceError::SignatureVerificationFailed)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+/// Strict lowercase hex decoding of one ed25519 signature: exactly 128 characters, no
+/// uppercase, no separators, no odd length. Anything else is refused, never repaired.
+fn decode_signature_hex(value: &str) -> Option<[u8; 64]> {
+    if value.len() != 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = [0u8; 64];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let high = hex_nibble(bytes[index * 2])?;
+        let low = hex_nibble(bytes[index * 2 + 1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+// --------------------------------------------------------------------------
+// Store coordinates and the durable wire trait
+// --------------------------------------------------------------------------
+
+/// The store-side record kind for one evidence record reference. These are the Phase 2 schema
+/// families without the version suffix: the persisted entry carries the exact schema.
+pub fn record_kind_of(record: &EvidenceRecordRef) -> &'static str {
+    match record {
+        EvidenceRecordRef::Event(_) => "typed-interaction-event",
+        EvidenceRecordRef::Assessment(_) => "assessment",
+        EvidenceRecordRef::Outcome(_) => "outcome",
+        EvidenceRecordRef::Resolution(_) => "resolution",
+        EvidenceRecordRef::BoundaryAction(_) => "boundary-action",
+        EvidenceRecordRef::SafetyReport(_) => "safety-report",
+        EvidenceRecordRef::PortableClaim(_) => "portable-claim",
+    }
+}
+
+fn record_id_of(record: &EvidenceRecordRef) -> String {
+    match record {
+        EvidenceRecordRef::Event(id) => id.as_str().to_owned(),
+        EvidenceRecordRef::Assessment(id) => id.as_str().to_owned(),
+        EvidenceRecordRef::Outcome(id) => id.as_str().to_owned(),
+        EvidenceRecordRef::Resolution(id) => id.as_str().to_owned(),
+        EvidenceRecordRef::BoundaryAction(id) => id.as_str().to_owned(),
+        EvidenceRecordRef::SafetyReport(id) => id.as_str().to_owned(),
+        EvidenceRecordRef::PortableClaim(id) => id.as_str().to_owned(),
+    }
+}
+
+/// One Phase 2 wire shape the durable ledger can persist. The trait adds no admission rules of
+/// its own: [`EvidenceWire::admit_into`] delegates to the exact Phase 2 ledger method for the
+/// kind, so durability can never widen what admission accepts.
+pub trait EvidenceWire: Clone + Sized {
+    /// The store-side record kind.
+    const RECORD_KIND: &'static str;
+
+    fn envelope(&self) -> &EvidenceEnvelope;
+    fn signature_sha256(&self) -> &str;
+    fn content_digest(&self) -> &str;
+    fn record_ref(&self) -> EvidenceRecordRef;
+    fn upstream_fact(&self) -> Option<UpstreamFactId>;
+
+    /// The canonical bytes the signature covers: the serde serialization of `content`, the
+    /// same bytes the Phase 2 content digest binds.
+    fn content_bytes(&self) -> Result<Vec<u8>, EvidencePersistenceError>;
+
+    fn into_persisted(self) -> PersistedRecord;
+
+    fn admit_into(
+        view: &mut UnifiedEvidenceLedger,
+        wire: Self,
+        now: u64,
+    ) -> Result<DeliveryOutcome, EvidenceContractError>;
+}
+
+macro_rules! durable_evidence_wire {
+    ($wire:ty, $kind:literal, $variant:ident, $id_field:ident, $has_upstream:ident, $admit:expr) => {
+        impl EvidenceWire for $wire {
+            const RECORD_KIND: &'static str = $kind;
+
+            fn envelope(&self) -> &EvidenceEnvelope {
+                &self.content.envelope
+            }
+
+            fn signature_sha256(&self) -> &str {
+                &self.signature_sha256
+            }
+
+            fn content_digest(&self) -> &str {
+                &self.content_digest
+            }
+
+            fn record_ref(&self) -> EvidenceRecordRef {
+                EvidenceRecordRef::$variant(self.content.$id_field.clone())
+            }
+
+            fn upstream_fact(&self) -> Option<UpstreamFactId> {
+                durable_evidence_wire!(@upstream self, $has_upstream)
+            }
+
+            fn content_bytes(&self) -> Result<Vec<u8>, EvidencePersistenceError> {
+                serde_json::to_vec(&self.content)
+                    .map_err(|error| EvidencePersistenceError::Serialization(error.to_string()))
+            }
+
+            fn into_persisted(self) -> PersistedRecord {
+                PersistedRecord::$variant { wire: self }
+            }
+
+            fn admit_into(
+                view: &mut UnifiedEvidenceLedger,
+                wire: Self,
+                now: u64,
+            ) -> Result<DeliveryOutcome, EvidenceContractError> {
+                $admit(view, wire, now)
+            }
+        }
+    };
+    // `self` is written here at the definition site so it resolves to the method receiver;
+    // passing it from an invocation site would resolve to the module instead.
+    (@upstream $self:ident, upstream) => {
+        Some($self.content.upstream_fact.clone())
+    };
+    (@upstream $self:ident, none) => {
+        None
+    };
+}
+
+durable_evidence_wire!(
+    TypedInteractionEventWire,
+    "typed-interaction-event",
+    Event,
+    event_id,
+    upstream,
+    |view: &mut UnifiedEvidenceLedger, wire, now| view.deliver_event(wire, now)
+);
+durable_evidence_wire!(
+    AssessmentWire,
+    "assessment",
+    Assessment,
+    assessment_id,
+    upstream,
+    |view: &mut UnifiedEvidenceLedger, wire, now| view.deliver_assessment(wire, now)
+);
+durable_evidence_wire!(
+    OutcomeWire,
+    "outcome",
+    Outcome,
+    outcome_id,
+    upstream,
+    |view: &mut UnifiedEvidenceLedger, wire, now| view.admit_outcome(wire, now)
+);
+durable_evidence_wire!(
+    ResolutionWire,
+    "resolution",
+    Resolution,
+    resolution_id,
+    none,
+    |view: &mut UnifiedEvidenceLedger, wire, now| view
+        .resolve(wire, now)
+        .map(|_| DeliveryOutcome::Accepted)
+);
+durable_evidence_wire!(
+    BoundaryActionWire,
+    "boundary-action",
+    BoundaryAction,
+    boundary_action_id,
+    none,
+    |view: &mut UnifiedEvidenceLedger, wire, now| view.admit_boundary_action(wire, now)
+);
+durable_evidence_wire!(
+    SafetyReportWire,
+    "safety-report",
+    SafetyReport,
+    safety_report_id,
+    none,
+    |view: &mut UnifiedEvidenceLedger, wire, now| view.admit_safety_report(wire, now)
+);
+durable_evidence_wire!(
+    PortableClaimWire,
+    "portable-claim",
+    PortableClaim,
+    portable_claim_id,
+    none,
+    |view: &mut UnifiedEvidenceLedger, wire, now| view.admit_portable_claim(wire, now)
+);
+
+/// The stored form of one admitted record: the exact Phase 2 wire plus the Phase 3 field
+/// classes. Tagged by kind so a rebuild dispatches to the right admission method.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum PersistedRecord {
+    Event { wire: TypedInteractionEventWire },
+    Assessment { wire: AssessmentWire },
+    Outcome { wire: OutcomeWire },
+    Resolution { wire: ResolutionWire },
+    BoundaryAction { wire: BoundaryActionWire },
+    SafetyReport { wire: SafetyReportWire },
+    PortableClaim { wire: PortableClaimWire },
+}
+
+impl PersistedRecord {
+    fn record_ref(&self) -> EvidenceRecordRef {
+        match self {
+            Self::Event { wire } => wire.record_ref(),
+            Self::Assessment { wire } => wire.record_ref(),
+            Self::Outcome { wire } => wire.record_ref(),
+            Self::Resolution { wire } => wire.record_ref(),
+            Self::BoundaryAction { wire } => wire.record_ref(),
+            Self::SafetyReport { wire } => wire.record_ref(),
+            Self::PortableClaim { wire } => wire.record_ref(),
+        }
+    }
+
+    fn envelope(&self) -> &EvidenceEnvelope {
+        match self {
+            Self::Event { wire } => wire.envelope(),
+            Self::Assessment { wire } => wire.envelope(),
+            Self::Outcome { wire } => wire.envelope(),
+            Self::Resolution { wire } => wire.envelope(),
+            Self::BoundaryAction { wire } => wire.envelope(),
+            Self::SafetyReport { wire } => wire.envelope(),
+            Self::PortableClaim { wire } => wire.envelope(),
+        }
+    }
+
+    fn content_digest(&self) -> &str {
+        match self {
+            Self::Event { wire } => wire.content_digest(),
+            Self::Assessment { wire } => wire.content_digest(),
+            Self::Outcome { wire } => wire.content_digest(),
+            Self::Resolution { wire } => wire.content_digest(),
+            Self::BoundaryAction { wire } => wire.content_digest(),
+            Self::SafetyReport { wire } => wire.content_digest(),
+            Self::PortableClaim { wire } => wire.content_digest(),
+        }
+    }
+
+    fn upstream_fact(&self) -> Option<UpstreamFactId> {
+        match self {
+            Self::Event { wire } => wire.upstream_fact(),
+            Self::Assessment { wire } => wire.upstream_fact(),
+            Self::Outcome { wire } => wire.upstream_fact(),
+            Self::Resolution { wire } => wire.upstream_fact(),
+            Self::BoundaryAction { wire } => wire.upstream_fact(),
+            Self::SafetyReport { wire } => wire.upstream_fact(),
+            Self::PortableClaim { wire } => wire.upstream_fact(),
+        }
+    }
+
+    /// The static store-side record kind, for the governed-bound `artifact` label. Dispatches to
+    /// the wire's [`EvidenceWire::RECORD_KIND`] so it can never drift from the admission path.
+    fn record_kind_static(&self) -> &'static str {
+        match self {
+            Self::Event { .. } => <TypedInteractionEventWire as EvidenceWire>::RECORD_KIND,
+            Self::Assessment { .. } => <AssessmentWire as EvidenceWire>::RECORD_KIND,
+            Self::Outcome { .. } => <OutcomeWire as EvidenceWire>::RECORD_KIND,
+            Self::Resolution { .. } => <ResolutionWire as EvidenceWire>::RECORD_KIND,
+            Self::BoundaryAction { .. } => <BoundaryActionWire as EvidenceWire>::RECORD_KIND,
+            Self::SafetyReport { .. } => <SafetyReportWire as EvidenceWire>::RECORD_KIND,
+            Self::PortableClaim { .. } => <PortableClaimWire as EvidenceWire>::RECORD_KIND,
+        }
+    }
+
+    /// The declared signature digest of the wrapped wire.
+    fn signature_sha256(&self) -> &str {
+        match self {
+            Self::Event { wire } => wire.signature_sha256(),
+            Self::Assessment { wire } => wire.signature_sha256(),
+            Self::Outcome { wire } => wire.signature_sha256(),
+            Self::Resolution { wire } => wire.signature_sha256(),
+            Self::BoundaryAction { wire } => wire.signature_sha256(),
+            Self::SafetyReport { wire } => wire.signature_sha256(),
+            Self::PortableClaim { wire } => wire.signature_sha256(),
+        }
+    }
+
+    /// The canonical content bytes the stored signature covers, for re-verification on rebuild.
+    fn content_bytes(&self) -> Result<Vec<u8>, EvidencePersistenceError> {
+        match self {
+            Self::Event { wire } => wire.content_bytes(),
+            Self::Assessment { wire } => wire.content_bytes(),
+            Self::Outcome { wire } => wire.content_bytes(),
+            Self::Resolution { wire } => wire.content_bytes(),
+            Self::BoundaryAction { wire } => wire.content_bytes(),
+            Self::SafetyReport { wire } => wire.content_bytes(),
+            Self::PortableClaim { wire } => wire.content_bytes(),
+        }
+    }
+
+    /// Revalidate-and-apply one stored record into a rebuilding view, through the exact
+    /// Phase 2 admission path for its kind at the stamped ingestion instant.
+    fn admit_into(
+        &self,
+        view: &mut UnifiedEvidenceLedger,
+        now: u64,
+    ) -> Result<DeliveryOutcome, EvidenceContractError> {
+        match self.clone() {
+            Self::Event { wire } => {
+                <TypedInteractionEventWire as EvidenceWire>::admit_into(view, wire, now)
+            }
+            Self::Assessment { wire } => {
+                <AssessmentWire as EvidenceWire>::admit_into(view, wire, now)
+            }
+            Self::Outcome { wire } => <OutcomeWire as EvidenceWire>::admit_into(view, wire, now),
+            Self::Resolution { wire } => {
+                <ResolutionWire as EvidenceWire>::admit_into(view, wire, now)
+            }
+            Self::BoundaryAction { wire } => {
+                <BoundaryActionWire as EvidenceWire>::admit_into(view, wire, now)
+            }
+            Self::SafetyReport { wire } => {
+                <SafetyReportWire as EvidenceWire>::admit_into(view, wire, now)
+            }
+            Self::PortableClaim { wire } => {
+                <PortableClaimWire as EvidenceWire>::admit_into(view, wire, now)
+            }
+        }
+    }
+
+    /// Resolutions are the only records grounded in other records, so within one ingestion
+    /// second they replay last. The ordering is total: ingestion time, then this rank, then
+    /// kind and identifier.
+    fn replay_rank(&self) -> u8 {
+        match self {
+            Self::Resolution { .. } => 1,
+            _ => 0,
+        }
+    }
+}
+
+/// One durable evidence record as stored: the ledger-stamped ingestion time (never caller
+/// supplied, always distinct from `occurred_at`), the authenticated signature, the Section 6
+/// field classes, and the exact Phase 2 wire.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedEvidenceEntry {
+    schema_version: String,
+    ingested_at_unix_seconds: u64,
+    signature_hex: String,
+    provenance: EvidenceProvenance,
+    authority: RecordAuthorityDeclaration,
+    protected_references: Vec<ProtectedContentReference>,
+    retention: RetentionPolicy,
+    record: PersistedRecord,
+}
+
+/// One durable lifecycle transition as stored. Retention/erasure disposition is a record-level
+/// concept carried by [`PersistedEvidenceEntry`] and the tombstone; a transition does not carry
+/// its own copy, so there is no unread duplicate to drift out of agreement.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedTransitionEntry {
+    schema_version: String,
+    ingested_at_unix_seconds: u64,
+    signature_hex: String,
+    provenance: EvidenceProvenance,
+    wire: EvidenceLifecycleTransitionWire,
+}
+
+/// The minimal non-reconstructing tombstone erasure leaves behind. It preserves identity
+/// (record reference, tenant, actor handle), lifecycle coordinates (ingestion and expiry), the
+/// original content digest and upstream dependency for invalidation safety and rebuild — and
+/// deliberately nothing from which the erased content could be reconstructed.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceTombstone {
+    schema_version: String,
+    record: EvidenceRecordRef,
+    content_digest: String,
+    tenant_id: TenantId,
+    actor_handle: MembershipHandle,
+    expires_at: u64,
+    ingested_at_unix_seconds: u64,
+    upstream_fact: Option<UpstreamFactId>,
+    retention: RetentionDisposition,
+}
+
+/// One authenticated evidence submission. The signature covers the canonical `wire.content`
+/// bytes and must hash to the wire's declared `signature_sha256`; ingestion time is not a
+/// caller-supplied field anywhere in this shape.
+#[derive(Clone, Debug)]
+pub struct EvidenceSubmission<W> {
+    pub wire: W,
+    pub signature_hex: String,
+    pub provenance: EvidenceProvenance,
+    pub authority: RecordAuthorityDeclaration,
+    pub protected_references: Vec<ProtectedContentReference>,
+    pub retention: RetentionPolicy,
+}
+
+/// One authenticated lifecycle transition submission. Retention/erasure disposition is a
+/// record-level concept carried by the record entry and the tombstone, so a transition carries
+/// no retention copy of its own — there is no unread duplicate to drift out of agreement.
+#[derive(Clone, Debug)]
+pub struct TransitionSubmission {
+    pub wire: EvidenceLifecycleTransitionWire,
+    pub signature_hex: String,
+    pub provenance: EvidenceProvenance,
+}
+
+/// Gate the Phase 3 field classes of a submission. Ordering is fixed: the anti-circularity
+/// refusal comes first, then the governed bounds, then ledger grounding.
+fn gate_field_classes(
+    view: &UnifiedEvidenceLedger,
+    provenance: &EvidenceProvenance,
+    authority: &RecordAuthorityDeclaration,
+    protected_references: &[ProtectedContentReference],
+    own_upstream_fact: Option<&UpstreamFactId>,
+    artifact: &'static str,
+) -> Result<(), EvidencePersistenceError> {
+    if provenance.channel == ProvenanceChannel::PropagatedOrInferred {
+        return Err(EvidencePersistenceError::PropagatedProvenanceRefused);
+    }
+    if authority.purposes.is_empty() {
+        return Err(EvidencePersistenceError::CollectionBound {
+            artifact,
+            field: "purposes",
+        });
+    }
+    if authority.purposes.len() > MAX_AUTHORITY_PURPOSES {
+        return Err(EvidencePersistenceError::CollectionBound {
+            artifact,
+            field: "purposes",
+        });
+    }
+    if authority.conflicts.len() > MAX_AUTHORITY_CONFLICTS {
+        return Err(EvidencePersistenceError::CollectionBound {
+            artifact,
+            field: "conflicts",
+        });
+    }
+    if !authority.purposes.is_disjoint(&authority.conflicts) {
+        return Err(EvidencePersistenceError::AuthorityPurposeConflict);
+    }
+    if authority.independence_dependencies.len() > MAX_INDEPENDENCE_DEPENDENCIES {
+        return Err(EvidencePersistenceError::CollectionBound {
+            artifact,
+            field: "independence_dependencies",
+        });
+    }
+    // Grounding: a declared independence dependency must be the record's own upstream fact or
+    // a dependency the ledger already knows. A fabricated dependency is refused, not believed.
+    for dependency in &authority.independence_dependencies {
+        let grounded =
+            own_upstream_fact == Some(dependency) || view.contains_dependency(dependency);
+        if !grounded {
+            return Err(EvidencePersistenceError::UnknownAuthorityDependency);
+        }
+    }
+    if protected_references.len() > MAX_PROTECTED_REFERENCES {
+        return Err(EvidencePersistenceError::CollectionBound {
+            artifact,
+            field: "protected_references",
+        });
+    }
+    for reference in protected_references {
+        require_digest(&reference.content_sha256)?;
+    }
+    Ok(())
+}
+
+/// Gate the provenance of a transition submission: the same anti-circularity refusal, without
+/// the record-only authority and reference classes.
+fn gate_transition_provenance(
+    provenance: &EvidenceProvenance,
+) -> Result<(), EvidencePersistenceError> {
+    if provenance.channel == ProvenanceChannel::PropagatedOrInferred {
+        return Err(EvidencePersistenceError::PropagatedProvenanceRefused);
+    }
+    Ok(())
+}
+
+fn serialization_error(error: serde_json::Error) -> EvidencePersistenceError {
+    EvidencePersistenceError::Serialization(error.to_string())
+}
+
+fn corrupt(reason: String) -> EvidencePersistenceError {
+    EvidencePersistenceError::CorruptLedger { reason }
+}
+
+// --------------------------------------------------------------------------
+// The ledger clock
+// --------------------------------------------------------------------------
+
+/// The ingestion-time source for a [`DurableEvidenceLedger`]. Ingestion time is ledger-stamped
+/// and never caller supplied, so the ledger reads it from exactly one injected clock rather than
+/// accepting a `now` argument. Injecting the clock keeps the stamp authoritative while letting a
+/// test drive a deterministic instant; production wires [`system_evidence_clock`].
+pub type EvidenceClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// The production clock: whole seconds since the Unix epoch, read at the instant the ledger
+/// stamps a submission. A clock that cannot be read fails closed rather than guessing.
+pub fn system_evidence_clock() -> EvidenceClock {
+    Arc::new(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+    })
+}
+
+// --------------------------------------------------------------------------
+// The durable evidence ledger
+// --------------------------------------------------------------------------
+
+/// The Phase 3 authoritative evidence/lifecycle boundary: the Phase 2 admission view plus
+/// write-ahead durable persistence through the existing [`Store`] contract, signature
+/// authentication through a governed [`EvidenceKeyRegistry`], and fail-closed rebuild.
+///
+/// This is not a production activation and not an API surface. It persists only what Phase 2
+/// admission already accepts, refuses everything Phase 2 refuses, and adds refusals of its
+/// own; it never relaxes an existing rule.
+pub struct DurableEvidenceLedger<S: Store> {
+    store: S,
+    keys: EvidenceKeyRegistry,
+    view: UnifiedEvidenceLedger,
+    /// The tenant this ledger serves. It scopes the governor key a state manifest is sealed
+    /// and verified under, and it is the first coordinate a presented manifest must match, so
+    /// one tenant's manifest can never be replayed against another's ledger.
+    tenant_id: TenantId,
+    /// The single injected ingestion-time source. Ingestion time is ledger-stamped, never
+    /// caller supplied.
+    clock: EvidenceClock,
+    /// The greatest ingestion time durable in the store. A freshly stamped time that regresses
+    /// behind it is refused, so the ledger's own clock can never move history backwards.
+    max_ingested_at: u64,
+}
+
+fn delivery_key_of(envelope: &EvidenceEnvelope) -> EvidenceDeliveryKey {
+    EvidenceDeliveryKey {
+        tenant_id: envelope.tenant_id.as_str().to_owned(),
+        key_epoch: envelope.key_epoch,
+        idempotency_key: envelope.idempotency_key.as_str().to_owned(),
+    }
+}
+
+impl<S: Store> DurableEvidenceLedger<S> {
+    /// Open the ledger against a store by rebuilding the admission view from durable truth.
+    /// An empty store opens an empty ledger; any inconsistency refuses the open entirely —
+    /// a partially rebuilt ledger is never served. Rebuild re-verifies every stored signature
+    /// and re-runs every Section 6 gate under `keys`, so a restart is at least as strict as
+    /// admission and an empty registry refuses to open a store that holds records.
+    ///
+    /// `tenant_id` scopes the ledger's governor identity and `clock` is the single injected
+    /// ingestion-time source; the ledger stamps every submission from it and refuses a stamp
+    /// that regresses behind the durable high water it recovered here.
+    pub async fn open(
+        store: S,
+        keys: EvidenceKeyRegistry,
+        tenant_id: TenantId,
+        clock: EvidenceClock,
+    ) -> Result<Self, EvidencePersistenceError> {
+        let mut view = UnifiedEvidenceLedger::new();
+        let max_ingested_at = rebuild(&store, &keys, &mut view).await?;
+        Ok(Self {
+            store,
+            keys,
+            view,
+            tenant_id,
+            clock,
+            max_ingested_at,
+        })
+    }
+
+    /// The admission view. Read-only: every mutation goes through the durable path.
+    pub fn view(&self) -> &UnifiedEvidenceLedger {
+        &self.view
+    }
+
+    /// Read the ledger's own clock and refuse a stamp that regresses behind the durable high
+    /// water. This is the only source of ingestion time; no caller supplies it. The check is
+    /// side-effect-free — `max_ingested_at` advances only once a submission is durably stored,
+    /// so a refused admission leaves the ledger's clock horizon exactly as it was.
+    fn stamp_ingestion_time(&self) -> Result<u64, EvidencePersistenceError> {
+        let now = (self.clock)();
+        if now < self.max_ingested_at {
+            return Err(EvidencePersistenceError::IngestionTimeRegressed);
+        }
+        Ok(now)
+    }
+
+    /// Admit and durably persist one authenticated evidence submission. Ingestion time is
+    /// stamped from the ledger's own clock, never supplied by the caller.
+    ///
+    /// Judgement order is fixed and fail-closed: Section 6 field-class gates, signature
+    /// authentication, content-digest binding, delivery-identity disposition, full Phase 2
+    /// admission on a probe view, then the store write. The live view is swapped only after the
+    /// store accepts, so a store refusal or divergence leaves it exactly as it was.
+    pub async fn admit<W: EvidenceWire>(
+        &mut self,
+        submission: EvidenceSubmission<W>,
+    ) -> Result<DeliveryOutcome, EvidencePersistenceError> {
+        let wire = submission.wire;
+        let envelope = wire.envelope().clone();
+        gate_field_classes(
+            &self.view,
+            &submission.provenance,
+            &submission.authority,
+            &submission.protected_references,
+            wire.upstream_fact().as_ref(),
+            W::RECORD_KIND,
+        )?;
+        let content_bytes = wire.content_bytes()?;
+        self.keys.verify_signer_signature(
+            &envelope.tenant_id,
+            &envelope.actor_handle,
+            &content_bytes,
+            &submission.signature_hex,
+            wire.signature_sha256(),
+        )?;
+        // The declared content digest must actually bind the canonical content bytes before it
+        // is trusted by the duplicate-delivery short-circuit below; otherwise a caller could
+        // name any digest and have a redelivery judged against a value the content never had.
+        if sha256_hex(&content_bytes) != wire.content_digest() {
+            return Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::ContentDigestMismatch,
+            ));
+        }
+        let now = self.stamp_ingestion_time()?;
+        match self.view.delivery_binding(
+            &envelope.tenant_id,
+            envelope.key_epoch,
+            &envelope.idempotency_key,
+        ) {
+            Some(bound) if bound == wire.content_digest() => {
+                return Ok(DeliveryOutcome::DuplicateDelivery);
+            }
+            Some(_) => {
+                return Err(EvidencePersistenceError::Contract(
+                    EvidenceContractError::IdempotencyConflict,
+                ));
+            }
+            None => {}
+        }
+        // Full Phase 2 admission on a probe: nothing is persisted that admission would
+        // refuse, and nothing is applied that the store has not accepted.
+        let mut probe = self.view.clone();
+        let outcome = W::admit_into(&mut probe, wire.clone(), now)?;
+        if outcome != DeliveryOutcome::Accepted {
+            // The delivery binding was checked above; a duplicate here means the view and
+            // the binding table disagree, which is a divergence, not an admission.
+            return Err(EvidencePersistenceError::LedgerViewDiverged);
+        }
+        let record_ref = wire.record_ref();
+        let record_id = record_id_of(&record_ref);
+        let entry = PersistedEvidenceEntry {
+            schema_version: EVIDENCE_PERSISTENCE_ENTRY_SCHEMA.to_owned(),
+            ingested_at_unix_seconds: now,
+            signature_hex: submission.signature_hex,
+            provenance: submission.provenance,
+            authority: submission.authority,
+            protected_references: submission.protected_references,
+            retention: submission.retention,
+            record: wire.into_persisted(),
+        };
+        let record_bytes = serde_json::to_vec(&entry).map_err(serialization_error)?;
+        let store_envelope = EvidenceRecordEnvelope {
+            record_kind: W::RECORD_KIND.to_owned(),
+            record_id,
+            delivery: delivery_key_of(&envelope),
+            record_bytes,
+        };
+        match self.store.put_evidence_record(&store_envelope).await? {
+            EvidencePutOutcome::Stored { .. } => {
+                self.view = probe;
+                self.max_ingested_at = self.max_ingested_at.max(now);
+                Ok(DeliveryOutcome::Accepted)
+            }
+            // The view saw no binding but the store saw one: divergence fails closed and
+            // demands a rebuild rather than picking a side.
+            EvidencePutOutcome::DuplicateDelivery => {
+                Err(EvidencePersistenceError::LedgerViewDiverged)
+            }
+        }
+    }
+
+    /// Authenticate, apply, and durably persist one lifecycle transition. Ingestion time is
+    /// stamped from the ledger's own clock, never supplied by the caller. An erasure transition
+    /// persists, swaps the live view, and then tombstones the record payload; a crash or a
+    /// tombstone failure after the view swap leaves a pending erasure that the next rebuild
+    /// completes, so the durable record and the view can never diverge with the view behind.
+    pub async fn submit_transition(
+        &mut self,
+        submission: TransitionSubmission,
+    ) -> Result<LifecycleStatus, EvidencePersistenceError> {
+        gate_transition_provenance(&submission.provenance)?;
+        let wire = submission.wire;
+        let state = self.view.record_state(&wire.content.target).ok_or(
+            EvidencePersistenceError::Contract(EvidenceContractError::UnknownRecord),
+        )?;
+        let tenant_id = state.tenant_id.clone();
+        let content_bytes = serde_json::to_vec(&wire.content).map_err(serialization_error)?;
+        self.keys.verify_signer_signature(
+            &tenant_id,
+            &wire.content.actor_handle,
+            &content_bytes,
+            &submission.signature_hex,
+            &wire.signature_sha256,
+        )?;
+        // The declared content digest must bind the canonical content bytes before the
+        // duplicate-delivery short-circuit below trusts it, exactly as on the admission path.
+        if sha256_hex(&content_bytes) != wire.content_digest {
+            return Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::ContentDigestMismatch,
+            ));
+        }
+        let now = self.stamp_ingestion_time()?;
+        match self.view.delivery_binding(
+            &tenant_id,
+            wire.content.key_epoch,
+            &wire.content.idempotency_key,
+        ) {
+            // Byte-identical redelivery: the unchanged status, exactly like Phase 2, and no
+            // second storage effect.
+            Some(bound) if bound == wire.content_digest => return Ok(state.status),
+            Some(_) => {
+                return Err(EvidencePersistenceError::Contract(
+                    EvidenceContractError::IdempotencyConflict,
+                ));
+            }
+            None => {}
+        }
+        let mut probe = self.view.clone();
+        let next = probe.apply_transition(wire.clone(), now)?;
+        let entry = PersistedTransitionEntry {
+            schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
+            ingested_at_unix_seconds: now,
+            signature_hex: submission.signature_hex,
+            provenance: submission.provenance,
+            wire: wire.clone(),
+        };
+        let transition_bytes = serde_json::to_vec(&entry).map_err(serialization_error)?;
+        let target = wire.content.target.clone();
+        let store_envelope = EvidenceTransitionEnvelope {
+            transition_id: wire.content.transition_id.as_str().to_owned(),
+            target_kind: record_kind_of(&target).to_owned(),
+            target_id: record_id_of(&target),
+            delivery: EvidenceDeliveryKey {
+                tenant_id: tenant_id.as_str().to_owned(),
+                key_epoch: wire.content.key_epoch,
+                idempotency_key: wire.content.idempotency_key.as_str().to_owned(),
+            },
+            transition_bytes,
+        };
+        match self.store.put_evidence_transition(&store_envelope).await? {
+            EvidencePutOutcome::Stored { .. } => {}
+            EvidencePutOutcome::DuplicateDelivery => {
+                return Err(EvidencePersistenceError::LedgerViewDiverged);
+            }
+        }
+        // Swap the live view FIRST, then tombstone. If the tombstone write fails, the durable
+        // transition row already exists and the view already says Erased: that is exactly a
+        // pending erasure, which the next rebuild completes. Tombstoning before the swap would
+        // instead leave the store erased while the view still said Active — a divergence the
+        // rebuild could not distinguish from a resurrection.
+        self.view = probe;
+        self.max_ingested_at = self.max_ingested_at.max(now);
+        if wire.content.kind == TransitionKind::Erasure {
+            complete_erasure(&self.store, &wire, now).await?;
+        }
+        Ok(next)
+    }
+
+    /// The retention/erasure disposition record for one stored record: the declared policy
+    /// while available, the stamped erasure coordinates once tombstoned.
+    pub async fn retention_disposition(
+        &self,
+        record: &EvidenceRecordRef,
+    ) -> Result<RetentionDisposition, EvidencePersistenceError> {
+        let record_kind = record_kind_of(record);
+        let record_id = record_id_of(record);
+        let Some(row) = self
+            .store
+            .get_evidence_record(record_kind, &record_id)
+            .await?
+        else {
+            return Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::UnknownRecord,
+            ));
+        };
+        match row.payload {
+            EvidencePayload::Available { record_bytes } => {
+                let entry = decode_evidence_entry(&record_bytes)?;
+                Ok(RetentionDisposition::Declared {
+                    policy: entry.retention,
+                })
+            }
+            EvidencePayload::Erased { tombstone_bytes } => {
+                let tombstone = decode_tombstone(&tombstone_bytes)?;
+                Ok(tombstone.retention)
+            }
+        }
+    }
+
+    /// Seal the current durable state into a manifest binding this ledger's tenant, journal high
+    /// water, exact row and binding counts, and a state digest over every stored coordinate. The
+    /// registry holds only verifying keys, so the governor signature is produced by the injected
+    /// `sign` closure over the manifest's canonical seal bytes — governance signs, the ledger
+    /// never holds a signing key. The returned manifest carries that signature so any holder of
+    /// the governor verifying key can authenticate it on [`Self::verify_state_manifest`].
+    pub async fn seal_state_manifest<F>(&self, sign: F) -> Result<Vec<u8>, EvidencePersistenceError>
+    where
+        F: FnOnce(&[u8]) -> String,
+    {
+        let coordinates = current_state_coordinates(&self.store).await?;
+        let mut manifest = EvidenceStateManifest {
+            schema_version: EVIDENCE_STATE_MANIFEST_SCHEMA.to_owned(),
+            tenant_id: self.tenant_id.clone(),
+            journal_high_water: coordinates.journal_high_water,
+            record_count: coordinates.record_count,
+            transition_count: coordinates.transition_count,
+            delivery_count: coordinates.delivery_count,
+            state_digest: coordinates.state_digest,
+            signature_hex: String::new(),
+        };
+        let seal_bytes = manifest.seal_bytes()?;
+        manifest.signature_hex = sign(&seal_bytes);
+        serde_json::to_vec(&manifest).map_err(serialization_error)
+    }
+
+    /// Verify a sealed manifest against current durable truth. A manifest sealed for a different
+    /// tenant is foreign and is refused first; a manifest whose governor signature does not verify
+    /// over its own seal bytes is unauthenticated and is refused next — an unsigned or replayed
+    /// manifest can never defeat the rollback check below. Only then are the coordinates compared:
+    /// a journal that regressed behind the manifest's high water is a rollback and is refused; a
+    /// state that no longer reproduces the manifest's digest exactly is stale and is refused.
+    /// Neither refusal is recoverable by serving the snapshot: an unavailable snapshot is the only
+    /// outcome.
+    pub async fn verify_state_manifest(
+        &self,
+        manifest_bytes: &[u8],
+    ) -> Result<(), EvidencePersistenceError> {
+        let manifest: EvidenceStateManifest = serde_json::from_slice(manifest_bytes)
+            .map_err(|_| EvidencePersistenceError::MalformedManifest)?;
+        if manifest.schema_version != EVIDENCE_STATE_MANIFEST_SCHEMA {
+            return Err(EvidencePersistenceError::MalformedManifest);
+        }
+        // Tenant identity is checked before anything else: a manifest sealed for another tenant's
+        // ledger is foreign, whatever its coordinates or signature claim.
+        if manifest.tenant_id != self.tenant_id {
+            return Err(EvidencePersistenceError::ForeignManifestRefused);
+        }
+        // Authenticate the seal under this tenant's governor key before trusting any coordinate,
+        // so a forged, unsigned, or replayed manifest is refused rather than compared.
+        let seal_bytes = manifest.seal_bytes()?;
+        self.keys
+            .verify_governor_seal(&self.tenant_id, &seal_bytes, &manifest.signature_hex)?;
+        let coordinates = current_state_coordinates(&self.store).await?;
+        if coordinates.journal_high_water < manifest.journal_high_water {
+            return Err(EvidencePersistenceError::RollbackRefused);
+        }
+        if coordinates.record_count != manifest.record_count
+            || coordinates.transition_count != manifest.transition_count
+            || coordinates.delivery_count != manifest.delivery_count
+            || coordinates.state_digest != manifest.state_digest
+        {
+            return Err(EvidencePersistenceError::StaleSnapshotRefused);
+        }
+        Ok(())
+    }
+
+    /// Authorize one requestor to inspect one stored record, enforcing the Phase 1 visibility
+    /// matrix against the record's STORED authority declaration. The declaration is read from
+    /// durable truth, never supplied by the caller, so a requestor cannot synthesize a purpose
+    /// set that grants access the record was never admitted with. An erased record holds only a
+    /// non-reconstructing tombstone with no authority declaration, so inspection of it is refused
+    /// rather than authorized against caller-chosen scope.
+    pub async fn authorize_inspection(
+        &self,
+        requestor: &InspectionRequestor,
+        record: &EvidenceRecordRef,
+    ) -> Result<(), EvidencePersistenceError> {
+        let record_kind = record_kind_of(record);
+        let record_id = record_id_of(record);
+        let Some(row) = self
+            .store
+            .get_evidence_record(record_kind, &record_id)
+            .await?
+        else {
+            return Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::UnknownRecord,
+            ));
+        };
+        let EvidencePayload::Available { record_bytes } = row.payload else {
+            return Err(EvidencePersistenceError::InspectionRefused);
+        };
+        let entry = decode_evidence_entry(&record_bytes)?;
+        authorize_inspection(requestor, entry.record.envelope(), &entry.authority)
+    }
+}
+
+/// Complete one erasure against the store: read the available entry, build the minimal
+/// non-reconstructing tombstone, and replace the payload. Idempotent — an already tombstoned
+/// record is left exactly as it is, with no second journal event.
+async fn complete_erasure<S: Store>(
+    store: &S,
+    wire: &EvidenceLifecycleTransitionWire,
+    erased_at: u64,
+) -> Result<(), EvidencePersistenceError> {
+    let target = &wire.content.target;
+    let record_kind = record_kind_of(target).to_owned();
+    let record_id = record_id_of(target);
+    let Some(row) = store.get_evidence_record(&record_kind, &record_id).await? else {
+        return Err(corrupt(format!(
+            "erasure target {record_kind}/{record_id} is not stored"
+        )));
+    };
+    let EvidencePayload::Available { record_bytes } = row.payload else {
+        return Ok(());
+    };
+    let entry = decode_evidence_entry(&record_bytes)?;
+    let envelope = entry.record.envelope();
+    let tombstone = EvidenceTombstone {
+        schema_version: EVIDENCE_TOMBSTONE_SCHEMA.to_owned(),
+        record: entry.record.record_ref(),
+        content_digest: entry.record.content_digest().to_owned(),
+        tenant_id: envelope.tenant_id.clone(),
+        actor_handle: envelope.actor_handle.clone(),
+        expires_at: envelope.expires_at,
+        ingested_at_unix_seconds: entry.ingested_at_unix_seconds,
+        upstream_fact: entry.record.upstream_fact(),
+        retention: RetentionDisposition::Erased {
+            erased_at_unix_seconds: erased_at,
+            erasure_transition_id: wire.content.transition_id.clone(),
+        },
+    };
+    let tombstone_bytes = serde_json::to_vec(&tombstone).map_err(serialization_error)?;
+    store
+        .erase_evidence_record(&EvidenceErasureRequest {
+            record_kind,
+            record_id,
+            erasure_transition_id: wire.content.transition_id.as_str().to_owned(),
+            tombstone_bytes,
+        })
+        .await?;
+    Ok(())
+}
+
+fn decode_evidence_entry(bytes: &[u8]) -> Result<PersistedEvidenceEntry, EvidencePersistenceError> {
+    let entry: PersistedEvidenceEntry = serde_json::from_slice(bytes).map_err(|error| {
+        corrupt(format!(
+            "stored evidence entry does not deserialize: {error}"
+        ))
+    })?;
+    if entry.schema_version != EVIDENCE_PERSISTENCE_ENTRY_SCHEMA {
+        return Err(corrupt(format!(
+            "stored evidence entry binds schema {}",
+            entry.schema_version
+        )));
+    }
+    Ok(entry)
+}
+
+fn decode_transition_entry(
+    bytes: &[u8],
+) -> Result<PersistedTransitionEntry, EvidencePersistenceError> {
+    let entry: PersistedTransitionEntry = serde_json::from_slice(bytes).map_err(|error| {
+        corrupt(format!(
+            "stored transition entry does not deserialize: {error}"
+        ))
+    })?;
+    if entry.schema_version != EVIDENCE_TRANSITION_ENTRY_SCHEMA {
+        return Err(corrupt(format!(
+            "stored transition entry binds schema {}",
+            entry.schema_version
+        )));
+    }
+    Ok(entry)
+}
+
+fn decode_tombstone(bytes: &[u8]) -> Result<EvidenceTombstone, EvidencePersistenceError> {
+    let tombstone: EvidenceTombstone = serde_json::from_slice(bytes)
+        .map_err(|error| corrupt(format!("stored tombstone does not deserialize: {error}")))?;
+    if tombstone.schema_version != EVIDENCE_TOMBSTONE_SCHEMA {
+        return Err(corrupt(format!(
+            "stored tombstone binds schema {}",
+            tombstone.schema_version
+        )));
+    }
+    Ok(tombstone)
+}
+
+/// Read the complete gapless journal. Returns the high-water sequence and every record. The
+/// sequence must start at 1 and increment by exactly 1 with no gap and no repeat: an excised or
+/// reordered middle row means history was truncated or tampered with, and is refused rather than
+/// read past, so a rebuild or manifest derivation can never silently accept a hole.
+async fn read_journal<S: Store>(
+    store: &S,
+) -> Result<(u64, Vec<JournalRecord>), EvidencePersistenceError> {
+    let mut all = Vec::new();
+    let mut after = 0u64;
+    loop {
+        let page = store.journal(after, JOURNAL_PAGE).await?;
+        let short = page.len() < JOURNAL_PAGE;
+        if let Some(last) = page.last() {
+            after = last.sequence;
+        }
+        all.extend(page);
+        if short {
+            break;
+        }
+    }
+    for (index, record) in all.iter().enumerate() {
+        let expected = index as u64 + 1;
+        if record.sequence != expected {
+            return Err(corrupt(format!(
+                "journal is not gapless: expected sequence {expected}, found {}",
+                record.sequence
+            )));
+        }
+    }
+    Ok((after, all))
+}
+
+/// Rebuild the admission view from durable truth: re-verify every stored signature and re-run
+/// every Section 6 gate under `keys`, revalidate every available record at its stamped ingestion
+/// instant, restore erased records from their tombstones, replay every stored transition in
+/// journal order, complete pending erasures, and cross-check rows against the gapless journal in
+/// BOTH directions and against the delivery bindings. A restart is at least as strict as
+/// admission: a missing or tampered signature, a failed gate, a resurrected erasure, a journal
+/// hole, a stored row without its event, or a journaled event without its row all refuse the
+/// rebuild; nothing is validated away. Returns the greatest ingestion time durable in the store —
+/// the high water a reopened ledger's own clock must not regress behind.
+async fn rebuild<S: Store>(
+    store: &S,
+    keys: &EvidenceKeyRegistry,
+    view: &mut UnifiedEvidenceLedger,
+) -> Result<u64, EvidencePersistenceError> {
+    let records = store.list_evidence_records().await?;
+    let transitions = store.list_evidence_transitions().await?;
+
+    // Read the gapless journal FIRST (C-A, W-F). Same-instant transitions replay in journal
+    // order, not by a caller-chosen identifier, and every cross-check below needs the journal;
+    // reading it once up front also means a journal hole refuses before any row is trusted.
+    let (_journal_high_water, journal) = read_journal(store).await?;
+    let mut journal_sequence_of: BTreeMap<String, u64> = BTreeMap::new();
+    let mut journaled_records: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut journaled_transitions: BTreeSet<String> = BTreeSet::new();
+    let mut journaled_erasures: BTreeSet<(String, String)> = BTreeSet::new();
+    for record in &journal {
+        match &record.event {
+            StoreEvent::EvidenceRecordStored {
+                record_kind,
+                record_id,
+                ..
+            } => {
+                journaled_records.insert((record_kind.clone(), record_id.clone()));
+            }
+            StoreEvent::EvidenceTransitionStored { transition_id, .. } => {
+                journaled_transitions.insert(transition_id.clone());
+                journal_sequence_of.insert(transition_id.clone(), record.sequence);
+            }
+            StoreEvent::EvidenceRecordErased {
+                record_kind,
+                record_id,
+                ..
+            } => {
+                journaled_erasures.insert((record_kind.clone(), record_id.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    let mut max_ingested_at: u64 = 0;
+
+    // Decode and coordinate-check every row before trusting any of them.
+    let mut available: Vec<(ratahq_store::StoredEvidenceRecord, PersistedEvidenceEntry)> =
+        Vec::new();
+    for row in &records {
+        match &row.payload {
+            EvidencePayload::Available { record_bytes } => {
+                let entry = decode_evidence_entry(record_bytes)?;
+                let record_ref = entry.record.record_ref();
+                if record_kind_of(&record_ref) != row.record_kind
+                    || record_id_of(&record_ref) != row.record_id
+                {
+                    return Err(corrupt(format!(
+                        "stored evidence row {}/{} holds an entry naming a different record",
+                        row.record_kind, row.record_id
+                    )));
+                }
+                let envelope = entry.record.envelope();
+                if envelope.tenant_id.as_str() != row.delivery.tenant_id
+                    || envelope.key_epoch != row.delivery.key_epoch
+                    || envelope.idempotency_key.as_str() != row.delivery.idempotency_key
+                {
+                    return Err(corrupt(format!(
+                        "stored evidence row {}/{} is filed under a delivery identity its \
+                         own envelope does not declare",
+                        row.record_kind, row.record_id
+                    )));
+                }
+                max_ingested_at = max_ingested_at.max(entry.ingested_at_unix_seconds);
+                available.push((row.clone(), entry));
+            }
+            EvidencePayload::Erased { tombstone_bytes } => {
+                let tombstone = decode_tombstone(tombstone_bytes)?;
+                let record_ref = tombstone.record.clone();
+                if record_kind_of(&record_ref) != row.record_kind
+                    || record_id_of(&record_ref) != row.record_id
+                {
+                    return Err(corrupt(format!(
+                        "stored tombstone at {}/{} names a different record",
+                        row.record_kind, row.record_id
+                    )));
+                }
+                if tombstone.tenant_id.as_str() != row.delivery.tenant_id {
+                    return Err(corrupt(format!(
+                        "stored tombstone at {}/{} disagrees with its delivery tenant",
+                        row.record_kind, row.record_id
+                    )));
+                }
+                max_ingested_at = max_ingested_at.max(tombstone.ingested_at_unix_seconds);
+                // Restore the admission coordinates. Lifecycle status, disputes, and the
+                // re-entry budget are re-derived by replaying the stored transitions, which
+                // erasure never destroys.
+                view.restore_record(
+                    record_ref,
+                    LedgerRecordState {
+                        status: LifecycleStatus::Active,
+                        content_digest: tombstone.content_digest.clone(),
+                        tenant_id: tombstone.tenant_id.clone(),
+                        actor_handle: tombstone.actor_handle.clone(),
+                        expires_at: tombstone.expires_at,
+                        re_entries: 0,
+                        disputing_handle: None,
+                    },
+                );
+                if let Some(fact) = tombstone.upstream_fact {
+                    view.restore_dependency(fact);
+                }
+                // The delivery binding survives erasure in the store; the view must agree so
+                // a redelivery stays a duplicate, never a resurrection.
+                let idempotency_key = IdempotencyKey::new(row.delivery.idempotency_key.clone())
+                    .map_err(|error| {
+                        corrupt(format!("stored delivery identity is invalid: {error}"))
+                    })?;
+                view.restore_delivery(
+                    tombstone.tenant_id.clone(),
+                    row.delivery.key_epoch,
+                    idempotency_key,
+                    tombstone.content_digest.clone(),
+                );
+            }
+        }
+    }
+
+    // Replay available records at their stamped ingestion instants. The order is total;
+    // resolutions replay last within one instant because they are the only records grounded
+    // in other records. A pass that admits nothing while work remains means the history is
+    // dependency-incomplete, which is refused rather than skipped.
+    available.sort_by(|left, right| {
+        (
+            left.1.ingested_at_unix_seconds,
+            left.1.record.replay_rank(),
+            &left.0.record_kind,
+            &left.0.record_id,
+        )
+            .cmp(&(
+                right.1.ingested_at_unix_seconds,
+                right.1.record.replay_rank(),
+                &right.0.record_kind,
+                &right.0.record_id,
+            ))
+    });
+    let mut pending = available;
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        let before = pending.len();
+        let mut deferred = Vec::new();
+        for (row, entry) in pending {
+            let envelope = entry.record.envelope().clone();
+            if view
+                .delivery_binding(
+                    &envelope.tenant_id,
+                    envelope.key_epoch,
+                    &envelope.idempotency_key,
+                )
+                .is_some()
+            {
+                return Err(corrupt(
+                    "two stored evidence records share one delivery identity".to_owned(),
+                ));
+            }
+            // C-D: re-verify the stored signature over the canonical content bytes under the key
+            // established for exactly this signer identity. This is a hard failure — a tampered
+            // signature can never become valid by replaying in another order — so it refuses the
+            // rebuild outright. A restart that dropped the registry, or a row whose bytes were
+            // rewritten without the signing key, cannot slip back into the view.
+            let content_bytes = entry.record.content_bytes().map_err(|error| {
+                corrupt(format!(
+                    "stored evidence record {}/{} cannot re-derive its content bytes: {error}",
+                    row.record_kind, row.record_id
+                ))
+            })?;
+            keys.verify_signer_signature(
+                &envelope.tenant_id,
+                &envelope.actor_handle,
+                &content_bytes,
+                &entry.signature_hex,
+                entry.record.signature_sha256(),
+            )
+            .map_err(|error| {
+                corrupt(format!(
+                    "stored evidence record {}/{} fails signature re-verification: {error}",
+                    row.record_kind, row.record_id
+                ))
+            })?;
+            // C-D: re-run the Section 6 field-class gate against the prefix view. Grounding a
+            // declared independence dependency may need a record that replays later within the
+            // same instant, so that one refusal defers like an unknown target; every other gate
+            // refusal (propagated provenance, a bound, a purpose conflict) is hard.
+            match gate_field_classes(
+                view,
+                &entry.provenance,
+                &entry.authority,
+                &entry.protected_references,
+                entry.record.upstream_fact().as_ref(),
+                entry.record.record_kind_static(),
+            ) {
+                Ok(()) => {}
+                Err(EvidencePersistenceError::UnknownAuthorityDependency) => {
+                    deferred.push((row, entry));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(corrupt(format!(
+                        "stored evidence record {}/{} fails Section 6 re-gating: {error}",
+                        row.record_kind, row.record_id
+                    )));
+                }
+            }
+            match entry
+                .record
+                .admit_into(view, entry.ingested_at_unix_seconds)
+            {
+                Ok(DeliveryOutcome::Accepted) => {}
+                Ok(DeliveryOutcome::DuplicateDelivery) => {
+                    return Err(corrupt(
+                        "a stored evidence record replayed as a duplicate delivery".to_owned(),
+                    ));
+                }
+                // The only ordering-sensitive refusal: a resolution whose targets replay
+                // later within the same ingestion instant.
+                Err(EvidenceContractError::UnknownRecord) => deferred.push((row, entry)),
+                Err(error) => {
+                    return Err(corrupt(format!(
+                        "stored evidence record {}/{} fails revalidation: {error}",
+                        row.record_kind, row.record_id
+                    )));
+                }
+            }
+        }
+        if deferred.len() == before {
+            return Err(corrupt(
+                "stored evidence history is dependency-incomplete and cannot be rebuilt".to_owned(),
+            ));
+        }
+        pending = deferred;
+    }
+
+    // Decode transitions and replay them at their stamped instants. The state machine may
+    // need several passes when same-instant transitions replay out of their original order;
+    // a pass without progress means the history is inconsistent and is refused.
+    let mut transition_entries: Vec<(
+        ratahq_store::StoredEvidenceTransition,
+        PersistedTransitionEntry,
+    )> = Vec::new();
+    for row in &transitions {
+        let entry = decode_transition_entry(&row.transition_bytes)?;
+        if entry.wire.content.transition_id.as_str() != row.transition_id
+            || record_kind_of(&entry.wire.content.target) != row.target_kind
+            || record_id_of(&entry.wire.content.target) != row.target_id
+            || entry.wire.content.key_epoch != row.delivery.key_epoch
+            || entry.wire.content.idempotency_key.as_str() != row.delivery.idempotency_key
+        {
+            return Err(corrupt(format!(
+                "stored transition row {} does not match the entry it holds",
+                row.transition_id
+            )));
+        }
+        // C-A: refuse any stored transition with no journal event BEFORE replay. A transition
+        // row the journal never recorded was injected, not admitted, and must not reorder or
+        // mutate the rebuilt view.
+        if !journaled_transitions.contains(&row.transition_id) {
+            return Err(corrupt(format!(
+                "stored transition {} has no journal event",
+                row.transition_id
+            )));
+        }
+        // C-D: re-run the transition provenance gate and re-verify the stored signature under
+        // the signer identity this transition was admitted with. A restart is at least as
+        // strict as admission, so a propagated-or-inferred provenance or a signature that no
+        // longer verifies is refused on rebuild exactly as it was at submission.
+        gate_transition_provenance(&entry.provenance).map_err(|error| {
+            corrupt(format!(
+                "stored transition {} fails provenance re-gating: {error}",
+                row.transition_id
+            ))
+        })?;
+        let tenant_id = TenantId::new(row.delivery.tenant_id.clone()).map_err(|error| {
+            corrupt(format!(
+                "stored transition {} is filed under an invalid tenant: {error}",
+                row.transition_id
+            ))
+        })?;
+        let content_bytes = serde_json::to_vec(&entry.wire.content).map_err(serialization_error)?;
+        keys.verify_signer_signature(
+            &tenant_id,
+            &entry.wire.content.actor_handle,
+            &content_bytes,
+            &entry.signature_hex,
+            &entry.wire.signature_sha256,
+        )
+        .map_err(|error| {
+            corrupt(format!(
+                "stored transition {} fails signature re-verification: {error}",
+                row.transition_id
+            ))
+        })?;
+        max_ingested_at = max_ingested_at.max(entry.ingested_at_unix_seconds);
+        transition_entries.push((row.clone(), entry));
+    }
+    // C-A: replay in journal order, not by a caller-chosen identifier. Two transitions stamped
+    // in the same ingestion second replay in the exact order the journal recorded them, so a
+    // legitimate same-second history rebuilds identically to live state whatever its
+    // identifiers happen to sort to. Every transition was checked to have a journal event above,
+    // so the sequence lookup always resolves.
+    transition_entries.sort_by_key(|(row, _)| journal_sequence_of[&row.transition_id]);
+    // Retain the erasure transitions before the replay loop consumes the decoded rows: a
+    // pending erasure (an erasure transition that survived a crash before its tombstone was
+    // written) still needs its wire and stamped instant to finish the tombstone.
+    let erasure_entries: Vec<PersistedTransitionEntry> = transition_entries
+        .iter()
+        .filter(|(_, entry)| entry.wire.content.kind == TransitionKind::Erasure)
+        .map(|(_, entry)| entry.clone())
+        .collect();
+
+    let mut pending = transition_entries;
+    loop {
+        if pending.is_empty() {
+            break;
+        }
+        let before = pending.len();
+        let mut deferred = Vec::new();
+        for (row, entry) in pending {
+            let state = view
+                .record_state(&entry.wire.content.target)
+                .ok_or_else(|| {
+                    corrupt(format!(
+                        "stored transition {} targets a record that did not rebuild",
+                        row.transition_id
+                    ))
+                })?;
+            if view
+                .delivery_binding(
+                    &state.tenant_id,
+                    entry.wire.content.key_epoch,
+                    &entry.wire.content.idempotency_key,
+                )
+                .is_some()
+            {
+                return Err(corrupt(
+                    "two stored transitions share one delivery identity".to_owned(),
+                ));
+            }
+            match view.apply_transition(entry.wire.clone(), entry.ingested_at_unix_seconds) {
+                Ok(_) => {}
+                // The only ordering-sensitive refusal: same-instant transitions whose state
+                // machine preconditions another pass will satisfy.
+                Err(EvidenceContractError::TransitionForbidden) => {
+                    deferred.push((row, entry));
+                }
+                Err(error) => {
+                    return Err(corrupt(format!(
+                        "stored transition {} fails replay: {error}",
+                        row.transition_id
+                    )));
+                }
+            }
+        }
+        if deferred.len() == before {
+            return Err(corrupt(
+                "stored transition history cannot be replayed in any order".to_owned(),
+            ));
+        }
+        pending = deferred;
+    }
+
+    // C-C: after replay, every row's rebuilt status must agree with its payload variant, and
+    // BOTH variants are inspected — not only the available ones. An erased row whose erasure
+    // transition replayed ends Erased; an erased row that ended anything else is a resurrection
+    // (its authoritative transition was deleted out from under it) and is refused rather than
+    // served as Active. An available row the replay marked Erased is a pending erasure — the
+    // tombstone write never landed before a crash — and is completed here so a reopened ledger
+    // is byte-equivalent to the path that never crashed.
+    let mut tombstoned = false;
+    for row in &records {
+        let record_ref = match &row.payload {
+            EvidencePayload::Available { record_bytes } => {
+                decode_evidence_entry(record_bytes)?.record.record_ref()
+            }
+            EvidencePayload::Erased { tombstone_bytes } => {
+                decode_tombstone(tombstone_bytes)?.record.clone()
+            }
+        };
+        let status = view.status(&record_ref);
+        match &row.payload {
+            EvidencePayload::Erased { .. } => {
+                if status != Some(LifecycleStatus::Erased) {
+                    return Err(corrupt(format!(
+                        "erased evidence record {}/{} did not rebuild to an erased status",
+                        row.record_kind, row.record_id
+                    )));
+                }
+                if !erasure_entries
+                    .iter()
+                    .any(|candidate| candidate.wire.content.target == record_ref)
+                {
+                    return Err(corrupt(format!(
+                        "erased evidence record {}/{} has no stored erasure transition",
+                        row.record_kind, row.record_id
+                    )));
+                }
+            }
+            EvidencePayload::Available { .. } => {
+                if status != Some(LifecycleStatus::Erased) {
+                    continue;
+                }
+                let erasure = erasure_entries
+                    .iter()
+                    .filter(|candidate| candidate.wire.content.target == record_ref)
+                    .max_by_key(|candidate| candidate.ingested_at_unix_seconds)
+                    .ok_or_else(|| {
+                        corrupt(format!(
+                            "stored record {}/{} is erased in the rebuilt view but has no stored \
+                             erasure transition",
+                            row.record_kind, row.record_id
+                        ))
+                    })?;
+                complete_erasure(store, &erasure.wire, erasure.ingested_at_unix_seconds).await?;
+                tombstoned = true;
+            }
+        }
+    }
+    // Ray1: re-read the records when the pending-erasure loop tombstoned any, so the journal
+    // cross-check below sees the rows it just erased rather than the pre-completion snapshot.
+    // Completing a pending erasure also APPENDS its `EvidenceRecordErased` journal event, so the
+    // journal — and the erasure-event set derived from it — must be re-read too: the freshly
+    // erased rows now have exactly the erasure events the completion wrote, and a stale snapshot
+    // would report a divergence (an erased row with no erasure event) that never was. The journal
+    // is re-read through the same gapless check, so a completion that somehow broke sequencing is
+    // still refused.
+    let (records, journaled_erasures) = if tombstoned {
+        let records = store.list_evidence_records().await?;
+        let (_high_water, journal) = read_journal(store).await?;
+        let mut erasures = BTreeSet::new();
+        for record in &journal {
+            if let StoreEvent::EvidenceRecordErased {
+                record_kind,
+                record_id,
+                ..
+            } = &record.event
+            {
+                erasures.insert((record_kind.clone(), record_id.clone()));
+            }
+        }
+        (records, erasures)
+    } else {
+        (records, journaled_erasures)
+    };
+
+    // Cross-check the rebuilt rows against the gapless journal in BOTH directions. Forward:
+    // every stored record and transition has the journal event its write produced, and every
+    // erased row has its erasure event. Reverse (C-C): every journaled record, transition, and
+    // erasure event has a corresponding stored row, so a row deleted out from under a surviving
+    // event — the erased-record resurrection — is caught rather than silently dropping the
+    // record from the rebuilt set. The journal was read once up front and the records re-read
+    // after any pending erasure completed, so the two sides align.
+    for row in &records {
+        let identity = (row.record_kind.clone(), row.record_id.clone());
+        if !journaled_records.contains(&identity) {
+            return Err(corrupt(format!(
+                "stored evidence record {}/{} has no journal event",
+                row.record_kind, row.record_id
+            )));
+        }
+        if matches!(row.payload, EvidencePayload::Erased { .. })
+            && !journaled_erasures.contains(&identity)
+        {
+            return Err(corrupt(format!(
+                "erased evidence record {}/{} has no erasure journal event",
+                row.record_kind, row.record_id
+            )));
+        }
+    }
+    for row in &transitions {
+        if !journaled_transitions.contains(&row.transition_id) {
+            return Err(corrupt(format!(
+                "stored transition {} has no journal event",
+                row.transition_id
+            )));
+        }
+    }
+    let stored_records: BTreeSet<(String, String)> = records
+        .iter()
+        .map(|row| (row.record_kind.clone(), row.record_id.clone()))
+        .collect();
+    for identity in &journaled_records {
+        if !stored_records.contains(identity) {
+            return Err(corrupt(format!(
+                "journal records evidence record {}/{} with no stored row",
+                identity.0, identity.1
+            )));
+        }
+    }
+    let stored_transitions: BTreeSet<&str> = transitions
+        .iter()
+        .map(|row| row.transition_id.as_str())
+        .collect();
+    for transition_id in &journaled_transitions {
+        if !stored_transitions.contains(transition_id.as_str()) {
+            return Err(corrupt(format!(
+                "journal records transition {transition_id} with no stored row"
+            )));
+        }
+    }
+    for identity in &journaled_erasures {
+        let erased = records.iter().any(|row| {
+            row.record_kind == identity.0
+                && row.record_id == identity.1
+                && matches!(row.payload, EvidencePayload::Erased { .. })
+        });
+        if !erased {
+            return Err(corrupt(format!(
+                "journal records an erasure for {}/{} with no erased row",
+                identity.0, identity.1
+            )));
+        }
+    }
+
+    // Cross-check the rebuilt view against the store's delivery bindings and row counts. The
+    // store binds each delivery identity to the digest of the exact bytes it holds; every row
+    // must still resolve to its own witness, and the view must hold one record per row and one
+    // delivery binding per record and transition, or the two have diverged and the rebuild is
+    // refused rather than partially served.
+    for row in &records {
+        let bound = store.get_evidence_delivery(&row.delivery).await?;
+        if bound.as_deref() != Some(row.record_sha256.as_str()) {
+            return Err(corrupt(format!(
+                "stored evidence record {}/{} delivery binding disagrees with its witness",
+                row.record_kind, row.record_id
+            )));
+        }
+    }
+    for row in &transitions {
+        let bound = store.get_evidence_delivery(&row.delivery).await?;
+        if bound.as_deref() != Some(row.transition_sha256.as_str()) {
+            return Err(corrupt(format!(
+                "stored transition {} delivery binding disagrees with its witness",
+                row.transition_id
+            )));
+        }
+    }
+    if view.record_count() != records.len() {
+        return Err(corrupt(
+            "rebuilt view holds a different number of records than the store".to_owned(),
+        ));
+    }
+    if view.delivery_count() != records.len() + transitions.len() {
+        return Err(corrupt(
+            "rebuilt view holds a different number of delivery bindings than the store".to_owned(),
+        ));
+    }
+
+    Ok(max_ingested_at)
+}
+
+// --------------------------------------------------------------------------
+// State coordinates and the sealed state manifest
+// --------------------------------------------------------------------------
+
+/// The exact durable coordinates of one ledger: journal high water, row and binding counts,
+/// and a digest over every stored coordinate. Derived only from the store, so any ledger
+/// instance over the same store reproduces it byte-for-byte.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StateCoordinates {
+    journal_high_water: u64,
+    record_count: usize,
+    transition_count: usize,
+    delivery_count: usize,
+    state_digest: String,
+}
+
+/// The canonical inputs to the state digest, sorted so the digest is independent of the order
+/// the store happens to return rows in.
+#[derive(Serialize)]
+struct StateDigestInput {
+    records: Vec<(String, String, String)>,
+    transitions: Vec<(String, String)>,
+    deliveries: Vec<(String, u64, String, String)>,
+}
+
+/// A sealed snapshot of the durable ledger state. It binds the journal high water and an exact
+/// state digest so a regressed journal is a rollback and a non-reproducing state is stale; both
+/// are refused, never served. It also carries the tenant it was sealed for and a governor
+/// signature over its canonical seal bytes, so a manifest replayed from another tenant is
+/// foreign and a manifest nobody signed — or signed with the wrong key — is unauthenticated;
+/// both are refused before any coordinate is compared.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceStateManifest {
+    pub schema_version: String,
+    pub tenant_id: TenantId,
+    pub journal_high_water: u64,
+    pub record_count: usize,
+    pub transition_count: usize,
+    pub delivery_count: usize,
+    pub state_digest: String,
+    pub signature_hex: String,
+}
+
+/// The exact bytes a state manifest's governor signature covers: every manifest coordinate
+/// except the signature itself. Sealing signs these bytes and verification recomputes them from
+/// the parsed manifest, so the signature binds the tenant and every coordinate together.
+#[derive(Deserialize, Serialize)]
+struct EvidenceStateManifestSeal {
+    schema_version: String,
+    tenant_id: TenantId,
+    journal_high_water: u64,
+    record_count: usize,
+    transition_count: usize,
+    delivery_count: usize,
+    state_digest: String,
+}
+
+impl EvidenceStateManifest {
+    fn seal_bytes(&self) -> Result<Vec<u8>, EvidencePersistenceError> {
+        let seal = EvidenceStateManifestSeal {
+            schema_version: self.schema_version.clone(),
+            tenant_id: self.tenant_id.clone(),
+            journal_high_water: self.journal_high_water,
+            record_count: self.record_count,
+            transition_count: self.transition_count,
+            delivery_count: self.delivery_count,
+            state_digest: self.state_digest.clone(),
+        };
+        serde_json::to_vec(&seal).map_err(serialization_error)
+    }
+}
+
+/// Derive the current state coordinates from the store. Every row's delivery binding must still
+/// resolve to its own witness digest; a row whose binding disagrees is a divergence and refuses
+/// the derivation rather than being counted.
+async fn current_state_coordinates<S: Store>(
+    store: &S,
+) -> Result<StateCoordinates, EvidencePersistenceError> {
+    let (journal_high_water, _journal) = read_journal(store).await?;
+    let records = store.list_evidence_records().await?;
+    let transitions = store.list_evidence_transitions().await?;
+
+    let mut record_coordinates: Vec<(String, String, String)> = Vec::with_capacity(records.len());
+    let mut transition_coordinates: Vec<(String, String)> = Vec::with_capacity(transitions.len());
+    let mut delivery_coordinates: Vec<(String, u64, String, String)> =
+        Vec::with_capacity(records.len() + transitions.len());
+
+    for row in &records {
+        let bound = store.get_evidence_delivery(&row.delivery).await?;
+        if bound.as_deref() != Some(row.record_sha256.as_str()) {
+            return Err(corrupt(format!(
+                "stored evidence record {}/{} delivery binding disagrees with its witness",
+                row.record_kind, row.record_id
+            )));
+        }
+        record_coordinates.push((
+            row.record_kind.clone(),
+            row.record_id.clone(),
+            row.record_sha256.clone(),
+        ));
+        delivery_coordinates.push((
+            row.delivery.tenant_id.clone(),
+            row.delivery.key_epoch,
+            row.delivery.idempotency_key.clone(),
+            row.record_sha256.clone(),
+        ));
+    }
+    for row in &transitions {
+        let bound = store.get_evidence_delivery(&row.delivery).await?;
+        if bound.as_deref() != Some(row.transition_sha256.as_str()) {
+            return Err(corrupt(format!(
+                "stored transition {} delivery binding disagrees with its witness",
+                row.transition_id
+            )));
+        }
+        transition_coordinates.push((row.transition_id.clone(), row.transition_sha256.clone()));
+        delivery_coordinates.push((
+            row.delivery.tenant_id.clone(),
+            row.delivery.key_epoch,
+            row.delivery.idempotency_key.clone(),
+            row.transition_sha256.clone(),
+        ));
+    }
+
+    record_coordinates.sort();
+    transition_coordinates.sort();
+    delivery_coordinates.sort();
+    let delivery_count = delivery_coordinates.len();
+
+    let digest_input = StateDigestInput {
+        records: record_coordinates,
+        transitions: transition_coordinates,
+        deliveries: delivery_coordinates,
+    };
+    let digest_bytes = serde_json::to_vec(&digest_input).map_err(serialization_error)?;
+    Ok(StateCoordinates {
+        journal_high_water,
+        record_count: records.len(),
+        transition_count: transitions.len(),
+        delivery_count,
+        state_digest: sha256_hex(&digest_bytes),
+    })
+}
+
+// --------------------------------------------------------------------------
+// Canonical continuity with nondisclosure
+// --------------------------------------------------------------------------
+
+/// An internal control-group identity. It is never disclosed by the budget view: the group
+/// exists so shared influence can be counted without revealing which handle shares with which.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct ControlGroupId(String);
+
+impl ControlGroupId {
+    pub fn new(value: impl Into<String>) -> Result<Self, EvidenceContractError> {
+        let value = value.into();
+        validate_identifier("control_group_id", &value)?;
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ControlGroupId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ControlGroupId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The continuity evidence for one membership handle. Only [`Established`](
+/// ContinuityDisposition::Established) contributes to a shared-control budget; contested or
+/// insufficient evidence fails closed as unavailable and never becomes suspicion or adverse
+/// evidence about the handle.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContinuityDisposition {
+    Established,
+    Contested,
+    Insufficient,
+}
+
+/// One row of a canonical continuity roster: a membership handle partitioned into an internal
+/// control group under a continuity disposition.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContinuityEntry {
+    pub membership_handle: MembershipHandle,
+    pub control_group_id: ControlGroupId,
+    pub disposition: ContinuityDisposition,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonicalContinuityRosterContent {
+    pub tenant_id: TenantId,
+    pub roster_version: u64,
+    pub entries: Vec<ContinuityEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonicalContinuityRosterWire {
+    pub schema_version: String,
+    pub content: CanonicalContinuityRosterContent,
+    pub signature_sha256: String,
+    pub content_digest: String,
+}
+
+/// The only thing continuity ever discloses: how many distinct influence budgets a set of
+/// handles occupies. Never which handle shares with which, never a control-group identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlBudgetView {
+    pub distinct_influence_budgets: usize,
+}
+
+/// Decode and re-authenticate one stored continuity roster: schema, content-digest binding,
+/// the governor signature carried alongside the bytes (C-E), and the duplicate-handle scan
+/// (Ray4). A stored roster that no longer validates is corruption and refuses whatever read or
+/// advance touched it, rather than being trusted because it once passed.
+fn decode_and_verify_stored_roster(
+    keys: &EvidenceKeyRegistry,
+    stored: &StoredContinuityRoster,
+) -> Result<CanonicalContinuityRosterWire, EvidencePersistenceError> {
+    let wire: CanonicalContinuityRosterWire = serde_json::from_slice(&stored.roster.roster_bytes)
+        .map_err(|error| {
+        corrupt(format!(
+            "stored continuity roster does not deserialize: {error}"
+        ))
+    })?;
+    if wire.schema_version != CANONICAL_CONTINUITY_ROSTER_SCHEMA {
+        return Err(corrupt(format!(
+            "stored continuity roster binds schema {}",
+            wire.schema_version
+        )));
+    }
+    let content_bytes = serde_json::to_vec(&wire.content).map_err(serialization_error)?;
+    if sha256_hex(&content_bytes) != wire.content_digest {
+        return Err(corrupt(
+            "stored continuity roster content digest does not bind its content".to_owned(),
+        ));
+    }
+    // C-E: re-authenticate under the tenant's governor key. The signature was stored with the
+    // bytes exactly so an opener holding the verifying key need not trust the row.
+    keys.verify_governor_signature(
+        &wire.content.tenant_id,
+        &content_bytes,
+        &stored.roster.signature_hex,
+        &wire.signature_sha256,
+    )
+    .map_err(|error| {
+        corrupt(format!(
+            "stored continuity roster fails governor re-authentication: {error}"
+        ))
+    })?;
+    // Ray4: re-run the duplicate-handle scan; a stored roster that repeats a handle is corrupt.
+    let mut seen = BTreeSet::new();
+    for entry in &wire.content.entries {
+        if !seen.insert(entry.membership_handle.clone()) {
+            return Err(corrupt(
+                "stored continuity roster repeats a membership handle".to_owned(),
+            ));
+        }
+    }
+    Ok(wire)
+}
+
+/// Publish one tenant's canonical continuity roster. Governor-signed, forward-only, and
+/// whole-replacing under a compare-and-set revision fence: the roster version must strictly
+/// advance past the stored one, the content digest must bind the exact canonical content, the
+/// governor signature is authenticated before any per-entry scan, and every membership handle
+/// must appear once. The write is fenced against the revision read here, so a concurrent
+/// publisher cannot silently discard this one.
+pub async fn publish_continuity_roster<S: Store>(
+    store: &S,
+    keys: &EvidenceKeyRegistry,
+    wire: CanonicalContinuityRosterWire,
+    signature_hex: &str,
+) -> Result<(), EvidencePersistenceError> {
+    if wire.schema_version != CANONICAL_CONTINUITY_ROSTER_SCHEMA {
+        return Err(EvidencePersistenceError::Contract(
+            EvidenceContractError::UnknownSchema {
+                artifact: "canonical-continuity-roster",
+            },
+        ));
+    }
+    if wire.content.entries.len() > MAX_CONTINUITY_ENTRIES {
+        return Err(EvidencePersistenceError::CollectionBound {
+            artifact: "canonical-continuity-roster",
+            field: "entries",
+        });
+    }
+    require_digest(&wire.signature_sha256)?;
+    require_digest(&wire.content_digest)?;
+    let content_bytes = serde_json::to_vec(&wire.content).map_err(serialization_error)?;
+    if sha256_hex(&content_bytes) != wire.content_digest {
+        return Err(EvidencePersistenceError::Contract(
+            EvidenceContractError::ContentDigestMismatch,
+        ));
+    }
+    // Ray3: authenticate the governor signature immediately after the schema and digest-format
+    // checks, before any per-entry scan. An unauthenticated roster is refused without spending
+    // work iterating entries an attacker may have chosen.
+    keys.verify_governor_signature(
+        &wire.content.tenant_id,
+        &content_bytes,
+        signature_hex,
+        &wire.signature_sha256,
+    )?;
+    // The per-entry duplicate-handle scan runs only once the signature authenticates the whole.
+    let mut seen = BTreeSet::new();
+    for entry in &wire.content.entries {
+        if !seen.insert(entry.membership_handle.clone()) {
+            return Err(EvidencePersistenceError::RosterHandleDuplicate);
+        }
+    }
+    // W-E: read the stored revision for the compare-and-set fence, and validate the stored
+    // roster through the same governance-internal opener the rest of the crate uses. Forward-only
+    // against the stored version; a stored roster that no longer validates refuses the advance
+    // rather than being replaced over unreadable state.
+    let stored = store
+        .get_continuity_roster(wire.content.tenant_id.as_str())
+        .await?;
+    let expected = stored.as_ref().map(|row| row.revision);
+    if let Some(current) = open_continuity_roster(store, keys, &wire.content.tenant_id).await?
+        && wire.content.roster_version <= current.content.roster_version
+    {
+        return Err(EvidencePersistenceError::RosterVersionRefused);
+    }
+    let roster_bytes = serde_json::to_vec(&wire).map_err(serialization_error)?;
+    store
+        .put_continuity_roster(
+            wire.content.tenant_id.as_str(),
+            &SealedContinuityRoster {
+                roster_bytes,
+                signature_hex: signature_hex.to_owned(),
+            },
+            expected,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Read one tenant's sealed canonical continuity roster, re-authenticating its governor
+/// signature and re-checking its schema, content digest, and handle uniqueness. Returns `None`
+/// when the tenant has no roster. Governance-internal: the roster discloses the full handle
+/// partition, so it is not a public surface — callers outside this crate answer through the
+/// counts-only [`shared_control_budget`] instead.
+pub(crate) async fn open_continuity_roster<S: Store>(
+    store: &S,
+    keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
+) -> Result<Option<CanonicalContinuityRosterWire>, EvidencePersistenceError> {
+    let Some(stored) = store.get_continuity_roster(tenant_id.as_str()).await? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_and_verify_stored_roster(keys, &stored)?))
+}
+
+/// Answer only *how many* distinct influence budgets a set of handles occupies. Any handle that
+/// is unknown to the roster, or whose continuity is contested or insufficient, makes the whole
+/// answer unavailable — a fail-closed refusal that never becomes adverse evidence.
+///
+/// W-I: a counts-only answer is still a bisection oracle if an arbitrary subset may be queried,
+/// and the roster it reads discloses the full partition. So the requestor must be the restricted
+/// safety process, and the query must name the roster's ENTIRE handle set — a strict subset is
+/// refused, which is what stops pairwise probing from narrowing the partition one query at a
+/// time.
+pub fn shared_control_budget(
+    requestor: &InspectionRequestor,
+    roster: &CanonicalContinuityRosterWire,
+    handles: &[MembershipHandle],
+) -> Result<ControlBudgetView, EvidencePersistenceError> {
+    if *requestor != InspectionRequestor::RestrictedSafetyProcess {
+        return Err(EvidencePersistenceError::InspectionRefused);
+    }
+    if handles.is_empty() {
+        return Err(EvidencePersistenceError::CollectionBound {
+            artifact: "canonical-continuity-roster",
+            field: "handles",
+        });
+    }
+    // Require the full candidate handle set: the query must name every handle the roster holds,
+    // exactly once as a set. A subset (or a set with a handle the roster does not hold) is
+    // refused rather than answered, so no partial query leaks a partial partition.
+    let roster_handles: BTreeSet<&MembershipHandle> = roster
+        .content
+        .entries
+        .iter()
+        .map(|entry| &entry.membership_handle)
+        .collect();
+    let requested: BTreeSet<&MembershipHandle> = handles.iter().collect();
+    if requested != roster_handles {
+        return Err(EvidencePersistenceError::ContinuityUnavailable);
+    }
+    let index: BTreeMap<&MembershipHandle, &ContinuityEntry> = roster
+        .content
+        .entries
+        .iter()
+        .map(|entry| (&entry.membership_handle, entry))
+        .collect();
+    let mut groups: BTreeSet<&ControlGroupId> = BTreeSet::new();
+    for handle in handles {
+        let entry = index
+            .get(handle)
+            .ok_or(EvidencePersistenceError::ContinuityUnavailable)?;
+        if entry.disposition != ContinuityDisposition::Established {
+            return Err(EvidencePersistenceError::ContinuityUnavailable);
+        }
+        groups.insert(&entry.control_group_id);
+    }
+    Ok(ControlBudgetView {
+        distinct_influence_budgets: groups.len(),
+    })
+}
+
+// --------------------------------------------------------------------------
+// Inspection authorization and protected-content verification
+// --------------------------------------------------------------------------
+
+/// Who is asking to inspect one evidence record. Canonical person identifiers are never
+/// involved: a record actor is an application plus the membership handle that produced it, an
+/// application consumer is an application plus a registered purpose.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InspectionRequestor {
+    RecordActor {
+        application_id: ApplicationId,
+        handle: MembershipHandle,
+    },
+    ApplicationConsumer {
+        application_id: ApplicationId,
+        purpose: RegisteredPurposeId,
+    },
+    RestrictedSafetyProcess,
+}
+
+/// Enforce the Phase 1 visibility default as a fail-closed inspection matrix. Every branch
+/// defaults to refusal; only the exact requestor a visibility scope names is admitted. Raw
+/// consumer content is never carried here — this only decides whether inspection may proceed.
+/// Crate-internal: the durable entry point is
+/// [`DurableEvidenceLedger::authorize_inspection`], which enforces this matrix against the
+/// record's STORED authority declaration rather than a caller-supplied one.
+pub(crate) fn authorize_inspection(
+    requestor: &InspectionRequestor,
+    envelope: &EvidenceEnvelope,
+    authority: &RecordAuthorityDeclaration,
+) -> Result<(), EvidencePersistenceError> {
+    let same_application = |application_id: &ApplicationId| {
+        application_id.as_str() == envelope.application_id.as_str()
+    };
+    match envelope.visibility {
+        VisibilityDefault::Personal => match requestor {
+            InspectionRequestor::RecordActor {
+                application_id,
+                handle,
+            } if same_application(application_id) && *handle == envelope.actor_handle => Ok(()),
+            _ => Err(EvidencePersistenceError::InspectionRefused),
+        },
+        VisibilityDefault::ApplicationLocal => match requestor {
+            InspectionRequestor::RecordActor { application_id, .. }
+                if same_application(application_id) =>
+            {
+                Ok(())
+            }
+            InspectionRequestor::ApplicationConsumer { application_id, .. }
+                if same_application(application_id) =>
+            {
+                Ok(())
+            }
+            _ => Err(EvidencePersistenceError::InspectionRefused),
+        },
+        VisibilityDefault::PurposeBoundRecipient => match requestor {
+            InspectionRequestor::RecordActor { application_id, .. }
+                if same_application(application_id) =>
+            {
+                Ok(())
+            }
+            InspectionRequestor::ApplicationConsumer {
+                application_id,
+                purpose,
+            } if same_application(application_id)
+                && authority.purposes.contains(purpose)
+                && !authority.conflicts.contains(purpose) =>
+            {
+                Ok(())
+            }
+            _ => Err(EvidencePersistenceError::InspectionRefused),
+        },
+        VisibilityDefault::RestrictedSafety => match requestor {
+            InspectionRequestor::RestrictedSafetyProcess => Ok(()),
+            _ => Err(EvidencePersistenceError::InspectionRefused),
+        },
+    }
+}
+
+/// Grant protected-reference access only to bytes that re-derive the declared digest. The raw
+/// content stays external; this proves a presented blob is the referenced content without ever
+/// storing or returning it. A mismatch is refused, never repaired.
+pub fn verify_protected_content(
+    reference: &ProtectedContentReference,
+    presented: &[u8],
+) -> Result<(), EvidencePersistenceError> {
+    require_digest(&reference.content_sha256)?;
+    if sha256_hex(presented) != reference.content_sha256 {
+        return Err(EvidencePersistenceError::ProtectedContentMismatch);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::context_contracts::{
+        ContextId, PortabilityDefault, RegisteredEventType, RoomId, VocabularyPackId,
+    };
+    use crate::evidence_contracts::{
+        EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA, EventId, EvidenceContextRef,
+        EvidenceLifecycleTransitionContent, TYPED_INTERACTION_EVENT_SCHEMA,
+        TypedInteractionEventContent,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use ratahq_engine::{
+        ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
+        OperatorPrincipal,
+    };
+    use ratahq_store::{
+        AtomicServiceOperationOutcome, InMemoryStore, OperationKey, OperationRecord,
+        SealedRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision, StoredEvidenceRecord,
+        StoredEvidenceTransition, StoredRegistrySnapshot, StoredServiceSnapshot,
+    };
+
+    const NOW: u64 = 1_000;
+
+    fn must<T, E: fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+    }
+
+    fn id<T, E: fmt::Debug>(value: &str, constructor: impl FnOnce(String) -> Result<T, E>) -> T {
+        must(constructor(value.to_owned()))
+    }
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
+    /// A deterministic injected clock that always reads `now`. Ingestion time is ledger-stamped
+    /// from exactly one injected clock (W-H), so a test drives a fixed instant through this
+    /// rather than passing `now` to admit/submit_transition.
+    fn clock_at(now: u64) -> EvidenceClock {
+        Arc::new(move || now)
+    }
+
+    fn signing_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn verifying(key: &SigningKey) -> [u8; 32] {
+        key.verifying_key().to_bytes()
+    }
+
+    fn tenant() -> TenantId {
+        must(TenantId::new("tenant-1"))
+    }
+
+    fn app() -> ApplicationId {
+        must(ApplicationId::new("application-1"))
+    }
+
+    fn ctx_ref() -> EvidenceContextRef {
+        EvidenceContextRef {
+            context_id: id("testing", ContextId::new),
+            vocabulary_pack_id: id("esco", VocabularyPackId::new),
+            vocabulary_pack_version: 1,
+        }
+    }
+
+    fn envelope_with(
+        actor: &str,
+        key: &str,
+        visibility: VisibilityDefault,
+        portability: PortabilityDefault,
+    ) -> EvidenceEnvelope {
+        EvidenceEnvelope {
+            tenant_id: tenant(),
+            application_id: app(),
+            actor_handle: id(actor, MembershipHandle::new),
+            idempotency_key: id(key, IdempotencyKey::new),
+            key_epoch: 1,
+            contexts: BTreeSet::from([ctx_ref()]),
+            visibility,
+            portability,
+            occurred_at: 900,
+            expires_at: 2_000,
+        }
+    }
+
+    fn envelope(actor: &str, key: &str) -> EvidenceEnvelope {
+        envelope_with(
+            actor,
+            key,
+            VisibilityDefault::ApplicationLocal,
+            PortabilityDefault::ApplicationLocal,
+        )
+    }
+
+    fn event_ref(value: &str) -> EvidenceRecordRef {
+        EvidenceRecordRef::Event(id(value, EventId::new))
+    }
+
+    fn signed_event_wire(
+        event_id: &str,
+        actor: &str,
+        key: &str,
+        fact: &str,
+        signing: &SigningKey,
+    ) -> (TypedInteractionEventWire, String) {
+        signed_event_wire_in(envelope(actor, key), event_id, fact, signing)
+    }
+
+    fn signed_event_wire_in(
+        envelope: EvidenceEnvelope,
+        event_id: &str,
+        fact: &str,
+        signing: &SigningKey,
+    ) -> (TypedInteractionEventWire, String) {
+        let content = TypedInteractionEventContent {
+            event_id: id(event_id, EventId::new),
+            envelope,
+            subject_handle: id("subject-1", MembershipHandle::new),
+            room_id: id("room-1", RoomId::new),
+            event_type: id("accepted-contribution", RegisteredEventType::new),
+            upstream_fact: id(fact, UpstreamFactId::new),
+        };
+        let content_bytes = serde_json::to_vec(&content).unwrap();
+        let content_digest = sha256_hex(&content_bytes);
+        let signature = signing.sign(&content_bytes);
+        let signature_bytes = signature.to_bytes();
+        let wire = TypedInteractionEventWire {
+            schema_version: TYPED_INTERACTION_EVENT_SCHEMA.to_owned(),
+            content,
+            signature_sha256: sha256_hex(&signature_bytes),
+            content_digest,
+        };
+        (wire, encode_hex(&signature_bytes))
+    }
+
+    fn signed_transition_wire(
+        transition_id: &str,
+        actor: &str,
+        key: &str,
+        target: EvidenceRecordRef,
+        kind: TransitionKind,
+        predecessor_digest: &str,
+        signing: &SigningKey,
+    ) -> (EvidenceLifecycleTransitionWire, String) {
+        let content = EvidenceLifecycleTransitionContent {
+            transition_id: id(transition_id, TransitionId::new),
+            actor_handle: id(actor, MembershipHandle::new),
+            idempotency_key: id(key, IdempotencyKey::new),
+            key_epoch: 1,
+            target,
+            kind,
+            predecessor_digest: predecessor_digest.to_owned(),
+            justification: Some("Accountable lifecycle action".to_owned()),
+            successor: None,
+            occurred_at: 950,
+            expires_at: 2_000,
+        };
+        let content_bytes = serde_json::to_vec(&content).unwrap();
+        let content_digest = sha256_hex(&content_bytes);
+        let signature = signing.sign(&content_bytes);
+        let signature_bytes = signature.to_bytes();
+        let wire = EvidenceLifecycleTransitionWire {
+            schema_version: EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA.to_owned(),
+            content,
+            signature_sha256: sha256_hex(&signature_bytes),
+            content_digest,
+        };
+        (wire, encode_hex(&signature_bytes))
+    }
+
+    fn provenance(channel: ProvenanceChannel) -> EvidenceProvenance {
+        EvidenceProvenance {
+            channel,
+            source_application_id: app(),
+            observation_opportunity_id: id("opp-1", ObservationOpportunityId::new),
+        }
+    }
+
+    fn authority(purposes: &[&str]) -> RecordAuthorityDeclaration {
+        RecordAuthorityDeclaration {
+            purposes: purposes
+                .iter()
+                .map(|purpose| id(purpose, RegisteredPurposeId::new))
+                .collect(),
+            conflicts: BTreeSet::new(),
+            independence_dependencies: BTreeSet::new(),
+        }
+    }
+
+    fn default_submission(
+        wire: TypedInteractionEventWire,
+        signature_hex: String,
+    ) -> EvidenceSubmission<TypedInteractionEventWire> {
+        EvidenceSubmission {
+            wire,
+            signature_hex,
+            provenance: provenance(ProvenanceChannel::DirectObservation),
+            authority: authority(&["capability-evidence"]),
+            protected_references: Vec::new(),
+            retention: RetentionPolicy::RetainedUntilExpiry,
+        }
+    }
+
+    fn registry(signers: &[(&str, &SigningKey)]) -> EvidenceKeyRegistry {
+        let mut keys = EvidenceKeyRegistry::new();
+        for (actor, signing) in signers {
+            keys.establish_signer(
+                tenant(),
+                id(actor, MembershipHandle::new),
+                verifying(signing),
+            )
+            .unwrap();
+        }
+        keys
+    }
+
+    fn roster_entry(
+        handle: &str,
+        group: &str,
+        disposition: ContinuityDisposition,
+    ) -> ContinuityEntry {
+        ContinuityEntry {
+            membership_handle: id(handle, MembershipHandle::new),
+            control_group_id: id(group, ControlGroupId::new),
+            disposition,
+        }
+    }
+
+    fn signed_roster_wire(
+        version: u64,
+        entries: Vec<ContinuityEntry>,
+        governor: &SigningKey,
+    ) -> (CanonicalContinuityRosterWire, String) {
+        let content = CanonicalContinuityRosterContent {
+            tenant_id: tenant(),
+            roster_version: version,
+            entries,
+        };
+        let content_bytes = serde_json::to_vec(&content).unwrap();
+        let content_digest = sha256_hex(&content_bytes);
+        let signature = governor.sign(&content_bytes);
+        let signature_bytes = signature.to_bytes();
+        let wire = CanonicalContinuityRosterWire {
+            schema_version: CANONICAL_CONTINUITY_ROSTER_SCHEMA.to_owned(),
+            content,
+            signature_sha256: sha256_hex(&signature_bytes),
+            content_digest,
+        };
+        (wire, encode_hex(&signature_bytes))
+    }
+
+    /// A delegating test store that injects exactly one durable fault on top of the in-memory
+    /// reference: a tombstone write that fails after the erasure transition persisted (W-A),
+    /// or a continuity-roster read that returns "no roster" while one is stored — a publisher
+    /// whose read raced another publisher's write (W-E). Every other call forwards unchanged,
+    /// so the ledger under test sees real durable truth plus the one fault. `InMemoryStore`'s
+    /// state is private; this is the only way a service-crate test can drive these faults.
+    #[derive(Clone)]
+    struct FaultInjectedStore {
+        inner: InMemoryStore,
+        fail_erasure: bool,
+        stale_roster_read: bool,
+    }
+
+    impl Store for FaultInjectedStore {
+        async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
+            self.inner.put_roster(roster).await
+        }
+
+        async fn get_roster(
+            &self,
+            operator: &OperatorPrincipal,
+        ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
+            self.inner.get_roster(operator).await
+        }
+
+        async fn put_registry_snapshot(
+            &self,
+            operator: &OperatorPrincipal,
+            snapshot: &SealedRegistrySnapshot,
+            expected: Option<SnapshotRevision>,
+        ) -> Result<SnapshotRevision, StoreError> {
+            self.inner
+                .put_registry_snapshot(operator, snapshot, expected)
+                .await
+        }
+
+        async fn get_registry_snapshot(
+            &self,
+            operator: &OperatorPrincipal,
+        ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
+            self.inner.get_registry_snapshot(operator).await
+        }
+
+        async fn put_service_snapshot(
+            &self,
+            operator: &OperatorPrincipal,
+            snapshot: &SealedServiceSnapshot,
+            expected: Option<SnapshotRevision>,
+        ) -> Result<SnapshotRevision, StoreError> {
+            self.inner
+                .put_service_snapshot(operator, snapshot, expected)
+                .await
+        }
+
+        async fn get_service_snapshot(
+            &self,
+            operator: &OperatorPrincipal,
+        ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+            self.inner.get_service_snapshot(operator).await
+        }
+
+        async fn put_service_snapshot_and_operation(
+            &self,
+            operator: &OperatorPrincipal,
+            snapshot: &SealedServiceSnapshot,
+            expected: SnapshotRevision,
+            operation: &OperationRecord,
+            prune_before_unix_seconds: u64,
+        ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+            self.inner
+                .put_service_snapshot_and_operation(
+                    operator,
+                    snapshot,
+                    expected,
+                    operation,
+                    prune_before_unix_seconds,
+                )
+                .await
+        }
+
+        async fn get_operation(
+            &self,
+            operator: &OperatorPrincipal,
+            key: &OperationKey,
+        ) -> Result<Option<OperationRecord>, StoreError> {
+            self.inner.get_operation(operator, key).await
+        }
+
+        async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
+            self.inner.put_snapshot(snapshot).await
+        }
+
+        async fn get_snapshot(
+            &self,
+            consumer_id: &str,
+            snapshot_epoch: &str,
+        ) -> Result<Option<ObservationSnapshot>, StoreError> {
+            self.inner.get_snapshot(consumer_id, snapshot_epoch).await
+        }
+
+        async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
+            self.inner.put_manifest(manifest).await
+        }
+
+        async fn get_manifest(
+            &self,
+            mechanism_sha256: &str,
+        ) -> Result<Option<MechanismManifest>, StoreError> {
+            self.inner.get_manifest(mechanism_sha256).await
+        }
+
+        async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
+            self.inner.put_artifact(artifact).await
+        }
+
+        async fn get_artifact(
+            &self,
+            artifact_sha256: &str,
+        ) -> Result<Option<ExecutionArtifact>, StoreError> {
+            self.inner.get_artifact(artifact_sha256).await
+        }
+
+        async fn journal(
+            &self,
+            after_sequence: u64,
+            limit: usize,
+        ) -> Result<Vec<JournalRecord>, StoreError> {
+            self.inner.journal(after_sequence, limit).await
+        }
+
+        async fn put_evidence_record(
+            &self,
+            envelope: &EvidenceRecordEnvelope,
+        ) -> Result<EvidencePutOutcome, StoreError> {
+            self.inner.put_evidence_record(envelope).await
+        }
+
+        async fn get_evidence_record(
+            &self,
+            record_kind: &str,
+            record_id: &str,
+        ) -> Result<Option<StoredEvidenceRecord>, StoreError> {
+            self.inner.get_evidence_record(record_kind, record_id).await
+        }
+
+        async fn list_evidence_records(&self) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
+            self.inner.list_evidence_records().await
+        }
+
+        async fn put_evidence_transition(
+            &self,
+            envelope: &EvidenceTransitionEnvelope,
+        ) -> Result<EvidencePutOutcome, StoreError> {
+            self.inner.put_evidence_transition(envelope).await
+        }
+
+        async fn get_evidence_transition(
+            &self,
+            transition_id: &str,
+        ) -> Result<Option<StoredEvidenceTransition>, StoreError> {
+            self.inner.get_evidence_transition(transition_id).await
+        }
+
+        async fn list_evidence_transitions(
+            &self,
+        ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
+            self.inner.list_evidence_transitions().await
+        }
+
+        async fn erase_evidence_record(
+            &self,
+            request: &EvidenceErasureRequest,
+        ) -> Result<(), StoreError> {
+            if self.fail_erasure {
+                return Err(StoreError::Backend {
+                    reason: "injected tombstone write failure".to_owned(),
+                });
+            }
+            self.inner.erase_evidence_record(request).await
+        }
+
+        async fn get_evidence_delivery(
+            &self,
+            delivery: &EvidenceDeliveryKey,
+        ) -> Result<Option<String>, StoreError> {
+            self.inner.get_evidence_delivery(delivery).await
+        }
+
+        async fn put_continuity_roster(
+            &self,
+            tenant_id: &str,
+            roster: &SealedContinuityRoster,
+            expected: Option<SnapshotRevision>,
+        ) -> Result<SnapshotRevision, StoreError> {
+            self.inner
+                .put_continuity_roster(tenant_id, roster, expected)
+                .await
+        }
+
+        async fn get_continuity_roster(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Option<StoredContinuityRoster>, StoreError> {
+            if self.stale_roster_read {
+                // The stale reader: it has not seen the roster another publisher stored.
+                return Ok(None);
+            }
+            self.inner.get_continuity_roster(tenant_id).await
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Durable persistence, rebuild, and byte-equivalence
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn admitted_evidence_persists_and_rebuilds_byte_equivalently() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+
+        let (wire, signature_hex) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let outcome = ledger
+            .admit(default_submission(wire, signature_hex))
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeliveryOutcome::Accepted);
+        assert_eq!(
+            ledger.view().status(&event_ref("event-1")),
+            Some(LifecycleStatus::Active)
+        );
+
+        // The registry holds only verifying keys, so governance signs the seal through the
+        // injected closure (W-G); the manifest carries that signature and re-verifies under the
+        // governor key on this ledger and on a reopened one.
+        let manifest = ledger
+            .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
+            .await
+            .unwrap();
+        ledger.verify_state_manifest(&manifest).await.unwrap();
+
+        // A fresh ledger over the same store rebuilds the identical admission view and still
+        // satisfies the sealed manifest: rebuild and the incremental path are byte-equivalent.
+        let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        reopened.verify_state_manifest(&manifest).await.unwrap();
+        assert_eq!(reopened.view(), ledger.view());
+        assert_eq!(
+            reopened.view().status(&event_ref("event-1")),
+            Some(LifecycleStatus::Active)
+        );
+        assert_eq!(reopened.view().record_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn ingestion_time_is_ledger_stamped_and_distinct_from_occurred_at() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+
+        let (wire, signature_hex) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        // The caller supplies no ingestion time anywhere; occurred_at is 900 inside the wire.
+        ledger
+            .admit(default_submission(wire, signature_hex))
+            .await
+            .unwrap();
+
+        let row = store
+            .get_evidence_record("typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let EvidencePayload::Available { record_bytes } = row.payload else {
+            panic!("record should be available");
+        };
+        let entry = decode_evidence_entry(&record_bytes).unwrap();
+        assert_eq!(entry.ingested_at_unix_seconds, NOW);
+        assert_eq!(entry.record.envelope().occurred_at, 900);
+        assert_ne!(
+            entry.ingested_at_unix_seconds,
+            entry.record.envelope().occurred_at
+        );
+
+        // W-H: the ledger's own clock may never move history backwards. A reopened ledger
+        // recovers the durable high water and refuses a stamp that regresses behind it, for
+        // records and transitions alike, and the refusal stores nothing.
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut regressed =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW - 1))
+                .await
+                .unwrap();
+        let (wire, signature_hex) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        assert!(matches!(
+            regressed
+                .admit(default_submission(wire, signature_hex))
+                .await,
+            Err(EvidencePersistenceError::IngestionTimeRegressed)
+        ));
+        let digest = regressed
+            .view()
+            .record_state(&event_ref("event-1"))
+            .unwrap()
+            .content_digest
+            .clone();
+        let (twire, tsig) = signed_transition_wire(
+            "transition-late",
+            "actor-1",
+            "idem-late",
+            event_ref("event-1"),
+            TransitionKind::Withdrawal,
+            &digest,
+            &signing,
+        );
+        assert!(matches!(
+            regressed
+                .submit_transition(TransitionSubmission {
+                    wire: twire,
+                    signature_hex: tsig,
+                    provenance: provenance(ProvenanceChannel::DirectObservation),
+                })
+                .await,
+            Err(EvidencePersistenceError::IngestionTimeRegressed)
+        ));
+        assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
+        assert!(store.list_evidence_transitions().await.unwrap().is_empty());
+        assert_eq!(regressed.view().record_count(), 1);
+
+        // An equal instant is not a regression: the high water is inclusive.
+        let mut level = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let (wire, signature_hex) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        assert_eq!(
+            level
+                .admit(default_submission(wire, signature_hex))
+                .await
+                .unwrap(),
+            DeliveryOutcome::Accepted
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Signature authentication and the governed key registry
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn signature_authentication_fails_closed() {
+        let signing = signing_key(1);
+
+        // Unknown signer: no key established for this actor identity.
+        let store = InMemoryStore::new();
+        let mut ledger = DurableEvidenceLedger::open(
+            store.clone(),
+            EvidenceKeyRegistry::new(),
+            tenant(),
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        let (wire, signature_hex) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        assert!(matches!(
+            ledger.admit(default_submission(wire, signature_hex)).await,
+            Err(EvidencePersistenceError::UnknownSigner)
+        ));
+        assert!(store.list_evidence_records().await.unwrap().is_empty());
+
+        // Malformed signature encoding.
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let (wire, _) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let mut submission = default_submission(wire, "not-hex".to_owned());
+        submission.signature_hex = "zz".repeat(64);
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::InvalidSignatureEncoding)
+        ));
+
+        // Signature digest mismatch: valid hex whose hash is not the declared signature_sha256.
+        let (wire, _) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let other = signing.sign(b"unrelated bytes").to_bytes();
+        let mut submission = default_submission(wire, encode_hex(&other));
+        submission.signature_hex = encode_hex(&other);
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::SignatureDigestMismatch)
+        ));
+
+        // Verification failure: signature hashes to the declared digest but was made over
+        // different content, so it does not verify over the wire's canonical bytes.
+        let (mut wire, _) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let forged = signing.sign(b"different content").to_bytes();
+        wire.signature_sha256 = sha256_hex(&forged);
+        let submission = default_submission(wire, encode_hex(&forged));
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::SignatureVerificationFailed)
+        ));
+        assert!(store.list_evidence_records().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn key_registry_establishment_fails_closed() {
+        let signing = signing_key(1);
+        let other = signing_key(2);
+        let mut keys = EvidenceKeyRegistry::new();
+
+        keys.establish_signer(
+            tenant(),
+            id("actor-1", MembershipHandle::new),
+            verifying(&signing),
+        )
+        .unwrap();
+        // An identity is established exactly once.
+        assert!(matches!(
+            keys.establish_signer(
+                tenant(),
+                id("actor-1", MembershipHandle::new),
+                verifying(&other)
+            ),
+            Err(EvidencePersistenceError::SignerAlreadyEstablished)
+        ));
+        // One verifying key cannot serve two distinct identities.
+        assert!(matches!(
+            keys.establish_signer(
+                tenant(),
+                id("actor-2", MembershipHandle::new),
+                verifying(&signing)
+            ),
+            Err(EvidencePersistenceError::VerifyingKeyReuse)
+        ));
+        // The all-zero key is refused like every other invalid curve point.
+        assert!(matches!(
+            keys.establish_signer(tenant(), id("actor-3", MembershipHandle::new), [0u8; 32]),
+            Err(EvidencePersistenceError::InvalidVerifyingKey)
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Deferred Section 6 field classes
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn propagated_or_inferred_provenance_is_refused_and_nothing_is_stored() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+
+        let (wire, signature_hex) =
+            signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let mut submission = default_submission(wire, signature_hex);
+        submission.provenance = provenance(ProvenanceChannel::PropagatedOrInferred);
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::PropagatedProvenanceRefused)
+        ));
+        // Anti-circularity invariant 4: nothing reaches the store.
+        assert!(store.list_evidence_records().await.unwrap().is_empty());
+
+        // A transition carries the same refusal.
+        let (wire, signature_hex) =
+            signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger
+            .admit(default_submission(wire, signature_hex))
+            .await
+            .unwrap();
+        let digest = ledger
+            .view()
+            .record_state(&event_ref("event-2"))
+            .unwrap()
+            .content_digest
+            .clone();
+        let (twire, tsig) = signed_transition_wire(
+            "transition-1",
+            "actor-1",
+            "idem-t",
+            event_ref("event-2"),
+            TransitionKind::Withdrawal,
+            &digest,
+            &signing,
+        );
+        let mut submission = TransitionSubmission {
+            wire: twire,
+            signature_hex: tsig,
+            provenance: provenance(ProvenanceChannel::PropagatedOrInferred),
+        };
+        submission.provenance = provenance(ProvenanceChannel::PropagatedOrInferred);
+        assert!(matches!(
+            ledger.submit_transition(submission).await,
+            Err(EvidencePersistenceError::PropagatedProvenanceRefused)
+        ));
+    }
+
+    #[tokio::test]
+    async fn authority_bounds_and_independence_grounding_are_enforced() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+
+        // Empty purposes.
+        let (wire, sig) = signed_event_wire("e-empty", "actor-1", "k-empty", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.authority = authority(&[]);
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::CollectionBound {
+                field: "purposes",
+                ..
+            })
+        ));
+
+        // Too many purposes.
+        let (wire, sig) = signed_event_wire("e-many", "actor-1", "k-many", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        let purposes: Vec<String> = (0..=MAX_AUTHORITY_PURPOSES)
+            .map(|index| format!("purpose-{index}"))
+            .collect();
+        submission.authority = RecordAuthorityDeclaration {
+            purposes: purposes
+                .iter()
+                .map(|purpose| id(purpose, RegisteredPurposeId::new))
+                .collect(),
+            conflicts: BTreeSet::new(),
+            independence_dependencies: BTreeSet::new(),
+        };
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::CollectionBound {
+                field: "purposes",
+                ..
+            })
+        ));
+
+        // A purpose cannot be both authorized and conflicted.
+        let (wire, sig) =
+            signed_event_wire("e-conflict", "actor-1", "k-conflict", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.authority = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
+            conflicts: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
+            independence_dependencies: BTreeSet::new(),
+        };
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::AuthorityPurposeConflict)
+        ));
+
+        // An ungrounded independence dependency is refused, not believed.
+        let (wire, sig) = signed_event_wire("e-dep", "actor-1", "k-dep", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.authority = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
+            conflicts: BTreeSet::new(),
+            independence_dependencies: BTreeSet::from([id("fabricated-fact", UpstreamFactId::new)]),
+        };
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::UnknownAuthorityDependency)
+        ));
+
+        // A dependency grounded in the record's own upstream fact is accepted.
+        let (wire, sig) = signed_event_wire("e-ok", "actor-1", "k-ok", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.authority = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
+            conflicts: BTreeSet::new(),
+            independence_dependencies: BTreeSet::from([id("fact-1", UpstreamFactId::new)]),
+        };
+        assert_eq!(
+            ledger.admit(submission).await.unwrap(),
+            DeliveryOutcome::Accepted
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_references_are_bounded_and_digest_verified() {
+        // A malformed digest is refused at the field-class gate.
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.protected_references = vec![ProtectedContentReference {
+            content_sha256: "not-a-digest".to_owned(),
+            custodian_application_id: app(),
+        }];
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::MalformedDigest
+            ))
+        ));
+
+        // Too many references.
+        let (wire, sig) = signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.protected_references = (0..=MAX_PROTECTED_REFERENCES)
+            .map(|index| ProtectedContentReference {
+                content_sha256: format!(
+                    "sha256:{}",
+                    format!("{index:x}").repeat(64)[..64].to_owned()
+                ),
+                custodian_application_id: app(),
+            })
+            .collect();
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::CollectionBound {
+                field: "protected_references",
+                ..
+            })
+        ));
+
+        // verify_protected_content grants access only to bytes that re-derive the digest.
+        let content = b"raw consumer content that stays external";
+        let reference = ProtectedContentReference {
+            content_sha256: sha256_hex(content),
+            custodian_application_id: app(),
+        };
+        assert!(verify_protected_content(&reference, content).is_ok());
+        assert!(matches!(
+            verify_protected_content(&reference, b"something else"),
+            Err(EvidencePersistenceError::ProtectedContentMismatch)
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Inspection authorization matrix
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn inspection_visibility_matrix_fails_closed() {
+        let handle = id("actor-1", MembershipHandle::new);
+        let other_handle = id("actor-2", MembershipHandle::new);
+        let purpose = id("capability-evidence", RegisteredPurposeId::new);
+        let other_purpose = id("other-purpose", RegisteredPurposeId::new);
+        let authority = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([purpose.clone()]),
+            conflicts: BTreeSet::from([other_purpose.clone()]),
+            independence_dependencies: BTreeSet::new(),
+        };
+        let actor = InspectionRequestor::RecordActor {
+            application_id: app(),
+            handle: handle.clone(),
+        };
+        let foreign_actor = InspectionRequestor::RecordActor {
+            application_id: must(ApplicationId::new("application-2")),
+            handle: handle.clone(),
+        };
+        let wrong_handle_actor = InspectionRequestor::RecordActor {
+            application_id: app(),
+            handle: other_handle.clone(),
+        };
+        let consumer = InspectionRequestor::ApplicationConsumer {
+            application_id: app(),
+            purpose: purpose.clone(),
+        };
+        let conflicted_consumer = InspectionRequestor::ApplicationConsumer {
+            application_id: app(),
+            purpose: other_purpose.clone(),
+        };
+        let unregistered_consumer = InspectionRequestor::ApplicationConsumer {
+            application_id: app(),
+            purpose: id("unregistered", RegisteredPurposeId::new),
+        };
+        let safety = InspectionRequestor::RestrictedSafetyProcess;
+
+        // Personal: only the record actor, same application and same handle.
+        let personal = envelope_with(
+            "actor-1",
+            "k",
+            VisibilityDefault::Personal,
+            PortabilityDefault::Personal,
+        );
+        assert!(authorize_inspection(&actor, &personal, &authority).is_ok());
+        assert!(matches!(
+            authorize_inspection(&wrong_handle_actor, &personal, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        assert!(matches!(
+            authorize_inspection(&foreign_actor, &personal, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        assert!(matches!(
+            authorize_inspection(&consumer, &personal, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+
+        // ApplicationLocal: record actor or consumer of the same application.
+        let local = envelope_with(
+            "actor-1",
+            "k",
+            VisibilityDefault::ApplicationLocal,
+            PortabilityDefault::ApplicationLocal,
+        );
+        assert!(authorize_inspection(&actor, &local, &authority).is_ok());
+        assert!(authorize_inspection(&consumer, &local, &authority).is_ok());
+        assert!(matches!(
+            authorize_inspection(&foreign_actor, &local, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        assert!(matches!(
+            authorize_inspection(&safety, &local, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+
+        // PurposeBoundRecipient: record actor, or a consumer whose purpose is authorized and
+        // not conflicted.
+        let bound = envelope_with(
+            "actor-1",
+            "k",
+            VisibilityDefault::PurposeBoundRecipient,
+            PortabilityDefault::PortablePassportEvidence,
+        );
+        assert!(authorize_inspection(&actor, &bound, &authority).is_ok());
+        assert!(authorize_inspection(&consumer, &bound, &authority).is_ok());
+        assert!(matches!(
+            authorize_inspection(&conflicted_consumer, &bound, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        assert!(matches!(
+            authorize_inspection(&unregistered_consumer, &bound, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+
+        // RestrictedSafety: only the restricted safety process.
+        let restricted = envelope_with(
+            "actor-1",
+            "k",
+            VisibilityDefault::RestrictedSafety,
+            PortabilityDefault::RestrictedSafety,
+        );
+        assert!(authorize_inspection(&safety, &restricted, &authority).is_ok());
+        assert!(matches!(
+            authorize_inspection(&actor, &restricted, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        assert!(matches!(
+            authorize_inspection(&consumer, &restricted, &authority),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Delivery idempotency and conflict
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn durable_duplicate_delivery_is_idempotent_and_conflicts_refuse() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        assert_eq!(
+            ledger
+                .admit(default_submission(wire.clone(), sig.clone()))
+                .await
+                .unwrap(),
+            DeliveryOutcome::Accepted
+        );
+        // Byte-identical redelivery is an idempotent no-op, and stores nothing new.
+        assert_eq!(
+            ledger.admit(default_submission(wire, sig)).await.unwrap(),
+            DeliveryOutcome::DuplicateDelivery
+        );
+        assert_eq!(ledger.view().record_count(), 1);
+
+        // Same delivery identity, different content: the key is already bound to meaning.
+        let (other, other_sig) =
+            signed_event_wire("event-2", "actor-1", "idem-1", "fact-2", &signing);
+        assert!(matches!(
+            ledger.admit(default_submission(other, other_sig)).await,
+            Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::IdempotencyConflict
+            ))
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Erasure, tombstones, and resurrection refusal
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn erasure_tombstones_preserve_identity_and_refuse_resurrection() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let eraser = signing_key(2);
+        let keys = registry(&[("actor-1", &signing), ("actor-2", &eraser)]);
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let digest = wire.content_digest.clone();
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+
+        // Erasure is plural: a distinct handle from the record actor.
+        let (twire, tsig) = signed_transition_wire(
+            "transition-erase",
+            "actor-2",
+            "idem-erase",
+            event_ref("event-1"),
+            TransitionKind::Erasure,
+            &digest,
+            &eraser,
+        );
+        let status = ledger
+            .submit_transition(TransitionSubmission {
+                wire: twire,
+                signature_hex: tsig,
+                provenance: provenance(ProvenanceChannel::DirectObservation),
+            })
+            .await
+            .unwrap();
+        assert_eq!(status, LifecycleStatus::Erased);
+
+        // The payload is now a non-reconstructing tombstone; identity and digest survive.
+        let row = store
+            .get_evidence_record("typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let EvidencePayload::Erased { tombstone_bytes } = row.payload else {
+            panic!("record should be erased");
+        };
+        let tombstone = decode_tombstone(&tombstone_bytes).unwrap();
+        assert_eq!(tombstone.content_digest, digest);
+        assert_eq!(tombstone.actor_handle, id("actor-1", MembershipHandle::new));
+        // The tombstone carries coordinates only — never the erased wire content.
+        assert!(!tombstone_bytes.windows(6).any(|w| w == b"room-1"));
+
+        // Retention disposition is the stamped erasure coordinates.
+        assert!(matches!(
+            ledger.retention_disposition(&event_ref("event-1")).await.unwrap(),
+            RetentionDisposition::Erased { erased_at_unix_seconds, .. } if erased_at_unix_seconds == NOW
+        ));
+
+        // A reopened ledger rebuilds the erased status, and the delivery binding survives so an
+        // identical redelivery stays a duplicate rather than resurrecting the record.
+        let mut reopened =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        assert_eq!(
+            reopened.view().status(&event_ref("event-1")),
+            Some(LifecycleStatus::Erased)
+        );
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        assert_eq!(
+            reopened.admit(default_submission(wire, sig)).await.unwrap(),
+            DeliveryOutcome::DuplicateDelivery
+        );
+
+        // A fresh delivery identity can never resurrect an erased record: the store refuses.
+        let (fresh, fresh_sig) =
+            signed_event_wire("event-1", "actor-1", "idem-fresh", "fact-1", &signing);
+        assert!(matches!(
+            reopened.admit(default_submission(fresh, fresh_sig)).await,
+            Err(EvidencePersistenceError::Store(
+                StoreError::RecordRefused { .. }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rebuild_completes_a_pending_erasure() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let eraser = signing_key(2);
+        let keys = registry(&[("actor-1", &signing), ("actor-2", &eraser)]);
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let digest = wire.content_digest.clone();
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+
+        // Simulate a crash between the erasure transition's storage and the tombstone write:
+        // put the transition row directly, leaving the record payload still Available.
+        let (twire, tsig) = signed_transition_wire(
+            "transition-erase",
+            "actor-2",
+            "idem-erase",
+            event_ref("event-1"),
+            TransitionKind::Erasure,
+            &digest,
+            &eraser,
+        );
+        let entry = PersistedTransitionEntry {
+            schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
+            ingested_at_unix_seconds: NOW,
+            signature_hex: tsig,
+            provenance: provenance(ProvenanceChannel::DirectObservation),
+            wire: twire,
+        };
+        let transition_bytes = serde_json::to_vec(&entry).unwrap();
+        store
+            .put_evidence_transition(&EvidenceTransitionEnvelope {
+                transition_id: "transition-erase".to_owned(),
+                target_kind: "typed-interaction-event".to_owned(),
+                target_id: "event-1".to_owned(),
+                delivery: EvidenceDeliveryKey {
+                    tenant_id: "tenant-1".to_owned(),
+                    key_epoch: 1,
+                    idempotency_key: "idem-erase".to_owned(),
+                },
+                transition_bytes,
+            })
+            .await
+            .unwrap();
+        // The record is still available before the rebuild finishes the erasure.
+        assert!(matches!(
+            store
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            EvidencePayload::Available { .. }
+        ));
+
+        // Reopening replays the erasure and completes the pending tombstone.
+        let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.view().status(&event_ref("event-1")),
+            Some(LifecycleStatus::Erased)
+        );
+        assert!(matches!(
+            store
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            EvidencePayload::Erased { .. }
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Rollback, stale snapshots, and corrupt history
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn rollback_and_stale_snapshots_are_refused() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
+        let manifest = ledger.seal_state_manifest(&sign).await.unwrap();
+        ledger.verify_state_manifest(&manifest).await.unwrap();
+
+        // A journal that regressed behind the manifest high water is a rollback. The bumped
+        // manifest is re-sealed under the governor key so its signature still authenticates:
+        // what is refused here is the regressed coordinate, not the seal (W-G signs the high
+        // water into the seal, so an unsigned bump would be ManifestUnauthenticated instead).
+        let mut regressed: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
+        regressed.journal_high_water += 1_000;
+        regressed.signature_hex = sign(&regressed.seal_bytes().unwrap());
+        let regressed_bytes = serde_json::to_vec(&regressed).unwrap();
+        assert!(matches!(
+            ledger.verify_state_manifest(&regressed_bytes).await,
+            Err(EvidencePersistenceError::RollbackRefused)
+        ));
+
+        // Advancing the state makes the old sealed manifest stale.
+        let (wire, sig) = signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        assert!(matches!(
+            ledger.verify_state_manifest(&manifest).await,
+            Err(EvidencePersistenceError::StaleSnapshotRefused)
+        ));
+
+        // A malformed manifest is refused outright.
+        assert!(matches!(
+            ledger.verify_state_manifest(b"not-json").await,
+            Err(EvidencePersistenceError::MalformedManifest)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rebuild_refuses_corrupt_history() {
+        let store = InMemoryStore::new();
+        // Store a row whose bytes are not a persistence entry, straight through the store API.
+        store
+            .put_evidence_record(&EvidenceRecordEnvelope {
+                record_kind: "typed-interaction-event".to_owned(),
+                record_id: "event-bad".to_owned(),
+                delivery: EvidenceDeliveryKey {
+                    tenant_id: "tenant-1".to_owned(),
+                    key_epoch: 1,
+                    idempotency_key: "idem-bad".to_owned(),
+                },
+                record_bytes: b"this is not a serialized entry".to_vec(),
+            })
+            .await
+            .unwrap();
+        // A partially rebuilt ledger is never served: the open refuses.
+        assert!(matches!(
+            DurableEvidenceLedger::open(store, EvidenceKeyRegistry::new(), tenant(), clock_at(NOW))
+                .await,
+            Err(EvidencePersistenceError::CorruptLedger { .. })
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Canonical continuity: forward-only, signed, nondisclosing
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn continuity_roster_is_forward_only_signed_and_nondisclosing() {
+        let store = InMemoryStore::new();
+        let governor = signing_key(9);
+        let mut keys = EvidenceKeyRegistry::new();
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+
+        let entries = vec![
+            roster_entry("handle-a", "group-1", ContinuityDisposition::Established),
+            roster_entry("handle-b", "group-1", ContinuityDisposition::Established),
+            roster_entry("handle-c", "group-2", ContinuityDisposition::Established),
+            roster_entry("handle-d", "group-3", ContinuityDisposition::Established),
+        ];
+        let (wire, sig) = signed_roster_wire(1, entries, &governor);
+        publish_continuity_roster(&store, &keys, wire, &sig)
+            .await
+            .unwrap();
+
+        let roster = open_continuity_roster(&store, &keys, &tenant())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(roster.content.roster_version, 1);
+
+        // Nondisclosure: the answer is only a count of distinct influence budgets, and only the
+        // roster's ENTIRE handle set may be queried (W-I). The published roster holds four
+        // established handles across three groups, so the full-set query discloses only "3".
+        let handle = |name: &str| id(name, MembershipHandle::new);
+        let safety = InspectionRequestor::RestrictedSafetyProcess;
+        let full_set = [
+            handle("handle-a"),
+            handle("handle-b"),
+            handle("handle-c"),
+            handle("handle-d"),
+        ];
+        let whole = shared_control_budget(&safety, &roster, &full_set).unwrap();
+        assert_eq!(
+            whole,
+            ControlBudgetView {
+                distinct_influence_budgets: 3
+            }
+        );
+
+        // W-I: a strict subset is refused rather than answered, so pairwise probing cannot
+        // narrow the partition one query at a time.
+        assert!(matches!(
+            shared_control_budget(&safety, &roster, &[handle("handle-a"), handle("handle-b")]),
+            Err(EvidencePersistenceError::ContinuityUnavailable)
+        ));
+        // W-I: a requestor other than the restricted safety process is refused outright, even
+        // naming the full set.
+        let record_actor = InspectionRequestor::RecordActor {
+            application_id: app(),
+            handle: handle("handle-a"),
+        };
+        assert!(matches!(
+            shared_control_budget(&record_actor, &roster, &full_set),
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        // An empty query is out of bounds.
+        assert!(matches!(
+            shared_control_budget(&safety, &roster, &[]),
+            Err(EvidencePersistenceError::CollectionBound { .. })
+        ));
+        // Contested continuity fails closed as unavailable, never adverse: a roster whose full
+        // handle set includes a contested handle is unavailable rather than counted.
+        let (contested_roster, _) = signed_roster_wire(
+            1,
+            vec![
+                roster_entry("handle-a", "group-1", ContinuityDisposition::Established),
+                roster_entry("handle-b", "group-2", ContinuityDisposition::Contested),
+            ],
+            &governor,
+        );
+        assert!(matches!(
+            shared_control_budget(
+                &safety,
+                &contested_roster,
+                &[handle("handle-a"), handle("handle-b")]
+            ),
+            Err(EvidencePersistenceError::ContinuityUnavailable)
+        ));
+
+        // Forward-only: the same version is refused, a higher version advances.
+        let (repeat, repeat_sig) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "handle-a",
+                "group-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        assert!(matches!(
+            publish_continuity_roster(&store, &keys, repeat, &repeat_sig).await,
+            Err(EvidencePersistenceError::RosterVersionRefused)
+        ));
+        let (v2, v2_sig) = signed_roster_wire(
+            2,
+            vec![
+                roster_entry("handle-a", "group-1", ContinuityDisposition::Established),
+                roster_entry("handle-b", "group-1", ContinuityDisposition::Established),
+            ],
+            &governor,
+        );
+        publish_continuity_roster(&store, &keys, v2, &v2_sig)
+            .await
+            .unwrap();
+        assert_eq!(
+            open_continuity_roster(&store, &keys, &tenant())
+                .await
+                .unwrap()
+                .unwrap()
+                .content
+                .roster_version,
+            2
+        );
+
+        // A duplicate handle is refused.
+        let (dup, dup_sig) = signed_roster_wire(
+            3,
+            vec![
+                roster_entry("handle-a", "group-1", ContinuityDisposition::Established),
+                roster_entry("handle-a", "group-2", ContinuityDisposition::Established),
+            ],
+            &governor,
+        );
+        assert!(matches!(
+            publish_continuity_roster(&store, &keys, dup, &dup_sig).await,
+            Err(EvidencePersistenceError::RosterHandleDuplicate)
+        ));
+
+        // A roster signed by the wrong key is refused.
+        let impostor = signing_key(10);
+        let (bad, bad_sig) = signed_roster_wire(
+            3,
+            vec![roster_entry(
+                "handle-a",
+                "group-1",
+                ContinuityDisposition::Established,
+            )],
+            &impostor,
+        );
+        assert!(matches!(
+            publish_continuity_roster(&store, &keys, bad, &bad_sig).await,
+            Err(EvidencePersistenceError::SignatureVerificationFailed)
+        ));
+
+        // Without an established governor, publication fails closed.
+        let empty_keys = EvidenceKeyRegistry::new();
+        let (nogov, nogov_sig) = signed_roster_wire(
+            3,
+            vec![roster_entry(
+                "handle-a",
+                "group-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        assert!(matches!(
+            publish_continuity_roster(&store, &empty_keys, nogov, &nogov_sig).await,
+            Err(EvidencePersistenceError::UnknownContinuityGovernor)
+        ));
+
+        // A content digest that does not bind the content is refused.
+        let (mut mismatch, mismatch_sig) = signed_roster_wire(
+            3,
+            vec![roster_entry(
+                "handle-a",
+                "group-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        mismatch.content_digest = format!("sha256:{}", "0".repeat(64));
+        assert!(matches!(
+            publish_continuity_roster(&store, &keys, mismatch, &mismatch_sig).await,
+            Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::ContentDigestMismatch
+            ))
+        ));
+    }
+
+    #[test]
+    fn continuity_registry_establishment_fails_closed() {
+        let governor = signing_key(9);
+        let other = signing_key(11);
+        let mut keys = EvidenceKeyRegistry::new();
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        assert!(matches!(
+            keys.establish_continuity_governor(tenant(), verifying(&other)),
+            Err(EvidencePersistenceError::SignerAlreadyEstablished)
+        ));
+        assert!(matches!(
+            keys.establish_continuity_governor(
+                must(TenantId::new("tenant-2")),
+                verifying(&governor)
+            ),
+            Err(EvidencePersistenceError::VerifyingKeyReuse)
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // Review-hardening regressions: rebuild ordering, journal cross-checks,
+    // re-verification, roster and manifest authentication, clock and bounds
+    // ------------------------------------------------------------------
+
+    fn transition_submission(
+        wire: EvidenceLifecycleTransitionWire,
+        signature_hex: String,
+    ) -> TransitionSubmission {
+        TransitionSubmission {
+            wire,
+            signature_hex,
+            provenance: provenance(ProvenanceChannel::DirectObservation),
+        }
+    }
+
+    /// C-A: same-second transitions replay in journal order, never by identifier. The live
+    /// history dispute → appeal → withdrawal is legitimate; its identifiers are chosen so a
+    /// lexicographic replay would run withdrawal first and then find dispute forbidden from
+    /// Withdrawn — a history that would never converge. Journal order rebuilds it identically.
+    #[tokio::test]
+    async fn same_second_transitions_replay_in_journal_order_not_identifier_order() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let disputer = signing_key(2);
+        let appellant = signing_key(3);
+        let keys = registry(&[
+            ("actor-1", &signing),
+            ("actor-2", &disputer),
+            ("actor-3", &appellant),
+        ]);
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let digest = wire.content_digest.clone();
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+
+        // Live order, all stamped in the same ingestion second, identifiers adversarial to it.
+        let steps: [(
+            &str,
+            &str,
+            &str,
+            TransitionKind,
+            &SigningKey,
+            LifecycleStatus,
+        ); 3] = [
+            (
+                "zz-dispute",
+                "actor-2",
+                "idem-d",
+                TransitionKind::Dispute,
+                &disputer,
+                LifecycleStatus::Disputed,
+            ),
+            (
+                "mm-appeal",
+                "actor-3",
+                "idem-a",
+                TransitionKind::Appeal,
+                &appellant,
+                LifecycleStatus::Active,
+            ),
+            (
+                "aa-withdraw",
+                "actor-1",
+                "idem-w",
+                TransitionKind::Withdrawal,
+                &signing,
+                LifecycleStatus::Withdrawn,
+            ),
+        ];
+        for (transition_id, actor, key, kind, signer, expected) in steps {
+            let (twire, tsig) = signed_transition_wire(
+                transition_id,
+                actor,
+                key,
+                event_ref("event-1"),
+                kind,
+                &digest,
+                signer,
+            );
+            assert_eq!(
+                ledger
+                    .submit_transition(transition_submission(twire, tsig))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        // The journal records the live order, which is not the identifier order.
+        let journaled: Vec<String> = store
+            .journal(0, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|record| match record.event {
+                StoreEvent::EvidenceTransitionStored { transition_id, .. } => Some(transition_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(journaled, ["zz-dispute", "mm-appeal", "aa-withdraw"]);
+        let mut lexicographic = journaled.clone();
+        lexicographic.sort();
+        assert_ne!(lexicographic, journaled);
+
+        let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        assert_eq!(reopened.view(), ledger.view());
+        assert_eq!(
+            reopened.view().status(&event_ref("event-1")),
+            Some(LifecycleStatus::Withdrawn)
+        );
+    }
+
+    /// C-C: a tombstoned record whose authoritative erasure transition was deleted out from
+    /// under it must not rebuild as Active. The surviving journal event and the Erased row both
+    /// contradict the missing row, and the rebuild refuses rather than resurrecting.
+    #[tokio::test]
+    async fn rebuild_refuses_a_deleted_erasure_transition_as_resurrection() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let eraser = signing_key(2);
+        let keys = registry(&[("actor-1", &signing), ("actor-2", &eraser)]);
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let digest = wire.content_digest.clone();
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        let (twire, tsig) = signed_transition_wire(
+            "transition-erase",
+            "actor-2",
+            "idem-erase",
+            event_ref("event-1"),
+            TransitionKind::Erasure,
+            &digest,
+            &eraser,
+        );
+        ledger
+            .submit_transition(transition_submission(twire, tsig))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            EvidencePayload::Erased { .. }
+        ));
+        // A genuine reopen still rebuilds the erased status before the tampering.
+        assert_eq!(
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap()
+                .view()
+                .status(&event_ref("event-1")),
+            Some(LifecycleStatus::Erased)
+        );
+
+        store
+            .remove_evidence_transition_for_test("transition-erase")
+            .unwrap();
+        assert!(matches!(
+            DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW)).await,
+            Err(EvidencePersistenceError::CorruptLedger { .. })
+        ));
+    }
+
+    fn stored_entry(
+        store: &InMemoryStore,
+    ) -> impl std::future::Future<Output = PersistedEvidenceEntry> {
+        let store = store.clone();
+        async move {
+            let row = store
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap();
+            let EvidencePayload::Available { record_bytes } = row.payload else {
+                panic!("record should be available");
+            };
+            decode_evidence_entry(&record_bytes).unwrap()
+        }
+    }
+
+    /// C-D: rebuild re-verifies every stored signature. A row whose content was rewritten with
+    /// a recomputed unkeyed witness AND a recomputed Phase 2 content digest still fails, because
+    /// the ed25519 signature covers the canonical content bytes and the tamperer has no key.
+    #[tokio::test]
+    async fn rebuild_refuses_tampered_record_bytes_even_with_a_recomputed_witness() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+
+        let mut entry = stored_entry(&store).await;
+        let PersistedRecord::Event { wire } = &mut entry.record else {
+            panic!("stored record should be an event");
+        };
+        wire.content.room_id = id("room-2", RoomId::new);
+        // The Phase 2 digest is recomputed so admission's own digest check would pass; only
+        // the signature — which the tamperer cannot recompute — now disagrees.
+        wire.content_digest = sha256_hex(&serde_json::to_vec(&wire.content).unwrap());
+        let tampered = serde_json::to_vec(&entry).unwrap();
+        store
+            .overwrite_evidence_record_bytes_for_test(
+                "typed-interaction-event",
+                "event-1",
+                tampered,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW)).await,
+            Err(EvidencePersistenceError::CorruptLedger { reason })
+                if reason.contains("signature re-verification")
+        ));
+    }
+
+    /// C-D: rebuild re-runs the Section 6 gates. A stored row whose provenance was rewritten to
+    /// the propagated-or-inferred channel is refused on restart exactly as at admission, even
+    /// though its signature still verifies (the signature does not cover provenance).
+    #[tokio::test]
+    async fn rebuild_refuses_a_stored_propagated_provenance_row() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+
+        let mut entry = stored_entry(&store).await;
+        entry.provenance.channel = ProvenanceChannel::PropagatedOrInferred;
+        let tampered = serde_json::to_vec(&entry).unwrap();
+        store
+            .overwrite_evidence_record_bytes_for_test(
+                "typed-interaction-event",
+                "event-1",
+                tampered,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW)).await,
+            Err(EvidencePersistenceError::CorruptLedger { reason })
+                if reason.contains("Section 6 re-gating")
+        ));
+    }
+
+    /// C-D: an empty registry refuses to open a store that holds records. A restart that lost
+    /// its governance-established keys cannot serve evidence it can no longer authenticate.
+    #[tokio::test]
+    async fn rebuild_refuses_an_empty_registry_when_records_exist() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+
+        assert!(matches!(
+            DurableEvidenceLedger::open(store.clone(), EvidenceKeyRegistry::new(), tenant(), clock_at(NOW))
+                .await,
+            Err(EvidencePersistenceError::CorruptLedger { reason })
+                if reason.contains("signature re-verification")
+        ));
+        // An empty store still opens under an empty registry: nothing to authenticate.
+        assert!(
+            DurableEvidenceLedger::open(
+                InMemoryStore::new(),
+                EvidenceKeyRegistry::new(),
+                tenant(),
+                clock_at(NOW)
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    /// C-E / Ray3 / Ray4: the governor signature is stored with the roster and re-verified on
+    /// every open; a stored roster whose signature or bytes were replaced is corrupt and refuses
+    /// both the open and any later advance. The signature is checked before any per-entry scan,
+    /// and the duplicate-handle scan is re-run on open.
+    #[tokio::test]
+    async fn stored_roster_signature_is_re_verified_on_open() {
+        let store = InMemoryStore::new();
+        let governor = signing_key(9);
+        let impostor = signing_key(10);
+        let mut keys = EvidenceKeyRegistry::new();
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+
+        // Genuine round-trip: what was published is what opens.
+        let (wire, sig) = signed_roster_wire(
+            1,
+            vec![
+                roster_entry("handle-a", "group-1", ContinuityDisposition::Established),
+                roster_entry("handle-b", "group-2", ContinuityDisposition::Established),
+            ],
+            &governor,
+        );
+        publish_continuity_roster(&store, &keys, wire.clone(), &sig)
+            .await
+            .unwrap();
+        assert_eq!(
+            open_continuity_roster(&store, &keys, &tenant())
+                .await
+                .unwrap()
+                .unwrap(),
+            wire
+        );
+        let stored = store
+            .get_continuity_roster("tenant-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.roster.signature_hex, sig);
+
+        // Ray3: an impostor-signed roster that ALSO repeats a handle is refused for its
+        // signature, before the entries are ever scanned.
+        let (bad, bad_sig) = signed_roster_wire(
+            2,
+            vec![
+                roster_entry("handle-a", "group-1", ContinuityDisposition::Established),
+                roster_entry("handle-a", "group-2", ContinuityDisposition::Established),
+            ],
+            &impostor,
+        );
+        assert!(matches!(
+            publish_continuity_roster(&store, &keys, bad, &bad_sig).await,
+            Err(EvidencePersistenceError::SignatureVerificationFailed)
+        ));
+
+        // Tampered signature: the same bytes re-sealed by an impostor, written straight to the
+        // store at the current revision. Open refuses; so does any advance past it.
+        let content_bytes = serde_json::to_vec(&wire.content).unwrap();
+        let forged = encode_hex(&impostor.sign(&content_bytes).to_bytes());
+        store
+            .put_continuity_roster(
+                "tenant-1",
+                &SealedContinuityRoster {
+                    roster_bytes: stored.roster.roster_bytes.clone(),
+                    signature_hex: forged,
+                },
+                Some(stored.revision),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            open_continuity_roster(&store, &keys, &tenant()).await,
+            Err(EvidencePersistenceError::CorruptLedger { .. })
+        ));
+        let (v2, v2_sig) = signed_roster_wire(
+            2,
+            vec![roster_entry(
+                "handle-a",
+                "group-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        assert!(matches!(
+            publish_continuity_roster(&store, &keys, v2, &v2_sig).await,
+            Err(EvidencePersistenceError::CorruptLedger { .. })
+        ));
+
+        // Ray4: a stored roster that repeats a handle — even under a genuine governor signature
+        // — is corrupt on open, so the publish-time duplicate scan cannot be bypassed by writing
+        // the row directly.
+        let (dup, dup_sig) = signed_roster_wire(
+            3,
+            vec![
+                roster_entry("handle-a", "group-1", ContinuityDisposition::Established),
+                roster_entry("handle-a", "group-2", ContinuityDisposition::Established),
+            ],
+            &governor,
+        );
+        let revision = store
+            .get_continuity_roster("tenant-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        store
+            .put_continuity_roster(
+                "tenant-1",
+                &SealedContinuityRoster {
+                    roster_bytes: serde_json::to_vec(&dup).unwrap(),
+                    signature_hex: dup_sig,
+                },
+                Some(revision),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            open_continuity_roster(&store, &keys, &tenant()).await,
+            Err(EvidencePersistenceError::CorruptLedger { .. })
+        ));
+    }
+
+    /// W-A: the live view swaps BEFORE the tombstone write. When the tombstone write fails, the
+    /// durable transition row and the Erased view agree, the durable record is a pending erasure,
+    /// and the next rebuild completes it — never a store that is erased while the view is Active.
+    #[tokio::test]
+    async fn tombstone_failure_after_view_swap_leaves_a_pending_erasure_rebuild_completes() {
+        let inner = InMemoryStore::new();
+        let faulty = FaultInjectedStore {
+            inner: inner.clone(),
+            fail_erasure: true,
+            stale_roster_read: false,
+        };
+        let signing = signing_key(1);
+        let eraser = signing_key(2);
+        let keys = registry(&[("actor-1", &signing), ("actor-2", &eraser)]);
+        let mut ledger = DurableEvidenceLedger::open(faulty, keys.clone(), tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let digest = wire.content_digest.clone();
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        let (twire, tsig) = signed_transition_wire(
+            "transition-erase",
+            "actor-2",
+            "idem-erase",
+            event_ref("event-1"),
+            TransitionKind::Erasure,
+            &digest,
+            &eraser,
+        );
+        assert!(matches!(
+            ledger
+                .submit_transition(transition_submission(twire, tsig))
+                .await,
+            Err(EvidencePersistenceError::Store(StoreError::Backend { .. }))
+        ));
+        // The view already says Erased; the durable transition exists; the payload is still
+        // Available: exactly a pending erasure.
+        assert_eq!(
+            ledger.view().status(&event_ref("event-1")),
+            Some(LifecycleStatus::Erased)
+        );
+        assert!(
+            inner
+                .get_evidence_transition("transition-erase")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            inner
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            EvidencePayload::Available { .. }
+        ));
+        // The next rebuild over the healthy store completes the tombstone and agrees with the
+        // view the faulty ledger already served.
+        let reopened = DurableEvidenceLedger::open(inner.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        assert_eq!(reopened.view(), ledger.view());
+        assert!(matches!(
+            inner
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            EvidencePayload::Erased { .. }
+        ));
+    }
+
+    /// W-B: durable inspection authorization enforces the STORED authority declaration. A
+    /// requestor cannot widen access by presenting a declaration of their own — the free
+    /// matrix function would accept a synthesized one, but the durable path never consults it.
+    #[tokio::test]
+    async fn inspection_is_authorized_against_the_stored_declaration_not_a_synthesized_one() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let bound = envelope_with(
+            "actor-1",
+            "idem-1",
+            VisibilityDefault::PurposeBoundRecipient,
+            PortabilityDefault::PortablePassportEvidence,
+        );
+        let (wire, sig) = signed_event_wire_in(bound.clone(), "event-1", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.authority = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
+            conflicts: BTreeSet::from([id("other-purpose", RegisteredPurposeId::new)]),
+            independence_dependencies: BTreeSet::new(),
+        };
+        ledger.admit(submission).await.unwrap();
+
+        let consumer = |purpose: &str| InspectionRequestor::ApplicationConsumer {
+            application_id: app(),
+            purpose: id(purpose, RegisteredPurposeId::new),
+        };
+        assert!(
+            ledger
+                .authorize_inspection(&consumer("capability-evidence"), &event_ref("event-1"))
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            ledger
+                .authorize_inspection(&consumer("other-purpose"), &event_ref("event-1"))
+                .await,
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        assert!(matches!(
+            ledger
+                .authorize_inspection(&consumer("unregistered"), &event_ref("event-1"))
+                .await,
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        // The bypass: a caller-synthesized declaration naming the unregistered purpose would
+        // satisfy the bare matrix — which is exactly why the matrix is crate-internal and the
+        // durable path reads the declaration from the store instead.
+        let synthesized = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([id("unregistered", RegisteredPurposeId::new)]),
+            conflicts: BTreeSet::new(),
+            independence_dependencies: BTreeSet::new(),
+        };
+        assert!(authorize_inspection(&consumer("unregistered"), &bound, &synthesized).is_ok());
+        assert!(matches!(
+            ledger
+                .authorize_inspection(&consumer("unregistered"), &event_ref("event-1"))
+                .await,
+            Err(EvidencePersistenceError::InspectionRefused)
+        ));
+        // An unknown record is unknown, not authorized.
+        assert!(matches!(
+            ledger
+                .authorize_inspection(&consumer("capability-evidence"), &event_ref("event-9"))
+                .await,
+            Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::UnknownRecord
+            ))
+        ));
+    }
+
+    /// W-D: the declared content digest must bind the canonical content BEFORE the duplicate
+    /// delivery short-circuit trusts it. A submission that copies an admitted record's digest
+    /// under that record's delivery identity — with different, genuinely signed content — is a
+    /// digest mismatch, never a "duplicate", on both the record and the transition path.
+    #[tokio::test]
+    async fn content_digest_must_bind_content_before_the_duplicate_short_circuit() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let (first, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        let admitted_digest = first.content_digest.clone();
+        ledger.admit(default_submission(first, sig)).await.unwrap();
+
+        // Different content, correctly signed, same delivery identity, copied digest.
+        let (mut copied, copied_sig) =
+            signed_event_wire("event-2", "actor-1", "idem-1", "fact-2", &signing);
+        copied.content_digest = admitted_digest.clone();
+        assert!(matches!(
+            ledger.admit(default_submission(copied, copied_sig)).await,
+            Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::ContentDigestMismatch
+            ))
+        ));
+        assert_eq!(ledger.view().record_count(), 1);
+        assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
+
+        // The transition path: a withdrawal is admitted, then a re-entry copies its digest under
+        // its delivery identity. Without the binding check the redelivery short-circuit would
+        // return the unchanged status; with it the copy is a mismatch.
+        let (withdraw, withdraw_sig) = signed_transition_wire(
+            "transition-w",
+            "actor-1",
+            "idem-t",
+            event_ref("event-1"),
+            TransitionKind::Withdrawal,
+            &admitted_digest,
+            &signing,
+        );
+        let withdrawn_digest = withdraw.content_digest.clone();
+        assert_eq!(
+            ledger
+                .submit_transition(transition_submission(withdraw, withdraw_sig))
+                .await
+                .unwrap(),
+            LifecycleStatus::Withdrawn
+        );
+        let (mut reentry, reentry_sig) = signed_transition_wire(
+            "transition-r",
+            "actor-1",
+            "idem-t",
+            event_ref("event-1"),
+            TransitionKind::ReEntry,
+            &admitted_digest,
+            &signing,
+        );
+        reentry.content_digest = withdrawn_digest;
+        assert!(matches!(
+            ledger
+                .submit_transition(transition_submission(reentry, reentry_sig))
+                .await,
+            Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::ContentDigestMismatch
+            ))
+        ));
+        assert_eq!(
+            ledger.view().status(&event_ref("event-1")),
+            Some(LifecycleStatus::Withdrawn)
+        );
+        assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+    }
+
+    /// W-E: publication is fenced by the store's compare-and-set revision. A publisher whose
+    /// read raced another publisher's write is refused by the store and changes nothing.
+    #[tokio::test]
+    async fn stale_roster_revision_publish_is_refused_by_the_store_fence() {
+        let inner = InMemoryStore::new();
+        let governor = signing_key(9);
+        let mut keys = EvidenceKeyRegistry::new();
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let (v1, v1_sig) = signed_roster_wire(
+            1,
+            vec![roster_entry(
+                "handle-a",
+                "group-1",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        publish_continuity_roster(&inner, &keys, v1.clone(), &v1_sig)
+            .await
+            .unwrap();
+
+        // The stale publisher never saw v1 land, so its fence says "no row yet".
+        let stale = FaultInjectedStore {
+            inner: inner.clone(),
+            fail_erasure: false,
+            stale_roster_read: true,
+        };
+        let (v2, v2_sig) = signed_roster_wire(
+            2,
+            vec![roster_entry(
+                "handle-b",
+                "group-2",
+                ContinuityDisposition::Established,
+            )],
+            &governor,
+        );
+        assert!(matches!(
+            publish_continuity_roster(&stale, &keys, v2.clone(), &v2_sig).await,
+            Err(EvidencePersistenceError::Store(
+                StoreError::RevisionConflict {
+                    expected: None,
+                    found: Some(1),
+                }
+            ))
+        ));
+        let stored = inner
+            .get_continuity_roster("tenant-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.revision, SnapshotRevision(1));
+        assert_eq!(
+            open_continuity_roster(&inner, &keys, &tenant())
+                .await
+                .unwrap()
+                .unwrap(),
+            v1
+        );
+        // A publisher that read the current revision advances exactly once.
+        publish_continuity_roster(&inner, &keys, v2, &v2_sig)
+            .await
+            .unwrap();
+        assert_eq!(
+            inner
+                .get_continuity_roster("tenant-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            SnapshotRevision(2)
+        );
+    }
+
+    /// W-F: the journal must be gapless. An excised middle row refuses the rebuild and every
+    /// manifest derivation, rather than being read past.
+    #[tokio::test]
+    async fn rebuild_refuses_a_journal_with_an_excised_middle_row() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        for (event, key, fact) in [
+            ("event-1", "idem-1", "fact-1"),
+            ("event-2", "idem-2", "fact-2"),
+            ("event-3", "idem-3", "fact-3"),
+        ] {
+            let (wire, sig) = signed_event_wire(event, "actor-1", key, fact, &signing);
+            ledger.admit(default_submission(wire, sig)).await.unwrap();
+        }
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 3);
+        // Before the excision the store reopens and seals cleanly.
+        DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+
+        store.remove_journal_record_for_test(2).unwrap();
+        assert!(matches!(
+            DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW)).await,
+            Err(EvidencePersistenceError::CorruptLedger { reason })
+                if reason.contains("not gapless")
+        ));
+        assert!(matches!(
+            ledger
+                .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
+                .await,
+            Err(EvidencePersistenceError::CorruptLedger { .. })
+        ));
+    }
+
+    /// W-G: a state manifest is authenticated under the tenant's governor key before any
+    /// coordinate is compared. Unsigned, impostor-signed, and silently edited manifests are all
+    /// unauthenticated — never "stale", never "rolled back" — and a ledger with no governor
+    /// established cannot verify even a genuine one.
+    #[tokio::test]
+    async fn unsigned_or_forged_manifests_are_refused_before_coordinate_comparison() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let impostor = signing_key(10);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        let manifest_bytes = ledger
+            .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
+            .await
+            .unwrap();
+        ledger.verify_state_manifest(&manifest_bytes).await.unwrap();
+        let genuine: EvidenceStateManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+
+        let mut unsigned = genuine.clone();
+        unsigned.signature_hex = String::new();
+        assert!(matches!(
+            ledger
+                .verify_state_manifest(&serde_json::to_vec(&unsigned).unwrap())
+                .await,
+            Err(EvidencePersistenceError::ManifestUnauthenticated)
+        ));
+
+        let mut forged = genuine.clone();
+        forged.signature_hex = encode_hex(&impostor.sign(&forged.seal_bytes().unwrap()).to_bytes());
+        assert!(matches!(
+            ledger
+                .verify_state_manifest(&serde_json::to_vec(&forged).unwrap())
+                .await,
+            Err(EvidencePersistenceError::ManifestUnauthenticated)
+        ));
+
+        // An edited coordinate under the genuine signature is unauthenticated, not stale.
+        let mut edited = genuine.clone();
+        edited.record_count += 1;
+        assert!(matches!(
+            ledger
+                .verify_state_manifest(&serde_json::to_vec(&edited).unwrap())
+                .await,
+            Err(EvidencePersistenceError::ManifestUnauthenticated)
+        ));
+
+        // No governor established: even the genuine manifest cannot be authenticated.
+        let ungoverned = DurableEvidenceLedger::open(
+            store.clone(),
+            registry(&[("actor-1", &signing)]),
+            tenant(),
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            ungoverned.verify_state_manifest(&manifest_bytes).await,
+            Err(EvidencePersistenceError::ManifestUnauthenticated)
+        ));
+    }
+
+    /// K-S6: a manifest binds the tenant it was sealed for, checked before signature and
+    /// coordinates. Tenant A's manifest is foreign to tenant B's ledger whatever else it says.
+    #[tokio::test]
+    async fn a_manifest_sealed_for_another_tenant_is_foreign() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let governor = signing_key(9);
+        let mut keys = registry(&[("actor-1", &signing)]);
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
+        ledger.admit(default_submission(wire, sig)).await.unwrap();
+        let manifest = ledger
+            .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
+            .await
+            .unwrap();
+        ledger.verify_state_manifest(&manifest).await.unwrap();
+
+        let other_tenant = must(TenantId::new("tenant-2"));
+        let mut other_keys = EvidenceKeyRegistry::new();
+        other_keys
+            .establish_continuity_governor(other_tenant.clone(), verifying(&governor))
+            .unwrap();
+        let other = DurableEvidenceLedger::open(
+            InMemoryStore::new(),
+            other_keys,
+            other_tenant,
+            clock_at(NOW),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            other.verify_state_manifest(&manifest).await,
+            Err(EvidencePersistenceError::ForeignManifestRefused)
+        ));
+    }
+
+    /// K-S1: the governed bounds on authority conflicts and independence dependencies refuse at
+    /// bound + 1 with the exact field named; the bound itself is admitted.
+    #[tokio::test]
+    async fn authority_conflicts_and_dependencies_are_bounded() {
+        let store = InMemoryStore::new();
+        let signing = signing_key(1);
+        let keys = registry(&[("actor-1", &signing)]);
+        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let purpose = |index: usize| id(&format!("purpose-{index}"), RegisteredPurposeId::new);
+
+        let (wire, sig) = signed_event_wire("e-conf", "actor-1", "k-conf", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.authority = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
+            conflicts: (0..=MAX_AUTHORITY_CONFLICTS).map(purpose).collect(),
+            independence_dependencies: BTreeSet::new(),
+        };
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::CollectionBound {
+                field: "conflicts",
+                ..
+            })
+        ));
+
+        let (wire, sig) = signed_event_wire("e-dep", "actor-1", "k-dep", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.authority = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
+            conflicts: BTreeSet::new(),
+            independence_dependencies: (0..=MAX_INDEPENDENCE_DEPENDENCIES)
+                .map(|index| id(&format!("fact-{index}"), UpstreamFactId::new))
+                .collect(),
+        };
+        assert!(matches!(
+            ledger.admit(submission).await,
+            Err(EvidencePersistenceError::CollectionBound {
+                field: "independence_dependencies",
+                ..
+            })
+        ));
+        assert!(store.list_evidence_records().await.unwrap().is_empty());
+
+        // Exactly the conflict bound is admitted.
+        let (wire, sig) = signed_event_wire("e-ok", "actor-1", "k-ok", "fact-1", &signing);
+        let mut submission = default_submission(wire, sig);
+        submission.authority = RecordAuthorityDeclaration {
+            purposes: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
+            conflicts: (0..MAX_AUTHORITY_CONFLICTS).map(purpose).collect(),
+            independence_dependencies: BTreeSet::new(),
+        };
+        assert_eq!(
+            ledger.admit(submission).await.unwrap(),
+            DeliveryOutcome::Accepted
+        );
+    }
+
+    /// K-S1: a continuity roster is bounded; bound + 1 entries refuse before anything is stored.
+    #[tokio::test]
+    async fn continuity_roster_entries_are_bounded() {
+        let store = InMemoryStore::new();
+        let governor = signing_key(9);
+        let mut keys = EvidenceKeyRegistry::new();
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let entries: Vec<ContinuityEntry> = (0..=MAX_CONTINUITY_ENTRIES)
+            .map(|index| {
+                roster_entry(
+                    &format!("handle-{index}"),
+                    "group-1",
+                    ContinuityDisposition::Established,
+                )
+            })
+            .collect();
+        let (wire, sig) = signed_roster_wire(1, entries, &governor);
+        assert!(matches!(
+            publish_continuity_roster(&store, &keys, wire, &sig).await,
+            Err(EvidencePersistenceError::CollectionBound {
+                field: "entries",
+                ..
+            })
+        ));
+        assert!(
+            store
+                .get_continuity_roster("tenant-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

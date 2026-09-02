@@ -16,11 +16,15 @@ use ratahq_engine::{
 };
 
 use crate::{
-    AtomicServiceOperationOutcome, JournalRecord, OperationKey, OperationRecord,
-    SealedRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
-    StoredRegistrySnapshot, StoredServiceSnapshot, bytes_sha256, check_operation,
-    check_operation_key, check_sealed_registry_snapshot, check_sealed_service_snapshot,
-    content_sha256,
+    AtomicServiceOperationOutcome, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
+    OperationKey, OperationRecord, SealedContinuityRoster, SealedRegistrySnapshot,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
+    StoredEvidenceRecord, StoredEvidenceTransition, StoredRegistrySnapshot, StoredServiceSnapshot,
+    bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
+    check_evidence_erasure_request, check_evidence_record_envelope,
+    check_evidence_transition_envelope, check_operation, check_operation_key,
+    check_sealed_registry_snapshot, check_sealed_service_snapshot, content_sha256,
 };
 
 #[derive(Default)]
@@ -32,6 +36,10 @@ struct State {
     snapshots: BTreeMap<(String, String), (String, ObservationSnapshot)>,
     manifests: BTreeMap<String, MechanismManifest>,
     artifacts: BTreeMap<String, ExecutionArtifact>,
+    evidence_records: BTreeMap<(String, String), StoredEvidenceRecord>,
+    evidence_transitions: BTreeMap<String, StoredEvidenceTransition>,
+    evidence_deliveries: BTreeMap<EvidenceDeliveryKey, String>,
+    continuity_rosters: BTreeMap<String, StoredContinuityRoster>,
     journal: Vec<JournalRecord>,
 }
 
@@ -54,6 +62,68 @@ impl InMemoryStore {
                 reason: "in-memory store lock poisoned".to_owned(),
             })
     }
+
+    /// Test seam for rebuild-hardening: overwrite one stored evidence record's payload bytes and
+    /// recompute its digest witness and delivery binding consistently, bypassing immutability, so
+    /// a rebuild in another crate can be driven against tampered durable truth that still
+    /// satisfies the store's own digest checks. The signature is deliberately NOT recomputed — a
+    /// tamperer without the signing key cannot forge it, which is exactly what the ledger's
+    /// rebuild re-verification must catch. This is not a production capability: the reference
+    /// store is otherwise append-only and immutable, and the row's private state is unreachable
+    /// from outside this crate, so a rebuild test needs this narrow injection point.
+    #[doc(hidden)]
+    pub fn overwrite_evidence_record_bytes_for_test(
+        &self,
+        record_kind: &str,
+        record_id: &str,
+        record_bytes: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        let digest = bytes_sha256(&record_bytes);
+        self.with_state(|state| {
+            let identity = (record_kind.to_owned(), record_id.to_owned());
+            if let Some(delivery) = state
+                .evidence_records
+                .get(&identity)
+                .map(|row| row.delivery.clone())
+            {
+                state.evidence_deliveries.insert(delivery, digest.clone());
+            }
+            if let Some(row) = state.evidence_records.get_mut(&identity) {
+                row.record_sha256 = digest;
+                row.payload = EvidencePayload::Available { record_bytes };
+                row.tombstone_sha256 = None;
+            }
+        })
+    }
+
+    /// Test seam for rebuild-hardening: remove one stored evidence transition row and its delivery
+    /// binding while leaving its journal event intact, reproducing an attacker (or a partial
+    /// crash) that deleted the authoritative erasure transition out from under an erased record.
+    /// The surviving journal event with no stored row is what the rebuild's reverse cross-check
+    /// must refuse. Not a production capability; transitions are otherwise immutable and never
+    /// erased.
+    #[doc(hidden)]
+    pub fn remove_evidence_transition_for_test(
+        &self,
+        transition_id: &str,
+    ) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            if let Some(removed) = state.evidence_transitions.remove(transition_id) {
+                state.evidence_deliveries.remove(&removed.delivery);
+            }
+        })
+    }
+
+    /// Test seam for rebuild-hardening: excise one journal record by sequence, leaving the
+    /// remaining sequences untouched so the journal develops a gap. The rebuild's gapless-sequence
+    /// check must refuse a history with a hole rather than read past it. Not a production
+    /// capability; the journal is otherwise append-only.
+    #[doc(hidden)]
+    pub fn remove_journal_record_for_test(&self, sequence: u64) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            state.journal.retain(|record| record.sequence != sequence);
+        })
+    }
 }
 
 fn now_unix_seconds() -> Result<u64, StoreError> {
@@ -72,6 +142,66 @@ fn append(state: &mut State, recorded_at: u64, event: StoreEvent) {
         recorded_at_unix_seconds: recorded_at,
         event,
     });
+}
+
+/// Fail closed on a corrupted evidence row, on every read path (`get` and `list` alike): the
+/// witness digest must still re-derive from whatever payload the row holds. An available row
+/// re-derives its content witness and carries no tombstone witness; an erased row re-derives
+/// its tombstone witness, which is what stops a disposition record being silently rewritten
+/// in place. The reference reproduces exactly what the PostgreSQL adapter checks.
+fn verify_evidence_record_digests(stored: &StoredEvidenceRecord) -> Result<(), StoreError> {
+    match &stored.payload {
+        EvidencePayload::Available { record_bytes } => {
+            if bytes_sha256(record_bytes) != stored.record_sha256 {
+                return Err(StoreError::Backend {
+                    reason: format!(
+                        "stored evidence record {}/{} digest mismatch",
+                        stored.record_kind, stored.record_id
+                    ),
+                });
+            }
+            if stored.tombstone_sha256.is_some() {
+                return Err(StoreError::Backend {
+                    reason: format!(
+                        "available evidence record {}/{} carries a tombstone witness",
+                        stored.record_kind, stored.record_id
+                    ),
+                });
+            }
+        }
+        EvidencePayload::Erased { tombstone_bytes } => {
+            let Some(witness) = &stored.tombstone_sha256 else {
+                return Err(StoreError::Backend {
+                    reason: format!(
+                        "erased evidence record {}/{} has no tombstone witness",
+                        stored.record_kind, stored.record_id
+                    ),
+                });
+            };
+            if bytes_sha256(tombstone_bytes) != *witness {
+                return Err(StoreError::Backend {
+                    reason: format!(
+                        "stored evidence record {}/{} tombstone digest mismatch",
+                        stored.record_kind, stored.record_id
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail closed on a corrupted transition row, on every read path (`get` and `list` alike).
+fn verify_evidence_transition_digests(stored: &StoredEvidenceTransition) -> Result<(), StoreError> {
+    if bytes_sha256(&stored.transition_bytes) != stored.transition_sha256 {
+        return Err(StoreError::Backend {
+            reason: format!(
+                "stored evidence transition {} digest mismatch",
+                stored.transition_id
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl Store for InMemoryStore {
@@ -464,6 +594,355 @@ impl Store for InMemoryStore {
                 .cloned()
                 .collect()
         })
+    }
+
+    async fn put_evidence_record(
+        &self,
+        envelope: &EvidenceRecordEnvelope,
+    ) -> Result<EvidencePutOutcome, StoreError> {
+        check_evidence_record_envelope(envelope)?;
+        let digest = bytes_sha256(&envelope.record_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let envelope = envelope.clone();
+        self.with_state(|state| {
+            // Delivery identity is judged first: a bound key with this exact content is an
+            // idempotent no-op even when the record identity it names was later erased,
+            // because the binding exists for invalidation safety, not for content.
+            if let Some(bound) = state.evidence_deliveries.get(&envelope.delivery) {
+                if bound == &digest {
+                    return Ok(EvidencePutOutcome::DuplicateDelivery);
+                }
+                return Err(StoreError::IdempotencyConflict {
+                    key: envelope.delivery.idempotency_key.clone(),
+                });
+            }
+            let identity = (envelope.record_kind.clone(), envelope.record_id.clone());
+            if let Some(existing) = state.evidence_records.get(&identity) {
+                return match &existing.payload {
+                    EvidencePayload::Available { .. } if existing.record_sha256 == digest => {
+                        Err(StoreError::RecordRefused {
+                            reason: format!(
+                                "evidence record {}/{} is already admitted under a different \
+                                 delivery identity",
+                                identity.0, identity.1
+                            ),
+                        })
+                    }
+                    EvidencePayload::Available { .. } => Err(StoreError::ImmutableConflict {
+                        key: format!("evidence record {}/{}", identity.0, identity.1),
+                    }),
+                    EvidencePayload::Erased { .. } => Err(StoreError::RecordRefused {
+                        reason: format!(
+                            "erased evidence record {}/{} cannot be re-admitted",
+                            identity.0, identity.1
+                        ),
+                    }),
+                };
+            }
+            state.evidence_records.insert(
+                identity.clone(),
+                StoredEvidenceRecord {
+                    record_kind: identity.0.clone(),
+                    record_id: identity.1.clone(),
+                    record_sha256: digest.clone(),
+                    delivery: envelope.delivery.clone(),
+                    payload: EvidencePayload::Available {
+                        record_bytes: envelope.record_bytes,
+                    },
+                    tombstone_sha256: None,
+                },
+            );
+            state
+                .evidence_deliveries
+                .insert(envelope.delivery, digest.clone());
+            append(
+                state,
+                recorded_at,
+                StoreEvent::EvidenceRecordStored {
+                    record_kind: identity.0,
+                    record_id: identity.1,
+                    record_sha256: digest.clone(),
+                },
+            );
+            Ok(EvidencePutOutcome::Stored {
+                record_sha256: digest,
+            })
+        })?
+    }
+
+    async fn get_evidence_record(
+        &self,
+        record_kind: &str,
+        record_id: &str,
+    ) -> Result<Option<StoredEvidenceRecord>, StoreError> {
+        crate::check_key(record_kind, "evidence record kind")?;
+        crate::check_key(record_id, "evidence record id")?;
+        let identity = (record_kind.to_owned(), record_id.to_owned());
+        self.with_state(|state| match state.evidence_records.get(&identity) {
+            Some(stored) => {
+                // Fail closed on a corrupted row: whichever payload the row holds must still
+                // re-derive its witness digest. Erasure replaces the content witness with a
+                // tombstone witness, so a disposition record cannot be rewritten in place
+                // without detection either.
+                verify_evidence_record_digests(stored)?;
+                Ok(Some(stored.clone()))
+            }
+            None => Ok(None),
+        })?
+    }
+
+    async fn list_evidence_records(&self) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
+        self.with_state(|state| {
+            // The list path verifies every row's digest exactly like the get path and the
+            // PostgreSQL adapter: a rebuild cross-check over an unverified list would trust
+            // corrupted bytes the single-row read refuses.
+            let mut rows = Vec::with_capacity(state.evidence_records.len());
+            for stored in state.evidence_records.values() {
+                verify_evidence_record_digests(stored)?;
+                rows.push(stored.clone());
+            }
+            Ok(rows)
+        })?
+    }
+
+    async fn put_evidence_transition(
+        &self,
+        envelope: &EvidenceTransitionEnvelope,
+    ) -> Result<EvidencePutOutcome, StoreError> {
+        check_evidence_transition_envelope(envelope)?;
+        let digest = bytes_sha256(&envelope.transition_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let envelope = envelope.clone();
+        self.with_state(|state| {
+            if let Some(bound) = state.evidence_deliveries.get(&envelope.delivery) {
+                if bound == &digest {
+                    return Ok(EvidencePutOutcome::DuplicateDelivery);
+                }
+                return Err(StoreError::IdempotencyConflict {
+                    key: envelope.delivery.idempotency_key.clone(),
+                });
+            }
+            let target = (envelope.target_kind.clone(), envelope.target_id.clone());
+            if !state.evidence_records.contains_key(&target) {
+                return Err(StoreError::RecordRefused {
+                    reason: format!(
+                        "evidence transition targets record {}/{} which is not stored",
+                        target.0, target.1
+                    ),
+                });
+            }
+            if let Some(existing) = state.evidence_transitions.get(&envelope.transition_id) {
+                return if existing.transition_sha256 == digest {
+                    Err(StoreError::RecordRefused {
+                        reason: format!(
+                            "evidence transition {} is already admitted under a different \
+                             delivery identity",
+                            envelope.transition_id
+                        ),
+                    })
+                } else {
+                    Err(StoreError::ImmutableConflict {
+                        key: format!("evidence transition {}", envelope.transition_id),
+                    })
+                };
+            }
+            state.evidence_transitions.insert(
+                envelope.transition_id.clone(),
+                StoredEvidenceTransition {
+                    transition_id: envelope.transition_id.clone(),
+                    target_kind: target.0.clone(),
+                    target_id: target.1.clone(),
+                    transition_sha256: digest.clone(),
+                    delivery: envelope.delivery.clone(),
+                    transition_bytes: envelope.transition_bytes,
+                },
+            );
+            state
+                .evidence_deliveries
+                .insert(envelope.delivery, digest.clone());
+            append(
+                state,
+                recorded_at,
+                StoreEvent::EvidenceTransitionStored {
+                    transition_id: envelope.transition_id,
+                    target_kind: target.0,
+                    target_id: target.1,
+                    transition_sha256: digest.clone(),
+                },
+            );
+            Ok(EvidencePutOutcome::Stored {
+                record_sha256: digest,
+            })
+        })?
+    }
+
+    async fn get_evidence_transition(
+        &self,
+        transition_id: &str,
+    ) -> Result<Option<StoredEvidenceTransition>, StoreError> {
+        crate::check_key(transition_id, "evidence transition id")?;
+        self.with_state(
+            |state| match state.evidence_transitions.get(transition_id) {
+                Some(stored) => {
+                    verify_evidence_transition_digests(stored)?;
+                    Ok(Some(stored.clone()))
+                }
+                None => Ok(None),
+            },
+        )?
+    }
+
+    async fn list_evidence_transitions(&self) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
+        self.with_state(|state| {
+            // The list path verifies every row's digest exactly like the get path and the
+            // PostgreSQL adapter.
+            let mut rows = Vec::with_capacity(state.evidence_transitions.len());
+            for stored in state.evidence_transitions.values() {
+                verify_evidence_transition_digests(stored)?;
+                rows.push(stored.clone());
+            }
+            Ok(rows)
+        })?
+    }
+
+    async fn erase_evidence_record(
+        &self,
+        request: &EvidenceErasureRequest,
+    ) -> Result<(), StoreError> {
+        check_evidence_erasure_request(request)?;
+        let recorded_at = now_unix_seconds()?;
+        let request = request.clone();
+        self.with_state(|state| {
+            let transition = state
+                .evidence_transitions
+                .get(&request.erasure_transition_id)
+                .ok_or_else(|| StoreError::RecordRefused {
+                    reason: format!(
+                        "erasure transition {} is not stored",
+                        request.erasure_transition_id
+                    ),
+                })?;
+            if transition.target_kind != request.record_kind
+                || transition.target_id != request.record_id
+            {
+                return Err(StoreError::RecordRefused {
+                    reason: format!(
+                        "erasure transition {} targets record {}/{} but the erasure names {}/{}",
+                        request.erasure_transition_id,
+                        transition.target_kind,
+                        transition.target_id,
+                        request.record_kind,
+                        request.record_id
+                    ),
+                });
+            }
+            let identity = (request.record_kind.clone(), request.record_id.clone());
+            let record = state.evidence_records.get_mut(&identity).ok_or_else(|| {
+                StoreError::RecordRefused {
+                    reason: format!(
+                        "evidence record {}/{} is not stored",
+                        identity.0, identity.1
+                    ),
+                }
+            })?;
+            let tombstone_sha256 = bytes_sha256(&request.tombstone_bytes);
+            match &record.payload {
+                EvidencePayload::Erased { tombstone_bytes }
+                    if tombstone_bytes == &request.tombstone_bytes =>
+                {
+                    Ok(())
+                }
+                EvidencePayload::Erased { .. } => Err(StoreError::ImmutableConflict {
+                    key: format!("evidence record {}/{}", identity.0, identity.1),
+                }),
+                EvidencePayload::Available { .. } => {
+                    record.payload = EvidencePayload::Erased {
+                        tombstone_bytes: request.tombstone_bytes,
+                    };
+                    // The tombstone is digest-witnessed like the content it replaced, so a
+                    // later read fails closed if the disposition record is tampered with.
+                    record.tombstone_sha256 = Some(tombstone_sha256.clone());
+                    append(
+                        state,
+                        recorded_at,
+                        StoreEvent::EvidenceRecordErased {
+                            record_kind: identity.0,
+                            record_id: identity.1,
+                            erasure_transition_id: request.erasure_transition_id,
+                            tombstone_sha256,
+                        },
+                    );
+                    Ok(())
+                }
+            }
+        })?
+    }
+
+    async fn get_evidence_delivery(
+        &self,
+        delivery: &EvidenceDeliveryKey,
+    ) -> Result<Option<String>, StoreError> {
+        check_evidence_delivery_key(delivery)?;
+        self.with_state(|state| Ok(state.evidence_deliveries.get(delivery).cloned()))?
+    }
+
+    async fn put_continuity_roster(
+        &self,
+        tenant_id: &str,
+        roster: &SealedContinuityRoster,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        check_continuity_roster(tenant_id, roster)?;
+        let digest = bytes_sha256(&roster.roster_bytes);
+        let recorded_at = now_unix_seconds()?;
+        let tenant_id = tenant_id.to_owned();
+        let roster = roster.clone();
+        self.with_state(|state| {
+            // The compare half of the compare-and-set, under the same lock as the write, so
+            // no publisher can slip a roster in between a stale reader and this write.
+            let current = state
+                .continuity_rosters
+                .get(&tenant_id)
+                .map(|stored| stored.revision);
+            if current != expected {
+                return Err(StoreError::RevisionConflict {
+                    expected: expected.map(|revision| revision.0),
+                    found: current.map(|revision| revision.0),
+                });
+            }
+            let next = SnapshotRevision(match current {
+                Some(revision) => revision
+                    .0
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Backend {
+                        reason: "continuity roster revision numbering is exhausted".to_owned(),
+                    })?,
+                None => 1,
+            });
+            state.continuity_rosters.insert(
+                tenant_id.clone(),
+                StoredContinuityRoster {
+                    roster,
+                    revision: next,
+                },
+            );
+            append(
+                state,
+                recorded_at,
+                StoreEvent::ContinuityRosterReplaced {
+                    tenant_id,
+                    roster_sha256: digest,
+                },
+            );
+            Ok(next)
+        })?
+    }
+
+    async fn get_continuity_roster(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<StoredContinuityRoster>, StoreError> {
+        self.with_state(|state| Ok(state.continuity_rosters.get(tenant_id).cloned()))?
     }
 }
 
@@ -1171,6 +1650,528 @@ mod tests {
                 .get_operation(&operator("operator"), &empty_lookup_key)
                 .await,
             Err(StoreError::RecordRefused { .. })
+        ));
+    }
+
+    fn delivery_key(key: &str) -> EvidenceDeliveryKey {
+        EvidenceDeliveryKey {
+            tenant_id: "tenant-1".to_owned(),
+            key_epoch: 1,
+            idempotency_key: key.to_owned(),
+        }
+    }
+
+    fn evidence_envelope(id: &str, key: &str, bytes: &[u8]) -> EvidenceRecordEnvelope {
+        EvidenceRecordEnvelope {
+            record_kind: "typed-interaction-event".to_owned(),
+            record_id: id.to_owned(),
+            delivery: delivery_key(key),
+            record_bytes: bytes.to_vec(),
+        }
+    }
+
+    fn transition_envelope(
+        id: &str,
+        key: &str,
+        target_id: &str,
+        bytes: &[u8],
+    ) -> EvidenceTransitionEnvelope {
+        EvidenceTransitionEnvelope {
+            transition_id: id.to_owned(),
+            target_kind: "typed-interaction-event".to_owned(),
+            target_id: target_id.to_owned(),
+            delivery: delivery_key(key),
+            transition_bytes: bytes.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn evidence_records_are_immutable_and_deliveries_are_idempotent() {
+        let store = InMemoryStore::new();
+        let first = store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap();
+        assert!(matches!(first, EvidencePutOutcome::Stored { .. }));
+
+        // Byte-identical redelivery under the same identity: an idempotent no-op.
+        assert_eq!(
+            store
+                .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+                .await
+                .unwrap(),
+            EvidencePutOutcome::DuplicateDelivery
+        );
+        // Same delivery identity, different content: the key is already bound to meaning.
+        assert!(matches!(
+            store
+                .put_evidence_record(&evidence_envelope("event-2", "idem-1", b"other"))
+                .await,
+            Err(StoreError::IdempotencyConflict { .. })
+        ));
+        // Same record identity, different bytes: immutable records are never overwritten.
+        assert!(matches!(
+            store
+                .put_evidence_record(&evidence_envelope("event-1", "idem-2", b"tampered"))
+                .await,
+            Err(StoreError::ImmutableConflict { .. })
+        ));
+        // Same record identity, same bytes, NEW delivery identity: a record is admitted
+        // once; a second admission under a fresh key is the duplication influence cannot
+        // multiply through.
+        assert!(matches!(
+            store
+                .put_evidence_record(&evidence_envelope("event-1", "idem-3", b"wire-bytes"))
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // Every refusal wrote nothing and journalled nothing: exactly one stored record,
+        // exactly one journal entry.
+        assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 1);
+
+        let read = store
+            .get_evidence_record("typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.record_sha256, bytes_sha256(b"wire-bytes"));
+        assert_eq!(
+            read.payload,
+            EvidencePayload::Available {
+                record_bytes: b"wire-bytes".to_vec()
+            }
+        );
+        assert_eq!(
+            store
+                .get_evidence_delivery(&delivery_key("idem-1"))
+                .await
+                .unwrap(),
+            Some(bytes_sha256(b"wire-bytes"))
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_gates_refuse_invalid_input_before_storage() {
+        let store = InMemoryStore::new();
+        // Empty bytes are nothing to store.
+        assert!(matches!(
+            store
+                .put_evidence_record(&evidence_envelope("event-1", "idem-1", b""))
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // An empty record identity is refused.
+        let no_id = evidence_envelope("", "idem-1", b"wire-bytes");
+        assert!(matches!(
+            store.put_evidence_record(&no_id).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        assert!(store.list_evidence_records().await.unwrap().is_empty());
+        assert!(store.journal(0, 100).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn transitions_require_their_stored_target_and_are_immutable() {
+        let store = InMemoryStore::new();
+        // A transition about a record the store has never seen is refused, not archived.
+        assert!(matches!(
+            store
+                .put_evidence_transition(&transition_envelope(
+                    "transition-1",
+                    "idem-t1",
+                    "event-1",
+                    b"transition-bytes"
+                ))
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .put_evidence_transition(&transition_envelope(
+                    "transition-1",
+                    "idem-t1",
+                    "event-1",
+                    b"transition-bytes"
+                ))
+                .await
+                .unwrap(),
+            EvidencePutOutcome::Stored { .. }
+        ));
+        // Delivery idempotency and identity immutability mirror the record rules.
+        assert_eq!(
+            store
+                .put_evidence_transition(&transition_envelope(
+                    "transition-1",
+                    "idem-t1",
+                    "event-1",
+                    b"transition-bytes"
+                ))
+                .await
+                .unwrap(),
+            EvidencePutOutcome::DuplicateDelivery
+        );
+        assert!(matches!(
+            store
+                .put_evidence_transition(&transition_envelope(
+                    "transition-1",
+                    "idem-t2",
+                    "event-1",
+                    b"other-bytes"
+                ))
+                .await,
+            Err(StoreError::ImmutableConflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .put_evidence_transition(&transition_envelope(
+                    "transition-1",
+                    "idem-t3",
+                    "event-1",
+                    b"transition-bytes"
+                ))
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        let read = store
+            .get_evidence_transition("transition-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.transition_sha256, bytes_sha256(b"transition-bytes"));
+        assert_eq!(read.target_id, "event-1");
+        assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn erasure_requires_its_stored_transition_and_tombstones_without_reconstruction() {
+        let store = InMemoryStore::new();
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap();
+        let erasure = EvidenceErasureRequest {
+            record_kind: "typed-interaction-event".to_owned(),
+            record_id: "event-1".to_owned(),
+            erasure_transition_id: "transition-erase".to_owned(),
+            tombstone_bytes: b"tombstone-coordinates".to_vec(),
+        };
+        // No stored erasure transition: erasure is refused, content survives.
+        assert!(matches!(
+            store.erase_evidence_record(&erasure).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // A stored transition targeting a DIFFERENT record does not authorize this erasure.
+        store
+            .put_evidence_record(&evidence_envelope("event-2", "idem-2", b"other-wire"))
+            .await
+            .unwrap();
+        store
+            .put_evidence_transition(&transition_envelope(
+                "transition-erase",
+                "idem-t1",
+                "event-2",
+                b"erasure-wire",
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.erase_evidence_record(&erasure).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // The authoritative erasure transition, stored and targeting exactly this record.
+        store
+            .put_evidence_transition(&transition_envelope(
+                "transition-erase-1",
+                "idem-t2",
+                "event-1",
+                b"erasure-wire-1",
+            ))
+            .await
+            .unwrap();
+        let erasure = EvidenceErasureRequest {
+            erasure_transition_id: "transition-erase-1".to_owned(),
+            ..erasure
+        };
+        store.erase_evidence_record(&erasure).await.unwrap();
+        // Re-erasure with the same tombstone is an idempotent no-op; a different tombstone
+        // conflicts. The tombstone is terminal in both cases.
+        store.erase_evidence_record(&erasure).await.unwrap();
+        let mut different = erasure.clone();
+        different.tombstone_bytes = b"other-tombstone".to_vec();
+        assert!(matches!(
+            store.erase_evidence_record(&different).await,
+            Err(StoreError::ImmutableConflict { .. })
+        ));
+
+        let erased = store
+            .get_evidence_record("typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        // Identity, delivery binding, and the original content witness survive; content
+        // does not, and the tombstone cannot reconstruct it.
+        assert_eq!(erased.record_sha256, bytes_sha256(b"wire-bytes"));
+        assert_eq!(erased.delivery, delivery_key("idem-1"));
+        assert_eq!(
+            erased.payload,
+            EvidencePayload::Erased {
+                tombstone_bytes: b"tombstone-coordinates".to_vec()
+            }
+        );
+        // The delivery binding survives erasure: a byte-identical redelivery is still a
+        // duplicate delivery, never a resurrection.
+        assert_eq!(
+            store
+                .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+                .await
+                .unwrap(),
+            EvidencePutOutcome::DuplicateDelivery
+        );
+        // A NEW delivery identity cannot re-admit the erased record.
+        assert!(matches!(
+            store
+                .put_evidence_record(&evidence_envelope("event-1", "idem-fresh", b"wire-bytes"))
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // Even different content under the erased identity refuses.
+        assert!(matches!(
+            store
+                .put_evidence_record(&evidence_envelope("event-1", "idem-fresh2", b"anything"))
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // Erasure journalled exactly once: idempotent re-erasure does not repeat history.
+        let journal = store.journal(0, 100).await.unwrap();
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|record| matches!(record.event, StoreEvent::EvidenceRecordErased { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn continuity_rosters_replace_whole_and_journal() {
+        let store = InMemoryStore::new();
+        // A stand-in governor signature: the store never reads it, only requires it present.
+        let signature = "ab".repeat(64);
+        assert!(
+            store
+                .get_continuity_roster("tenant-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Empty bytes are no roster.
+        assert!(matches!(
+            store
+                .put_continuity_roster(
+                    "tenant-1",
+                    &SealedContinuityRoster {
+                        roster_bytes: Vec::new(),
+                        signature_hex: signature.clone(),
+                    },
+                    None
+                )
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        // An empty signature is no roster either: it could never be re-verified on open.
+        assert!(matches!(
+            store
+                .put_continuity_roster(
+                    "tenant-1",
+                    &SealedContinuityRoster {
+                        roster_bytes: b"continuity-v1".to_vec(),
+                        signature_hex: String::new(),
+                    },
+                    None
+                )
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ));
+        let first = SealedContinuityRoster {
+            roster_bytes: b"continuity-v1".to_vec(),
+            signature_hex: signature.clone(),
+        };
+        // The first write fences against "no row yet" and is assigned revision 1.
+        assert_eq!(
+            store
+                .put_continuity_roster("tenant-1", &first, None)
+                .await
+                .unwrap(),
+            SnapshotRevision(1)
+        );
+        let second = SealedContinuityRoster {
+            roster_bytes: b"continuity-v2".to_vec(),
+            signature_hex: signature.clone(),
+        };
+        // A stale write — one that still believes there is no row — is refused and writes
+        // nothing: the compare-and-set fence that makes publication non-clobbering.
+        assert!(matches!(
+            store.put_continuity_roster("tenant-1", &second, None).await,
+            Err(StoreError::RevisionConflict {
+                expected: None,
+                found: Some(1)
+            })
+        ));
+        // The correct fence advances the roster whole and is assigned revision 2.
+        assert_eq!(
+            store
+                .put_continuity_roster("tenant-1", &second, Some(SnapshotRevision(1)))
+                .await
+                .unwrap(),
+            SnapshotRevision(2)
+        );
+        // The newest roster wins whole; history is in the journal.
+        assert_eq!(
+            store
+                .get_continuity_roster("tenant-1")
+                .await
+                .unwrap()
+                .unwrap(),
+            StoredContinuityRoster {
+                roster: second,
+                revision: SnapshotRevision(2)
+            }
+        );
+        // Tenants are isolated.
+        assert!(
+            store
+                .get_continuity_roster("tenant-2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let journal = store.journal(0, 100).await.unwrap();
+        assert_eq!(journal.len(), 2);
+        assert!(matches!(
+            &journal[1].event,
+            StoreEvent::ContinuityRosterReplaced {
+                tenant_id,
+                roster_sha256,
+            } if tenant_id == "tenant-1"
+                && roster_sha256 == &bytes_sha256(b"continuity-v2")
+        ));
+    }
+
+    #[tokio::test]
+    async fn evidence_reads_fail_closed_on_corrupted_bytes_get_and_list() {
+        // The store-contract digest witness: corrupting a row's bytes is refused on BOTH the
+        // single-row get and the whole-set list, for records and transitions alike. This is
+        // the parity the PostgreSQL adapter already enforced on its list paths.
+        let store = InMemoryStore::new();
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap();
+        store
+            .put_evidence_transition(&transition_envelope(
+                "transition-1",
+                "idem-t1",
+                "event-1",
+                b"transition-bytes",
+            ))
+            .await
+            .unwrap();
+
+        // Corrupt the record's bytes behind the store's back, leaving its witness intact.
+        {
+            let mut state = store.state.lock().unwrap();
+            let record = state
+                .evidence_records
+                .get_mut(&("typed-interaction-event".to_owned(), "event-1".to_owned()))
+                .unwrap();
+            record.payload = EvidencePayload::Available {
+                record_bytes: b"tampered-bytes".to_vec(),
+            };
+            let transition = state.evidence_transitions.get_mut("transition-1").unwrap();
+            transition.transition_bytes = b"tampered-transition".to_vec();
+        }
+        assert!(matches!(
+            store
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_records().await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.get_evidence_transition("transition-1").await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_transitions().await,
+            Err(StoreError::Backend { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn corrupted_tombstone_bytes_are_refused_on_read() {
+        // A tombstone is non-reconstructing but still digest-witnessed: rewriting the
+        // disposition record in place is refused on read, exactly like content bytes.
+        let store = InMemoryStore::new();
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap();
+        store
+            .put_evidence_transition(&transition_envelope(
+                "transition-erase",
+                "idem-t1",
+                "event-1",
+                b"erasure-wire",
+            ))
+            .await
+            .unwrap();
+        store
+            .erase_evidence_record(&EvidenceErasureRequest {
+                record_kind: "typed-interaction-event".to_owned(),
+                record_id: "event-1".to_owned(),
+                erasure_transition_id: "transition-erase".to_owned(),
+                tombstone_bytes: b"tombstone-coordinates".to_vec(),
+            })
+            .await
+            .unwrap();
+        // The honest tombstone reads back with its witness satisfied.
+        let erased = store
+            .get_evidence_record("typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            erased.tombstone_sha256.as_deref(),
+            Some(bytes_sha256(b"tombstone-coordinates").as_str())
+        );
+        // Corrupt the tombstone bytes behind the store's back, leaving the witness intact.
+        {
+            let mut state = store.state.lock().unwrap();
+            let record = state
+                .evidence_records
+                .get_mut(&("typed-interaction-event".to_owned(), "event-1".to_owned()))
+                .unwrap();
+            record.payload = EvidencePayload::Erased {
+                tombstone_bytes: b"a-different-tombstone".to_vec(),
+            };
+        }
+        assert!(matches!(
+            store
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_evidence_records().await,
+            Err(StoreError::Backend { .. })
         ));
     }
 }

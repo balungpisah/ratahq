@@ -15,7 +15,7 @@ Scope: Make the complete service lineage and immutable consumer operation result
 - [x] P3: Migrations are forward-only, bounded, integrity checked and preserve the existing registry/genesis lineage under an explicit compatibility test.
   CHECK: scripts/production-consumer/postgres-gate.sh && echo PCV1_P3_OK
   EXPECT: PCV1_P3_OK
-  EVIDENCE: 2026-08-31 against real PostgreSQL, exact test `migration_preserves_registry_and_adds_complete_consumer_state` passed and asserted final 0004 operator/timestamp schema plus absence of three dead tables; 0005 is absent.
+  EVIDENCE: 2026-09-02 against real PostgreSQL (23/23, no skips), exact test `migration_preserves_registry_and_adds_complete_consumer_state` passed and asserted the 0004 operator/timestamp schema plus absence of three dead tables; additive migration 0005 (Contextual Passport v2 evidence: `evidence_records`, `evidence_transitions`, `evidence_deliveries`, `continuity_rosters`) now exists and is covered by `gates/contextual-passport-v2-phase3/leaf-persistence.md`.
 
 - [x] P4: PostgreSQL crates pass strict lint and formatting.
   CHECK: cd engine && cargo clippy --locked -p ratahq-store -p ratahq-store-postgres --all-targets --all-features -- -D warnings && cargo fmt --all -- --check && echo PCV1_P4_OK

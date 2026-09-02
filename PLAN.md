@@ -1300,3 +1300,96 @@ Depth: tree 3   Mode: solo implementation plus separate adversarial review
   `terminal-rejection-no-tuning-no-rerun`; no technical advancement package, external pilot,
   representative-validity claim, or production authorization exists. Production retains direct
   evidence plus typed `propagation-not-authorized` contextual abstention.
+- 2026-09-01: `CONTEXTUAL-PASSPORT-V2-IMPLEMENTATION-PLAN.md` records the agreed materially different
+  internal candidate direction before implementation: a unified evidence ledger with scoped views,
+  consumer-owned rooms, versioned ESCO/local contexts, typed interactions/assessments/outcomes,
+  portable and restricted evidence classes, contextual source reliability, bounded stewardship,
+  Wilson and Bayesian research, capped room moderation, anti-circular epochs, versioned parameters,
+  additive persistence/API migration, and prospective simulation gates. Exact equations and numeric
+  bounds remain deliberately unresolved pending Phase 0 research. No source, schema, production
+  behavior, concealed evaluation, external phase, or release authorization follows from the brief.
+- 2026-09-01: `CONTEXTUAL-PASSPORT-V2-PHASE-0-RESEARCH.md` records the completed internal research
+  decision from arXiv divergence, full papers, authoritative ESCO material, and identity/privacy
+  standards. The first candidate is a context-specific conservative Beta posterior with Wilson as an
+  audit comparator, explicit mature-resolution and dependency accounting, and default-disabled
+  graph propagation, recency decay, vocabulary transfer, and stewardship bonus. Votes remain local;
+  blocks/mutes remain personal; adverse claims remain staged, scoped, contestable, and nonnumeric.
+  Phase 1 additive contracts may begin. No concealed execution, external phase, person-facing result,
+  production activation, or use of consumed held-out outcomes is authorized.
+- 2026-09-02: The Contextual Passport v2 Phase 1 contract foundation landed additively in
+  `engine/ratahq-service/src/context_contracts.rs`, wired through `engine/ratahq-service/src/lib.rs`:
+  four versioned wire schemas (`ratahq-context-descriptor/1`, `ratahq-vocabulary-pack/1`,
+  `ratahq-mapping-set/1`, `ratahq-room-context-declaration/1`) with fail-closed admission and
+  thirteen refusal-class tests covering invalid/expired packs, incompatible or unreviewed mappings,
+  reliability-transfer and laundering routes, excessive or disconnected mapping paths, secondary
+  context bounds, unknown JSON fields, symmetric incompatibility exclusivity, governed pack and
+  mapping-set collection bounds, expired mappings and dependency windows, zero versions, empty
+  collections, descriptor-level laundering, and purpose/event-type bounds. It persists nothing and
+  authorizes no database, API, production behavior, or phase beyond Phase 1; the
+  direct-evidence/`propagation-not-authorized` boundary is unchanged.
+- 2026-09-02: The Contextual Passport v2 Phase 2 evidence foundation landed additively in
+  `engine/ratahq-service/src/evidence_contracts.rs`, wired through `engine/ratahq-service/src/lib.rs`:
+  eight versioned digest-bound wire schemas (typed interaction event, assessment, outcome,
+  resolution, boundary action, safety report, portable claim, and evidence lifecycle transition)
+  plus an in-memory `UnifiedEvidenceLedger` admission view enforcing idempotent delivery keyed on
+  `(tenant_id, key_epoch, idempotency_key)`, one-dependency collapse for copied records, personal
+  boundary actions, restricted safety reports without self-corroboration, plural issuance and
+  non-self-directed evidence, plural resolution authority, and a fail-closed lifecycle state
+  machine with predecessor-digest binding, grounded successor lineage, plural appeal authority, and
+  a governed re-entry budget of one, proven by twenty refusal-class tests. Signature fields remain
+  format-verified only: keying and signature verification are deferred to Phase 3. The ledger is an
+  admission view, not persistence, and the module authorizes no database, API, reliability
+  derivation, production behavior, or phase beyond Phase 2; the
+  direct-evidence/`propagation-not-authorized` boundary is unchanged.
+- 2026-09-02: The Contextual Passport v2 Phase 3 persistence and authorization foundation landed
+  additively in `engine/ratahq-service/src/evidence_persistence.rs`, wired through
+  `engine/ratahq-service/src/lib.rs` and backed by additive `Store` contract extensions in
+  `engine/ratahq-store/src/lib.rs`, an in-memory reference implementation in
+  `engine/ratahq-store/src/memory.rs`, and additive migration
+  `engine/ratahq-store-postgres/migrations/0005_contextual_passport_v2_evidence.sql` with its
+  Postgres implementation. `DurableEvidenceLedger` wraps the Phase 2 `UnifiedEvidenceLedger` with
+  write-ahead persistence (probe-view admission, then one immutable digest-witnessed row plus its
+  delivery binding and journal event, then the live-view swap), so a store refusal leaves the view
+  untouched and a divergence fails closed demanding a rebuild. It discharges the deferred signature
+  authentication through an in-process, non-persisted `EvidenceKeyRegistry` of once-established
+  ed25519 verifying keys per `(tenant, membership handle)` signer and per tenant continuity
+  governor, requiring a hex signature that both hashes to its declared `signature_sha256` and
+  verifies strictly over the canonical content bytes. The four deferred Section 6 field classes are
+  now durable and no wider than the deferral (propagated-or-inferred provenance always refused,
+  digest-only protected references, a governed observation-opportunity identifier, bounded authority
+  scope with ledger-grounded independence dependencies, ledger-stamped ingestion time distinct from
+  occurrence time, and retention/erasure disposition); erasure writes the transition first then a
+  non-reconstructing tombstone, delivery bindings survive so a redelivery stays a duplicate and a
+  fresh identity can never resurrect an erased record, `open` rebuilds and replays cross-checked
+  against the gapless journal and delivery bindings and completes a crash-surviving pending erasure,
+  and `EvidenceStateManifest` seals journal high water and an exact state digest so a regressed
+  journal is a rollback refusal and a non-reproducing snapshot is stale. `CanonicalContinuityRosterWire`
+  is governor-signed, forward-only and tenant-scoped, `shared_control_budget` discloses only how many
+  distinct influence budgets a set of handles occupies (never which shares with which, never a group
+  identity), and `authorize_inspection` plus `verify_protected_content` enforce the Phase 1
+  visibility defaults and digest-gated protected-reference access so raw consumer content stays
+  external by default — all proven by fifteen refusal-class and behavior tests plus five
+  skip-by-design database-gated Postgres parity tests. It derives no reliability or stewardship
+  score and authorizes no v2 database-served output, API, fixture, parameter, production behavior,
+  or phase beyond Phase 3; the direct-evidence/`propagation-not-authorized` boundary is unchanged.
+- 2026-09-02: A three-way review of the Phase 3 persistence and authorization foundation was
+  discharged as a fail-closed hardening round, each finding with a named regression test in
+  `engine/ratahq-service/src/evidence_persistence.rs`: journal-ordered transition replay over a
+  journal that must be gapless, side-effect-free transition refusal in the Phase 2 view,
+  bidirectional journal cross-checks with an Erased-status assertion for every tombstoned row,
+  rebuild re-verification of every stored ed25519 signature and Section 6 gate (an empty registry,
+  a tampered row, or a stored propagated provenance refuses the open), persisted and re-verified
+  continuity governor signatures under a store compare-and-set revision fence with a crate-internal
+  roster opener and a full-set, safety-process-only budget query, view-swap-before-tombstone
+  erasure, stored-declaration inspection authorization, tombstone digest witnesses, content-digest
+  binding before the duplicate short-circuit, tenant-bound governor-signed state manifests, one
+  injected `EvidenceClock` with regression refusal, and bound + 1 refusals for the three untested
+  governed bounds. The five Postgres parity tests became mandatory-evidence tests that fail by name
+  without a database; the least-privilege boundary was extended identically across the adapter
+  readiness matrix, the deployment template, the process gate, and the readiness test; and the
+  executable Phase 3 gate `gates/contextual-passport-v2-phase3/leaf-persistence.md` (root `G123`)
+  was created with `scripts/check_contextual_passport_v2_phase3.py`. `ratahq-service` runs 94
+  library tests, `ratahq-store` 20, the Postgres library 6, and a disposable real PostgreSQL ran the
+  adapter suite 23/23 with no skips. Hardening only: it authorizes no Phase 4, no production
+  activation, and no external pilot, and the direct-evidence/`propagation-not-authorized` boundary
+  is unchanged.

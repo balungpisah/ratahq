@@ -6,11 +6,14 @@
 //!
 //! # Gating
 //!
-//! Every test skips — passing, not failing — when `RATAHQ_TEST_DATABASE_URL` is unset, so a
-//! machine with no PostgreSQL still runs the workspace suite green. A skip is printed, and a
-//! skipped run is **not** evidence of anything: read the printed lines before believing this
-//! file proved something. When the variable is set, each test creates a uniquely named
-//! schema in that database, runs the adapter's own migrations into it, and drops it after.
+//! The dated-evaluation tests skip — passing, not failing — when `RATAHQ_TEST_DATABASE_URL`
+//! is unset. A skip is printed, and a skipped run is **not** evidence of anything: read the
+//! printed lines before believing this file proved something. Tests that are production
+//! admission evidence (the production-consumer state tests and every Contextual Passport v2
+//! evidence parity test) use `required_harness` instead and FAIL by name without the variable:
+//! an absent database is never turned into a green result for them. When the variable is set,
+//! each test creates a uniquely named schema in that database, runs the adapter's own
+//! migrations into it, and drops it after.
 //!
 //! `#[sqlx::test]` and `testcontainers` are the preferred future harness recorded in the
 //! persistence decision. They are deliberately not used in this increment: `#[sqlx::test]`
@@ -34,8 +37,10 @@ use ratahq_engine::{
     SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, OperationKey, OperationRecord, SealedRegistrySnapshot,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, bytes_sha256,
+    AtomicServiceOperationOutcome, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, OperationKey,
+    OperationRecord, SealedContinuityRoster, SealedRegistrySnapshot, SealedServiceSnapshot,
+    SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -257,6 +262,17 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots TO \"{role}\""
         ),
         format!("GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".operations TO \"{role}\""),
+        // Contextual Passport v2 evidence tables (migration 0005). Each grant mirrors exactly
+        // the statements the adapter issues: records are inserted and later UPDATEd by
+        // erasure (bytes nulled, tombstone written); transitions and delivery bindings are
+        // append-only; the roster is replaced whole under a `SELECT ... FOR UPDATE` fence,
+        // which PostgreSQL only permits with UPDATE privilege.
+        format!("GRANT SELECT, INSERT, UPDATE ON \"{schema}\".evidence_records TO \"{role}\""),
+        format!("GRANT SELECT, INSERT ON \"{schema}\".evidence_transitions TO \"{role}\""),
+        format!("GRANT SELECT, INSERT ON \"{schema}\".evidence_deliveries TO \"{role}\""),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".continuity_rosters TO \"{role}\""
+        ),
     ] {
         sqlx::query(AssertSqlSafe(statement))
             .execute(&admin)
@@ -307,6 +323,79 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         )
         .await
         .unwrap();
+    // The v2 evidence path under the least-privilege role: every statement the adapter
+    // issues against the 0005 tables must succeed with exactly the granted privileges, so
+    // the grant list above is proven against actual usage rather than asserted.
+    assert!(matches!(
+        store
+            .put_evidence_record(&evidence_envelope(
+                "readiness-event",
+                "readiness-idem",
+                b"readiness-wire",
+            ))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::Stored { .. }
+    ));
+    assert!(matches!(
+        store
+            .put_evidence_transition(&evidence_transition_envelope(
+                "readiness-erase",
+                "readiness-idem-t",
+                "readiness-event",
+                b"readiness-erasure",
+            ))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::Stored { .. }
+    ));
+    store
+        .erase_evidence_record(&EvidenceErasureRequest {
+            record_kind: "typed-interaction-event".to_owned(),
+            record_id: "readiness-event".to_owned(),
+            erasure_transition_id: "readiness-erase".to_owned(),
+            tombstone_bytes: b"readiness-tombstone".to_vec(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
+    assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+    assert!(
+        store
+            .get_evidence_delivery(&evidence_delivery_key("readiness-idem"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let roster_revision = store
+        .put_continuity_roster(
+            "readiness-tenant",
+            &SealedContinuityRoster {
+                roster_bytes: b"readiness-roster-one".to_vec(),
+                signature_hex: "a".repeat(128),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .put_continuity_roster(
+            "readiness-tenant",
+            &SealedContinuityRoster {
+                roster_bytes: b"readiness-roster-two".to_vec(),
+                signature_hex: "b".repeat(128),
+            },
+            Some(roster_revision),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_continuity_roster("readiness-tenant")
+            .await
+            .unwrap()
+            .is_some()
+    );
     store.close().await;
 
     for (table, privilege) in [
@@ -333,6 +422,17 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("operations", "INSERT"),
         ("operations", "UPDATE"),
         ("operations", "DELETE"),
+        ("evidence_records", "SELECT"),
+        ("evidence_records", "INSERT"),
+        ("evidence_records", "UPDATE"),
+        ("evidence_transitions", "SELECT"),
+        ("evidence_transitions", "INSERT"),
+        ("evidence_deliveries", "SELECT"),
+        ("evidence_deliveries", "INSERT"),
+        ("continuity_rosters", "SELECT"),
+        ("continuity_rosters", "INSERT"),
+        ("continuity_rosters", "UPDATE"),
+        ("continuity_rosters", "DELETE"),
     ] {
         sqlx::query(AssertSqlSafe(format!(
             "REVOKE {privilege} ON \"{schema}\".{table} FROM \"{role}\""
@@ -366,6 +466,13 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("manifests", "DELETE"),
         ("artifacts", "UPDATE"),
         ("artifacts", "DELETE"),
+        // Evidence rows are never deleted (erasure is an UPDATE to a tombstone); transitions
+        // and delivery bindings are append-only.
+        ("evidence_records", "DELETE"),
+        ("evidence_transitions", "UPDATE"),
+        ("evidence_transitions", "DELETE"),
+        ("evidence_deliveries", "UPDATE"),
+        ("evidence_deliveries", "DELETE"),
     ]
     .into_iter()
     .chain(
@@ -378,6 +485,10 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "registry_snapshots",
             "service_snapshots",
             "operations",
+            "evidence_records",
+            "evidence_transitions",
+            "evidence_deliveries",
+            "continuity_rosters",
         ]
         .into_iter()
         .flat_map(|table| {
@@ -1575,6 +1686,453 @@ async fn concurrent_appends_keep_the_sequence_gapless() {
     let expected: Vec<u64> = (1..=CONCURRENT_APPENDS as u64).collect();
     // No duplicates, no holes, and every append landed exactly once.
     assert_eq!(sequences, expected);
+
+    harness.teardown().await;
+}
+
+// --------------------------------------------------------------------------
+// Contextual Passport v2 evidence parity
+// --------------------------------------------------------------------------
+//
+// The same cases the in-memory reference proves for v2 evidence, run against real
+// PostgreSQL: delivery identity first, digest-keyed immutability, grounded transitions
+// and erasure, tombstone-survives-identity, and whole-replacement rosters.
+
+fn evidence_delivery_key(key: &str) -> EvidenceDeliveryKey {
+    EvidenceDeliveryKey {
+        tenant_id: "tenant-1".to_owned(),
+        key_epoch: 1,
+        idempotency_key: key.to_owned(),
+    }
+}
+
+fn evidence_envelope(id: &str, key: &str, bytes: &[u8]) -> EvidenceRecordEnvelope {
+    EvidenceRecordEnvelope {
+        record_kind: "typed-interaction-event".to_owned(),
+        record_id: id.to_owned(),
+        delivery: evidence_delivery_key(key),
+        record_bytes: bytes.to_vec(),
+    }
+}
+
+fn evidence_transition_envelope(
+    id: &str,
+    key: &str,
+    target_id: &str,
+    bytes: &[u8],
+) -> EvidenceTransitionEnvelope {
+    EvidenceTransitionEnvelope {
+        transition_id: id.to_owned(),
+        target_kind: "typed-interaction-event".to_owned(),
+        target_id: target_id.to_owned(),
+        delivery: evidence_delivery_key(key),
+        transition_bytes: bytes.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn evidence_records_are_immutable_and_deliveries_are_idempotent_against_postgres() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+
+    let first = store
+        .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+        .await
+        .unwrap();
+    assert!(matches!(first, EvidencePutOutcome::Stored { .. }));
+
+    // Byte-identical redelivery under the same identity: an idempotent no-op.
+    assert_eq!(
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::DuplicateDelivery
+    );
+    // Same delivery identity, different content: the key is already bound to meaning.
+    assert!(matches!(
+        store
+            .put_evidence_record(&evidence_envelope("event-2", "idem-1", b"other"))
+            .await,
+        Err(StoreError::IdempotencyConflict { .. })
+    ));
+    // Same record identity, different bytes: immutable records are never overwritten.
+    assert!(matches!(
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-2", b"tampered"))
+            .await,
+        Err(StoreError::ImmutableConflict { .. })
+    ));
+    // Same record identity, same bytes, NEW delivery identity: a record is admitted once.
+    assert!(matches!(
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-3", b"wire-bytes"))
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // Every refusal wrote nothing and journalled nothing.
+    assert_eq!(store.list_evidence_records().await.unwrap().len(), 1);
+    assert_eq!(store.journal(0, 100).await.unwrap().len(), 1);
+
+    let read = store
+        .get_evidence_record("typed-interaction-event", "event-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.record_sha256, bytes_sha256(b"wire-bytes"));
+    assert_eq!(
+        read.payload,
+        EvidencePayload::Available {
+            record_bytes: b"wire-bytes".to_vec()
+        }
+    );
+    assert_eq!(
+        store
+            .get_evidence_delivery(&evidence_delivery_key("idem-1"))
+            .await
+            .unwrap(),
+        Some(bytes_sha256(b"wire-bytes"))
+    );
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn evidence_gates_refuse_invalid_input_before_storage_against_postgres() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+
+    // Empty bytes are nothing to store.
+    assert!(matches!(
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b""))
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // An empty record identity is refused.
+    let no_id = evidence_envelope("", "idem-1", b"wire-bytes");
+    assert!(matches!(
+        store.put_evidence_record(&no_id).await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    assert!(store.list_evidence_records().await.unwrap().is_empty());
+    assert!(store.journal(0, 100).await.unwrap().is_empty());
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn transitions_require_their_stored_target_and_are_immutable_against_postgres() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+
+    // A transition about a record the store has never seen is refused, not archived.
+    assert!(matches!(
+        store
+            .put_evidence_transition(&evidence_transition_envelope(
+                "transition-1",
+                "idem-t1",
+                "event-1",
+                b"transition-bytes"
+            ))
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    store
+        .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .put_evidence_transition(&evidence_transition_envelope(
+                "transition-1",
+                "idem-t1",
+                "event-1",
+                b"transition-bytes"
+            ))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::Stored { .. }
+    ));
+    // Delivery idempotency and identity immutability mirror the record rules.
+    assert_eq!(
+        store
+            .put_evidence_transition(&evidence_transition_envelope(
+                "transition-1",
+                "idem-t1",
+                "event-1",
+                b"transition-bytes"
+            ))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::DuplicateDelivery
+    );
+    assert!(matches!(
+        store
+            .put_evidence_transition(&evidence_transition_envelope(
+                "transition-1",
+                "idem-t2",
+                "event-1",
+                b"other-bytes"
+            ))
+            .await,
+        Err(StoreError::ImmutableConflict { .. })
+    ));
+    assert!(matches!(
+        store
+            .put_evidence_transition(&evidence_transition_envelope(
+                "transition-1",
+                "idem-t3",
+                "event-1",
+                b"transition-bytes"
+            ))
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    let read = store
+        .get_evidence_transition("transition-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.transition_sha256, bytes_sha256(b"transition-bytes"));
+    assert_eq!(read.target_id, "event-1");
+    assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+
+    store
+        .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+        .await
+        .unwrap();
+    let erasure = EvidenceErasureRequest {
+        record_kind: "typed-interaction-event".to_owned(),
+        record_id: "event-1".to_owned(),
+        erasure_transition_id: "transition-erase".to_owned(),
+        tombstone_bytes: b"tombstone-coordinates".to_vec(),
+    };
+    // No stored erasure transition: erasure is refused, content survives.
+    assert!(matches!(
+        store.erase_evidence_record(&erasure).await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // A stored transition targeting a DIFFERENT record does not authorize this erasure.
+    store
+        .put_evidence_record(&evidence_envelope("event-2", "idem-2", b"other-wire"))
+        .await
+        .unwrap();
+    store
+        .put_evidence_transition(&evidence_transition_envelope(
+            "transition-erase",
+            "idem-t1",
+            "event-2",
+            b"erasure-wire",
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.erase_evidence_record(&erasure).await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // The authoritative erasure transition, stored and targeting exactly this record.
+    store
+        .put_evidence_transition(&evidence_transition_envelope(
+            "transition-erase-1",
+            "idem-t2",
+            "event-1",
+            b"erasure-wire-1",
+        ))
+        .await
+        .unwrap();
+    let erasure = EvidenceErasureRequest {
+        erasure_transition_id: "transition-erase-1".to_owned(),
+        ..erasure
+    };
+    store.erase_evidence_record(&erasure).await.unwrap();
+    // Re-erasure with the same tombstone is an idempotent no-op; a different tombstone
+    // conflicts. The tombstone is terminal in both cases.
+    store.erase_evidence_record(&erasure).await.unwrap();
+    let mut different = erasure.clone();
+    different.tombstone_bytes = b"other-tombstone".to_vec();
+    assert!(matches!(
+        store.erase_evidence_record(&different).await,
+        Err(StoreError::ImmutableConflict { .. })
+    ));
+
+    let erased = store
+        .get_evidence_record("typed-interaction-event", "event-1")
+        .await
+        .unwrap()
+        .unwrap();
+    // Identity, delivery binding, and the original content witness survive; content
+    // does not, and the tombstone cannot reconstruct it.
+    assert_eq!(erased.record_sha256, bytes_sha256(b"wire-bytes"));
+    assert_eq!(erased.delivery, evidence_delivery_key("idem-1"));
+    assert_eq!(
+        erased.payload,
+        EvidencePayload::Erased {
+            tombstone_bytes: b"tombstone-coordinates".to_vec()
+        }
+    );
+    // The delivery binding survives erasure: a byte-identical redelivery is still a
+    // duplicate delivery, never a resurrection.
+    assert_eq!(
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-1", b"wire-bytes"))
+            .await
+            .unwrap(),
+        EvidencePutOutcome::DuplicateDelivery
+    );
+    // A NEW delivery identity cannot re-admit the erased record.
+    assert!(matches!(
+        store
+            .put_evidence_record(&evidence_envelope("event-1", "idem-fresh", b"wire-bytes"))
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // Erasure journalled exactly once: idempotent re-erasure does not repeat history.
+    let journal = store.journal(0, 100).await.unwrap();
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|record| matches!(record.event, StoreEvent::EvidenceRecordErased { .. }))
+            .count(),
+        1
+    );
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn continuity_rosters_replace_whole_and_journal_against_postgres() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+
+    assert!(
+        store
+            .get_continuity_roster("tenant-1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Empty bytes are no roster.
+    assert!(matches!(
+        store
+            .put_continuity_roster(
+                "tenant-1",
+                &SealedContinuityRoster {
+                    roster_bytes: Vec::new(),
+                    signature_hex: "1".repeat(128),
+                },
+                None,
+            )
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    // A roster whose governor signature was dropped cannot be re-verified on open, so it is
+    // not a roster: the signature is stored with the bytes or nothing is stored.
+    assert!(matches!(
+        store
+            .put_continuity_roster(
+                "tenant-1",
+                &SealedContinuityRoster {
+                    roster_bytes: b"continuity-v1".to_vec(),
+                    signature_hex: String::new(),
+                },
+                None,
+            )
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    assert!(store.journal(0, 100).await.unwrap().is_empty());
+
+    let first = SealedContinuityRoster {
+        roster_bytes: b"continuity-v1".to_vec(),
+        signature_hex: "1".repeat(128),
+    };
+    assert_eq!(
+        store
+            .put_continuity_roster("tenant-1", &first, None)
+            .await
+            .unwrap(),
+        SnapshotRevision(1)
+    );
+    // The compare-and-set fence: a publisher whose belief about the row is stale is refused
+    // and writes nothing, in both directions of disagreement.
+    let second = SealedContinuityRoster {
+        roster_bytes: b"continuity-v2".to_vec(),
+        signature_hex: "2".repeat(128),
+    };
+    assert!(matches!(
+        store.put_continuity_roster("tenant-1", &second, None).await,
+        Err(StoreError::RevisionConflict {
+            expected: None,
+            found: Some(1),
+        })
+    ));
+    assert!(matches!(
+        store
+            .put_continuity_roster("tenant-1", &second, Some(SnapshotRevision(7)))
+            .await,
+        Err(StoreError::RevisionConflict {
+            expected: Some(7),
+            found: Some(1),
+        })
+    ));
+    assert_eq!(
+        store
+            .get_continuity_roster("tenant-1")
+            .await
+            .unwrap()
+            .unwrap(),
+        StoredContinuityRoster {
+            roster: first.clone(),
+            revision: SnapshotRevision(1),
+        }
+    );
+    assert_eq!(
+        store
+            .put_continuity_roster("tenant-1", &second, Some(SnapshotRevision(1)))
+            .await
+            .unwrap(),
+        SnapshotRevision(2)
+    );
+    // The newest roster wins whole, signature included, at exactly the next revision; history
+    // is in the journal.
+    assert_eq!(
+        store
+            .get_continuity_roster("tenant-1")
+            .await
+            .unwrap()
+            .unwrap(),
+        StoredContinuityRoster {
+            roster: second,
+            revision: SnapshotRevision(2),
+        }
+    );
+    // Tenants are isolated.
+    assert!(
+        store
+            .get_continuity_roster("tenant-2")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let journal = store.journal(0, 100).await.unwrap();
+    assert_eq!(journal.len(), 2);
+    assert!(matches!(
+        &journal[1].event,
+        StoreEvent::ContinuityRosterReplaced {
+            tenant_id,
+            roster_sha256,
+        } if tenant_id == "tenant-1"
+            && roster_sha256 == &bytes_sha256(b"continuity-v2")
+    ));
 
     harness.teardown().await;
 }

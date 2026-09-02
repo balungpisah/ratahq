@@ -120,11 +120,14 @@
 
 pub mod client_auth;
 pub mod consumer;
+pub mod context_contracts;
 pub mod contextual_release;
 pub mod custody;
 pub mod directory;
 pub mod directory_snapshot;
 pub mod error;
+pub mod evidence_contracts;
+pub mod evidence_persistence;
 pub mod persistence;
 pub mod service;
 
@@ -137,6 +140,57 @@ pub use contextual_release::{
     ContextualReleaseAuthority, ContextualReleaseRefusal, ExternalAuthorizationLifecycle,
     ExternalProductionAuthorization, FrozenTechnicalAdvancement, TWO_CHANNEL_CANDIDATE_ID,
     TWO_CHANNEL_PREREGISTRATION_SCHEMA,
+};
+
+pub use context_contracts::{
+    CONTEXT_DESCRIPTOR_SCHEMA, ContextContractError, ContextDescriptor, ContextDescriptorWire,
+    ContextId, GovernedMapping, MAPPING_SET_SCHEMA, MAX_CONTEXT_PURPOSES,
+    MAX_CROSS_VOCABULARY_HOPS, MAX_MAPPINGS_PER_SET, MAX_PACK_CONCEPTS, MAX_PACK_RELATIONS,
+    MAX_ROOM_EVENT_TYPES, MAX_ROOM_SECONDARY_CONTEXTS, MappingHop, MappingId, MappingSet,
+    MappingSetId, MappingSetWire, MappingUse, NoticeVersion, PortabilityDefault,
+    ROOM_CONTEXT_DECLARATION_SCHEMA, RegisteredEventType, RegisteredPurposeId,
+    RoomContextDeclaration, RoomContextDeclarationWire, RoomDeclarationId, RoomDiscoverability,
+    RoomId, SecondaryRoomContextWire, StewardId, VOCABULARY_PACK_SCHEMA, VisibilityDefault,
+    VocabularyConcept, VocabularyConceptId, VocabularyConceptRef, VocabularyPack, VocabularyPackId,
+    VocabularyPackKind, VocabularyPackWire, VocabularyRelation, VocabularyRelationKind,
+};
+
+pub use evidence_contracts::{
+    ASSESSMENT_SCHEMA, Assessment, AssessmentContent, AssessmentDirection, AssessmentId,
+    AssessmentMeaning, AssessmentWire, BOUNDARY_ACTION_SCHEMA, BoundaryAction,
+    BoundaryActionContent, BoundaryActionId, BoundaryActionKind, BoundaryActionWire,
+    CorroborationRef, DeliveryOutcome, EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA, EventId,
+    EvidenceContextRef, EvidenceContractError, EvidenceEnvelope,
+    EvidenceLifecycleTransitionContent, EvidenceLifecycleTransitionWire, EvidenceRecordRef,
+    IdempotencyKey, LifecycleStatus, MAX_EVIDENCE_CONTEXTS, MAX_RE_ENTRIES,
+    MAX_SAFETY_CORROBORATIONS, MembershipHandle, OUTCOME_SCHEMA, Outcome, OutcomeContent,
+    OutcomeId, OutcomeTypeId, OutcomeWire, PORTABLE_CLAIM_SCHEMA, PortableClaim,
+    PortableClaimContent, PortableClaimId, PortableClaimWire, RESOLUTION_SCHEMA, RegisteredClaimId,
+    Resolution, ResolutionBearing, ResolutionContent, ResolutionId, ResolutionWire,
+    SAFETY_REPORT_SCHEMA, SafetyReport, SafetyReportContent, SafetyReportId, SafetyReportWire,
+    SuccessorRef, TYPED_INTERACTION_EVENT_SCHEMA, TransitionId, TransitionKind,
+    TypedInteractionEvent, TypedInteractionEventContent, TypedInteractionEventWire,
+    UnifiedEvidenceLedger, UpstreamFactId, VouchMeaning,
+};
+
+/// Additive disambiguating alias (K-S3): the evidence idempotency key re-exported under a name
+/// that cannot collide with any other crate's `IdempotencyKey`. The bare name above is kept, so
+/// this only adds an option, never removes one.
+pub use evidence_contracts::IdempotencyKey as EvidenceIdempotencyKey;
+
+pub use evidence_persistence::{
+    CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
+    CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlBudgetView,
+    ControlGroupId, DurableEvidenceLedger, EVIDENCE_PERSISTENCE_ENTRY_SCHEMA,
+    EVIDENCE_STATE_MANIFEST_SCHEMA, EVIDENCE_TOMBSTONE_SCHEMA, EVIDENCE_TRANSITION_ENTRY_SCHEMA,
+    EvidenceClock, EvidenceKeyRegistry, EvidencePersistenceError, EvidenceProvenance,
+    EvidenceStateManifest, EvidenceSubmission, EvidenceWire, InspectionRequestor,
+    MAX_AUTHORITY_CONFLICTS, MAX_AUTHORITY_PURPOSES, MAX_CONTINUITY_ENTRIES,
+    MAX_INDEPENDENCE_DEPENDENCIES, MAX_PROTECTED_REFERENCES, ObservationOpportunityId,
+    PersistedRecord, ProtectedContentReference, ProvenanceChannel, RecordAuthorityDeclaration,
+    RetentionDisposition, RetentionPolicy as EvidenceRetentionPolicy, TransitionSubmission,
+    publish_continuity_roster, record_kind_of, shared_control_budget, system_evidence_clock,
+    verify_protected_content,
 };
 
 pub use consumer::{

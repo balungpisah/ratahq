@@ -19,5 +19,16 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   :"ratahq_schema".service_snapshots,
   :"ratahq_schema".operations
 TO :"ratahq_runtime_role";
+-- Contextual Passport v2 evidence (migration 0005). Records are inserted and later UPDATEd by
+-- erasure (content nulled, tombstone written) but never deleted; transitions and delivery
+-- bindings are append-only.
+GRANT SELECT, INSERT, UPDATE ON TABLE :"ratahq_schema".evidence_records TO :"ratahq_runtime_role";
+GRANT SELECT, INSERT ON TABLE
+  :"ratahq_schema".evidence_transitions,
+  :"ratahq_schema".evidence_deliveries
+TO :"ratahq_runtime_role";
+-- Continuity rosters are replaced whole (DELETE then INSERT) under a SELECT ... FOR UPDATE
+-- revision fence, which PostgreSQL permits only with UPDATE privilege; no UPDATE statement runs.
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".continuity_rosters TO :"ratahq_runtime_role";
 GRANT SELECT ON TABLE :"ratahq_schema"._sqlx_migrations TO :"ratahq_runtime_role";
 REVOKE INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema"._sqlx_migrations FROM :"ratahq_runtime_role";

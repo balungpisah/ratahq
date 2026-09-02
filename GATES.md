@@ -664,3 +664,10 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/root.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 root reported ALL MET (5/5); every one of 13 leaf ledgers and all three integration nodes report ALL MET.
+
+## Contextual Passport v2 Phase 3
+
+- [x] G123: The Contextual Passport v2 Phase 3 persistence and authorization leaf is met with no silent PostgreSQL skip; meeting it authorizes no Phase 4, no production activation and no external pilot.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/contextual-passport-v2-phase3/leaf-persistence.md
+  EXPECT: /ALL MET/
+  EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): service 94/94 with 31 named Phase 3 tests, store 20/20 and Postgres library 6/6, least-privilege boundary agreement across four sites, disposable real PostgreSQL 23/23 with zero skips, strict lint and formatting clean. Hardening and evidence only; Phase 4 sign-off is a separate governance act.
