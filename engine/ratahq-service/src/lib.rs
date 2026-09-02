@@ -130,6 +130,7 @@ pub mod evidence_contracts;
 pub mod evidence_persistence;
 pub mod persistence;
 pub mod reliability_derivation;
+pub mod room_moderation_projection;
 pub mod service;
 
 pub use client_auth::{
@@ -216,6 +217,15 @@ pub use reliability_derivation::{
     SnapshotRecordLineage, StewardshipDeclaration, StewardshipKind, StewardshipSummary,
     TRIAL_ELIGIBILITY_DECLARATION_SCHEMA, TrialEligibilityDeclaration,
     TrialEligibilityDeclarationContent, derive_reliability_snapshot, verify_snapshot,
+};
+pub use room_moderation_projection::{
+    InfluenceBasis, MAX_GROUP_IDENTIFIER_BYTES, MAX_ROOM_PARTICIPANTS, ModerationWorkflow,
+    ParticipantInfluence, ProjectionPresentation, ROOM_INFLUENCE_GROUPING_SCHEMA,
+    ROOM_MODERATION_METHOD_ID, ROOM_MODERATION_POLICY_SCHEMA, ROOM_MODERATION_PROJECTION_SCHEMA,
+    RoomInfluenceGrouping, RoomInfluenceGroupingContent, RoomInfluenceGroupingEntry,
+    RoomModerationPolicy, RoomModerationPolicyContent, RoomModerationProjection,
+    RoomModerationProjectionContent, RoomModerationProjectionError, RoomModerationProjectionInput,
+    project_room_moderation, verify_room_moderation_projection,
 };
 pub use service::{
     InstanceId, LocalGenesisApproval, RataHqService, RequestedPermission, SealedServiceState,

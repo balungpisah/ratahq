@@ -677,4 +677,11 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
 - [x] G124: The Contextual Passport v2 Phase 4 reliability and stewardship derivation leaf is met; meeting it authorizes no Phase 5, production activation, external pilot, person-facing output, or relaxation of `propagation-not-authorized`.
   CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/contextual-passport-v2-phase4/leaf-derivation.md
   EXPECT: /ALL MET/
-  EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): service 121/121 with 27 named Phase 4 tests, durable precommit and continuity binding, deterministic conservative arithmetic with closed-form references, twelve invariant and all parameter-bound refusals, workspace strict checks with only the twelve documented environment failures, all current gates green, and Phase 3 disposable PostgreSQL 23/23 with zero skips. Derivation only; no Phase 5 or production authorization.
+  EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): 28 named Phase 4 tests, durable precommit and continuity binding, multi-handle-roster isolation, deterministic conservative arithmetic with closed-form references, twelve invariant and all parameter-bound refusals, workspace strict checks with only the twelve documented environment failures, all current gates green, and Phase 3 disposable PostgreSQL 23/23 with zero skips. Derivation only; no production authorization.
+
+## Contextual Passport v2 Phase 5
+
+- [x] G125: The Contextual Passport v2 Phase 5 room-moderation projection leaf is met; meeting it authorizes no Phase 6, production activation, external pilot, person-facing numeric weight, or relaxation of `propagation-not-authorized`.
+  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/contextual-passport-v2-phase5/leaf-room-moderation.md
+  EXPECT: /ALL MET/
+  EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): service 134/134 with 13 required tests, exact newcomer/control baselines and independently proven individual/control/principal/reciprocal bonus caps, frozen pre-vote epochs, strict policy/Passport separation, governor-authenticated grouping, byte-identical replay, workspace strict checks, all prior gates, and Phase 3 disposable PostgreSQL 23/23. Projection only; no Phase 6 or production authorization.

@@ -10,7 +10,7 @@ relaxation of `propagation-not-authorized`.
   comparator, and matched attack test with zero failures.
   CHECK: python3 scripts/check_contextual_passport_v2_phase4.py --service
   EXPECT: CPV2_PHASE4_SERVICE_OK
-  EVIDENCE: 2026-09-02 service runner passed 121/121 with all 27 named Phase 4 tests present, including durable precommit and source-continuity binding refusals and full-derivation attack scenarios.
+  EVIDENCE: 2026-09-02 service runner passed with all 28 named Phase 4 tests present, including durable precommit, source-continuity binding, multi-handle-roster isolation, and full-derivation attack scenarios.
 
 - [x] CP4-2: Deterministic bounded-precision Beta/Wilson evaluation is byte-identical on replay and
   outward rounding is monotone-conservative against a finer frozen grid.

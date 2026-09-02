@@ -1379,6 +1379,28 @@ impl<S: Store> DurableEvidenceLedger<S> {
     ) -> Result<Option<CanonicalContinuityRosterWire>, EvidencePersistenceError> {
         open_continuity_roster(&self.store, &self.keys, &self.tenant_id).await
     }
+
+    /// Authenticate one crate-owned derivation artifact under this ledger's continuity governor.
+    /// The artifact is not persisted here and this seam is deliberately crate-private: it exists
+    /// only so later derivation phases can consume frozen grouping inputs without accepting a
+    /// caller-authored control or reciprocal partition as truth.
+    pub(crate) fn verify_derivation_governor_artifact(
+        &self,
+        tenant_id: &TenantId,
+        content_bytes: &[u8],
+        signature_hex: &str,
+        signature_sha256: &str,
+    ) -> Result<(), EvidencePersistenceError> {
+        if tenant_id != &self.tenant_id {
+            return Err(EvidencePersistenceError::ForeignManifestRefused);
+        }
+        self.keys.verify_governor_signature(
+            tenant_id,
+            content_bytes,
+            signature_hex,
+            signature_sha256,
+        )
+    }
 }
 
 /// Complete one erasure against the store: read the available entry, build the minimal
@@ -2494,6 +2516,26 @@ pub fn shared_control_budget(
     Ok(ControlBudgetView {
         distinct_influence_budgets: groups.len(),
     })
+}
+
+/// Resolve one handle's internal control group for crate-owned derivation only. Unlike
+/// [`shared_control_budget`], this is not a consumer-visible counts oracle: it is crate-private and
+/// its control-group identity must remain inside an in-memory derivation. Unknown, contested, or
+/// insufficient continuity remains unavailable.
+pub(crate) fn derivation_control_group_id<'a>(
+    roster: &'a CanonicalContinuityRosterWire,
+    handle: &MembershipHandle,
+) -> Result<&'a ControlGroupId, EvidencePersistenceError> {
+    let entry = roster
+        .content
+        .entries
+        .iter()
+        .find(|entry| &entry.membership_handle == handle)
+        .ok_or(EvidencePersistenceError::ContinuityUnavailable)?;
+    if entry.disposition != ContinuityDisposition::Established {
+        return Err(EvidencePersistenceError::ContinuityUnavailable);
+    }
+    Ok(&entry.control_group_id)
 }
 
 // --------------------------------------------------------------------------
@@ -3902,6 +3944,49 @@ mod tests {
     // ------------------------------------------------------------------
     // Canonical continuity: forward-only, signed, nondisclosing
     // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn derivation_governor_artifacts_require_this_ledgers_governor_and_tenant() {
+        let store = InMemoryStore::new();
+        let governor = signing_key(9);
+        let mut keys = EvidenceKeyRegistry::new();
+        keys.establish_continuity_governor(tenant(), verifying(&governor))
+            .unwrap();
+        let ledger = DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW))
+            .await
+            .unwrap();
+        let content = br#"{"projection_epoch":2,"room_id":"room-1"}"#;
+        let signature = governor.sign(content).to_bytes();
+        let signature_hex = encode_hex(&signature);
+        let signature_sha256 = sha256_hex(&signature);
+        ledger
+            .verify_derivation_governor_artifact(
+                &tenant(),
+                content,
+                &signature_hex,
+                &signature_sha256,
+            )
+            .unwrap();
+        assert!(matches!(
+            ledger.verify_derivation_governor_artifact(
+                &TenantId::new("tenant-2").unwrap(),
+                content,
+                &signature_hex,
+                &signature_sha256,
+            ),
+            Err(EvidencePersistenceError::ForeignManifestRefused)
+        ));
+        assert!(
+            ledger
+                .verify_derivation_governor_artifact(
+                    &tenant(),
+                    b"forged",
+                    &signature_hex,
+                    &signature_sha256,
+                )
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn continuity_roster_is_forward_only_signed_and_nondisclosing() {

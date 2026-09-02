@@ -48,6 +48,7 @@ OTHER_REQUIRED_TESTS = (
     "reliability_derivation::tests::every_governed_parameter_bound_refuses",
     "reliability_derivation::tests::post_outcome_trial_declaration_without_durable_precommit_refuses",
     "reliability_derivation::tests::caller_named_source_continuity_must_match_authenticated_assessment",
+    "reliability_derivation::tests::unrelated_established_roster_entries_do_not_block_source_derivation",
     "reliability_derivation::tests::stewardship_double_count_refuses",
     "reliability_derivation::tests::first_class_comparators_are_computable",
     "reliability_derivation::tests::unknown_control_is_typed_abstention_not_accusation",

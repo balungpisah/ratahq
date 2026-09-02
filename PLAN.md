@@ -1403,6 +1403,14 @@ Depth: tree 3   Mode: solo implementation plus separate adversarial review
   durable-ledger trial extraction, dependency/control budgets and all five cap classes, complete
   typed abstention, favorable/adverse separation, zero-bonus stewardship with overlap refusal,
   complete replay lineage, explicit Phase 7 comparators, durable trial precommit and source-continuity
-  binding, a ledger-derived maturity denominator, 27 named tests, and executable 5/5 gate
+  binding, a ledger-derived maturity denominator, 28 named tests, and executable 5/5 gate
   `G124`. Phase 4 derivation only; authorizes no Phase 5, no production activation, no external
   pilot, and no relaxation of `propagation-not-authorized`.
+- 2026-09-02: Contextual Passport v2 Phase 5 adds the internal digest-bound room-moderation
+  projection after freezing its design first. It gives each established canonical control budget one
+  exact positive newcomer baseline, splits shared-control delivery without disclosing group identity,
+  uses only verified prior-epoch snapshots for exact capped reliability bonuses, keeps stewardship at
+  zero, separates consumer room policy from Passport parameters, authenticates principal/reciprocal
+  grouping under the continuity governor, and carries complete replay lineage. The 13 required tests
+  run within a 134/134 service suite and gate `G125` is 5/5. Phase 5 projection only; authorizes no
+  Phase 6, production activation, external pilot, or relaxation of `propagation-not-authorized`.

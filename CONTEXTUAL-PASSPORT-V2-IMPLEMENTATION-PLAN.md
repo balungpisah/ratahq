@@ -3,7 +3,7 @@
 Status: Phase 0 research decision recorded; Phase 1 contract implementation complete; Phase 2
 evidence objects and lifecycle implementation complete; Phase 3 persistence and authorization
 implementation complete; Phase 4 reliability and stewardship derivation complete and gated; Phase 5
-remains unauthorized.
+room-moderation projection complete and gated; Phase 6 remains unauthorized.
 
 Date frozen for reread: 2026-09-01.
 
@@ -614,10 +614,10 @@ are executable and passing.
 
 ### Phase 5 — Room moderation projection
 
-- [ ] Implement nonzero newcomer baseline and capped prior reliability/stewardship bonuses.
-- [ ] Keep consumer room policy separate from Passport parameters.
-- [ ] Freeze current weights before current votes and require later independent outcomes for learning.
-- [ ] Prove no person, reciprocal set, principal, or control group can dominate beyond its budget.
+- [x] Implement nonzero newcomer baseline and capped prior reliability/stewardship bonuses.
+- [x] Keep consumer room policy separate from Passport parameters.
+- [x] Freeze current weights before current votes and require later independent outcomes for learning.
+- [x] Prove no person, reciprocal set, principal, or control group can dominate beyond its budget.
 
 ### Phase 6 — Contextual Passport views
 
@@ -869,9 +869,32 @@ cutoff/epoch, evidence-manifest, and code-build lineage plus its complete replay
 `verify_snapshot` re-reads durable truth and requires byte-identical derivation. There is no snapshot
 store, API, fixture, database-served score, projection, or production path. The Phase 4 runner is
 `scripts/check_contextual_passport_v2_phase4.py`, its leaf is
-`gates/contextual-passport-v2-phase4/leaf-derivation.md`, and root gate `G124` is 5/5. Twenty-seven named
+`gates/contextual-passport-v2-phase4/leaf-derivation.md`, and root gate `G124` is 5/5. Twenty-eight named
 Phase 4 tests cover deterministic arithmetic, exact-cut replay, all twelve anti-circularity invariants,
 all governed parameter bounds, durable trial precommit and continuity binding, stewardship double
 counting, four full-derivation matched attack classes, closed-form arithmetic references, and the Phase
 7 comparators. Phase 4 derivation only; authorizes no Phase 5, no production activation, no
 external pilot, and no relaxation of `propagation-not-authorized`.
+
+Phase 5 is implemented additively in
+`engine/ratahq-service/src/room_moderation_projection.rs`, with its arithmetic and trust-boundary
+decision frozen first in `CONTEXTUAL-PASSPORT-V2-PHASE-5-DESIGN.md`. The digest-bound consumer-owned
+`RoomModerationPolicy` can select supported room events, local thresholds, presentation/workflow, and
+only the visible `{1x, 1.25x, 1.5x, 2x}` development cap; it cannot alter Passport evidence meaning,
+snapshot parameters, or derivation arithmetic. Each established canonical control budget begins with
+one exact nonzero rational baseline. Multiple application handles under the same control split that
+unit positively without exposing the control-group identity. A verified published prior-epoch
+snapshot may add its conservative lower quantile times the RataHQ-owned reliability bonus ceiling,
+capped again by room-policy headroom; stewardship remains separately represented and exactly zero.
+
+Weights freeze before voting opens, snapshot epochs must precede the decision epoch, and the module
+has no current-vote/result/engagement input and no ledger write. Principal and reciprocal partitions
+come only from a digest-bound, continuity-governor-authenticated `RoomInfluenceGrouping`; canonical
+control comes from the authenticated roster. Group identities never enter the projection output.
+Individual, control, principal, and reciprocal cap passes use exact `Rational` scaling and can only
+reduce bonuses. The digest-bound `ratahq-room-moderation-projection/1` in-memory artifact carries full
+policy, room-context, evidence-manifest, grouping, roster, snapshot, freeze, epoch, and replay lineage.
+There is no store, API, production fixture, database-served weight, or person-facing numeric output.
+Gate `G125` points to `gates/contextual-passport-v2-phase5/leaf-room-moderation.md` and its executable
+runner `scripts/check_contextual_passport_v2_phase5.py`. Phase 5 projection only; authorizes no Phase
+6, production activation, external pilot, or relaxation of `propagation-not-authorized`.

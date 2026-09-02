@@ -19,9 +19,8 @@ use crate::{
         OutcomeTypeId, ResolutionBearing, ResolutionId, UpstreamFactId,
     },
     evidence_persistence::{
-        CanonicalContinuityRosterWire, ContinuityDisposition, DerivationLedgerRecord,
-        DurableEvidenceLedger, EvidencePersistenceError, InspectionRequestor, PersistedRecord,
-        ProvenanceChannel, shared_control_budget,
+        CanonicalContinuityRosterWire, DerivationLedgerRecord, DurableEvidenceLedger,
+        EvidencePersistenceError, PersistedRecord, ProvenanceChannel, derivation_control_group_id,
     },
 };
 
@@ -489,26 +488,15 @@ fn derive_from_cut(
         .iter()
         .map(|record| (record.record.record_ref(), record))
         .collect();
-    let handles = vec![input.key.source_continuity.clone()];
-    let common_control_unavailable = match shared_control_budget(
-        &InspectionRequestor::RestrictedSafetyProcess,
-        roster,
-        &handles,
-    ) {
-        Ok(_) => false,
-        Err(EvidencePersistenceError::ContinuityUnavailable) => true,
-        Err(error) => return Err(error.into()),
-    };
-    let control_index: BTreeMap<&MembershipHandle, &str> = roster
-        .content
-        .entries
-        .iter()
-        .filter(|entry| entry.disposition == ContinuityDisposition::Established)
-        .map(|entry| (&entry.membership_handle, entry.control_group_id.as_str()))
-        .collect();
+    let source_control_group =
+        match derivation_control_group_id(roster, &input.key.source_continuity) {
+            Ok(group) => Some(group.as_str()),
+            Err(EvidencePersistenceError::ContinuityUnavailable) => None,
+            Err(error) => return Err(error.into()),
+        };
 
     let mut applicable_reasons = BTreeSet::new();
-    if common_control_unavailable {
+    if source_control_group.is_none() {
         applicable_reasons.insert(ReliabilityAbstentionReason::CommonControlUnavailable);
     }
     let mut clusters: BTreeMap<(String, UpstreamFactId), ResolutionBearing> = BTreeMap::new();
@@ -660,16 +648,15 @@ fn derive_from_cut(
         if !flags_eligible || resolution.content.bearing == ResolutionBearing::Inconclusive {
             continue;
         }
-        let Some(control_group) = control_index.get(&assessment.content.envelope.actor_handle)
-        else {
+        let Some(control_group) = source_control_group else {
             applicable_reasons.insert(ReliabilityAbstentionReason::CommonControlUnavailable);
             continue;
         };
         let cluster_key = (
-            (*control_group).to_owned(),
+            control_group.to_owned(),
             content.canonical_dependency.clone(),
         );
-        source_control_groups.insert((*control_group).to_owned());
+        source_control_groups.insert(control_group.to_owned());
         match clusters.get(&cluster_key) {
             Some(existing) if *existing != resolution.content.bearing => {
                 applicable_reasons.insert(ReliabilityAbstentionReason::DependencyUnbounded);
@@ -1290,10 +1277,11 @@ mod tests {
     use super::*;
     use crate::{
         AssessmentContent, AssessmentWire, CANONICAL_CONTINUITY_ROSTER_SCHEMA,
-        CanonicalContinuityRosterContent, ContinuityEntry, ControlGroupId, EvidenceEnvelope,
-        EvidenceProvenance, IdempotencyKey, ObservationOpportunityId, OutcomeContent, OutcomeWire,
-        PortabilityDefault, ProtectedContentReference, RecordAuthorityDeclaration,
-        RegisteredPurposeId, ResolutionContent, ResolutionWire, VisibilityDefault,
+        CanonicalContinuityRosterContent, ContinuityDisposition, ContinuityEntry, ControlGroupId,
+        EvidenceEnvelope, EvidenceProvenance, IdempotencyKey, ObservationOpportunityId,
+        OutcomeContent, OutcomeWire, PortabilityDefault, ProtectedContentReference,
+        RecordAuthorityDeclaration, RegisteredPurposeId, ResolutionContent, ResolutionWire,
+        VisibilityDefault,
     };
     use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
@@ -2049,6 +2037,24 @@ mod tests {
         assert!(abstention_reasons(&snapshot).contains(
             &ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange
         ));
+    }
+
+    #[test]
+    fn unrelated_established_roster_entries_do_not_block_source_derivation() {
+        let (records, mut roster, input) = exact_cut();
+        roster.content.entries.push(ContinuityEntry {
+            membership_handle: MembershipHandle::new("unrelated-source").unwrap(),
+            control_group_id: ControlGroupId::new("unrelated-control").unwrap(),
+            disposition: ContinuityDisposition::Established,
+        });
+        roster.content_digest = digest_value(&roster.content).unwrap();
+        let snapshot =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert!(matches!(
+            snapshot.content.reliability,
+            DerivedReliability::Published { .. }
+        ));
+        assert_eq!(snapshot.content.counts.raw_favorable, 1);
     }
 
     #[test]
