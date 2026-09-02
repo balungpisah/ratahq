@@ -60,6 +60,11 @@ jobs:
         uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt, clippy
+      - name: Install Python gate dependencies
+        run: |
+          python3 -m venv .ci-python
+          .ci-python/bin/python -m pip install --disable-pip-version-check jsonschema==4.26.0
+          echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
       - name: Complete production-consumer gate set
         run: bash scripts/production-consumer/run-scoped-gates.sh all
 
