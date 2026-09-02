@@ -89,7 +89,9 @@ if sed -n '/^apiVersion: batch\/v1$/,/^---$/p' "$MANIFEST" | \
     fail 'migrate-only Job mounts service configuration or custody'
 fi
 
-if rg -q '(postgres(ql)?://[^[:space:]]+:[^[:space:]@]+@|BEGIN (RSA|OPENSSH|PRIVATE) KEY)' \
+# Deployment templates construct URLs from runtime-provided `$...` variables. Continue to reject
+# literal URL passwords while allowing those secret references to remain in version control.
+if rg -q '(postgres(ql)?://[^[:space:]]+:[^$[:space:]@][^[:space:]@]*@|BEGIN (RSA|OPENSSH|PRIVATE) KEY)' \
     "$REPO_ROOT/deploy" "$DOCKERFILE"; then
     fail 'deployment assets contain apparent live credentials'
 fi
