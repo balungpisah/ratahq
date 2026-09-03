@@ -71,8 +71,17 @@ oversized_status=$(curl --silent --show-error --output "$tmp_dir/oversized.body"
     "$base_url/api/v1/token")
 expect_status 413 "$oversized_status" oversized
 
-# The trust read route reaches application authentication, but no credential is disclosed here.
+# Trust submit and read both reach application authentication; no credential is disclosed here.
+expect_status 401 "$(request trust_submit POST /api/v1/trust/operations '{}')" trust_submit
+if ! grep -qi '^content-type: application/problem+json' "$tmp_dir/trust_submit.headers"; then
+    printf 'DEVELOPMENT_EDGE_POLICY_REFUSED: trust submit refusal is not the RataHQ problem contract\n' >&2
+    exit 1
+fi
 operation_id=$(printf '0%.0s' {1..64})
 expect_status 401 "$(request trust_read GET "/api/v1/trust/operations/$operation_id")" trust_read
+if ! grep -qi '^content-type: application/problem+json' "$tmp_dir/trust_read.headers"; then
+    printf 'DEVELOPMENT_EDGE_POLICY_REFUSED: trust read refusal is not the RataHQ problem contract\n' >&2
+    exit 1
+fi
 
 printf 'DEVELOPMENT_EDGE_POLICY_OK\n'
