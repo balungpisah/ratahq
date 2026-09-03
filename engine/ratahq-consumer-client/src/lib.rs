@@ -225,11 +225,13 @@ impl Credential {
 fn random_id() -> Result<String, Error> {
     let mut value = [0_u8; 16];
     getrandom::fill(&mut value).map_err(|_| Error::Random)?;
-    Ok(value.iter().fold(String::with_capacity(32), |mut out, byte| {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-        out
-    }))
+    Ok(value
+        .iter()
+        .fold(String::with_capacity(32), |mut out, byte| {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+            out
+        }))
 }
 fn now() -> Result<u64, Error> {
     SystemTime::now()
