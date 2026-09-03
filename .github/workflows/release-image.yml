@@ -92,7 +92,7 @@ jobs:
             --format '{{ json .Provenance }}' | jq -e 'if type == "object" then (.SLSA // .[]?.SLSA) != null else false end' >/dev/null
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@v4
+        uses: sigstore/cosign-installer@v4.1.2
 
       - name: Sign the image digest (keyless)
         env:
@@ -107,7 +107,7 @@ jobs:
             "$IMAGE@${{ steps.build.outputs.digest }}" >cosign-verify.json
 
       - name: Scan the pushed image for known vulnerabilities
-        uses: aquasecurity/trivy-action@0.36.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
           format: json
