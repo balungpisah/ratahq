@@ -77,6 +77,63 @@ The first PostgreSQL initialization creates separate migration and runtime roles
 container applies embedded migrations, and the one-shot grant container removes schema creation
 rights and grants only the runtime table contract before RataHQ starts.
 
+## Rolling a new image
+
+The host holds only `deploy/` and `scripts/development/`, not a checkout, and has no swap, so the
+image is built elsewhere for `linux/amd64` and shipped by digest-preserving save/load:
+
+```sh
+docker buildx build --platform linux/amd64 -t ratahq:development --load .
+docker save ratahq:development | gzip -1 | ssh -i <key> sabrang@<host> 'gunzip | docker load'
+rsync -a --exclude=runtime/ --exclude=.env --exclude='*.example' \
+  deploy/development deploy/observability deploy/sql sabrang@<host>:/opt/sabrang/ratahq/deploy/
+rsync -a scripts/development/ sabrang@<host>:/opt/sabrang/ratahq/scripts/development/
+ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development && docker compose up -d --remove-orphans --no-build'
+```
+
+Take a backup (below) before the roll, confirm the loaded image id equals the local one, and
+verify afterwards with `docker compose ps`, the `listening` log event, all four
+`ratahq_readiness` gauges at 1 on the internal `/metrics`, Prometheus `/api/v1/targets` reporting
+the `ratahq` job `up`, a public `404` for `/metrics`, and `check-edge-policy.sh`.
+
+## Backup and restore
+
+`../../scripts/development/backup-postgres.sh` runs on the host from cron (`17 3 * * *` UTC, log
+in `/opt/sabrang/backups/backup.log`) or by hand. It records exact row counts, takes one
+custom-format `pg_dump` while the stack keeps serving, encrypts it with age to the single public
+recipient in `/opt/sabrang/backups/age-recipient.txt`, shreds the plaintext, writes a manifest
+(checksums, data cutoff time, versions, row counts, compatible image and configuration digests),
+and prunes pairs older than fourteen days. It refuses to run without a recipient, so no plaintext
+backup can exist at rest. The decrypting identity is generated and kept off the host
+(`age-keygen -o ~/.config/sabrang/ratahq-backup.agekey`, mode 0600); a backup readable from the
+host it protects does not survive losing that host.
+
+Copy `ratahq-*.dump.age` and `ratahq-*.manifest.json` off the host, then rehearse recovery where
+the identity lives:
+
+```sh
+../../scripts/development/rehearse-restore.sh \
+  --backup ratahq-<stamp>.dump.age --manifest ratahq-<stamp>.manifest.json \
+  --identity ~/.config/sabrang/ratahq-backup.agekey --runtime-dir deploy/development/runtime \
+  --record rehearsal.json
+```
+
+It needs nothing from the source host. It verifies both checksums, restores into a disposable
+PostgreSQL on a private Docker network, re-applies the least-privilege grants, requires every
+table's row count to equal the manifest, starts the manifest's exact image against the restored
+database, waits for readiness, requires all four readiness gauges at 1, proves an unauthenticated
+consumer read is refused with a typed problem, stops the process gracefully (exit 0,
+`shutdown-complete`), restarts it, and requires the durable tables unchanged (startup
+reconciliation may append journal entries). It then destroys the target and shreds the plaintext.
+
+Rehearsed 2026-09-03 from a laptop holding only the ciphertext, manifest, identity, image and
+runtime configuration: recovery to readiness in 4 s, data cutoff 73 s before the rehearsal began,
+every step passed, and the source database was confirmed unchanged afterwards. This is a
+development rehearsal, not production evidence: the off-host copy is a manual pull to one
+workstation, not policy-managed storage with retention and dual control, and no workload
+credential was available for an authenticated byte-identical read on real data (the exact
+spawned-binary gate covers that path with synthetic credentials).
+
 Prometheus scrapes the internal `/metrics` endpoint, loads
 `deploy/observability/alerts.yaml`, and sends firing alerts to Alertmanager. Neither service has a
 host port or public Caddy route. The shipped Alertmanager receiver retains alerts for local
