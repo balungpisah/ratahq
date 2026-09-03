@@ -1,0 +1,41 @@
+# Telegram paging receiver for the development host.
+#
+# Copy to `deploy/development/alertmanager.yaml` (untracked, mode 0600), replace both placeholders,
+# and set `ALERTMANAGER_CONFIG=./alertmanager.yaml` in `.env`. The bot token is a credential: it
+# never enters the repository, and Alertmanager redacts it from its status API. Create the bot with
+# @BotFather, start a chat with it (or add it to a group), and read the chat id from
+# `https://api.telegram.org/bot<BOT_TOKEN>/getUpdates` after sending it one message.
+#
+# `severity=page` alerts page immediately and repeat every 4 h until resolved; `severity=warn`
+# alerts are delivered once a day so a known gap (such as the missing contextual probe) is visible
+# without paging. Validate and rehearse with `scripts/development/check-paging.sh`.
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: telegram-page
+  group_by: [alertname, instance]
+  group_wait: 10s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="warn"']
+      receiver: telegram-warn
+      repeat_interval: 24h
+
+receivers:
+  - name: telegram-page
+    telegram_configs:
+      - bot_token: '<BOT_TOKEN>'
+        chat_id: <CHAT_ID>
+        send_resolved: true
+  - name: telegram-warn
+    telegram_configs:
+      - bot_token: '<BOT_TOKEN>'
+        chat_id: <CHAT_ID>
+        send_resolved: true
+
+inhibit_rules:
+  - source_matchers: ['severity="page"']
+    target_matchers: ['severity="warn"']
+    equal: [alertname, instance]

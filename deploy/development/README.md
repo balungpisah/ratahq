@@ -134,9 +134,55 @@ workstation, not policy-managed storage with retention and dual control, and no 
 credential was available for an authenticated byte-identical read on real data (the exact
 spawned-binary gate covers that path with synthetic credentials).
 
+### Off-site copy
+
+`../../scripts/development/offsite-sync.sh` pushes ciphertext and manifests, never the recipient
+file or logs, to an rsync-over-SSH store described by `/opt/sabrang/backups/offsite.env` (mode
+0600; see the script header for the four variables). It creates the remote directory, transfers,
+then requires a checksum-mode dry run to report nothing left to change. Deletions are not
+propagated: retention on the store is the store's policy. For a Hetzner Storage Box, enable SSH
+support on the box, add the host's dedicated public key to its authorized keys, use port 23, and
+record the box's host key in the host's `known_hosts` before the first run. Cron chains
+`backup-postgres.sh && offsite-sync.sh`; until `offsite.env` exists the second step refuses loudly
+in `backup.log` rather than pretending a copy left the host.
+
+## Paging
+
 Prometheus scrapes the internal `/metrics` endpoint, loads
 `deploy/observability/alerts.yaml`, and sends firing alerts to Alertmanager. Neither service has a
-host port or public Caddy route. The shipped Alertmanager receiver retains alerts for local
-inspection but deliberately pages nobody. Before production admission, replace it in the governed
-deployment with the assigned paging receiver, send a synthetic alert through the complete route,
-and retain the receiver acknowledgement in the production evidence packet.
+host port or public Caddy route; Alertmanager joins the `edge` network for egress to the paging
+API only. The repository receiver (`deploy/observability/alertmanager.yaml`) retains alerts for
+local inspection but deliberately pages nobody. The host replaces it without touching the
+repository:
+
+1. Create a bot with @BotFather, open a chat with it (or add it to a responders group) and send
+   one message; read the chat id from `https://api.telegram.org/bot<token>/getUpdates`.
+2. Copy `alertmanager.telegram.yaml.example` to `alertmanager.yaml` beside `compose.yaml` (mode
+   0600, untracked), fill in the token and chat id, and add `ALERTMANAGER_CONFIG=./alertmanager.yaml`
+   to `.env`.
+3. `docker compose up -d alertmanager`, then run `../../scripts/development/check-paging.sh`.
+
+The rehearsal validates the file with `amtool`, proves Telegram accepts the token and chat id,
+injects one uniquely identified synthetic `severity=page` alert through the real Alertmanager,
+waits for the group to flush, requires the alert active and no notification failure in the log,
+and prints the rehearsal id. The alert resolves itself after two minutes so the resolved message
+is exercised too. The receipt on the responder's phone is the part the script cannot collect;
+record the rehearsal id next to it. `severity=page` repeats every 4 h until resolved;
+`severity=warn` is delivered once a day, which is how the known missing contextual probe stays
+visible without paging. This development receiver still does not satisfy production admission:
+that needs the assigned, accepted responders in `operations/production-admission/operations.md`
+and the receipt retained in the evidence packet.
+
+## Switching to an owned domain
+
+The edge currently answers on an `sslip.io` name derived from the host address. To move to a
+registered domain: create an `A` (and optionally `AAAA`) record for the chosen hostname pointing
+at the host and wait for it to resolve from two networks. The name is not only an edge setting:
+`runtime.json` carries `public_issuer`, and the process refuses to start unless the management
+bootstrap's `token_endpoint_audience` equals `<public_issuer>/api/v1/token`, so the change is a
+configuration rotation. Regenerate `runtime/` with the new issuer and matching bootstrap digest,
+set `DEVELOPMENT_DOMAIN=<hostname>` in `.env`, roll the stack, and confirm Caddy obtained a
+certificate (`docker compose logs caddy`), `check-edge-policy.sh https://<hostname>` passes, and
+`openssl s_client -connect <hostname>:443 -servername <hostname>` shows the expected issuer and
+validity. Every consumer must then use `--token-audience https://<hostname>/api/v1/token`; the old
+name stops working for token exchange the moment the rotation lands.

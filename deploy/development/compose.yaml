@@ -121,7 +121,9 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=16m
     volumes:
-      - ../observability/alertmanager.yaml:/etc/alertmanager/alertmanager.yaml:ro
+      # The repository file pages nobody. A host sets ALERTMANAGER_CONFIG to its untracked paging
+      # receiver (see alertmanager.telegram.yaml.example); the path is the only thing that changes.
+      - ${ALERTMANAGER_CONFIG:-../observability/alertmanager.yaml}:/etc/alertmanager/alertmanager.yaml:ro
       - alertmanager-data:/alertmanager
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:9093/-/ready"]
@@ -131,6 +133,8 @@ services:
       start_period: 5s
     networks:
       - backend
+      # Egress only, for the paging API; Alertmanager publishes no port and Caddy has no route to it.
+      - edge
 
   caddy:
     image: caddy:2.10-alpine
