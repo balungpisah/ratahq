@@ -1,0 +1,415 @@
+//! Startup-frozen process configuration. All values are read once at boot;
+//! there is no hot reload. Missing or malformed values refuse startup.
+
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use ratahq_consumer_client::{ConsumerClient, Credential};
+use url::Url;
+
+const DEFAULT_HTTP_TIMEOUT_SECONDS: u64 = 10;
+const MAX_HTTP_TIMEOUT_SECONDS: u64 = 120;
+const MIN_OPERATOR_TOKEN_BYTES: usize = 16;
+
+/// Everything the process needs after successful boot. Cloning is cheap
+/// where it matters (`Credential` clones its encoded seed string).
+pub struct ShellConfig {
+    pub listen: SocketAddr,
+    pub base_url: String,
+    pub token_audience: String,
+    pub credential: Credential,
+    pub client_id: String,
+    pub key_id: String,
+    pub management_base_url: Option<String>,
+    pub operator_token: Option<Vec<u8>>,
+    pub http_timeout: Duration,
+}
+
+impl std::fmt::Debug for ShellConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellConfig")
+            .field("listen", &self.listen)
+            .field("base_url", &self.base_url)
+            .field("token_audience", &self.token_audience)
+            .field("credential", &self.credential)
+            .field("client_id", &self.client_id)
+            .field("key_id", &self.key_id)
+            .field("management_base_url", &self.management_base_url)
+            .field(
+                "operator_token",
+                &self.operator_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("http_timeout", &self.http_timeout)
+            .finish()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    Missing(&'static str),
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(name) => write!(f, "{name} is required"),
+            Self::Invalid(name) => write!(f, "{name} is invalid"),
+        }
+    }
+}
+
+impl ShellConfig {
+    /// Read and validate the whole environment. Fails closed: any missing or
+    /// malformed value is an error, and file contents are never echoed.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let get = |name: &'static str| {
+            std::env::var(name)
+                .map_err(|_| ConfigError::Missing(name))
+                .and_then(|v| {
+                    if v.is_empty() || v.chars().any(char::is_control) {
+                        Err(ConfigError::Invalid(name))
+                    } else {
+                        Ok(v)
+                    }
+                })
+        };
+        let get_opt = |name: &'static str| match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(name)),
+            Ok(v) if v.is_empty() || v.chars().any(char::is_control) => {
+                Err(ConfigError::Invalid(name))
+            }
+            Ok(v) => Ok(Some(v)),
+        };
+
+        let listen_raw = get("RATAHQ_SHELL_LISTEN")?;
+        let base_url = get("RATAHQ_SHELL_BASE_URL")?;
+        let token_audience = get("RATAHQ_SHELL_TOKEN_AUDIENCE")?;
+        let credential_path = get("RATAHQ_SHELL_CREDENTIAL")?;
+        let management_base_url = get_opt("RATAHQ_SHELL_MANAGEMENT_BASE_URL")?;
+        let operator_token_file = get_opt("RATAHQ_SHELL_OPERATOR_TOKEN_FILE")?;
+        let timeout_raw = get_opt("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS")?;
+
+        Self::build(
+            &listen_raw,
+            &base_url,
+            &token_audience,
+            &credential_path,
+            management_base_url.as_deref(),
+            operator_token_file.as_deref(),
+            timeout_raw.as_deref(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        listen_raw: &str,
+        base_url: &str,
+        token_audience: &str,
+        credential_path: &str,
+        management_base_url: Option<&str>,
+        operator_token_file: Option<&str>,
+        timeout_raw: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        let listen: SocketAddr = listen_raw
+            .parse()
+            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_LISTEN"))?;
+        validate_origin_like(base_url)
+            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_BASE_URL"))?;
+        validate_token_audience_like(token_audience)
+            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_TOKEN_AUDIENCE"))?;
+
+        if management_base_url.is_some() != operator_token_file.is_some() {
+            return Err(ConfigError::Invalid(
+                "RATAHQ_SHELL_MANAGEMENT_BASE_URL and RATAHQ_SHELL_OPERATOR_TOKEN_FILE must be set together",
+            ));
+        }
+        if let Some(url) = management_base_url {
+            validate_origin_like(url)
+                .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_MANAGEMENT_BASE_URL"))?;
+        }
+        let operator_token = match operator_token_file {
+            None => None,
+            Some(path) => Some(read_operator_token(path)?),
+        };
+
+        let http_timeout = match timeout_raw {
+            None => Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECONDS),
+            Some(raw) => {
+                let secs: u64 = raw
+                    .parse()
+                    .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS"))?;
+                if secs == 0 || secs > MAX_HTTP_TIMEOUT_SECONDS {
+                    return Err(ConfigError::Invalid("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS"));
+                }
+                Duration::from_secs(secs)
+            }
+        };
+
+        let credential = Credential::load(PathBuf::from(credential_path))
+            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_CREDENTIAL"))?;
+        let public = credential
+            .public()
+            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_CREDENTIAL"))?;
+
+        Ok(Self {
+            listen,
+            base_url: base_url.to_owned(),
+            token_audience: token_audience.to_owned(),
+            credential,
+            client_id: public.client_id,
+            key_id: public.key_id,
+            management_base_url: management_base_url.map(str::to_owned),
+            operator_token,
+            http_timeout,
+        })
+    }
+
+    /// Upstream client for the public edge.
+    pub fn public_client(&self) -> Result<ConsumerClient, ConfigError> {
+        ConsumerClient::new(
+            &self.base_url,
+            Some(&self.token_audience),
+            self.credential.clone(),
+            self.http_timeout,
+        )
+        .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_BASE_URL"))
+    }
+
+    /// Upstream client for the management origin over the SSH tunnel. The
+    /// token audience stays the public HTTPS URL even though the request
+    /// travels through the tunnel.
+    pub fn management_client(&self) -> Option<Result<ConsumerClient, ConfigError>> {
+        let mgmt = self.management_base_url.as_deref()?;
+        Some(
+            ConsumerClient::new(
+                mgmt,
+                Some(&self.token_audience),
+                self.credential.clone(),
+                self.http_timeout,
+            )
+            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_MANAGEMENT_BASE_URL")),
+        )
+    }
+}
+
+fn read_operator_token(path: &str) -> Result<Vec<u8>, ConfigError> {
+    const NAME: &str = "RATAHQ_SHELL_OPERATOR_TOKEN_FILE";
+    let bytes = std::fs::read(PathBuf::from(path)).map_err(|_| ConfigError::Invalid(NAME))?;
+    // Tolerate one trailing newline from `echo secret > file`; nothing else.
+    let mut trimmed: &[u8] = &bytes;
+    if let Some(stripped) = trimmed.strip_suffix(b"\n") {
+        trimmed = stripped;
+    }
+    if let Some(stripped) = trimmed.strip_suffix(b"\r") {
+        trimmed = stripped;
+    }
+    if trimmed.len() < MIN_OPERATOR_TOKEN_BYTES || trimmed.len() > 4096 {
+        return Err(ConfigError::Invalid(NAME));
+    }
+    Ok(trimmed.to_vec())
+}
+
+/// Mirror of the consumer client's origin policy (https everywhere, http
+/// only for loopback) so config refuses exactly what the client would.
+fn validate_origin_like(input: &str) -> Result<(), ()> {
+    let mut url = Url::parse(input).map_err(|_| ())?;
+    if url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(());
+    }
+    let host = url.host_str().ok_or(())?;
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err(());
+    }
+    url.set_path("/");
+    Ok(())
+}
+
+fn validate_token_audience_like(input: &str) -> Result<(), ()> {
+    let url = Url::parse(input).map_err(|_| ())?;
+    if url.scheme() != "https"
+        || url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/api/v1/token"
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Compare two secrets without an early exit on the first differing byte.
+/// Length mismatch returns false immediately (length is not a secret here).
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference: u8 = 0;
+    for (a, b) in left.iter().zip(right.iter()) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+/// Generate a random 128-bit idempotency key as 32 lowercase hex chars.
+/// 32 chars of `[0-9a-f]` satisfy the 22..128 `[A-Za-z0-9-_]` grammar.
+pub fn generate_idempotency_key() -> Option<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    // RFC 4122 version 4 shaping so the value is a UUID v4 hex.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        out.push(char::from_digit(u32::from(byte >> 4), 16)?);
+        out.push(char::from_digit(u32::from(byte & 0x0f), 16)?);
+    }
+    Some(out)
+}
+
+/// 64 lowercase hex operation id, same grammar as the consumer API.
+pub fn valid_operation_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Idempotency-key grammar shared with the service: 22..128 `[A-Za-z0-9-_]`.
+pub fn valid_idempotency_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() >= 22
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn operation_id_validation_matches_consumer_grammar() {
+        assert!(valid_operation_id(&"a".repeat(64)));
+        assert!(valid_operation_id(&"0123456789abcdef".repeat(4)));
+        assert!(!valid_operation_id(""));
+        assert!(!valid_operation_id(&"a".repeat(63)));
+        assert!(!valid_operation_id(&"a".repeat(65)));
+        assert!(!valid_operation_id(&"A".repeat(64)));
+        assert!(!valid_operation_id(&"g".repeat(64)));
+    }
+
+    #[test]
+    fn idempotency_grammar_accepts_generated_keys() {
+        for _ in 0..64 {
+            let key = generate_idempotency_key().unwrap();
+            assert_eq!(key.len(), 32);
+            assert!(valid_idempotency_key(&key));
+        }
+        assert!(!valid_idempotency_key("short"));
+        assert!(!valid_idempotency_key("has whitespace here 12345"));
+        assert!(!valid_idempotency_key(&"x".repeat(129)));
+    }
+
+    #[test]
+    fn constant_time_compare_is_exact() {
+        assert!(constant_time_eq(
+            b"secret-token-value",
+            b"secret-token-value"
+        ));
+        assert!(!constant_time_eq(
+            b"secret-token-value",
+            b"secret-token-valuf"
+        ));
+        assert!(!constant_time_eq(b"short", b"much-longer-value"));
+    }
+
+    #[test]
+    fn env_parsing_fails_closed() {
+        // Missing everything refuses.
+        assert!(
+            ShellConfig::build("", "", "", "", None, None, None,).is_err(),
+            "empty listen must fail"
+        );
+        // Management URL without token file refuses.
+        assert_eq!(
+            ShellConfig::build(
+                "127.0.0.1:8890",
+                "https://ratahq.internal",
+                "https://ratahq.internal/api/v1/token",
+                "/nonexistent/cred.json",
+                Some("http://127.0.0.1:18791"),
+                None,
+                None,
+            )
+            .unwrap_err(),
+            ConfigError::Invalid(
+                "RATAHQ_SHELL_MANAGEMENT_BASE_URL and RATAHQ_SHELL_OPERATOR_TOKEN_FILE must be set together"
+            )
+        );
+        // Token file without management URL refuses.
+        assert!(
+            ShellConfig::build(
+                "127.0.0.1:8890",
+                "https://ratahq.internal",
+                "https://ratahq.internal/api/v1/token",
+                "/nonexistent/cred.json",
+                None,
+                Some("/tmp/token"),
+                None,
+            )
+            .is_err()
+        );
+        // Bad timeout refuses.
+        assert!(
+            ShellConfig::build(
+                "127.0.0.1:8890",
+                "https://ratahq.internal",
+                "https://ratahq.internal/api/v1/token",
+                "/nonexistent/cred.json",
+                None,
+                None,
+                Some("0"),
+            )
+            .is_err()
+        );
+        assert!(
+            ShellConfig::build(
+                "127.0.0.1:8890",
+                "https://ratahq.internal",
+                "https://ratahq.internal/api/v1/token",
+                "/nonexistent/cred.json",
+                None,
+                None,
+                Some("99999"),
+            )
+            .is_err()
+        );
+        // Plain-http public origin refuses.
+        assert!(
+            ShellConfig::build(
+                "127.0.0.1:8890",
+                "http://ratahq.internal",
+                "https://ratahq.internal/api/v1/token",
+                "/nonexistent/cred.json",
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
+}

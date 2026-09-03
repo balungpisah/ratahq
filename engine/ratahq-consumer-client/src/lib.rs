@@ -6,6 +6,7 @@ use std::{
     fs::OpenOptions,
     io::{Read, Write},
     path::Path,
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +25,11 @@ use serde_json::{Value, json};
 use url::Url;
 
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Refresh the cached bearer token this many seconds before `expires_at`.
+/// Tokens are short-lived workload credentials; cutting over early keeps a
+/// token valid for the whole request it authorizes.
+const TOKEN_REFRESH_SKEW_SECONDS: u64 = 30;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -245,6 +251,14 @@ pub struct ConsumerClient {
     token_audience: String,
     http: Client,
     credential: Credential,
+    token_cache: Mutex<Option<CachedToken>>,
+}
+
+/// A bearer token held in memory only: never logged, never written to disk,
+/// refreshed before it expires.
+struct CachedToken {
+    access_token: String,
+    expires_at: u64,
 }
 impl ConsumerClient {
     pub fn new(
@@ -277,6 +291,7 @@ impl ConsumerClient {
             token_audience,
             http,
             credential,
+            token_cache: Mutex::new(None),
         })
     }
     pub fn onboard(&self, application_id: &str, idempotency: Option<&str>) -> Result<Value, Error> {
@@ -291,34 +306,65 @@ impl ConsumerClient {
         self.post("api/v1/trust/operations", body, idempotency)
     }
     pub fn get(&self, operation_id: &str) -> Result<Value, Error> {
-        if operation_id.len() != 64
-            || !operation_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(Error::InvalidOperationId);
-        }
-        let token = self.token()?;
+        validate_operation_id(operation_id)?;
         let url = self
             .origin
             .join(&format!("api/v1/trust/operations/{operation_id}"))
             .map_err(|_| Error::InvalidOrigin)?;
+        self.get_with_retry(&url)
+    }
+    /// Read one management operation through the management origin. Same
+    /// validation, bearer flow, cache, and single-401-retry as [`Self::get`].
+    pub fn get_management_operation(&self, operation_id: &str) -> Result<Value, Error> {
+        validate_operation_id(operation_id)?;
+        let url = self
+            .origin
+            .join(&format!("api/v1/management/operations/{operation_id}"))
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.get_with_retry(&url)
+    }
+    /// GET with exactly one retry: on a 401 the cached token is dropped and
+    /// the request is sent once more with a fresh token. Any other outcome,
+    /// including a second 401, is returned as-is. The token exchange itself
+    /// is never retried.
+    fn get_with_retry(&self, url: &Url) -> Result<Value, Error> {
+        let token = self.token()?;
+        match self.send_get(url, &token) {
+            Err(error) if is_unauthorized(&error) => {
+                self.clear_token_cache();
+                let token = self.token()?;
+                self.send_get(url, &token)
+            }
+            outcome => outcome,
+        }
+    }
+    fn send_get(&self, url: &Url, token: &str) -> Result<Value, Error> {
         parse(
             self.http
-                .get(url)
+                .get(url.clone())
                 .bearer_auth(token)
                 .send()
                 .map_err(|_| Error::Transport)?,
         )
     }
     fn token(&self) -> Result<String, Error> {
+        let current = now()?;
+        if let Some(cached) = self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|cached| current + TOKEN_REFRESH_SKEW_SECONDS < cached.expires_at)
+        {
+            return Ok(cached.access_token.clone());
+        }
         let url = self
             .origin
             .join("api/v1/token")
             .map_err(|_| Error::InvalidOrigin)?;
         let assertion = self
             .credential
-            .signed_assertion(&self.token_audience, now()?)?;
+            .signed_assertion(&self.token_audience, current)?;
         let response = self
             .http
             .post(url)
@@ -337,11 +383,25 @@ impl ConsumerClient {
             || token.access_token.len() > 256
             || token.scope.is_empty()
             || token.scope.len() > 32
-            || token.expires_at <= now()?
+            || token.expires_at <= current
         {
             return Err(Error::ResponseJson);
         }
-        Ok(token.access_token)
+        let access_token = token.access_token.clone();
+        *self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedToken {
+            access_token: token.access_token,
+            expires_at: token.expires_at,
+        });
+        Ok(access_token)
+    }
+    fn clear_token_cache(&self) {
+        *self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
     fn post(&self, path: &str, body: &Value, supplied: Option<&str>) -> Result<Value, Error> {
         let key = match supplied {
@@ -351,11 +411,21 @@ impl ConsumerClient {
             }
             None => random_id()?,
         };
-        let token = self.token()?;
         let url = self.origin.join(path).map_err(|_| Error::InvalidOrigin)?;
+        let token = self.token()?;
+        match self.send_post(&url, body, &key, &token) {
+            Err(error) if is_unauthorized(&error) => {
+                self.clear_token_cache();
+                let token = self.token()?;
+                self.send_post(&url, body, &key, &token)
+            }
+            outcome => outcome,
+        }
+    }
+    fn send_post(&self, url: &Url, body: &Value, key: &str, token: &str) -> Result<Value, Error> {
         parse(
             self.http
-                .post(url)
+                .post(url.clone())
                 .bearer_auth(token)
                 .header("Idempotency-Key", key)
                 .json(body)
@@ -363,6 +433,24 @@ impl ConsumerClient {
                 .map_err(|_| Error::Transport)?,
         )
     }
+}
+
+fn validate_operation_id(operation_id: &str) -> Result<(), Error> {
+    if operation_id.len() != 64
+        || !operation_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::InvalidOperationId);
+    }
+    Ok(())
+}
+
+fn is_unauthorized(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Http { status, .. } if *status == StatusCode::UNAUTHORIZED
+    )
 }
 
 pub fn validate_origin(input: &str) -> Result<Url, Error> {
@@ -448,6 +536,10 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     fn read_request(mut stream: &TcpStream) -> (String, Value) {
         stream
@@ -679,6 +771,253 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result["result"]["operation_id"], "test-operation");
+        server.join().unwrap();
+    }
+
+    fn token_body(access_token: &str, expires_in: u64) -> Value {
+        json!({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_at": now().unwrap() + expires_in,
+            "scope": ["trust-submit"],
+        })
+    }
+
+    /// Read only the head of a request: GETs carry no body, so the
+    /// JSON-body reader cannot be used for them.
+    fn read_head(mut stream: &TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            assert_ne!(count, 0, "request ended before its head");
+            bytes.extend_from_slice(&buffer[..count]);
+            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                return String::from_utf8(bytes[..end].to_vec()).unwrap();
+            }
+        }
+    }
+
+    fn cached_test_client(address: &std::net::SocketAddr) -> ConsumerClient {
+        ConsumerClient::new(
+            &format!("http://{address}"),
+            Some("https://public.example.test/api/v1/token"),
+            Credential::generate("client-cache", "key-cache").unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn second_submit_reuses_the_cached_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&token_hits);
+        let server = std::thread::spawn(move || {
+            // Two submits but only one exchange: 3 connections total.
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, _) = read_request(&stream);
+                if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                    server_hits.fetch_add(1, Ordering::SeqCst);
+                    respond(stream, "200 OK", token_body("rt1_cached_token", 600));
+                } else {
+                    assert!(headers.starts_with("POST /api/v1/trust/operations HTTP/1.1"));
+                    assert!(
+                        headers
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer rt1_cached_token\r\n")
+                    );
+                    respond(stream, "200 OK", json!({"result": {"ok": true}}));
+                }
+            }
+        });
+
+        let client = cached_test_client(&address);
+        for key in [
+            "abcdefghijklmnopqrstuvwxyz123456",
+            "bcdefghijklmnopqrstuvwxyz1234567",
+        ] {
+            client
+                .submit(&json!({"snapshot": "cached"}), Some(key))
+                .unwrap();
+        }
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn token_inside_the_refresh_skew_is_not_reused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&token_hits);
+        let server = std::thread::spawn(move || {
+            // Both submits re-exchange: 4 connections total.
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, _) = read_request(&stream);
+                if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                    server_hits.fetch_add(1, Ordering::SeqCst);
+                    respond(
+                        stream,
+                        "200 OK",
+                        token_body("rt1_skew_token", TOKEN_REFRESH_SKEW_SECONDS - 1),
+                    );
+                } else {
+                    respond(stream, "200 OK", json!({"result": {"ok": true}}));
+                }
+            }
+        });
+
+        let client = cached_test_client(&address);
+        for key in [
+            "abcdefghijklmnopqrstuvwxyz123456",
+            "bcdefghijklmnopqrstuvwxyz1234567",
+        ] {
+            client
+                .submit(&json!({"snapshot": "skew"}), Some(key))
+                .unwrap();
+        }
+        assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unauthorized_clears_the_cache_and_retries_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&token_hits);
+        let server = std::thread::spawn(move || {
+            let (first_token, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&first_token);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            respond(first_token, "200 OK", token_body("rt1_stale_token", 600));
+
+            let (first_submit, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&first_submit);
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rt1_stale_token\r\n")
+            );
+            respond(
+                first_submit,
+                "401 Unauthorized",
+                json!({"code": "invalid-token", "detail": "token expired"}),
+            );
+
+            let (second_token, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&second_token);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            respond(second_token, "200 OK", token_body("rt1_fresh_token", 600));
+
+            let (retry, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&retry);
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rt1_fresh_token\r\n")
+            );
+            respond(retry, "200 OK", json!({"result": {"recovered": true}}));
+        });
+
+        let client = cached_test_client(&address);
+        let result = client
+            .submit(
+                &json!({"snapshot": "retry"}),
+                Some("abcdefghijklmnopqrstuvwxyz123456"),
+            )
+            .unwrap();
+        assert_eq!(result["result"]["recovered"], true);
+        assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn forbidden_does_not_re_exchange_or_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&token_hits);
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            respond(token_stream, "200 OK", token_body("rt1_forbidden", 600));
+
+            let (submit_stream, _) = listener.accept().unwrap();
+            let (_, _) = read_request(&submit_stream);
+            respond(
+                submit_stream,
+                "403 Forbidden",
+                json!({"code": "access-denied", "detail": "no scope"}),
+            );
+        });
+
+        let client = cached_test_client(&address);
+        match client.submit(
+            &json!({"snapshot": "denied"}),
+            Some("abcdefghijklmnopqrstuvwxyz123456"),
+        ) {
+            Err(Error::Http { status, code, .. }) => {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(code.as_deref(), Some("access-denied"));
+            }
+            other => panic!("expected a 403 problem, got {other:?}"),
+        }
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn client_remains_send_and_sync_with_the_cache() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ConsumerClient>();
+    }
+
+    #[test]
+    fn management_operation_read_sends_bearer_and_passes_json_through() {
+        let operation_id = "c".repeat(64);
+        let expected_path = format!("GET /api/v1/management/operations/{operation_id} HTTP/1.1");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_mgmt_token", 600));
+
+            let (read_stream, _) = listener.accept().unwrap();
+            let headers = read_head(&read_stream);
+            assert!(headers.starts_with(&expected_path), "{headers}");
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rt1_mgmt_token\r\n")
+            );
+            respond(
+                read_stream,
+                "200 OK",
+                json!({"result": {"operation_id": "mgmt-operation"}}),
+            );
+        });
+
+        let client = cached_test_client(&address);
+        assert!(matches!(
+            client.get_management_operation("not-an-operation"),
+            Err(Error::InvalidOperationId)
+        ));
+        let result = client.get_management_operation(&operation_id).unwrap();
+        assert_eq!(result["result"]["operation_id"], "mgmt-operation");
         server.join().unwrap();
     }
 }

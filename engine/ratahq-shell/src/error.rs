@@ -1,0 +1,267 @@
+//! Problem+json mapping for the shell.
+//!
+//! Any `ratahq_consumer_client::Error` carrying an upstream problem `code`
+//! from the closed consumer table passes through with the table's canonical
+//! status and that code. Everything else fails closed to
+//! `upstream-unavailable` 502. No new codes are invented for upstream
+//! failures, and no request bodies, tokens, or assertions are echoed.
+
+use axum::{
+    Json,
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+
+/// Mirror of `ratahq_api::consumer::CONSUMER_PROBLEM_CODES`. A drift test
+/// (`tests/problem_codes_drift.rs`-equivalent unit test in this crate's test
+/// target via dev-dependency on `ratahq-api`) asserts equality; the prod
+/// binary stays free of the whole `ratahq-api` dependency tree.
+pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
+    ("malformed-request", 400),
+    ("invalid-client", 401),
+    ("invalid-token", 401),
+    ("access-denied", 403),
+    ("access_token_scope_insufficient", 403),
+    ("workload_authority_revoked", 403),
+    ("not-found", 404),
+    ("operation-not-found", 404),
+    ("method-not-allowed", 405),
+    ("idempotency-conflict", 409),
+    ("idempotency-window-stale", 409),
+    ("client_registration_conflict", 409),
+    ("workload_authority_stale", 409),
+    ("client-lifecycle-stale", 409),
+    ("authority-stale", 409),
+    ("permit-stale", 409),
+    ("payload-too-large", 413),
+    ("unsupported-media-type", 415),
+    ("application-onboarding-closed", 422),
+    ("client-lifecycle-epoch-exhausted", 422),
+    ("request-refused", 422),
+    ("application-onboarding-not-approved", 422),
+    ("client-lifecycle-self-refused", 422),
+    ("application-context-invalid", 422),
+    ("application-context-mismatch", 422),
+    ("application-not-active", 422),
+    ("input-bound-exceeded", 422),
+    ("idempotency-key-invalid", 422),
+    ("first-party-roster-entry-absent", 422),
+    ("engine-duplicate-subject", 422),
+    ("engine-empty-subject-set", 422),
+    ("admission-no-admissible-evidence", 422),
+    ("admission-policy-absent", 422),
+    ("admission-authority-threshold-unmet", 422),
+    ("engine-empty-anchor-set", 422),
+    ("engine-unknown-anchor-subject", 422),
+    ("engine-duplicate-anchor-designation", 422),
+    ("engine-non-positive-anchor-weight", 422),
+    ("engine-unknown-observation-endpoint", 422),
+    ("engine-self-observation", 422),
+    ("engine-unobserved-count", 422),
+    ("engine-conflicting-duplicate-observation", 422),
+    ("operation-capacity-exhausted", 429),
+    ("assertion-replay-capacity-exhausted", 429),
+    ("access-token-capacity-exhausted", 429),
+    ("dependency-unavailable", 503),
+    ("serialization", 500),
+];
+
+/// Canonical status for a closed-vocabulary code.
+pub fn canonical_status(code: &str) -> Option<StatusCode> {
+    CONSUMER_PROBLEM_CODES
+        .iter()
+        .find_map(|(candidate, status)| (*candidate == code).then_some(*status))
+        .and_then(|status| StatusCode::from_u16(status).ok())
+}
+
+#[derive(Debug, Serialize)]
+struct ProblemBody {
+    #[serde(rename = "type")]
+    problem_type: &'static str,
+    title: &'static str,
+    status: u16,
+    code: String,
+    detail: String,
+    request_id: String,
+}
+
+/// A shell-level failure with an explicit closed-vocabulary code.
+pub struct ShellProblem {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub detail: String,
+}
+
+impl ShellProblem {
+    pub fn new(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn malformed(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "malformed-request", detail)
+    }
+
+    pub fn into_response_with_id(self, request_id: &str) -> Response {
+        problem_response(self.status, self.code, self.detail, request_id)
+    }
+}
+
+/// Map a consumer-client error onto a closed-vocabulary problem. Known
+/// upstream codes pass through with the table's canonical status (not the
+/// upstream status, so a weird upstream still fails closed to our table).
+/// Anything without a known code becomes 502 `upstream-unavailable`.
+pub fn map_client_error(error: ratahq_consumer_client::Error) -> (StatusCode, String, String) {
+    match error {
+        ratahq_consumer_client::Error::Http { code, detail, .. } => {
+            if let Some(code) = code.as_deref()
+                && let Some(status) = canonical_status(code)
+            {
+                let detail = detail.unwrap_or_else(|| "upstream refused the request".to_owned());
+                return (status, code.to_owned(), truncate(detail));
+            }
+            (
+                StatusCode::BAD_GATEWAY,
+                "upstream-unavailable".to_owned(),
+                "upstream is unavailable".to_owned(),
+            )
+        }
+        ratahq_consumer_client::Error::InvalidOperationId => (
+            StatusCode::BAD_REQUEST,
+            "malformed-request".to_owned(),
+            "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
+        ),
+        ratahq_consumer_client::Error::InvalidIdempotencyKey => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency-key-invalid".to_owned(),
+            "idempotency key is invalid".to_owned(),
+        ),
+        ratahq_consumer_client::Error::InvalidApplicationId => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "application-context-invalid".to_owned(),
+            "application id is invalid".to_owned(),
+        ),
+        // Local credential/origin misconfiguration cannot happen per-request
+        // after a successful boot; transport and clock faults mean the
+        // upstream could not be reached or its reply could not be trusted.
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            "upstream-unavailable".to_owned(),
+            "upstream is unavailable".to_owned(),
+        ),
+    }
+}
+
+fn truncate(detail: String) -> String {
+    if detail.chars().count() > 512 {
+        detail.chars().take(512).collect()
+    } else {
+        detail
+    }
+}
+
+pub fn problem_response(
+    status: StatusCode,
+    code: &str,
+    detail: String,
+    request_id: &str,
+) -> Response {
+    let title = status.canonical_reason().unwrap_or("Request refused");
+    let body = ProblemBody {
+        problem_type: "about:blank",
+        title,
+        status: status.as_u16(),
+        code: code.to_owned(),
+        detail,
+        request_id: request_id.to_owned(),
+    };
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use ratahq_consumer_client::Error as ClientError;
+    use reqwest::StatusCode as ReqwestStatus;
+
+    #[test]
+    fn known_upstream_code_uses_table_status_not_upstream_status() {
+        // Upstream claims 200 with a known code: we still emit the table status.
+        let error = ClientError::Http {
+            status: ReqwestStatus::OK,
+            code: Some("operation-not-found".to_owned()),
+            detail: Some("gone".to_owned()),
+        };
+        let (status, code, detail) = map_client_error(error);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(code, "operation-not-found");
+        assert_eq!(detail, "gone");
+    }
+
+    #[test]
+    fn unknown_upstream_code_collapses_to_upstream_unavailable() {
+        let error = ClientError::Http {
+            status: ReqwestStatus::IM_A_TEAPOT,
+            code: Some("future-unreviewed-code".to_owned()),
+            detail: Some("must not become public".to_owned()),
+        };
+        let (status, code, detail) = map_client_error(error);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(code, "upstream-unavailable");
+        assert!(!detail.contains("must not become public"));
+    }
+
+    #[test]
+    fn missing_code_collapses_to_upstream_unavailable() {
+        let error = ClientError::Http {
+            status: ReqwestStatus::SERVICE_UNAVAILABLE,
+            code: None,
+            detail: None,
+        };
+        let (status, code, _) = map_client_error(error);
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::BAD_GATEWAY, "upstream-unavailable")
+        );
+    }
+
+    #[test]
+    fn local_input_errors_map_to_closed_codes() {
+        let (status, code, _) = map_client_error(ClientError::InvalidOperationId);
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::BAD_REQUEST, "malformed-request")
+        );
+        let (status, code, _) = map_client_error(ClientError::InvalidIdempotencyKey);
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, "idempotency-key-invalid")
+        );
+        assert!(canonical_status("idempotency-key-invalid").is_some());
+        assert!(canonical_status("application-context-invalid").is_some());
+    }
+
+    #[test]
+    fn transport_faults_are_502_without_new_codes() {
+        for error in [
+            ClientError::Transport,
+            ClientError::ResponseJson,
+            ClientError::Clock,
+        ] {
+            let (status, code, _) = map_client_error(error);
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(code, "upstream-unavailable");
+        }
+    }
+}

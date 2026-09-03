@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit --base-url <origin> --credential <file> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only this root for the origin (private edge)\n";
+const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit --base-url <origin> --credential <file> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get --base-url <origin> --credential <file> --operation-id <id>
+  ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only this root for the origin (private edge)\n";
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run(
@@ -93,6 +94,9 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
         }
         "get" => client(&flags, credential()?)?
             .get(req(&flags, "operation-id")?)
+            .map_err(|e| e.to_string()),
+        "get-management-operation" => client(&flags, credential()?)?
+            .get_management_operation(req(&flags, "operation-id")?)
             .map_err(|e| e.to_string()),
         _ => Err(format!("usage: unknown command {command}")),
     }

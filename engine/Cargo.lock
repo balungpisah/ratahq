@@ -1260,6 +1260,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratahq-shell"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "getrandom 0.4.3",
+ "ratahq-api",
+ "ratahq-consumer-client",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "ratahq-store"
 version = "0.1.0"
 dependencies = [

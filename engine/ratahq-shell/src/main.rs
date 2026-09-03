@@ -1,0 +1,90 @@
+//! `ratahq-shell` binary: read env once, build upstream clients, serve.
+
+use std::process::ExitCode;
+
+use ratahq_shell::{
+    app::{ShellState, build_router},
+    config::ShellConfig,
+    telemetry::{Level, log},
+};
+use serde_json::Value;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            log(
+                Level::Error,
+                "process-refused",
+                &[("reason", Value::from(message))],
+            );
+            eprintln!("ratahq-shell refused: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), &'static str> {
+    let config = ShellConfig::from_env().map_err(|error| {
+        eprintln!("ratahq-shell configuration refused: {error}");
+        "configuration is invalid"
+    })?;
+    let listen = config.listen;
+    let management_enabled = config.management_base_url.is_some();
+    // `ConsumerClient` owns a blocking reqwest client, which spawns its own
+    // runtime on construction: build it on a blocking thread, never here.
+    let state = tokio::task::spawn_blocking(move || ShellState::from_config(&config))
+        .await
+        .map_err(|_| "upstream client thread failed")?
+        .map_err(|_| "upstream client failed")?;
+    log(
+        Level::Info,
+        "startup-begin",
+        &[
+            ("version", Value::from(env!("CARGO_PKG_VERSION"))),
+            ("management_enabled", Value::from(management_enabled)),
+        ],
+    );
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|_| "listener bind failed")?;
+    log(
+        Level::Info,
+        "listening",
+        &[("listen_address", Value::from(listen.to_string()))],
+    );
+    println!("ratahq-shell listening on {listen}");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|_| "HTTP server failed")?;
+    log(Level::Info, "shutdown-complete", &[]);
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = async {
+                if let Some(signal) = terminate.as_mut() {
+                    signal.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

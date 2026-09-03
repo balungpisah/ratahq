@@ -12,6 +12,7 @@ members = [
     "ratahq-api",
     "ratahq-cli",
     "ratahq-consumer-client",
+    "ratahq-shell",
 ]
 
 [workspace.package]

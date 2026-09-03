@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RataHQ demo shell</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<main>
+<h1>RataHQ demo shell</h1>
+<p class="note">Demo only. The browser never holds keys or tokens; this page talks to the shell, the shell talks to RataHQ.</p>
+<label for="body">Trust-operation JSON body</label>
+<textarea id="body" rows="12" spellcheck="false">{"created_at_unix_seconds": 0, "expected_grant_epoch": 0}</textarea>
+<label for="key">Idempotency key (optional — the shell generates one when empty)</label>
+<input id="key" type="text" autocomplete="off" spellcheck="false">
+<div class="row">
+<button id="submit" type="button">Submit</button>
+<button id="poll" type="button">Poll last operation</button>
+</div>
+<h2>Status</h2>
+<pre id="status" aria-live="polite">idle</pre>
+<h2>Last problem+json</h2>
+<pre id="problem">(none)</pre>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
