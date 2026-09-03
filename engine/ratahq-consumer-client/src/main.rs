@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit --base-url <origin> --credential <file> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get --base-url <origin> --credential <file> --operation-id <id>\n";
+const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit --base-url <origin> --credential <file> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only this root for the origin (private edge)\n";
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run(

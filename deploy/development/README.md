@@ -8,7 +8,8 @@ server, or proxy.
 
 ## Edge policy
 
-The public edge exposes exactly:
+The edge is reachable only from the private cloud network, under a private name such as
+`ratahq.internal`, with a certificate from Caddy's local CA. It exposes exactly:
 
 - `GET /healthz` and `GET /readyz`;
 - `POST /api/v1/token`, authenticated by the registered client's signed assertion;
@@ -69,8 +70,16 @@ Start or update the stack with:
 docker compose build migrate
 docker compose up -d
 docker compose ps
-curl --fail --silent --show-error "https://${DEVELOPMENT_DOMAIN}/readyz"
-../../scripts/development/check-edge-policy.sh "https://${DEVELOPMENT_DOMAIN}"
+curl --fail --silent --show-error --cacert runtime/edge-root.crt "https://${DEVELOPMENT_DOMAIN}/readyz"
+DEVELOPMENT_EDGE_CA=runtime/edge-root.crt \
+  ../../scripts/development/check-edge-policy.sh "https://${DEVELOPMENT_DOMAIN}"
+```
+
+Export the edge root once after the first start and keep it beside `runtime/`; it is public
+material, not a secret:
+
+```sh
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt runtime/edge-root.crt
 ```
 
 The first PostgreSQL initialization creates separate migration and runtime roles. The migration
@@ -173,16 +182,36 @@ visible without paging. This development receiver still does not satisfy product
 that needs the assigned, accepted responders in `operations/production-admission/operations.md`
 and the receipt retained in the evidence packet.
 
-## Switching to an owned domain
+## Private name and pinned root
 
-The edge currently answers on an `sslip.io` name derived from the host address. To move to a
-registered domain: create an `A` (and optionally `AAAA`) record for the chosen hostname pointing
-at the host and wait for it to resolve from two networks. The name is not only an edge setting:
-`runtime.json` carries `public_issuer`, and the process refuses to start unless the management
-bootstrap's `token_endpoint_audience` equals `<public_issuer>/api/v1/token`, so the change is a
-configuration rotation. Regenerate `runtime/` with the new issuer and matching bootstrap digest,
-set `DEVELOPMENT_DOMAIN=<hostname>` in `.env`, roll the stack, and confirm Caddy obtained a
-certificate (`docker compose logs caddy`), `check-edge-policy.sh https://<hostname>` passes, and
-`openssl s_client -connect <hostname>:443 -servername <hostname>` shows the expected issuer and
-validity. Every consumer must then use `--token-audience https://<hostname>/api/v1/token`; the old
-name stops working for token exchange the moment the rotation lands.
+The edge answers on a private name, for example `ratahq.internal`, resolvable only inside the
+Hetzner network (`10.42.1.20`). Caddy's `tls internal` issues the certificate from a local CA that
+lives in the `caddy-data` volume, so the root survives image rolls and is regenerated only if that
+volume is deleted. The name is not only an edge setting: `runtime.json` carries `public_issuer`,
+the process refuses to start unless the management bootstrap's `token_endpoint_audience` equals
+`<public_issuer>/api/v1/token`, and a database that already holds sealed client state refuses a
+bootstrap that differs from the one it was born with (`BootstrapMismatch`). Changing the name
+therefore means a new ledger, not a rotation: stop the stack, remove the PostgreSQL volume,
+regenerate `runtime/` with the new issuer and matching bootstrap digest, set
+`DEVELOPMENT_DOMAIN=<name>` in `.env`, and start fresh. Every consumer package is consumed
+again through the tunnel. Do this only on a trial host whose ledger may be discarded.
+
+Each workload host (Raya, Rakan) then needs three things and nothing else:
+
+1. `<name>` resolving to `10.42.1.20`, via `/etc/hosts` or the private DNS zone;
+2. `runtime/edge-root.crt` installed as the only trusted issuer for that origin — pin the file in
+   the HTTP client, never disable certificate validation;
+3. `--token-audience https://<name>/api/v1/token` for every consumer credential; the old name
+   stops working for token exchange the moment the rotation lands.
+
+Prove the edge from a workload host, not from the deployment host:
+
+```sh
+DEVELOPMENT_EDGE_CA=edge-root.crt ../../scripts/development/check-edge-policy.sh https://<name>
+openssl s_client -connect <name>:443 -servername <name> -CAfile edge-root.crt </dev/null
+```
+
+Admission evidence for "resolve from two networks" is satisfied by two distinct workload hosts on
+the private network; a public resolver must fail to resolve the name. Leaving the single cloud
+later means one swap: replace `tls internal` with a public issuer, point a public record at the
+edge, reopen 443 in `deploy/hetzner/main.tf`, and drop the pinned root from the workloads.

@@ -10,6 +10,16 @@ fi
 tmp_dir=$(mktemp -d)
 trap 'rm -rf -- "$tmp_dir"' EXIT
 
+# The private edge is signed by Caddy's local CA. Pin it with DEVELOPMENT_EDGE_CA; never use
+# --insecure. Without the variable curl validates against the system trust store as before.
+curl() {
+    if [[ -n ${DEVELOPMENT_EDGE_CA:-} ]]; then
+        command curl --cacert "$DEVELOPMENT_EDGE_CA" "$@"
+    else
+        command curl "$@"
+    fi
+}
+
 request() {
     local name=$1 method=$2 path=$3 body=${4-}
     local args=(--silent --show-error --output "$tmp_dir/$name.body" --dump-header "$tmp_dir/$name.headers" --write-out '%{http_code}' --request "$method")

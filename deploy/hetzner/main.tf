@@ -35,19 +35,8 @@ resource "hcloud_firewall" "development" {
     source_ips = var.admin_cidrs
   }
 
-  rule {
-    direction  = "in"
-    protocol   = "tcp"
-    port       = "80"
-    source_ips = ["0.0.0.0/0", "::/0"]
-  }
-
-  rule {
-    direction  = "in"
-    protocol   = "tcp"
-    port       = "443"
-    source_ips = ["0.0.0.0/0", "::/0"]
-  }
+  # The consumer edge is private: Hetzner Cloud firewalls filter only the public interface,
+  # so RataHQ on 443 stays reachable from the 10.42.0.0/16 network and nowhere else.
 }
 
 resource "hcloud_server" "ci" {

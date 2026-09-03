@@ -8,7 +8,7 @@ output "development_ipv4" {
   value       = hcloud_server.development.ipv4_address
 }
 
-output "development_temporary_domain" {
-  description = "Free temporary DNS suffix; services use subdomains beneath this name."
-  value       = "${replace(hcloud_server.development.ipv4_address, ".", "-")}.sslip.io"
+output "development_private_edge" {
+  description = "Private consumer edge: name and address reachable only inside the cloud network."
+  value       = "ratahq.internal -> ${hcloud_server_network.development.ip}"
 }

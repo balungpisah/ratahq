@@ -1,6 +1,11 @@
 {$DEVELOPMENT_DOMAIN} {
 	# The development edge is intentionally a workload API, not a browser API. Caddy adds no
 	# CORS policy, never exposes management routes, and rejects bodies above the runtime ceiling.
+	# The edge answers only on the private cloud network under a private name (for example
+	# ratahq.internal). Caddy issues the certificate from its own local CA; every workload pins
+	# that root instead of trusting the public web PKI. Replace `tls internal` with a public
+	# issuer only when the edge leaves the private network.
+	tls internal
 	request_body {
 		max_size 1MiB
 	}
@@ -10,6 +15,14 @@
 		Referrer-Policy "no-referrer"
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
+	}
+
+	# Refuse declared-oversized bodies before proxying. Both the edge and RataHQ cap at 1 MiB, so
+	# a body one byte over otherwise races RataHQ's 413 against Caddy's upstream write and can
+	# surface as 502. Bodies without a declared length still hit request_body above.
+	@declared_oversized expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 1048576`
+	handle @declared_oversized {
+		respond 413
 	}
 
 	handle /healthz {

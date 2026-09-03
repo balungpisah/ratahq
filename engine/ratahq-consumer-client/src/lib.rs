@@ -47,6 +47,8 @@ pub enum Error {
     Random,
     #[error("HTTP transport failed")]
     Transport,
+    #[error("RATAHQ_EDGE_ROOT is not a readable PEM certificate")]
+    InvalidEdgeRoot,
     #[error("RataHQ returned HTTP {status}{code}{detail}", code = format_optional(" code=", .code.as_deref()), detail = format_optional(" detail=", .detail.as_deref()))]
     Http {
         status: StatusCode,
@@ -257,11 +259,17 @@ impl ConsumerClient {
             Some(value) => validate_token_audience(value)?,
             None => token_endpoint.as_str().to_owned(),
         };
-        let http = Client::builder()
-            .timeout(timeout)
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| Error::Transport)?;
+        let mut builder = Client::builder().timeout(timeout).redirect(Policy::none());
+        // A private edge is signed by its own root. RATAHQ_EDGE_ROOT names that PEM file and
+        // replaces the built-in web roots entirely, so the pin is exact rather than additive.
+        if let Some(path) = std::env::var_os("RATAHQ_EDGE_ROOT") {
+            let pem = std::fs::read(path).map_err(|_| Error::InvalidEdgeRoot)?;
+            let root = reqwest::Certificate::from_pem(&pem).map_err(|_| Error::InvalidEdgeRoot)?;
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(root);
+        }
+        let http = builder.build().map_err(|_| Error::Transport)?;
         Ok(Self {
             origin,
             token_audience,

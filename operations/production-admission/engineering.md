@@ -17,7 +17,9 @@ never its tag.
 
 ## 2. DNS, TLS, ingress, and secret delivery
 
-From at least two networks, resolve the governed domain and record the expected address set. Use
+From at least two networks, resolve the governed domain and record the expected address set. For a
+private edge the two networks are two distinct workload hosts on the private cloud network, and a
+public resolver must fail; record both outcomes. Use
 `openssl s_client -connect <domain>:443 -servername <domain>` and a validating HTTPS client to
 record certificate subject/SAN, issuer, serial/fingerprint, not-before/not-after, chain validation,
 TLS protocol/cipher, and UTC time. Verify `/healthz` and `/readyz`; run

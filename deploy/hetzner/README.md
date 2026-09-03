@@ -10,7 +10,8 @@ The initial profile uses two `cx23` shared x86 VPSs in Helsinki:
 - `sabrang-dev-01`: Docker Compose development deployments and PostgreSQL.
 
 Both hosts join one private Hetzner network. Only the current administrator CIDR may reach SSH.
-The development host additionally exposes HTTP and HTTPS. Password and root SSH login are disabled;
+The development host exposes HTTPS only on the private network; no public HTTP or HTTPS rule
+exists. Password and root SSH login are disabled;
 the `sabrang` user has key-only sudo access. The application host enables Hetzner backups.
 Cloud-init is immutable after server creation, so its `user_data` lifecycle is ignored for existing
 hosts. Template changes apply to replacement hosts; apply equivalent changes explicitly to a live
