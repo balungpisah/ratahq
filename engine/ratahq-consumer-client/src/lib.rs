@@ -162,7 +162,7 @@ impl Credential {
             .file_name()
             .ok_or(Error::InvalidCredential)?
             .to_string_lossy();
-        let temporary = parent.join(format!(".{name}.{}.tmp", random_b64()?));
+        let temporary = parent.join(format!(".{name}.{}.tmp", random_id()?));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -205,7 +205,7 @@ impl Credential {
             aud: audience,
             iat: now,
             exp: now + 120,
-            jti: random_b64()?,
+            jti: random_id()?,
         };
         let h = URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&header).map_err(|_| Error::InvalidCredential)?);
@@ -220,10 +220,14 @@ impl Credential {
     }
 }
 
-fn random_b64() -> Result<String, Error> {
-    let mut value = [0_u8; 32];
+fn random_id() -> Result<String, Error> {
+    let mut value = [0_u8; 16];
     getrandom::fill(&mut value).map_err(|_| Error::Random)?;
-    Ok(URL_SAFE_NO_PAD.encode(value))
+    Ok(value.iter().fold(String::with_capacity(32), |mut out, byte| {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+        out
+    }))
 }
 fn now() -> Result<u64, Error> {
     SystemTime::now()
@@ -335,7 +339,7 @@ impl ConsumerClient {
                 validate_idempotency_key(v).map_err(|_| Error::InvalidIdempotencyKey)?;
                 v.to_owned()
             }
-            None => random_b64()?,
+            None => random_id()?,
         };
         let token = self.token()?;
         let url = self.origin.join(path).map_err(|_| Error::InvalidOrigin)?;
@@ -555,13 +559,34 @@ mod tests {
         let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(parts[2]).unwrap()).unwrap();
         key.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
             .unwrap();
+        validate_consumer_identifier(claims["jti"].as_str().unwrap()).unwrap();
+        validate_idempotency_key(claims["jti"].as_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn generated_jtis_always_match_the_server_identifier_grammar() {
+        let credential = Credential::generate("client-one", "key-one").unwrap();
+        for _ in 0..256 {
+            let jwt = credential
+                .signed_assertion("https://rata.test/api/v1/token", 100)
+                .unwrap();
+            let claims: Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(jwt.split('.').nth(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let jti = claims["jti"].as_str().unwrap();
+            validate_consumer_identifier(jti).unwrap();
+            validate_idempotency_key(jti).unwrap();
+        }
     }
 
     #[test]
     fn credential_file_is_private_strict_and_never_overwritten() {
         let credential = Credential::generate("client-one", "key-one").unwrap();
         let path =
-            std::env::temp_dir().join(format!("ratahq-credential-{}.json", random_b64().unwrap()));
+            std::env::temp_dir().join(format!("ratahq-credential-{}.json", random_id().unwrap()));
         credential.save_new(&path).unwrap();
         assert!(matches!(
             credential.save_new(&path),
