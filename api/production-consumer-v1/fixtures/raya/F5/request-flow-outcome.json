@@ -1,0 +1,21 @@
+{
+  "raya_act": "flow_outcome",
+  "rung": "reviewed_outcome",
+  "intended_use": "living_record",
+  "authority": "app",
+  "subject": "raya://orang/holder",
+  "actor": "raya://orang/holder",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-f5-flow-outcome",
+  "context_ref": "raya://ruang/kapur-baru",
+  "claim": "procurement node completed",
+  "outcome": "completed",
+  "criteria": "done_when conditions in the opted-in pengadaan manifest",
+  "evidence": ["raya://flow/kapur-baru/pengadaan/node/9"],
+  "entitlement": "holder acts under the opted-in pengadaan flow grant",
+  "vantage": "witnessed",
+  "known_gaps": "only manifest-declared flow conditions were observed",
+  "contest_path": "raya://orang/holder/amanah/case/1",
+  "sensitivity": "member-visible",
+  "observed_at": "2026-09-04T12:00:00Z"
+}

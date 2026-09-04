@@ -1,0 +1,50 @@
+{
+  "fixture": "F5",
+  "description": "The closed amanah loop is exactly the role and human accept_lpj reviewed-outcome claims; the app flow_outcome is a separate operator-requested variant, not a third closed-loop claim.",
+  "closed_loop_claims": ["request-role.json", "request-accept-lpj.json"],
+  "separate_reviewed_outcome_variant": "request-flow-outcome.json",
+  "steps": [
+    {
+      "order": 1,
+      "name": "admit-role-half",
+      "method": "POST",
+      "path": "/api/v1/contribution/typed-claims",
+      "body": "request-role.json",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Idempotency-Key": "raya-fixture-f5-role-0001",
+        "Expected-Participation-Epoch": "1",
+        "Owner-Presentation-Grant-Id": "raya-owner-grant-contribution-2026"
+      },
+      "expected": {"status": 200, "state": "active", "response": "response-role.json"}
+    },
+    {
+      "order": 2,
+      "name": "admit-human-reviewed-outcome-half",
+      "method": "POST",
+      "path": "/api/v1/contribution/typed-claims",
+      "body": "request-accept-lpj.json",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Idempotency-Key": "raya-fixture-f5-lpj-00001",
+        "Expected-Participation-Epoch": "1",
+        "Owner-Presentation-Grant-Id": "raya-owner-grant-contribution-2026"
+      },
+      "expected": {"status": 200, "state": "active", "response": "response-accept-lpj.json"}
+    },
+    {
+      "order": 3,
+      "name": "admit-separate-app-flow-variant",
+      "method": "POST",
+      "path": "/api/v1/contribution/typed-claims",
+      "body": "request-flow-outcome.json",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Idempotency-Key": "raya-fixture-f5-flow-0001",
+        "Expected-Participation-Epoch": "1",
+        "Owner-Presentation-Grant-Id": "raya-owner-grant-contribution-2026"
+      },
+      "expected": {"status": 200, "state": "active", "response": "response-flow-outcome.json"}
+    }
+  ]
+}

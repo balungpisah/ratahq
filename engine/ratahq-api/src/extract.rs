@@ -27,6 +27,94 @@ impl IdempotencyKey {
     }
 }
 
+/// Current contribution participation epoch, carried as transport ceremony so Raya's native
+/// record body remains byte-for-byte its own vocabulary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExpectedParticipationEpoch(u64);
+
+impl ExpectedParticipationEpoch {
+    pub fn into_inner(self) -> u64 {
+        self.0
+    }
+}
+
+/// Opaque grant chosen in an owner-controlled disclosure ceremony. It is transport metadata,
+/// distinct from Raya's `entitlement` claim field (why a speaker may make the claim).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnerPresentationGrantId(String);
+
+impl OwnerPresentationGrantId {
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl<S> FromRequestParts<S> for OwnerPresentationGrantId
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let name = HeaderName::from_static("owner-presentation-grant-id");
+        let values = parts.headers.get_all(&name);
+        let mut iter = values.iter();
+        let value = iter.next().ok_or_else(|| ApiError::MalformedRequest {
+            reason: "Owner-Presentation-Grant-Id header is required".to_owned(),
+        })?;
+        if iter.next().is_some() {
+            return Err(ApiError::MalformedRequest {
+                reason: "Owner-Presentation-Grant-Id header must appear exactly once".to_owned(),
+            });
+        }
+        let value = value.to_str().map_err(|_| ApiError::MalformedRequest {
+            reason: "Owner-Presentation-Grant-Id header is not valid ASCII".to_owned(),
+        })?;
+        if ratahq_service::validate_idempotency_key(value).is_err() {
+            return Err(ApiError::MalformedRequest {
+                reason: "Owner-Presentation-Grant-Id must be 22..128 URL-safe opaque characters"
+                    .to_owned(),
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl<S> FromRequestParts<S> for ExpectedParticipationEpoch
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let name = HeaderName::from_static("expected-participation-epoch");
+        let values = parts.headers.get_all(&name);
+        let mut iter = values.iter();
+        let value = iter.next().ok_or_else(|| ApiError::MalformedRequest {
+            reason: "Expected-Participation-Epoch header is required".to_owned(),
+        })?;
+        if iter.next().is_some() {
+            return Err(ApiError::MalformedRequest {
+                reason: "Expected-Participation-Epoch header must appear exactly once".to_owned(),
+            });
+        }
+        let value = value.to_str().map_err(|_| ApiError::MalformedRequest {
+            reason: "Expected-Participation-Epoch header is not valid ASCII".to_owned(),
+        })?;
+        let epoch = value
+            .parse::<u64>()
+            .map_err(|_| ApiError::MalformedRequest {
+                reason: "Expected-Participation-Epoch must be a positive uint64".to_owned(),
+            })?;
+        if epoch == 0 {
+            return Err(ApiError::MalformedRequest {
+                reason: "Expected-Participation-Epoch must be a positive uint64".to_owned(),
+            });
+        }
+        Ok(Self(epoch))
+    }
+}
+
 impl<S> FromRequestParts<S> for IdempotencyKey
 where
     S: Send + Sync,

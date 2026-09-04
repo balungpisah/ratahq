@@ -1,9 +1,10 @@
 "use strict";
 const bodyEl = document.getElementById("body");
 const keyEl = document.getElementById("key");
+const grantEl = document.getElementById("grant");
 const statusEl = document.getElementById("status");
 const problemEl = document.getElementById("problem");
-let lastOperationId = null;
+let lastClaimId = null;
 
 function showStatus(text) {
   statusEl.textContent = text;
@@ -29,20 +30,24 @@ async function readJson(response) {
 document.getElementById("submit").addEventListener("click", async () => {
   showStatus("submitting…");
   showProblem(null);
-  let operation;
+  let claim;
   try {
-    operation = JSON.parse(bodyEl.value);
+    claim = JSON.parse(bodyEl.value);
   } catch (e) {
     showStatus("local error: body is not valid JSON");
     return;
   }
-  const payload = { operation };
+  const payload = {
+    claim,
+    expected_participation_epoch: 1,
+    owner_presentation_grant_id: grantEl.value.trim(),
+  };
   if (keyEl.value.trim() !== "") {
     payload.idempotency_key = keyEl.value.trim();
   }
   let response;
   try {
-    response = await fetch("/demo/trust/operations", {
+    response = await fetch("/demo/contribution/typed-claims", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
@@ -57,9 +62,9 @@ document.getElementById("submit").addEventListener("click", async () => {
     keyEl.value = returnedKey;
   }
   if (response.ok) {
-    const id = data && data.result && data.result.operation_id;
-    lastOperationId = typeof id === "string" ? id : null;
-    showStatus("submitted. operation_id=" + lastOperationId);
+    const id = data && data.result && data.result.claim_id;
+    lastClaimId = typeof id === "string" ? id : null;
+    showStatus("submitted. claim_id=" + lastClaimId);
   } else {
     showStatus("refused: HTTP " + response.status);
     showProblem(data, response.status);
@@ -67,14 +72,16 @@ document.getElementById("submit").addEventListener("click", async () => {
 });
 
 document.getElementById("poll").addEventListener("click", async () => {
-  if (!lastOperationId) {
-    showStatus("nothing to poll yet — submit first");
+  if (!lastClaimId) {
+    showStatus("no claim to inspect yet — submit first");
     return;
   }
-  showStatus("polling " + lastOperationId + "…");
+  showStatus("reading dispute state for " + lastClaimId + "…");
   let response;
   try {
-    response = await fetch("/demo/trust/operations/" + encodeURIComponent(lastOperationId));
+    response = await fetch(
+      "/demo/contribution/claims/" + encodeURIComponent(lastClaimId) + "/dispute-state",
+    );
   } catch (e) {
     showStatus("network error: " + e);
     return;

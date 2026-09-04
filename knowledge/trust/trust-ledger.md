@@ -50,3 +50,18 @@ Exit is a Policy event that ends future person-level eligibility for the canonic
 Syntactic validity and authenticated origin are insufficient for admission. The assertion also needs a legitimate purpose, scoped authority, minimal content, known vocabulary status, contest path, and an honest evidence class. RataHQ may quarantine unsupported or dangerous material without converting quarantine into a judgment about the subject.
 
 The [typed trust graph](typed-trust-graph.md) is derived from eligible ledger material. This separation makes re-derivation possible when evidence, dependencies, mappings, anchors, identity policy, or other policy changes, without requiring any particular ledger technology.
+
+## Typed contribution claims and derived pair views
+
+Edge applications submit typed claims with their complete claim envelope and lifecycle, not an
+`affirmative` or `adverse` `uint32` attached to a subject pair. A pair count collapses who spoke,
+what kind of evidence they supplied, the bounded activity and domain, their authority and vantage,
+the consent and contest path, time, dependency, and current lifecycle state. That loss makes the
+count incapable of serving as authoritative ledger material and makes silence especially easy to
+misstate as adverse evidence.
+
+For compatibility, a purpose-bound projection may compute a **derived view** from eligible typed
+claims. The view keeps affirmation, attestation, endorsement, and participation as separate counts
+per domain; it is rebuildable, carries no reverse admission path, and never becomes a whole-person
+number. Reviewed safety reports remain typed, reviewed claims in the safety channel rather than an
+“adverse” edge. The authoritative record is always the typed claim and its lifecycle events.

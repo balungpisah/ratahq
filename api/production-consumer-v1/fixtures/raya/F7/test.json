@@ -1,0 +1,14 @@
+{
+  "fixture": "F7",
+  "description": "Book-closed co_work is refused by Raya before a RataHQ body exists.",
+  "upstream_refusal": "book_closed",
+  "ratahq_submission_path": null,
+  "expected_claim_submissions": 0,
+  "absence_probe": {
+    "method": "GET",
+    "path": "/api/v1/contribution/claims/receipt-f7-book-closed/dispute-state",
+    "headers": {"Authorization": "Bearer <authenticated-consumer-token>"},
+    "expected": {"status": 404, "code": "claim-not-found"}
+  },
+  "steps": []
+}

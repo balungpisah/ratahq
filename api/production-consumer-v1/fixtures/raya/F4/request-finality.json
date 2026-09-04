@@ -1,0 +1,11 @@
+{
+  "event": {
+    "event_id": "event-f4-verify-finality",
+    "target_claim_id": "receipt-f4-vouch",
+    "kind": "Finality",
+    "actor": "raya://orang/examiner",
+    "reason": "verify: verified",
+    "occurred_at_unix_seconds": 1788523200,
+    "replacement_claim_id": null
+  }
+}

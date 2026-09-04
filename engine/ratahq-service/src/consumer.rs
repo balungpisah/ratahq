@@ -232,6 +232,280 @@ pub struct ConsumerSubmissionCommand {
     pub evidence: Vec<SignedControlReceipt>,
 }
 
+/// Closed contribution vocabulary agreed with raya. These are authoritative input semantics;
+/// the legacy observation pair's affirmative/adverse integers are deliberately absent.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContributionClaimType {
+    Participation,
+    Affirmation,
+    Attestation,
+    ExpertVoucher,
+    VoucherVerification,
+    SafetyReport,
+    Role,
+    ReviewedOutcome,
+    Acknowledgment,
+    TaskCompletion,
+    Fulfilment,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContributionEvidenceKind {
+    AppWitnessedActivity,
+    HumanTestimony,
+    HumanTestimonyReviewed,
+    ReviewedOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContributionOrigin {
+    App,
+    Human,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestimonyVantage {
+    Direct,
+    Hearsay,
+    Opinion,
+    Unstated,
+    Witnessed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContributionPurpose {
+    LivingRecord,
+    StandingEvidence,
+    Safety,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContributionSensitivity {
+    MemberVisible,
+    Confidential,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionPeriod {
+    pub starts_at_unix_seconds: u64,
+    pub ends_at_unix_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OccupationalDomain {
+    pub id: String,
+    pub version: String,
+}
+
+/// Affected parties are never guessed. Raya cannot derive them at echo time, so its adapter
+/// records that unavailability explicitly instead of turning absence into an empty fact.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum AffectedParties {
+    Available(Vec<String>),
+    Unavailable { unavailable: String },
+}
+
+/// Public realization of the fifteen-field claim envelope. Compound conceptual fields are
+/// represented explicitly so absence can never be confused with an omitted transport value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionClaimEnvelope {
+    pub actor: String,
+    pub subject: String,
+    pub protected_origin_attribution: String,
+    pub activity_context: String,
+    pub witness_source: String,
+    pub vantage: Option<TestimonyVantage>,
+    pub authority: String,
+    pub audience_purpose: ContributionPurpose,
+    pub evidence_uris: Vec<String>,
+    pub known_gaps: String,
+    pub activity_at_unix_seconds: u64,
+    pub observed_at_unix_seconds: u64,
+    pub claimed_at_unix_seconds: u64,
+    pub book_open_at_unix_seconds: u64,
+    pub consent_grant_id: String,
+    pub consent_recipient: String,
+    pub consent_period: ContributionPeriod,
+    pub contest_path: String,
+    pub sensitivity: ContributionSensitivity,
+    pub processing_basis: String,
+    pub jurisdiction: String,
+    pub affected_parties: AffectedParties,
+    pub accountable_operator: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypedContributionClaim {
+    pub claim_id: String,
+    pub evidence_kind: ContributionEvidenceKind,
+    pub claim_type: ContributionClaimType,
+    pub origin: ContributionOrigin,
+    pub envelope: ContributionClaimEnvelope,
+    pub domain: Option<OccupationalDomain>,
+    pub claim_text: Option<String>,
+    pub basis: Option<String>,
+    pub modifier: Option<String>,
+    pub stake: Option<u32>,
+    pub outcome: Option<String>,
+    pub criteria: Option<String>,
+    pub role_label: Option<String>,
+    pub period: Option<ContributionPeriod>,
+    pub assisted_by: Option<String>,
+    pub supersedes: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitTypedClaimCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub expected_participation_epoch: u64,
+    pub claim: TypedContributionClaim,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContributionClaimState {
+    Active,
+    Withdrawn,
+    Corrected,
+    Superseded,
+    Disputed,
+    Revoked,
+    Expired,
+    Final,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredContributionClaim {
+    claim: TypedContributionClaim,
+    participation_epoch: u64,
+    state: ContributionClaimState,
+    lifecycle_event_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypedClaimResult {
+    pub operation_id: String,
+    pub claim_id: String,
+    pub participation_epoch: u64,
+    pub state: ContributionClaimState,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ContributionLifecycleKind {
+    Withdrawal,
+    Correction,
+    Supersession,
+    Dispute,
+    Revocation,
+    Expiry,
+    Finality,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionLifecycleEvent {
+    pub event_id: String,
+    pub target_claim_id: String,
+    pub kind: ContributionLifecycleKind,
+    pub actor: String,
+    pub reason: String,
+    pub occurred_at_unix_seconds: u64,
+    pub replacement_claim_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredContributionLifecycleEvent {
+    event: ContributionLifecycleEvent,
+    participation_epoch: u64,
+    resulting_state: ContributionClaimState,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitLifecycleEventCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub expected_participation_epoch: u64,
+    pub event: ContributionLifecycleEvent,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleEventResult {
+    pub operation_id: String,
+    pub event_id: String,
+    pub claim_id: String,
+    pub participation_epoch: u64,
+    pub state: ContributionClaimState,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerPresentedProjectionRequest {
+    pub subject: String,
+    pub owner_presentation_grant_id: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period: ContributionPeriod,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainContributionCounts {
+    pub affirmation: u32,
+    pub attestation: u32,
+    pub endorsement: u32,
+    pub participation: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContributionCoverageState {
+    ObservedActivity,
+    DeclaredInactivity,
+    NotObserved,
+    NotIntegrated,
+    NotDisclosed,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassportProjection {
+    pub subject: String,
+    pub owner_presentation_grant_id: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period: ContributionPeriod,
+    pub counts_by_domain: BTreeMap<String, DomainContributionCounts>,
+    pub coverage_states: Vec<ContributionCoverageState>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisputeState {
+    pub claim_id: String,
+    pub participation_epoch: u64,
+    pub state: ContributionClaimState,
+    pub lifecycle_event_ids: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContextualOrientationPurpose {
@@ -879,6 +1153,341 @@ impl RataHqService {
         )
     }
 
+    pub fn submit_typed_claim(
+        &mut self,
+        presented_token: &str,
+        command: SubmitTypedClaimCommand,
+        now: u64,
+    ) -> Result<OperationView<TypedClaimResult>, ServiceError> {
+        self.client_authority_mut().observe_service_time(now)?;
+        check_command(&command.idempotency_key, &command)?;
+        validate_typed_claim(&command.claim)?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        // Receipt time is assigned by this service and therefore differs across retries. The
+        // semantic command is the expected stream epoch plus the translated Raya record.
+        let fingerprint = fingerprint(&(command.expected_participation_epoch, &command.claim))?;
+        let operation_id = operation_key(&workload, "typed-claim", &command.idempotency_key);
+        let exact_replay = self
+            .client_authority()
+            .operation_matches(&operation_id, &fingerprint)?;
+        let operation_created_at = if exact_replay {
+            self.client_authority()
+                .operation_created_at(&operation_id)
+                .ok_or_else(|| ServiceError::StartRefused {
+                    detail: "typed-claim replay result exists without operation metadata"
+                        .to_owned(),
+                })?
+        } else {
+            now
+        };
+        let claim_key = contribution_key(&workload, &command.claim.claim_id);
+        let subject_epoch_key = contribution_key(&workload, &command.claim.envelope.subject);
+
+        if exact_replay {
+            let stored: StoredContributionClaim = decode(
+                self.client_authority()
+                    .contribution_claim(&claim_key)
+                    .ok_or_else(|| ServiceError::StartRefused {
+                        detail: "typed-claim replay result exists without its authoritative claim"
+                            .to_owned(),
+                    })?,
+            )?;
+            return store_view(
+                self,
+                StoreViewContext {
+                    workload: &workload,
+                    operation_kind: "typed-claim",
+                    idempotency_key: &command.idempotency_key,
+                    created_at_unix_seconds: operation_created_at,
+                    now,
+                    operation_id: operation_id.clone(),
+                    fingerprint,
+                },
+                TypedClaimResult {
+                    operation_id,
+                    claim_id: stored.claim.claim_id,
+                    participation_epoch: stored.participation_epoch,
+                    // The operation result is an immutable admission receipt. Later lifecycle
+                    // events change the claim's current state, but cannot rewrite the bytes
+                    // returned by an exact retry of this typed-claim command.
+                    state: ContributionClaimState::Active,
+                },
+            );
+        }
+
+        self.client_authority_mut()
+            .establish_contribution_subject_epoch(
+                subject_epoch_key,
+                command.expected_participation_epoch,
+            )
+            .map_err(|_| ServiceError::ConsumerRefused {
+                code: "participation-epoch-mismatch",
+                detail: "the expected participation epoch is not current".to_owned(),
+            })?;
+        if self
+            .client_authority()
+            .contribution_claim(&claim_key)
+            .is_some()
+        {
+            return consumer_refusal(
+                "claim-conflict",
+                "claim identifier already names a different admitted claim",
+            );
+        }
+        let stored = StoredContributionClaim {
+            claim: command.claim.clone(),
+            participation_epoch: command.expected_participation_epoch,
+            state: ContributionClaimState::Active,
+            lifecycle_event_ids: Vec::new(),
+        };
+        self.client_authority_mut()
+            .put_contribution_claim(claim_key, encode(&stored)?)
+            .map_err(|_| ServiceError::ConsumerRefused {
+                code: "claim-conflict",
+                detail: "claim identifier already names a different admitted claim".to_owned(),
+            })?;
+        let result = TypedClaimResult {
+            operation_id: operation_id.clone(),
+            claim_id: command.claim.claim_id,
+            participation_epoch: command.expected_participation_epoch,
+            state: ContributionClaimState::Active,
+        };
+        store_view(
+            self,
+            StoreViewContext {
+                workload: &workload,
+                operation_kind: "typed-claim",
+                idempotency_key: &command.idempotency_key,
+                created_at_unix_seconds: operation_created_at,
+                now,
+                operation_id,
+                fingerprint,
+            },
+            result,
+        )
+    }
+
+    pub fn submit_contribution_lifecycle_event(
+        &mut self,
+        presented_token: &str,
+        command: SubmitLifecycleEventCommand,
+        now: u64,
+    ) -> Result<OperationView<LifecycleEventResult>, ServiceError> {
+        self.client_authority_mut().observe_service_time(now)?;
+        check_command(&command.idempotency_key, &command)?;
+        validate_lifecycle_event(&command.event)?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        // Receipt time is service-owned transport metadata. Only the stream epoch and semantic
+        // lifecycle event participate in idempotency, so an unchanged wire body never ages.
+        let fingerprint = lifecycle_fingerprint(&command)?;
+        let operation_id = operation_key(&workload, "lifecycle-event", &command.idempotency_key);
+        let exact_replay = self
+            .client_authority()
+            .operation_matches(&operation_id, &fingerprint)?;
+        let operation_created_at = if exact_replay {
+            self.client_authority()
+                .operation_created_at(&operation_id)
+                .ok_or_else(|| ServiceError::StartRefused {
+                    detail: "lifecycle replay result exists without operation metadata".to_owned(),
+                })?
+        } else {
+            now
+        };
+        let claim_key = contribution_key(&workload, &command.event.target_claim_id);
+        let event_key = contribution_key(&workload, &command.event.event_id);
+        let mut stored: StoredContributionClaim = decode(
+            self.client_authority()
+                .contribution_claim(&claim_key)
+                .ok_or_else(|| ServiceError::ConsumerRefused {
+                    code: "claim-not-found",
+                    detail: "the lifecycle target is unavailable in this authority context"
+                        .to_owned(),
+                })?,
+        )?;
+        if stored.participation_epoch != command.expected_participation_epoch {
+            return consumer_refusal(
+                "participation-epoch-mismatch",
+                "the expected participation epoch is not current",
+            );
+        }
+
+        if exact_replay {
+            let event: StoredContributionLifecycleEvent = decode(
+                self.client_authority()
+                    .contribution_event(&event_key)
+                    .ok_or_else(|| ServiceError::StartRefused {
+                        detail: "lifecycle replay result exists without its authoritative event"
+                            .to_owned(),
+                    })?,
+            )?;
+            return store_view(
+                self,
+                StoreViewContext {
+                    workload: &workload,
+                    operation_kind: "lifecycle-event",
+                    idempotency_key: &command.idempotency_key,
+                    created_at_unix_seconds: operation_created_at,
+                    now,
+                    operation_id: operation_id.clone(),
+                    fingerprint,
+                },
+                LifecycleEventResult {
+                    operation_id,
+                    event_id: event.event.event_id,
+                    claim_id: event.event.target_claim_id,
+                    participation_epoch: event.participation_epoch,
+                    state: event.resulting_state,
+                },
+            );
+        }
+        if self
+            .client_authority()
+            .contribution_event(&event_key)
+            .is_some()
+        {
+            return consumer_refusal(
+                "lifecycle-event-conflict",
+                "event identifier already names a different lifecycle event",
+            );
+        }
+        let next_state = lifecycle_next_state(&stored, &command.event, self, &workload)?;
+        stored.state = next_state;
+        stored
+            .lifecycle_event_ids
+            .push(command.event.event_id.clone());
+        let event = StoredContributionLifecycleEvent {
+            event: command.event.clone(),
+            participation_epoch: command.expected_participation_epoch,
+            resulting_state: next_state,
+        };
+        self.client_authority_mut()
+            .put_contribution_event(event_key, encode(&event)?)
+            .map_err(|_| ServiceError::ConsumerRefused {
+                code: "lifecycle-event-conflict",
+                detail: "event identifier already names a different lifecycle event".to_owned(),
+            })?;
+        self.client_authority_mut()
+            .update_contribution_claim(&claim_key, encode(&stored)?)
+            .map_err(|_| ServiceError::StartRefused {
+                detail: "authoritative lifecycle update conflicted with its loaded claim"
+                    .to_owned(),
+            })?;
+        let result = LifecycleEventResult {
+            operation_id: operation_id.clone(),
+            event_id: command.event.event_id,
+            claim_id: command.event.target_claim_id,
+            participation_epoch: command.expected_participation_epoch,
+            state: next_state,
+        };
+        store_view(
+            self,
+            StoreViewContext {
+                workload: &workload,
+                operation_kind: "lifecycle-event",
+                idempotency_key: &command.idempotency_key,
+                created_at_unix_seconds: operation_created_at,
+                now,
+                operation_id,
+                fingerprint,
+            },
+            result,
+        )
+    }
+
+    pub fn owner_presented_passport_projection(
+        &self,
+        presented_token: &str,
+        request: OwnerPresentedProjectionRequest,
+        now: u64,
+    ) -> Result<PassportProjection, ServiceError> {
+        validate_projection_request(&request)?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let prefix = contribution_prefix(&workload);
+        let mut matched_grant = false;
+        let mut counts_by_domain = BTreeMap::<String, DomainContributionCounts>::new();
+        for (key, bytes) in self.client_authority().contribution_claims() {
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            let stored: StoredContributionClaim = decode(bytes)?;
+            let envelope = &stored.claim.envelope;
+            if envelope.subject != request.subject
+                || envelope.consent_grant_id != request.owner_presentation_grant_id
+                || envelope.audience_purpose != request.purpose
+                || envelope.consent_recipient != request.recipient
+                || request.period.starts_at_unix_seconds
+                    < envelope.consent_period.starts_at_unix_seconds
+                || request.period.ends_at_unix_seconds
+                    > envelope.consent_period.ends_at_unix_seconds
+            {
+                continue;
+            }
+            matched_grant = true;
+            if !matches!(
+                stored.state,
+                ContributionClaimState::Active | ContributionClaimState::Final
+            ) || envelope.activity_at_unix_seconds < request.period.starts_at_unix_seconds
+                || envelope.activity_at_unix_seconds > request.period.ends_at_unix_seconds
+                || (envelope.sensitivity == ContributionSensitivity::Confidential
+                    && request.purpose != ContributionPurpose::Safety)
+            {
+                continue;
+            }
+            let domain = stored
+                .claim
+                .domain
+                .as_ref()
+                .map(|domain| format!("{}@{}", domain.id, domain.version))
+                .unwrap_or_else(|| "general".to_owned());
+            let counts = counts_by_domain.entry(domain).or_default();
+            accumulate_projection_count(counts, stored.claim.claim_type)?;
+        }
+        if !matched_grant {
+            return consumer_refusal(
+                "owner-presentation-refused",
+                "no admitted claim binds this subject, purpose, and owner-presented grant",
+            );
+        }
+        let coverage_states = if counts_by_domain.is_empty() {
+            vec![ContributionCoverageState::NotObserved]
+        } else {
+            vec![ContributionCoverageState::ObservedActivity]
+        };
+        Ok(PassportProjection {
+            subject: request.subject,
+            owner_presentation_grant_id: request.owner_presentation_grant_id,
+            purpose: request.purpose,
+            recipient: request.recipient,
+            period: request.period,
+            counts_by_domain,
+            coverage_states,
+        })
+    }
+
+    pub fn contribution_dispute_state(
+        &self,
+        presented_token: &str,
+        claim_id: &str,
+        now: u64,
+    ) -> Result<DisputeState, ServiceError> {
+        validate_text("claim_id", claim_id, 128)?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let stored: StoredContributionClaim = decode(
+            self.client_authority()
+                .contribution_claim(&contribution_key(&workload, claim_id))
+                .ok_or_else(|| ServiceError::ConsumerRefused {
+                    code: "claim-not-found",
+                    detail: "claim is unavailable in this authority context".to_owned(),
+                })?,
+        )?;
+        Ok(DisputeState {
+            claim_id: stored.claim.claim_id,
+            participation_epoch: stored.participation_epoch,
+            state: stored.state,
+            lifecycle_event_ids: stored.lifecycle_event_ids,
+        })
+    }
+
     pub(crate) fn resolve_consumer_operation(
         &self,
         presented_token: &str,
@@ -952,6 +1561,399 @@ impl RataHqService {
             }
         }
     }
+}
+
+fn contribution_prefix(workload: &AuthorizedWorkload) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}",
+        workload.tenant_id, workload.application_id
+    )
+}
+
+fn accumulate_projection_count(
+    counts: &mut DomainContributionCounts,
+    claim_type: ContributionClaimType,
+) -> Result<(), ServiceError> {
+    let target = match claim_type {
+        ContributionClaimType::Affirmation => Some(&mut counts.affirmation),
+        ContributionClaimType::Attestation => Some(&mut counts.attestation),
+        ContributionClaimType::ExpertVoucher => Some(&mut counts.endorsement),
+        ContributionClaimType::Participation => Some(&mut counts.participation),
+        _ => None,
+    };
+    if let Some(target) = target {
+        *target = target
+            .checked_add(1)
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "projection-count-exhausted",
+                detail: "a bounded domain count cannot be represented".to_owned(),
+            })?;
+    }
+    Ok(())
+}
+
+/// Build the compatibility view from authoritative typed claims. This function is intentionally
+/// one-way: callers cannot turn counts back into evidence or submit them as claims.
+pub fn derive_contribution_counts(
+    claim_types: impl IntoIterator<Item = ContributionClaimType>,
+) -> Result<DomainContributionCounts, ServiceError> {
+    let mut counts = DomainContributionCounts::default();
+    for claim_type in claim_types {
+        accumulate_projection_count(&mut counts, claim_type)?;
+    }
+    Ok(counts)
+}
+
+fn contribution_key(workload: &AuthorizedWorkload, identifier: &str) -> String {
+    format!("{}{identifier}", contribution_prefix(workload))
+}
+
+pub(crate) fn contribution_state_is_valid(
+    claims: &BTreeMap<String, Vec<u8>>,
+    events: &BTreeMap<String, Vec<u8>>,
+    subject_epochs: &BTreeMap<String, u64>,
+) -> bool {
+    for (key, bytes) in claims {
+        let Ok(stored) = serde_json::from_slice::<StoredContributionClaim>(bytes) else {
+            return false;
+        };
+        let Some((prefix, identifier)) = key.rsplit_once('\u{1f}') else {
+            return false;
+        };
+        let epoch_key = format!("{prefix}\u{1f}{}", stored.claim.envelope.subject);
+        if identifier != stored.claim.claim_id
+            || stored.participation_epoch == 0
+            || subject_epochs.get(&epoch_key) != Some(&stored.participation_epoch)
+            || validate_typed_claim(&stored.claim).is_err()
+            || stored
+                .lifecycle_event_ids
+                .iter()
+                .collect::<BTreeSet<_>>()
+                .len()
+                != stored.lifecycle_event_ids.len()
+        {
+            return false;
+        }
+    }
+    for (key, bytes) in events {
+        let Ok(stored) = serde_json::from_slice::<StoredContributionLifecycleEvent>(bytes) else {
+            return false;
+        };
+        let Some((prefix, identifier)) = key.rsplit_once('\u{1f}') else {
+            return false;
+        };
+        let claim_key = format!("{prefix}\u{1f}{}", stored.event.target_claim_id);
+        let Ok(claim) = claims.get(&claim_key).ok_or(()).and_then(|bytes| {
+            serde_json::from_slice::<StoredContributionClaim>(bytes).map_err(|_| ())
+        }) else {
+            return false;
+        };
+        if identifier != stored.event.event_id
+            || stored.participation_epoch != claim.participation_epoch
+            || !claim.lifecycle_event_ids.contains(&stored.event.event_id)
+            || validate_lifecycle_event(&stored.event).is_err()
+        {
+            return false;
+        }
+    }
+    subject_epochs.values().all(|epoch| *epoch > 0)
+}
+
+fn validate_text(_field: &'static str, value: &str, max: usize) -> Result<(), ServiceError> {
+    if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "a required claim field must be non-empty, bounded UTF-8 without control characters",
+        );
+    }
+    Ok(())
+}
+
+fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceError> {
+    validate_text("claim_id", &claim.claim_id, 128)?;
+    for (field, value, max) in [
+        ("actor", claim.envelope.actor.as_str(), 512),
+        ("subject", claim.envelope.subject.as_str(), 512),
+        (
+            "protected_origin_attribution",
+            claim.envelope.protected_origin_attribution.as_str(),
+            512,
+        ),
+        (
+            "activity_context",
+            claim.envelope.activity_context.as_str(),
+            2048,
+        ),
+        (
+            "witness_source",
+            claim.envelope.witness_source.as_str(),
+            512,
+        ),
+        ("authority", claim.envelope.authority.as_str(), 2048),
+        ("known_gaps", claim.envelope.known_gaps.as_str(), 4096),
+        (
+            "consent_grant_id",
+            claim.envelope.consent_grant_id.as_str(),
+            512,
+        ),
+        (
+            "consent_recipient",
+            claim.envelope.consent_recipient.as_str(),
+            512,
+        ),
+        ("contest_path", claim.envelope.contest_path.as_str(), 2048),
+        (
+            "processing_basis",
+            claim.envelope.processing_basis.as_str(),
+            512,
+        ),
+        ("jurisdiction", claim.envelope.jurisdiction.as_str(), 128),
+        (
+            "accountable_operator",
+            claim.envelope.accountable_operator.as_str(),
+            2048,
+        ),
+    ] {
+        validate_text(field, value, max)?;
+    }
+    if claim.envelope.evidence_uris.len() > 256
+        || claim.envelope.evidence_uris.iter().any(|value| {
+            value.is_empty() || value.len() > 2048 || value.chars().any(char::is_control)
+        })
+        || claim.envelope.activity_at_unix_seconds > claim.envelope.observed_at_unix_seconds
+        || claim.envelope.observed_at_unix_seconds > claim.envelope.claimed_at_unix_seconds
+        || claim.envelope.book_open_at_unix_seconds > claim.envelope.claimed_at_unix_seconds
+        || claim.envelope.consent_period.starts_at_unix_seconds
+            > claim.envelope.consent_period.ends_at_unix_seconds
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "claim envelope collections or timestamps are invalid",
+        );
+    }
+    match &claim.envelope.affected_parties {
+        AffectedParties::Available(parties)
+            if parties.len() <= 256
+                && parties.iter().all(|value| {
+                    !value.is_empty() && value.len() <= 2048 && !value.chars().any(char::is_control)
+                }) => {}
+        AffectedParties::Unavailable { unavailable }
+            if unavailable == "not derived at echo time" => {}
+        _ => {
+            return consumer_refusal(
+                "typed-claim-invalid",
+                "affected parties must be values or explicitly unavailable at echo time",
+            );
+        }
+    }
+    let testimony = claim.origin == ContributionOrigin::Human;
+    let vantage_valid = match (testimony, claim.envelope.vantage) {
+        (true, Some(TestimonyVantage::Witnessed)) | (false, Some(TestimonyVantage::Unstated)) => {
+            false
+        }
+        (true, Some(_)) | (false, Some(TestimonyVantage::Witnessed)) => true,
+        _ => false,
+    };
+    if !vantage_valid {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "human testimony requires a testimony vantage and app-witnessed evidence requires witnessed",
+        );
+    }
+    let mapping_valid = match claim.claim_type {
+        ContributionClaimType::Participation
+        | ContributionClaimType::Role
+        | ContributionClaimType::Acknowledgment
+        | ContributionClaimType::TaskCompletion
+        | ContributionClaimType::Fulfilment => {
+            claim.evidence_kind == ContributionEvidenceKind::AppWitnessedActivity
+                && claim.origin == ContributionOrigin::App
+        }
+        ContributionClaimType::Affirmation
+        | ContributionClaimType::Attestation
+        | ContributionClaimType::ExpertVoucher => {
+            claim.evidence_kind == ContributionEvidenceKind::HumanTestimony
+                && claim.origin == ContributionOrigin::Human
+        }
+        ContributionClaimType::VoucherVerification => {
+            claim.evidence_kind == ContributionEvidenceKind::ReviewedOutcome
+                && claim.origin == ContributionOrigin::App
+        }
+        ContributionClaimType::SafetyReport => {
+            claim.evidence_kind == ContributionEvidenceKind::HumanTestimonyReviewed
+                && claim.origin == ContributionOrigin::Human
+        }
+        ContributionClaimType::ReviewedOutcome => {
+            claim.evidence_kind == ContributionEvidenceKind::ReviewedOutcome
+        }
+    };
+    if !mapping_valid {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "claim type, evidence kind, and signing origin do not match the closed mapping",
+        );
+    }
+    if (claim.claim_type == ContributionClaimType::SafetyReport)
+        != (claim.envelope.audience_purpose == ContributionPurpose::Safety
+            && claim.envelope.sensitivity == ContributionSensitivity::Confidential)
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "only a reviewed safety report uses the confidential safety channel",
+        );
+    }
+    if let Some(period) = &claim.period
+        && period.starts_at_unix_seconds > period.ends_at_unix_seconds
+    {
+        return consumer_refusal("typed-claim-invalid", "claim period is reversed");
+    }
+    if matches!(
+        claim.claim_type,
+        ContributionClaimType::Attestation | ContributionClaimType::ExpertVoucher
+    ) && claim.domain.is_none()
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "attestation and expert voucher claims require a versioned domain",
+        );
+    }
+    if claim.claim_type == ContributionClaimType::ExpertVoucher
+        && (claim.basis.as_deref().is_none_or(str::is_empty) || claim.stake.is_none())
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "expert voucher claims require verbatim basis and integer stake",
+        );
+    }
+    if claim.claim_type == ContributionClaimType::Role
+        && (claim.role_label.as_deref().is_none_or(str::is_empty) || claim.period.is_none())
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "role claims require a role label and period",
+        );
+    }
+    if claim.claim_type == ContributionClaimType::ReviewedOutcome
+        && (claim.outcome.as_deref().is_none_or(str::is_empty)
+            || claim.criteria.as_deref().is_none_or(str::is_empty))
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "reviewed outcomes require outcome and criteria",
+        );
+    }
+    if claim.claim_type == ContributionClaimType::VoucherVerification
+        && (claim.outcome.as_deref().is_none_or(str::is_empty)
+            || claim.basis.as_deref().is_none_or(str::is_empty))
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "voucher verification requires outcome and basis",
+        );
+    }
+    if claim.assisted_by.as_deref().is_some_and(|value| {
+        value != "none"
+            && value != "none_declared"
+            && value != "assistant"
+            && !value.starts_with("agent:")
+    }) {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "assisted_by must be none, none_declared, assistant, or agent:<seat>",
+        );
+    }
+    if claim
+        .assisted_by
+        .as_deref()
+        .is_some_and(|value| value != "none")
+        && !matches!(
+            claim.claim_type,
+            ContributionClaimType::Affirmation | ContributionClaimType::Attestation
+        )
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "assistance attribution is defined only for affirmation and attestation",
+        );
+    }
+    Ok(())
+}
+
+fn validate_lifecycle_event(event: &ContributionLifecycleEvent) -> Result<(), ServiceError> {
+    for (field, value) in [
+        ("event_id", event.event_id.as_str()),
+        ("target_claim_id", event.target_claim_id.as_str()),
+        ("actor", event.actor.as_str()),
+        ("reason", event.reason.as_str()),
+    ] {
+        validate_text(field, value, 2048)?;
+    }
+    if (event.kind == ContributionLifecycleKind::Supersession)
+        != event.replacement_claim_id.is_some()
+    {
+        return consumer_refusal(
+            "lifecycle-transition-invalid",
+            "only Supersession requires replacement_claim_id",
+        );
+    }
+    Ok(())
+}
+
+fn lifecycle_next_state(
+    stored: &StoredContributionClaim,
+    event: &ContributionLifecycleEvent,
+    service: &RataHqService,
+    workload: &AuthorizedWorkload,
+) -> Result<ContributionClaimState, ServiceError> {
+    if stored.state == ContributionClaimState::Final {
+        return consumer_refusal(
+            "lifecycle-transition-invalid",
+            "Finality is terminal and cannot be reopened",
+        );
+    }
+    let next = match event.kind {
+        ContributionLifecycleKind::Withdrawal => ContributionClaimState::Withdrawn,
+        ContributionLifecycleKind::Correction => ContributionClaimState::Corrected,
+        ContributionLifecycleKind::Supersession => {
+            let replacement = event.replacement_claim_id.as_deref().unwrap_or_default();
+            if replacement == event.target_claim_id
+                || service
+                    .client_authority()
+                    .contribution_claim(&contribution_key(workload, replacement))
+                    .is_none()
+            {
+                return consumer_refusal(
+                    "lifecycle-transition-invalid",
+                    "Supersession requires a distinct admitted replacement claim",
+                );
+            }
+            ContributionClaimState::Superseded
+        }
+        ContributionLifecycleKind::Dispute => ContributionClaimState::Disputed,
+        ContributionLifecycleKind::Revocation => ContributionClaimState::Revoked,
+        ContributionLifecycleKind::Expiry => ContributionClaimState::Expired,
+        ContributionLifecycleKind::Finality => ContributionClaimState::Final,
+    };
+    Ok(next)
+}
+
+fn validate_projection_request(
+    request: &OwnerPresentedProjectionRequest,
+) -> Result<(), ServiceError> {
+    validate_text("subject", &request.subject, 512)?;
+    validate_text(
+        "owner_presentation_grant_id",
+        &request.owner_presentation_grant_id,
+        512,
+    )?;
+    validate_text("recipient", &request.recipient, 512)?;
+    if request.period.starts_at_unix_seconds > request.period.ends_at_unix_seconds {
+        return consumer_refusal(
+            "owner-presentation-refused",
+            "projection period is reversed",
+        );
+    }
+    Ok(())
 }
 
 fn check_submission(command: &ConsumerSubmissionCommand) -> Result<(), ServiceError> {
@@ -1083,6 +2085,10 @@ fn fingerprint<T: Serialize>(value: &T) -> Result<String, ServiceError> {
     Ok(format!("sha256:{:x}", Sha256::digest(encode(value)?)))
 }
 
+fn lifecycle_fingerprint(command: &SubmitLifecycleEventCommand) -> Result<String, ServiceError> {
+    fingerprint(&(command.expected_participation_epoch, &command.event))
+}
+
 fn digest(fields: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for field in fields {
@@ -1174,4 +2180,51 @@ fn consumer_refusal<T>(code: &'static str, detail: &'static str) -> Result<T, Se
         code,
         detail: detail.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod lifecycle_wire_tests {
+    use super::*;
+
+    fn command(created_at_unix_seconds: u64) -> SubmitLifecycleEventCommand {
+        SubmitLifecycleEventCommand {
+            idempotency_key: "abcdefghijklmnopqrstuvwxyz123456".to_owned(),
+            created_at_unix_seconds,
+            expected_participation_epoch: 1,
+            event: ContributionLifecycleEvent {
+                event_id: "event-static-fixture".to_owned(),
+                target_claim_id: "claim-static-fixture".to_owned(),
+                kind: ContributionLifecycleKind::Dispute,
+                actor: "raya://member/ayu".to_owned(),
+                reason: "subject filed case".to_owned(),
+                occurred_at_unix_seconds: 4,
+                replacement_claim_id: None,
+            },
+        }
+    }
+
+    #[test]
+    fn lifecycle_fingerprint_excludes_service_receipt_time() -> Result<(), ServiceError> {
+        let first = command(10);
+        let eight_days_later = command(10 + 8 * 24 * 60 * 60);
+        assert_eq!(
+            lifecycle_fingerprint(&first)?,
+            lifecycle_fingerprint(&eight_days_later)?,
+            "service receipt time must not age a byte-identical semantic event body"
+        );
+
+        let mut different_epoch = eight_days_later.clone();
+        different_epoch.expected_participation_epoch = 2;
+        assert_ne!(
+            lifecycle_fingerprint(&first)?,
+            lifecycle_fingerprint(&different_epoch)?
+        );
+        let mut different_event = eight_days_later;
+        different_event.event.reason = "different semantic event".to_owned();
+        assert_ne!(
+            lifecycle_fingerprint(&first)?,
+            lifecycle_fingerprint(&different_event)?
+        );
+        Ok(())
+    }
 }

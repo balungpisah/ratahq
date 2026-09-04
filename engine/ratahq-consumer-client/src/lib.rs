@@ -37,6 +37,12 @@ pub enum Error {
     InvalidCredential,
     #[error("invalid operation id: expected 64 lowercase hexadecimal characters")]
     InvalidOperationId,
+    #[error("invalid claim or subject identifier")]
+    InvalidContributionIdentifier,
+    #[error("invalid expected participation epoch")]
+    InvalidExpectedParticipationEpoch,
+    #[error("invalid passport projection binding")]
+    InvalidProjectionBinding,
     #[error("invalid application id")]
     InvalidApplicationId,
     #[error("invalid idempotency key")]
@@ -302,19 +308,99 @@ impl ConsumerClient {
             idempotency,
         )
     }
-    pub fn submit(&self, body: &Value, idempotency: Option<&str>) -> Result<Value, Error> {
-        self.post("api/v1/trust/operations", body, idempotency)
+    pub fn submit_typed_claim(
+        &self,
+        body: &Value,
+        expected_participation_epoch: u64,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        if expected_participation_epoch == 0 {
+            return Err(Error::InvalidExpectedParticipationEpoch);
+        }
+        validate_idempotency_key(owner_presentation_grant_id)
+            .map_err(|_| Error::InvalidProjectionBinding)?;
+        self.post_with_expected_epoch(
+            "api/v1/contribution/typed-claims",
+            body,
+            idempotency,
+            Some(expected_participation_epoch),
+            Some(owner_presentation_grant_id),
+        )
     }
-    pub fn get(&self, operation_id: &str) -> Result<Value, Error> {
-        validate_operation_id(operation_id)?;
-        let url = self
+    pub fn submit_lifecycle_event(
+        &self,
+        body: &Value,
+        expected_participation_epoch: u64,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        if expected_participation_epoch == 0 {
+            return Err(Error::InvalidExpectedParticipationEpoch);
+        }
+        self.post_with_expected_epoch(
+            "api/v1/contribution/lifecycle-events",
+            body,
+            idempotency,
+            Some(expected_participation_epoch),
+            None,
+        )
+    }
+    pub fn get_dispute_state(&self, claim_id: &str) -> Result<Value, Error> {
+        validate_contribution_identifier(claim_id)?;
+        let mut url = self
             .origin
-            .join(&format!("api/v1/trust/operations/{operation_id}"))
+            .join("api/v1/contribution/claims/")
             .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(claim_id)
+            .push("dispute-state");
+        self.get_with_retry(&url)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_passport_projection(
+        &self,
+        subject: &str,
+        owner_presentation_grant_id: &str,
+        purpose: &str,
+        recipient: &str,
+        period_starts_at_unix_seconds: u64,
+        period_ends_at_unix_seconds: u64,
+    ) -> Result<Value, Error> {
+        validate_contribution_identifier(subject)?;
+        if owner_presentation_grant_id.is_empty()
+            || purpose.is_empty()
+            || recipient.is_empty()
+            || period_starts_at_unix_seconds > period_ends_at_unix_seconds
+        {
+            return Err(Error::InvalidProjectionBinding);
+        }
+        let mut url = self
+            .origin
+            .join("api/v1/passport/subjects/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(subject)
+            .push("projection");
+        url.query_pairs_mut()
+            .append_pair("owner_presentation_grant_id", owner_presentation_grant_id)
+            .append_pair("purpose", purpose)
+            .append_pair("recipient", recipient)
+            .append_pair(
+                "period_starts_at_unix_seconds",
+                &period_starts_at_unix_seconds.to_string(),
+            )
+            .append_pair(
+                "period_ends_at_unix_seconds",
+                &period_ends_at_unix_seconds.to_string(),
+            );
         self.get_with_retry(&url)
     }
     /// Read one management operation through the management origin. Same
-    /// validation, bearer flow, cache, and single-401-retry as [`Self::get`].
+    /// validation, bearer flow, cache, and single-401-retry as contribution reads.
     pub fn get_management_operation(&self, operation_id: &str) -> Result<Value, Error> {
         validate_operation_id(operation_id)?;
         let url = self
@@ -404,6 +490,16 @@ impl ConsumerClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
     fn post(&self, path: &str, body: &Value, supplied: Option<&str>) -> Result<Value, Error> {
+        self.post_with_expected_epoch(path, body, supplied, None, None)
+    }
+    fn post_with_expected_epoch(
+        &self,
+        path: &str,
+        body: &Value,
+        supplied: Option<&str>,
+        expected_epoch: Option<u64>,
+        owner_presentation_grant_id: Option<&str>,
+    ) -> Result<Value, Error> {
         let key = match supplied {
             Some(v) => {
                 validate_idempotency_key(v).map_err(|_| Error::InvalidIdempotencyKey)?;
@@ -413,26 +509,55 @@ impl ConsumerClient {
         };
         let url = self.origin.join(path).map_err(|_| Error::InvalidOrigin)?;
         let token = self.token()?;
-        match self.send_post(&url, body, &key, &token) {
+        match self.send_post(
+            &url,
+            body,
+            &key,
+            expected_epoch,
+            owner_presentation_grant_id,
+            &token,
+        ) {
             Err(error) if is_unauthorized(&error) => {
                 self.clear_token_cache();
                 let token = self.token()?;
-                self.send_post(&url, body, &key, &token)
+                self.send_post(
+                    &url,
+                    body,
+                    &key,
+                    expected_epoch,
+                    owner_presentation_grant_id,
+                    &token,
+                )
             }
             outcome => outcome,
         }
     }
-    fn send_post(&self, url: &Url, body: &Value, key: &str, token: &str) -> Result<Value, Error> {
-        parse(
-            self.http
-                .post(url.clone())
-                .bearer_auth(token)
-                .header("Idempotency-Key", key)
-                .json(body)
-                .send()
-                .map_err(|_| Error::Transport)?,
-        )
+    fn send_post(
+        &self,
+        url: &Url,
+        body: &Value,
+        key: &str,
+        expected_epoch: Option<u64>,
+        owner_presentation_grant_id: Option<&str>,
+        token: &str,
+    ) -> Result<Value, Error> {
+        let mut request = self
+            .http
+            .post(url.clone())
+            .bearer_auth(token)
+            .header("Idempotency-Key", key);
+        if let Some(epoch) = expected_epoch {
+            request = request.header("Expected-Participation-Epoch", epoch);
+        }
+        if let Some(grant_id) = owner_presentation_grant_id {
+            request = request.header("Owner-Presentation-Grant-Id", grant_id);
+        }
+        parse(request.json(body).send().map_err(|_| Error::Transport)?)
     }
+}
+
+fn validate_contribution_identifier(value: &str) -> Result<(), Error> {
+    validate_consumer_identifier(value).map_err(|_| Error::InvalidContributionIdentifier)
 }
 
 fn validate_operation_id(operation_id: &str) -> Result<(), Error> {
@@ -596,7 +721,7 @@ mod tests {
         for bad in [
             "http://example.test/api/v1/token",
             "https://example.test/api/v1/token/",
-            "https://example.test/api/v1/trust/operations",
+            "https://example.test/api/v1/contribution/typed-claims",
         ] {
             assert!(validate_token_audience(bad).is_err(), "{bad}");
         }
@@ -621,11 +746,11 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            client.get("not-an-operation"),
+            client.get_management_operation("not-an-operation"),
             Err(Error::InvalidOperationId)
         ));
         assert!(matches!(
-            client.get(&"A".repeat(64)),
+            client.get_management_operation(&"A".repeat(64)),
             Err(Error::InvalidOperationId)
         ));
         assert!(matches!(
@@ -633,8 +758,21 @@ mod tests {
             Err(Error::InvalidApplicationId)
         ));
         assert!(matches!(
-            client.submit(&json!({}), Some("has whitespace")),
+            client.submit_typed_claim(
+                &json!({}),
+                1,
+                "owner-grant-client-001",
+                Some("has whitespace"),
+            ),
             Err(Error::InvalidIdempotencyKey)
+        ));
+        assert!(matches!(
+            client.submit_typed_claim(&json!({}), 0, "owner-grant-client-001", None),
+            Err(Error::InvalidExpectedParticipationEpoch)
+        ));
+        assert!(matches!(
+            client.get_dispute_state("NOT VALID"),
+            Err(Error::InvalidContributionIdentifier)
         ));
     }
 
@@ -745,11 +883,13 @@ mod tests {
 
             let (submit_stream, _) = listener.accept().unwrap();
             let (submit_headers, submit_body) = read_request(&submit_stream);
-            assert!(submit_headers.starts_with("POST /api/v1/trust/operations HTTP/1.1"));
+            assert!(submit_headers.starts_with("POST /api/v1/contribution/typed-claims HTTP/1.1"));
             let normalized = submit_headers.to_ascii_lowercase();
             assert!(normalized.contains("authorization: bearer rt1_test_token\r\n"));
             assert!(normalized.contains("idempotency-key: abcdefghijklmnopqrstuvwxyz123456\r\n"));
-            assert_eq!(submit_body, json!({"snapshot":"real-body"}));
+            assert!(normalized.contains("expected-participation-epoch: 7\r\n"));
+            assert!(normalized.contains("owner-presentation-grant-id: owner-grant-client-001\r\n"));
+            assert_eq!(submit_body, json!({"raya_act":"mandate_accounted"}));
             respond(
                 submit_stream,
                 "200 OK",
@@ -765,8 +905,10 @@ mod tests {
         )
         .unwrap();
         let result = client
-            .submit(
-                &json!({"snapshot":"real-body"}),
+            .submit_typed_claim(
+                &json!({"raya_act":"mandate_accounted"}),
+                7,
+                "owner-grant-client-001",
                 Some("abcdefghijklmnopqrstuvwxyz123456"),
             )
             .unwrap();
@@ -826,7 +968,7 @@ mod tests {
                     server_hits.fetch_add(1, Ordering::SeqCst);
                     respond(stream, "200 OK", token_body("rt1_cached_token", 600));
                 } else {
-                    assert!(headers.starts_with("POST /api/v1/trust/operations HTTP/1.1"));
+                    assert!(headers.starts_with("POST /api/v1/contribution/typed-claims HTTP/1.1"));
                     assert!(
                         headers
                             .to_ascii_lowercase()
@@ -843,7 +985,12 @@ mod tests {
             "bcdefghijklmnopqrstuvwxyz1234567",
         ] {
             client
-                .submit(&json!({"snapshot": "cached"}), Some(key))
+                .submit_typed_claim(
+                    &json!({"raya_act": "cached"}),
+                    1,
+                    "owner-grant-client-001",
+                    Some(key),
+                )
                 .unwrap();
         }
         assert_eq!(token_hits.load(Ordering::SeqCst), 1);
@@ -880,7 +1027,12 @@ mod tests {
             "bcdefghijklmnopqrstuvwxyz1234567",
         ] {
             client
-                .submit(&json!({"snapshot": "skew"}), Some(key))
+                .submit_typed_claim(
+                    &json!({"raya_act": "skew"}),
+                    1,
+                    "owner-grant-client-001",
+                    Some(key),
+                )
                 .unwrap();
         }
         assert_eq!(token_hits.load(Ordering::SeqCst), 2);
@@ -931,8 +1083,10 @@ mod tests {
 
         let client = cached_test_client(&address);
         let result = client
-            .submit(
-                &json!({"snapshot": "retry"}),
+            .submit_typed_claim(
+                &json!({"raya_act": "retry"}),
+                1,
+                "owner-grant-client-001",
                 Some("abcdefghijklmnopqrstuvwxyz123456"),
             )
             .unwrap();
@@ -964,8 +1118,10 @@ mod tests {
         });
 
         let client = cached_test_client(&address);
-        match client.submit(
-            &json!({"snapshot": "denied"}),
+        match client.submit_typed_claim(
+            &json!({"raya_act": "denied"}),
+            1,
+            "owner-grant-client-001",
             Some("abcdefghijklmnopqrstuvwxyz123456"),
         ) {
             Err(Error::Http { status, code, .. }) => {
@@ -975,6 +1131,74 @@ mod tests {
             other => panic!("expected a 403 problem, got {other:?}"),
         }
         assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn lifecycle_and_scoped_reads_use_the_contribution_surface() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server =
+            std::thread::spawn(move || {
+                let (token_stream, _) = listener.accept().unwrap();
+                let (headers, _) = read_request(&token_stream);
+                assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+                respond(token_stream, "200 OK", token_body("rt1_contribution", 600));
+
+                let (event_stream, _) = listener.accept().unwrap();
+                let (headers, body) = read_request(&event_stream);
+                assert!(headers.starts_with("POST /api/v1/contribution/lifecycle-events HTTP/1.1"));
+                assert!(headers.contains("expected-participation-epoch: 1\r\n"));
+                assert_eq!(body["event"]["event_id"], "event-one");
+                respond(
+                    event_stream,
+                    "200 OK",
+                    json!({"result":{"state":"disputed"}}),
+                );
+
+                let (dispute_stream, _) = listener.accept().unwrap();
+                let headers = read_head(&dispute_stream);
+                assert!(headers.starts_with(
+                    "GET /api/v1/contribution/claims/receipt-one/dispute-state HTTP/1.1"
+                ));
+                respond(dispute_stream, "200 OK", json!({"claim_id":"receipt-one"}));
+
+                let (projection_stream, _) = listener.accept().unwrap();
+                let headers = read_head(&projection_stream);
+                assert!(headers.starts_with("GET /api/v1/passport/subjects/alice/projection?"));
+                assert!(headers.contains("owner_presentation_grant_id=memegang+amanah+bendahara"));
+                assert!(headers.contains("purpose=living_record"));
+                assert!(headers.contains("recipient=kegiatan-process"));
+                assert!(headers.contains("period_starts_at_unix_seconds=1"));
+                assert!(headers.contains("period_ends_at_unix_seconds=2"));
+                respond(projection_stream, "200 OK", json!({"subject":"alice"}));
+            });
+
+        let client = cached_test_client(&address);
+        let event = json!({"event":{"event_id":"event-one"}});
+        assert_eq!(
+            client
+                .submit_lifecycle_event(&event, 1, Some("abcdefghijklmnopqrstuvwxyz123456"))
+                .unwrap()["result"]["state"],
+            "disputed"
+        );
+        assert_eq!(
+            client.get_dispute_state("receipt-one").unwrap()["claim_id"],
+            "receipt-one"
+        );
+        assert_eq!(
+            client
+                .get_passport_projection(
+                    "alice",
+                    "memegang amanah bendahara",
+                    "living_record",
+                    "kegiatan-process",
+                    1,
+                    2,
+                )
+                .unwrap()["subject"],
+            "alice"
+        );
         server.join().unwrap();
     }
 

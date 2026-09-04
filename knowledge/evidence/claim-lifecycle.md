@@ -30,6 +30,22 @@ Claims change without silently rewriting prior meaning. Every claim facet must d
 
 Lifecycle events are themselves claims with an actor, authority, evidence, time, and contest path. They append state and relationships rather than silently editing meaning, except that legitimate erasure can remove content and retain a minimal tombstone. A current trust projection emphasizes the effective claim and discloses lifecycle state material to the authorized interpretation without revealing undisclosed ledger or passport content.
 
+## raya contribution lifecycle mapping
+
+For claims admitted through the [raya contribution seam](../applications/raya-contribution-seam.md), the following mapping is exhaustive. A missing raya-side word does not make the corresponding RataHQ lifecycle semantic optional.
+
+| raya event | RataHQ lifecycle semantic | Required treatment |
+| --- | --- | --- |
+| `withdraw_vouch` (reason required) | Withdrawal | The voucher stops standing behind the vouch. The reason and effective time append to its history; Withdrawal does not assert that the vouch was false. |
+| `file_case` | Dispute, filed by the subject | The case is append-only. Filing triggers the declared interim and resolution process but does not itself prove error. |
+| `rule: voided` | Revocation, reason `proven-false-stake-returned` | The ruling authority revokes the vouch under its mandate. Stake return is raya-side effect evidence, not a RataHQ score or reversal of history. |
+| `rule: upheld` or `rule_appeal` | Finality | The declared raya ruling or appeal process is terminal. RataHQ must not reopen that process; finality still does not mean infallibility or universal applicability. |
+| `verify` | Finality on the vouch | Verification makes the vouch terminal under raya law. RataHQ must not reopen it or reinterpret verification as a new testimony claim. |
+| *(none)* | Correction | raya never sends Correction: speech is withdrawn rather than edited. RataHQ must not synthesize a correction from a later raya speech act; a new speech act is a new claim with its own provenance. Witnessed facts, including corrected `co_work` fold references, can instead be superseded. |
+| *(none)* | Supersession | When fold inputs for a witnessed fact are corrected, raya re-emits the witnessed claim with `supersedes: <claim id>`. RataHQ must preserve explicit predecessor-to-successor replacement lineage, scope, and effective time; make the predecessor ineligible for current derivation within the replaced scope while retaining its permitted history; evaluate the successor independently under current authority and consent; and mark dependent projections and derivations stale for reconsideration. Outside the stated replacement scope, the predecessor's eligibility is unchanged. |
+| *(none)* | Expiry | raya's rule is “the mirror expires, the word does not.” For raya-origin vouches, RataHQ must add a review-need date as Expiry metadata. Reaching it marks present reliance as needing review or stale for the stated purpose; it does not decay the claim, invent a numerical decay, assert falsity, or erase historical speech. |
+| `withdraw_consent` | Withdrawal of consent to disclose, not claim Withdrawal | raya cancels every queued item, so an undispatched item never reaches RataHQ. For an already delivered claim, the fact and lifecycle history stand while further disclosure stops under the consent event and retention rules; RataHQ must not mark the claim itself Withdrawn unless it receives a distinct authorized claim-Withdrawal event. |
+
 ## Required semantics by claim kind
 
 The following matrix is normative. A concrete claim may refine these rules, but may not omit or weaken any lifecycle category.

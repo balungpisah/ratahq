@@ -1,1 +1,0 @@
-{"created_at_unix_seconds":1,"expected_grant_epoch":1,"snapshot":{"snapshot_epoch":"snapshot-one","subjects":["alice"],"anchors":[{"subject":"alice","raw_weight":"1/1"}],"observations":[{"source":"alice","target":"bob","dependency":"dep","affirmative":1,"adverse":0,"forged":true}]},"evidence":[]}

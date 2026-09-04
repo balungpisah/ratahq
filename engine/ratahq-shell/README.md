@@ -2,7 +2,7 @@
 
 Browser-facing backend-for-frontend for RataHQ. One binary, two roles:
 
-- **demo** (no auth, rate-limited): submit and poll trust operations.
+- **demo** (no auth, rate-limited): submit typed claims and read their dispute state.
 - **operator** (bearer secret, only with the SSH tunnel): config status and
   application onboarding.
 
@@ -10,7 +10,7 @@ Browser → ratahq-shell → ratahq-api. The browser never talks to ratahq-api.
 
 ## What the browser may and may not see
 
-May see: the demo page, submitted operation JSON, operation results,
+May see: the demo page, submitted claim JSON, contribution results,
 problem+json errors, the shell-generated idempotency key (response header).
 
 Never sees: workload private keys, client assertions, RataHQ bearer tokens.
@@ -56,10 +56,11 @@ only friction. Never expose the shell publicly.
 ## Routes
 
 - `GET /`, `/static/*` — demo page (plain HTML+JS, no CDN).
-- `POST /demo/trust/operations` `{ "operation": <json>, "idempotency_key"? }` —
+- `POST /demo/contribution/typed-claims` `{ "claim": <Raya-native json>, "expected_participation_epoch": <uint64>, "owner_presentation_grant_id": <opaque-id>, "idempotency_key"? }` —
   generates a UUID-v4 hex key when absent, returns it in the `Idempotency-Key`
-  response header; body is the RataHQ JSON unchanged.
-- `GET /demo/trust/operations/{id}` — 64 lowercase hex, RataHQ JSON unchanged.
+  response header; the distinct owner grant becomes upstream transport metadata and the response
+  body is the RataHQ JSON unchanged.
+- `GET /demo/contribution/claims/{claim_id}/dispute-state` — RataHQ JSON unchanged.
 - `GET /operator/status`, `POST /operator/applications` — bearer secret;
   404 unless the management URL is set.
 - `GET /operator/operations/{operation_id}` — bearer secret; reads one

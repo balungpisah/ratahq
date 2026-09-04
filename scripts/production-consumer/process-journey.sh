@@ -169,6 +169,45 @@ run_bounded 30 docker exec "$CONTAINER_NAME" psql \
     --command "GRANT CONNECT ON DATABASE ${DATABASE_NAME} TO ${RUNTIME_DATABASE_USER}; GRANT USAGE ON SCHEMA public TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.journal, public.snapshots, public.manifests, public.artifacts TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, DELETE ON TABLE public.rosters TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.registry_snapshots, public.service_snapshots, public.operations TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE ON TABLE public.evidence_records TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.evidence_transitions, public.evidence_deliveries TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.continuity_rosters TO ${RUNTIME_DATABASE_USER}; GRANT SELECT ON TABLE public._sqlx_migrations TO ${RUNTIME_DATABASE_USER}; REVOKE INSERT, UPDATE, DELETE ON TABLE public._sqlx_migrations FROM ${RUNTIME_DATABASE_USER};" \
     >/dev/null || refuse 'least-privilege runtime grants could not be installed'
 
+if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = contribution ]; then
+    contribution_output="$WORK_DIR/contribution-process-tests.out"
+    set +e
+    (
+        cd "$ENGINE_ROOT"
+        export RATAHQ_PROCESS_DATABASE_URL="$runtime_database_url"
+        export RATAHQ_PROCESS_MIGRATION_DATABASE_URL="$migration_database_url"
+        export RATAHQ_PROCESS_POSTGRES_CONTAINER="$CONTAINER_NAME"
+        export RATAHQ_PROCESS_POSTGRES_ENDPOINT="$expected_endpoint"
+        export RATAHQ_PROCESS_POSTGRES_VOLUME="$VOLUME_NAME"
+        run_bounded 2400 cargo test --locked -p ratahq-api \
+            --test production_consumer_process --test consumer_boundary_process \
+            -- --nocapture --test-threads=1
+    ) 2>&1 | tee "$contribution_output"
+    contribution_status=${PIPESTATUS[0]}
+    set -e
+    [ "$contribution_status" -eq 0 ] || \
+        refuse "contribution process tests failed with status $contribution_status"
+    for required_test in \
+        process_proves_genesis_onboarding_auth_and_bounded_isolation \
+        process_proves_result_retry_conflict_restart_and_recovery \
+        process_refuses_all_negative_cases_without_bypass \
+        process_proves_backup_restore_into_isolated_database \
+        boundary_routes_fixtures_shapes_headers \
+        boundary_idempotency_and_parallel_replay \
+        boundary_auth_tenants_and_gets \
+        boundary_parser_size_and_redaction \
+        boundary_valid_json_media_type_parameters_are_accepted; do
+        grep -Eq "^test ${required_test}( |\.\.\.)" "$contribution_output" || \
+            refuse "required contribution process test did not execute: $required_test"
+    done
+    if grep -Eiq 'skipp(ed|ing)|database.*unavailable|0 passed;|[1-9][0-9]* ignored;' \
+        "$contribution_output"; then
+        refuse 'contribution process tests reported a skip or unavailable database'
+    fi
+    printf 'PRODUCTION_CONSUMER_CONTRIBUTION_PROCESS_OK\n'
+    exit 0
+fi
+
 if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
     workspace_output="$WORK_DIR/workspace-tests.out"
     set +e
@@ -181,7 +220,7 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         export RATAHQ_PROCESS_POSTGRES_VOLUME="$VOLUME_NAME"
         export RATAHQ_TEST_DATABASE_URL="$migration_database_url"
         export RATAHQ_REQUIRE_POSTGRES=1
-        run_bounded 2400 cargo test --locked --workspace -- --nocapture --test-threads=1
+        run_bounded 2400 cargo test --locked --workspace --all-targets --all-features -- --nocapture --test-threads=1
     ) 2>&1 | tee "$workspace_output"
     workspace_status=${PIPESTATUS[0]}
     set -e

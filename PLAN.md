@@ -1440,3 +1440,43 @@ Depth: tree 4   Mode: orchestrated
 
 - 2026-09-02: Opened production-admission preparation after the local consumer candidate closed observability, clock, restore-rehearsal, image-workflow, and client-error mechanisms but still lacked real-host evidence, assigned operations, independent review, governed custody, and signed admission.
 - 2026-09-02: Repository preparation closed at G126–G129. Prometheus and Alertmanager configuration passed pinned-tool checks and a live private-container startup loaded 5 rule groups/16 rules with one active Alertmanager. Complete operations and governance templates, a 19-control status ledger, and fail-closed mutation checks now pass. Actual status remains `NOT_ADMITTED`: 13 external controls still require a signed image, real host/TLS/clock/alert/backup evidence, accepted operators and channels, drills and governed key custody, independent security/privacy reviews, a custody ceremony, and accountable admission signatures.
+
+## Raya contribution seam closure
+
+Depth: tree 4   Mode: orchestrated
+
+### Contract
+
+- Normative meeting point: `knowledge/applications/raya-contribution-seam.md`; its response vocabulary is closed unless its body and dated §10 status log are changed together. The raya-side copy is never edited in this task.
+- Public commands: typed-claim submit and lifecycle-event submit require `Idempotency-Key` and expected participation epoch, preserve byte-identical retry, and use only the closed production-consumer problem registry.
+- Public queries: the owner-presented passport projection is bound to purpose, recipient, and period; dispute read returns only contract-named state. No response body contains a whole-person number.
+- Evidence input: §2 typed claims are authoritative submitted input. Existing affirmative/adverse `uint32` pair counts survive only as derived compatibility views, never as the submission vocabulary.
+- Lifecycle vocabulary: Withdrawal, Correction, Supersession, Dispute, Revocation, Expiry, and Finality use the §5 raya mapping. RataHQ implements review-need Expiry and explicit claim replacement through Supersession; raya emits no Correction.
+- Rating decision: evaluate every criterion in `knowledge/rating/rating-form-open-question.md`, including gaming pressure, and either adopt §8 as the candidate or refute it with reasons.
+- Fixture boundary: F1–F6 and F8 execute through RataHQ request/response tests. F7 is a documented upstream refusal and must prove no RataHQ request exists.
+- Raya-native wire input: claim admission accepts the flattened echo keys recorded in seam §10 (`raya_act`, `rung`, `intended_use`, `authority`, `subject`, `actor`, `recorded_at`, `receipt`, `context_ref`, plus rung-specific and envelope-half fields) and maps them to RataHQ's canonical fifteen-field envelope internally. `affected_parties` may arrive absent only with the explicit unavailable reason “not derived at echo time.” ISO-8601 role periods remain accepted at the edge. Any unavoidable wire rename requires a seam-body change and dated §10 line.
+- File ownership: wire/counts owns existing Rust production-consumer implementation, OpenAPI/schema files, `knowledge/trust/trust-ledger.md`, and migrations. Lifecycle owns only `knowledge/evidence/claim-lifecycle.md`. Rating owns one new card below `knowledge/rating/` and the minimal index entry. Fixtures owns only `api/production-consumer-v1/fixtures/raya/` plus new raya-specific test/check files. Integration repairs are returned to the owning leaf.
+- Existing dirty files outside these owned surfaces are user work and remain untouched. The pre-existing raya seam and its index entry are preserved unless the response vocabulary truly requires a contract amendment.
+
+### Tree
+
+- 16 Close RataHQ-owned raya contribution gaps .......................... G130
+  - 16.1 Build the consumer wire and typed-claim authority .............. `gates/raya-contribution/node-wire.md`
+    - 16.1.1 Implement Gap 1 endpoints and ceremony ..................... `gates/raya-contribution/leaf-wire-counts.md`
+    - 16.1.2 Demote pair counts and document the reason ................. `gates/raya-contribution/leaf-wire-counts.md`
+  - 16.2 Align knowledge semantics ...................................... `gates/raya-contribution/node-knowledge.md`
+    - 16.2.1 Record Gap 7 lifecycle words ............................... `gates/raya-contribution/leaf-lifecycle.md`
+    - 16.2.2 Decide Gap 11 rating form .................................. `gates/raya-contribution/leaf-rating.md`
+  - 16.3 Prove the handshake ............................................ `gates/raya-contribution/root.md`
+    - 16.3.1 Add F1–F8 request/response fixtures and end-to-end tests ... `gates/raya-contribution/leaf-fixtures.md`
+    - 16.3.2 Re-run integration, knowledge, and full engine gates ........ `gates/raya-contribution/root.md`
+
+### Status log
+
+- 2026-09-04: plan written, seam contract fixed, existing user changes inventoried, and ordered leaf gates opened.
+- 2026-09-04: wire/counts leaf verified 5/5 by the parent; exact API and service tests each passed 1/1 and production documentation gates passed. Lifecycle leaf started.
+- 2026-09-04: lifecycle leaf parent-verified 3/3 with all nine seam mappings and OKF index coverage. Rating-form leaf started.
+- 2026-09-04: operator supplied raya branch completion update and native echo shapes; rating leaf paused, wire/counts leaf reopened for the public-count-input retirement and native-record admission contract.
+- 2026-09-04: wire/counts leaf parent-verified 6/6 after retiring public count input, accepting native raya role/human-review/Flow records, separating owner grant from entitlement, and passing disposable-PostgreSQL boundary 5/5 plus production 4/4. Rating leaf resumed.
+- 2026-09-04: rating leaf parent-verified 3/3; §8 adopted only as a constrained preregistered-evaluation candidate with all 13 criteria and both simpler baselines. Fixture leaf started; the completed wire leaf handed off `raya_contribution_seam.rs` for fixture integration.
+- 2026-09-04: fixture leaf parent-verified 4/4; root integration passed 6/6 including the disposable-PostgreSQL full workspace suite with all targets/features. Seam §4.1 and its dated §10 line now name every successful response field; the RataHQ copy must be synchronized to raya.

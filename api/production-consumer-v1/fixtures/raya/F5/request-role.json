@@ -1,0 +1,23 @@
+{
+  "raya_act": "mandate_accounted",
+  "rung": "role",
+  "intended_use": "living_record",
+  "authority": "app",
+  "subject": "raya://orang/ayu",
+  "actor": "raya://orang/ayu",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-f5-role",
+  "context_ref": "raya://ruang/kapur-baru",
+  "role": "bendahara",
+  "period": {"from": "2026-01-01T00:00:00Z", "to": "2026-12-31T23:59:59Z"},
+  "evidence": [
+    "raya://mandate/kapur-baru/bendahara",
+    "raya://laporan/kapur-baru/lpj"
+  ],
+  "entitlement": "raya witnessed the accepted mandate through accounted",
+  "vantage": "witnessed",
+  "known_gaps": "off-app work not observed",
+  "contest_path": "raya://orang/ayu/amanah/case/5",
+  "sensitivity": "member-visible",
+  "observed_at": "2026-09-04T12:00:00Z"
+}

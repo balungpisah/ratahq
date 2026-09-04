@@ -19,12 +19,27 @@ durable command at `/api/v1/management/clients/{client_id}/lifecycle`; the clien
 only in the path. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
+Contribution claims enter through `/contribution/typed-claims` as the closed §2 claim vocabulary
+and complete fifteen-field envelope. Lifecycle changes enter separately through
+`/contribution/lifecycle-events`; both commands require the current participation epoch in the
+`Expected-Participation-Epoch` header and the same idempotency ceremony as every consequential
+v1 command. Lifecycle bodies contain only the stable semantic event; receipt time is assigned by
+the service and does not participate in the semantic fingerprint. The former public trust-snapshot
+routes were retired: no supported request accepts `affirmative`/`adverse` pair integers. Passport
+reads are authenticated owner-presented projections bound to one consent grant, purpose,
+recipient, and period. Their four per-domain counts are output-only derived views over admitted
+typed claims, never evidence inputs or a whole-person number.
+
+Typed-claim submission additionally requires `Owner-Presentation-Grant-Id`. This URL-safe opaque
+header identifies the owner's consent grant without changing Raya's native record body. It is
+deliberately distinct from `entitlement`, which says why the speaker may make that claim and never
+authorizes disclosure.
+
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and
 boundary fixtures, proves negative fixtures fail, compares the runtime problem allowlist exactly
-to `problem-types.json`, and verifies `SHA256SUMS`. Fixtures constrain the complete trust result,
-including admission provenance, manifest content, execution abstention, and the documented hidden
-control/collusion limitation.
+to `problem-types.json`, verifies that pair counts cannot reappear on a request boundary, and
+verifies `SHA256SUMS`.
 
 Run `scripts/production-consumer/check-public-contract.sh` and the `consumer_api` conformance
 tests after any public transport change.

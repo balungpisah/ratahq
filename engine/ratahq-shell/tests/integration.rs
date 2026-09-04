@@ -1,6 +1,6 @@
 //! End-to-end shell behavior against a mock upstream.
 //!
-//! The mock answers `/api/v1/token`, `/api/v1/trust/operations[_/{id}]`
+//! The mock answers the token, typed-claim, and dispute-state contribution routes
 //! and counts (then refuses) any `/api/v1/management/*` hit so the demo
 //! role's isolation is observable.
 
@@ -61,14 +61,14 @@ async fn submit(
         // table's canonical 404, not the upstream 400.
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"code": "operation-not-found", "detail": "gone"})),
+            Json(serde_json::json!({"code": "claim-not-found", "detail": "gone"})),
         )
             .into_response();
     }
     let _: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     (
         StatusCode::OK,
-        Json(serde_json::json!({"result": {"operation_id": OP_ID}})),
+        Json(serde_json::json!({"result": {"operation_id": OP_ID, "claim_id": OP_ID}})),
     )
         .into_response()
 }
@@ -76,7 +76,7 @@ async fn submit(
 async fn poll(axum::extract::Path(id): axum::extract::Path<String>) -> axum::response::Response {
     (
         StatusCode::OK,
-        Json(serde_json::json!({"result": {"operation_id": id, "status": "done"}})),
+        Json(serde_json::json!({"claim_id": id, "state": "active"})),
     )
         .into_response()
 }
@@ -111,8 +111,8 @@ fn mock_router(state: MockState) -> Router {
                 }
             }),
         )
-        .route("/api/v1/trust/operations", post(submit))
-        .route("/api/v1/trust/operations/{id}", get(poll))
+        .route("/api/v1/contribution/typed-claims", post(submit))
+        .route("/api/v1/contribution/claims/{id}/dispute-state", get(poll))
         .route("/api/v1/management/applications", post(onboard))
         .fallback({
             let state = state.clone();
@@ -303,12 +303,16 @@ fn client() -> reqwest::Client {
 }
 
 #[tokio::test]
-async fn demo_submit_and_poll_round_trip() {
+async fn demo_submit_and_dispute_read_round_trip() {
     let fx = fixture(false, true).await;
     let http = client();
     let response = http
-        .post(format!("{}/demo/trust/operations", fx.shell_base))
-        .json(&serde_json::json!({"operation": {"snapshot": "x"}}))
+        .post(format!("{}/demo/contribution/typed-claims", fx.shell_base))
+        .json(&serde_json::json!({
+            "claim": {"raya_act": "mandate_accounted"},
+            "expected_participation_epoch": 1,
+            "owner_presentation_grant_id": "owner-grant-shell-00001"
+        }))
         .send()
         .await
         .unwrap();
@@ -325,13 +329,16 @@ async fn demo_submit_and_poll_round_trip() {
     assert_eq!(body["result"]["operation_id"], OP_ID);
 
     let response = http
-        .get(format!("{}/demo/trust/operations/{OP_ID}", fx.shell_base))
+        .get(format!(
+            "{}/demo/contribution/claims/{OP_ID}/dispute-state",
+            fx.shell_base
+        ))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
     let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["result"]["operation_id"], OP_ID);
+    assert_eq!(body["claim_id"], OP_ID);
     assert_eq!(
         fx.mgmt_hits.load(Ordering::SeqCst),
         0,
@@ -344,19 +351,23 @@ async fn upstream_problem_passes_through_with_canonical_status_and_code() {
     let fx = fixture(true, false).await;
     let http = client();
     let response = http
-        .post(format!("{}/demo/trust/operations", fx.shell_base))
-        .json(&serde_json::json!({"operation": {"snapshot": "x"}}))
+        .post(format!("{}/demo/contribution/typed-claims", fx.shell_base))
+        .json(&serde_json::json!({
+            "claim": {"raya_act": "mandate_accounted"},
+            "expected_participation_epoch": 1,
+            "owner_presentation_grant_id": "owner-grant-shell-00001"
+        }))
         .send()
         .await
         .unwrap();
-    // Upstream said 400; the table says operation-not-found is 404.
+    // Upstream said 400; the table says claim-not-found is 404.
     assert_eq!(response.status(), 404);
     assert_eq!(
         response.headers()["content-type"],
         "application/problem+json"
     );
     let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["code"], "operation-not-found");
+    assert_eq!(body["code"], "claim-not-found");
 }
 
 #[tokio::test]
@@ -440,11 +451,14 @@ async fn operator_routes_are_404_when_management_unset() {
 }
 
 #[tokio::test]
-async fn demo_rejects_bad_operation_id_locally() {
+async fn demo_rejects_bad_claim_id_locally() {
     let fx = fixture(false, false).await;
     let http = client();
     let response = http
-        .get(format!("{}/demo/trust/operations/NOT-HEX", fx.shell_base))
+        .get(format!(
+            "{}/demo/contribution/claims/NOT%20VALID/dispute-state",
+            fx.shell_base
+        ))
         .send()
         .await
         .unwrap();
@@ -502,8 +516,12 @@ async fn two_demo_submits_exchange_one_token() {
     let http = client();
     for _ in 0..2 {
         let response = http
-            .post(format!("{}/demo/trust/operations", fx.shell_base))
-            .json(&serde_json::json!({"operation": {"snapshot": "cached"}}))
+            .post(format!("{}/demo/contribution/typed-claims", fx.shell_base))
+            .json(&serde_json::json!({
+                "claim": {"raya_act": "cached"},
+                "expected_participation_epoch": 1,
+                "owner_presentation_grant_id": "owner-grant-shell-00001"
+            }))
             .send()
             .await
             .unwrap();

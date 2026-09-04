@@ -1,0 +1,11 @@
+{
+  "event": {
+    "event_id": "event-f6-rule-voided",
+    "target_claim_id": "receipt-f4-vouch",
+    "kind": "Revocation",
+    "actor": "raya://operator/kapur-baru",
+    "reason": "proven-false-stake-returned",
+    "occurred_at_unix_seconds": 1788523200,
+    "replacement_claim_id": null
+  }
+}

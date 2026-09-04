@@ -1,0 +1,22 @@
+{
+  "raya_act": "vouch",
+  "rung": "expert_voucher",
+  "intended_use": "living_record",
+  "authority": "human",
+  "subject": "raya://orang/ayu",
+  "actor": "raya://orang/candra",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-f4-vouch",
+  "context_ref": "raya://ruang/kapur-baru",
+  "domain": {"id": "2512", "version": "ISCO-08"},
+  "basis": "Saya meninjau langsung catatan pengadaan Ayu dan melihatnya dipakai oleh ruang.",
+  "modifier": "standard",
+  "stake": 2,
+  "evidence": ["raya://ruang/kapur-baru/post/77"],
+  "entitlement": "voucher holds capacity in this domain",
+  "vantage": "direct",
+  "known_gaps": "work outside the cited record was not reviewed",
+  "contest_path": "raya://orang/ayu/amanah/case/4",
+  "sensitivity": "member-visible",
+  "claimed_at": "2026-09-04T12:00:00Z"
+}

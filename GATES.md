@@ -707,3 +707,10 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
   CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/root.md
   EXPECT: /ALL MET/
   EVIDENCE: The preparation root reports `ALL MET (4 met)` and the aggregate reports `PRODUCTION_ADMISSION_PREPARATION_OK` together with `PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED`. This closes repository preparation only, not any human or real-environment release gate.
+
+## Raya contribution seam closure
+
+- [x] G130: RataHQ closes its four owned raya contribution-seam gaps and passes all locally applicable F1–F8 handshake fixtures without adding a whole-person number or undocumented response field.
+  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/raya-contribution/root.md
+  EXPECT: /ALL MET/
+  EVIDENCE: gates/raya-contribution/root.md: 6 gates | ALL MET (6 met)

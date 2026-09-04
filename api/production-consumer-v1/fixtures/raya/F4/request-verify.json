@@ -1,0 +1,20 @@
+{
+  "raya_act": "verify",
+  "rung": "voucher_verification",
+  "intended_use": "living_record",
+  "authority": "app",
+  "subject": "receipt-f4-vouch",
+  "actor": "raya://orang/examiner",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-f4-verify",
+  "context_ref": "raya://ruang/kapur-baru",
+  "outcome": "verified",
+  "basis": "examiner confirmed the cited basis and voucher authority",
+  "evidence": ["raya://verification/f4"],
+  "entitlement": "raya examiner acting under the room verification rule",
+  "vantage": "witnessed",
+  "known_gaps": "verification is limited to the cited vouch",
+  "contest_path": "raya://orang/ayu/amanah/case/4",
+  "sensitivity": "member-visible",
+  "observed_at": "2026-09-04T12:00:00Z"
+}

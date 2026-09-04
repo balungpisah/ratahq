@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit --base-url <origin> --credential <file> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get --base-url <origin> --credential <file> --operation-id <id>
+const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]\n  ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>\n  ratahq-consumer get-passport-projection --base-url <origin> --credential <file> --subject <id> --owner-presentation-grant-id <id> --purpose <purpose> --recipient <id> --period-start <unix> --period-end <unix>
   ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only this root for the origin (private edge)\n";
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -75,7 +75,7 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
                 flags.get("idempotency-key").map(String::as_str),
             )
             .map_err(|e| e.to_string()),
-        "submit" => {
+        "submit-typed-claim" | "submit-lifecycle-event" => {
             let input = req(&flags, "input")?;
             let mut data = String::new();
             if input == "-" {
@@ -88,12 +88,38 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
             };
             let body =
                 serde_json::from_str(&data).map_err(|_| "input is not valid JSON".to_string())?;
-            client(&flags, credential()?)?
-                .submit(&body, flags.get("idempotency-key").map(String::as_str))
-                .map_err(|e| e.to_string())
+            let client = client(&flags, credential()?)?;
+            if command == "submit-typed-claim" {
+                client
+                    .submit_typed_claim(
+                        &body,
+                        req_u64(&flags, "expected-participation-epoch")?,
+                        req(&flags, "owner-presentation-grant-id")?,
+                        flags.get("idempotency-key").map(String::as_str),
+                    )
+                    .map_err(|e| e.to_string())
+            } else {
+                client
+                    .submit_lifecycle_event(
+                        &body,
+                        req_u64(&flags, "expected-participation-epoch")?,
+                        flags.get("idempotency-key").map(String::as_str),
+                    )
+                    .map_err(|e| e.to_string())
+            }
         }
-        "get" => client(&flags, credential()?)?
-            .get(req(&flags, "operation-id")?)
+        "get-dispute-state" => client(&flags, credential()?)?
+            .get_dispute_state(req(&flags, "claim-id")?)
+            .map_err(|e| e.to_string()),
+        "get-passport-projection" => client(&flags, credential()?)?
+            .get_passport_projection(
+                req(&flags, "subject")?,
+                req(&flags, "owner-presentation-grant-id")?,
+                req(&flags, "purpose")?,
+                req(&flags, "recipient")?,
+                req_u64(&flags, "period-start")?,
+                req_u64(&flags, "period-end")?,
+            )
             .map_err(|e| e.to_string()),
         "get-management-operation" => client(&flags, credential()?)?
             .get_management_operation(req(&flags, "operation-id")?)
@@ -114,6 +140,11 @@ fn req<'a>(f: &'a BTreeMap<String, String>, n: &str) -> Result<&'a str, String> 
     f.get(n)
         .map(String::as_str)
         .ok_or_else(|| format!("usage: missing --{n}"))
+}
+fn req_u64(f: &BTreeMap<String, String>, n: &str) -> Result<u64, String> {
+    req(f, n)?
+        .parse()
+        .map_err(|_| format!("usage: --{n} must be an unsigned integer"))
 }
 fn parse(args: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut m = BTreeMap::new();
@@ -153,7 +184,7 @@ mod tests {
         let mut err = Vec::new();
         assert_eq!(
             run(
-                &["submit".into(), "--input".into()],
+                &["submit-typed-claim".into(), "--input".into()],
                 &mut input,
                 &mut out,
                 &mut err

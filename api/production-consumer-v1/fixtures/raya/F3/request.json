@@ -1,0 +1,21 @@
+{
+  "raya_act": "attest",
+  "rung": "attestation",
+  "intended_use": "living_record",
+  "authority": "human",
+  "subject": "raya://orang/ayu",
+  "actor": "raya://orang/bima",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-f3-attest",
+  "context_ref": "raya://ruang/kapur-baru",
+  "claim": "Ayu prepared the accessible procurement notes used by the room.",
+  "domain": {"id": "2512", "version": "ISCO-08"},
+  "evidence": ["raya://ruang/kapur-baru/post/77"],
+  "entitlement": "a member of the same room",
+  "vantage": "direct",
+  "assistance": "assistant",
+  "known_gaps": "off-app drafting was not observed",
+  "contest_path": "raya://orang/ayu/amanah/case/3",
+  "sensitivity": "member-visible",
+  "claimed_at": "2026-09-04T12:00:00Z"
+}

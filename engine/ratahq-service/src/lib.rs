@@ -196,14 +196,21 @@ pub use evidence_persistence::{
 };
 
 pub use consumer::{
-    ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
+    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
     ClientLifecycleCommand, ClientLifecycleResult, ConfidenceBand, ConsumerSubmissionCommand,
     ContextualAbstentionReason, ContextualOrientationChannel, ContextualOrientationContext,
     ContextualOrientationCoverage, ContextualOrientationLimitation, ContextualOrientationLineage,
     ContextualOrientationMode, ContextualOrientationOutcome, ContextualOrientationPurpose,
-    GraphEvidenceSufficiency, InitialManagementAuthority, ManagementOnboardingCommand,
-    OnboardingResult, OperationView, OrientationBand, SnapshotInput, SubjectContextualOrientation,
-    TrustResult,
+    ContributionClaimEnvelope, ContributionClaimState, ContributionClaimType,
+    ContributionCoverageState, ContributionEvidenceKind, ContributionLifecycleEvent,
+    ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
+    ContributionSensitivity, DisputeState, DomainContributionCounts, GraphEvidenceSufficiency,
+    InitialManagementAuthority, LifecycleEventResult, ManagementOnboardingCommand,
+    OccupationalDomain, OnboardingResult, OperationView, OrientationBand,
+    OwnerPresentedProjectionRequest, PassportProjection, SnapshotInput,
+    SubjectContextualOrientation, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+    TestimonyVantage, TrustResult, TypedClaimResult, TypedContributionClaim,
+    derive_contribution_counts,
 };
 pub use error::ServiceError;
 pub use persistence::{DurableGenesisReceipt, PersistedService};

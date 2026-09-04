@@ -1,0 +1,56 @@
+{
+  "fixture": "F4",
+  "description": "A stake-2 expert vouch is admitted, its separate verify claim is admitted, and verify applies terminal Finality to the vouch.",
+  "steps": [
+    {
+      "order": 1,
+      "name": "admit-staked-vouch",
+      "method": "POST",
+      "path": "/api/v1/contribution/typed-claims",
+      "body": "request-vouch.json",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Idempotency-Key": "raya-fixture-f4-vouch-001",
+        "Expected-Participation-Epoch": "1",
+        "Owner-Presentation-Grant-Id": "raya-owner-grant-contribution-2026"
+      },
+      "expected": {"status": 200, "state": "active", "response": "response-vouch.json"}
+    },
+    {
+      "order": 2,
+      "name": "admit-verification",
+      "method": "POST",
+      "path": "/api/v1/contribution/typed-claims",
+      "body": "request-verify.json",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Idempotency-Key": "raya-fixture-f4-verify-001",
+        "Expected-Participation-Epoch": "1",
+        "Owner-Presentation-Grant-Id": "raya-owner-grant-contribution-2026"
+      },
+      "expected": {"status": 200, "state": "active", "response": "response-verify.json"}
+    },
+    {
+      "order": 3,
+      "name": "apply-verify-finality",
+      "method": "POST",
+      "path": "/api/v1/contribution/lifecycle-events",
+      "body": "request-finality.json",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Idempotency-Key": "raya-fixture-f4-final-001",
+        "Expected-Participation-Epoch": "1"
+      },
+      "expected": {"status": 200, "state": "final", "response": "response-finality.json"}
+    },
+    {
+      "order": 4,
+      "name": "read-final-state",
+      "method": "GET",
+      "path": "/api/v1/contribution/claims/receipt-f4-vouch/dispute-state",
+      "body": null,
+      "headers": {"Authorization": "Bearer <authenticated-consumer-token>"},
+      "expected": {"status": 200, "state": "final", "response": "response-state.json"}
+    }
+  ]
+}

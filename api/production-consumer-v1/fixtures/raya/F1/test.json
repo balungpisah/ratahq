@@ -1,0 +1,34 @@
+{
+  "fixture": "F1",
+  "description": "A closed kegiatan produces one admitted co_work participation claim for each of two book-open members.",
+  "steps": [
+    {
+      "order": 1,
+      "name": "admit-ayu-participation",
+      "method": "POST",
+      "path": "/api/v1/contribution/typed-claims",
+      "body": "request-ayu.json",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Idempotency-Key": "raya-fixture-f1-ayu-0001",
+        "Expected-Participation-Epoch": "1",
+        "Owner-Presentation-Grant-Id": "raya-owner-grant-contribution-2026"
+      },
+      "expected": {"status": 200, "state": "active", "response": "response-ayu.json"}
+    },
+    {
+      "order": 2,
+      "name": "admit-bima-participation",
+      "method": "POST",
+      "path": "/api/v1/contribution/typed-claims",
+      "body": "request-bima.json",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Idempotency-Key": "raya-fixture-f1-bima-0001",
+        "Expected-Participation-Epoch": "1",
+        "Owner-Presentation-Grant-Id": "raya-owner-grant-contribution-2026"
+      },
+      "expected": {"status": 200, "state": "active", "response": "response-bima.json"}
+    }
+  ]
+}

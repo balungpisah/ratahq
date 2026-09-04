@@ -169,10 +169,12 @@ okf_version: "0.2"
 * [Progressive disclosure for ratings](rating/progressive-disclosure.md) - A compact result opens to explanation, graph and method lineage, and permitted proof.
 * [Trust and rating attack model](rating/attack-model.md) - Identity, evidence, graph, anchors, semantics, interpretation, and disclosure all have attack surfaces.
 * [Rating form open question](rating/rating-form-open-question.md) - Percentiles, bands, categories, profiles, evidence indicators, narratives, and refusal remain under evaluation.
+* [Raya rating-form evaluation](rating/raya-rating-form-evaluation.md) - Raya's receipt-first contribution display is adopted only as a constrained candidate for comparative evaluation, not as a selected or validated rating form.
 
 # Edge applications
 
 * [Job-market passport](applications/job-market.md) - Community contribution and contextual trust can inform outside workflows without making RataHQ a marketplace or decision-maker.
+* [raya contribution seam](applications/raya-contribution-seam.md) - Alignment contract with raya opened 2026-09-04: the contribution unit, the act-to-claim mapping, envelope fill, twelve owned gaps, lifecycle word map, coverage states, consent shape, the candidate rating form, and eight handshake fixtures.
 
 # Lineage and research
 

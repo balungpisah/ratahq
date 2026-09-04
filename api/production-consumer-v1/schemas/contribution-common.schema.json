@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:contribution-common",
+  "$defs": {
+    "nonEmpty": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "period": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "starts_at_unix_seconds",
+        "ends_at_unix_seconds"
+      ],
+      "properties": {
+        "starts_at_unix_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ends_at_unix_seconds": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "purpose": {
+      "enum": [
+        "living_record",
+        "standing_evidence",
+        "safety"
+      ]
+    },
+    "state": {
+      "enum": [
+        "active",
+        "withdrawn",
+        "corrected",
+        "superseded",
+        "disputed",
+        "revoked",
+        "expired",
+        "final"
+      ]
+    },
+    "domain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "version": {
+          "$ref": "#/$defs/nonEmpty"
+        }
+      }
+    },
+    "lifecycleEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "target_claim_id",
+        "kind",
+        "actor",
+        "reason",
+        "occurred_at_unix_seconds",
+        "replacement_claim_id"
+      ],
+      "properties": {
+        "event_id": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "target_claim_id": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "kind": {
+          "enum": [
+            "Withdrawal",
+            "Correction",
+            "Supersession",
+            "Dispute",
+            "Revocation",
+            "Expiry",
+            "Finality"
+          ]
+        },
+        "actor": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "reason": {
+          "$ref": "#/$defs/nonEmpty"
+        },
+        "occurred_at_unix_seconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "replacement_claim_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 2048
+        }
+      }
+    }
+  }
+}

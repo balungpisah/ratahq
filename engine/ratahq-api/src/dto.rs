@@ -14,12 +14,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use ratahq_engine::{
-    AnchorDesignation, DisplayAnnex, Observation, SignedControlReceipt, SubjectId,
-};
 use ratahq_service::{
-    ClientLifecycleAction, ClientLifecycleCommand, ConsumerSubmissionCommand,
-    ManagementOnboardingCommand, SnapshotInput,
+    AffectedParties, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimEnvelope,
+    ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
+    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+    ManagementOnboardingCommand, OccupationalDomain, OwnerPresentedProjectionRequest,
+    SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
 };
 
 #[derive(Clone, Deserialize, Eq, PartialEq)]
@@ -233,50 +233,351 @@ impl ClientLifecycleRequest {
     }
 }
 
-/// Public snapshot JSON, kept distinct from the engine/service input even where its fields have
-/// the same v1 representation. This prevents a future domain serde change from silently changing
-/// the external API.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SnapshotRequest {
-    pub snapshot_epoch: ratahq_engine::SnapshotEpoch,
-    pub subjects: Vec<SubjectId>,
-    pub anchors: Vec<AnchorDesignation>,
-    pub observations: Vec<Observation>,
+pub struct SubmitTypedClaimRequest {
+    pub raya_act: String,
+    pub rung: ContributionClaimType,
+    pub intended_use: ContributionPurpose,
+    pub authority: RayaClaimAuthority,
+    pub subject: String,
+    pub actor: String,
+    pub recorded_at: String,
+    pub receipt: String,
+    pub context_ref: String,
+    pub entitlement: String,
+    pub vantage: TestimonyVantage,
     #[serde(default)]
-    pub display: DisplayAnnex,
+    pub assistance: Option<String>,
+    pub known_gaps: String,
+    pub contest_path: String,
+    pub sensitivity: ContributionSensitivity,
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub period: Option<RayaIsoPeriod>,
+    #[serde(default)]
+    pub claim: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub claimed_at: Option<String>,
+    #[serde(default)]
+    pub observed_at: Option<String>,
+    #[serde(default)]
+    pub domain: Option<OccupationalDomain>,
+    #[serde(default)]
+    pub basis: Option<String>,
+    #[serde(default)]
+    pub modifier: Option<String>,
+    #[serde(default)]
+    pub stake: Option<u32>,
+    #[serde(default)]
+    pub criteria: Option<String>,
+    #[serde(default)]
+    pub supersedes: Option<String>,
 }
 
-impl From<SnapshotRequest> for SnapshotInput {
-    fn from(value: SnapshotRequest) -> Self {
-        Self {
-            snapshot_epoch: value.snapshot_epoch,
-            subjects: value.subjects,
-            anchors: value.anchors,
-            observations: value.observations,
-            display: value.display,
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RayaClaimAuthority {
+    App,
+    Human,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RayaIsoPeriod {
+    pub from: String,
+    pub to: String,
+}
+
+impl SubmitTypedClaimRequest {
+    pub fn try_into_command(
+        self,
+        idempotency_key: String,
+        expected_participation_epoch: u64,
+        owner_presentation_grant_id: String,
+        received_at_unix_seconds: u64,
+    ) -> Result<SubmitTypedClaimCommand, String> {
+        let recorded_at = parse_iso8601(&self.recorded_at)?;
+        let (observed_at, claimed_at) = match (&self.observed_at, &self.claimed_at) {
+            (Some(observed), None) => {
+                let observed = parse_iso8601(observed)?;
+                (observed, observed)
+            }
+            (None, Some(claimed)) => (recorded_at, parse_iso8601(claimed)?),
+            _ => {
+                return Err(
+                    "exactly one of observed_at or claimed_at must accompany a Raya claim"
+                        .to_owned(),
+                );
+            }
+        };
+        let period = self
+            .period
+            .map(|period| {
+                Ok::<ContributionPeriod, String>(ContributionPeriod {
+                    starts_at_unix_seconds: parse_iso8601(&period.from)?,
+                    ends_at_unix_seconds: parse_iso8601(&period.to)?,
+                })
+            })
+            .transpose()?;
+        let origin = match self.authority {
+            RayaClaimAuthority::App => ContributionOrigin::App,
+            RayaClaimAuthority::Human => ContributionOrigin::Human,
+        };
+        if self.rung == ContributionClaimType::Role
+            && (self.raya_act != "mandate_accounted"
+                || self.authority != RayaClaimAuthority::App
+                || self.role.as_deref().is_none_or(str::is_empty)
+                || period.is_none())
+        {
+            return Err(
+                "role is closed to an app-authoritative mandate_accounted record with role and period"
+                    .to_owned(),
+            );
+        }
+        if self.rung == ContributionClaimType::ReviewedOutcome {
+            let human_accept = self.raya_act == "accept_lpj"
+                && self.authority == RayaClaimAuthority::Human
+                && self.outcome.as_deref() == Some("accepted")
+                && self.subject != self.actor;
+            let app_flow = self.raya_act == "flow_outcome"
+                && self.authority == RayaClaimAuthority::App
+                && self.outcome.as_deref() == Some("completed")
+                && self.subject == self.actor;
+            if !human_accept && !app_flow {
+                return Err(
+                    "reviewed_outcome is closed to human accept_lpj/accepted by another or app flow_outcome/completed by the holder"
+                        .to_owned(),
+                );
+            }
+        }
+        let evidence_kind = match self.rung {
+            ContributionClaimType::Participation
+            | ContributionClaimType::Role
+            | ContributionClaimType::Acknowledgment
+            | ContributionClaimType::TaskCompletion
+            | ContributionClaimType::Fulfilment => ContributionEvidenceKind::AppWitnessedActivity,
+            ContributionClaimType::Affirmation
+            | ContributionClaimType::Attestation
+            | ContributionClaimType::ExpertVoucher => ContributionEvidenceKind::HumanTestimony,
+            ContributionClaimType::SafetyReport => ContributionEvidenceKind::HumanTestimonyReviewed,
+            ContributionClaimType::VoucherVerification | ContributionClaimType::ReviewedOutcome => {
+                ContributionEvidenceKind::ReviewedOutcome
+            }
+        };
+        let consent_period = period.clone().unwrap_or(ContributionPeriod {
+            starts_at_unix_seconds: recorded_at,
+            ends_at_unix_seconds: claimed_at.max(observed_at),
+        });
+        let claim = TypedContributionClaim {
+            claim_id: self.receipt.clone(),
+            evidence_kind,
+            claim_type: self.rung,
+            origin,
+            envelope: ContributionClaimEnvelope {
+                actor: self.actor.clone(),
+                subject: self.subject,
+                protected_origin_attribution: self.actor.clone(),
+                activity_context: self.context_ref.clone(),
+                witness_source: match self.authority {
+                    RayaClaimAuthority::App => "raya".to_owned(),
+                    RayaClaimAuthority::Human => self.actor,
+                },
+                vantage: Some(self.vantage),
+                authority: self.entitlement.clone(),
+                audience_purpose: self.intended_use,
+                evidence_uris: self.evidence,
+                known_gaps: self.known_gaps,
+                activity_at_unix_seconds: recorded_at,
+                observed_at_unix_seconds: observed_at,
+                claimed_at_unix_seconds: claimed_at,
+                book_open_at_unix_seconds: recorded_at,
+                consent_grant_id: owner_presentation_grant_id,
+                consent_recipient: self.context_ref,
+                consent_period,
+                contest_path: self.contest_path,
+                sensitivity: self.sensitivity,
+                processing_basis: "consent".to_owned(),
+                jurisdiction: "unavailable:raya-wire".to_owned(),
+                affected_parties: AffectedParties::Unavailable {
+                    unavailable: "not derived at echo time".to_owned(),
+                },
+                accountable_operator: "raya".to_owned(),
+            },
+            domain: self.domain,
+            claim_text: self.claim,
+            basis: self.basis,
+            modifier: self.modifier,
+            stake: self.stake,
+            outcome: self.outcome,
+            criteria: self.criteria.or_else(|| {
+                (self.rung == ContributionClaimType::ReviewedOutcome)
+                    .then_some("room-declared acceptance rule".to_owned())
+            }),
+            role_label: self.role,
+            period,
+            assisted_by: self.assistance,
+            supersedes: self.supersedes,
+        };
+        Ok(SubmitTypedClaimCommand {
+            idempotency_key,
+            created_at_unix_seconds: received_at_unix_seconds,
+            expected_participation_epoch,
+            claim,
+        })
+    }
+}
+
+fn parse_iso8601(value: &str) -> Result<u64, String> {
+    let (date, rest) = value
+        .split_once('T')
+        .or_else(|| value.split_once('t'))
+        .ok_or_else(|| "timestamp must be ISO-8601 date-time".to_owned())?;
+    let mut date_parts = date.split('-');
+    let year = parse_time_part(date_parts.next(), "year")? as i64;
+    let month = parse_time_part(date_parts.next(), "month")?;
+    let day = parse_time_part(date_parts.next(), "day")?;
+    if date_parts.next().is_some() || year < 1970 || !(1..=12).contains(&month) {
+        return Err("timestamp has an invalid calendar date".to_owned());
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day == 0 || day > days_in_month[(month - 1) as usize] {
+        return Err("timestamp has an invalid calendar date".to_owned());
+    }
+    let (clock, offset_seconds) = if let Some(clock) =
+        rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z'))
+    {
+        (clock, 0_i64)
+    } else {
+        let offset_index = rest
+            .char_indices()
+            .rev()
+            .find_map(|(index, character)| (character == '+' || character == '-').then_some(index))
+            .ok_or_else(|| "timestamp must include Z or a numeric offset".to_owned())?;
+        let (clock, offset) = rest.split_at(offset_index);
+        let sign = if offset.starts_with('+') {
+            1_i64
+        } else {
+            -1_i64
+        };
+        let (hours, minutes) = offset[1..]
+            .split_once(':')
+            .ok_or_else(|| "timestamp offset must be ±HH:MM".to_owned())?;
+        let hours = hours
+            .parse::<i64>()
+            .map_err(|_| "timestamp offset hour is invalid".to_owned())?;
+        let minutes = minutes
+            .parse::<i64>()
+            .map_err(|_| "timestamp offset minute is invalid".to_owned())?;
+        if hours > 23 || minutes > 59 {
+            return Err("timestamp offset is out of range".to_owned());
+        }
+        (clock, sign * (hours * 3_600 + minutes * 60))
+    };
+    let clock = clock.split_once('.').map_or(clock, |(whole, fraction)| {
+        if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            ""
+        } else {
+            whole
+        }
+    });
+    if clock.is_empty() {
+        return Err("timestamp fractional seconds are invalid".to_owned());
+    }
+    let mut time_parts = clock.split(':');
+    let hour = parse_time_part(time_parts.next(), "hour")?;
+    let minute = parse_time_part(time_parts.next(), "minute")?;
+    let second = parse_time_part(time_parts.next(), "second")?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return Err("timestamp clock is out of range".to_owned());
+    }
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let shifted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = i128::from(days) * 86_400
+        + i128::from(hour) * 3_600
+        + i128::from(minute) * 60
+        + i128::from(second)
+        - i128::from(offset_seconds);
+    u64::try_from(seconds).map_err(|_| "timestamp precedes the Unix epoch".to_owned())
+}
+
+fn parse_time_part(value: Option<&str>, field: &str) -> Result<u32, String> {
+    value
+        .ok_or_else(|| format!("timestamp {field} is absent"))?
+        .parse::<u32>()
+        .map_err(|_| format!("timestamp {field} is invalid"))
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitLifecycleEventRequest {
+    pub event: ContributionLifecycleEvent,
+}
+
+impl SubmitLifecycleEventRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        expected_participation_epoch: u64,
+        received_at_unix_seconds: u64,
+    ) -> SubmitLifecycleEventCommand {
+        SubmitLifecycleEventCommand {
+            idempotency_key,
+            created_at_unix_seconds: received_at_unix_seconds,
+            expected_participation_epoch,
+            event: self.event,
         }
     }
 }
 
-/// Public trust-submission JSON. Authority coordinates and idempotency are not body fields.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct ConsumerSubmissionRequest {
-    pub created_at_unix_seconds: u64,
-    pub expected_grant_epoch: u64,
-    pub snapshot: SnapshotRequest,
-    pub evidence: Vec<SignedControlReceipt>,
+pub struct PassportProjectionQuery {
+    pub owner_presentation_grant_id: String,
+    pub purpose: ContributionPurpose,
+    pub recipient: String,
+    pub period_starts_at_unix_seconds: u64,
+    pub period_ends_at_unix_seconds: u64,
 }
 
-impl ConsumerSubmissionRequest {
-    pub fn into_command(self, idempotency_key: String) -> ConsumerSubmissionCommand {
-        ConsumerSubmissionCommand {
-            idempotency_key,
-            created_at_unix_seconds: self.created_at_unix_seconds,
-            expected_grant_epoch: self.expected_grant_epoch,
-            snapshot: self.snapshot.into(),
-            evidence: self.evidence,
+impl PassportProjectionQuery {
+    pub fn into_request(self, subject: String) -> OwnerPresentedProjectionRequest {
+        OwnerPresentedProjectionRequest {
+            subject,
+            owner_presentation_grant_id: self.owner_presentation_grant_id,
+            purpose: self.purpose,
+            recipient: self.recipient,
+            period: ContributionPeriod {
+                starts_at_unix_seconds: self.period_starts_at_unix_seconds,
+                ends_at_unix_seconds: self.period_ends_at_unix_seconds,
+            },
         }
     }
 }

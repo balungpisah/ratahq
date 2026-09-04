@@ -206,6 +206,17 @@ pub struct ClientAuthState {
     onboarding_packages: BTreeMap<String, Vec<u8>>,
     eligible_clients: BTreeSet<String>,
     operations: BTreeMap<String, StoredOperation>,
+    /// Authoritative typed contribution claims, namespaced by tenant/application/claim id.
+    /// These are part of the sealed service state; affirmative/adverse pair counts never enter
+    /// this map and are derived only when a purpose-bound passport is read.
+    #[serde(default)]
+    contribution_claims: BTreeMap<String, Vec<u8>>,
+    /// Append-only lifecycle events, namespaced by tenant/application/event id.
+    #[serde(default)]
+    contribution_events: BTreeMap<String, Vec<u8>>,
+    /// The current participation epoch first established by an admitted typed claim.
+    #[serde(default)]
+    contribution_subject_epochs: BTreeMap<String, u64>,
     consumed_onboarding_packages: BTreeSet<String>,
     replay: BTreeMap<String, ReplayRecord>,
     tokens: BTreeMap<String, TokenRecord>,
@@ -230,6 +241,9 @@ impl Default for ClientAuthState {
             onboarding_packages: BTreeMap::new(),
             eligible_clients: BTreeSet::new(),
             operations: BTreeMap::new(),
+            contribution_claims: BTreeMap::new(),
+            contribution_events: BTreeMap::new(),
+            contribution_subject_epochs: BTreeMap::new(),
             consumed_onboarding_packages: BTreeSet::new(),
             replay: BTreeMap::new(),
             tokens: BTreeMap::new(),
@@ -317,6 +331,83 @@ pub struct ClientAuthAuthority {
 }
 
 impl ClientAuthAuthority {
+    pub(crate) fn contribution_claim(&self, key: &str) -> Option<&[u8]> {
+        self.state.contribution_claims.get(key).map(Vec::as_slice)
+    }
+
+    pub(crate) fn contribution_claims(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.state
+            .contribution_claims
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
+    }
+
+    pub(crate) fn put_contribution_claim(
+        &mut self,
+        key: String,
+        value: Vec<u8>,
+    ) -> Result<(), ClientAuthError> {
+        match self.state.contribution_claims.get(&key) {
+            Some(existing) if existing == &value => Ok(()),
+            Some(_) => Err(ClientAuthError::OperationConflict),
+            None => {
+                self.state.contribution_claims.insert(key, value);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn update_contribution_claim(
+        &mut self,
+        key: &str,
+        value: Vec<u8>,
+    ) -> Result<(), ClientAuthError> {
+        let existing = self
+            .state
+            .contribution_claims
+            .get_mut(key)
+            .ok_or(ClientAuthError::InvalidOperation)?;
+        *existing = value;
+        Ok(())
+    }
+
+    pub(crate) fn contribution_event(&self, key: &str) -> Option<&[u8]> {
+        self.state.contribution_events.get(key).map(Vec::as_slice)
+    }
+
+    pub(crate) fn put_contribution_event(
+        &mut self,
+        key: String,
+        value: Vec<u8>,
+    ) -> Result<(), ClientAuthError> {
+        match self.state.contribution_events.get(&key) {
+            Some(existing) if existing == &value => Ok(()),
+            Some(_) => Err(ClientAuthError::OperationConflict),
+            None => {
+                self.state.contribution_events.insert(key, value);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn establish_contribution_subject_epoch(
+        &mut self,
+        key: String,
+        epoch: u64,
+    ) -> Result<(), ClientAuthError> {
+        if epoch == 0 {
+            return Err(ClientAuthError::LifecycleStale);
+        }
+        match self.state.contribution_subject_epochs.get(&key) {
+            Some(current) if *current == epoch => Ok(()),
+            Some(_) => Err(ClientAuthError::LifecycleStale),
+            None => {
+                self.state.contribution_subject_epochs.insert(key, epoch);
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn validate_registration_grant(
         registration: &RegisteredWorkloadClient,
         grant: &WorkloadGrant,
@@ -653,6 +744,13 @@ impl ClientAuthAuthority {
             Some(_) => Err(ClientAuthError::OperationConflict),
             None => Ok(false),
         }
+    }
+
+    pub(crate) fn operation_created_at(&self, key: &str) -> Option<u64> {
+        self.state
+            .operations
+            .get(key)
+            .map(|operation| operation.created_at_unix_seconds)
     }
 
     pub(crate) fn operation_key_by_id(
@@ -1395,6 +1493,9 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || !state.onboarding_packages.is_empty()
         || !state.eligible_clients.is_empty()
         || !state.operations.is_empty()
+        || !state.contribution_claims.is_empty()
+        || !state.contribution_events.is_empty()
+        || !state.contribution_subject_epochs.is_empty()
         || !state.consumed_onboarding_packages.is_empty()
         || !state.replay.is_empty()
         || !state.tokens.is_empty();
@@ -1412,6 +1513,13 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || state.replay.len() > policy.max_assertion_replays
         || state.tokens.len() > policy.max_tokens
     {
+        return Err(ClientAuthError::InvalidOperation);
+    }
+    if !crate::consumer::contribution_state_is_valid(
+        &state.contribution_claims,
+        &state.contribution_events,
+        &state.contribution_subject_epochs,
+    ) {
         return Err(ClientAuthError::InvalidOperation);
     }
     if state.onboarding_packages.len() > 256

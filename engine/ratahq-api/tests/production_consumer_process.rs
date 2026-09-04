@@ -18,14 +18,13 @@ use ratahq_authn::{
     StepUpBoundary,
 };
 use ratahq_engine::{
-    AdmissionPolicySet, AnchorDesignation, AssertedControl, AuthorityGroup, AuthorityGroupId,
-    AuthorityPolicy, ControlReceiptContent, ControllerId, DisplayAnnex, EvidenceEpochId,
-    FirstPartyControlRoster, IssuerId, Observation, OperatorPrincipal, PolicyScopeId, Rational,
-    SignedControlReceipt, SnapshotEpoch, SubjectId,
+    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
+    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
+    SubjectId,
 };
 use ratahq_service::{
-    ApplicationActivationDecision, ApprovedConsumerPackage, ConsumerSubmissionCommand,
-    InitialManagementAuthority, ManagementOnboardingCommand, SnapshotInput,
+    ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
+    ManagementOnboardingCommand,
     client_auth::{
         CLIENT_ASSERTION_TYPE, RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant,
     },
@@ -488,6 +487,18 @@ fn request_with_idempotency(
     idempotency_key: Option<&str>,
     body: Option<&[u8]>,
 ) -> std::io::Result<HttpResponse> {
+    request_with_command_headers(address, method, path, bearer, idempotency_key, None, body)
+}
+
+fn request_with_command_headers(
+    address: &str,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    idempotency_key: Option<&str>,
+    expected_epoch: Option<u64>,
+    body: Option<&[u8]>,
+) -> std::io::Result<HttpResponse> {
     let body = body.unwrap_or_default();
     let mut stream = TcpStream::connect(address)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -501,6 +512,13 @@ fn request_with_idempotency(
     }
     if let Some(key) = idempotency_key {
         write!(stream, "Idempotency-Key: {key}\r\n")?;
+    }
+    if let Some(epoch) = expected_epoch {
+        write!(stream, "Expected-Participation-Epoch: {epoch}\r\n")?;
+        write!(
+            stream,
+            "Owner-Presentation-Grant-Id: owner-grant-process-001\r\n"
+        )?;
     }
     stream.write_all(b"\r\n")?;
     stream.write_all(body)?;
@@ -619,16 +637,78 @@ fn onboard_second(fixture: &Fixture, manager: &str, key: &str) -> HttpResponse {
     .unwrap()
 }
 
-fn submit(fixture: &Fixture, consumer: &str, key: &str, affirmative: u32) -> HttpResponse {
-    let command = submission(key, affirmative, fixture.now);
+fn typed_claim(key: &str, variant: u32) -> Value {
+    json!({
+        "raya_act": "mandate_accounted",
+        "rung": "role",
+        "intended_use": "living_record",
+        "authority": "app",
+        "subject": "alice",
+        "actor": "alice",
+        "recorded_at": "2026-09-01T10:00:00Z",
+        "receipt": format!("receipt-{key}"),
+        "context_ref": "kegiatan-process",
+        "role": "bendahara",
+        "period": {"from": "2026-01-01T00:00:00Z", "to": "2026-12-31T23:59:59Z"},
+        "evidence": ["raya://laporan/process", "raya://pengesahan/process"],
+        "entitlement": "memegang amanah bendahara",
+        "vantage": "witnessed",
+        "known_gaps": format!("process variant {variant}"),
+        "contest_path": "raya://orang/alice/amanah/case/process",
+        "sensitivity": "member-visible",
+        "observed_at": "2026-09-01T10:00:00Z"
+    })
+}
+
+fn submit_with_epoch(
+    fixture: &Fixture,
+    consumer: &str,
+    key: &str,
+    variant: u32,
+    expected_epoch: u64,
+) -> HttpResponse {
+    let body = serde_json::to_vec(&typed_claim(key, variant)).unwrap();
     let idempotency_key = idempotency(key);
-    request_with_idempotency(
+    request_with_command_headers(
         &fixture.address,
         "POST",
-        "/api/v1/trust/operations",
+        "/api/v1/contribution/typed-claims",
         Some(consumer),
         Some(&idempotency_key),
-        Some(&public_command_bytes(&command)),
+        Some(expected_epoch),
+        Some(&body),
+    )
+    .unwrap()
+}
+
+fn submit(fixture: &Fixture, consumer: &str, key: &str, variant: u32) -> HttpResponse {
+    submit_with_epoch(fixture, consumer, key, variant, 1)
+}
+
+fn lifecycle_event(claim_id: &str, event_id: &str, reason: &str, now: u64) -> Value {
+    json!({
+        "event": {
+            "event_id": event_id,
+            "target_claim_id": claim_id,
+            "kind": "Dispute",
+            "actor": "alice",
+            "reason": reason,
+            "occurred_at_unix_seconds": now,
+            "replacement_claim_id": null
+        }
+    })
+}
+
+fn submit_lifecycle(fixture: &Fixture, consumer: &str, key: &str, body: &Value) -> HttpResponse {
+    let idempotency_key = idempotency(key);
+    request_with_command_headers(
+        &fixture.address,
+        "POST",
+        "/api/v1/contribution/lifecycle-events",
+        Some(consumer),
+        Some(&idempotency_key),
+        Some(1),
+        Some(&serde_json::to_vec(body).unwrap()),
     )
     .unwrap()
 }
@@ -684,29 +764,23 @@ fn process_proves_genesis_onboarding_auth_and_bounded_isolation() {
     let accepted = submit(&fixture, &consumer, "bounded-j2", 3);
     assert_eq!(accepted.status, 200, "{:?}", accepted.body);
     let accepted_json: Value = serde_json::from_slice(&accepted.body).unwrap();
-    assert_eq!(
-        accepted_json["result"]["application_id"],
-        fixture.names.consumer_application
-    );
-    assert_eq!(accepted_json["result"]["tenant_id"], fixture.names.tenant);
+    assert_eq!(accepted_json["result"]["claim_id"], "receipt-bounded-j2");
+    assert_eq!(accepted_json["result"]["participation_epoch"], 1);
+    assert_eq!(accepted_json["result"]["state"], "active");
 
     let second_accepted = submit(&fixture, &second_consumer, "bounded-second-j2", 3);
     assert_eq!(second_accepted.status, 200, "{:?}", second_accepted.body);
     let second_json: Value = serde_json::from_slice(&second_accepted.body).unwrap();
     assert_eq!(
-        second_json["result"]["application_id"],
-        fixture.names.second_consumer_application
+        second_json["result"]["claim_id"],
+        "receipt-bounded-second-j2"
     );
-    assert_eq!(
-        second_json["result"]["tenant_id"],
-        fixture.names.second_tenant
-    );
-    let first_operation = accepted_json["result"]["operation_id"].as_str().unwrap();
-    let second_operation = second_json["result"]["operation_id"].as_str().unwrap();
+    let first_claim = accepted_json["result"]["claim_id"].as_str().unwrap();
+    let second_claim = second_json["result"]["claim_id"].as_str().unwrap();
     let first_cross_read = request(
         &fixture.address,
         "GET",
-        &format!("/api/v1/trust/operations/{second_operation}"),
+        &format!("/api/v1/contribution/claims/{second_claim}/dispute-state"),
         Some(&consumer),
         None,
     )
@@ -714,12 +788,12 @@ fn process_proves_genesis_onboarding_auth_and_bounded_isolation() {
     assert_eq!(first_cross_read.status, 404);
     assert_eq!(
         serde_json::from_slice::<Value>(&first_cross_read.body).unwrap()["code"],
-        "operation-not-found"
+        "claim-not-found"
     );
     let second_cross_read = request(
         &fixture.address,
         "GET",
-        &format!("/api/v1/trust/operations/{first_operation}"),
+        &format!("/api/v1/contribution/claims/{first_claim}/dispute-state"),
         Some(&second_consumer),
         None,
     )
@@ -727,17 +801,18 @@ fn process_proves_genesis_onboarding_auth_and_bounded_isolation() {
     assert_eq!(second_cross_read.status, 404);
     assert_eq!(
         serde_json::from_slice::<Value>(&second_cross_read.body).unwrap()["code"],
-        "operation-not-found"
+        "claim-not-found"
     );
 
     let oversized = vec![b' '; 1_048_577];
     assert_eq!(
-        request_with_idempotency(
+        request_with_command_headers(
             &fixture.address,
             "POST",
-            "/api/v1/trust/operations",
+            "/api/v1/contribution/typed-claims",
             Some(&consumer),
             Some(&idempotency("oversized-j2")),
+            Some(1),
             Some(&oversized),
         )
         .unwrap()
@@ -827,84 +902,54 @@ fn process_proves_result_retry_conflict_restart_and_recovery() {
     assert_eq!(retry.status, 200);
     assert_eq!(operation_a.body, retry.body);
     let value: Value = serde_json::from_slice(&operation_a.body).unwrap();
-    assert_eq!(
-        value["result"]["contextual_orientation"]["outcome"]["status"],
-        "abstained"
-    );
-    assert_eq!(
-        value["result"]["contextual_orientation"]["outcome"]["reason"],
-        "propagation-not-authorized"
-    );
-    assert_eq!(
-        value["result"]["contextual_orientation"]["outcome"]["limitations"],
-        serde_json::json!([
-            "hidden-common-control",
-            "representative-validity-unestablished"
-        ])
-    );
-    let admissions = value["result"]["evidence_admission"]["admissions"]
-        .as_object()
-        .unwrap();
-    assert_eq!(admissions.len(), 2);
-    for subject in ["alice", "bob"] {
-        assert_eq!(
-            admissions[subject]["admitted"].as_object().unwrap().len(),
-            1
-        );
-        assert!(
-            admissions[subject]["rejected_receipts"]
-                .as_object()
-                .unwrap()
-                .is_empty()
-        );
-    }
-    assert_eq!(
-        value["result"]["evidence_admission"]["controls"]["operator_principal"],
-        fixture.names.operator
-    );
-    assert_eq!(
-        value["result"]["evidence_admission"]["controls"]["subjects"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    let manifest = &value["result"]["manifest"];
-    assert!(
-        manifest["mechanism_sha256"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("sha256:")
-            .is_some_and(|digest| digest.len() == 64)
-    );
-    assert_eq!(manifest["mechanism"]["execution_authorization"], "withheld");
-    assert_eq!(manifest["mechanism"]["edges"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        manifest["mechanism"]["anchors"].as_array().unwrap().len(),
-        1
-    );
-    assert_eq!(
-        manifest["mechanism"]["exclusions"]["canonical_observations"],
-        1
-    );
-    assert_eq!(manifest["mechanism"]["exclusions"]["admitted"], 1);
+    assert_eq!(value["result"]["claim_id"], "receipt-operation-a-j3");
+    assert_eq!(value["result"]["participation_epoch"], 1);
+    assert_eq!(value["result"]["state"], "active");
     assert_eq!(submit(&fixture, &consumer, "operation-a-j3", 4).status, 409);
+
+    let event_body = lifecycle_event(
+        "receipt-operation-a-j3",
+        "event-operation-a-j3",
+        "durable dispute",
+        fixture.now,
+    );
+    let event = submit_lifecycle(&fixture, &consumer, "event-operation-a-j3", &event_body);
+    assert_eq!(event.status, 200, "{:?}", event.body);
+    let event_retry = submit_lifecycle(&fixture, &consumer, "event-operation-a-j3", &event_body);
+    assert_eq!(event.body, event_retry.body);
+    let mut changed_event = event_body.clone();
+    changed_event["event"]["reason"] = json!("divergent dispute");
+    assert_eq!(
+        submit_lifecycle(&fixture, &consumer, "event-operation-a-j3", &changed_event,).status,
+        409
+    );
+    let dispute_path = "/api/v1/contribution/claims/receipt-operation-a-j3/dispute-state";
+    let dispute = request(&fixture.address, "GET", dispute_path, Some(&consumer), None).unwrap();
+    assert_eq!(dispute.status, 200, "{:?}", dispute.body);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&dispute.body).unwrap()["state"],
+        "disputed"
+    );
 
     fixture.stop_database_while_serving();
     fixture.start_database();
     fixture.wait_for_api_readiness();
     let operation_a_after_database_restart = submit(&fixture, &consumer, "operation-a-j3", 3);
     assert_eq!(operation_a.body, operation_a_after_database_restart.body);
+    let dispute_after_database_restart =
+        request(&fixture.address, "GET", dispute_path, Some(&consumer), None).unwrap();
+    assert_eq!(dispute.body, dispute_after_database_restart.body);
 
     fixture.stop_database_while_serving();
-    let operation_b_command = submission("operation-b-j3", 3, fixture.now);
-    let operation_b_during_outage = request_with_idempotency(
+    let operation_b_body = serde_json::to_vec(&typed_claim("operation-b-j3", 3)).unwrap();
+    let operation_b_during_outage = request_with_command_headers(
         &fixture.address,
         "POST",
-        "/api/v1/trust/operations",
+        "/api/v1/contribution/typed-claims",
         Some(&consumer),
         Some(&idempotency("operation-b-j3")),
-        Some(&public_command_bytes(&operation_b_command)),
+        Some(1),
+        Some(&operation_b_body),
     );
     assert!(
         operation_b_during_outage.is_err()
@@ -931,6 +976,16 @@ fn process_proves_result_retry_conflict_restart_and_recovery() {
     assert_eq!(operation_a.body, operation_a_after_restart.body);
     assert_eq!(operation_b.body, operation_b_after_restart.body);
     assert_eq!(operation_c.body, operation_c_after_restart.body);
+    let dispute_after_process_restart =
+        request(&fixture.address, "GET", dispute_path, Some(&consumer), None).unwrap();
+    assert_eq!(dispute.body, dispute_after_process_restart.body);
+    let event_after_process_restart =
+        submit_lifecycle(&fixture, &consumer, "event-operation-a-j3", &event_body);
+    assert_eq!(event.status, event_after_process_restart.status);
+    assert_eq!(
+        event.body, event_after_process_restart.body,
+        "lifecycle admission receipt must remain byte-identical after process restart"
+    );
     fixture.stop();
 }
 
@@ -996,18 +1051,16 @@ fn process_refuses_all_negative_cases_without_bypass() {
     );
     assert_eq!(onboard(&fixture, &manager, "onboard-j4").status, 200);
     let consumer = access_token(&fixture.consumer_token("consumer-j4"));
+    let unauthorized_body = serde_json::to_vec(&typed_claim("unauthorized-j4", 3)).unwrap();
     assert_eq!(
-        request_with_idempotency(
+        request_with_command_headers(
             &fixture.address,
             "POST",
-            "/api/v1/trust/operations",
+            "/api/v1/contribution/typed-claims",
             None,
             Some(&idempotency("unauthorized-j4")),
-            Some(&public_command_bytes(&submission(
-                "unauthorized",
-                3,
-                fixture.now,
-            ))),
+            Some(1),
+            Some(&unauthorized_body),
         )
         .unwrap()
         .status,
@@ -1021,45 +1074,33 @@ fn process_refuses_all_negative_cases_without_bypass() {
         request(
             &fixture.address,
             "POST",
-            "/api/v1/trust/operations",
+            "/api/v1/contribution/typed-claims",
             Some(&consumer),
-            Some(&public_command_bytes(&submission(
-                "missing-header-j4",
-                3,
-                fixture.now,
-            ))),
+            Some(&serde_json::to_vec(&typed_claim("missing-header-j4", 3)).unwrap()),
         )
         .unwrap()
         .status,
         400
     );
 
-    let mut stale = submission("stale-j4", 3, fixture.now);
-    stale.expected_grant_epoch = 9;
     assert_eq!(
-        request_with_idempotency(
-            &fixture.address,
-            "POST",
-            "/api/v1/trust/operations",
-            Some(&consumer),
-            Some(&idempotency("stale-j4")),
-            Some(&public_command_bytes(&stale)),
-        )
-        .unwrap()
-        .status,
+        submit(&fixture, &consumer, "epoch-established-j4", 3).status,
+        200
+    );
+    assert_eq!(
+        submit_with_epoch(&fixture, &consumer, "stale-j4", 3, 9).status,
         409
     );
     let accepted = submit(&fixture, &consumer, "accepted-j4", 3);
-    let operation_id =
-        serde_json::from_slice::<Value>(&accepted.body).unwrap()["result"]["operation_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+    let claim_id = serde_json::from_slice::<Value>(&accepted.body).unwrap()["result"]["claim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(
         request(
             &fixture.address,
             "GET",
-            &format!("/api/v1/trust/operations/{operation_id}"),
+            &format!("/api/v1/contribution/claims/{claim_id}/dispute-state"),
             Some(&manager),
             None,
         )
@@ -1087,11 +1128,26 @@ fn process_proves_backup_restore_into_isolated_database() {
     let accepted = submit(&source, &consumer, "restore-a-j6", 3);
     assert_eq!(accepted.status, 200, "{:?}", accepted.body);
     let accepted_json: Value = serde_json::from_slice(&accepted.body).unwrap();
-    let operation_id = accepted_json["result"]["operation_id"]
+    let claim_id = accepted_json["result"]["claim_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let operation_path = format!("/api/v1/trust/operations/{operation_id}");
+    let lifecycle = lifecycle_event(
+        &claim_id,
+        "event-restore-a-j6",
+        "restore durable dispute",
+        source.now,
+    );
+    let lifecycle_response = submit_lifecycle(&source, &consumer, "event-restore-a-j6", &lifecycle);
+    assert_eq!(
+        lifecycle_response.status, 200,
+        "{:?}",
+        lifecycle_response.body
+    );
+    let dispute_path = format!("/api/v1/contribution/claims/{claim_id}/dispute-state");
+    let source_dispute =
+        request(&source.address, "GET", &dispute_path, Some(&consumer), None).unwrap();
+    assert_eq!(source_dispute.status, 200, "{:?}", source_dispute.body);
 
     let container = std::env::var("RATAHQ_PROCESS_POSTGRES_CONTAINER")
         .expect("RATAHQ_PROCESS_POSTGRES_CONTAINER is required; restore rehearsal never skips");
@@ -1182,14 +1238,19 @@ fn process_proves_backup_restore_into_isolated_database() {
     let restored_read = request(
         &restored.address,
         "GET",
-        &operation_path,
+        &dispute_path,
         Some(&restored_consumer),
         None,
     )
     .unwrap();
     assert_eq!(restored_read.status, 200, "{:?}", restored_read.body);
     let restored_json: Value = serde_json::from_slice(&restored_read.body).unwrap();
-    assert_eq!(restored_json["result"], accepted_json["result"]);
+    assert_eq!(
+        restored_json["claim_id"],
+        accepted_json["result"]["claim_id"]
+    );
+    assert_eq!(restored_json["state"], "disputed");
+    assert_eq!(restored_read.body, source_dispute.body);
 
     let restored_retry = submit(&restored, &restored_consumer, "restore-a-j6", 3);
     assert_eq!(restored_retry.status, 200, "{:?}", restored_retry.body);
@@ -1201,7 +1262,7 @@ fn process_proves_backup_restore_into_isolated_database() {
     let unknown = request(
         &restored.address,
         "GET",
-        &format!("/api/v1/trust/operations/{}", "0".repeat(64)),
+        "/api/v1/contribution/claims/receipt-not-present/dispute-state",
         Some(&restored_consumer),
         None,
     )
@@ -1209,7 +1270,7 @@ fn process_proves_backup_restore_into_isolated_database() {
     assert_eq!(unknown.status, 404);
     assert_eq!(
         serde_json::from_slice::<Value>(&unknown.body).unwrap()["code"],
-        "operation-not-found"
+        "claim-not-found"
     );
 
     let metrics = request(&restored.address, "GET", "/metrics", None, None).unwrap();
@@ -1218,8 +1279,8 @@ fn process_proves_backup_restore_into_isolated_database() {
     for required in [
         "ratahq_readiness{component=\"database\"} 1",
         "ratahq_readiness{component=\"clock\"} 1",
-        "ratahq_http_requests_total{route=\"/api/v1/trust/operations/{operation_id}\",method=\"GET\",status=\"200\"}",
-        "ratahq_http_problems_total{code=\"operation-not-found\"} 1",
+        "ratahq_http_requests_total{route=\"/api/v1/contribution/claims/{claim_id}/dispute-state\",method=\"GET\",status=\"200\"}",
+        "ratahq_http_problems_total{code=\"claim-not-found\"} 1",
         "ratahq_http_problems_total{code=\"idempotency-conflict\"} 1",
         "ratahq_http_problems_total{code=\"invalid-client\"} 1",
     ] {
@@ -1228,14 +1289,14 @@ fn process_proves_backup_restore_into_isolated_database() {
             "missing {required} in:\n{exposition}"
         );
     }
-    assert!(!exposition.contains(&operation_id));
+    assert!(!exposition.contains(&claim_id));
     assert!(!exposition.contains(&restored.database_url));
 
     restored.restart_process();
     let restored_after_restart = request(
         &restored.address,
         "GET",
-        &operation_path,
+        &dispute_path,
         Some(&access_token(
             &restored.consumer_token("consumer-restored-again-j6"),
         )),
@@ -1243,24 +1304,12 @@ fn process_proves_backup_restore_into_isolated_database() {
     )
     .unwrap();
     assert_eq!(restored_after_restart.status, 200);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&restored_after_restart.body).unwrap()["result"],
-        accepted_json["result"]
-    );
+    assert_eq!(restored_after_restart.body, source_dispute.body);
 
-    let source_after = request(
-        &source.address,
-        "GET",
-        &operation_path,
-        Some(&consumer),
-        None,
-    )
-    .unwrap();
+    let source_after =
+        request(&source.address, "GET", &dispute_path, Some(&consumer), None).unwrap();
     assert_eq!(source_after.status, 200);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&source_after.body).unwrap()["result"],
-        accepted_json["result"]
-    );
+    assert_eq!(source_after.body, source_dispute.body);
     let source_retry = submit(&source, &consumer, "restore-a-j6", 3);
     assert_eq!(source_retry.body, accepted.body);
 
@@ -1633,53 +1682,6 @@ fn approvals(prefix: &str) -> RecordedApprovals {
         ApprovalReference::new(format!("{prefix}-approval-two")).unwrap(),
     ])
     .unwrap()
-}
-
-fn evidence(subject: &str) -> SignedControlReceipt {
-    let content = ControlReceiptContent {
-        issuer: IssuerId::new("issuer-control").unwrap(),
-        subject: SubjectId::new(subject).unwrap(),
-        evidence_epoch: EvidenceEpochId::new("evidence-v1").unwrap(),
-        policy_scope: PolicyScopeId::new("policy-v1").unwrap(),
-        asserted_control: AssertedControl::Independent,
-    };
-    let signature = signing_key(31).sign(&content.signing_message());
-    SignedControlReceipt {
-        content,
-        signature_hex: hex(&signature.to_bytes()),
-    }
-}
-
-fn submission(
-    key: &str,
-    affirmative: u32,
-    created_at_unix_seconds: u64,
-) -> ConsumerSubmissionCommand {
-    ConsumerSubmissionCommand {
-        idempotency_key: key.to_owned(),
-        created_at_unix_seconds,
-        expected_grant_epoch: 1,
-        snapshot: SnapshotInput {
-            snapshot_epoch: SnapshotEpoch::new("snapshot-v1").unwrap(),
-            subjects: vec![
-                SubjectId::new("alice").unwrap(),
-                SubjectId::new("bob").unwrap(),
-            ],
-            anchors: vec![AnchorDesignation {
-                subject: SubjectId::new("alice").unwrap(),
-                raw_weight: Rational::new(1, 1),
-            }],
-            observations: vec![Observation {
-                source: SubjectId::new("alice").unwrap(),
-                target: SubjectId::new("bob").unwrap(),
-                dependency: ratahq_engine::DependencyId::new("dependency-one").unwrap(),
-                affirmative,
-                adverse: 1,
-            }],
-            display: DisplayAnnex::default(),
-        },
-        evidence: vec![evidence("alice"), evidence("bob")],
-    }
 }
 
 #[derive(Serialize)]

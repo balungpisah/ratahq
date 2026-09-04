@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:ratahq:production-consumer-v1:lifecycle-event-request","type":"object","additionalProperties":false,"required":["event"],"properties":{"event":{"$ref":"urn:ratahq:production-consumer-v1:contribution-common#/$defs/lifecycleEvent"}}}

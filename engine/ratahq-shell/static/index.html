@@ -10,13 +10,15 @@
 <main>
 <h1>RataHQ demo shell</h1>
 <p class="note">Demo only. The browser never holds keys or tokens; this page talks to the shell, the shell talks to RataHQ.</p>
-<label for="body">Trust-operation JSON body</label>
-<textarea id="body" rows="12" spellcheck="false">{"created_at_unix_seconds": 0, "expected_grant_epoch": 0}</textarea>
+<label for="body">Raya-native typed-claim JSON body</label>
+<textarea id="body" rows="12" spellcheck="false">{"raya_act":"mandate_accounted","rung":"role","intended_use":"living_record","authority":"app","subject":"alice","actor":"alice","recorded_at":"2026-09-01T10:00:00Z","receipt":"receipt-demo-one","context_ref":"kegiatan-demo","role":"bendahara","period":{"from":"2026-01-01T00:00:00Z","to":"2026-12-31T23:59:59Z"},"evidence":["raya://laporan/demo","raya://pengesahan/demo"],"entitlement":"memegang amanah bendahara","vantage":"witnessed","known_gaps":"off-app work not observed","contest_path":"raya://orang/alice/amanah/case/demo","sensitivity":"member-visible","observed_at":"2026-09-01T10:00:00Z"}</textarea>
+<label for="grant">Owner presentation grant ID</label>
+<input id="grant" type="text" value="owner-grant-demo-00001" autocomplete="off" spellcheck="false">
 <label for="key">Idempotency key (optional — the shell generates one when empty)</label>
 <input id="key" type="text" autocomplete="off" spellcheck="false">
 <div class="row">
 <button id="submit" type="button">Submit</button>
-<button id="poll" type="button">Poll last operation</button>
+<button id="poll" type="button">Read dispute state</button>
 </div>
 <h2>Status</h2>
 <pre id="status" aria-live="polite">idle</pre>

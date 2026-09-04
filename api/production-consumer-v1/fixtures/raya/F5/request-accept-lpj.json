@@ -1,0 +1,24 @@
+{
+  "raya_act": "accept_lpj",
+  "rung": "reviewed_outcome",
+  "intended_use": "living_record",
+  "authority": "human",
+  "subject": "raya://orang/ayu",
+  "actor": "raya://orang/dewi",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-f5-accept-lpj",
+  "context_ref": "raya://ruang/kapur-baru",
+  "claim": "LPJ bendahara examined under the room rule",
+  "outcome": "accepted",
+  "criteria": "all declared receipts reconcile under the room rule",
+  "evidence": [
+    "raya://laporan/kapur-baru/lpj",
+    "raya://pengesahan/kapur-baru/lpj"
+  ],
+  "entitlement": "accepting member acts under the room LPJ rule",
+  "vantage": "direct",
+  "known_gaps": "review was limited to the submitted LPJ and receipts",
+  "contest_path": "raya://orang/ayu/amanah/case/6",
+  "sensitivity": "member-visible",
+  "claimed_at": "2026-09-04T12:00:00Z"
+}

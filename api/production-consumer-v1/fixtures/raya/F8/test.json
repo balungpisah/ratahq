@@ -1,0 +1,21 @@
+{
+  "fixture": "F8",
+  "description": "The owner-presented GET is bound to purpose, recipient, period, and grant; it returns all four named counts per domain plus contract coverage names and no headline scalar.",
+  "required_count_fields": ["affirmation", "attestation", "endorsement", "participation"],
+  "forbidden_headline_fields": ["score", "rating", "rank", "standing", "headline", "total"],
+  "steps": [
+    {
+      "order": 1,
+      "name": "read-owner-presented-projection",
+      "method": "GET",
+      "path": "/api/v1/passport/subjects/raya%3A%2F%2Forang%2Fayu/projection?owner_presentation_grant_id=raya-owner-grant-contribution-2026&purpose=living_record&recipient=raya%3A%2F%2Fruang%2Fkapur-baru&period_starts_at_unix_seconds=1788516000&period_ends_at_unix_seconds=1788523200",
+      "body": null,
+      "request_artifact": "request.http",
+      "headers": {
+        "Authorization": "Bearer <authenticated-consumer-token>",
+        "Accept": "application/json"
+      },
+      "expected": {"status": 200, "state": "observed-activity", "response": "response.json"}
+    }
+  ]
+}

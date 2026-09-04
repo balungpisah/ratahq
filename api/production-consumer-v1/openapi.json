@@ -51,21 +51,34 @@
     "/management/client-lifecycle-operations/{operation_id}": {
       "get":{"operationId":"getClientLifecycleOperation","security":[{"workloadBearer":[]}],"parameters":[{"$ref":"#/components/parameters/OperationId"}],"responses":{"200":{"$ref":"#/components/responses/LifecycleOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
     },
-    "/trust/operations": {
+    "/contribution/typed-claims": {
       "post": {
-        "operationId": "submitTrustInput",
-        "security": [{"workloadBearer": []}],
-        "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/trust-submission-request.schema.json"}}}},
-        "responses": {"200": {"$ref": "#/components/responses/TrustOperation"}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "409": {"$ref": "#/components/responses/Problem"}, "413": {"$ref": "#/components/responses/Problem"}, "415": {"$ref": "#/components/responses/Problem"}, "422": {"$ref": "#/components/responses/Problem"}, "429": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+        "operationId":"submitTypedContributionClaim","security":[{"workloadBearer":[]}],
+        "parameters":[{"$ref":"#/components/parameters/IdempotencyKey"},{"$ref":"#/components/parameters/ExpectedParticipationEpoch"},{"$ref":"#/components/parameters/OwnerPresentationGrantId"}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/typed-claim-request.schema.json"},"examples":{"accountedRole":{"value":{"raya_act":"mandate_accounted","rung":"role","intended_use":"living_record","authority":"app","subject":"raya://member/deliverer","actor":"raya://member/deliverer","recorded_at":"2026-09-04T10:00:00Z","receipt":"raya://receipt/role-one","context_ref":"raya://kegiatan/one","role":"bendahara","period":{"from":"2026-01-01T00:00:00Z","to":"2026-09-04T10:00:00Z"},"evidence":["raya://laporan/one","raya://pengesahan/one"],"entitlement":"memegang amanah bendahara","vantage":"witnessed","known_gaps":"off-app work not observed","contest_path":"raya://orang/deliverer/amanah/case/1","sensitivity":"member-visible","observed_at":"2026-09-04T10:00:00Z"}},"acceptedOutcome":{"value":{"raya_act":"accept_lpj","rung":"reviewed_outcome","intended_use":"living_record","authority":"human","subject":"raya://member/deliverer","actor":"raya://member/accepter","recorded_at":"2026-09-04T11:00:00Z","receipt":"raya://receipt/outcome-one","context_ref":"raya://kegiatan/one","claim":"LPJ examined under the room rule","outcome":"accepted","evidence":["raya://laporan/one","raya://pengesahan/one"],"entitlement":"berhak menerima LPJ kegiatan","vantage":"direct","known_gaps":"off-app work not observed","contest_path":"raya://orang/deliverer/amanah/case/2","sensitivity":"member-visible","claimed_at":"2026-09-04T11:00:00Z"}},"completedFlow":{"value":{"raya_act":"flow_outcome","rung":"reviewed_outcome","intended_use":"living_record","authority":"app","subject":"raya://member/holder","actor":"raya://member/holder","recorded_at":"2026-09-04T12:00:00Z","receipt":"raya://receipt/flow-one","context_ref":"raya://kegiatan/one","claim":"procurement node completed","outcome":"completed","evidence":["raya://flow/node/one"],"entitlement":"memegang amanah alur pengadaan","vantage":"witnessed","known_gaps":"off-app work not observed","contest_path":"raya://orang/holder/amanah/case/1","sensitivity":"member-visible","observed_at":"2026-09-04T12:00:00Z"}}}}}},
+        "responses":{"200":{"description":"Durably admitted typed claim","content":{"application/json":{"schema":{"$ref":"schemas/typed-claim-operation-response.schema.json"},"examples":{"admitted":{"value":{"result":{"operation_id":"0000000000000000000000000000000000000000000000000000000000000000","claim_id":"claim-one","participation_epoch":1,"state":"active"}}}}}}},"409":{"description":"Expected epoch or idempotency conflict","content":{"application/problem+json":{"schema":{"$ref":"schemas/problem.schema.json"},"examples":{"epochMismatch":{"value":{"type":"https://api.ratahq.example/problems/v1/participation-epoch-mismatch","title":"Request conflict","status":409,"code":"participation-epoch-mismatch","detail":"the expected participation epoch is not current","request_id":"rqh-0000000000000001"}}}}}},"422":{"$ref":"#/components/responses/Problem"}}
       }
     },
-    "/trust/operations/{operation_id}": {
+    "/contribution/lifecycle-events": {
+      "post": {
+        "operationId":"submitContributionLifecycleEvent","security":[{"workloadBearer":[]}],
+        "parameters":[{"$ref":"#/components/parameters/IdempotencyKey"},{"$ref":"#/components/parameters/ExpectedParticipationEpoch"}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/lifecycle-event-request.schema.json"},"examples":{"dispute":{"value":{"event":{"event_id":"event-one","target_claim_id":"claim-one","kind":"Dispute","actor":"raya://member/ayu","reason":"subject filed case","occurred_at_unix_seconds":4,"replacement_claim_id":null}}}}}}},
+        "responses":{"200":{"description":"Durably admitted lifecycle event","content":{"application/json":{"schema":{"$ref":"schemas/lifecycle-event-operation-response.schema.json"},"examples":{"disputed":{"value":{"result":{"operation_id":"1111111111111111111111111111111111111111111111111111111111111111","event_id":"event-one","claim_id":"claim-one","participation_epoch":1,"state":"disputed"}}}}}}},"409":{"description":"Expected epoch, event, or idempotency conflict","content":{"application/problem+json":{"schema":{"$ref":"schemas/problem.schema.json"},"examples":{"idempotencyConflict":{"value":{"type":"https://api.ratahq.example/problems/v1/idempotency-conflict","title":"Request conflict","status":409,"code":"idempotency-conflict","detail":"the request conflicts with durable replay state","request_id":"rqh-0000000000000002"}}}}}},"422":{"$ref":"#/components/responses/Problem"}}
+      }
+    },
+    "/passport/subjects/{subject}/projection": {
       "get": {
-        "operationId": "getTrustOperation",
-        "security": [{"workloadBearer": []}],
-        "parameters": [{"$ref": "#/components/parameters/OperationId"}],
-        "responses": {"200": {"$ref": "#/components/responses/TrustOperation"}, "400": {"$ref": "#/components/responses/Problem"}, "401": {"$ref": "#/components/responses/Problem"}, "403": {"$ref": "#/components/responses/Problem"}, "404": {"$ref": "#/components/responses/Problem"}, "503": {"$ref": "#/components/responses/Problem"}}
+        "operationId":"getOwnerPresentedPassportProjection","security":[{"workloadBearer":[]}],
+        "parameters":[{"name":"subject","in":"path","required":true,"schema":{"type":"string","minLength":1}},{"name":"owner_presentation_grant_id","in":"query","required":true,"schema":{"type":"string","minLength":1}},{"name":"purpose","in":"query","required":true,"schema":{"enum":["living_record","standing_evidence","safety"]}},{"name":"recipient","in":"query","required":true,"schema":{"type":"string","minLength":1}},{"name":"period_starts_at_unix_seconds","in":"query","required":true,"schema":{"type":"integer","minimum":0}},{"name":"period_ends_at_unix_seconds","in":"query","required":true,"schema":{"type":"integer","minimum":0}}],
+        "responses":{"200":{"description":"Purpose-, recipient-, period-, and grant-bound derived projection","content":{"application/json":{"schema":{"$ref":"schemas/passport-projection-response.schema.json"},"examples":{"observed":{"value":{"subject":"raya://member/ayu","owner_presentation_grant_id":"grant-one","purpose":"living_record","recipient":"raya://room/satu","period":{"starts_at_unix_seconds":0,"ends_at_unix_seconds":10},"counts_by_domain":{"general":{"affirmation":0,"attestation":0,"endorsement":0,"participation":1}},"coverage_states":["observed-activity"]}}}}}},"422":{"description":"Owner presentation does not bind the requested projection","content":{"application/problem+json":{"schema":{"$ref":"schemas/problem.schema.json"},"examples":{"presentationRefused":{"value":{"type":"https://api.ratahq.example/problems/v1/owner-presentation-refused","title":"Request refused","status":422,"code":"owner-presentation-refused","detail":"no admitted claim binds this subject, purpose, and owner-presented grant","request_id":"rqh-0000000000000003"}}}}}}}
+      }
+    },
+    "/contribution/claims/{claim_id}/dispute-state": {
+      "get": {
+        "operationId":"getContributionDisputeState","security":[{"workloadBearer":[]}],
+        "parameters":[{"name":"claim_id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+        "responses":{"200":{"description":"Contract-named lifecycle state only","content":{"application/json":{"schema":{"$ref":"schemas/dispute-state-response.schema.json"},"examples":{"disputed":{"value":{"claim_id":"claim-one","participation_epoch":1,"state":"disputed","lifecycle_event_ids":["event-one"]}}}}}},"404":{"description":"Claim unavailable in this authority context","content":{"application/problem+json":{"schema":{"$ref":"schemas/problem.schema.json"},"examples":{"notFound":{"value":{"type":"https://api.ratahq.example/problems/v1/claim-not-found","title":"Not found","status":404,"code":"claim-not-found","detail":"claim is unavailable in this authority context","request_id":"rqh-0000000000000004"}}}}}}}
       }
     }
   },
@@ -73,14 +86,15 @@
     "securitySchemes": {"workloadBearer": {"type": "http", "scheme": "bearer"}},
     "parameters": {
       "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": true, "description": "Opaque client-generated key with at least 128 bits from a CSPRNG; syntax alone cannot establish entropy.", "schema": {"type": "string", "minLength": 22, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}},
+      "ExpectedParticipationEpoch": {"name":"Expected-Participation-Epoch","in":"header","required":true,"description":"Current positive participation epoch for the subject claim stream.","schema":{"type":"integer","minimum":1,"maximum":18446744073709551615}},
+      "OwnerPresentationGrantId": {"name":"Owner-Presentation-Grant-Id","in":"header","required":true,"description":"Opaque owner-controlled consent-grant identifier, distinct from the Raya entitlement field that states why the speaker may make the claim.","schema":{"type":"string","minLength":22,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}},
       "OperationId": {"name": "operation_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
       "ClientId": {"name":"client_id","in":"path","required":true,"schema":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"}}
     },
     "responses": {
       "Problem": {"description": "Typed refusal", "content": {"application/problem+json": {"schema": {"$ref": "schemas/problem.schema.json"}}}},
       "OnboardingOperation":{"description":"Completed durable onboarding projection","content":{"application/json":{"schema":{"$ref":"schemas/onboarding-operation-response.schema.json"}}}},
-      "LifecycleOperation":{"description":"Completed durable lifecycle projection","content":{"application/json":{"schema":{"$ref":"schemas/lifecycle-operation-response.schema.json"}}}},
-      "TrustOperation":{"description":"Completed durable trust projection","content":{"application/json":{"schema":{"$ref":"schemas/trust-operation-response.schema.json"}}}}
+      "LifecycleOperation":{"description":"Completed durable lifecycle projection","content":{"application/json":{"schema":{"$ref":"schemas/lifecycle-operation-response.schema.json"}}}}
     }
   }
 }

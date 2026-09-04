@@ -18,14 +18,13 @@ use ratahq_authn::{
     StepUpBoundary,
 };
 use ratahq_engine::{
-    AdmissionPolicySet, AnchorDesignation, AssertedControl, AuthorityGroup, AuthorityGroupId,
-    AuthorityPolicy, ControlReceiptContent, ControllerId, DisplayAnnex, EvidenceEpochId,
-    FirstPartyControlRoster, IssuerId, Observation, OperatorPrincipal, PolicyScopeId, Rational,
-    SignedControlReceipt, SnapshotEpoch, SubjectId,
+    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
+    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
+    SubjectId,
 };
 use ratahq_service::{
-    ApplicationActivationDecision, ApprovedConsumerPackage, ConsumerSubmissionCommand,
-    InitialManagementAuthority, ManagementOnboardingCommand, SnapshotInput,
+    ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
+    ManagementOnboardingCommand,
     client_auth::{
         CLIENT_ASSERTION_TYPE, RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant,
     },
@@ -293,20 +292,56 @@ fn raw_request(
     content_type: &str,
     body: &[u8],
 ) -> std::io::Result<HttpResponse> {
+    raw_request_with_expected_epoch(
+        address,
+        method,
+        path,
+        RawRequestHeaders {
+            bearer,
+            idempotency_keys,
+            expected_epoch: None,
+            content_type,
+        },
+        body,
+    )
+}
+
+struct RawRequestHeaders<'a> {
+    bearer: Option<&'a str>,
+    idempotency_keys: Vec<&'a str>,
+    expected_epoch: Option<u64>,
+    content_type: &'a str,
+}
+
+fn raw_request_with_expected_epoch(
+    address: &str,
+    method: &str,
+    path: &str,
+    headers: RawRequestHeaders<'_>,
+    body: &[u8],
+) -> std::io::Result<HttpResponse> {
     let mut stream = TcpStream::connect(address)?;
     // The parallel replay case intentionally drives twenty authenticated requests through one
     // process. Keep the timeout bounded without making the process boundary depend on host speed.
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
+        headers.content_type,
         body.len()
     )?;
-    if let Some(token) = bearer {
+    if let Some(token) = headers.bearer {
         write!(stream, "Authorization: Bearer {token}\r\n")?;
     }
-    for key in idempotency_keys {
+    for key in headers.idempotency_keys {
         write!(stream, "Idempotency-Key: {key}\r\n")?;
+    }
+    if let Some(epoch) = headers.expected_epoch {
+        write!(stream, "Expected-Participation-Epoch: {epoch}\r\n")?;
+        write!(
+            stream,
+            "Owner-Presentation-Grant-Id: owner-grant-process-001\r\n"
+        )?;
     }
     stream.write_all(b"\r\n")?;
     stream.write_all(body)?;
@@ -432,16 +467,84 @@ fn onboard_second(fixture: &Fixture, manager: &str, key: &str) -> HttpResponse {
     .unwrap()
 }
 
-fn submit(fixture: &Fixture, consumer: &str, key: &str, affirmative: u32) -> HttpResponse {
-    let command = submission(key, affirmative, fixture.now);
+fn typed_claim(key: &str, variant: u32) -> Value {
+    json!({
+        "raya_act": "mandate_accounted",
+        "rung": "role",
+        "intended_use": "living_record",
+        "authority": "app",
+        "subject": "alice",
+        "actor": "alice",
+        "recorded_at": "2026-09-01T10:00:00Z",
+        "receipt": format!("receipt-{key}"),
+        "context_ref": "kegiatan-process",
+        "role": "bendahara",
+        "period": {"from": "2026-01-01T00:00:00Z", "to": "2026-12-31T23:59:59Z"},
+        "evidence": ["raya://laporan/process", "raya://pengesahan/process"],
+        "entitlement": "memegang amanah bendahara",
+        "vantage": "witnessed",
+        "known_gaps": format!("process variant {variant}"),
+        "contest_path": "raya://orang/alice/amanah/case/process",
+        "sensitivity": "member-visible",
+        "observed_at": "2026-09-01T10:00:00Z"
+    })
+}
+
+fn submit_with_epoch(
+    fixture: &Fixture,
+    consumer: &str,
+    key: &str,
+    variant: u32,
+    expected_epoch: u64,
+) -> HttpResponse {
+    let body = serde_json::to_vec(&typed_claim(key, variant)).unwrap();
     let idempotency_key = idempotency(key);
-    request_with_idempotency(
+    raw_request_with_expected_epoch(
         &fixture.address,
         "POST",
-        "/api/v1/trust/operations",
-        Some(consumer),
-        Some(&idempotency_key),
-        Some(&public_command_bytes(&command)),
+        "/api/v1/contribution/typed-claims",
+        RawRequestHeaders {
+            bearer: Some(consumer),
+            idempotency_keys: vec![&idempotency_key],
+            expected_epoch: Some(expected_epoch),
+            content_type: "application/json",
+        },
+        &body,
+    )
+    .unwrap()
+}
+
+fn submit(fixture: &Fixture, consumer: &str, key: &str, variant: u32) -> HttpResponse {
+    submit_with_epoch(fixture, consumer, key, variant, 1)
+}
+
+fn lifecycle_event(claim_id: &str, event_id: &str, reason: &str, now: u64) -> Value {
+    json!({
+        "event": {
+            "event_id": event_id,
+            "target_claim_id": claim_id,
+            "kind": "Dispute",
+            "actor": "alice",
+            "reason": reason,
+            "occurred_at_unix_seconds": now,
+            "replacement_claim_id": null
+        }
+    })
+}
+
+fn submit_lifecycle(fixture: &Fixture, consumer: &str, key: &str, body: &Value) -> HttpResponse {
+    let idempotency_key = idempotency(key);
+    raw_request_with_expected_epoch(
+        &fixture.address,
+        "POST",
+        "/api/v1/contribution/lifecycle-events",
+        RawRequestHeaders {
+            bearer: Some(consumer),
+            idempotency_keys: vec![&idempotency_key],
+            expected_epoch: Some(1),
+            content_type: "application/json",
+        },
+        &serde_json::to_vec(body).unwrap(),
     )
     .unwrap()
 }
@@ -754,53 +857,6 @@ fn approvals(prefix: &str) -> RecordedApprovals {
     .unwrap()
 }
 
-fn evidence(subject: &str) -> SignedControlReceipt {
-    let content = ControlReceiptContent {
-        issuer: IssuerId::new("issuer-control").unwrap(),
-        subject: SubjectId::new(subject).unwrap(),
-        evidence_epoch: EvidenceEpochId::new("evidence-v1").unwrap(),
-        policy_scope: PolicyScopeId::new("policy-v1").unwrap(),
-        asserted_control: AssertedControl::Independent,
-    };
-    let signature = signing_key(31).sign(&content.signing_message());
-    SignedControlReceipt {
-        content,
-        signature_hex: hex(&signature.to_bytes()),
-    }
-}
-
-fn submission(
-    key: &str,
-    affirmative: u32,
-    created_at_unix_seconds: u64,
-) -> ConsumerSubmissionCommand {
-    ConsumerSubmissionCommand {
-        idempotency_key: key.to_owned(),
-        created_at_unix_seconds,
-        expected_grant_epoch: 1,
-        snapshot: SnapshotInput {
-            snapshot_epoch: SnapshotEpoch::new("snapshot-v1").unwrap(),
-            subjects: vec![
-                SubjectId::new("alice").unwrap(),
-                SubjectId::new("bob").unwrap(),
-            ],
-            anchors: vec![AnchorDesignation {
-                subject: SubjectId::new("alice").unwrap(),
-                raw_weight: Rational::new(1, 1),
-            }],
-            observations: vec![Observation {
-                source: SubjectId::new("alice").unwrap(),
-                target: SubjectId::new("bob").unwrap(),
-                dependency: ratahq_engine::DependencyId::new("dependency-one").unwrap(),
-                affirmative,
-                adverse: 1,
-            }],
-            display: DisplayAnnex::default(),
-        },
-        evidence: vec![evidence("alice"), evidence("bob")],
-    }
-}
-
 #[derive(Serialize)]
 struct BootstrapFile<'a> {
     registration: &'a RegisteredWorkloadClient,
@@ -1003,7 +1059,6 @@ fn boundary_routes_fixtures_shapes_headers() {
     for (path, bytes, bearer, key) in [
         ("/api/v1/token", include_bytes!("../../../api/production-consumer-v1/fixtures/negative/token-request-unknown-field.json").as_slice(), None, None),
         ("/api/v1/management/applications", include_bytes!("../../../api/production-consumer-v1/fixtures/negative/management-onboarding-request-unknown-field.json").as_slice(), Some(manager.as_str()), Some("FixtureNegativeOnboard1")),
-        ("/api/v1/trust/operations", include_bytes!("../../../api/production-consumer-v1/fixtures/negative/trust-submission-request-open-observation.json").as_slice(), Some(manager.as_str()), Some("FixtureNegativeTrust___1")),
         (&format!("/api/v1/management/clients/{}/lifecycle", fixture.names.consumer_client), include_bytes!("../../../api/production-consumer-v1/fixtures/negative/client-lifecycle-request-padded-key.json").as_slice(), Some(manager.as_str()), Some("FixtureNegativeLifecycle1")),
     ] {
         let response = request_with_idempotency(&fixture.address, "POST", path, bearer, key, Some(bytes)).unwrap();
@@ -1044,34 +1099,54 @@ fn boundary_routes_fixtures_shapes_headers() {
     assert_eq!(fetched_onboarding.body, onboarding.body);
 
     let consumer = access_token(&fixture.consumer_token("boundary-consumer-shape"));
-    let trust = submit(&fixture, &consumer, "boundary-trust-shape", 3);
-    assert_eq!(trust.status, 200, "{}", value(&trust));
-    let trust_json = value(&trust);
-    for field in [
-        "operation_id",
-        "client_id",
-        "workload_id",
-        "application_id",
-        "tenant_id",
-        "evidence_admission",
-        "manifest",
-        "contextual_orientation",
-    ] {
+    let claim = submit(&fixture, &consumer, "boundary-claim-shape", 3);
+    assert_eq!(claim.status, 200, "{}", value(&claim));
+    let claim_json = value(&claim);
+    for field in ["operation_id", "claim_id", "participation_epoch", "state"] {
         assert!(
-            trust_json["result"].get(field).is_some(),
-            "missing trust {field}"
+            claim_json["result"].get(field).is_some(),
+            "missing typed-claim {field}"
         );
     }
-    let trust_id = trust_json["result"]["operation_id"].as_str().unwrap();
-    let fetched_trust = request(
+    let claim_id = claim_json["result"]["claim_id"].as_str().unwrap();
+    let event_body = lifecycle_event(
+        claim_id,
+        "event-boundary-shape",
+        "shape exercise",
+        fixture.now,
+    );
+    let event = submit_lifecycle(&fixture, &consumer, "boundary-event-shape", &event_body);
+    assert_eq!(event.status, 200, "{}", value(&event));
+    for field in [
+        "operation_id",
+        "event_id",
+        "claim_id",
+        "participation_epoch",
+        "state",
+    ] {
+        assert!(value(&event)["result"].get(field).is_some());
+    }
+    let dispute = request(
         &fixture.address,
         "GET",
-        &format!("/api/v1/trust/operations/{trust_id}"),
+        &format!("/api/v1/contribution/claims/{claim_id}/dispute-state"),
         Some(&consumer),
         None,
     )
     .unwrap();
-    assert_eq!(fetched_trust.body, trust.body);
+    assert_eq!(dispute.status, 200, "{}", value(&dispute));
+    assert_eq!(value(&dispute)["state"], "disputed");
+
+    let projection = request(
+        &fixture.address,
+        "GET",
+        "/api/v1/passport/subjects/alice/projection?owner_presentation_grant_id=owner-grant-process-001&purpose=living_record&recipient=kegiatan-process&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1798761599",
+        Some(&consumer),
+        None,
+    )
+    .unwrap();
+    assert_eq!(projection.status, 200, "{}", value(&projection));
+    assert_eq!(value(&projection)["subject"], "alice");
 
     let rotate = json!({
         "created_at_unix_seconds": fixture.now, "expected_client_epoch": 1,
@@ -1123,8 +1198,10 @@ fn boundary_routes_fixtures_shapes_headers() {
         &token,
         &onboarding,
         &fetched_onboarding,
-        &trust,
-        &fetched_trust,
+        &claim,
+        &event,
+        &dispute,
+        &projection,
         &lifecycle,
         &fetched_lifecycle,
         &boundary,
@@ -1254,33 +1331,38 @@ fn boundary_idempotency_and_parallel_replay() {
     fixture.restart_process();
     let after_restart = submit(&fixture, &consumer, "same-request-idem", 3);
     assert_eq!(first.body, after_restart.body);
-    let trust_id = value(&first)["result"]["operation_id"]
+    let claim_id = value(&first)["result"]["claim_id"]
         .as_str()
         .unwrap()
         .to_owned();
     let fetched = request(
         &fixture.address,
         "GET",
-        &format!("/api/v1/trust/operations/{trust_id}"),
+        &format!("/api/v1/contribution/claims/{claim_id}/dispute-state"),
         Some(&consumer),
         None,
     )
     .unwrap();
-    assert_eq!(first.body, fetched.body);
+    assert_eq!(fetched.status, 200, "{}", value(&fetched));
+    assert_eq!(value(&fetched)["claim_id"], claim_id);
 
     let parallel_key = idempotency("parallel-twenty");
-    let parallel_body = public_command_bytes(&submission("parallel-twenty", 3, fixture.now));
+    let parallel_body = serde_json::to_vec(&typed_claim("parallel-twenty", 3)).unwrap();
     let responses = thread::scope(|scope| {
         (0..20)
             .map(|_| {
                 scope.spawn(|| {
-                    request_with_idempotency(
+                    raw_request_with_expected_epoch(
                         &fixture.address,
                         "POST",
-                        "/api/v1/trust/operations",
-                        Some(&consumer),
-                        Some(&parallel_key),
-                        Some(&parallel_body),
+                        "/api/v1/contribution/typed-claims",
+                        RawRequestHeaders {
+                            bearer: Some(&consumer),
+                            idempotency_keys: vec![&parallel_key],
+                            expected_epoch: Some(1),
+                            content_type: "application/json",
+                        },
+                        &parallel_body,
                     )
                     .unwrap()
                 })
@@ -1363,7 +1445,7 @@ fn boundary_auth_tenants_and_gets() {
     let no_token = request(
         &fixture.address,
         "GET",
-        &format!("/api/v1/trust/operations/{}", "a".repeat(64)),
+        "/api/v1/contribution/claims/receipt-auth-missing/dispute-state",
         None,
         None,
     )
@@ -1396,11 +1478,15 @@ fn boundary_auth_tenants_and_gets() {
         value(&first_shared_key)["result"]["operation_id"],
         value(&second_shared_key)["result"]["operation_id"]
     );
-    let first_id = value(&first_operation)["result"]["operation_id"]
+    let first_id = value(&first_operation)["result"]["claim_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let second_id = value(&second_operation)["result"]["operation_id"]
+    let first_operation_id = value(&first_operation)["result"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second_id = value(&second_operation)["result"]["claim_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1409,44 +1495,32 @@ fn boundary_auth_tenants_and_gets() {
             &request(
                 &fixture.address,
                 "GET",
-                &format!("/api/v1/trust/operations/{id}"),
+                &format!("/api/v1/contribution/claims/{id}/dispute-state"),
                 Some(token),
                 None,
             )
             .unwrap(),
             404,
-            "operation-not-found",
+            "claim-not-found",
         );
     }
     assert_problem(
         &request(
             &fixture.address,
             "GET",
-            "/api/v1/trust/operations/not-hex",
-            Some(&consumer),
-            None,
-        )
-        .unwrap(),
-        400,
-        "malformed-request",
-    );
-    assert_problem(
-        &request(
-            &fixture.address,
-            "GET",
-            &format!("/api/v1/trust/operations/{}", "f".repeat(64)),
+            "/api/v1/contribution/claims/not-present/dispute-state",
             Some(&consumer),
             None,
         )
         .unwrap(),
         404,
-        "operation-not-found",
+        "claim-not-found",
     );
     assert_problem(
         &request(
             &fixture.address,
             "GET",
-            &format!("/api/v1/management/operations/{first_id}"),
+            &format!("/api/v1/management/operations/{first_operation_id}"),
             Some(&manager),
             None,
         )

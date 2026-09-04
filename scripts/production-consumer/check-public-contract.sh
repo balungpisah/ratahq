@@ -49,10 +49,8 @@ mapping = {
  "token-response":"token-response.schema.json",
  "management-onboarding-request":"management-onboarding-request.schema.json",
  "client-lifecycle-request":"client-lifecycle-request.schema.json",
- "trust-submission-request":"trust-submission-request.schema.json",
  "onboarding-operation-response":"onboarding-operation-response.schema.json",
  "lifecycle-operation-response":"lifecycle-operation-response.schema.json",
- "trust-operation-response":"trust-operation-response.schema.json",
  "problem":"problem.schema.json",
 }
 for category, should_pass in (("positive", True), ("boundary", True), ("negative", False)):
@@ -74,37 +72,6 @@ for category, should_pass in (("positive", True), ("boundary", True), ("negative
         if valid != should_pass:
             raise SystemExit(f"PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: fixture expectation failed: {fixture.relative_to(root)}")
 
-trust_schema = documents[(schemas / "trust-operation-response.schema.json").resolve()]
-registry = Registry()
-for candidate, document in documents.items():
-    if isinstance(document, dict) and "$schema" in document:
-        resource = Resource.from_contents(document)
-        registry = registry.with_resource(candidate.as_uri(), resource)
-        if "$id" in document: registry = registry.with_resource(document["$id"], resource)
-trust_validator = jsonschema.Draft202012Validator(trust_schema, registry=registry)
-abstained = documents[(root / "fixtures" / "positive" / "trust-operation-response.json").resolve()]
-available = json.loads(json.dumps(abstained))
-channel = available["result"]["contextual_orientation"]
-channel["coverage"] = {"eligible_subject_count": 1, "oriented_subject_count": 1}
-channel["lineage"]["candidate_id"] = "social-r1of2-d1-l4-trim2--confidence-n4-delta1of20"
-channel["lineage"]["technical_advancement_package_sha256"] = "sha256:" + "a" * 64
-channel["lineage"]["external_authorization_id"] = "external-release:test"
-channel["lineage"]["method_release"] = "method-release:test"
-channel["lineage"]["parameter_set_id"] = "parameter-set:test"
-channel["outcome"] = {"status": "available", "orientations": {"alice": {
-    "orientation": "supportive", "confidence": "moderate", "graph_evidence_sufficiency": "adequate"
-}}}
-if list(trust_validator.iter_errors(available)):
-    raise SystemExit("PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: typed available contextual outcome is invalid")
-unauthorized_available = json.loads(json.dumps(available))
-unauthorized_available["result"]["contextual_orientation"]["lineage"]["external_authorization_id"] = None
-if not list(trust_validator.iter_errors(unauthorized_available)):
-    raise SystemExit("PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: available outcome lacked external authorization")
-legacy = json.loads(json.dumps(abstained))
-legacy["result"]["abstention_reason"] = "propagation-not-authorized"
-if not list(trust_validator.iter_errors(legacy)):
-    raise SystemExit("PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: legacy root abstention field was accepted")
-
 openapi = documents[(root / "openapi.json").resolve()]
 if openapi.get("openapi") != "3.1.2" or openapi.get("servers") != [{"url":"/api/v1"}]:
     raise SystemExit("PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: OpenAPI version/server drift")
@@ -113,6 +80,11 @@ if any(path.startswith("/v1") for path in openapi["paths"]):
 header = openapi["components"]["parameters"]["IdempotencyKey"]["schema"]
 if header != {"type":"string","minLength":22,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}:
     raise SystemExit("PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: idempotency profile drift")
+owner_header = openapi["components"]["parameters"]["OwnerPresentationGrantId"]
+if owner_header.get("name") != "Owner-Presentation-Grant-Id" or owner_header.get("in") != "header" or owner_header.get("required") is not True:
+    raise SystemExit("PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: owner presentation grant header drift")
+if owner_header.get("schema") != header:
+    raise SystemExit("PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: opaque owner grant syntax profile drift")
 
 consumer = consumer_path.read_text()
 block = consumer.split("pub const CONSUMER_PROBLEM_CODES",1)[1].split("pub(crate) fn consumer_problem_status",1)[0]

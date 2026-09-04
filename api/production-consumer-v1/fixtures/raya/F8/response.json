@@ -1,0 +1,25 @@
+{
+  "subject": "raya://orang/ayu",
+  "owner_presentation_grant_id": "raya-owner-grant-contribution-2026",
+  "purpose": "living_record",
+  "recipient": "raya://ruang/kapur-baru",
+  "period": {
+    "starts_at_unix_seconds": 1788516000,
+    "ends_at_unix_seconds": 1788523200
+  },
+  "counts_by_domain": {
+    "2512@ISCO-08": {
+      "affirmation": 0,
+      "attestation": 1,
+      "endorsement": 1,
+      "participation": 0
+    },
+    "general": {
+      "affirmation": 1,
+      "attestation": 0,
+      "endorsement": 0,
+      "participation": 1
+    }
+  },
+  "coverage_states": ["observed-activity"]
+}

@@ -13,17 +13,15 @@ use axum::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use ratahq_api::consumer::{ConsumerAppState, consumer_router, consumer_router_with_limit};
-use ratahq_api::dto::{
-    ClientLifecycleRequest, ConsumerSubmissionRequest, ManagementOnboardingRequest,
-};
+use ratahq_api::dto::{ClientLifecycleRequest, ManagementOnboardingRequest};
 use ratahq_authn::{
     AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
     ProviderRouteRegistry, StepUpBoundary,
 };
 use ratahq_engine::{
-    AdmissionPolicySet, AssertedControl, AuthorityGroup, AuthorityGroupId, AuthorityPolicy,
-    ControlReceiptContent, ControllerId, DisplayAnnex, EvidenceEpochId, FirstPartyControlRoster,
-    IssuerId, OperatorPrincipal, PolicyScopeId, SignedControlReceipt, SubjectId,
+    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
+    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
+    SubjectId,
 };
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
@@ -244,56 +242,6 @@ fn admission_policies() -> AdmissionPolicySet {
     AdmissionPolicySet::new(policies).unwrap()
 }
 
-fn threshold_two_admission_policies() -> AdmissionPolicySet {
-    let groups = BTreeMap::from([
-        (
-            AuthorityGroupId::new("authority-http-one").unwrap(),
-            AuthorityGroup {
-                members: BTreeMap::from([(
-                    IssuerId::new("issuer-http-control").unwrap(),
-                    signing_key(31)
-                        .verifying_key()
-                        .as_bytes()
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect(),
-                )]),
-            },
-        ),
-        (
-            AuthorityGroupId::new("authority-http-two").unwrap(),
-            AuthorityGroup {
-                members: BTreeMap::from([(
-                    IssuerId::new("issuer-http-control-two").unwrap(),
-                    signing_key(32)
-                        .verifying_key()
-                        .as_bytes()
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect(),
-                )]),
-            },
-        ),
-    ]);
-    let policies = ["alice", "bob"]
-        .into_iter()
-        .map(|subject| {
-            let subject = SubjectId::new(subject).unwrap();
-            let policy = AuthorityPolicy::new(
-                OperatorPrincipal::new(OPERATOR).unwrap(),
-                subject.clone(),
-                EvidenceEpochId::new("evidence-http-v1").unwrap(),
-                PolicyScopeId::new("policy-http-v1").unwrap(),
-                groups.clone(),
-                2,
-            )
-            .unwrap();
-            (subject, policy)
-        })
-        .collect();
-    AdmissionPolicySet::new(policies).unwrap()
-}
-
 fn initial_authority(at: u64) -> InitialManagementAuthority {
     InitialManagementAuthority {
         registration: RegisteredWorkloadClient {
@@ -426,16 +374,6 @@ async fn app() -> Router {
     )
 }
 
-async fn threshold_two_app() -> Router {
-    consumer_router(
-        ConsumerAppState::new(
-            initialized_service_with_policies(threshold_two_admission_policies()).await,
-            "https://api.ratahq.test",
-        )
-        .unwrap(),
-    )
-}
-
 fn base64url(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut output = String::new();
@@ -529,218 +467,20 @@ async fn token(app: &Router, client: &str, key_id: &str, seed: u8) -> String {
     response["access_token"].as_str().unwrap().to_owned()
 }
 
-async fn onboard(
-    app: &Router,
-    manager: &str,
-    application: &str,
-    _client: &str,
-    _seed: u8,
-) -> Value {
-    let body = json!({
-        "idempotency_key": format!("onboard-{application}"),
-        "created_at_unix_seconds": now(),
-        "application_id": application,
-    });
-    let (status, _, response) = send(
-        app,
-        command_request("/api/v1/management/applications", body, manager),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    response
-}
-
-fn evidence(subject: &str) -> SignedControlReceipt {
-    let content = ControlReceiptContent {
-        issuer: IssuerId::new("issuer-http-control").unwrap(),
-        subject: SubjectId::new(subject).unwrap(),
-        evidence_epoch: EvidenceEpochId::new("evidence-http-v1").unwrap(),
-        policy_scope: PolicyScopeId::new("policy-http-v1").unwrap(),
-        asserted_control: AssertedControl::Independent,
-    };
-    let signature = signing_key(31).sign(&content.signing_message());
-    SignedControlReceipt {
-        content,
-        signature_hex: signature
-            .to_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    }
-}
-
-fn submission(key: &str, affirmative: u32) -> Value {
-    json!({
-        "idempotency_key": key,
-        "created_at_unix_seconds": now(),
-        "expected_grant_epoch": 1,
-        "snapshot": {
-            "snapshot_epoch": "snapshot-http-v1",
-            "subjects": ["alice", "bob"],
-            "anchors": [{"subject": "alice", "raw_weight": "1/1"}],
-            "observations": [{
-                "source": "alice",
-                "target": "bob",
-                "dependency": "dependency-http-one",
-                "affirmative": affirmative,
-                "adverse": 1
-            }],
-            "display": DisplayAnnex::default(),
-        },
-        "evidence": [evidence("alice"), evidence("bob")],
-    })
-}
-
 #[tokio::test]
-async fn v1_routes_use_only_the_owning_service() {
+async fn retired_pair_count_routes_are_not_supported() {
     let app = app().await;
-    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
-    let onboarded = onboard(
-        &app,
-        &manager,
-        "application-http-consumer",
-        "client-http-consumer",
-        12,
-    )
-    .await;
-    assert_eq!(
-        onboarded["result"]["application_id"],
-        "application-http-consumer"
-    );
-    let consumer = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
-    let command = submission("submit-http-one", 3);
-    let (status, _, first) = send(
-        &app,
-        command_request("/api/v1/trust/operations", command.clone(), &consumer),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    let contextual = &first["result"]["contextual_orientation"];
-    assert_eq!(contextual["outcome"]["status"], "abstained");
-    assert_eq!(
-        contextual["outcome"]["reason"],
-        "propagation-not-authorized"
-    );
-    assert_eq!(contextual["coverage"]["eligible_subject_count"], 0);
-    assert_eq!(contextual["coverage"]["oriented_subject_count"], 0);
-    assert_eq!(
-        contextual["lineage"]["candidate_id"],
-        "social-r1of2-d1-l4-trim2--confidence-n4-delta1of20"
-    );
-    assert!(contextual["lineage"]["technical_advancement_package_sha256"].is_null());
-    assert!(contextual["lineage"]["external_authorization_id"].is_null());
-    assert_eq!(
-        contextual["lineage"]["input_manifest_sha256"],
-        first["result"]["manifest"]["mechanism_sha256"]
-    );
-    assert_eq!(
-        first["result"]["manifest"]["mechanism"]["execution_authorization"],
-        "withheld"
-    );
-    let audit = &first["result"]["evidence_admission"];
-    assert_eq!(audit["policies"].as_object().unwrap().len(), 2);
-    assert_eq!(audit["signed_receipts"].as_array().unwrap().len(), 2);
-    for receipt in audit["signed_receipts"].as_array().unwrap() {
-        for field in ["subject", "issuer"] {
-            ratahq_service::validate_consumer_identifier(receipt[field].as_str().unwrap()).unwrap();
-        }
-        assert!(
-            receipt["signed_receipt_sha256"]
-                .as_str()
-                .unwrap()
-                .starts_with("sha256:")
-        );
-        assert!(
-            receipt["content_evidence_sha256"]
-                .as_str()
-                .unwrap()
-                .starts_with("sha256:")
-        );
-        assert_eq!(receipt["occurrence_count"], 1);
-    }
-    let mut normalized = first.clone();
-    normalized["result"]["operation_id"] =
-        json!("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
-    let mut golden: Value = serde_json::from_str(include_str!(
-        "../../../api/production-consumer-v1/fixtures/positive/trust-operation-response.json"
-    ))
-    .unwrap();
-    golden["result"]["contextual_orientation"]["lineage"]["candidate_id"] =
-        json!("social-r1of2-d1-l4-trim2--confidence-n4-delta1of20");
-    golden["result"]["contextual_orientation"]["lineage"]["technical_advancement_package_sha256"] =
-        Value::Null;
-    golden["result"]["contextual_orientation"]["lineage"]["external_authorization_id"] =
-        Value::Null;
-    assert_eq!(normalized, golden);
-
-    let (status, _, replay) = send(
-        &app,
-        command_request("/api/v1/trust/operations", command, &consumer),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(first, replay);
-
-    let long_display_key = "x".repeat(129);
-    let mut display_command = submission("display-http-long-key", 3);
-    display_command["snapshot"]["display"] =
-        json!({"subject_labels": {(long_display_key.clone()): "long display label"}});
-    let (status, _, displayed) = send(
-        &app,
-        command_request("/api/v1/trust/operations", display_command, &consumer),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{displayed}");
-    assert_eq!(
-        displayed["result"]["manifest"]["display"]["subject_labels"][&long_display_key],
-        "long display label"
-    );
-    let operation_id = first["result"]["operation_id"].as_str().unwrap();
-    let (status, _, recovered) = send(
-        &app,
-        request(
+    for (method, path) in [
+        ("POST", "/api/v1/trust/operations"),
+        (
             "GET",
-            &format!("/api/v1/trust/operations/{operation_id}"),
-            Body::empty(),
-            Some(&consumer),
+            "/api/v1/trust/operations/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(first, recovered);
-
-    let (status, _, _) = send(
-        &app,
-        request("POST", "/api/v1/artifact", "{}", Some(&consumer)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn insufficient_authority_groups_preserve_the_exact_engine_reason_over_http() {
-    let app = threshold_two_app().await;
-    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
-    onboard(
-        &app,
-        &manager,
-        "application-http-consumer",
-        "client-http-consumer",
-        12,
-    )
-    .await;
-    let consumer = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
-    let (status, _, body) = send(
-        &app,
-        command_request(
-            "/api/v1/trust/operations",
-            submission("threshold-http", 3),
-            &consumer,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(body["code"], "admission-authority-threshold-unmet");
+    ] {
+        let (status, _, body) = send(&app, request(method, path, "{}", None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "not-found");
+    }
 }
 
 #[tokio::test]
@@ -793,7 +533,7 @@ async fn malformed_and_oversized_requests_refuse_before_domain_work() {
 
     let mut duplicate_authorization = request(
         "GET",
-        "/api/v1/trust/operations/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "/api/v1/contribution/claims/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/dispute-state",
         Body::empty(),
         Some("first-token"),
     );
@@ -824,100 +564,6 @@ async fn malformed_and_oversized_requests_refuse_before_domain_work() {
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(body["code"], "payload-too-large");
-}
-
-#[tokio::test]
-async fn authority_isolation_conflict_and_forgery_problems_are_stable() {
-    let app = app().await;
-    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
-    onboard(
-        &app,
-        &manager,
-        "application-http-consumer",
-        "client-http-consumer",
-        12,
-    )
-    .await;
-    let token_a = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
-
-    let command = submission("isolation-http", 3);
-    let (status, _, original) = send(
-        &app,
-        command_request("/api/v1/trust/operations", command, &token_a),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{original}");
-    let operation = original["result"]["operation_id"].as_str().unwrap();
-
-    let (status, _, body) = send(
-        &app,
-        command_request(
-            "/api/v1/trust/operations",
-            submission("isolation-http", 4),
-            &token_a,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["code"], "idempotency-conflict");
-
-    let mut stale = submission("stale-authority-http", 3);
-    stale["expected_grant_epoch"] = Value::from(99);
-    let (status, _, body) = send(
-        &app,
-        command_request("/api/v1/trust/operations", stale, &token_a),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["code"], "authority-stale");
-
-    let (status, _, body) = send(
-        &app,
-        request(
-            "GET",
-            &format!("/api/v1/trust/operations/{operation}"),
-            Body::empty(),
-            Some(&manager),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "access_token_scope_insufficient");
-
-    let (status, _, body) = send(
-        &app,
-        command_request(
-            "/api/v1/trust/operations",
-            submission("invalid-token", 3),
-            "not-a-token",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["code"], "invalid-token");
-
-    let mut forged = submission("forged-authority", 3);
-    forged["tenant_id"] = Value::String("tenant-attacker".to_owned());
-    forged["production_authorized"] = Value::Bool(true);
-    let (status, _, body) = send(
-        &app,
-        command_request("/api/v1/trust/operations", forged, &token_a),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["code"], "malformed-request");
-
-    let maintenance_only = Request::builder()
-        .method("POST")
-        .uri("/api/v1/trust/operations")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("x-maintenance-token", "forged-maintenance-token")
-        .header("idempotency-key", "maintenance-forgery")
-        .body(Body::from(submission("maintenance-forgery", 3).to_string()))
-        .unwrap();
-    let (status, _, body) = send(&app, maintenance_only).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["code"], "invalid-token");
 }
 
 #[tokio::test]
@@ -1096,15 +742,21 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
         paths.keys().cloned().collect::<BTreeSet<_>>(),
         BTreeSet::from([
             "/management/applications".to_owned(),
+            "/contribution/claims/{claim_id}/dispute-state".to_owned(),
+            "/contribution/lifecycle-events".to_owned(),
+            "/contribution/typed-claims".to_owned(),
             "/management/client-lifecycle-operations/{operation_id}".to_owned(),
             "/management/clients/{client_id}/lifecycle".to_owned(),
             "/management/operations/{operation_id}".to_owned(),
             "/token".to_owned(),
-            "/trust/operations".to_owned(),
-            "/trust/operations/{operation_id}".to_owned(),
+            "/passport/subjects/{subject}/projection".to_owned(),
         ])
     );
-    for path in ["/management/applications", "/trust/operations"] {
+    for path in [
+        "/management/applications",
+        "/contribution/typed-claims",
+        "/contribution/lifecycle-events",
+    ] {
         assert_eq!(
             paths[path]["post"]["parameters"][0]["$ref"],
             "#/components/parameters/IdempotencyKey"
@@ -1131,14 +783,6 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
             .into_command("golden-key".to_owned())
             .idempotency_key,
         "golden-key"
-    );
-
-    let mut trust = submission("not-in-body", 3);
-    trust.as_object_mut().unwrap().remove("idempotency_key");
-    let wire: ConsumerSubmissionRequest = serde_json::from_value(trust).unwrap();
-    assert_eq!(
-        wire.into_command("trust-golden".to_owned()).idempotency_key,
-        "trust-golden"
     );
 
     let lifecycle: ClientLifecycleRequest = serde_json::from_str(include_str!(

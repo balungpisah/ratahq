@@ -1,4 +1,4 @@
-//! Demo role: unauthenticated, rate-limited trust submission and polling.
+//! Demo role: unauthenticated, rate-limited typed-claim submission and dispute reads.
 //!
 //! The demo role never touches management routes: it holds only the public
 //! upstream client. Request bodies are bounded (1 MiB layer) and never
@@ -15,14 +15,16 @@ use serde::Deserialize;
 
 use crate::{
     app::ShellState,
-    config::{generate_idempotency_key, valid_idempotency_key, valid_operation_id},
+    config::{generate_idempotency_key, valid_idempotency_key},
     error::{map_client_error, problem_response},
 };
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitBody {
-    operation: serde_json::Value,
+    claim: serde_json::Value,
+    expected_participation_epoch: u64,
+    owner_presentation_grant_id: String,
     idempotency_key: Option<String>,
 }
 
@@ -70,10 +72,14 @@ pub async fn submit(State(state): State<ShellState>, headers: HeaderMap, body: B
         },
     };
     let client = state.public_client();
-    let operation = parsed.operation;
+    let claim = parsed.claim;
+    let expected_epoch = parsed.expected_participation_epoch;
+    let owner_grant_id = parsed.owner_presentation_grant_id;
     let header_key = key.clone();
-    let result =
-        tokio::task::spawn_blocking(move || client.submit(&operation, Some(key.as_str()))).await;
+    let result = tokio::task::spawn_blocking(move || {
+        client.submit_typed_claim(&claim, expected_epoch, &owner_grant_id, Some(key.as_str()))
+    })
+    .await;
     match result {
         Ok(Ok(value)) => {
             // Body is the upstream JSON unchanged; the key travels in a header.
@@ -98,18 +104,13 @@ pub async fn submit(State(state): State<ShellState>, headers: HeaderMap, body: B
     }
 }
 
-pub async fn poll(State(state): State<ShellState>, Path(operation_id): Path<String>) -> Response {
+pub async fn dispute_state(
+    State(state): State<ShellState>,
+    Path(claim_id): Path<String>,
+) -> Response {
     let request_id = state.request_id();
-    if !valid_operation_id(&operation_id) {
-        return problem_response(
-            StatusCode::BAD_REQUEST,
-            "malformed-request",
-            "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
-            &request_id,
-        );
-    }
     let client = state.public_client();
-    let result = tokio::task::spawn_blocking(move || client.get(&operation_id)).await;
+    let result = tokio::task::spawn_blocking(move || client.get_dispute_state(&claim_id)).await;
     match result {
         Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
         Ok(Err(error)) => {

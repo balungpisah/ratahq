@@ -126,8 +126,11 @@ impl ShellState {
 
 pub fn build_router(state: ShellState) -> axum::Router {
     let demo_routes = axum::Router::new()
-        .route("/trust/operations", post(demo::submit))
-        .route("/trust/operations/{operation_id}", get(demo::poll))
+        .route("/contribution/typed-claims", post(demo::submit))
+        .route(
+            "/contribution/claims/{claim_id}/dispute-state",
+            get(demo::dispute_state),
+        )
         .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),

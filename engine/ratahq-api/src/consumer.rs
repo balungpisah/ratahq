@@ -11,7 +11,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     middleware,
     routing::{get, post},
@@ -19,7 +19,7 @@ use axum::{
 use ratahq_service::{
     PersistedService, ServiceError,
     client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, TokenEntropy},
-    consumer::{MANAGEMENT_SCOPE, SUBMISSION_SCOPE},
+    consumer::MANAGEMENT_SCOPE,
 };
 use ratahq_store::Store;
 use tokio::sync::Mutex;
@@ -27,11 +27,11 @@ use tokio::sync::Mutex;
 use crate::{
     auth::BearerToken,
     dto::{
-        CanonicalOperationResponse, ConsumerSubmissionRequest, ManagementOnboardingRequest,
-        TokenRequest, TokenResponse,
+        CanonicalOperationResponse, ManagementOnboardingRequest, PassportProjectionQuery,
+        SubmitLifecycleEventRequest, SubmitTypedClaimRequest, TokenRequest, TokenResponse,
     },
     error::ApiError,
-    extract::{IdempotencyKey, StrictJson},
+    extract::{ExpectedParticipationEpoch, IdempotencyKey, OwnerPresentationGrantId, StrictJson},
     security, telemetry,
 };
 
@@ -50,6 +50,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("workload_authority_revoked", 403),
     ("not-found", 404),
     ("operation-not-found", 404),
+    ("claim-not-found", 404),
     ("method-not-allowed", 405),
     ("idempotency-conflict", 409),
     ("idempotency-window-stale", 409),
@@ -57,6 +58,9 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("workload_authority_stale", 409),
     ("client-lifecycle-stale", 409),
     ("authority-stale", 409),
+    ("participation-epoch-mismatch", 409),
+    ("claim-conflict", 409),
+    ("lifecycle-event-conflict", 409),
     ("permit-stale", 409),
     ("payload-too-large", 413),
     ("unsupported-media-type", 415),
@@ -70,6 +74,10 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("application-not-active", 422),
     ("input-bound-exceeded", 422),
     ("idempotency-key-invalid", 422),
+    ("typed-claim-invalid", 422),
+    ("lifecycle-transition-invalid", 422),
+    ("owner-presentation-refused", 422),
+    ("projection-count-exhausted", 422),
     ("first-party-roster-entry-absent", 422),
     ("engine-duplicate-subject", 422),
     ("engine-empty-subject-set", 422),
@@ -179,10 +187,18 @@ fn build_consumer_router<S: Store + 'static>(
             "/management/client-lifecycle-operations/{operation_id}",
             get(get_client_lifecycle_operation::<S>),
         )
-        .route("/trust/operations", post(submit_trust::<S>))
+        .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
-            "/trust/operations/{operation_id}",
-            get(get_trust_operation::<S>),
+            "/contribution/lifecycle-events",
+            post(submit_lifecycle_event::<S>),
+        )
+        .route(
+            "/passport/subjects/{subject}/projection",
+            get(get_passport_projection::<S>),
+        )
+        .route(
+            "/contribution/claims/{claim_id}/dispute-state",
+            get(get_dispute_state::<S>),
         )
         .layer(DefaultBodyLimit::max(max_request_bytes));
 
@@ -263,20 +279,86 @@ async fn onboard_application<S: Store>(
         .map_err(map_protected_error)
 }
 
-async fn submit_trust<S: Store>(
+async fn submit_typed_claim<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
     idempotency_key: IdempotencyKey,
-    StrictJson(request): StrictJson<ConsumerSubmissionRequest>,
+    expected_epoch: ExpectedParticipationEpoch,
+    owner_grant: OwnerPresentationGrantId,
+    StrictJson(request): StrictJson<SubmitTypedClaimRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
     let now = unix_now()?;
     let token = token.expose_to_service().to_owned();
-    let command = request.into_command(idempotency_key.into_inner());
+    let command = request
+        .try_into_command(
+            idempotency_key.into_inner(),
+            expected_epoch.into_inner(),
+            owner_grant.into_inner(),
+            now,
+        )
+        .map_err(|detail| ApiError::TypedRefusal {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "typed-claim-invalid",
+            detail,
+        })?;
     let mut service = state.service.lock().await;
     service
-        .commit(move |owner| owner.submit_trust_input(&token, command, now))
+        .commit(move |owner| owner.submit_typed_claim(&token, command, now))
         .await
         .map(CanonicalOperationResponse::from)
+        .map_err(map_protected_error)
+}
+
+async fn submit_lifecycle_event<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    expected_epoch: ExpectedParticipationEpoch,
+    StrictJson(request): StrictJson<SubmitLifecycleEventRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let now = unix_now()?;
+    let token = token.expose_to_service().to_owned();
+    let command = request.into_command(
+        idempotency_key.into_inner(),
+        expected_epoch.into_inner(),
+        now,
+    );
+    let mut service = state.service.lock().await;
+    service
+        .commit(move |owner| owner.submit_contribution_lifecycle_event(&token, command, now))
+        .await
+        .map(CanonicalOperationResponse::from)
+        .map_err(map_protected_error)
+}
+
+async fn get_passport_projection<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    Path(subject): Path<String>,
+    Query(query): Query<PassportProjectionQuery>,
+) -> Result<Json<ratahq_service::PassportProjection>, ApiError> {
+    let now = unix_now()?;
+    let service = state.service.lock().await;
+    service
+        .owner_presented_passport_projection(
+            token.expose_to_service(),
+            query.into_request(subject),
+            now,
+        )
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn get_dispute_state<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    Path(claim_id): Path<String>,
+) -> Result<Json<ratahq_service::DisputeState>, ApiError> {
+    let now = unix_now()?;
+    let service = state.service.lock().await;
+    service
+        .contribution_dispute_state(token.expose_to_service(), &claim_id, now)
+        .map(Json)
         .map_err(map_protected_error)
 }
 
@@ -310,15 +392,6 @@ async fn get_onboarding_operation<S: Store>(
         MANAGEMENT_SCOPE,
     )
     .await
-}
-
-async fn get_trust_operation<S: Store>(
-    State(state): State<ConsumerAppState<S>>,
-    token: BearerToken,
-    Path(operation_id): Path<String>,
-) -> Result<CanonicalOperationResponse, ApiError> {
-    get_operation::<S, ratahq_service::TrustResult>(&state, &token, &operation_id, SUBMISSION_SCOPE)
-        .await
 }
 
 async fn get_client_lifecycle_operation<S: Store>(

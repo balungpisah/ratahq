@@ -1,0 +1,21 @@
+{
+  "raya_act": "co_work",
+  "rung": "participation",
+  "intended_use": "living_record",
+  "authority": "app",
+  "subject": "raya://orang/ayu",
+  "actor": "raya://orang/ayu",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-f1-co-work-ayu",
+  "context_ref": "raya://ruang/kapur-baru",
+  "evidence": [
+    "raya://kegiatan/kapur-baru/marks/ayu",
+    "raya://kegiatan/kapur-baru/board/closed"
+  ],
+  "entitlement": "raya witnessed events inside the closed kegiatan",
+  "vantage": "witnessed",
+  "known_gaps": "off-app work not observed",
+  "contest_path": "raya://orang/ayu/amanah/case/1",
+  "sensitivity": "member-visible",
+  "observed_at": "2026-09-04T12:00:00Z"
+}

@@ -709,6 +709,34 @@ impl<S: Store> PersistedService<S> {
             .transpose()
     }
 
+    /// Authenticated read-only projection over the last durably installed service state.
+    pub fn owner_presented_passport_projection(
+        &self,
+        presented_token: &str,
+        request: crate::consumer::OwnerPresentedProjectionRequest,
+        now: u64,
+    ) -> Result<crate::consumer::PassportProjection, ServiceError> {
+        if self.poisoned {
+            return Err(ServiceError::Poisoned);
+        }
+        self.service
+            .owner_presented_passport_projection(presented_token, request, now)
+    }
+
+    /// Authenticated read-only dispute state over the last durably installed service state.
+    pub fn contribution_dispute_state(
+        &self,
+        presented_token: &str,
+        claim_id: &str,
+        now: u64,
+    ) -> Result<crate::consumer::DisputeState, ServiceError> {
+        if self.poisoned {
+            return Err(ServiceError::Poisoned);
+        }
+        self.service
+            .contribution_dispute_state(presented_token, claim_id, now)
+    }
+
     /// Persist exact sealed bytes while resolving acknowledgement ambiguity conservatively.
     ///
     /// The caller has already poisoned the instance. Success does not clear it; only the

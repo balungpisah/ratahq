@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:typed-claim-request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "raya_act", "rung", "intended_use", "authority", "subject", "actor",
+    "recorded_at", "receipt", "context_ref", "entitlement", "vantage",
+    "known_gaps", "contest_path", "sensitivity", "evidence"
+  ],
+  "oneOf": [
+    {"required": ["claimed_at"], "not": {"required": ["observed_at"]}},
+    {"required": ["observed_at"], "not": {"required": ["claimed_at"]}}
+  ],
+  "allOf": [
+    {
+      "if": {"properties": {"rung": {"const": "role"}}, "required": ["rung"]},
+      "then": {
+        "required": ["role", "period", "observed_at"],
+        "properties": {"raya_act": {"const": "mandate_accounted"}, "authority": {"const": "app"}, "vantage": {"const": "witnessed"}}
+      }
+    },
+    {
+      "if": {"properties": {"rung": {"const": "reviewed_outcome"}}, "required": ["rung"]},
+      "then": {
+        "required": ["claim", "outcome"],
+        "oneOf": [
+          {"properties": {"raya_act": {"const": "accept_lpj"}, "authority": {"const": "human"}, "outcome": {"const": "accepted"}, "vantage": {"enum": ["direct", "hearsay", "opinion", "unstated"]}}, "required": ["claimed_at"]},
+          {"properties": {"raya_act": {"const": "flow_outcome"}, "authority": {"const": "app"}, "outcome": {"const": "completed"}, "vantage": {"const": "witnessed"}}, "required": ["observed_at"]}
+        ]
+      }
+    }
+  ],
+  "properties": {
+    "raya_act": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"},
+    "rung": {"enum": ["participation", "affirmation", "attestation", "expert_voucher", "voucher_verification", "safety_report", "role", "reviewed_outcome", "acknowledgment", "task_completion", "fulfilment"]},
+    "intended_use": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/purpose"},
+    "authority": {"enum": ["app", "human"]},
+    "subject": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"},
+    "actor": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"},
+    "recorded_at": {"$ref": "#/$defs/isoDateTime"},
+    "receipt": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"},
+    "context_ref": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"},
+    "entitlement": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"},
+    "vantage": {"enum": ["direct", "hearsay", "opinion", "unstated", "witnessed"]},
+    "assistance": {"type": "string", "pattern": "^(none|none_declared|assistant|agent:[^\\s]+)$"},
+    "known_gaps": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"},
+    "contest_path": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"},
+    "sensitivity": {"enum": ["member-visible", "confidential"]},
+    "claimed_at": {"$ref": "#/$defs/isoDateTime"},
+    "observed_at": {"$ref": "#/$defs/isoDateTime"},
+    "evidence": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/nonEmpty"}},
+    "role": {"type": "string", "minLength": 1, "maxLength": 512},
+    "period": {"$ref": "#/$defs/isoPeriod"},
+    "claim": {"type": "string", "minLength": 1, "maxLength": 8192},
+    "outcome": {"type": "string", "minLength": 1, "maxLength": 2048},
+    "domain": {"$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/domain"},
+    "basis": {"type": "string", "minLength": 1, "maxLength": 8192},
+    "modifier": {"type": "string", "minLength": 1, "maxLength": 512},
+    "stake": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "criteria": {"type": "string", "minLength": 1, "maxLength": 8192},
+    "supersedes": {"type": "string", "minLength": 1, "maxLength": 2048}
+  },
+  "$defs": {
+    "isoDateTime": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt].*(?:[Zz]|[+-][0-9]{2}:[0-9]{2})$"},
+    "isoPeriod": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to"],
+      "properties": {"from": {"$ref": "#/$defs/isoDateTime"}, "to": {"$ref": "#/$defs/isoDateTime"}}
+    }
+  }
+}
