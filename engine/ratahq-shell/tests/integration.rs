@@ -28,6 +28,7 @@ use ratahq_shell::{
 };
 
 const OP_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const RAYA_CLAIM_ID: &str = "raya://orang/agusrahmat/amanah/event/3";
 
 #[derive(Clone)]
 struct MockState {
@@ -330,7 +331,7 @@ async fn demo_submit_and_dispute_read_round_trip() {
 
     let response = http
         .get(format!(
-            "{}/demo/contribution/claims/{OP_ID}/dispute-state",
+            "{}/demo/contribution/claims/raya:%2F%2Forang%2Fagusrahmat%2Famanah%2Fevent%2F3/dispute-state",
             fx.shell_base
         ))
         .send()
@@ -338,7 +339,7 @@ async fn demo_submit_and_dispute_read_round_trip() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["claim_id"], OP_ID);
+    assert_eq!(body["claim_id"], RAYA_CLAIM_ID);
     assert_eq!(
         fx.mgmt_hits.load(Ordering::SeqCst),
         0,
@@ -454,10 +455,11 @@ async fn operator_routes_are_404_when_management_unset() {
 async fn demo_rejects_bad_claim_id_locally() {
     let fx = fixture(false, false).await;
     let http = client();
+    let oversized_claim_id = "a".repeat(129);
     let response = http
         .get(format!(
-            "{}/demo/contribution/claims/NOT%20VALID/dispute-state",
-            fx.shell_base
+            "{}/demo/contribution/claims/{oversized_claim_id}/dispute-state",
+            fx.shell_base,
         ))
         .send()
         .await

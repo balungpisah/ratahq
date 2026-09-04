@@ -35,6 +35,11 @@ header identifies the owner's consent grant without changing Raya's native recor
 deliberately distinct from `entitlement`, which says why the speaker may make that claim and never
 authorizes disclosure.
 
+Contribution claim and subject identifiers are opaque bounded UTF-8 references, not workload
+identifiers. URI-shaped Raya values such as `raya://orang/<slug>/amanah/event/<n>` are valid; HTTP
+clients must percent-encode each value as one path segment without changing the identifier read
+back from the response.
+
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and
 boundary fixtures, proves negative fixtures fail, compares the runtime problem allowlist exactly

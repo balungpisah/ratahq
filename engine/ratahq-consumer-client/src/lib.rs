@@ -346,7 +346,7 @@ impl ConsumerClient {
         )
     }
     pub fn get_dispute_state(&self, claim_id: &str) -> Result<Value, Error> {
-        validate_contribution_identifier(claim_id)?;
+        validate_claim_identifier(claim_id)?;
         let mut url = self
             .origin
             .join("api/v1/contribution/claims/")
@@ -368,7 +368,7 @@ impl ConsumerClient {
         period_starts_at_unix_seconds: u64,
         period_ends_at_unix_seconds: u64,
     ) -> Result<Value, Error> {
-        validate_contribution_identifier(subject)?;
+        validate_subject_identifier(subject)?;
         if owner_presentation_grant_id.is_empty()
             || purpose.is_empty()
             || recipient.is_empty()
@@ -556,8 +556,23 @@ impl ConsumerClient {
     }
 }
 
-fn validate_contribution_identifier(value: &str) -> Result<(), Error> {
-    validate_consumer_identifier(value).map_err(|_| Error::InvalidContributionIdentifier)
+fn validate_claim_identifier(value: &str) -> Result<(), Error> {
+    validate_contribution_reference(value, 128)
+}
+
+fn validate_subject_identifier(value: &str) -> Result<(), Error> {
+    validate_contribution_reference(value, 512)
+}
+
+/// Claim and subject references are opaque contribution vocabulary, not workload identifiers.
+/// Mirror the service boundary: bounded, non-empty UTF-8 without control characters. In
+/// particular, Raya URI references are valid and `Url::path_segments_mut().push` safely encodes
+/// the embedded slashes as one HTTP path segment.
+fn validate_contribution_reference(value: &str, max_bytes: usize) -> Result<(), Error> {
+    if value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
+        return Err(Error::InvalidContributionIdentifier);
+    }
+    Ok(())
 }
 
 fn validate_operation_id(operation_id: &str) -> Result<(), Error> {
@@ -770,8 +785,25 @@ mod tests {
             client.submit_typed_claim(&json!({}), 0, "owner-grant-client-001", None),
             Err(Error::InvalidExpectedParticipationEpoch)
         ));
+        for claim_id in ["", "line\nbreak"] {
+            assert!(matches!(
+                client.get_dispute_state(claim_id),
+                Err(Error::InvalidContributionIdentifier)
+            ));
+        }
         assert!(matches!(
-            client.get_dispute_state("NOT VALID"),
+            client.get_dispute_state(&"x".repeat(129)),
+            Err(Error::InvalidContributionIdentifier)
+        ));
+        assert!(matches!(
+            client.get_passport_projection(
+                &"x".repeat(513),
+                "owner-grant-client-001",
+                "living_record",
+                "raya://room/one",
+                1,
+                2,
+            ),
             Err(Error::InvalidContributionIdentifier)
         ));
     }
@@ -1136,43 +1168,46 @@ mod tests {
 
     #[test]
     fn lifecycle_and_scoped_reads_use_the_contribution_surface() {
+        const CLAIM_ID: &str = "raya://orang/agusrahmat/amanah/event/3";
+        const SUBJECT: &str = "raya://orang/agusrahmat";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let server =
-            std::thread::spawn(move || {
-                let (token_stream, _) = listener.accept().unwrap();
-                let (headers, _) = read_request(&token_stream);
-                assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
-                respond(token_stream, "200 OK", token_body("rt1_contribution", 600));
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_contribution", 600));
 
-                let (event_stream, _) = listener.accept().unwrap();
-                let (headers, body) = read_request(&event_stream);
-                assert!(headers.starts_with("POST /api/v1/contribution/lifecycle-events HTTP/1.1"));
-                assert!(headers.contains("expected-participation-epoch: 1\r\n"));
-                assert_eq!(body["event"]["event_id"], "event-one");
-                respond(
-                    event_stream,
-                    "200 OK",
-                    json!({"result":{"state":"disputed"}}),
-                );
+            let (event_stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&event_stream);
+            assert!(headers.starts_with("POST /api/v1/contribution/lifecycle-events HTTP/1.1"));
+            assert!(headers.contains("expected-participation-epoch: 1\r\n"));
+            assert_eq!(body["event"]["event_id"], "event-one");
+            respond(
+                event_stream,
+                "200 OK",
+                json!({"result":{"state":"disputed"}}),
+            );
 
-                let (dispute_stream, _) = listener.accept().unwrap();
-                let headers = read_head(&dispute_stream);
-                assert!(headers.starts_with(
-                    "GET /api/v1/contribution/claims/receipt-one/dispute-state HTTP/1.1"
+            let (dispute_stream, _) = listener.accept().unwrap();
+            let headers = read_head(&dispute_stream);
+            assert!(headers.starts_with(
+                    "GET /api/v1/contribution/claims/raya:%2F%2Forang%2Fagusrahmat%2Famanah%2Fevent%2F3/dispute-state HTTP/1.1"
                 ));
-                respond(dispute_stream, "200 OK", json!({"claim_id":"receipt-one"}));
+            respond(dispute_stream, "200 OK", json!({"claim_id": CLAIM_ID}));
 
-                let (projection_stream, _) = listener.accept().unwrap();
-                let headers = read_head(&projection_stream);
-                assert!(headers.starts_with("GET /api/v1/passport/subjects/alice/projection?"));
-                assert!(headers.contains("owner_presentation_grant_id=memegang+amanah+bendahara"));
-                assert!(headers.contains("purpose=living_record"));
-                assert!(headers.contains("recipient=kegiatan-process"));
-                assert!(headers.contains("period_starts_at_unix_seconds=1"));
-                assert!(headers.contains("period_ends_at_unix_seconds=2"));
-                respond(projection_stream, "200 OK", json!({"subject":"alice"}));
-            });
+            let (projection_stream, _) = listener.accept().unwrap();
+            let headers = read_head(&projection_stream);
+            assert!(headers.starts_with(
+                "GET /api/v1/passport/subjects/raya:%2F%2Forang%2Fagusrahmat/projection?"
+            ));
+            assert!(headers.contains("owner_presentation_grant_id=memegang+amanah+bendahara"));
+            assert!(headers.contains("purpose=living_record"));
+            assert!(headers.contains("recipient=kegiatan-process"));
+            assert!(headers.contains("period_starts_at_unix_seconds=1"));
+            assert!(headers.contains("period_ends_at_unix_seconds=2"));
+            respond(projection_stream, "200 OK", json!({"subject": SUBJECT}));
+        });
 
         let client = cached_test_client(&address);
         let event = json!({"event":{"event_id":"event-one"}});
@@ -1183,13 +1218,13 @@ mod tests {
             "disputed"
         );
         assert_eq!(
-            client.get_dispute_state("receipt-one").unwrap()["claim_id"],
-            "receipt-one"
+            client.get_dispute_state(CLAIM_ID).unwrap()["claim_id"],
+            CLAIM_ID
         );
         assert_eq!(
             client
                 .get_passport_projection(
-                    "alice",
+                    SUBJECT,
                     "memegang amanah bendahara",
                     "living_record",
                     "kegiatan-process",
@@ -1197,7 +1232,7 @@ mod tests {
                     2,
                 )
                 .unwrap()["subject"],
-            "alice"
+            SUBJECT
         );
         server.join().unwrap();
     }
