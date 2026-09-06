@@ -15,10 +15,8 @@ TO :"ratahq_runtime_role";
 -- Derived projection state is mutable; the immutable contribution ledger stays append-only.
 GRANT SELECT, INSERT, UPDATE ON TABLE :"ratahq_schema".contribution_projection_current TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT ON TABLE :"ratahq_schema".contribution_projection_partitions TO :"ratahq_runtime_role";
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
-  :"ratahq_schema".contribution_projection_counts,
-  :"ratahq_schema".contribution_projection_members
-TO :"ratahq_runtime_role";
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE :"ratahq_schema".contribution_projection_counts TO :"ratahq_runtime_role";
+GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".contribution_projection_members TO :"ratahq_runtime_role";
 GRANT EXECUTE ON FUNCTION
   :"ratahq_schema".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT),
   :"ratahq_schema".contribution_projection_apply(TEXT, BIGINT, BIGINT)

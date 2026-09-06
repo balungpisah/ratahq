@@ -170,7 +170,7 @@ run_bounded 30 docker exec "$CONTAINER_NAME" psql \
     >/dev/null || refuse 'least-privilege runtime grants could not be installed'
 run_bounded 30 docker exec "$CONTAINER_NAME" psql \
     --username "$DATABASE_USER" --dbname "$DATABASE_NAME" --set ON_ERROR_STOP=1 \
-    --command "GRANT SELECT, INSERT, UPDATE ON TABLE public.contribution_projection_current TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.contribution_projection_partitions TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.contribution_projection_counts, public.contribution_projection_members TO ${RUNTIME_DATABASE_USER}; GRANT EXECUTE ON FUNCTION public.contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), public.contribution_projection_apply(TEXT, BIGINT, BIGINT) TO ${RUNTIME_DATABASE_USER}" \
+    --command "GRANT SELECT, INSERT, UPDATE ON TABLE public.contribution_projection_current TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.contribution_projection_partitions TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.contribution_projection_counts TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, DELETE ON TABLE public.contribution_projection_members TO ${RUNTIME_DATABASE_USER}; GRANT EXECUTE ON FUNCTION public.contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), public.contribution_projection_apply(TEXT, BIGINT, BIGINT) TO ${RUNTIME_DATABASE_USER}" \
     >/dev/null || refuse 'derived contribution projection grants could not be installed'
 
 if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = contribution ]; then

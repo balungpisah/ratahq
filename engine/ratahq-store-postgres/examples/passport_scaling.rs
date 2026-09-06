@@ -70,7 +70,7 @@ impl Options {
             }
             if arg == "--help" {
                 println!(
-                    "passport_scaling [--rows 100000,1000000] [--workers 32] [--read-seconds 10] [--churn-seconds 20] [--batch-size 1000] [--payload-bytes 1792] [--min-read-rps 32] [--max-read-p95-ms 1000] [--keep-schema]\nRequires RATAHQ_BENCH_DATABASE_URL; creates only a fresh owned schema."
+                    "passport_scaling [--rows 100000,1000000] [--workers 32] [--read-seconds 10] [--churn-seconds 20] [--batch-size 1000] [--payload-bytes 1792] [--min-read-rps 32] [--max-read-p95-ms 1000] [--keep-schema]\nRequires RATAHQ_BENCH_DATABASE_URL; creates only a fresh owned schema. Reports table/index bytes and WAL volume."
                 );
                 std::process::exit(0);
             }
@@ -646,6 +646,90 @@ async fn analyze_and_sizes(admin: &PgPool, schema: &str) -> Result<Value> {
     Ok(json!(tables))
 }
 
+const PROJECTION_TABLES: [&str; 4] = [
+    "contribution_projection_partitions",
+    "contribution_projection_current",
+    "contribution_projection_counts",
+    "contribution_projection_members",
+];
+
+fn table_total_bytes(tables: &Value, name: &str) -> i64 {
+    tables[name]["total_bytes"].as_i64().unwrap_or(0)
+}
+
+fn projection_total_bytes(tables: &Value) -> i64 {
+    PROJECTION_TABLES
+        .iter()
+        .map(|name| table_total_bytes(tables, name))
+        .sum()
+}
+
+async fn wal_snapshot(admin: &PgPool) -> Result<Value> {
+    let row = sqlx::query(
+        "SELECT pg_current_wal_lsn()::text AS lsn, \
+         (SELECT wal_bytes::bigint FROM pg_stat_wal) AS wal_bytes, \
+         (SELECT wal_records::bigint FROM pg_stat_wal) AS wal_records, \
+         (SELECT coalesce(sum(size), 0)::bigint FROM pg_ls_waldir()) AS wal_dir_bytes",
+    )
+    .fetch_one(admin)
+    .await?;
+    Ok(json!({
+        "lsn": row.try_get::<String, _>("lsn")?,
+        "wal_bytes": row.try_get::<i64, _>("wal_bytes")?,
+        "wal_records": row.try_get::<i64, _>("wal_records")?,
+        "wal_dir_bytes": row.try_get::<i64, _>("wal_dir_bytes")?,
+    }))
+}
+
+async fn wal_since(admin: &PgPool, start: &Value) -> Result<Value> {
+    let start_lsn = start["lsn"]
+        .as_str()
+        .ok_or_else(|| failure("wal snapshot missing lsn"))?;
+    let bytes: i64 =
+        sqlx::query_scalar("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), $1::pg_lsn)::bigint")
+            .bind(start_lsn)
+            .fetch_one(admin)
+            .await?;
+    let now = wal_snapshot(admin).await?;
+    Ok(json!({
+        "lsn": now["lsn"],
+        "wal_bytes": now["wal_bytes"],
+        "wal_records": now["wal_records"],
+        "wal_dir_bytes": now["wal_dir_bytes"],
+        "bytes_since": bytes,
+        "wal_bytes_delta": now["wal_bytes"].as_i64().unwrap_or(0) - start["wal_bytes"].as_i64().unwrap_or(0),
+        "wal_records_delta": now["wal_records"].as_i64().unwrap_or(0) - start["wal_records"].as_i64().unwrap_or(0),
+    }))
+}
+
+async fn catalog_counts(admin: &PgPool, schema: &str) -> Result<Value> {
+    let row = sqlx::query(AssertSqlSafe(format!(
+        "SELECT \
+            (SELECT count(*) FROM \"{schema}\".contribution_projection_current)::bigint AS current_claims, \
+            (SELECT count(*) FROM \"{schema}\".contribution_records)::bigint AS historical_rows, \
+            (SELECT count(*) FROM \"{schema}\".contribution_projection_members)::bigint AS membership_rows, \
+            (SELECT coalesce(sum(active + disputed), 0) FROM \"{schema}\".contribution_projection_counts \
+                WHERE node_level = 16)::bigint AS eligible_root_count, \
+            (SELECT count(*) FROM \"{schema}\".contribution_projection_partitions)::bigint AS partitions"
+    )))
+    .fetch_one(admin)
+    .await?;
+    Ok(json!({
+        "current_claims": row.try_get::<i64, _>("current_claims")?,
+        "historical_rows": row.try_get::<i64, _>("historical_rows")?,
+        "membership_rows": row.try_get::<i64, _>("membership_rows")?,
+        "eligible_root_count": row.try_get::<i64, _>("eligible_root_count")?,
+        "partitions": row.try_get::<i64, _>("partitions")?,
+    }))
+}
+
+async fn postgres_identity(admin: &PgPool) -> Result<Value> {
+    let version: String = sqlx::query_scalar("SELECT current_setting('server_version')")
+        .fetch_one(admin)
+        .await?;
+    Ok(json!({"server_version": version}))
+}
+
 async fn run(
     store: PostgresStore,
     admin: &PgPool,
@@ -672,8 +756,11 @@ async fn run(
     };
     let mut stages = Vec::new();
     for target in &options.rows {
+        let wal_before_population = wal_snapshot(admin).await?;
         let population = writer.populate(*target, options).await?;
+        let wal_after_population = wal_since(admin, &wal_before_population).await?;
         let sizes = analyze_and_sizes(admin, schema).await?;
+        let catalog = catalog_counts(admin, schema).await?;
         let mut phases = Vec::new();
         for scenario in scenarios(*target) {
             let expected = oracle(*target, &scenario);
@@ -740,16 +827,41 @@ async fn run(
         writer
             .transition(ContributionProjectionState::Active, options.payload_bytes)
             .await?;
-        stages.push(json!({"current_claims":target,"historical_rows_after_churn":writer.records,"publication_revision_after_churn":writer.revision.0,"population":population,"tables_after_population":sizes,"phases":phases,"concurrent_writes":writes}));
+        let wal_after_churn = wal_since(admin, &wal_before_population).await?;
+        stages.push(json!({
+            "current_claims":target,
+            "historical_rows_after_churn":writer.records,
+            "publication_revision_after_churn":writer.revision.0,
+            "population":population,
+            "catalog_after_population":catalog,
+            "projection_total_bytes":projection_total_bytes(&sizes),
+            "immutable_records_total_bytes":table_total_bytes(&sizes, "contribution_records"),
+            "tables_after_population":sizes,
+            "wal":{
+                "before_population":wal_before_population,
+                "after_population":wal_after_population,
+                "after_churn":wal_after_churn
+            },
+            "phases":phases,
+            "concurrent_writes":writes
+        }));
     }
     let passed = stages.iter().all(|stage| {
         stage["phases"]
             .as_array()
             .is_some_and(|phases| phases.iter().all(|phase| phase["passed"] == true))
     });
-    Ok(
-        json!({"surface":"postgres-store","payloads":"deterministic opaque 1792-byte default fixtures; no HTTP/domain admission claim","schema":schema,"kept_schema":options.keep_schema,"thresholds":{"min_read_rps":options.min_read_rps,"max_read_p95_ms":options.max_read_p95_ms},"payload_bytes":options.payload_bytes,"stages":stages,"passed":passed}),
-    )
+    Ok(json!({
+        "surface":"postgres-store",
+        "payloads":"deterministic opaque 1792-byte default fixtures; no HTTP/domain admission claim",
+        "schema":schema,
+        "kept_schema":options.keep_schema,
+        "postgres":postgres_identity(admin).await?,
+        "thresholds":{"min_read_rps":options.min_read_rps,"max_read_p95_ms":options.max_read_p95_ms},
+        "payload_bytes":options.payload_bytes,
+        "stages":stages,
+        "passed":passed
+    }))
 }
 
 #[tokio::main]

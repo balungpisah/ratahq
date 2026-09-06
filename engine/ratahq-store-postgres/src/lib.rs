@@ -154,7 +154,8 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// never deleted; `evidence_transitions` and `evidence_deliveries` are append-only;
 /// `continuity_rosters` is replaced whole (DELETE then INSERT) under a `SELECT ... FOR UPDATE`
 /// revision fence. PostgreSQL grants either row lock only with UPDATE privilege, exactly like the
-/// service snapshot fence.
+/// service snapshot fence. Eligible memberships are insert/delete only: sequence lives on
+/// `contribution_projection_current`, so Active/Disputed flips do not UPDATE ancestor rows.
 const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
     ("journal", &["SELECT", "INSERT"]),
     ("rosters", &["SELECT", "INSERT", "DELETE"]),
@@ -178,7 +179,7 @@ const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
     ),
     (
         "contribution_projection_members",
-        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+        &["SELECT", "INSERT", "DELETE"],
     ),
     ("evidence_records", &["SELECT", "INSERT", "UPDATE"]),
     ("evidence_transitions", &["SELECT", "INSERT"]),
@@ -1550,11 +1551,13 @@ impl Store for PostgresStore {
         check_contribution_projection_query(query)?;
         // One SQL statement fixes revision, grant overlap, counts and payloads to the same
         // MVCC snapshot. The exact cover costs <=466 indexed count lookups; each eligible
-        // membership lookup stops at limit+1 before the bounded global merge.
+        // membership lookup stops at limit+1 before the bounded global merge. Sequence is
+        // joined from current only for those merged keys, so cover width does not multiply
+        // metadata probes.
         let (levels, prefixes) = contribution_range_cover(query.period_start, query.period_end);
         let rows = sqlx::query(
             r#"WITH partition AS MATERIALIZED (
-                SELECT partition_id FROM contribution_projection_partitions
+                SELECT partition_id, partition_no FROM contribution_projection_partitions
                 WHERE partition_id = contribution_partition_id($1, $2, $3, $4, $5)
                   AND operator_principal = $1 AND scope_key = $2
                   AND projection_grant_id = $3 AND projection_purpose = $4
@@ -1567,21 +1570,29 @@ impl Store for PostgresStore {
                     sum(active)::bigint AS active, sum(disputed)::bigint AS disputed
                 FROM partition CROSS JOIN cover CROSS JOIN LATERAL (
                     SELECT signal_type, active, disputed FROM contribution_projection_counts
-                    WHERE partition_id = partition.partition_id
+                    WHERE partition_no = partition.partition_no
                       AND node_level = cover.node_level AND node_prefix = cover.node_prefix
                     OFFSET 0
                 ) AS node_counts
                 GROUP BY signal_type
-            ), page AS MATERIALIZED (
-                SELECT sequence, record_key
+            ), keys AS MATERIALIZED (
+                SELECT member.record_key
                 FROM partition CROSS JOIN cover CROSS JOIN LATERAL (
-                    SELECT sequence, record_key FROM contribution_projection_members
-                    WHERE partition_id = partition.partition_id
+                    SELECT record_key FROM contribution_projection_members
+                    WHERE partition_no = partition.partition_no
                       AND node_level = cover.node_level AND node_prefix = cover.node_prefix
                       AND record_key > coalesce($8::text, '') COLLATE "C"
                     ORDER BY record_key LIMIT $9
-                ) AS node_page
-                ORDER BY record_key COLLATE "C" LIMIT $9
+                ) AS member
+                ORDER BY member.record_key COLLATE "C" LIMIT $9
+            ), page AS MATERIALIZED (
+                SELECT current.sequence, keys.record_key
+                FROM keys
+                INNER JOIN contribution_projection_current AS current
+                  ON current.operator_principal = $1
+                 AND current.scope_key = $2
+                 AND current.record_key = keys.record_key
+                ORDER BY keys.record_key COLLATE "C"
             ), result AS (
                 SELECT 0 AS row_kind, EXISTS (
                     SELECT 1 FROM partition CROSS JOIN LATERAL (

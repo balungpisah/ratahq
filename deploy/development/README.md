@@ -227,7 +227,9 @@ a different service instance, a revision below the prepared revision, or an exte
 database fails closed. This does not detect a whole-database rollback across process restarts.
 
 This trades storage and transactional write work for bounded reads: each eligible current claim
-has 17 temporal memberships, with exact count deltas coalesced across a write batch. Historical
+has 17 temporal memberships, with exact count deltas coalesced across a write batch. Membership
+rows store only the eligible key; payload sequence is read from current metadata. Ancestor rows
+are inserted or deleted only when eligibility, activity, or partition changes. Historical
 claim versions remain immutable. Measured profiles, write costs and remaining limits are recorded
 in `audit/2026-09-05/remediation/CLOSE-05-operational-evidence.md`.
 
@@ -240,8 +242,8 @@ cargo run --manifest-path engine/Cargo.toml --release -p ratahq-store-postgres \
 ```
 
 The example populates through the production Store transaction, checks exact counts and page
-contents during lifecycle churn, and reports batch-write rate, single-transition latency and
-table/index bytes. Its deterministic 1,792-byte opaque payloads are storage fixtures, not HTTP
+contents during lifecycle churn, and reports batch-write rate, single-transition latency,
+table/index bytes and WAL volume. Its deterministic 1,792-byte opaque payloads are storage fixtures, not HTTP
 admissions. It creates its own schema and drops it by default; `--keep-schema` retains it for
 execution plans. Read gates remain 32/s and 1,000 ms p95. Use the HTTP stress tool separately
 to exercise authentication, API locking, domain decoding and the pinned-TLS edge.
@@ -287,7 +289,8 @@ and decoded identities, but do not prove query completeness or detect an interio
 unkeyed digest was also replaced. The database and its indexed selection remain trusted;
 runtime grants prohibit updating or deleting contribution rows. The derived current projection
 table has SELECT/INSERT/UPDATE, but no DELETE permission. Partitions have SELECT/INSERT; temporal
-counts and eligible memberships require SELECT/INSERT/UPDATE/DELETE. The runtime may execute
+counts require SELECT/INSERT/UPDATE/DELETE; eligible memberships require SELECT/INSERT/DELETE.
+The runtime may execute
 only the two named invoker projection functions supplied by `deploy/sql/least-privilege.sql.example`;
 their PUBLIC execution grants are revoked. No extension, sequence grant or security-definer
 function is needed.

@@ -1,0 +1,84 @@
+{
+  "recorded_utc": "2026-09-06T21:15:00Z",
+  "stopping_point": "packed partition_no plus skip-stable membership writes; 17 ancestor rows and record_key retained",
+  "environment": {
+    "postgres_image": "postgres:17-bookworm",
+    "postgres_image_id": "sha256:051f7b7b3abdd564d5d1bd1e8c4b9c1b6e77087d1dd22020ede611c096a272e0",
+    "postgres_version": "17.11 (Debian 17.11-1.pgdg12+2)",
+    "container": "ratahq-passport-packed-pg",
+    "nano_cpus": 1000000000,
+    "memory_bytes": 1073741824,
+    "volume": "ratahq-passport-packed-data",
+    "shared_buffers": "128MB",
+    "store_pool": {"max_connections": 8, "jit": "off"}
+  },
+  "unpacked_same_host": {
+    "revision": "8db73fc",
+    "report": "passport-unpacked-scaling-same-host.json",
+    "passed": true,
+    "wal_envelope": "pg_stat_wal.wal_bytes around the whole example process, including reads and schema drop",
+    "wal_bytes": 11919798752,
+    "stages": {
+      "100000": {
+        "projection_total_bytes": 646160384,
+        "immutable_records_total_bytes": 273391616,
+        "members_total_bytes": 563601408,
+        "claims_per_second": 2097.631928777173,
+        "transitions_per_second": 4.644018378475625
+      },
+      "1000000": {
+        "projection_total_bytes": 6463111168,
+        "immutable_records_total_bytes": 2880692224,
+        "members_total_bytes": 5639102464,
+        "claims_per_second": 2198.2021938871812,
+        "transitions_per_second": 5.145516614895006,
+        "full_range_rps_p95_ms": [222.3, 224.647042],
+        "nonaligned_rps_p95_ms": [110.0, 417.61474999999996]
+      }
+    }
+  },
+  "packed_same_host": {
+    "report": "passport-packed-scaling.json",
+    "passed": true,
+    "wal_envelope": "pg_wal_lsn_diff from first stage before_population through last after_churn inside the driver",
+    "wal_bytes": 8744584581,
+    "stages": {
+      "100000": {
+        "projection_total_bytes": 384999424,
+        "immutable_records_total_bytes": 273391616,
+        "members_total_bytes": 309084160,
+        "membership_rows": 1542920,
+        "eligible_root_count": 90760,
+        "claims_per_second": 3246.6063457218,
+        "population_wal_bytes": 847790632,
+        "transitions_per_second": 4.84342676346818,
+        "full_range_rps_p95_ms": [221.2, 223.791333],
+        "nonaligned_rps_p95_ms": [221.0, 194.294167]
+      },
+      "1000000": {
+        "projection_total_bytes": 3849478144,
+        "immutable_records_total_bytes": 2880708608,
+        "members_total_bytes": 3092709376,
+        "membership_rows": 15429200,
+        "eligible_root_count": 907600,
+        "claims_per_second": 2788.055997844498,
+        "new_claims": 900000,
+        "population_wal_bytes": 7970518768,
+        "transitions_per_second": 5.089010917050993,
+        "full_range_rps_p95_ms": [205.4, 225.88549999999998],
+        "nonaligned_rps_p95_ms": [148.0, 315.52925]
+      }
+    }
+  },
+  "published_unpacked_reference": {
+    "note": "Earlier CLOSE-05 profile on the same postgres:17-bookworm digest and 1 CPU / 1 GiB limits; not this paired sitting",
+    "report": "passport-radix-measurements.json",
+    "projection_total_bytes": {"100000": 646586368, "1000000": 6462775296}
+  },
+  "comparison": {
+    "projection_1m_ratio_packed_over_unpacked_same_host": 0.5956076019641195,
+    "members_1m_ratio_packed_over_unpacked_same_host": 0.5484402190153894,
+    "keep_seventeen_memberships_and_record_key": true,
+    "page_join_fix": "sequence is joined from current only after the bounded key merge; joining per cover node missed the 1m nonaligned 1000 ms p95 gate twice before the fix"
+  }
+}

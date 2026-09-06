@@ -46,7 +46,7 @@ use ratahq_store::{
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
-    AssertSqlSafe,
+    AssertSqlSafe, Row,
     postgres::{PgConnectOptions, PgPool},
 };
 
@@ -269,7 +269,10 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "GRANT SELECT, INSERT ON \"{schema}\".contribution_projection_partitions TO \"{role}\""
         ),
         format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".contribution_projection_counts, \"{schema}\".contribution_projection_members TO \"{role}\""
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".contribution_projection_counts TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".contribution_projection_members TO \"{role}\""
         ),
         format!(
             "GRANT EXECUTE ON FUNCTION \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
@@ -510,7 +513,6 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("contribution_projection_counts", "DELETE"),
         ("contribution_projection_members", "SELECT"),
         ("contribution_projection_members", "INSERT"),
-        ("contribution_projection_members", "UPDATE"),
         ("contribution_projection_members", "DELETE"),
         ("evidence_records", "SELECT"),
         ("evidence_records", "INSERT"),
@@ -561,6 +563,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("contribution_projection_current", "DELETE"),
         ("contribution_projection_partitions", "UPDATE"),
         ("contribution_projection_partitions", "DELETE"),
+        ("contribution_projection_members", "UPDATE"),
         // Evidence rows are never deleted (erasure is an UPDATE to a tombstone); transitions
         // and delivery bindings are append-only.
         ("evidence_records", "DELETE"),
@@ -1254,6 +1257,377 @@ async fn temporal_projection_batches_cancel_deltas_and_remove_old_partitions() {
             .unwrap(),
         memory.list_contribution_records(&operator).await.unwrap(),
     );
+    harness.teardown().await;
+}
+
+async fn membership_columns(admin: &PgPool, schema: &str) -> Vec<String> {
+    sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_schema = '{schema}' AND table_name = 'contribution_projection_members' \
+         ORDER BY ordinal_position"
+    )))
+    .fetch_all(admin)
+    .await
+    .unwrap()
+}
+
+async fn membership_rows(admin: &PgPool, schema: &str) -> Vec<(String, String, i16, String)> {
+    sqlx::query(AssertSqlSafe(format!(
+        "SELECT xmin::text AS xmin, ctid::text AS ctid, node_level, record_key \
+         FROM \"{schema}\".contribution_projection_members \
+         ORDER BY node_level, record_key"
+    )))
+    .fetch_all(admin)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        (
+            row.get("xmin"),
+            row.get("ctid"),
+            row.get("node_level"),
+            row.get("record_key"),
+        )
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn membership_index_skips_stable_eligibility_and_reads_sequence_from_current() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("membership-skip").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let mut active = projection_claim("claim-stable", "scope", 100);
+    append_projection_batch(&harness.store, &operator, 1, 0, &[active.clone()]).await;
+
+    let columns = membership_columns(&harness.admin, &harness.schema).await;
+    let before_members = membership_rows(&harness.admin, &harness.schema).await;
+    let tuple_bytes: i32 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT pg_column_size(members) FROM \"{}\".contribution_projection_members AS members LIMIT 1",
+        harness.schema
+    )))
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert!(
+        tuple_bytes > 0 && tuple_bytes < 80,
+        "packed member tuple was {tuple_bytes} bytes"
+    );
+    assert!(!columns.iter().any(|column| column == "sequence"));
+    assert!(!columns.iter().any(|column| column == "partition_id"));
+    assert_eq!(
+        columns.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["partition_no", "node_level", "node_prefix", "record_key"]
+    );
+    assert_eq!(before_members.len(), 17);
+
+    let first_page = harness
+        .store
+        .contribution_projection(&operator, &projection_query("scope"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first_page.counts_by_type["signal"],
+        ContributionProjectionCounts {
+            active: 1,
+            disputed: 0
+        }
+    );
+    assert_eq!(first_page.records[0].record_bytes, b"claim-stable");
+    assert_eq!(first_page.records[0].sequence, 1);
+
+    active.projection.as_mut().unwrap().state = ContributionProjectionState::Disputed;
+    active.record_bytes = b"claim-disputed-payload".to_vec();
+    append_projection_batch(&harness.store, &operator, 2, 1, &[active.clone()]).await;
+    let after_disputed = membership_rows(&harness.admin, &harness.schema).await;
+    assert_eq!(after_disputed, before_members);
+
+    let disputed_page = harness
+        .store
+        .contribution_projection(&operator, &projection_query("scope"))
+        .await
+        .unwrap();
+    assert_eq!(
+        disputed_page.counts_by_type["signal"],
+        ContributionProjectionCounts {
+            active: 0,
+            disputed: 1
+        }
+    );
+    assert_eq!(
+        disputed_page.records[0].record_bytes,
+        b"claim-disputed-payload"
+    );
+    assert_eq!(disputed_page.records[0].sequence, 2);
+
+    active.projection.as_mut().unwrap().state = ContributionProjectionState::Ineligible;
+    append_projection_batch(&harness.store, &operator, 3, 2, &[active.clone()]).await;
+    let after_ineligible = membership_rows(&harness.admin, &harness.schema).await;
+    assert!(after_ineligible.is_empty());
+    let ineligible_page = harness
+        .store
+        .contribution_projection(&operator, &projection_query("scope"))
+        .await
+        .unwrap();
+    assert!(ineligible_page.counts_by_type.is_empty());
+    assert!(ineligible_page.records.is_empty());
+
+    active.projection.as_mut().unwrap().state = ContributionProjectionState::Active;
+    active.projection.as_mut().unwrap().activity_at = 200;
+    active.record_bytes = b"claim-moved-time".to_vec();
+    append_projection_batch(&harness.store, &operator, 4, 3, &[active]).await;
+    let after_move = membership_rows(&harness.admin, &harness.schema).await;
+    assert_eq!(after_move.len(), 17);
+    assert_ne!(after_move, before_members);
+    let moved_page = harness
+        .store
+        .contribution_projection(&operator, &projection_query("scope"))
+        .await
+        .unwrap();
+    assert_eq!(moved_page.records[0].record_bytes, b"claim-moved-time");
+    assert_eq!(moved_page.records[0].sequence, 4);
+    assert_eq!(
+        moved_page.records[0]
+            .projection
+            .as_ref()
+            .unwrap()
+            .activity_at,
+        200
+    );
+
+    harness.teardown().await;
+}
+
+async fn partition_rows(admin: &PgPool, schema: &str) -> Vec<(i32, String, String)> {
+    sqlx::query(AssertSqlSafe(format!(
+        "SELECT partition_no, projection_grant_id, operator_principal \
+         FROM \"{schema}\".contribution_projection_partitions \
+         ORDER BY partition_no, projection_grant_id"
+    )))
+    .fetch_all(admin)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        (
+            row.get("partition_no"),
+            row.get("projection_grant_id"),
+            row.get("operator_principal"),
+        )
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn partition_numbers_are_unique_exhausted_and_restored() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("partition-identity").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let first = projection_claim("one", "scope", 100);
+    let mut second = projection_claim("two", "scope", 101);
+    second.projection.as_mut().unwrap().grant_id =
+        first.projection.as_ref().unwrap().grant_id.clone();
+    append_projection_batch(&harness.store, &operator, 1, 0, &[first.clone(), second]).await;
+    let after_same = partition_rows(&harness.admin, &harness.schema).await;
+    assert_eq!(after_same.len(), 1);
+    assert_eq!(after_same[0].0, 1);
+    assert_eq!(after_same[0].1, "grant");
+
+    let mut other_grant = projection_claim("three", "scope", 102);
+    other_grant.projection.as_mut().unwrap().grant_id = "other".to_owned();
+    append_projection_batch(&harness.store, &operator, 2, 2, &[other_grant]).await;
+    let after_other = partition_rows(&harness.admin, &harness.schema).await;
+    assert_eq!(after_other.len(), 2);
+    assert_eq!(after_other[0].0, 1);
+    assert_eq!(after_other[1].0, 2);
+    assert_ne!(after_other[0].1, after_other[1].1);
+
+    let mut reuse = projection_claim("four", "scope", 103);
+    reuse.projection.as_mut().unwrap().grant_id = "grant".to_owned();
+    append_projection_batch(&harness.store, &operator, 3, 3, &[reuse]).await;
+    let after_reuse = partition_rows(&harness.admin, &harness.schema).await;
+    assert_eq!(after_reuse, after_other);
+    let sequence: Option<String> = sqlx::query_scalar(
+        "SELECT pg_get_serial_sequence(quote_ident($1) || '.' || quote_ident('contribution_projection_partitions'), 'partition_no')",
+    )
+    .bind(&harness.schema)
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert!(sequence.is_none());
+
+    let original_page = harness
+        .store
+        .contribution_projection(&operator, &projection_query("scope"))
+        .await
+        .unwrap();
+    assert_eq!(original_page.records.len(), 3);
+
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO \"{schema}\".contribution_projection_partitions (\
+            partition_no, partition_id, operator_principal, scope_key, \
+            projection_grant_id, projection_purpose, projection_recipient) \
+         SELECT 2147483647, \
+            \"{schema}\".contribution_partition_id($1, 'scope', 'exhaust-sentinel', \
+                'living_record', 'recipient'), \
+            $1, 'scope', 'exhaust-sentinel', 'living_record', 'recipient'",
+        schema = harness.schema
+    )))
+    .bind(operator.as_str())
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let before_exhaust = partition_rows(&harness.admin, &harness.schema).await;
+    let mut exhausted = projection_claim("five", "scope", 104);
+    exhausted.projection.as_mut().unwrap().grant_id = "overflow".to_owned();
+    let mut overflow_op = operation();
+    overflow_op.key.idempotency_key = "projection-4".to_owned();
+    overflow_op.operation_id = "operation.projection-4".to_owned();
+    let overflow = harness
+        .store
+        .put_service_snapshot_and_operation(
+            &operator,
+            &service_snapshot(b"projection-state"),
+            SnapshotRevision(4),
+            &overflow_op,
+            0,
+            &[exhausted],
+            4,
+        )
+        .await
+        .unwrap_err();
+    let after_exhaust = partition_rows(&harness.admin, &harness.schema).await;
+    match overflow {
+        StoreError::Backend { reason } => {
+            assert!(
+                reason.contains("out of range") || reason.contains("22003"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected backend overflow, got {other:?}"),
+    }
+    assert_eq!(after_exhaust, before_exhaust);
+
+    let dest = unique_schema_name();
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{dest}\"")))
+        .execute(&harness.admin)
+        .await
+        .unwrap();
+    let dest_options = PgConnectOptions::from_str(&env::var("RATAHQ_TEST_DATABASE_URL").unwrap())
+        .unwrap()
+        .options([("search_path", dest.as_str())]);
+    PostgresStore::migrate_with_options(dest_options.clone())
+        .await
+        .unwrap();
+    let mut copy = harness.admin.begin().await.unwrap();
+    sqlx::query("SELECT set_config('session_replication_role', 'replica', true)")
+        .execute(&mut *copy)
+        .await
+        .unwrap();
+    for table in [
+        "journal",
+        "rosters",
+        "snapshots",
+        "manifests",
+        "artifacts",
+        "service_snapshots",
+        "contribution_records",
+        "contribution_projection_partitions",
+        "contribution_projection_current",
+        "contribution_projection_counts",
+        "contribution_projection_members",
+        "operations",
+        "evidence_records",
+        "evidence_transitions",
+        "evidence_deliveries",
+        "continuity_rosters",
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO \"{dest}\".{table} SELECT * FROM \"{src}\".{table}",
+            src = harness.schema
+        )))
+        .execute(&mut *copy)
+        .await
+        .unwrap();
+    }
+    copy.commit().await.unwrap();
+    let restored = PostgresStore::connect_runtime_with_options(dest_options)
+        .await
+        .unwrap();
+    let restored_partitions = partition_rows(&harness.admin, &dest).await;
+    let restored_page = restored
+        .contribution_projection(&operator, &projection_query("scope"))
+        .await
+        .unwrap();
+    assert_eq!(restored_partitions, after_exhaust);
+    assert_eq!(restored_page.records, original_page.records);
+    assert_eq!(restored_page.counts_by_type, original_page.counts_by_type);
+    restored.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{dest}\" CASCADE")))
+        .execute(&harness.admin)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_partition_numbers_stay_unique() {
+    let harness = required_harness().await;
+    const WORKERS: usize = 4;
+    let mut operators = Vec::new();
+    for index in 0..WORKERS {
+        let operator = OperatorPrincipal::new(format!("partition-op-{index}")).unwrap();
+        harness
+            .store
+            .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+            .await
+            .unwrap();
+        operators.push(operator);
+    }
+    let mut first = Vec::new();
+    for (index, operator) in operators.iter().enumerate() {
+        let store = harness.store.clone();
+        let operator = operator.clone();
+        first.push(tokio::spawn(async move {
+            let mut claim = projection_claim(&format!("key-{index}"), "scope", 100);
+            claim.projection.as_mut().unwrap().grant_id = format!("grant-{index}");
+            append_projection_batch(&store, &operator, 1, 0, &[claim]).await;
+        }));
+    }
+    for task in first {
+        task.await.unwrap();
+    }
+    let after_first = partition_rows(&harness.admin, &harness.schema).await;
+    let mut second = Vec::new();
+    for (index, operator) in operators.iter().enumerate() {
+        let store = harness.store.clone();
+        let operator = operator.clone();
+        second.push(tokio::spawn(async move {
+            let mut claim = projection_claim(&format!("key-{index}-b"), "scope", 101);
+            claim.projection.as_mut().unwrap().grant_id = format!("grant-{index}");
+            append_projection_batch(&store, &operator, 2, 1, &[claim]).await;
+        }));
+    }
+    for task in second {
+        task.await.unwrap();
+    }
+    let rows = partition_rows(&harness.admin, &harness.schema).await;
+    let mut numbers: Vec<i32> = rows.iter().map(|row| row.0).collect();
+    numbers.sort_unstable();
+    let mut unique = numbers.clone();
+    unique.dedup();
+    assert_eq!(after_first, rows);
+    assert_eq!(rows.len(), WORKERS);
+    assert_eq!(unique.len(), WORKERS);
+    assert!(unique.iter().all(|number| *number > 0));
     harness.teardown().await;
 }
 

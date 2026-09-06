@@ -350,6 +350,44 @@ after population and exclude WAL, backups and replicas. Batch ingestion and a si
 writer under saturated readers are different workloads; neither is individual HTTP admission
 throughput nor an isolated paired measurement of index overhead.
 
+#### Packed partition_no stopping point
+
+The same PostgreSQL 17.11 `postgres:17-bookworm` digest, 1 CPU / 1 GiB container, 8-connection
+pool, 32 readers and 1,792-byte fixtures were re-run on one disk-backed volume for an unpacked
+`8db73fc` baseline and the packed schema. Membership still stores 17 ancestor `record_key`
+rows per eligible claim. Counts, page order, grant/confidentiality/lifecycle rules and the
+466-node cover bound are unchanged. Cardinality on the packed run is again 100,000 / 1,000,000
+current claims and 1,542,920 / 15,429,200 memberships.
+
+Sequence is no longer stored on memberships. Pages merge cover keys first, then join
+`contribution_projection_current` only for the `limit + 1` keys; joining current per cover
+node missed the 1m nonaligned 1,000 ms p95 gate twice before that change. `partition_no` is a
+dense `INTEGER` assigned with `MAX + row_number` only for new identities, not a PostgreSQL
+sequence. Concurrent first inserts share the journal's SERIALIZABLE/23505 retry budget;
+exhaustion is SQLSTATE `22003` without wrap; a logical schema copy restores the same numbers
+and pages.
+
+| Observation | Unpacked 100k / 1m (same sitting) | Packed 100k / 1m |
+| --- | ---: | ---: |
+| Derived projection tables and indexes | 0.602 / 6.020 GiB | **0.359 / 3.585 GiB** |
+| Membership table and indexes | 0.525 / 5.252 GiB | 0.288 / 2.881 GiB |
+| Immutable contribution table, indexes and TOAST | 0.255 / 2.683 GiB | 0.255 / 2.683 GiB |
+| Batch population rate | 2,098 / 2,198 claims/s | 3,247 / 2,788 claims/s |
+| Lifecycle transitions under 32 readers | 4.64/s / 5.15/s | 4.84/s / 5.09/s |
+| Full-range reads, rps / p95 ms | 222.8 / 255.0 and 222.3 / 224.6 | 221.2 / 223.8 and 205.4 / 225.9 |
+| Nonaligned 80-node reads, rps / p95 ms | 205.6 / 200.5 and 110.0 / 417.6 | 221.0 / 194.3 and 148.0 / 315.5 |
+
+Packed WAL during the driver's populate-through-churn envelope was **8.14 GiB** (`pg_wal_lsn_diff`).
+The unpacked binary's whole-process `pg_stat_wal.wal_bytes` delta for the same 100k-then-1m
+script was **11.10 GiB**; the envelopes are not identical, but the packed index is not
+larger-WAL. All twelve phases passed 32 reads/s and 1,000 ms p95 at both sizes after the page
+join fix. This is the verified packing stopping point: do not drop `record_key` or the 17
+ancestor rows unless a later measured budget, load or p95 requirement demands it.
+
+Evidence: [packed profile](evidence/passport-packed-scaling.json),
+[unpacked same-host profile](evidence/passport-unpacked-scaling-same-host.json),
+[paired measurements](evidence/passport-packed-measurements.json).
+
 #### Real HTTP integration
 
 The final release API also passed the actual pinned-TLS Caddy stress path with 32 clients:
@@ -378,8 +416,8 @@ The reproducible driver is `engine/ratahq-store-postgres/examples/passport_scali
 
 The schema checksum changes relative to `53285eb`, while sealed JSON remains v8. This is a
 fresh-ledger cut, not an in-place migration or backfill. Immutable rows remain SELECT/INSERT-only;
-current metadata permits UPDATE, partitions SELECT/INSERT, and counts/memberships
-SELECT/INSERT/UPDATE/DELETE. The two named invoker functions require explicit EXECUTE with
+current metadata permits UPDATE, partitions SELECT/INSERT, counts SELECT/INSERT/UPDATE/DELETE,
+and memberships SELECT/INSERT/DELETE. The two named invoker functions require explicit EXECUTE with
 PUBLIC execution revoked. Runtime readiness and the deployment grant example enforce this split.
 
 Final verification passed `PRODUCTION_CONSUMER_WORKSPACE_OK`: **1,151 tests across 41 result

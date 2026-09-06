@@ -1,0 +1,805 @@
+{
+  "kept_schema": false,
+  "passed": true,
+  "payload_bytes": 1792,
+  "payloads": "deterministic opaque 1792-byte default fixtures; no HTTP/domain admission claim",
+  "postgres": {
+    "server_version": "17.11 (Debian 17.11-1.pgdg12+2)"
+  },
+  "schema": "passport_scaling_23640_1788728654235761000",
+  "stages": [
+    {
+      "catalog_after_population": {
+        "current_claims": 100000,
+        "eligible_root_count": 90760,
+        "historical_rows": 100000,
+        "membership_rows": 1542920,
+        "partitions": 4
+      },
+      "concurrent_writes": {
+        "committed_lifecycle_transitions": 97,
+        "p95_ms": 308.61737500000004,
+        "seconds": 20.027142917,
+        "transitions_per_second": 4.84342676346818
+      },
+      "current_claims": 100000,
+      "historical_rows_after_churn": 100196,
+      "immutable_records_total_bytes": 273391616,
+      "phases": [
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 133.012417,
+            "p95_ms": 223.791333,
+            "p99_ms": 339.254167
+          },
+          "name": "full-range",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 2239,
+          "seconds": 10.122871416,
+          "throughput_rps": 221.18230173911752,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 161.62495900000002,
+            "p95_ms": 248.465708,
+            "p99_ms": 283.778709
+          },
+          "name": "maximal-range-cover",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 18446744073709551614,
+            "period_start": 1,
+            "purpose": "living_record"
+          },
+          "requests": 1926,
+          "seconds": 10.179568542,
+          "throughput_rps": 189.2025179705303,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 127.30975,
+            "p95_ms": 188.323834,
+            "p99_ms": 246.70987499999998
+          },
+          "name": "concentrated-second",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 1700000000,
+            "period_start": 1700000000,
+            "purpose": "living_record"
+          },
+          "requests": 2405,
+          "seconds": 10.105226458,
+          "throughput_rps": 237.9956560098695,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 138.26070800000002,
+            "p95_ms": 194.294167,
+            "p99_ms": 236.455334
+          },
+          "name": "nonaligned-spread-period",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 1700999981,
+            "period_start": 1700000017,
+            "purpose": "living_record"
+          },
+          "requests": 2256,
+          "seconds": 10.209243667,
+          "throughput_rps": 220.97621269362145,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 79.021709,
+            "p95_ms": 124.04420900000001,
+            "p99_ms": 165.78141599999998
+          },
+          "name": "sparse-grant",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "rare",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 3892,
+          "seconds": 10.050611291,
+          "throughput_rps": 387.24012772090407,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 15.927750000000001,
+            "p95_ms": 55.72225,
+            "p99_ms": 76.39925
+          },
+          "name": "sparse-time-window",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 1700000080,
+            "period_start": 1700000063,
+            "purpose": "living_record"
+          },
+          "requests": 13955,
+          "seconds": 10.020760375,
+          "throughput_rps": 1392.60889171796,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 134.688791,
+            "p95_ms": 189.98341699999997,
+            "p99_ms": 218.42025
+          },
+          "name": "late-cursor",
+          "passed": true,
+          "query": {
+            "after": "tenant\u001fapplication\u001fclaim-00000000000000099000",
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 2330,
+          "seconds": 10.130836542,
+          "throughput_rps": 229.99087887168872,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 10.499208,
+            "p95_ms": 43.932125,
+            "p99_ms": 52.852000000000004
+          },
+          "name": "exhausted-cursor",
+          "passed": true,
+          "query": {
+            "after": "tenant\u001fapplication\u001fclaim-00000000000000100000",
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 20518,
+          "seconds": 10.04461875,
+          "throughput_rps": 2042.685791334788,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 9.857584000000001,
+            "p95_ms": 44.700042,
+            "p99_ms": 54.90775
+          },
+          "name": "empty-period",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 1701000002,
+            "period_start": 1701000001,
+            "purpose": "living_record"
+          },
+          "requests": 21178,
+          "seconds": 10.010492125,
+          "throughput_rps": 2115.580306697459,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 8.51675,
+            "p95_ms": 15.552417,
+            "p99_ms": 25.604291
+          },
+          "name": "missing-grant",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "missing",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 32990,
+          "seconds": 10.011156709,
+          "throughput_rps": 3295.3235034611025,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 137.41916700000002,
+            "p95_ms": 215.374209,
+            "p99_ms": 256.05479199999996
+          },
+          "name": "safety-confidential",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "safety"
+          },
+          "requests": 2230,
+          "seconds": 10.234191625,
+          "throughput_rps": 217.89703395357327,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 139.053917,
+            "p95_ms": 212.154625,
+            "p99_ms": 318.986041
+          },
+          "name": "concurrent-lifecycle-churn",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 4337,
+          "seconds": 20.142360167,
+          "throughput_rps": 215.3173691683596,
+          "workers": 32
+        }
+      ],
+      "population": {
+        "batch_size": 1000,
+        "claims_per_second": 3246.6063457218,
+        "new_claims": 100000,
+        "seconds": 30.801393625,
+        "surface": "production Store atomic batch writes; not individual HTTP admissions"
+      },
+      "projection_total_bytes": 384999424,
+      "publication_revision_after_churn": 199,
+      "tables_after_population": {
+        "_sqlx_migrations": {
+          "heap_bytes": 8192,
+          "index_bytes": 16384,
+          "total_bytes": 32768
+        },
+        "artifacts": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "continuity_rosters": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "contribution_projection_counts": {
+          "heap_bytes": 4849664,
+          "index_bytes": 4317184,
+          "total_bytes": 9207808
+        },
+        "contribution_projection_current": {
+          "heap_bytes": 26435584,
+          "index_bytes": 40181760,
+          "total_bytes": 66658304
+        },
+        "contribution_projection_members": {
+          "heap_bytes": 136544256,
+          "index_bytes": 172466176,
+          "total_bytes": 309084160
+        },
+        "contribution_projection_partitions": {
+          "heap_bytes": 8192,
+          "index_bytes": 32768,
+          "total_bytes": 49152
+        },
+        "contribution_records": {
+          "heap_bytes": 39018496,
+          "index_bytes": 27189248,
+          "total_bytes": 273391616
+        },
+        "evidence_deliveries": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "evidence_records": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "evidence_transitions": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "journal": {
+          "heap_bytes": 40960,
+          "index_bytes": 16384,
+          "total_bytes": 90112
+        },
+        "manifests": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "operations": {
+          "heap_bytes": 40960,
+          "index_bytes": 65536,
+          "total_bytes": 139264
+        },
+        "rosters": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "service_snapshots": {
+          "heap_bytes": 8192,
+          "index_bytes": 16384,
+          "total_bytes": 32768
+        },
+        "snapshots": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        }
+      },
+      "wal": {
+        "after_churn": {
+          "bytes_since": 852156208,
+          "lsn": "7/21D13C28",
+          "wal_bytes": 30356853848,
+          "wal_bytes_delta": 843984476,
+          "wal_dir_bytes": 1073741824,
+          "wal_records": 155610598,
+          "wal_records_delta": 4496576
+        },
+        "after_population": {
+          "bytes_since": 847790632,
+          "lsn": "7/218E9F20",
+          "wal_bytes": 30352652088,
+          "wal_bytes_delta": 839782716,
+          "wal_dir_bytes": 1073741824,
+          "wal_records": 155577739,
+          "wal_records_delta": 4463717
+        },
+        "before_population": {
+          "lsn": "6/EF065CF8",
+          "wal_bytes": 29512869372,
+          "wal_dir_bytes": 1073741824,
+          "wal_records": 151114022
+        }
+      }
+    },
+    {
+      "catalog_after_population": {
+        "current_claims": 1000000,
+        "eligible_root_count": 907600,
+        "historical_rows": 1000196,
+        "membership_rows": 15429200,
+        "partitions": 4
+      },
+      "concurrent_writes": {
+        "committed_lifecycle_transitions": 102,
+        "p95_ms": 256.681875,
+        "seconds": 20.0431875,
+        "transitions_per_second": 5.089010917050993
+      },
+      "current_claims": 1000000,
+      "historical_rows_after_churn": 1000402,
+      "immutable_records_total_bytes": 2880708608,
+      "phases": [
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 140.374208,
+            "p95_ms": 225.88549999999998,
+            "p99_ms": 339.411542
+          },
+          "name": "full-range",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 2118,
+          "seconds": 10.309093542,
+          "throughput_rps": 205.44968297853865,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 218.752791,
+            "p95_ms": 349.495584,
+            "p99_ms": 2135.8375
+          },
+          "name": "maximal-range-cover",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 18446744073709551614,
+            "period_start": 1,
+            "purpose": "living_record"
+          },
+          "requests": 1150,
+          "seconds": 10.266373583,
+          "throughput_rps": 112.01618475137853,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 135.51491700000003,
+            "p95_ms": 189.466,
+            "p99_ms": 404.421791
+          },
+          "name": "concentrated-second",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 1700000000,
+            "period_start": 1700000000,
+            "purpose": "living_record"
+          },
+          "requests": 2247,
+          "seconds": 10.143799625,
+          "throughput_rps": 221.51462795678006,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 201.347959,
+            "p95_ms": 315.52925,
+            "p99_ms": 385.418
+          },
+          "name": "nonaligned-spread-period",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 1700999981,
+            "period_start": 1700000017,
+            "purpose": "living_record"
+          },
+          "requests": 1503,
+          "seconds": 10.153617833,
+          "throughput_rps": 148.02605580792493,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 159.3435,
+            "p95_ms": 268.417666,
+            "p99_ms": 488.486291
+          },
+          "name": "sparse-grant",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "rare",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 1843,
+          "seconds": 10.147501958,
+          "throughput_rps": 181.62105389366607,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 16.045042,
+            "p95_ms": 60.805708,
+            "p99_ms": 72.804333
+          },
+          "name": "sparse-time-window",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 1700000080,
+            "period_start": 1700000063,
+            "purpose": "living_record"
+          },
+          "requests": 12733,
+          "seconds": 10.013228833,
+          "throughput_rps": 1271.6177980509756,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 147.40724999999998,
+            "p95_ms": 214.632125,
+            "p99_ms": 245.69354199999998
+          },
+          "name": "late-cursor",
+          "passed": true,
+          "query": {
+            "after": "tenant\u001fapplication\u001fclaim-00000000000000990000",
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 2108,
+          "seconds": 10.147754791,
+          "throughput_rps": 207.7306796839017,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 11.632750000000001,
+            "p95_ms": 52.841417,
+            "p99_ms": 63.567
+          },
+          "name": "exhausted-cursor",
+          "passed": true,
+          "query": {
+            "after": "tenant\u001fapplication\u001fclaim-00000000000001000000",
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 17124,
+          "seconds": 10.013233542,
+          "throughput_rps": 1710.136883173078,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 10.985375000000001,
+            "p95_ms": 54.119916999999994,
+            "p99_ms": 62.663625
+          },
+          "name": "empty-period",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 1701000002,
+            "period_start": 1701000001,
+            "purpose": "living_record"
+          },
+          "requests": 17548,
+          "seconds": 10.008458417,
+          "throughput_rps": 1753.3169713922787,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 8.401833,
+            "p95_ms": 17.532584,
+            "p99_ms": 36.921583
+          },
+          "name": "missing-grant",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "missing",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 32086,
+          "seconds": 10.010627083,
+          "throughput_rps": 3205.193813930827,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 143.311208,
+            "p95_ms": 200.6015,
+            "p99_ms": 229.926542
+          },
+          "name": "safety-confidential",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "safety"
+          },
+          "requests": 2182,
+          "seconds": 10.136264417,
+          "throughput_rps": 215.26668111976898,
+          "workers": 32
+        },
+        {
+          "errors": [],
+          "latency": {
+            "p50_ms": 138.804833,
+            "p95_ms": 198.758292,
+            "p99_ms": 301.701125
+          },
+          "name": "concurrent-lifecycle-churn",
+          "passed": true,
+          "query": {
+            "after": null,
+            "grant": "common",
+            "period_end": 18446744073709551615,
+            "period_start": 0,
+            "purpose": "living_record"
+          },
+          "requests": 4412,
+          "seconds": 20.149162458,
+          "throughput_rps": 218.96691781589487,
+          "workers": 32
+        }
+      ],
+      "population": {
+        "batch_size": 1000,
+        "claims_per_second": 2788.055997844498,
+        "new_claims": 900000,
+        "seconds": 322.805568,
+        "surface": "production Store atomic batch writes; not individual HTTP admissions"
+      },
+      "projection_total_bytes": 3849478144,
+      "publication_revision_after_churn": 1202,
+      "tables_after_population": {
+        "_sqlx_migrations": {
+          "heap_bytes": 8192,
+          "index_bytes": 16384,
+          "total_bytes": 32768
+        },
+        "artifacts": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "continuity_rosters": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "contribution_projection_counts": {
+          "heap_bytes": 47235072,
+          "index_bytes": 43589632,
+          "total_bytes": 90873856
+        },
+        "contribution_projection_current": {
+          "heap_bytes": 264323072,
+          "index_bytes": 401424384,
+          "total_bytes": 665845760
+        },
+        "contribution_projection_members": {
+          "heap_bytes": 1365458944,
+          "index_bytes": 1726857216,
+          "total_bytes": 3092709376
+        },
+        "contribution_projection_partitions": {
+          "heap_bytes": 8192,
+          "index_bytes": 32768,
+          "total_bytes": 49152
+        },
+        "contribution_records": {
+          "heap_bytes": 390225920,
+          "index_bytes": 419086336,
+          "total_bytes": 2880708608
+        },
+        "evidence_deliveries": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "evidence_records": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "evidence_transitions": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "journal": {
+          "heap_bytes": 434176,
+          "index_bytes": 40960,
+          "total_bytes": 507904
+        },
+        "manifests": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "operations": {
+          "heap_bytes": 450560,
+          "index_bytes": 344064,
+          "total_bytes": 827392
+        },
+        "rosters": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        },
+        "service_snapshots": {
+          "heap_bytes": 8192,
+          "index_bytes": 16384,
+          "total_bytes": 65536
+        },
+        "snapshots": {
+          "heap_bytes": 0,
+          "index_bytes": 8192,
+          "total_bytes": 16384
+        }
+      },
+      "wal": {
+        "after_churn": {
+          "bytes_since": 7979520296,
+          "lsn": "8/FD6F0D50",
+          "wal_bytes": 38257453953,
+          "wal_bytes_delta": 7900600105,
+          "wal_dir_bytes": 1073741824,
+          "wal_records": 195984264,
+          "wal_records_delta": 40373666
+        },
+        "after_population": {
+          "bytes_since": 7970518768,
+          "lsn": "8/FCE5B318",
+          "wal_bytes": 38249090072,
+          "wal_bytes_delta": 7892236224,
+          "wal_dir_bytes": 1073741824,
+          "wal_records": 195862836,
+          "wal_records_delta": 40252238
+        },
+        "before_population": {
+          "lsn": "7/21D13C28",
+          "wal_bytes": 30356853848,
+          "wal_dir_bytes": 1073741824,
+          "wal_records": 155610598
+        }
+      }
+    }
+  ],
+  "surface": "postgres-store",
+  "thresholds": {
+    "max_read_p95_ms": 1000.0,
+    "min_read_rps": 32.0
+  }
+}
