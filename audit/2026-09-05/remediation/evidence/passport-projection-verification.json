@@ -1,0 +1,252 @@
+{
+  "base_revision": "6787ba2",
+  "workspace": {
+    "command": [
+      "bash",
+      "scripts/production-consumer/workspace-gate.sh"
+    ],
+    "exit": 0,
+    "seconds": 2641.43,
+    "log_sha256": "472b3c87c990871326121268536328a6e9bf041f44d583538e23933ed194b3d9",
+    "completion_markers": [
+      "PRODUCTION_CONSUMER_WORKSPACE_OK"
+    ],
+    "test_results": {
+      "passed": 1138,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 40
+    }
+  },
+  "postgres": {
+    "command": [
+      "bash",
+      "scripts/production-consumer/postgres-gate.sh"
+    ],
+    "exit": 0,
+    "seconds": 64.47,
+    "log_sha256": "751dbe16c1a9b73224b2ca0deea4ce1e1cee82458668603712b7cda6525a8d2e",
+    "completion_markers": [
+      "PRODUCTION_CONSUMER_POSTGRES_OK"
+    ],
+    "test_results": {
+      "passed": 31,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 1
+    }
+  },
+  "contracts": [
+    {
+      "command": [
+        "python3",
+        "scripts/check_public_contract.py",
+        "api/production-consumer-v1"
+      ],
+      "exit": 0,
+      "seconds": 0.46,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "completion_markers": [],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/check_raya_fixtures.py",
+        "--all"
+      ],
+      "exit": 0,
+      "seconds": 0.41,
+      "log_sha256": "a6af459c0ac17d1ae0da4d33e27502a831de5bfee05da9c7e5b6efe19e566e63",
+      "completion_markers": [
+        "RAYA_CONTRACT_RESPONSE_OK",
+        "RAYA_OPENAPI_EXAMPLES_OK: 12/12",
+        "RAYA_RESPONSE_FIELDS_OK: 4/4",
+        "RAYA_FIXTURES_OK: 8/8"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/production-consumer/check-contribution-authority.sh"
+      ],
+      "exit": 0,
+      "seconds": 110.26,
+      "log_sha256": "dcc5ca0e5e50be79b4bfe7243a0e46fcaad33336b9cd9ae5facafa525feeaa6e",
+      "completion_markers": [
+        "PRODUCTION_CONTRIBUTION_AUTHORITY_OK"
+      ],
+      "test_results": {
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 3
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/production-consumer/check-config.sh"
+      ],
+      "exit": 0,
+      "seconds": 0.39,
+      "log_sha256": "8aede240e664e92aa0b0058a52672397ddc0ed94aa3ab6e6e0a85fef6ccf62d2",
+      "completion_markers": [
+        "PRODUCTION_CONSUMER_CONFIG_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/production-consumer/check-runbook.sh"
+      ],
+      "exit": 0,
+      "seconds": 0.19,
+      "log_sha256": "8e3d9747a76526474830de6da998a286be4d0c83d1afbf61137de81e2a6745e3",
+      "completion_markers": [
+        "PRODUCTION_CONSUMER_RUNBOOK_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/production-consumer/check-observability.sh"
+      ],
+      "exit": 0,
+      "seconds": 390.32,
+      "log_sha256": "0003401b46567cde11ff030f765b4c25be0fd3b4330478d2a26515a261013090",
+      "completion_markers": [
+        "PRODUCTION_CONSUMER_OBSERVABILITY_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/test_all_gates.sh"
+      ],
+      "exit": 0,
+      "seconds": 3.82,
+      "log_sha256": "bcd6cce86c4c596832631d252bc20ff19011f72ea943c229e123ed501cb1c662",
+      "completion_markers": [
+        "ALL_CURRENT_GATES_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/test_production_docs.sh"
+      ],
+      "exit": 0,
+      "seconds": 6.71,
+      "log_sha256": "4d75edccf603b4ac0f126414f3ddf2767aa17fce283165e686ad81915b653087",
+      "completion_markers": [
+        "ALL_PRODUCTION_DOCUMENTATION_GATES_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/development/check-edge-route-contract.py"
+      ],
+      "exit": 0,
+      "seconds": 2.94,
+      "log_sha256": "db1d49267d5ae76a8e3f3a1179ed876a7bb812ef5f8675350b49eef33c0f8037",
+      "completion_markers": [
+        "DEVELOPMENT_EDGE_ROUTE_CONTRACT_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/development/test-version-compatibility-contract.sh"
+      ],
+      "exit": 0,
+      "seconds": 2.12,
+      "log_sha256": "448240b38f8bda8b9131235f69285776894ca8309aa787f1d4ed1dcf2e62002d",
+      "completion_markers": [
+        "VERSION_COMPATIBILITY_CONTRACT_TEST_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    }
+  ],
+  "version_compatibility": {
+    "command": [
+      "bash",
+      "scripts/development/rehearse-version-compatibility.sh"
+    ],
+    "exit": 0,
+    "seconds": 433.13,
+    "log_sha256": "4015a99ef8fae17f351368afe5b8ac850e322173e7d70d8056b5bd19d894a342",
+    "completion_markers": [
+      "VERSION_COMPATIBILITY_PDP_SCHEMA_OK 2",
+      "VERSION_COMPATIBILITY_PHASE_OK old_to_new",
+      "VERSION_COMPATIBILITY_PDP_SCHEMA_OK 2",
+      "VERSION_COMPATIBILITY_PHASE_OK new_to_old",
+      "VERSION_COMPATIBILITY_PHASE_OK backup_restore",
+      "VERSION_COMPATIBILITY_OK head=6787ba2 old_to_new=refused new_to_old=refused backup_restore=ready cleanup=verified"
+    ],
+    "test_results": {
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 0
+    }
+  },
+  "version_environment": {
+    "RATAHQ_VERSION_BASE": "6787ba2"
+  },
+  "measured_stacks_removed": true,
+  "deployment_performed": false
+}

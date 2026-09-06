@@ -4056,15 +4056,12 @@ mod tests {
                 .await
         }
 
-        async fn latest_contribution_records_in_scope(
+        async fn contribution_projection(
             &self,
             operator: &OperatorPrincipal,
-            kind: ratahq_store::ContributionRecordKind,
-            scope_key: &str,
-        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
-            self.inner
-                .latest_contribution_records_in_scope(operator, kind, scope_key)
-                .await
+            query: &ratahq_store::ContributionProjectionQuery,
+        ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
+            self.inner.contribution_projection(operator, query).await
         }
 
         async fn get_operation(

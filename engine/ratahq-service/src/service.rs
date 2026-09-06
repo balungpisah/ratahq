@@ -1676,6 +1676,20 @@ mod tests {
         RataHqService::start(config()).unwrap().0
     }
 
+    fn contribution_projection_fields() -> ratahq_store::ContributionProjectionFields {
+        ratahq_store::ContributionProjectionFields {
+            grant_id: "grant".to_owned(),
+            purpose: "living_record".to_owned(),
+            recipient: "recipient".to_owned(),
+            consent_start: 0,
+            consent_end: 1,
+            activity_at: 0,
+            confidential: false,
+            signal_type: "test:affirmation/v1".to_owned(),
+            state: ratahq_store::ContributionProjectionState::Active,
+        }
+    }
+
     #[test]
     fn refused_staged_contribution_restores_checkpoint_and_discards_pending() {
         let mut service = started();
@@ -1687,6 +1701,7 @@ mod tests {
                 key.to_owned(),
                 "tenant\u{1f}application\u{1f}subject".to_owned(),
                 br#"{"claim":"transaction-local"}"#.to_vec(),
+                Some(contribution_projection_fields()),
             )?;
             Err::<(), _>(ServiceError::ConsumerRefused {
                 code: "injected-refusal",
@@ -1719,6 +1734,7 @@ mod tests {
                 key.to_owned(),
                 "tenant\u{1f}application\u{1f}subject".to_owned(),
                 br#"{"claim":"transaction-local"}"#.to_vec(),
+                Some(contribution_projection_fields()),
             )?;
             Ok(())
         });

@@ -293,6 +293,16 @@ pub enum ContributionPurpose {
     Safety,
 }
 
+impl ContributionPurpose {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::LivingRecord => "living_record",
+            Self::StandingEvidence => "standing_evidence",
+            Self::Safety => "safety",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ContributionSensitivity {
@@ -417,6 +427,37 @@ struct StoredContributionClaim {
     /// `finalized == true`; a record that says otherwise is not this format.
     finalized: bool,
     lifecycle_event_ids: Vec<String>,
+}
+
+impl StoredContributionClaim {
+    fn projection_fields(&self) -> ratahq_store::ContributionProjectionFields {
+        let envelope = &self.claim.envelope;
+        ratahq_store::ContributionProjectionFields {
+            grant_id: envelope.consent_grant_id.clone(),
+            purpose: envelope.audience_purpose.as_str().to_owned(),
+            recipient: envelope.consent_recipient.clone(),
+            consent_start: envelope.consent_period.starts_at_unix_seconds,
+            consent_end: envelope.consent_period.ends_at_unix_seconds,
+            activity_at: envelope.activity_at_unix_seconds,
+            confidential: envelope.sensitivity == ContributionSensitivity::Confidential,
+            signal_type: self.claim.signal_type.clone(),
+            state: match self.state {
+                ContributionClaimState::Active | ContributionClaimState::Final => {
+                    ratahq_store::ContributionProjectionState::Active
+                }
+                ContributionClaimState::Disputed => {
+                    ratahq_store::ContributionProjectionState::Disputed
+                }
+                ContributionClaimState::Withdrawn
+                | ContributionClaimState::Corrected
+                | ContributionClaimState::Superseded
+                | ContributionClaimState::Revoked
+                | ContributionClaimState::Expired => {
+                    ratahq_store::ContributionProjectionState::Ineligible
+                }
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1285,6 +1326,7 @@ impl RataHqService {
             rows.claim_key,
             rows.subject_key,
             encode(&stored)?,
+            Some(stored.projection_fields()),
         )?;
         let result = TypedClaimResult {
             operation_id: operation_id.clone(),
@@ -1345,12 +1387,14 @@ impl RataHqService {
             rows.event_key,
             rows.claim_key.clone(),
             encode(&event)?,
+            None,
         )?;
         self.client_authority_mut().stage_contribution_record(
             ratahq_store::ContributionRecordKind::Claim,
             rows.claim_key,
             contribution_key(workload, &stored.claim.envelope.subject),
             encode(&stored)?,
+            Some(stored.projection_fields()),
         )?;
         let result = LifecycleEventResult {
             operation_id: operation_id.clone(),
@@ -1367,68 +1411,80 @@ impl RataHqService {
         presented_token: &str,
         request: &OwnerPresentedProjectionRequest,
         now: u64,
-    ) -> Result<String, ServiceError> {
+    ) -> Result<ratahq_store::ContributionProjectionQuery, ServiceError> {
         validate_projection_request(request)?;
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        Ok(contribution_key(&workload, &request.subject))
-    }
-
-    pub(crate) fn project_contribution_rows(
-        request: OwnerPresentedProjectionRequest,
-        rows: Vec<ratahq_store::StoredContributionRecord>,
-    ) -> Result<PassportProjection, ServiceError> {
-        let limit = usize::from(request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT));
-        let mut matched_grant = false;
-        let mut counts_by_type = BTreeMap::<String, SignalTypeCounts>::new();
-        let mut signals = Vec::with_capacity(limit.saturating_add(1));
-        for row in rows {
-            let stored = decode_contribution_claim(&row)?;
-            let envelope = &stored.claim.envelope;
-            if envelope.subject != request.subject
-                || envelope.consent_grant_id != request.owner_presentation_grant_id
-                || envelope.audience_purpose != request.purpose
-                || envelope.consent_recipient != request.recipient
-                || request.period.ends_at_unix_seconds
-                    < envelope.consent_period.starts_at_unix_seconds
-                || request.period.starts_at_unix_seconds
-                    > envelope.consent_period.ends_at_unix_seconds
-            {
-                continue;
-            }
-            matched_grant = true;
-            if !owner_presented_eligible(stored.state)
-                || envelope.activity_at_unix_seconds < request.period.starts_at_unix_seconds
-                || envelope.activity_at_unix_seconds > request.period.ends_at_unix_seconds
-                || (envelope.sensitivity == ContributionSensitivity::Confidential
-                    && request.purpose != ContributionPurpose::Safety)
-            {
-                continue;
-            }
-            accumulate_signal_type_count(
-                counts_by_type
-                    .entry(stored.claim.signal_type.clone())
-                    .or_default(),
-                stored.state,
-            )?;
-            if request
+        Ok(ratahq_store::ContributionProjectionQuery {
+            scope_key: contribution_key(&workload, &request.subject),
+            grant_id: request.owner_presentation_grant_id.clone(),
+            purpose: request.purpose.as_str().to_owned(),
+            recipient: request.recipient.clone(),
+            period_start: request.period.starts_at_unix_seconds,
+            period_end: request.period.ends_at_unix_seconds,
+            after_record_key: request
                 .after_claim_id
                 .as_deref()
-                .is_some_and(|cursor| stored.claim.claim_id.as_str() <= cursor)
-                || signals.len() > limit
+                .map(|claim_id| contribution_key(&workload, claim_id)),
+            limit: request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT),
+        })
+    }
+
+    pub(crate) fn project_contribution_page(
+        request: OwnerPresentedProjectionRequest,
+        query: &ratahq_store::ContributionProjectionQuery,
+        page: ratahq_store::ContributionProjectionPage,
+    ) -> Result<PassportProjection, ServiceError> {
+        let limit = usize::from(request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT));
+        if !page.matched_grant {
+            return consumer_refusal(
+                "owner-presentation-refused",
+                "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant",
+            );
+        }
+        let invalid_page = || ServiceError::DurableStateUnreadable {
+            detail: "stored contribution page violates its authorized selection".to_owned(),
+        };
+        if page.records.len() > limit + 1 {
+            return Err(invalid_page());
+        }
+        let counts_by_type = page
+            .counts_by_type
+            .into_iter()
+            .map(|(signal_type, counts)| {
+                Ok((
+                    signal_type,
+                    SignalTypeCounts {
+                        active: projection_count(counts.active)?,
+                        disputed: projection_count(counts.disputed)?,
+                    },
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, ServiceError>>()?;
+        let mut signals = Vec::with_capacity(page.records.len());
+        let mut previous_key = query.after_record_key.as_deref();
+        for row in &page.records {
+            let fields = row.projection.as_ref().ok_or_else(invalid_page)?;
+            if row.scope_key != query.scope_key
+                || previous_key.is_some_and(|key| row.record_key.as_str() <= key)
+                || fields.grant_id != query.grant_id
+                || fields.purpose != query.purpose
+                || fields.recipient != query.recipient
+                || fields.consent_start > query.period_end
+                || fields.consent_end < query.period_start
+                || fields.activity_at < query.period_start
+                || fields.activity_at > query.period_end
+                || fields.state == ratahq_store::ContributionProjectionState::Ineligible
+                || (fields.confidential && query.purpose != "safety")
             {
-                continue;
+                return Err(invalid_page());
             }
+            let stored = decode_contribution_claim(row)?;
             signals.push(PassportSignal {
                 claim: stored.claim,
                 state: stored.state,
                 finalized: stored.finalized,
             });
-        }
-        if !matched_grant {
-            return consumer_refusal(
-                "owner-presentation-refused",
-                "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant",
-            );
+            previous_key = Some(&row.record_key);
         }
         let next_cursor = if signals.len() > limit {
             let cursor = signals[limit - 1].claim.claim_id.clone();
@@ -1558,22 +1614,11 @@ fn stamp_workload_provenance(claim: &mut TypedContributionClaim, workload: &Auth
     claim.envelope.accountable_operator = platform_authority;
 }
 
-fn accumulate_signal_type_count(
-    counts: &mut SignalTypeCounts,
-    state: ContributionClaimState,
-) -> Result<(), ServiceError> {
-    let target = if state == ContributionClaimState::Disputed {
-        &mut counts.disputed
-    } else {
-        &mut counts.active
-    };
-    *target = target
-        .checked_add(1)
-        .ok_or_else(|| ServiceError::ConsumerRefused {
-            code: "projection-count-exhausted",
-            detail: "a bounded signal-type count cannot be represented".to_owned(),
-        })?;
-    Ok(())
+fn projection_count(count: u64) -> Result<u32, ServiceError> {
+    u32::try_from(count).map_err(|_| ServiceError::ConsumerRefused {
+        code: "projection-count-exhausted",
+        detail: "a bounded signal-type count cannot be represented".to_owned(),
+    })
 }
 
 pub(crate) fn contribution_key(workload: &AuthorizedWorkload, identifier: &str) -> String {
@@ -1607,6 +1652,9 @@ fn decode_contribution_claim(
             .len()
             != stored.lifecycle_event_ids.len()
     {
+        return Err(invalid());
+    }
+    if row.projection.as_ref() != Some(&stored.projection_fields()) {
         return Err(invalid());
     }
     Ok(stored)
@@ -1980,15 +2028,6 @@ fn validate_lifecycle_event(event: &ContributionLifecycleEvent) -> Result<(), Se
         );
     }
     Ok(())
-}
-
-fn owner_presented_eligible(state: ContributionClaimState) -> bool {
-    matches!(
-        state,
-        ContributionClaimState::Active
-            | ContributionClaimState::Disputed
-            | ContributionClaimState::Final
-    )
 }
 
 fn claim_is_terminal(stored: &StoredContributionClaim) -> bool {

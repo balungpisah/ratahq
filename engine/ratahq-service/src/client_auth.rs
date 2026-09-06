@@ -13,9 +13,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 use ratahq_store::{
-    ContributionChainHead, ContributionRecordKind, ContributionRecordWrite,
-    check_contribution_record, contribution_chain_genesis_sha256, contribution_chain_step_sha256,
-    contribution_record_sha256,
+    ContributionChainHead, ContributionProjectionFields, ContributionRecordKind,
+    ContributionRecordWrite, check_contribution_record, contribution_chain_genesis_sha256,
+    contribution_chain_step_sha256, contribution_record_sha256,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -321,12 +321,14 @@ impl ClientAuthAuthority {
         record_key: String,
         scope_key: String,
         record_bytes: Vec<u8>,
+        projection: Option<ContributionProjectionFields>,
     ) -> Result<(), ClientAuthError> {
         let record = ContributionRecordWrite {
             kind,
             record_key,
             scope_key,
             record_bytes,
+            projection,
         };
         check_contribution_record(&record).map_err(|_| ClientAuthError::InvalidOperation)?;
         let length = self

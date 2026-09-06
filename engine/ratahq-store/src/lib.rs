@@ -116,6 +116,7 @@ pub struct ContributionRecordWrite {
     pub record_key: String,
     pub scope_key: String,
     pub record_bytes: Vec<u8>,
+    pub projection: Option<ContributionProjectionFields>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -127,12 +128,62 @@ pub struct StoredContributionRecord {
     pub record_bytes: Vec<u8>,
     pub record_sha256: String,
     pub chain_sha256: String,
+    pub projection: Option<ContributionProjectionFields>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContributionChainHead {
     pub sequence: u64,
     pub chain_sha256: String,
+}
+
+/// Service-validated selection metadata, published atomically with each claim version.
+/// Events have no projection. Payloads remain opaque to the store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContributionProjectionFields {
+    pub grant_id: String,
+    pub purpose: String,
+    pub recipient: String,
+    pub consent_start: u64,
+    pub consent_end: u64,
+    pub activity_at: u64,
+    pub confidential: bool,
+    pub signal_type: String,
+    pub state: ContributionProjectionState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContributionProjectionState {
+    Active,
+    Disputed,
+    Ineligible,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContributionProjectionQuery {
+    pub scope_key: String,
+    pub grant_id: String,
+    pub purpose: String,
+    pub recipient: String,
+    pub period_start: u64,
+    pub period_end: u64,
+    pub after_record_key: Option<String>,
+    pub limit: u16,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ContributionProjectionCounts {
+    pub active: u64,
+    pub disputed: u64,
+}
+
+/// One coherent selection: grant existence includes ineligible claims; counts cover all
+/// eligible matches irrespective of cursor; rows contain at most limit + 1 payloads.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ContributionProjectionPage {
+    pub matched_grant: bool,
+    pub counts_by_type: std::collections::BTreeMap<String, ContributionProjectionCounts>,
+    pub records: Vec<StoredContributionRecord>,
 }
 
 pub const MAX_CONTRIBUTION_RECORD_KEY_BYTES: usize = 1024;
@@ -147,6 +198,7 @@ pub fn check_contribution_record(record: &ContributionRecordWrite) -> Result<(),
             reason: "contribution record must contain 1..=1048576 bytes".to_owned(),
         });
     }
+    check_contribution_record_projection(record.kind, record.projection.as_ref())?;
     Ok(())
 }
 
@@ -165,9 +217,90 @@ pub fn check_contribution_record_key(key: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+pub fn check_contribution_projection_fields(
+    fields: &ContributionProjectionFields,
+) -> Result<(), StoreError> {
+    check_contribution_projection_text(&fields.grant_id, "grant id", MAX_STORE_KEY_BYTES)?;
+    check_contribution_projection_purpose(&fields.purpose)?;
+    check_contribution_projection_text(&fields.recipient, "recipient", MAX_STORE_KEY_BYTES)?;
+    check_contribution_projection_text(&fields.signal_type, "signal type", 256)?;
+    if fields.consent_start > fields.consent_end {
+        return refused("contribution consent period starts after it ends");
+    }
+    Ok(())
+}
+
+pub fn check_contribution_projection_query(
+    query: &ContributionProjectionQuery,
+) -> Result<(), StoreError> {
+    check_contribution_record_key(&query.scope_key)?;
+    check_contribution_projection_text(&query.grant_id, "grant id", MAX_STORE_KEY_BYTES)?;
+    check_contribution_projection_purpose(&query.purpose)?;
+    check_contribution_projection_text(&query.recipient, "recipient", MAX_STORE_KEY_BYTES)?;
+    if query.period_start > query.period_end {
+        return refused("contribution projection period starts after it ends");
+    }
+    if let Some(cursor) = &query.after_record_key {
+        check_contribution_record_key(cursor)?;
+    }
+    if !(1..=200).contains(&query.limit) {
+        return refused("contribution projection limit must be between 1 and 200");
+    }
+    Ok(())
+}
+
+fn check_contribution_projection_text(
+    value: &str,
+    label: &str,
+    maximum: usize,
+) -> Result<(), StoreError> {
+    if value.is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
+        return refused(format!(
+            "contribution {label} must contain 1..={maximum} bytes and no control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn check_contribution_projection_purpose(purpose: &str) -> Result<(), StoreError> {
+    if !matches!(purpose, "living_record" | "standing_evidence" | "safety") {
+        return refused("contribution purpose must be living_record, standing_evidence, or safety");
+    }
+    Ok(())
+}
+
+fn check_contribution_record_projection(
+    kind: ContributionRecordKind,
+    projection: Option<&ContributionProjectionFields>,
+) -> Result<(), StoreError> {
+    match (kind, projection) {
+        (ContributionRecordKind::Claim, Some(fields)) => {
+            check_contribution_projection_fields(fields)
+        }
+        (ContributionRecordKind::Event, None) => Ok(()),
+        _ => refused("contribution claims require projection metadata and events must not have it"),
+    }
+}
+
 pub fn check_stored_contribution_record(
     record: &StoredContributionRecord,
 ) -> Result<(), StoreError> {
+    let shape = || {
+        check_contribution_record_key(&record.record_key)?;
+        check_contribution_record_key(&record.scope_key)?;
+        check_opaque_bytes(
+            &record.record_bytes,
+            MAX_CONTRIBUTION_RECORD_BYTES,
+            "contribution record",
+        )?;
+        check_contribution_record_projection(record.kind, record.projection.as_ref())
+    };
+    shape().map_err(|error| StoreError::Backend {
+        reason: format!(
+            "stored contribution record {} has invalid metadata: {error}",
+            record.sequence
+        ),
+    })?;
     if contribution_record_sha256(&record.record_bytes) != record.record_sha256 {
         return Err(StoreError::Backend {
             reason: format!(
@@ -674,14 +807,16 @@ pub trait Store: Send + Sync {
         scope_key: &str,
     ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
 
-    /// Read the newest row per distinct key in this scope, ordered by record key and
-    /// verifying every returned row's byte digest.
-    fn latest_contribution_records_in_scope(
+    /// Select latest claim versions in one coherent snapshot. Match scope, grant, purpose,
+    /// recipient and overlapping consent period before checking eligibility. Confidential
+    /// claims are eligible only for safety; activity must lie within the requested period.
+    /// Counts ignore the cursor; rows are ordered by record key using Rust byte ordering
+    /// and bounded to limit + 1. Verify every returned payload's digest.
+    fn contribution_projection(
         &self,
         operator: &OperatorPrincipal,
-        kind: ContributionRecordKind,
-        scope_key: &str,
-    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
+        query: &ContributionProjectionQuery,
+    ) -> impl Future<Output = Result<ContributionProjectionPage, StoreError>> + Send;
 
     /// Read a supported operation result in the authenticated service operator's partition.
     fn get_operation(
@@ -1330,6 +1465,442 @@ pub async fn check_continuity_signature_store_conformance<S: Store>(
     if journal_len(store).await? != after_first + 1 {
         return Err("CAS success must journal exactly once".to_owned());
     }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub async fn check_contribution_projection_store_conformance<S: Store>(
+    store: &S,
+) -> Result<(), String> {
+    use ContributionProjectionState::{Active, Disputed, Ineligible};
+
+    const SCOPE: &str = "projection-tenant\u{1f}application\u{1f}subject";
+    const PREFIX: &str = "projection-tenant\u{1f}application\u{1f}";
+
+    fn claim(
+        key: &str,
+        change: impl FnOnce(&mut ContributionProjectionFields),
+    ) -> ContributionRecordWrite {
+        let mut fields = ContributionProjectionFields {
+            grant_id: "grant".to_owned(),
+            purpose: "living_record".to_owned(),
+            recipient: "recipient".to_owned(),
+            consent_start: 0,
+            consent_end: 40,
+            activity_at: 20,
+            confidential: false,
+            signal_type: "work:review".to_owned(),
+            state: Active,
+        };
+        change(&mut fields);
+        ContributionRecordWrite {
+            kind: ContributionRecordKind::Claim,
+            record_key: format!("{PREFIX}{key}"),
+            scope_key: SCOPE.to_owned(),
+            record_bytes: format!("{key}:{:?}", fields.state).into_bytes(),
+            projection: Some(fields),
+        }
+    }
+
+    async fn append<S: Store>(
+        store: &S,
+        operator: &OperatorPrincipal,
+        records: &[ContributionRecordWrite],
+    ) -> Result<(), String> {
+        let snapshot = SealedServiceSnapshot {
+            snapshot_bytes: b"projection-conformance".to_vec(),
+        };
+        let revision = match store
+            .get_service_snapshot(operator)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Some(stored) => stored.revision,
+            None => store
+                .put_service_snapshot(operator, &snapshot, None)
+                .await
+                .map_err(|error| error.to_string())?,
+        };
+        let count = store
+            .contribution_chain_head(operator)
+            .await
+            .map_err(|error| error.to_string())?
+            .map_or(0, |head| head.sequence);
+        let operation = OperationRecord {
+            key: OperationKey {
+                client_id: "projection-client".to_owned(),
+                application_id: "application".to_owned(),
+                tenant_id: "projection-tenant".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "projection-conformance".to_owned(),
+                idempotency_key: format!("projection-{}", revision.0),
+            },
+            operation_id: format!("projection-{}", revision.0),
+            semantic_fingerprint_sha256: bytes_sha256(&revision.0.to_be_bytes()),
+            created_at_unix_seconds: 100,
+            result_bytes: b"projection-result".to_vec(),
+        };
+        match store
+            .put_service_snapshot_and_operation(
+                operator, &snapshot, revision, &operation, 0, records, count,
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            AtomicServiceOperationOutcome::Committed { .. } => Ok(()),
+            other => Err(format!("conformance append was not committed: {other:?}")),
+        }
+    }
+
+    async fn expect<S: Store>(
+        store: &S,
+        operator: &OperatorPrincipal,
+        query: &ContributionProjectionQuery,
+        matched: bool,
+        counts: &[(&str, u64, u64)],
+        records: &[(&str, ContributionProjectionState)],
+    ) -> Result<(), String> {
+        let page = store
+            .contribution_projection(operator, query)
+            .await
+            .map_err(|error| error.to_string())?;
+        let expected_counts = counts
+            .iter()
+            .map(|(kind, active, disputed)| {
+                (
+                    (*kind).to_owned(),
+                    ContributionProjectionCounts {
+                        active: *active,
+                        disputed: *disputed,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        if page.matched_grant != matched || page.counts_by_type != expected_counts {
+            return Err(format!(
+                "projection match/count mismatch for {query:?}: {page:?}"
+            ));
+        }
+        let actual = page
+            .records
+            .iter()
+            .map(|row| (row.record_key.clone(), row.record_bytes.clone()))
+            .collect::<Vec<_>>();
+        let expected = records
+            .iter()
+            .map(|(key, state)| {
+                (
+                    format!("{PREFIX}{key}"),
+                    format!("{key}:{state:?}").into_bytes(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if actual != expected || page.records.len() > usize::from(query.limit) + 1 {
+            return Err(format!(
+                "projection page mismatch for {query:?}: {actual:?} != {expected:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    let operator =
+        OperatorPrincipal::new("projection-conformance").map_err(|error| error.to_string())?;
+    let other_operator =
+        OperatorPrincipal::new("projection-other").map_err(|error| error.to_string())?;
+    let mut query = ContributionProjectionQuery {
+        scope_key: SCOPE.to_owned(),
+        grant_id: "grant".to_owned(),
+        purpose: "living_record".to_owned(),
+        recipient: "recipient".to_owned(),
+        period_start: 10,
+        period_end: 30,
+        after_record_key: None,
+        limit: 2,
+    };
+    expect(store, &operator, &query, false, &[], &[]).await?;
+    let mut records = vec![
+        claim("A", |fields| {
+            fields.consent_end = 10;
+            fields.activity_at = 10;
+        }),
+        claim("Z", |fields| fields.state = Disputed),
+        claim("a", |fields| {
+            fields.consent_start = 30;
+            fields.consent_end = u64::MAX;
+            fields.activity_at = 30;
+        }),
+        claim("é", |_| {}),
+        claim("中", |fields| fields.state = Disputed),
+        claim("😀", |fields| {
+            fields.signal_type = "work:assist".to_owned()
+        }),
+        claim("withdrawn", |_| {}),
+        claim("moved-grant", |_| {}),
+        claim("private", |fields| fields.confidential = true),
+        claim("early", |fields| fields.activity_at = 9),
+        claim("late", |fields| fields.activity_at = 31),
+        claim("before", |fields| {
+            fields.consent_end = 9;
+            fields.activity_at = 9;
+        }),
+        claim("after", |fields| {
+            fields.consent_start = 31;
+            fields.activity_at = 31;
+        }),
+        claim("other-recipient", |fields| {
+            fields.recipient = "other".to_owned()
+        }),
+        claim("standing", |fields| {
+            fields.purpose = "standing_evidence".to_owned()
+        }),
+        claim("safety", |fields| {
+            fields.purpose = "safety".to_owned();
+            fields.confidential = true;
+            fields.state = Disputed;
+        }),
+        claim("empty", |fields| {
+            fields.grant_id = "empty-grant".to_owned();
+            fields.state = Ineligible;
+        }),
+        claim("maximum-time", |fields| {
+            fields.grant_id = "full-range".to_owned();
+            fields.consent_start = u64::MAX - 1;
+            fields.consent_end = u64::MAX;
+            fields.activity_at = u64::MAX;
+        }),
+        claim("zero-time", |fields| {
+            fields.grant_id = "zero-range".to_owned();
+            fields.consent_end = 0;
+            fields.activity_at = 0;
+        }),
+    ];
+    for scope in [
+        "other-tenant\u{1f}application\u{1f}subject",
+        "projection-tenant\u{1f}other-application\u{1f}subject",
+        "projection-tenant\u{1f}application\u{1f}other-subject",
+    ] {
+        let mut record = claim("é", |_| {});
+        record.scope_key = scope.to_owned();
+        records.push(record);
+    }
+    records.push(ContributionRecordWrite {
+        kind: ContributionRecordKind::Event,
+        record_key: format!("{PREFIX}A"),
+        scope_key: SCOPE.to_owned(),
+        record_bytes: b"event-is-not-a-claim".to_vec(),
+        projection: None,
+    });
+    append(store, &operator, &records).await?;
+    append(store, &other_operator, &[claim("é", |_| {})]).await?;
+    append(
+        store,
+        &operator,
+        &[
+            claim("withdrawn", |fields| fields.state = Ineligible),
+            claim("moved-grant", |fields| {
+                fields.grant_id = "other-grant".to_owned()
+            }),
+            claim("é", |fields| fields.state = Disputed),
+        ],
+    )
+    .await?;
+    let counts = [("work:assist", 1, 0), ("work:review", 2, 3)];
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &counts,
+        &[("A", Active), ("Z", Disputed), ("a", Active)],
+    )
+    .await?;
+    query.after_record_key = Some(format!("{PREFIX}a"));
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &counts,
+        &[("é", Disputed), ("中", Disputed), ("😀", Active)],
+    )
+    .await?;
+    query.after_record_key = Some(format!("{PREFIX}b"));
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &counts,
+        &[("é", Disputed), ("中", Disputed), ("😀", Active)],
+    )
+    .await?;
+    query.after_record_key = Some(format!("{PREFIX}😀"));
+    expect(store, &operator, &query, true, &counts, &[]).await?;
+    query.after_record_key = None;
+    query.limit = 1;
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &counts,
+        &[("A", Active), ("Z", Disputed)],
+    )
+    .await?;
+    query.limit = 200;
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &counts,
+        &[
+            ("A", Active),
+            ("Z", Disputed),
+            ("a", Active),
+            ("é", Disputed),
+            ("中", Disputed),
+            ("😀", Active),
+        ],
+    )
+    .await?;
+    expect(
+        store,
+        &other_operator,
+        &query,
+        true,
+        &[("work:review", 1, 0)],
+        &[("é", Active)],
+    )
+    .await?;
+
+    for scope in [
+        "other-tenant\u{1f}application\u{1f}subject",
+        "projection-tenant\u{1f}other-application\u{1f}subject",
+        "projection-tenant\u{1f}application\u{1f}other-subject",
+    ] {
+        query.scope_key = scope.to_owned();
+        expect(
+            store,
+            &operator,
+            &query,
+            true,
+            &[("work:review", 1, 0)],
+            &[("é", Active)],
+        )
+        .await?;
+    }
+    query.scope_key = "missing-scope".to_owned();
+    expect(store, &operator, &query, false, &[], &[]).await?;
+    query.scope_key = SCOPE.to_owned();
+
+    query.purpose = "safety".to_owned();
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &[("work:review", 0, 1)],
+        &[("safety", Disputed)],
+    )
+    .await?;
+    query.purpose = "standing_evidence".to_owned();
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &[("work:review", 1, 0)],
+        &[("standing", Active)],
+    )
+    .await?;
+    query.purpose = "living_record".to_owned();
+    query.recipient = "other".to_owned();
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &[("work:review", 1, 0)],
+        &[("other-recipient", Active)],
+    )
+    .await?;
+    query.recipient = "recipient".to_owned();
+    query.grant_id = "other-grant".to_owned();
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &[("work:review", 1, 0)],
+        &[("moved-grant", Active)],
+    )
+    .await?;
+    query.grant_id = "empty-grant".to_owned();
+    expect(store, &operator, &query, true, &[], &[]).await?;
+    query.period_start = 40;
+    query.period_end = 50;
+    expect(store, &operator, &query, true, &[], &[]).await?;
+    query.period_start = 41;
+    expect(store, &operator, &query, false, &[], &[]).await?;
+    query.grant_id = "missing-grant".to_owned();
+    expect(store, &operator, &query, false, &[], &[]).await?;
+    query.grant_id = "grant".to_owned();
+    query.period_start = 40;
+    query.period_end = 50;
+    expect(store, &operator, &query, true, &[], &[]).await?;
+    query.grant_id = "full-range".to_owned();
+    query.period_start = u64::MAX;
+    query.period_end = u64::MAX;
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &[("work:review", 1, 0)],
+        &[("maximum-time", Active)],
+    )
+    .await?;
+    query.grant_id = "zero-range".to_owned();
+    query.period_start = 0;
+    query.period_end = 0;
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &[("work:review", 1, 0)],
+        &[("zero-time", Active)],
+    )
+    .await?;
+
+    let dense = (0..205)
+        .map(|index| {
+            claim(&format!("dense-{index:03}"), |fields| {
+                fields.grant_id = "dense".to_owned();
+            })
+        })
+        .collect::<Vec<_>>();
+    append(store, &operator, &dense).await?;
+    query.grant_id = "dense".to_owned();
+    query.period_start = 10;
+    query.period_end = 30;
+    let keys = (0..201)
+        .map(|index| format!("dense-{index:03}"))
+        .collect::<Vec<_>>();
+    let expected = keys
+        .iter()
+        .map(|key| (key.as_str(), Active))
+        .collect::<Vec<_>>();
+    expect(
+        store,
+        &operator,
+        &query,
+        true,
+        &[("work:review", 205, 0)],
+        &expected,
+    )
+    .await?;
     Ok(())
 }
 

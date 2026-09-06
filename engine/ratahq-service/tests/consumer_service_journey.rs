@@ -1990,6 +1990,214 @@ fn inactive_lifecycle_cases() -> [(
 }
 
 #[tokio::test]
+async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
+    let (mut service, token) = onboarded().await;
+    for (index, claim_id) in ["claim-中", "claim-é", "claim-z", "claim-a"]
+        .into_iter()
+        .enumerate()
+    {
+        service
+            .submit_typed_claim(
+                &token,
+                SubmitTypedClaimCommand {
+                    idempotency_key: command_key(&format!("page-admit-{index}")),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    claim: typed_claim(claim_id),
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "page-final-active",
+        "claim-a",
+        ContributionLifecycleKind::Finality,
+        None,
+    )
+    .await;
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "page-dispute-z",
+        "claim-z",
+        ContributionLifecycleKind::Dispute,
+        None,
+    )
+    .await;
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "page-revoke-accented",
+        "claim-é",
+        ContributionLifecycleKind::Revocation,
+        None,
+    )
+    .await;
+    let mut request = projection_request();
+    request.limit = Some(1);
+    for (claim_id, state, finalized, cursor) in [
+        (
+            "claim-a",
+            ContributionClaimState::Final,
+            true,
+            Some("claim-a"),
+        ),
+        (
+            "claim-z",
+            ContributionClaimState::Disputed,
+            false,
+            Some("claim-z"),
+        ),
+        ("claim-中", ContributionClaimState::Active, false, None),
+    ] {
+        let page = service
+            .owner_presented_passport_projection(&token, request.clone(), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.signals
+                .iter()
+                .map(|signal| {
+                    (
+                        signal.claim.claim_id.as_str(),
+                        signal.state,
+                        signal.finalized,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [(claim_id, state, finalized)]
+        );
+        assert_eq!(page.counts_by_type["test:affirmation/v1"].active, 2);
+        assert_eq!(page.counts_by_type["test:affirmation/v1"].disputed, 1);
+        assert_eq!(page.next_cursor.as_deref(), cursor);
+        request.after_claim_id = Some(claim_id.to_owned());
+    }
+    let exhausted = service
+        .owner_presented_passport_projection(&token, request, NOW)
+        .await
+        .unwrap();
+    assert!(exhausted.signals.is_empty());
+    assert_eq!(exhausted.next_cursor, None);
+    assert_eq!(exhausted.counts_by_type["test:affirmation/v1"].active, 2);
+    assert_eq!(exhausted.counts_by_type["test:affirmation/v1"].disputed, 1);
+    assert_eq!(
+        exhausted.coverage_states,
+        [ratahq_service::ContributionCoverageState::ObservedActivity]
+    );
+}
+
+#[tokio::test]
+async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
+    let (mut service, token) = onboarded().await;
+    let mut confidential = typed_claim("claim-confidential-living");
+    confidential.envelope.sensitivity = ContributionSensitivity::Confidential;
+    let mut standing = typed_claim("claim-standing");
+    standing.envelope.audience_purpose = ContributionPurpose::StandingEvidence;
+    let mut safety = typed_claim("claim-safety");
+    safety.category = ContributionClaimType::SafetyReport;
+    safety.evidence_kind = ContributionEvidenceKind::HumanTestimonyReviewed;
+    safety.envelope.audience_purpose = ContributionPurpose::Safety;
+    safety.envelope.sensitivity = ContributionSensitivity::Confidential;
+    for claim in [confidential, standing, safety] {
+        service
+            .submit_typed_claim(
+                &token,
+                SubmitTypedClaimCommand {
+                    idempotency_key: command_key(&format!("admit-{}", claim.claim_id)),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    claim,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    for (purpose, expected_id) in [
+        (ContributionPurpose::LivingRecord, None),
+        (
+            ContributionPurpose::StandingEvidence,
+            Some("claim-standing"),
+        ),
+        (ContributionPurpose::Safety, Some("claim-safety")),
+    ] {
+        let mut request = projection_request();
+        request.purpose = purpose;
+        // Activity at an inclusive period endpoint is still observed.
+        request.period = ContributionPeriod {
+            starts_at_unix_seconds: NOW - 10,
+            ends_at_unix_seconds: NOW - 10,
+        };
+        let projection = service
+            .owner_presented_passport_projection(&token, request, NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            projection
+                .signals
+                .iter()
+                .map(|signal| signal.claim.claim_id.as_str())
+                .collect::<Vec<_>>(),
+            expected_id.into_iter().collect::<Vec<_>>()
+        );
+        if expected_id.is_some() {
+            assert_eq!(projection.counts_by_type["test:affirmation/v1"].active, 1);
+            assert_eq!(
+                projection.coverage_states,
+                [ratahq_service::ContributionCoverageState::ObservedActivity]
+            );
+        } else {
+            assert!(projection.counts_by_type.is_empty());
+            assert_eq!(
+                projection.coverage_states,
+                [ratahq_service::ContributionCoverageState::NotObserved]
+            );
+        }
+    }
+    let mut request = projection_request();
+    request.purpose = ContributionPurpose::StandingEvidence;
+    request.period = ContributionPeriod {
+        starts_at_unix_seconds: NOW + 100,
+        ends_at_unix_seconds: NOW + 100,
+    };
+    let empty = service
+        .owner_presented_passport_projection(&token, request.clone(), NOW)
+        .await
+        .unwrap();
+    assert!(empty.signals.is_empty());
+    assert!(empty.counts_by_type.is_empty());
+    assert_eq!(empty.next_cursor, None);
+    assert_eq!(
+        empty.coverage_states,
+        [ratahq_service::ContributionCoverageState::NotObserved]
+    );
+    for mismatch in ["grant", "recipient", "period"] {
+        let mut refused = request.clone();
+        match mismatch {
+            "grant" => refused.owner_presentation_grant_id = "unbound-grant".to_owned(),
+            "recipient" => refused.recipient = "different-recipient".to_owned(),
+            _ => {
+                refused.period.starts_at_unix_seconds += 1;
+                refused.period.ends_at_unix_seconds += 1;
+            }
+        }
+        assert!(matches!(
+            service
+                .owner_presented_passport_projection(&token, refused, NOW)
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "owner-presentation-refused",
+                ..
+            })
+        ));
+    }
+}
+
+#[tokio::test]
 async fn remediation_persist_01_inactive_finality_keeps_projection_excluded() {
     let (mut service, token) = onboarded().await;
     for (label, kind, expected_state) in inactive_lifecycle_cases() {

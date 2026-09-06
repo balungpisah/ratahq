@@ -1,0 +1,73 @@
+{
+  "base_revision": "6787ba2",
+  "sealed_wire_version": 8,
+  "fresh_ledger_schema_cut": true,
+  "postgres_version": "17.11 (Debian 17.11-1.pgdg12+2)",
+  "query_sha256": "518b1bce2690bcb47ee830d0a143d9741741343337f83d31c476ecd08d2a8316",
+  "workers": 32,
+  "subjects": 1,
+  "write_seconds": 90,
+  "read_seconds": 20,
+  "mixed_seconds": 20,
+  "read_thresholds": {
+    "min_rps": 32.0,
+    "max_p95_ms": 1000.0
+  },
+  "profiles": [
+    {
+      "stage": 1,
+      "report": "passport-projection-dense-1.json",
+      "plan": "passport-projection-dense-1-plan.json",
+      "exit": 0,
+      "ledger": {
+        "revision": 8877,
+        "snapshot_bytes": 46373,
+        "contribution_rows": 8840,
+        "contribution_payload_bytes": 15275518,
+        "operations": 8841
+      },
+      "active_claims": 8840,
+      "sql_execution_ms": 8.119,
+      "payload_rows_fetched": 201,
+      "temp_blocks_written": 0,
+      "active_claims_during_read_phase": 8557
+    },
+    {
+      "stage": 2,
+      "report": "passport-projection-dense-2.json",
+      "plan": "passport-projection-dense-2-plan.json",
+      "exit": 0,
+      "ledger": {
+        "revision": 17313,
+        "snapshot_bytes": 65318,
+        "contribution_rows": 17244,
+        "contribution_payload_bytes": 29797628,
+        "operations": 17245
+      },
+      "active_claims": 17244,
+      "sql_execution_ms": 14.636,
+      "payload_rows_fetched": 201,
+      "temp_blocks_written": 0,
+      "active_claims_during_read_phase": 16953
+    },
+    {
+      "stage": 3,
+      "report": "passport-projection-dense-3.json",
+      "plan": "passport-projection-dense-3-plan.json",
+      "exit": 0,
+      "ledger": {
+        "revision": 26931,
+        "snapshot_bytes": 84602,
+        "contribution_rows": 26830,
+        "contribution_payload_bytes": 46362234,
+        "operations": 26831
+      },
+      "active_claims": 26830,
+      "sql_execution_ms": 15.853,
+      "payload_rows_fetched": 201,
+      "temp_blocks_written": 0,
+      "active_claims_during_read_phase": 26548
+    }
+  ],
+  "runtime_image_id": "sha256:c5e759e5389d8d863507a5c2a1f1134335b37af3b7b22af669d697146e5bb101"
+}

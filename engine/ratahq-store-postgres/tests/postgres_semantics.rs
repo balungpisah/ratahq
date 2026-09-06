@@ -37,11 +37,12 @@ use ratahq_engine::{
     SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionRecordKind, ContributionRecordWrite,
-    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
-    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, OperationKey, OperationRecord,
-    SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
-    StoredContinuityRoster, bytes_sha256,
+    AtomicServiceOperationOutcome, ContributionProjectionCounts, ContributionProjectionFields,
+    ContributionProjectionQuery, ContributionProjectionState, ContributionRecordKind,
+    ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, OperationKey,
+    OperationRecord, SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, Store,
+    StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -261,6 +262,9 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ),
         format!("GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".operations TO \"{role}\""),
         format!("GRANT SELECT, INSERT ON \"{schema}\".contribution_records TO \"{role}\""),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".contribution_projection_current TO \"{role}\""
+        ),
         // Contextual Passport v2 evidence tables. Each grant mirrors
         // exactly the statements the adapter issues: records are inserted and later UPDATEd by
         // lifecycle advancement and erasure (bytes nulled, tombstone written); transitions and
@@ -301,6 +305,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         record_key: "tenant\u{1f}application\u{1f}readiness".to_owned(),
         scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
         record_bytes: b"readiness-claim".to_vec(),
+        projection: Some(projection_fields()),
     }];
     store
         .put_service_snapshot_and_operation(
@@ -319,6 +324,18 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             .list_contribution_records(&readiness_operator)
             .await
             .unwrap()[0]
+            .record_bytes,
+        readiness_records[0].record_bytes,
+    );
+    assert_eq!(
+        store
+            .contribution_projection(
+                &readiness_operator,
+                &projection_query(&readiness_records[0].scope_key),
+            )
+            .await
+            .unwrap()
+            .records[0]
             .record_bytes,
         readiness_records[0].record_bytes,
     );
@@ -435,6 +452,9 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("operations", "DELETE"),
         ("contribution_records", "SELECT"),
         ("contribution_records", "INSERT"),
+        ("contribution_projection_current", "SELECT"),
+        ("contribution_projection_current", "INSERT"),
+        ("contribution_projection_current", "UPDATE"),
         ("evidence_records", "SELECT"),
         ("evidence_records", "INSERT"),
         ("evidence_records", "UPDATE"),
@@ -481,6 +501,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("artifacts", "DELETE"),
         ("contribution_records", "UPDATE"),
         ("contribution_records", "DELETE"),
+        ("contribution_projection_current", "DELETE"),
         // Evidence rows are never deleted (erasure is an UPDATE to a tombstone); transitions
         // and delivery bindings are append-only.
         ("evidence_records", "DELETE"),
@@ -500,6 +521,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "service_snapshots",
             "operations",
             "contribution_records",
+            "contribution_projection_current",
             "evidence_records",
             "evidence_transitions",
             "evidence_deliveries",
@@ -838,6 +860,42 @@ async fn service_snapshot_is_the_only_revision_authority() {
     harness.teardown().await;
 }
 
+fn projection_fields() -> ContributionProjectionFields {
+    ContributionProjectionFields {
+        grant_id: "grant".to_owned(),
+        purpose: "living_record".to_owned(),
+        recipient: "recipient".to_owned(),
+        consent_start: 0,
+        consent_end: u64::MAX,
+        activity_at: 100,
+        confidential: false,
+        signal_type: "signal".to_owned(),
+        state: ContributionProjectionState::Active,
+    }
+}
+
+fn projection_query(scope_key: &str) -> ContributionProjectionQuery {
+    ContributionProjectionQuery {
+        scope_key: scope_key.to_owned(),
+        grant_id: "grant".to_owned(),
+        purpose: "living_record".to_owned(),
+        recipient: "recipient".to_owned(),
+        period_start: 0,
+        period_end: u64::MAX,
+        after_record_key: None,
+        limit: 200,
+    }
+}
+
+#[tokio::test]
+async fn contribution_projection_matches_reference_contract() {
+    let harness = required_harness().await;
+    ratahq_store::check_contribution_projection_store_conformance(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
 #[tokio::test]
 async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked() {
     let harness = required_harness().await;
@@ -856,12 +914,14 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
             record_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
             scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
             record_bytes: b"claim-bytes".to_vec(),
+            projection: Some(projection_fields()),
         },
         ContributionRecordWrite {
             kind: ContributionRecordKind::Event,
             record_key: "tenant\u{1f}application\u{1f}event-1".to_owned(),
             scope_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
             record_bytes: b"event-bytes".to_vec(),
+            projection: None,
         },
     ];
     assert_eq!(
@@ -986,6 +1046,69 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
     assert_eq!(&updated_rows[..2], rows.as_slice());
     assert_eq!(updated_rows[2].sequence, 3);
     assert_eq!(updated_rows[2].record_bytes, updated[0].record_bytes);
+    // A later row's database failure must also roll back an earlier current-index update.
+    let query = projection_query(&records[0].scope_key);
+    let projection_before = store
+        .contribution_projection(&operator, &query)
+        .await
+        .unwrap();
+    let snapshot_before = store.get_service_snapshot(&operator).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE \"{}\".contribution_projection_current ADD CONSTRAINT reject_dispute CHECK (projection_state <> 'disputed')",
+        harness.schema,
+    )))
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let mut rejected_operation = stale.clone();
+    rejected_operation.key.idempotency_key = "projection-rollback".to_owned();
+    rejected_operation.operation_id = "operation.projection-rollback".to_owned();
+    let mut rejected = updated[0].clone();
+    rejected.record_key.push_str("-rejected");
+    rejected.projection.as_mut().unwrap().state = ContributionProjectionState::Disputed;
+    let rollback_rows = [
+        ContributionRecordWrite {
+            record_bytes: b"must-not-be-visible".to_vec(),
+            ..updated[0].clone()
+        },
+        rejected,
+    ];
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &candidate,
+                SnapshotRevision(3),
+                &rejected_operation,
+                0,
+                &rollback_rows,
+                3,
+            )
+            .await,
+        Err(StoreError::Backend { .. }),
+    ));
+    assert_eq!(
+        store
+            .contribution_projection(&operator, &query)
+            .await
+            .unwrap(),
+        projection_before
+    );
+    assert_eq!(
+        store.list_contribution_records(&operator).await.unwrap(),
+        updated_rows
+    );
+    assert_eq!(
+        store.get_service_snapshot(&operator).await.unwrap(),
+        snapshot_before
+    );
+    assert_eq!(
+        store
+            .get_operation(&operator, &rejected_operation.key)
+            .await
+            .unwrap(),
+        None
+    );
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{}\".contribution_records SET record_bytes = $1 WHERE operator_principal = $2 AND sequence = 1",
         harness.schema,
@@ -1022,6 +1145,7 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
         record_key: key.to_owned(),
         scope_key: scope.to_owned(),
         record_bytes: bytes.to_vec(),
+        projection: (kind == ContributionRecordKind::Claim).then(projection_fields),
     };
     let records = [
         make_record(ContributionRecordKind::Claim, "zeta", "subject", b"zeta-v1"),
@@ -1110,13 +1234,10 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
     );
     assert_eq!(
         store
-            .latest_contribution_records_in_scope(
-                &principal,
-                ContributionRecordKind::Claim,
-                "subject"
-            )
+            .contribution_projection(&principal, &projection_query("subject"))
             .await
-            .unwrap(),
+            .unwrap()
+            .records,
         vec![rows[1].clone(), rows[4].clone()]
     );
     assert_eq!(
@@ -1139,13 +1260,10 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
     );
     assert!(
         store
-            .latest_contribution_records_in_scope(
-                &principal,
-                ContributionRecordKind::Claim,
-                "missing"
-            )
+            .contribution_projection(&principal, &projection_query("missing"))
             .await
             .unwrap()
+            .records
             .is_empty()
     );
     assert_eq!(
@@ -1203,11 +1321,7 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
     ));
     assert!(matches!(
         store
-            .latest_contribution_records_in_scope(
-                &damaged,
-                ContributionRecordKind::Claim,
-                "subject"
-            )
+            .contribution_projection(&damaged, &projection_query("subject"))
             .await,
         Err(StoreError::Backend { .. })
     ));
@@ -1244,6 +1358,260 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
             .await,
         Err(StoreError::RecordRefused { .. })
     ));
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn contribution_projection_fetches_and_checks_only_bounded_payloads() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let principal = OperatorPrincipal::new("bounded-projection").unwrap();
+    let snapshot = service_snapshot(b"bounded");
+    let revision = store
+        .put_service_snapshot(&principal, &snapshot, None)
+        .await
+        .unwrap();
+    let records: Vec<_> = ["alpha", "bravo", "charlie", "delta"]
+        .into_iter()
+        .map(|key| ContributionRecordWrite {
+            kind: ContributionRecordKind::Claim,
+            record_key: key.to_owned(),
+            scope_key: "subject".to_owned(),
+            record_bytes: key.as_bytes().to_vec(),
+            projection: Some(projection_fields()),
+        })
+        .collect();
+    store
+        .put_service_snapshot_and_operation(
+            &principal,
+            &snapshot,
+            revision,
+            &operation(),
+            0,
+            &records,
+            0,
+        )
+        .await
+        .unwrap();
+    // A corrupted payload beyond the page cannot poison a metadata-only count.
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{}\".contribution_records SET record_bytes = $1 \
+         WHERE operator_principal = $2 AND record_key = 'charlie'",
+        harness.schema,
+    )))
+    .bind(b"tampered".as_slice())
+    .bind(principal.as_str())
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let mut query = projection_query("subject");
+    query.limit = 1;
+    let page = store
+        .contribution_projection(&principal, &query)
+        .await
+        .unwrap();
+    assert!(page.matched_grant);
+    assert_eq!(
+        page.counts_by_type["signal"],
+        ContributionProjectionCounts {
+            active: 4,
+            disputed: 0
+        }
+    );
+    assert_eq!(
+        page.records
+            .iter()
+            .map(|record| record.record_bytes.as_slice())
+            .collect::<Vec<_>>(),
+        vec![b"alpha".as_slice(), b"bravo".as_slice()],
+    );
+    query.after_record_key = Some("bravo".to_owned());
+    assert!(matches!(
+        store.contribution_projection(&principal, &query).await,
+        Err(StoreError::Backend { .. }),
+    ));
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_commit() {
+    let harness = required_harness().await;
+    let principal = OperatorPrincipal::new("snapshot-projection").unwrap();
+    let snapshot = service_snapshot(b"lifecycle");
+    let revision = harness
+        .store
+        .put_service_snapshot(&principal, &snapshot, None)
+        .await
+        .unwrap();
+    let mut record = ContributionRecordWrite {
+        kind: ContributionRecordKind::Claim,
+        record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
+        scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
+        record_bytes: b"active".to_vec(),
+        projection: Some(projection_fields()),
+    };
+    let mut operation = operation();
+    harness
+        .store
+        .put_service_snapshot_and_operation(
+            &principal,
+            &snapshot,
+            revision,
+            &operation,
+            0,
+            &[record.clone()],
+            0,
+        )
+        .await
+        .unwrap();
+    let query = projection_query(&record.scope_key);
+    let before = harness
+        .store
+        .contribution_projection(&principal, &query)
+        .await
+        .unwrap();
+    assert_eq!(
+        before.counts_by_type["signal"],
+        ContributionProjectionCounts {
+            active: 1,
+            disputed: 0
+        }
+    );
+    assert_eq!(before.records[0].record_bytes, b"active");
+
+    // A SELECT-only reader's RLS predicate parks the first read after PostgreSQL has
+    // acquired its statement snapshot. The real append API commits an ineligible version
+    // before this read continues. A split count/page implementation would mix snapshots.
+    // The administrator writer bypasses this test-only policy; production has no RLS hook.
+    let gate_id = i32::try_from(SCHEMA_COUNTER.fetch_add(1, Ordering::Relaxed)).unwrap();
+    let gate_namespace = i32::try_from(std::process::id()).unwrap();
+    let role = format!("ratahq_projection_{}_{}", std::process::id(), gate_id);
+    let password = "ratahq_projection_test_only";
+    let schema = &harness.schema;
+    for statement in [
+        format!("CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"),
+        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\""),
+        format!(
+            "GRANT SELECT ON \"{schema}\"._sqlx_migrations, \"{schema}\".contribution_records, \"{schema}\".contribution_projection_current TO \"{role}\""
+        ),
+        format!(
+            "CREATE FUNCTION \"{schema}\".projection_snapshot_gate() RETURNS boolean \
+                 LANGUAGE plpgsql VOLATILE AS $$ BEGIN \
+                 PERFORM pg_advisory_xact_lock({gate_namespace}, {gate_id}); RETURN true; END $$"
+        ),
+        format!(
+            "ALTER TABLE \"{schema}\".contribution_projection_current ENABLE ROW LEVEL SECURITY"
+        ),
+        format!(
+            "CREATE POLICY projection_snapshot_reader ON \"{schema}\".contribution_projection_current \
+                 FOR SELECT TO \"{role}\" USING (\"{schema}\".projection_snapshot_gate())"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&harness.admin)
+            .await
+            .unwrap();
+    }
+    let url = env::var("RATAHQ_TEST_DATABASE_URL").unwrap();
+    let reader = PostgresStore::connect_runtime_with_options(
+        PgConnectOptions::from_str(&url)
+            .unwrap()
+            .username(&role)
+            .password(password)
+            .application_name(&role)
+            .options([("search_path", schema.as_str())]),
+    )
+    .await
+    .unwrap();
+    let mut gate = harness.admin.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1, $2)")
+        .bind(gate_namespace)
+        .bind(gate_id)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let reading = {
+        let reader = reader.clone();
+        let principal = principal.clone();
+        let query = query.clone();
+        tokio::spawn(async move { reader.contribution_projection(&principal, &query).await })
+    };
+    // Poll server-observed lock waiting, not timing or a task-start barrier: the query's
+    // snapshot is known to exist before the writer is allowed to commit.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks AS lock \
+                 JOIN pg_stat_activity AS activity USING (pid) \
+                 WHERE activity.application_name = $1 AND lock.locktype = 'advisory' \
+                 AND NOT lock.granted)",
+            )
+            .bind(&role)
+            .fetch_one(&harness.admin)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    record.record_bytes = b"ineligible".to_vec();
+    record.projection.as_mut().unwrap().state = ContributionProjectionState::Ineligible;
+    operation.operation_id = "projection-ineligible".to_owned();
+    operation.key.idempotency_key = "projection-ineligible".to_owned();
+    harness
+        .store
+        .put_service_snapshot_and_operation(
+            &principal,
+            &snapshot,
+            SnapshotRevision(2),
+            &operation,
+            0,
+            &[record],
+            1,
+        )
+        .await
+        .unwrap();
+    let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1, $2)")
+        .bind(gate_namespace)
+        .bind(gate_id)
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    assert!(unlocked);
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), reading)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        before,
+    );
+    let after = reader
+        .contribution_projection(&principal, &query)
+        .await
+        .unwrap();
+    assert!(after.matched_grant);
+    assert!(after.counts_by_type.is_empty());
+    assert!(after.records.is_empty());
+
+    reader.close().await;
+    drop(gate);
+    for statement in [
+        format!(
+            "DROP POLICY projection_snapshot_reader ON \"{schema}\".contribution_projection_current"
+        ),
+        format!("DROP OWNED BY \"{role}\""),
+        format!("DROP ROLE \"{role}\""),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&harness.admin)
+            .await
+            .unwrap();
+    }
     harness.teardown().await;
 }
 

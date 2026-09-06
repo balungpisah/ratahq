@@ -1,0 +1,15 @@
+{
+  "active_claims": 26830,
+  "page_limit": 1,
+  "signals_returned": 1,
+  "counts_and_page_preserved": true,
+  "ready_seconds_including_docker_restart": 1.09,
+  "readiness_statuses": [
+    502,
+    502,
+    200
+  ],
+  "post_restart_passport_status": 200,
+  "post_restart_passport_seconds": 0.048,
+  "isolated_startup_benchmark": false
+}

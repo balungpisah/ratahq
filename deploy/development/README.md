@@ -190,16 +190,31 @@ fails if any 5xx appears, if a replay produced more than one effect or a diverge
 refused, if any subject's Passport does not account for every accepted admission, if readiness
 dropped, if a container restarted, if the API exceeded half its ceiling, or if write throughput
 decayed as the ledger grew (last third of a ≥60 s write phase below 60% of the first third).
-Requires the `cryptography` Python package.
+Passport reads must all succeed, sustain at least `--min-read-rps` (default 32/s), and stay
+within `--max-read-p95-ms` (default 1000 ms). Empty or refused read phases fail those checks;
+thresholds are included in each report. These are local regression gates, not a production SLO.
+Use `--subjects 1` on repeated runs against the same kept stack to measure a growing dense
+subject; retain each report and its `passport_active_total`, rather than comparing only elapsed
+write durations. Requires the `cryptography` Python package.
 
 Measured 2026-09-06 on an M1 Pro with 32 concurrent writers, after contribution rows and the
 idempotency ledger moved out of the sealed snapshot: token exchange p50 148 ms; admissions 106/s
 flat across 90 s (per-10 s buckets 86–123/s, p50 281 ms, p99 711 ms) reaching 9,675 signals while
 the sealed snapshot stayed at 63 KB (revision 9,712; 9,675 contribution rows and 9,676 operation
-rows live in their own tables). Peak API RSS 33 MiB. Commits are now O(1) in ledger size. The
-next measured limit is per-subject reads: an owner-presented Passport over one subject with 9,675
-signals served 14 req/s (p50 2.2 s under 32-way contention) because each projection decodes every
-claim of that subject; reads and writes still serialize on one service lock.
+rows live in their own tables). Peak API RSS 33 MiB. Commits no longer re-seal claim history.
+The first DB-backed read cut then regressed dense Passport reads to 2.8/s at roughly 10,000
+claims because it transferred and decoded the whole subject for every page. The current
+projection cut stores service-validated selection metadata beside each immutable claim version
+and atomically maintains a metadata-only `contribution_projection_current` row per scoped claim.
+One PostgreSQL statement matches authorization and eligibility, counts the complete selection
+independently of the cursor, and fetches only `limit + 1` payloads through indexed pointers.
+It neither sorts historical versions nor materializes the subject's full payload set.
+Reads and writes still serialize on one service lock. Measured profiles and remaining
+limits are recorded in `audit/2026-09-05/remediation/CLOSE-05-operational-evidence.md`.
+Three consecutive one-subject profiles reached 8,557, 16,953 and 26,548 active claims during
+their read phases: 48.2–53.6 Passport reads/s, p95 729–767 ms, and sampled API container peaks
+of 11.7–13.4 MiB. All pass the unchanged 32/s and 1000 ms read gates. Each limit-200 execution
+plan fetched 201 payload rows without temporary-file spill; counts still scan current metadata.
 
 ## Rolling a new image
 
@@ -240,11 +255,19 @@ sealed O(1) contribution chain (`length`, `head_sha256`), without replaying all 
 This is a head check, not a full-ledger integrity audit: serving reads verify fetched byte digests
 and decoded identities, but do not prove query completeness or detect an interior rewrite whose
 unkeyed digest was also replaced. The database and its indexed selection remain trusted;
-runtime grants prohibit updating or deleting contribution rows. Full audit reads verify
-gapless sequences and chain continuity. Passport work is proportional to the selected subject's
-latest claims, not the entire workload; it still fetches those rows before filtering and paging,
-so a single dense subject does not have constant read cost or memory.
-There is no in-place migration and no runtime compatibility decoder.
+runtime grants prohibit updating or deleting contribution rows. The derived current projection
+table has SELECT/INSERT/UPDATE, but no DELETE permission; its metadata and ledger pointer advance
+inside the same fenced transaction as the immutable append, snapshot and operation result.
+Full audit reads verify gapless sequences and chain continuity. Passport counts scan current
+metadata for the selected subject; they do not have constant database cost as the number of
+current claims grows. Only the bounded page and its lookahead payload are fetched and decoded;
+counts and page share one statement snapshot. Confidentiality, consent/activity periods, current
+lifecycle eligibility, and byte-ordered exclusive claim-ID cursors are applied inside that selection.
+The projection-column and derived-table additions change the embedded migration checksum:
+this is another fresh-ledger cut even though the sealed JSON wire remains v8.
+Use `RATAHQ_VERSION_BASE=6787ba2` to rehearse the pre-projection v8 ledger against this schema.
+No backfill, in-place migration or runtime
+compatibility decoder is provided.
 `scripts/development/rehearse-version-compatibility.sh`
 proves that both directions fail closed whenever the base revision (`RATAHQ_VERSION_BASE`, default
 `294c4724`) carries the synthetic fixture generator; a base without it refuses the rehearsal by

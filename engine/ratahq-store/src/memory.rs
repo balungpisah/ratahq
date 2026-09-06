@@ -16,13 +16,15 @@ use ratahq_engine::{
 };
 
 use crate::{
-    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind,
-    ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
-    MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey, OperationRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
-    StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
-    StoredServiceSnapshot, bytes_sha256, check_continuity_roster, check_contribution_record,
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionCounts,
+    ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
+    ContributionRecordKind, ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest,
+    EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
+    JournalRecord, MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey, OperationRecord,
+    SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
+    StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
+    StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
+    check_contribution_projection_query, check_contribution_record,
     check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_operation, check_operation_key,
@@ -433,6 +435,7 @@ impl Store for InMemoryStore {
                         record_bytes: record.record_bytes.clone(),
                         record_sha256,
                         chain_sha256: head.clone(),
+                        projection: record.projection.clone(),
                     })
                 })
                 .collect::<Result<Vec<_>, StoreError>>()?;
@@ -575,30 +578,73 @@ impl Store for InMemoryStore {
         })?
     }
 
-    async fn latest_contribution_records_in_scope(
+    async fn contribution_projection(
         &self,
         operator: &OperatorPrincipal,
-        kind: ContributionRecordKind,
-        scope_key: &str,
-    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
-        check_contribution_record_key(scope_key)?;
+        query: &ContributionProjectionQuery,
+    ) -> Result<ContributionProjectionPage, StoreError> {
+        check_contribution_projection_query(query)?;
         self.with_state(|state| {
             let mut latest = BTreeMap::new();
             if let Some(rows) = state.contribution_records.get(operator.as_str()) {
-                for row in rows
-                    .iter()
-                    .filter(|row| row.kind == kind && row.scope_key == scope_key)
-                {
-                    latest.insert(&row.record_key, row);
+                for row in rows.iter().filter(|row| {
+                    row.kind == ContributionRecordKind::Claim && row.scope_key == query.scope_key
+                }) {
+                    latest.insert(row.record_key.as_str(), row);
                 }
             }
-            latest
-                .into_values()
-                .map(|row| {
+            let mut page = ContributionProjectionPage::default();
+            let mut counts_by_type: BTreeMap<&str, ContributionProjectionCounts> = BTreeMap::new();
+            let maximum = usize::from(query.limit) + 1;
+            for row in latest.into_values() {
+                let fields = row.projection.as_ref().ok_or_else(|| StoreError::Backend {
+                    reason: format!(
+                        "stored contribution claim {} has no projection",
+                        row.sequence
+                    ),
+                })?;
+                if fields.grant_id != query.grant_id
+                    || fields.purpose != query.purpose
+                    || fields.recipient != query.recipient
+                    || fields.consent_start > query.period_end
+                    || fields.consent_end < query.period_start
+                {
+                    continue;
+                }
+                page.matched_grant = true;
+                if fields.state == ContributionProjectionState::Ineligible
+                    || fields.activity_at < query.period_start
+                    || fields.activity_at > query.period_end
+                    || (fields.confidential && query.purpose != "safety")
+                {
+                    continue;
+                }
+                let counts = counts_by_type
+                    .entry(fields.signal_type.as_str())
+                    .or_default();
+                let count = if fields.state == ContributionProjectionState::Disputed {
+                    &mut counts.disputed
+                } else {
+                    &mut counts.active
+                };
+                *count = count.checked_add(1).ok_or_else(|| StoreError::Backend {
+                    reason: "contribution projection count is exhausted".to_owned(),
+                })?;
+                if page.records.len() < maximum
+                    && query
+                        .after_record_key
+                        .as_deref()
+                        .is_none_or(|cursor| row.record_key.as_str() > cursor)
+                {
                     check_stored_contribution_record(row)?;
-                    Ok(row.clone())
-                })
-                .collect()
+                    page.records.push(row.clone());
+                }
+            }
+            page.counts_by_type = counts_by_type
+                .into_iter()
+                .map(|(signal_type, counts)| (signal_type.to_owned(), counts))
+                .collect();
+            Ok(page)
         })?
     }
 
@@ -1178,6 +1224,131 @@ mod tests {
 
     use super::*;
 
+    fn projection_fields() -> crate::ContributionProjectionFields {
+        crate::ContributionProjectionFields {
+            grant_id: "grant".to_owned(),
+            purpose: "living_record".to_owned(),
+            recipient: "recipient".to_owned(),
+            consent_start: 0,
+            consent_end: u64::MAX,
+            activity_at: 1,
+            confidential: false,
+            signal_type: "work:review".to_owned(),
+            state: ContributionProjectionState::Active,
+        }
+    }
+
+    fn projection_query(scope: &str) -> ContributionProjectionQuery {
+        ContributionProjectionQuery {
+            scope_key: scope.to_owned(),
+            grant_id: "grant".to_owned(),
+            purpose: "living_record".to_owned(),
+            recipient: "recipient".to_owned(),
+            period_start: 0,
+            period_end: u64::MAX,
+            after_record_key: None,
+            limit: 200,
+        }
+    }
+
+    #[tokio::test]
+    async fn contribution_projection_obeys_shared_store_contract() {
+        crate::check_contribution_projection_store_conformance(&InMemoryStore::new())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn contribution_projection_metadata_requires_bounded_canonical_shape_and_kind() {
+        let mut record = ContributionRecordWrite {
+            kind: ContributionRecordKind::Claim,
+            record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
+            scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
+            record_bytes: b"opaque-not-json".to_vec(),
+            projection: Some(projection_fields()),
+        };
+        let invalid: &[fn(&mut crate::ContributionProjectionFields)] = &[
+            |fields| fields.grant_id.clear(),
+            |fields| fields.grant_id = "g".repeat(513),
+            |fields| fields.recipient = "r".repeat(513),
+            |fields| fields.recipient = "recipient\n".to_owned(),
+            |fields| fields.signal_type.clear(),
+            |fields| fields.signal_type = "é".repeat(129),
+            |fields| fields.purpose = "living-record".to_owned(),
+            |fields| fields.consent_start = 2,
+        ];
+        for change in invalid {
+            let mut fields = projection_fields();
+            fields.consent_end = 1;
+            change(&mut fields);
+            record.projection = Some(fields);
+            assert!(matches!(
+                check_contribution_record(&record),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        for purpose in ["living_record", "standing_evidence", "safety"] {
+            let mut fields = projection_fields();
+            fields.grant_id = "é".repeat(256);
+            fields.recipient = "r".repeat(512);
+            fields.signal_type = "é".repeat(128);
+            fields.purpose = purpose.to_owned();
+            fields.consent_start = u64::MAX;
+            fields.activity_at = u64::MAX;
+            record.projection = Some(fields);
+            assert_eq!(check_contribution_record(&record), Ok(()));
+        }
+        record.projection = None;
+        assert!(matches!(
+            check_contribution_record(&record),
+            Err(StoreError::RecordRefused { .. })
+        ));
+        record.kind = ContributionRecordKind::Event;
+        assert_eq!(check_contribution_record(&record), Ok(()));
+        record.projection = Some(projection_fields());
+        assert!(matches!(
+            check_contribution_record(&record),
+            Err(StoreError::RecordRefused { .. })
+        ));
+    }
+
+    #[test]
+    fn contribution_projection_query_refuses_bad_coordinates_periods_and_bounds() {
+        let invalid: &[fn(&mut ContributionProjectionQuery)] = &[
+            |query| query.scope_key.clear(),
+            |query| query.grant_id.clear(),
+            |query| query.grant_id = "g".repeat(513),
+            |query| query.recipient = "r".repeat(513),
+            |query| query.recipient = "recipient\0".to_owned(),
+            |query| query.purpose = "Safety".to_owned(),
+            |query| {
+                query.period_start = 2;
+                query.period_end = 1;
+            },
+            |query| query.after_record_key = Some(String::new()),
+            |query| query.after_record_key = Some("cursor\n".to_owned()),
+            |query| query.after_record_key = Some("é".repeat(513)),
+            |query| query.limit = 0,
+            |query| query.limit = 201,
+        ];
+        for change in invalid {
+            let mut query = projection_query("tenant\u{1f}application\u{1f}subject");
+            change(&mut query);
+            assert!(matches!(
+                check_contribution_projection_query(&query),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        let mut query = projection_query("tenant\u{1f}application\u{1f}subject");
+        query.after_record_key = Some("é".repeat(512));
+        query.period_start = u64::MAX;
+        assert_eq!(check_contribution_projection_query(&query), Ok(()));
+        query.period_start = 0;
+        query.period_end = 0;
+        query.limit = 1;
+        assert_eq!(check_contribution_projection_query(&query), Ok(()));
+    }
+
     fn subject(value: &str) -> SubjectId {
         SubjectId::new(value).unwrap()
     }
@@ -1597,12 +1768,14 @@ mod tests {
                 record_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
                 scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
                 record_bytes: b"claim-bytes".to_vec(),
+                projection: Some(projection_fields()),
             },
             ContributionRecordWrite {
                 kind: crate::ContributionRecordKind::Event,
                 record_key: "tenant\u{1f}application\u{1f}event-1".to_owned(),
                 scope_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
                 record_bytes: b"event-bytes".to_vec(),
+                projection: None,
             },
         ];
         let (first, second) = tokio::join!(
@@ -1739,6 +1912,7 @@ mod tests {
             record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
             scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
             record_bytes: b"claim".to_vec(),
+            projection: Some(projection_fields()),
         };
         assert_eq!(check_contribution_record(&record), Ok(()));
         for key in ["", "tenant\0claim", "tenant\nclaim", "tenant\u{7f}claim"] {
@@ -1803,6 +1977,7 @@ mod tests {
             record_key: key.to_owned(),
             scope_key: scope.to_owned(),
             record_bytes: bytes.to_vec(),
+            projection: (kind == ContributionRecordKind::Claim).then(projection_fields),
         };
         let records = [
             make_record(ContributionRecordKind::Claim, "zeta", "subject", b"zeta-v1"),
@@ -1891,13 +2066,10 @@ mod tests {
         );
         assert_eq!(
             store
-                .latest_contribution_records_in_scope(
-                    &principal,
-                    ContributionRecordKind::Claim,
-                    "subject"
-                )
+                .contribution_projection(&principal, &projection_query("subject"))
                 .await
-                .unwrap(),
+                .unwrap()
+                .records,
             vec![rows[1].clone(), rows[4].clone()]
         );
         assert_eq!(
@@ -1918,16 +2090,12 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert!(
+        assert_eq!(
             store
-                .latest_contribution_records_in_scope(
-                    &principal,
-                    ContributionRecordKind::Claim,
-                    "missing"
-                )
+                .contribution_projection(&principal, &projection_query("missing"))
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            ContributionProjectionPage::default()
         );
         assert_eq!(
             store
@@ -1940,6 +2108,61 @@ mod tests {
                 .unwrap(),
             None
         );
+        store
+            .with_state(|state| {
+                let stored = state
+                    .contribution_records
+                    .get_mut(principal.as_str())
+                    .unwrap();
+                for index in [0, 2, 3] {
+                    stored[index].record_bytes = b"corrupt-unselected-payload".to_vec();
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .contribution_projection(&principal, &projection_query("subject"))
+                .await
+                .unwrap()
+                .records,
+            vec![rows[1].clone(), rows[4].clone()]
+        );
+        assert!(matches!(
+            store.list_contribution_records(&principal).await,
+            Err(StoreError::Backend { .. })
+        ));
+        store
+            .with_state(|state| {
+                state
+                    .contribution_records
+                    .get_mut(principal.as_str())
+                    .unwrap()[1]
+                    .record_bytes = b"corrupt-before-cursor".to_vec();
+            })
+            .unwrap();
+        let mut cursor_query = projection_query("subject");
+        cursor_query.after_record_key = Some("alpha".to_owned());
+        let cursor_page = store
+            .contribution_projection(&principal, &cursor_query)
+            .await
+            .unwrap();
+        assert_eq!(cursor_page.records, vec![rows[4].clone()]);
+        assert_eq!(
+            cursor_page.counts_by_type,
+            BTreeMap::from([(
+                "work:review".to_owned(),
+                ContributionProjectionCounts {
+                    active: 2,
+                    disputed: 0
+                },
+            )])
+        );
+        assert!(matches!(
+            store
+                .contribution_projection(&principal, &projection_query("subject"))
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
         let damaged = operator("damaged");
         store
             .put_service_snapshot(&damaged, &snapshot, None)
@@ -1988,11 +2211,7 @@ mod tests {
         ));
         assert!(matches!(
             store
-                .latest_contribution_records_in_scope(
-                    &damaged,
-                    ContributionRecordKind::Claim,
-                    "subject"
-                )
+                .contribution_projection(&damaged, &projection_query("subject"))
                 .await,
             Err(StoreError::Backend { .. })
         ));
@@ -2012,6 +2231,27 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store.list_contribution_records(&damaged).await,
+            Err(StoreError::Backend { .. })
+        ));
+        store
+            .with_state(|state| {
+                state
+                    .contribution_records
+                    .get_mut(damaged.as_str())
+                    .unwrap()[0]
+                    .projection = None;
+            })
+            .unwrap();
+        assert!(matches!(
+            store
+                .latest_contribution_record(&damaged, ContributionRecordKind::Claim, "zeta")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .contribution_projection(&damaged, &projection_query("subject"))
+                .await,
             Err(StoreError::Backend { .. })
         ));
     }

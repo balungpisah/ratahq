@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import os
 import secrets
 import socket
@@ -210,6 +211,19 @@ def write_flatness(per_10s: list[dict], seconds: int) -> dict | None:
             "ratio": round(last / first, 2) if first else 0.0}
 
 
+def read_performance_verdicts(phase: dict, min_rps: float, max_p95_ms: float) -> dict[str, bool]:
+    """Refusals and empty phases cannot satisfy a latency/throughput gate."""
+    succeeded = phase["requests"] > 0 and {
+        int(status) for status in phase["status"]
+    } == {200}
+    p95 = phase["latency"].get("p95_ms")
+    return {
+        "passport_reads_succeeded": succeeded,
+        "passport_read_throughput": succeeded and phase["throughput_rps"] >= min_rps,
+        "passport_read_latency": succeeded and p95 is not None and p95 <= max_p95_ms,
+    }
+
+
 class Sampler(threading.Thread):
     def __init__(self, project: str, edge: Edge):
         super().__init__(daemon=True)
@@ -316,9 +330,17 @@ def main() -> int:
     parser.add_argument("--replay", type=int, default=64)
     parser.add_argument("--subjects", type=int, default=1,
                         help="spread admissions over this many subjects (the demo subject plus generated ones)")
+    parser.add_argument("--min-read-rps", type=float, default=32.0,
+                        help="minimum sustained Passport read rate (default: 32 requests/s)")
+    parser.add_argument("--max-read-p95-ms", type=float, default=1000.0,
+                        help="maximum Passport read p95 (default: 1000 ms)")
     args = parser.parse_args()
     if args.subjects < 1:
         parser.error("--subjects must be positive")
+    for name in ("min_read_rps", "max_read_p95_ms"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value <= 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and positive")
 
     summary = json.load(open(args.summary, encoding="utf-8"))
     bootstrap = summary["bootstrap_summary"]
@@ -328,7 +350,10 @@ def main() -> int:
 
     sampler = Sampler(summary["project_name"], edge)
     sampler.start()
-    report: dict = {"workers": args.workers, "subjects": args.subjects, "phases": {}, "verdicts": {}}
+    report: dict = {
+        "workers": args.workers, "subjects": args.subjects, "phases": {}, "verdicts": {},
+        "read_thresholds": {"min_rps": args.min_read_rps, "max_p95_ms": args.max_read_p95_ms},
+    }
     subjects = [bootstrap["demo_subject"]] + [
         f"subject-stress-{index:04d}-{secrets.token_hex(3)}" for index in range(1, args.subjects)
     ]
@@ -448,6 +473,9 @@ def main() -> int:
                         "passport_stress_signals": len(stress_seen), "passport_active_total": active_total}
 
     verdicts = report["verdicts"]
+    verdicts.update(read_performance_verdicts(
+        report["phases"]["read"], args.min_read_rps, args.max_read_p95_ms,
+    ))
     verdicts["no_server_errors"] = all(
         not any(500 <= int(code) <= 599 for code in phase.get("status", {}))
         for phase in report["phases"].values() if isinstance(phase, dict)

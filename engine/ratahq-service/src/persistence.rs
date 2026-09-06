@@ -1008,21 +1008,17 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<crate::consumer::PassportProjection, ServiceError> {
         self.ensure_not_poisoned()?;
-        let subject_key = self
+        let query = self
             .service
             .prepare_passport_read(presented_token, &request, now)?;
-        let rows = self
+        let page = self
             .store
-            .latest_contribution_records_in_scope(
-                &self.operator,
-                ContributionRecordKind::Claim,
-                &subject_key,
-            )
+            .contribution_projection(&self.operator, &query)
             .await
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?;
-        RataHqService::project_contribution_rows(request, rows)
+        RataHqService::project_contribution_page(request, &query, page)
     }
 
     /// Authenticated dispute state from the latest digest-verified claim row.

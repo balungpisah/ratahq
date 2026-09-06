@@ -12,6 +12,8 @@ GRANT SELECT, INSERT ON TABLE
   :"ratahq_schema".manifests,
   :"ratahq_schema".artifacts
 TO :"ratahq_runtime_role";
+-- Only the derived current metadata index is mutable; the contribution ledger stays append-only.
+GRANT SELECT, INSERT, UPDATE ON TABLE :"ratahq_schema".contribution_projection_current TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".rosters TO :"ratahq_runtime_role";
 -- UPDATE privilege is required by PostgreSQL for the store's SELECT ... FOR UPDATE
 -- locks; the supported store path still issues no UPDATE statement.

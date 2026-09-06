@@ -110,13 +110,16 @@ use ratahq_engine::{
     OperatorPrincipal,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind,
-    ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionCounts,
+    ContributionProjectionFields, ContributionProjectionPage, ContributionProjectionQuery,
+    ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite,
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
     MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey, OperationRecord, SealedContinuityRoster,
     SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
     StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
-    StoredServiceSnapshot, bytes_sha256, check_continuity_roster, check_contribution_record,
+    StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
+    check_contribution_projection_query, check_contribution_record,
     check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_operation, check_operation_key,
@@ -164,6 +167,10 @@ const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
     ),
     ("operations", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
     ("contribution_records", &["SELECT", "INSERT"]),
+    (
+        "contribution_projection_current",
+        &["SELECT", "INSERT", "UPDATE"],
+    ),
     ("evidence_records", &["SELECT", "INSERT", "UPDATE"]),
     ("evidence_transitions", &["SELECT", "INSERT"]),
     ("evidence_deliveries", &["SELECT", "INSERT"]),
@@ -647,6 +654,104 @@ fn contribution_kind_name(kind: ContributionRecordKind) -> &'static str {
     }
 }
 
+fn contribution_projection_state_name(state: ContributionProjectionState) -> &'static str {
+    match state {
+        ContributionProjectionState::Active => "active",
+        ContributionProjectionState::Disputed => "disputed",
+        ContributionProjectionState::Ineligible => "ineligible",
+    }
+}
+
+fn contribution_projection_fields(
+    row: &sqlx::postgres::PgRow,
+) -> Result<Option<ContributionProjectionFields>, StoreError> {
+    let fields = (
+        row.try_get::<Option<String>, _>("projection_grant_id")
+            .map_err(read_failed)?,
+        row.try_get::<Option<String>, _>("projection_purpose")
+            .map_err(read_failed)?,
+        row.try_get::<Option<String>, _>("projection_recipient")
+            .map_err(read_failed)?,
+        row.try_get::<Option<String>, _>("projection_consent_start")
+            .map_err(read_failed)?,
+        row.try_get::<Option<String>, _>("projection_consent_end")
+            .map_err(read_failed)?,
+        row.try_get::<Option<String>, _>("projection_activity_at")
+            .map_err(read_failed)?,
+        row.try_get::<Option<bool>, _>("projection_confidential")
+            .map_err(read_failed)?,
+        row.try_get::<Option<String>, _>("projection_signal_type")
+            .map_err(read_failed)?,
+        row.try_get::<Option<String>, _>("projection_state")
+            .map_err(read_failed)?,
+    );
+    let (
+        grant_id,
+        purpose,
+        recipient,
+        consent_start,
+        consent_end,
+        activity_at,
+        confidential,
+        signal_type,
+        state,
+    ) = match fields {
+        (None, None, None, None, None, None, None, None, None) => return Ok(None),
+        (
+            Some(grant_id),
+            Some(purpose),
+            Some(recipient),
+            Some(consent_start),
+            Some(consent_end),
+            Some(activity_at),
+            Some(confidential),
+            Some(signal_type),
+            Some(state),
+        ) => (
+            grant_id,
+            purpose,
+            recipient,
+            consent_start,
+            consent_end,
+            activity_at,
+            confidential,
+            signal_type,
+            state,
+        ),
+        _ => {
+            return Err(StoreError::Backend {
+                reason: "stored contribution projection is incomplete".to_owned(),
+            });
+        }
+    };
+    let timestamp = |value: &str| {
+        value.parse::<u64>().map_err(|_| StoreError::Backend {
+            reason: "stored contribution projection timestamp is invalid".to_owned(),
+        })
+    };
+    let state = match state.as_str() {
+        "active" => ContributionProjectionState::Active,
+        "disputed" => ContributionProjectionState::Disputed,
+        "ineligible" => ContributionProjectionState::Ineligible,
+        _ => {
+            return Err(StoreError::Backend {
+                reason: "stored contribution projection state is invalid".to_owned(),
+            });
+        }
+    };
+    Ok(Some(ContributionProjectionFields {
+        grant_id,
+        purpose,
+        recipient,
+        consent_start: timestamp(&consent_start)?,
+        consent_end: timestamp(&consent_end)?,
+        activity_at: timestamp(&activity_at)?,
+        confidential,
+        signal_type,
+        state,
+    }))
+}
+
 fn contribution_row(row: &sqlx::postgres::PgRow) -> Result<StoredContributionRecord, StoreError> {
     let sequence = row.try_get::<i64, _>("sequence").map_err(read_failed)?;
     let sequence = u64::try_from(sequence)
@@ -676,6 +781,7 @@ fn contribution_row(row: &sqlx::postgres::PgRow) -> Result<StoredContributionRec
         record_bytes: row.try_get("record_bytes").map_err(read_failed)?,
         record_sha256: row.try_get("record_sha256").map_err(read_failed)?,
         chain_sha256: row.try_get("chain_sha256").map_err(read_failed)?,
+        projection: contribution_projection_fields(row)?,
     };
     check_stored_contribution_record(&record)?;
     Ok(record)
@@ -1146,7 +1252,10 @@ impl Store for PostgresStore {
                 // the empty ledger. Do not lock contribution rows: FOR UPDATE would require
                 // UPDATE privileges on the append-only table.
                 let last = sqlx::query(
-                    "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+                    "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+                     projection_grant_id, projection_purpose, projection_recipient, \
+                     projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
+                     projection_confidential, projection_signal_type, projection_state \
                      FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1",
                 )
                 .bind(&operator)
@@ -1225,9 +1334,13 @@ impl Store for PostgresStore {
                     chain_head = contribution_chain_step_sha256(
                         &chain_head, record.kind, &record.record_key, digest,
                     );
+                    let projection = record.projection.as_ref();
                     sqlx::query(
-                        "INSERT INTO contribution_records (operator_principal, sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                        "INSERT INTO contribution_records (operator_principal, sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+                         projection_grant_id, projection_purpose, projection_recipient, projection_consent_start, projection_consent_end, \
+                         projection_activity_at, projection_confidential, projection_signal_type, projection_state) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::numeric, $13::text::numeric, \
+                                 $14::text::numeric, $15, $16, $17)",
                     )
                     .bind(&operator)
                     .bind(sequence_column)
@@ -1237,8 +1350,42 @@ impl Store for PostgresStore {
                     .bind(&record.record_bytes)
                     .bind(digest)
                     .bind(&chain_head)
+                    .bind(projection.map(|fields| fields.grant_id.as_str()))
+                    .bind(projection.map(|fields| fields.purpose.as_str()))
+                    .bind(projection.map(|fields| fields.recipient.as_str()))
+                    .bind(projection.map(|fields| fields.consent_start.to_string()))
+                    .bind(projection.map(|fields| fields.consent_end.to_string()))
+                    .bind(projection.map(|fields| fields.activity_at.to_string()))
+                    .bind(projection.map(|fields| fields.confidential))
+                    .bind(projection.map(|fields| fields.signal_type.as_str()))
+                    .bind(projection.map(|fields| contribution_projection_state_name(fields.state)))
                     .execute(&mut *connection)
                     .await?;
+                    if projection.is_some() {
+                        // Publish the derived latest-metadata index in this same transaction.
+                        // Copy from the just-inserted ledger row rather than encode a second
+                        // independent metadata representation.
+                        sqlx::query(
+                            "INSERT INTO contribution_projection_current \
+                             (operator_principal, scope_key, record_key, sequence, projection_grant_id, projection_purpose, \
+                              projection_recipient, projection_consent_start, projection_consent_end, projection_activity_at, \
+                              projection_confidential, projection_signal_type, projection_state) \
+                             SELECT operator_principal, scope_key, record_key, sequence, projection_grant_id, projection_purpose, \
+                              projection_recipient, projection_consent_start, projection_consent_end, projection_activity_at, \
+                              projection_confidential, projection_signal_type, projection_state \
+                             FROM contribution_records WHERE operator_principal = $1 AND sequence = $2 \
+                             ON CONFLICT (operator_principal, scope_key, record_key) DO UPDATE SET \
+                              sequence = EXCLUDED.sequence, projection_grant_id = EXCLUDED.projection_grant_id, \
+                              projection_purpose = EXCLUDED.projection_purpose, projection_recipient = EXCLUDED.projection_recipient, \
+                              projection_consent_start = EXCLUDED.projection_consent_start, projection_consent_end = EXCLUDED.projection_consent_end, \
+                              projection_activity_at = EXCLUDED.projection_activity_at, projection_confidential = EXCLUDED.projection_confidential, \
+                              projection_signal_type = EXCLUDED.projection_signal_type, projection_state = EXCLUDED.projection_state",
+                        )
+                        .bind(&operator)
+                        .bind(sequence_column)
+                        .execute(&mut *connection)
+                        .await?;
+                    }
                 }
                 append_journal(
                     connection,
@@ -1260,7 +1407,10 @@ impl Store for PostgresStore {
         operator: &OperatorPrincipal,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
         let rows = sqlx::query(
-            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+             projection_grant_id, projection_purpose, projection_recipient, \
+             projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
+             projection_confidential, projection_signal_type, projection_state \
              FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence",
         )
         .bind(operator.as_str())
@@ -1280,7 +1430,10 @@ impl Store for PostgresStore {
         operator: &OperatorPrincipal,
     ) -> Result<Option<ContributionChainHead>, StoreError> {
         let row = sqlx::query(
-            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+             projection_grant_id, projection_purpose, projection_recipient, \
+             projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
+             projection_confidential, projection_signal_type, projection_state \
              FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1",
         )
         .bind(operator.as_str())
@@ -1304,7 +1457,10 @@ impl Store for PostgresStore {
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         check_contribution_record_key(record_key)?;
         let row = sqlx::query(
-            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+             projection_grant_id, projection_purpose, projection_recipient, \
+             projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
+             projection_confidential, projection_signal_type, projection_state \
              FROM contribution_records WHERE operator_principal = $1 AND kind = $2 AND record_key = $3 \
              ORDER BY sequence DESC LIMIT 1",
         )
@@ -1323,7 +1479,10 @@ impl Store for PostgresStore {
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         check_contribution_record_key(scope_key)?;
         let row = sqlx::query(
-            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
+             projection_grant_id, projection_purpose, projection_recipient, \
+             projection_consent_start::text, projection_consent_end::text, projection_activity_at::text, \
+             projection_confidential, projection_signal_type, projection_state \
              FROM contribution_records WHERE operator_principal = $1 AND kind = $2 AND scope_key = $3 \
              ORDER BY sequence LIMIT 1",
         )
@@ -1334,23 +1493,109 @@ impl Store for PostgresStore {
         row.as_ref().map(contribution_row).transpose()
     }
 
-    async fn latest_contribution_records_in_scope(
+    async fn contribution_projection(
         &self,
         operator: &OperatorPrincipal,
-        kind: ContributionRecordKind,
-        scope_key: &str,
-    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
-        check_contribution_record_key(scope_key)?;
+        query: &ContributionProjectionQuery,
+    ) -> Result<ContributionProjectionPage, StoreError> {
+        check_contribution_projection_query(query)?;
+        // One statement fixes grant existence, counts and the page to one MVCC snapshot.
+        // The current metadata index is published atomically with every ledger append.
+        // Inlining matched lets counts scan metadata directly and the page stop at its
+        // indexed limit. No full-history sort or materialized subject set is required.
         let rows = sqlx::query(
-            "SELECT DISTINCT ON (record_key) sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
-             FROM contribution_records WHERE operator_principal = $1 AND kind = $2 AND scope_key = $3 \
-             ORDER BY record_key, sequence DESC",
+            r#"WITH matched AS NOT MATERIALIZED (
+                SELECT sequence, record_key, projection_signal_type, projection_state,
+                    (projection_state IN ('active', 'disputed')
+                     AND projection_activity_at BETWEEN $6::text::numeric AND $7::text::numeric
+                     AND (NOT projection_confidential OR $4 = 'safety')) AS eligible
+                FROM contribution_projection_current
+                WHERE operator_principal = $1 AND scope_key = $2
+                  AND projection_grant_id = $3 AND projection_purpose = $4
+                  AND projection_recipient = $5
+                  AND projection_consent_start <= $7::text::numeric
+                  AND projection_consent_end >= $6::text::numeric
+            ), counts AS (
+                SELECT projection_signal_type,
+                    count(*) FILTER (WHERE projection_state = 'active') AS active,
+                    count(*) FILTER (WHERE projection_state = 'disputed') AS disputed
+                FROM matched WHERE eligible GROUP BY projection_signal_type
+            ), page AS MATERIALIZED (
+                SELECT sequence, record_key FROM matched
+                WHERE eligible AND ($8::text IS NULL OR record_key COLLATE "C" > $8::text COLLATE "C")
+                ORDER BY record_key COLLATE "C" LIMIT $9
+            ), result AS (
+                SELECT 0 AS row_kind, EXISTS (SELECT 1 FROM matched) AS matched_grant,
+                    NULL::text AS count_signal_type, NULL::bigint AS active, NULL::bigint AS disputed,
+                    NULL::bigint AS sequence, NULL::text AS kind, NULL::text AS record_key,
+                    NULL::text AS scope_key, NULL::bytea AS record_bytes,
+                    NULL::text AS record_sha256, NULL::text AS chain_sha256,
+                    NULL::text AS projection_grant_id, NULL::text AS projection_purpose,
+                    NULL::text AS projection_recipient, NULL::text AS projection_consent_start,
+                    NULL::text AS projection_consent_end, NULL::text AS projection_activity_at,
+                    NULL::boolean AS projection_confidential, NULL::text AS projection_signal_type,
+                    NULL::text AS projection_state
+                UNION ALL
+                SELECT 1, NULL, projection_signal_type, active, disputed,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+                FROM counts
+                UNION ALL
+                SELECT 2, NULL, NULL, NULL, NULL,
+                    record.sequence, record.kind, record.record_key, record.scope_key,
+                    record.record_bytes, record.record_sha256, record.chain_sha256,
+                    record.projection_grant_id, record.projection_purpose, record.projection_recipient,
+                    record.projection_consent_start::text, record.projection_consent_end::text,
+                    record.projection_activity_at::text, record.projection_confidential,
+                    record.projection_signal_type, record.projection_state
+                FROM page CROSS JOIN LATERAL (
+                    SELECT * FROM contribution_records
+                    WHERE operator_principal = $1 AND sequence = page.sequence
+                    LIMIT 1
+                ) AS record
+            )
+            SELECT * FROM result ORDER BY row_kind, record_key COLLATE "C""#,
         )
         .bind(operator.as_str())
-        .bind(contribution_kind_name(kind))
-        .bind(scope_key)
-        .fetch_all(&self.pool).await.map_err(read_failed)?;
-        rows.iter().map(contribution_row).collect()
+        .bind(&query.scope_key)
+        .bind(&query.grant_id)
+        .bind(&query.purpose)
+        .bind(&query.recipient)
+        .bind(query.period_start.to_string())
+        .bind(query.period_end.to_string())
+        .bind(query.after_record_key.as_deref())
+        .bind(i64::from(query.limit) + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let mut page = ContributionProjectionPage::default();
+        for row in &rows {
+            match row.try_get::<i32, _>("row_kind").map_err(read_failed)? {
+                0 => page.matched_grant = row.try_get("matched_grant").map_err(read_failed)?,
+                1 => {
+                    let count = |column: &str| -> Result<u64, StoreError> {
+                        let value = row.try_get::<i64, _>(column).map_err(read_failed)?;
+                        u64::try_from(value).map_err(|_| StoreError::Backend {
+                            reason: "stored contribution projection count is negative".to_owned(),
+                        })
+                    };
+                    page.counts_by_type.insert(
+                        row.try_get("count_signal_type").map_err(read_failed)?,
+                        ContributionProjectionCounts {
+                            active: count("active")?,
+                            disputed: count("disputed")?,
+                        },
+                    );
+                }
+                2 => page.records.push(contribution_row(row)?),
+                _ => {
+                    return Err(StoreError::Backend {
+                        reason: "stored contribution projection result kind is invalid".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(page)
     }
 
     async fn get_operation(

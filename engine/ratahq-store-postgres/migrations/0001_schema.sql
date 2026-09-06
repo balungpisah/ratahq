@@ -90,12 +90,58 @@ CREATE TABLE contribution_records (
     record_bytes BYTEA NOT NULL CHECK (octet_length(record_bytes) BETWEEN 1 AND 1048576),
     record_sha256 TEXT NOT NULL CHECK (record_sha256 ~ '^sha256:[0-9a-f]{64}$'),
     chain_sha256 TEXT NOT NULL CHECK (chain_sha256 ~ '^sha256:[0-9a-f]{64}$'),
+    projection_grant_id TEXT CHECK (octet_length(projection_grant_id) BETWEEN 1 AND 512),
+    projection_purpose TEXT CHECK (projection_purpose IN ('living_record', 'standing_evidence', 'safety')),
+    projection_recipient TEXT CHECK (octet_length(projection_recipient) BETWEEN 1 AND 512),
+    projection_consent_start NUMERIC(20, 0) CHECK (projection_consent_start BETWEEN 0 AND 18446744073709551615),
+    projection_consent_end NUMERIC(20, 0) CHECK (projection_consent_end BETWEEN 0 AND 18446744073709551615),
+    projection_activity_at NUMERIC(20, 0) CHECK (projection_activity_at BETWEEN 0 AND 18446744073709551615),
+    projection_confidential BOOLEAN,
+    projection_signal_type TEXT CHECK (octet_length(projection_signal_type) BETWEEN 1 AND 256),
+    projection_state TEXT CHECK (projection_state IN ('active', 'disputed', 'ineligible')),
+    CHECK (projection_consent_start <= projection_consent_end),
+    CHECK (
+        (kind = 'claim' AND
+         projection_grant_id IS NOT NULL AND projection_purpose IS NOT NULL AND
+         projection_recipient IS NOT NULL AND projection_consent_start IS NOT NULL AND
+         projection_consent_end IS NOT NULL AND projection_activity_at IS NOT NULL AND
+         projection_confidential IS NOT NULL AND projection_signal_type IS NOT NULL AND
+         projection_state IS NOT NULL)
+        OR
+        (kind = 'event' AND
+         projection_grant_id IS NULL AND projection_purpose IS NULL AND
+         projection_recipient IS NULL AND projection_consent_start IS NULL AND
+         projection_consent_end IS NULL AND projection_activity_at IS NULL AND
+         projection_confidential IS NULL AND projection_signal_type IS NULL AND
+         projection_state IS NULL)
+    ),
     PRIMARY KEY (operator_principal, sequence)
 );
 CREATE INDEX contribution_records_by_key ON contribution_records (operator_principal, kind, record_key, sequence);
-CREATE INDEX contribution_records_by_scope ON contribution_records (operator_principal, kind, scope_key, record_key, sequence);
 -- First-admission lookup runs on every typed-claim write; do not scan or sort the subject's rows.
 CREATE INDEX contribution_records_by_scope_sequence ON contribution_records (operator_principal, kind, scope_key, sequence);
+
+-- Derived current selection index; the immutable payload/history stays in contribution_records.
+-- The append transaction replaces these fields and pointer together with each new claim version.
+-- The primary key supports bounded Rust-order pages without including payloads or wide metadata.
+CREATE TABLE contribution_projection_current (
+    operator_principal TEXT NOT NULL CHECK (octet_length(operator_principal) BETWEEN 1 AND 512),
+    scope_key TEXT NOT NULL CHECK (octet_length(scope_key) BETWEEN 1 AND 1024),
+    record_key TEXT COLLATE "C" NOT NULL CHECK (octet_length(record_key) BETWEEN 1 AND 1024),
+    sequence BIGINT NOT NULL CHECK (sequence > 0),
+    projection_grant_id TEXT NOT NULL CHECK (octet_length(projection_grant_id) BETWEEN 1 AND 512),
+    projection_purpose TEXT NOT NULL CHECK (projection_purpose IN ('living_record', 'standing_evidence', 'safety')),
+    projection_recipient TEXT NOT NULL CHECK (octet_length(projection_recipient) BETWEEN 1 AND 512),
+    projection_consent_start NUMERIC(20, 0) NOT NULL CHECK (projection_consent_start BETWEEN 0 AND 18446744073709551615),
+    projection_consent_end NUMERIC(20, 0) NOT NULL CHECK (projection_consent_end BETWEEN 0 AND 18446744073709551615),
+    projection_activity_at NUMERIC(20, 0) NOT NULL CHECK (projection_activity_at BETWEEN 0 AND 18446744073709551615),
+    projection_confidential BOOLEAN NOT NULL,
+    projection_signal_type TEXT NOT NULL CHECK (octet_length(projection_signal_type) BETWEEN 1 AND 256),
+    projection_state TEXT NOT NULL CHECK (projection_state IN ('active', 'disputed', 'ineligible')),
+    CHECK (projection_consent_start <= projection_consent_end),
+    PRIMARY KEY (operator_principal, scope_key, record_key),
+    FOREIGN KEY (operator_principal, sequence) REFERENCES contribution_records (operator_principal, sequence)
+);
 
 CREATE TABLE operations (
     operator_principal TEXT NOT NULL CHECK (octet_length(operator_principal) BETWEEN 1 AND 512),

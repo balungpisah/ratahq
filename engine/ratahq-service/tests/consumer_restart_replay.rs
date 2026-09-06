@@ -71,6 +71,7 @@ struct SharedStore {
     contribution_read_calls: Arc<AtomicUsize>,
     fail_contribution_reads: Arc<AtomicBool>,
     contribution_records_override: Arc<Mutex<Option<Vec<StoredContributionRecord>>>>,
+    contribution_page_override: Arc<Mutex<Option<ratahq_store::ContributionProjectionPage>>>,
 }
 
 impl SharedStore {
@@ -82,6 +83,70 @@ impl SharedStore {
             });
         }
         Ok(())
+    }
+
+    fn projection_override(
+        &self,
+        query: &ratahq_store::ContributionProjectionQuery,
+    ) -> Result<Option<ratahq_store::ContributionProjectionPage>, StoreError> {
+        let override_rows = self.contribution_records_override.lock().unwrap();
+        let Some(rows) = override_rows.as_ref() else {
+            return Ok(None);
+        };
+        let mut latest: BTreeMap<&str, &StoredContributionRecord> = BTreeMap::new();
+        for row in rows.iter().filter(|row| {
+            row.kind == ContributionRecordKind::Claim && row.scope_key == query.scope_key
+        }) {
+            let previous = latest.entry(&row.record_key).or_insert(row);
+            if row.sequence > previous.sequence {
+                *previous = row;
+            }
+        }
+        let mut page = ratahq_store::ContributionProjectionPage::default();
+        for row in latest.into_values() {
+            let fields = row
+                .projection
+                .as_ref()
+                .ok_or_else(|| StoreError::RecordRefused {
+                    reason: "claim projection fields are missing".to_owned(),
+                })?;
+            ratahq_store::check_contribution_projection_fields(fields)?;
+            if fields.grant_id != query.grant_id
+                || fields.purpose != query.purpose
+                || fields.recipient != query.recipient
+                || fields.consent_start > query.period_end
+                || fields.consent_end < query.period_start
+            {
+                continue;
+            }
+            page.matched_grant = true;
+            if fields.state == ratahq_store::ContributionProjectionState::Ineligible
+                || fields.activity_at < query.period_start
+                || fields.activity_at > query.period_end
+                || (fields.confidential && query.purpose != "safety")
+            {
+                continue;
+            }
+            let counts = page
+                .counts_by_type
+                .entry(fields.signal_type.clone())
+                .or_default();
+            if fields.state == ratahq_store::ContributionProjectionState::Disputed {
+                counts.disputed += 1;
+            } else {
+                counts.active += 1;
+            }
+            if page.records.len() <= usize::from(query.limit)
+                && query
+                    .after_record_key
+                    .as_ref()
+                    .is_none_or(|cursor| &row.record_key > cursor)
+            {
+                ratahq_store::check_stored_contribution_record(row)?;
+                page.records.push(row.clone());
+            }
+        }
+        Ok(Some(page))
     }
 }
 
@@ -250,36 +315,21 @@ impl Store for SharedStore {
             .first_contribution_record_in_scope(operator, kind, scope_key)
             .await
     }
-    async fn latest_contribution_records_in_scope(
+    async fn contribution_projection(
         &self,
         operator: &OperatorPrincipal,
-        kind: ContributionRecordKind,
-        scope_key: &str,
-    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        query: &ratahq_store::ContributionProjectionQuery,
+    ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
         self.contribution_read()?;
-        ratahq_store::check_contribution_record_key(scope_key)?;
-        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
-            let mut latest: BTreeMap<&str, &StoredContributionRecord> = BTreeMap::new();
-            for row in rows
-                .iter()
-                .filter(|row| row.kind == kind && row.scope_key == scope_key)
-            {
-                let previous = latest.entry(&row.record_key).or_insert(row);
-                if row.sequence > previous.sequence {
-                    *previous = row;
-                }
-            }
-            return latest
-                .into_values()
-                .map(|row| {
-                    ratahq_store::check_stored_contribution_record(row)?;
-                    Ok(row.clone())
-                })
-                .collect();
+        ratahq_store::check_contribution_projection_query(query)?;
+        let page_override = self.contribution_page_override.lock().unwrap().clone();
+        if let Some(page) = page_override {
+            return Ok(page);
         }
-        self.inner
-            .latest_contribution_records_in_scope(operator, kind, scope_key)
-            .await
+        if let Some(page) = self.projection_override(query)? {
+            return Ok(page);
+        }
+        self.inner.contribution_projection(operator, query).await
     }
 
     async fn get_operation(
@@ -1654,6 +1704,216 @@ async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_h
         rows
     );
     assert!(store.list_contribution_records(&operator).await.is_err());
+}
+
+#[tokio::test]
+async fn passport_decodes_only_the_cursor_bounded_page_and_its_lookahead() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    for claim_id in ["claim-a", "claim-b", "claim-c", "claim-z"] {
+        let mut claim = persist_02_claim();
+        claim.claim_id = claim_id.to_owned();
+        fixture
+            .service
+            .submit_typed_claim(
+                &fixture.consumer,
+                SubmitTypedClaimCommand {
+                    idempotency_key: format!("bounded-projection-{claim_id}"),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    claim,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let mut rows = store.list_contribution_records(&operator).await.unwrap();
+    for row in &mut rows {
+        if row.record_key.ends_with("\u{1f}claim-a") || row.record_key.ends_with("\u{1f}claim-z") {
+            row.record_bytes = b"not a contribution claim".to_vec();
+            row.record_sha256 = ratahq_store::contribution_record_sha256(&row.record_bytes);
+        }
+    }
+    *store.contribution_records_override.lock().unwrap() = Some(rows);
+    let mut request = projection_request();
+    request.limit = Some(1);
+    request.after_claim_id = Some("claim-a".to_owned());
+    let page = fixture
+        .service
+        .owner_presented_passport_projection(&fixture.consumer, request.clone(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.signals
+            .iter()
+            .map(|signal| signal.claim.claim_id.as_str())
+            .collect::<Vec<_>>(),
+        ["claim-b"]
+    );
+    assert_eq!(page.next_cursor.as_deref(), Some("claim-b"));
+    assert_eq!(page.counts_by_type["test:affirmation/v1"].active, 5);
+
+    // The corrupt payload is now the lookahead, so even though it would not be rendered,
+    // the fetched row must be rejected rather than used to manufacture a cursor.
+    request.after_claim_id = Some("claim-c".to_owned());
+    assert!(matches!(
+        fixture
+            .service
+            .owner_presented_passport_projection(&fixture.consumer, request, NOW)
+            .await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+}
+
+#[tokio::test]
+async fn passport_and_dispute_reads_refuse_payload_projection_disagreement() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    for state_mismatch in [false, true] {
+        let mut corrupted = rows.clone();
+        let fields = corrupted[0].projection.as_mut().unwrap();
+        if state_mismatch {
+            fields.state = ratahq_store::ContributionProjectionState::Disputed;
+        } else {
+            fields.signal_type = "test:misattributed/v1".to_owned();
+        }
+        *store.contribution_records_override.lock().unwrap() = Some(corrupted);
+        assert!(matches!(
+            fixture
+                .service
+                .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+                .await,
+            Err(ServiceError::DurableStateUnreadable { .. })
+        ));
+        assert!(matches!(
+            fixture
+                .service
+                .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW)
+                .await,
+            Err(ServiceError::DurableStateUnreadable { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn passport_refuses_foreign_scope_disordered_and_out_of_bound_store_pages() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    for (claim_id, subject) in [("claim-z", "subject"), ("claim-foreign", "other-subject")] {
+        let mut claim = persist_02_claim();
+        claim.claim_id = claim_id.to_owned();
+        claim.envelope.subject = subject.to_owned();
+        fixture
+            .service
+            .submit_typed_claim(
+                &fixture.consumer,
+                SubmitTypedClaimCommand {
+                    idempotency_key: format!("page-selection-{claim_id}"),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    claim,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    let rows = store
+        .list_contribution_records(&OperatorPrincipal::new(OPERATOR).unwrap())
+        .await
+        .unwrap();
+    let mut request = projection_request();
+    request.limit = Some(1);
+    let counts_by_type = BTreeMap::from([(
+        "test:affirmation/v1".to_owned(),
+        ratahq_store::ContributionProjectionCounts {
+            active: 2,
+            disputed: 0,
+        },
+    )]);
+    let cases = [
+        (None, vec![rows[2].clone()]),
+        (None, vec![rows[1].clone(), rows[0].clone()]),
+        (None, vec![rows[0].clone(), rows[0].clone()]),
+        (
+            None,
+            vec![rows[0].clone(), rows[1].clone(), rows[1].clone()],
+        ),
+        (
+            Some("claim-poison-operation"),
+            vec![rows[0].clone(), rows[1].clone()],
+        ),
+    ];
+    for (cursor, records) in cases {
+        request.after_claim_id = cursor.map(str::to_owned);
+        *store.contribution_page_override.lock().unwrap() =
+            Some(ratahq_store::ContributionProjectionPage {
+                matched_grant: true,
+                counts_by_type: counts_by_type.clone(),
+                records,
+            });
+        assert!(matches!(
+            fixture
+                .service
+                .owner_presented_passport_projection(&fixture.consumer, request.clone(), NOW)
+                .await,
+            Err(ServiceError::DurableStateUnreadable { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn passport_preserves_count_width_boundaries_without_wrapping() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    for (active, disputed, overflows) in [
+        (u64::from(u32::MAX), u64::from(u32::MAX), false),
+        (u64::from(u32::MAX) + 1, 0, true),
+        (0, u64::from(u32::MAX) + 1, true),
+    ] {
+        *store.contribution_page_override.lock().unwrap() =
+            Some(ratahq_store::ContributionProjectionPage {
+                matched_grant: true,
+                counts_by_type: BTreeMap::from([(
+                    "test:affirmation/v1".to_owned(),
+                    ratahq_store::ContributionProjectionCounts { active, disputed },
+                )]),
+                records: Vec::new(),
+            });
+        let mut request = projection_request();
+        request.after_claim_id = Some("claim-z".to_owned());
+        let result = fixture
+            .service
+            .owner_presented_passport_projection(&fixture.consumer, request, NOW)
+            .await;
+        if overflows {
+            assert!(matches!(
+                result,
+                Err(ServiceError::ConsumerRefused {
+                    code: "projection-count-exhausted",
+                    ..
+                })
+            ));
+        } else {
+            let projection = result.unwrap();
+            assert_eq!(
+                projection.counts_by_type["test:affirmation/v1"].active,
+                u32::MAX
+            );
+            assert_eq!(
+                projection.counts_by_type["test:affirmation/v1"].disputed,
+                u32::MAX
+            );
+            assert_eq!(
+                projection.coverage_states,
+                [ratahq_service::ContributionCoverageState::ObservedActivity]
+            );
+        }
+    }
 }
 
 #[tokio::test]

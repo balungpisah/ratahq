@@ -1,0 +1,213 @@
+{
+  "workers": 32,
+  "subjects": 1,
+  "phases": {
+    "token_exchange": {
+      "requests": 32,
+      "latency": {
+        "p50_ms": 246.9,
+        "p95_ms": 353.3,
+        "p99_ms": 365.5,
+        "max_ms": 365.5
+      }
+    },
+    "write": {
+      "seconds": 90.3,
+      "requests": 8557,
+      "throughput_rps": 94.8,
+      "status": {
+        "200": 8557
+      },
+      "latency": {
+        "p50_ms": 304.0,
+        "p95_ms": 547.4,
+        "p99_ms": 787.3,
+        "max_ms": 1226.1
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 81.5,
+          "p50_ms": 324.9
+        },
+        {
+          "t": 10,
+          "rps": 84.3,
+          "p50_ms": 344.6
+        },
+        {
+          "t": 20,
+          "rps": 84.7,
+          "p50_ms": 321.0
+        },
+        {
+          "t": 30,
+          "rps": 83.6,
+          "p50_ms": 332.5
+        },
+        {
+          "t": 40,
+          "rps": 103.6,
+          "p50_ms": 295.8
+        },
+        {
+          "t": 50,
+          "rps": 107.8,
+          "p50_ms": 288.3
+        },
+        {
+          "t": 60,
+          "rps": 88.1,
+          "p50_ms": 349.3
+        },
+        {
+          "t": 70,
+          "rps": 109.6,
+          "p50_ms": 287.0
+        },
+        {
+          "t": 80,
+          "rps": 109.3,
+          "p50_ms": 277.7
+        },
+        {
+          "t": 90,
+          "rps": 3.2,
+          "p50_ms": 272.5
+        }
+      ],
+      "flatness": {
+        "full_buckets": 9,
+        "first_third_rps": 83.5,
+        "last_third_rps": 102.3,
+        "ratio": 1.23
+      }
+    },
+    "read": {
+      "seconds": 20.6,
+      "requests": 994,
+      "throughput_rps": 48.2,
+      "status": {
+        "200": 994
+      },
+      "latency": {
+        "p50_ms": 658.8,
+        "p95_ms": 728.9,
+        "p99_ms": 799.6,
+        "max_ms": 841.4
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 48.9,
+          "p50_ms": 653.3
+        },
+        {
+          "t": 10,
+          "rps": 47.3,
+          "p50_ms": 671.3
+        },
+        {
+          "t": 20,
+          "rps": 3.2,
+          "p50_ms": 622.5
+        }
+      ]
+    },
+    "mixed": {
+      "seconds": 20.5,
+      "requests": 1084,
+      "throughput_rps": 52.8,
+      "status": {
+        "200": 1084
+      },
+      "latency": {
+        "p50_ms": 594.7,
+        "p95_ms": 740.5,
+        "p99_ms": 811.6,
+        "max_ms": 828.6
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 52.9,
+          "p50_ms": 605.7
+        },
+        {
+          "t": 10,
+          "rps": 52.3,
+          "p50_ms": 590.1
+        },
+        {
+          "t": 20,
+          "rps": 3.2,
+          "p50_ms": 574.1
+        }
+      ]
+    },
+    "replay": {
+      "senders": 32,
+      "status": {
+        "200": 32
+      },
+      "distinct_success_bodies": 1,
+      "divergent_replay": {
+        "status": 409,
+        "code": "idempotency-conflict"
+      }
+    }
+  },
+  "verdicts": {
+    "passport_reads_succeeded": true,
+    "passport_read_throughput": true,
+    "passport_read_latency": true,
+    "no_server_errors": true,
+    "replay_one_effect": true,
+    "passport_accounts_for_every_admission": true,
+    "readiness_held": true,
+    "no_restarts": true,
+    "api_within_ceiling": true,
+    "passport_paging": "ok",
+    "write_throughput_flat": true
+  },
+  "read_thresholds": {
+    "min_rps": 32.0,
+    "max_p95_ms": 1000.0
+  },
+  "resources": {
+    "peaks": {
+      "shell": {
+        "mem_mib": 2.0,
+        "cpu_pct": 3.13
+      },
+      "caddy": {
+        "mem_mib": 29.6,
+        "cpu_pct": 11.84
+      },
+      "ratahq": {
+        "mem_mib": 11.7,
+        "cpu_pct": 68.45
+      },
+      "postgres": {
+        "mem_mib": 182.2,
+        "cpu_pct": 81.42
+      }
+    },
+    "samples": 19,
+    "readyz": {
+      "200": 19
+    },
+    "restart_counts": {
+      "shell-1": 0,
+      "caddy-1": 0,
+      "ratahq-1": 0,
+      "postgres-1": 0
+    }
+  },
+  "ledger": {
+    "accepted_admissions": 8840,
+    "passport_pages": 45,
+    "passport_stress_signals": 8840,
+    "passport_active_total": 8840
+  }
+}

@@ -189,6 +189,79 @@ rewrites accompanied by recomputed unkeyed digests. The database remains trusted
 deny contribution UPDATE/DELETE. Full audit reads check gapless sequences and chain continuity.
 No deployment or external production admission is implied.
 
+### SQL-bounded Passport projection correction (2026-09-06)
+
+The projection now stores validated grant, period, confidentiality, signal-type and lifecycle
+metadata beside every immutable claim version. A metadata-only `contribution_projection_current`
+row points to the latest version for each operator/scope/claim key. The same fenced transaction
+publishes the ledger append, derived index, sealed snapshot and idempotency result. The immutable
+ledger remains SELECT/INSERT-only; the derived index requires SELECT/INSERT/UPDATE, not DELETE.
+
+One PostgreSQL statement checks grant existence, counts the full eligible selection independently
+of the cursor, and fetches at most `limit + 1` payloads. Its count branch scans current metadata
+directly; its page branch stops at the byte-ordered primary-key limit, then performs one indexed
+ledger lookup per selected key. No historical-version sort, subject-payload materialization or
+application-memory contribution cache remains. Numeric metadata preserves the complete unsigned
+64-bit time range. Counts and payloads share one MVCC snapshot, including during lifecycle writes.
+
+The first SQL implementation was **not accepted**: materializing overlapping metadata sets
+reached 24.2 reads/s with p95 1,893 ms at roughly 10,000 dense claims, failing the new gates.
+Its plan wrote 361 temporary blocks. The current index and direct count/page branches replace
+that design. The failed [report](evidence/passport-projection-materialized-failed.json) and
+[plan](evidence/passport-projection-materialized-failed-plan.json) are retained. Experimental
+TOAST tuning was discarded; the final profiles use a fresh database matching the shipped schema.
+
+Three consecutive profiles on one fresh disposable ledger used the same M1 Pro / Docker Desktop
+host, PostgreSQL 17.11, release images, pinned-TLS Caddy, one subject, 32 workers, 90 s writes,
+20 s reads, 20 s mixed traffic and 32 replay senders. Read-phase populations exclude the later
+mixed/replay admissions; plan measurements use the larger end-of-profile population.
+
+| Observation | Profile 1 | Profile 2 | Profile 3 |
+| --- | ---: | ---: | ---: |
+| Active claims during reads / after profile | 8,557 / 8,840 | 16,953 / 17,244 | 26,548 / 26,830 |
+| Write admissions/s | 94.8 | 89.8 | 103.1 |
+| Last-third / first-third write rate | 1.23 | 0.72 | 0.94 |
+| Passport reads/s | 48.2 | 53.6 | 52.6 |
+| Passport read p95 | 729 ms | 767 ms | 750 ms |
+| Peak API / PostgreSQL container memory | 11.7 / 182.2 MiB | 11.9 / 197.2 MiB | 13.4 / 202.7 MiB |
+| Post-profile SQL execution | 8.119 ms | 14.636 ms | 15.853 ms |
+| Payload rows fetched for limit 200 | 201 | 201 | 201 |
+| Temporary blocks written | 0 | 0 | 0 |
+
+All three profiles pass every stress verdict. Passport phases must now contain only successful
+reads, sustain at least **32/s**, and have p95 at most **1,000 ms**; thresholds are explicit in
+each report. The saved v8 dense regression fails both new performance checks. These are local
+regression gates, not a production SLO. Maintaining the derived index adds one metadata upsert
+per claim version; observed write rates were 89.8–103.1/s versus 109.0/s in the prior v8 dense run.
+That comparison is not an isolated, paired write-overhead benchmark.
+
+Evidence: profiles [1](evidence/passport-projection-dense-1.json),
+[2](evidence/passport-projection-dense-2.json), [3](evidence/passport-projection-dense-3.json);
+their [first](evidence/passport-projection-dense-1-plan.json),
+[second](evidence/passport-projection-dense-2-plan.json) and
+[third](evidence/passport-projection-dense-3-plan.json) execution plans;
+[ledger, query and image measurements](evidence/passport-projection-measurements.json).
+An actual process restart after 26,830 claims preserved a limit-one page, global counts and
+cursor; edge readiness returned in 1.090 s including Docker restart/polling, and the subsequent
+Passport read returned 200 in 48 ms. This was not an isolated startup benchmark.
+[Restart observations](evidence/passport-projection-restart.json).
+
+The standalone PostgreSQL gate passes 31 tests, including deterministic concurrent lifecycle
+publication, full unsigned-time boundaries, byte-ordered cursors, bounded corruption checks,
+least-privilege enforcement, and rollback of an earlier projection-index update when a later
+row fails. The schema checksum changes again despite unchanged sealed JSON v8: this is a fresh
+ledger cut, not an in-place migration or backfill.
+
+The pre-projection v8 (`6787ba2`) rehearsal passed `VERSION_COMPATIBILITY_OK`: both schema
+directions refused, the untouched old backup restored to readiness, and cleanup was verified.
+
+Final verification passed `PRODUCTION_CONSUMER_WORKSPACE_OK`: 1,138 tests across 40 result
+groups, zero failed or ignored, with real PostgreSQL/process paths and strict Clippy/fmt.
+All ten public-contract, Raya-fixture, contribution-authority, configuration, runbook,
+observability, gate-honesty, production-doc, edge-route and version-contract checks passed.
+[Verification record](evidence/passport-projection-verification.json). Both measured stacks
+were torn down and their owned containers/volumes verified absent. No deployment was performed.
+
 ### Gate honesty (T06) and admission (T01)
 
 `probe_t06_workspace_gates.py` → `T06_WORKSPACE_GATES_OK`; a zero-passed/all-skipped record is now
@@ -200,8 +273,9 @@ preserved counterexample independently and reports `PROBE_COUNTEREXAMPLES refuse
 - **Peak RSS and p95 write time** (PERSIST-07): measured on a developer host (M1 Pro, Docker
   Desktop, release images; see "Sealed-state scaling cut"), not on the `cx23` deployment host.
   The 512 MiB publication budget is enforced as a preflight predicate; the remaining growth terms
-  (dense-subject read cost and transient row materialization) remain unbudgeted; v8 removed the
-  committed in-memory claim index but exposed a dense-read latency regression.
+  (current-selection metadata scans and bounded-page payload size) still need production-host
+  measurement. The SQL projection correction passes explicit local dense-read gates through
+  26,548 current claims, but counts remain proportional to the selected metadata population.
 - **CI runner isolation** (T08): repo-owned hardening only (distinct runner **labels**, declared
   `release` environment, SHA-pinned actions). Labels are not protected groups. Read-only inspection
   found only the legacy `sabrang-ci` runner label and no `release` environment. Protected-group
