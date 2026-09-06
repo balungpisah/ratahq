@@ -1,0 +1,211 @@
+{
+  "workers": 32,
+  "subjects": 1,
+  "phases": {
+    "token_exchange": {
+      "requests": 32,
+      "latency": {
+        "p50_ms": 176.1,
+        "p95_ms": 245.8,
+        "p99_ms": 265.7,
+        "max_ms": 265.7
+      }
+    },
+    "write": {
+      "seconds": 90.3,
+      "requests": 9841,
+      "throughput_rps": 109.0,
+      "status": {
+        "200": 9841
+      },
+      "latency": {
+        "p50_ms": 275.7,
+        "p95_ms": 394.8,
+        "p99_ms": 563.9,
+        "max_ms": 779.7
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 110.0,
+          "p50_ms": 277.5
+        },
+        {
+          "t": 10,
+          "rps": 116.8,
+          "p50_ms": 263.6
+        },
+        {
+          "t": 20,
+          "rps": 108.6,
+          "p50_ms": 277.1
+        },
+        {
+          "t": 30,
+          "rps": 106.5,
+          "p50_ms": 282.8
+        },
+        {
+          "t": 40,
+          "rps": 108.4,
+          "p50_ms": 267.4
+        },
+        {
+          "t": 50,
+          "rps": 111.8,
+          "p50_ms": 268.0
+        },
+        {
+          "t": 60,
+          "rps": 99.1,
+          "p50_ms": 282.8
+        },
+        {
+          "t": 70,
+          "rps": 114.6,
+          "p50_ms": 270.7
+        },
+        {
+          "t": 80,
+          "rps": 105.1,
+          "p50_ms": 288.8
+        },
+        {
+          "t": 90,
+          "rps": 3.2,
+          "p50_ms": 288.1
+        }
+      ],
+      "flatness": {
+        "full_buckets": 9,
+        "first_third_rps": 111.8,
+        "last_third_rps": 106.3,
+        "ratio": 0.95
+      }
+    },
+    "read": {
+      "seconds": 31.8,
+      "requests": 90,
+      "throughput_rps": 2.8,
+      "status": {
+        "200": 90
+      },
+      "latency": {
+        "p50_ms": 10587.1,
+        "p95_ms": 11711.3,
+        "p99_ms": 11887.1,
+        "max_ms": 11991.5
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 2.7,
+          "p50_ms": 4773.3
+        },
+        {
+          "t": 10,
+          "rps": 3.1,
+          "p50_ms": 11118.4
+        },
+        {
+          "t": 20,
+          "rps": 2.7,
+          "p50_ms": 10667.9
+        },
+        {
+          "t": 30,
+          "rps": 0.5,
+          "p50_ms": 11850.9
+        }
+      ]
+    },
+    "mixed": {
+      "seconds": 28.0,
+      "requests": 115,
+      "throughput_rps": 4.1,
+      "status": {
+        "200": 115
+      },
+      "latency": {
+        "p50_ms": 7397.5,
+        "p95_ms": 8543.8,
+        "p99_ms": 8917.0,
+        "max_ms": 8927.9
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 4.0,
+          "p50_ms": 6090.2
+        },
+        {
+          "t": 10,
+          "rps": 4.3,
+          "p50_ms": 7998.5
+        },
+        {
+          "t": 20,
+          "rps": 3.2,
+          "p50_ms": 7420.2
+        }
+      ]
+    },
+    "replay": {
+      "senders": 32,
+      "status": {
+        "200": 32
+      },
+      "distinct_success_bodies": 1,
+      "divergent_replay": {
+        "status": 409,
+        "code": "idempotency-conflict"
+      }
+    }
+  },
+  "verdicts": {
+    "no_server_errors": true,
+    "replay_one_effect": true,
+    "passport_accounts_for_every_admission": true,
+    "readiness_held": true,
+    "no_restarts": true,
+    "api_within_ceiling": true,
+    "passport_paging": "ok",
+    "write_throughput_flat": true
+  },
+  "resources": {
+    "peaks": {
+      "shell": {
+        "mem_mib": 2.6,
+        "cpu_pct": 4.07
+      },
+      "caddy": {
+        "mem_mib": 37.0,
+        "cpu_pct": 8.22
+      },
+      "ratahq": {
+        "mem_mib": 115.0,
+        "cpu_pct": 73.35
+      },
+      "postgres": {
+        "mem_mib": 205.1,
+        "cpu_pct": 137.68
+      }
+    },
+    "samples": 22,
+    "readyz": {
+      "200": 22
+    },
+    "restart_counts": {
+      "shell-1": 0,
+      "caddy-1": 0,
+      "ratahq-1": 0,
+      "postgres-1": 0
+    }
+  },
+  "ledger": {
+    "accepted_admissions": 9875,
+    "passport_pages": 51,
+    "passport_stress_signals": 10042,
+    "passport_active_total": 10043
+  }
+}

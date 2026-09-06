@@ -871,7 +871,6 @@ fn exact_problem_codes_are_exhaustive_and_non_enumerating() {
         ClientAuthError::AuthorityRevoked,
         ClientAuthError::StaleAuthority,
         ClientAuthError::InsufficientScope,
-        ClientAuthError::OperationConflict,
         ClientAuthError::OnboardingClosed,
         ClientAuthError::OperationStale,
         ClientAuthError::ReplayCapacity,

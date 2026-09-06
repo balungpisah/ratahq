@@ -1,11 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
 use ed25519_dalek::{Signer, SigningKey};
+use std::sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{Future, pending},
+    sync::Arc,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
 
@@ -21,12 +22,13 @@ use ratahq_engine::{
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
     AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
-    ClientLifecycleCommand, ContributionClaimEnvelope, ContributionClaimType,
-    ContributionEvidenceKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
+    ClientLifecycleCommand, ContributionClaimEnvelope, ContributionClaimState,
+    ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
+    ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
     ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
     ManagementOnboardingCommand, OnboardingResult, OwnerPresentedProjectionRequest,
-    PersistedService, RetentionPolicy, ServiceConfig, ServiceError, SubmitTypedClaimCommand,
-    TestimonyVantage, TypedClaimResult, TypedContributionClaim,
+    PersistedService, RetentionPolicy, ServiceConfig, ServiceError, SubmitLifecycleEventCommand,
+    SubmitTypedClaimCommand, TestimonyVantage, TypedClaimResult, TypedContributionClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, TokenEntropy,
         WorkloadGrant,
@@ -35,8 +37,9 @@ use ratahq_service::{
     service::InstanceId,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, InMemoryStore, JournalRecord, OperationKey, OperationRecord,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoredServiceSnapshot,
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, InMemoryStore,
+    JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store,
+    StoreError, StoredContributionRecord, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -65,7 +68,21 @@ struct SharedStore {
     fail_reads_after_service_put: Arc<AtomicBool>,
     fail_service_reads: Arc<AtomicBool>,
     get_operation_calls: Arc<AtomicUsize>,
-    contribution_records_override: Arc<Mutex<Option<Vec<ratahq_store::StoredContributionRecord>>>>,
+    contribution_read_calls: Arc<AtomicUsize>,
+    fail_contribution_reads: Arc<AtomicBool>,
+    contribution_records_override: Arc<Mutex<Option<Vec<StoredContributionRecord>>>>,
+}
+
+impl SharedStore {
+    fn contribution_read(&self) -> Result<(), StoreError> {
+        self.contribution_read_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_contribution_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected unavailable contribution read".to_owned(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Store for SharedStore {
@@ -156,11 +173,113 @@ impl Store for SharedStore {
     async fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
-    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        self.contribution_read()?;
         if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+            for row in rows {
+                ratahq_store::check_stored_contribution_record(row)?;
+            }
+            ratahq_store::check_contribution_record_chain(rows)?;
             return Ok(rows.clone());
         }
         self.inner.list_contribution_records(operator).await
+    }
+    async fn contribution_chain_head(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<ContributionChainHead>, StoreError> {
+        self.contribution_read()?;
+        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+            return rows
+                .iter()
+                .max_by_key(|row| row.sequence)
+                .map(|row| {
+                    ratahq_store::check_stored_contribution_record(row)?;
+                    Ok(ContributionChainHead {
+                        sequence: row.sequence,
+                        chain_sha256: row.chain_sha256.clone(),
+                    })
+                })
+                .transpose();
+        }
+        self.inner.contribution_chain_head(operator).await
+    }
+    async fn latest_contribution_record(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        record_key: &str,
+    ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        self.contribution_read()?;
+        ratahq_store::check_contribution_record_key(record_key)?;
+        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+            return rows
+                .iter()
+                .filter(|row| row.kind == kind && row.record_key == record_key)
+                .max_by_key(|row| row.sequence)
+                .map(|row| {
+                    ratahq_store::check_stored_contribution_record(row)?;
+                    Ok(row.clone())
+                })
+                .transpose();
+        }
+        self.inner
+            .latest_contribution_record(operator, kind, record_key)
+            .await
+    }
+    async fn first_contribution_record_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        self.contribution_read()?;
+        ratahq_store::check_contribution_record_key(scope_key)?;
+        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+            return rows
+                .iter()
+                .filter(|row| row.kind == kind && row.scope_key == scope_key)
+                .min_by_key(|row| row.sequence)
+                .map(|row| {
+                    ratahq_store::check_stored_contribution_record(row)?;
+                    Ok(row.clone())
+                })
+                .transpose();
+        }
+        self.inner
+            .first_contribution_record_in_scope(operator, kind, scope_key)
+            .await
+    }
+    async fn latest_contribution_records_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        self.contribution_read()?;
+        ratahq_store::check_contribution_record_key(scope_key)?;
+        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+            let mut latest: BTreeMap<&str, &StoredContributionRecord> = BTreeMap::new();
+            for row in rows
+                .iter()
+                .filter(|row| row.kind == kind && row.scope_key == scope_key)
+            {
+                let previous = latest.entry(&row.record_key).or_insert(row);
+                if row.sequence > previous.sequence {
+                    *previous = row;
+                }
+            }
+            return latest
+                .into_values()
+                .map(|row| {
+                    ratahq_store::check_stored_contribution_record(row)?;
+                    Ok(row.clone())
+                })
+                .collect();
+        }
+        self.inner
+            .latest_contribution_records_in_scope(operator, kind, scope_key)
+            .await
     }
 
     async fn get_operation(
@@ -735,6 +854,7 @@ async fn assert_poisoned_business_reads(
     assert!(service.poison_flag().load(Ordering::SeqCst));
     assert!(service.service().registry().genesis_disposition().is_some());
     let calls = store.get_operation_calls.load(Ordering::SeqCst);
+    let contribution_reads = store.contribution_read_calls.load(Ordering::SeqCst);
     let consumer_operation = service
         .get_consumer_operation::<TypedClaimResult>(
             consumer,
@@ -764,16 +884,24 @@ async fn assert_poisoned_business_reads(
         calls,
         "poisoned GET operation must not read the store"
     );
-    let projection =
-        service.owner_presented_passport_projection(consumer, projection_request(), NOW);
+    let projection = service
+        .owner_presented_passport_projection(consumer, projection_request(), NOW)
+        .await;
     assert!(
         matches!(projection, Err(ServiceError::Poisoned)),
         "{projection:?}"
     );
-    let dispute = service.contribution_dispute_state(consumer, "claim-poison-operation", NOW);
+    let dispute = service
+        .contribution_dispute_state(consumer, "claim-poison-operation", NOW)
+        .await;
     assert!(
         matches!(dispute, Err(ServiceError::Poisoned)),
         "{dispute:?}"
+    );
+    assert_eq!(
+        store.contribution_read_calls.load(Ordering::SeqCst),
+        contribution_reads,
+        "poisoned contribution reads must not query the store"
     );
 }
 
@@ -1181,6 +1309,7 @@ async fn remediation_persist_02_clean_restart_restores_authoritative_access() {
     );
     let projection = restarted
         .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+        .await
         .unwrap();
     assert_eq!(projection.signals.len(), 1);
     let restored = &projection.signals[0].claim;
@@ -1300,7 +1429,7 @@ async fn remediation_sec_05_in_flight_marker_separates_pending_work_from_termina
 }
 
 #[tokio::test]
-async fn contribution_chain_refuses_altered_missing_or_extra_rows_without_writing() {
+async fn contribution_chain_refuses_changed_head_missing_or_extra_rows_without_writing() {
     let store = SharedStore::default();
     let fixture = poisoned_consumer_fixture(store.clone()).await;
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
@@ -1308,33 +1437,52 @@ async fn contribution_chain_refuses_altered_missing_or_extra_rows_without_writin
     let snapshot = store.get_service_snapshot(&operator).await.unwrap();
     let rows = store.list_contribution_records(&operator).await.unwrap();
     assert_eq!(rows.len(), 1);
-    let direct = ratahq_service::RataHqService::restore_sealed_with_records(
+    let head = store.contribution_chain_head(&operator).await.unwrap();
+    ratahq_service::RataHqService::restore_sealed_with_chain_head(
         config(),
         &sealed,
         sealed.revision,
-        rows.clone(),
+        head,
     )
     .unwrap();
+    let restored = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
     assert_eq!(
-        direct
+        restored
             .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+            .await
             .unwrap(),
         fixture
             .service
             .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+            .await
             .unwrap()
     );
+
+    // A digest-valid, internally consistent replacement chain still disagrees with the seal.
     let mut altered = rows.clone();
-    // Preserve valid JSON and recompute the row checksum: only the sealed chain can catch this.
     altered[0].record_bytes.push(b' ');
     altered[0].record_sha256 = ratahq_store::contribution_record_sha256(&altered[0].record_bytes);
+    altered[0].chain_sha256 = ratahq_store::contribution_chain_step_sha256(
+        &ratahq_store::contribution_chain_genesis_sha256(),
+        altered[0].kind,
+        &altered[0].record_key,
+        &altered[0].record_sha256,
+    );
     let mut extra = rows.clone();
     let mut appended = rows[0].clone();
     appended.sequence += 1;
+    appended.chain_sha256 = ratahq_store::contribution_chain_step_sha256(
+        &rows[0].chain_sha256,
+        appended.kind,
+        &appended.record_key,
+        &appended.record_sha256,
+    );
     extra.push(appended);
 
     for (name, corrupted) in [
-        ("altered", altered),
+        ("changed head", altered),
         ("missing", Vec::new()),
         ("extra", extra),
     ] {
@@ -1355,11 +1503,11 @@ async fn contribution_chain_refuses_altered_missing_or_extra_rows_without_writin
         );
         assert!(
             matches!(
-                ratahq_service::RataHqService::restore_sealed_with_records(
+                ratahq_service::RataHqService::restore_sealed_with_chain_head(
                     config(),
                     &sealed,
                     sealed.revision,
-                    corrupted.clone(),
+                    store.contribution_chain_head(&operator).await.unwrap(),
                 ),
                 Err(ServiceError::StartRefused { .. })
             ),
@@ -1382,6 +1530,176 @@ async fn contribution_chain_refuses_altered_missing_or_extra_rows_without_writin
             rows
         );
     }
+}
+
+#[tokio::test]
+async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_hydrating_at_start()
+{
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let mut healthy_claim = persist_02_claim();
+    healthy_claim.claim_id = "claim-healthy-head".to_owned();
+    fixture
+        .service
+        .submit_typed_claim(
+            &fixture.consumer,
+            SubmitTypedClaimCommand {
+                idempotency_key: "read-corruption-healthy-head".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                claim: healthy_claim,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let sealed = fixture.service.seal_state().unwrap();
+    let checkpoint = sealed.to_bytes().unwrap();
+    let snapshot = store.get_service_snapshot(&operator).await.unwrap();
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    let mut corrupted = rows.clone();
+    // Do not re-sign the row checksum; the untouched last row remains a valid startup anchor.
+    corrupted[0].record_bytes.push(b' ');
+    *store.contribution_records_override.lock().unwrap() = Some(corrupted);
+    let restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    PersistedService::restore_sealed_state(config(), &store, &sealed)
+        .await
+        .unwrap();
+
+    for service in [&fixture.service, &restarted] {
+        assert!(matches!(
+            service
+                .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW,)
+                .await,
+            Err(ServiceError::DurableStateUnreadable { .. })
+        ));
+        assert!(matches!(
+            service
+                .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW,)
+                .await,
+            Err(ServiceError::DurableStateUnreadable { .. })
+        ));
+        assert_eq!(
+            service
+                .contribution_dispute_state(&fixture.consumer, "claim-healthy-head", NOW,)
+                .await
+                .unwrap()
+                .state,
+            ContributionClaimState::Active
+        );
+    }
+    // The duplicate check reads the corrupt key; the new claim reads its first subject row.
+    for claim_id in ["claim-poison-operation", "claim-new-same-subject"] {
+        let mut claim = persist_02_claim();
+        claim.claim_id = claim_id.to_owned();
+        assert!(matches!(
+            fixture
+                .service
+                .submit_typed_claim(
+                    &fixture.consumer,
+                    SubmitTypedClaimCommand {
+                        idempotency_key: format!("read-corruption-{claim_id}"),
+                        created_at_unix_seconds: NOW,
+                        expected_participation_epoch: 1,
+                        claim,
+                    },
+                    NOW,
+                )
+                .await,
+            Err(ServiceError::DurableStateUnreadable { .. })
+        ));
+    }
+    assert!(matches!(
+        fixture
+            .service
+            .submit_contribution_lifecycle_event(
+                &fixture.consumer,
+                SubmitLifecycleEventCommand {
+                    idempotency_key: "read-corruption-lifecycle".to_owned(),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    event: ContributionLifecycleEvent {
+                        event_id: "event-corrupt-target".to_owned(),
+                        target_claim_id: "claim-poison-operation".to_owned(),
+                        kind: ContributionLifecycleKind::Dispute,
+                        actor: "actor".to_owned(),
+                        reason: "contested claim".to_owned(),
+                        occurred_at_unix_seconds: NOW,
+                        replacement_claim_id: None,
+                    },
+                },
+                NOW,
+            )
+            .await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+    assert!(!fixture.service.is_poisoned());
+    assert_eq!(
+        fixture.service.seal_state().unwrap().to_bytes().unwrap(),
+        checkpoint
+    );
+    assert_eq!(
+        store.get_service_snapshot(&operator).await.unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        store
+            .inner
+            .list_contribution_records(&operator)
+            .await
+            .unwrap(),
+        rows
+    );
+    assert!(store.list_contribution_records(&operator).await.is_err());
+}
+
+#[tokio::test]
+async fn unavailable_contribution_reads_refuse_queries_and_startup_without_mutation() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let sealed = fixture.service.seal_state().unwrap();
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let snapshot = store.get_service_snapshot(&operator).await.unwrap();
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    store.fail_contribution_reads.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fixture
+            .service
+            .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW,)
+            .await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+    assert!(matches!(
+        fixture
+            .service
+            .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW,)
+            .await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+    assert!(matches!(
+        PersistedService::start(config(), store.clone()).await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+    assert!(matches!(
+        PersistedService::restore_sealed_state(config(), &store, &sealed).await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+    assert!(!fixture.service.is_poisoned());
+    assert_eq!(
+        store.get_service_snapshot(&operator).await.unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        store
+            .inner
+            .list_contribution_records(&operator)
+            .await
+            .unwrap(),
+        rows
+    );
 }
 
 #[tokio::test]
@@ -1412,7 +1730,7 @@ async fn contribution_rows_without_a_complete_snapshot_refuse_start_and_restore(
 }
 
 #[tokio::test]
-async fn ambiguous_contribution_success_installs_overlay() {
+async fn ambiguous_contribution_success_and_stale_replay_read_current_rows() {
     let store = SharedStore::default();
     let mut fixture = poisoned_consumer_fixture(store.clone()).await;
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
@@ -1431,7 +1749,7 @@ async fn ambiguous_contribution_success_installs_overlay() {
         .unwrap();
     let overlapping_revision = overlapping.revision();
     let overlapping_checkpoint = overlapping.seal_state().unwrap().to_bytes().unwrap();
-    // Exact readback after a lost acknowledgement must commit the new index, not merely its seal.
+    // Exact readback after a lost acknowledgement must install the committed chain seal.
     store.fail_after_service_put.store(true, Ordering::SeqCst);
     let original = fixture
         .service
@@ -1452,12 +1770,13 @@ async fn ambiguous_contribution_success_installs_overlay() {
     assert_eq!(
         overlapping
             .owner_presented_passport_projection(&consumer, projection_request(), NOW)
+            .await
             .unwrap()
             .signals
             .iter()
             .map(|signal| signal.claim.claim_id.as_str())
             .collect::<Vec<_>>(),
-        vec!["claim-poison-operation"]
+        vec!["claim-after-lost-ack", "claim-poison-operation"]
     );
     let durable_rows = store.list_contribution_records(&operator).await.unwrap();
     assert_eq!(durable_rows.len(), 2);
@@ -1469,6 +1788,7 @@ async fn ambiguous_contribution_success_installs_overlay() {
         assert_eq!(
             service
                 .owner_presented_passport_projection(&consumer, projection_request(), NOW)
+                .await
                 .unwrap()
                 .signals
                 .iter()
@@ -1480,6 +1800,55 @@ async fn ambiguous_contribution_success_installs_overlay() {
     assert_eq!(
         store.list_contribution_records(&operator).await.unwrap(),
         durable_rows
+    );
+    // Lifecycle re-appends the same claim key. A stale reader must see only its newest row.
+    fixture
+        .service
+        .submit_contribution_lifecycle_event(
+            &consumer,
+            SubmitLifecycleEventCommand {
+                idempotency_key: "stale-reader-withdrawal".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                event: ContributionLifecycleEvent {
+                    event_id: "event-stale-reader-withdrawal".to_owned(),
+                    target_claim_id: "claim-after-lost-ack".to_owned(),
+                    kind: ContributionLifecycleKind::Withdrawal,
+                    actor: "actor".to_owned(),
+                    reason: "withdraw the added claim".to_owned(),
+                    occurred_at_unix_seconds: NOW,
+                    replacement_claim_id: None,
+                },
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        overlapping
+            .contribution_dispute_state(&consumer, "claim-after-lost-ack", NOW)
+            .await
+            .unwrap()
+            .state,
+        ContributionClaimState::Withdrawn
+    );
+    let projection = overlapping
+        .owner_presented_passport_projection(&consumer, projection_request(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(projection.counts_by_type["test:affirmation/v1"].active, 1);
+    assert_eq!(
+        projection
+            .signals
+            .iter()
+            .map(|signal| signal.claim.claim_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["claim-poison-operation"]
+    );
+    assert_eq!(overlapping.revision(), overlapping_revision);
+    assert_eq!(
+        overlapping.seal_state().unwrap().to_bytes().unwrap(),
+        overlapping_checkpoint
     );
 }
 
@@ -1493,6 +1862,7 @@ async fn sealed_authority_size_is_flat_between_consecutive_admissions() {
     for index in 0..ADMISSIONS {
         let mut claim = persist_02_claim();
         claim.claim_id = format!("sealed-size-claim-{index:02}");
+        claim.envelope.subject = format!("sealed-size-subject-{index:02}");
         claim.envelope.known_gaps = "x".repeat(if index % 2 == 0 { 16 } else { 4_096 });
         let command = SubmitTypedClaimCommand {
             idempotency_key: format!("sealed-size-admission-{index:02}"),
@@ -1541,6 +1911,20 @@ async fn sealed_authority_size_is_flat_between_consecutive_admissions() {
             .unwrap();
         assert_eq!(replay.result_bytes, original.result_bytes);
         assert_eq!(restarted.revision(), revision);
+        let mut request = projection_request();
+        request.subject = command.claim.envelope.subject.clone();
+        let projection = restarted
+            .owner_presented_passport_projection(&fixture.consumer, request, NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            projection
+                .signals
+                .iter()
+                .map(|signal| signal.claim.claim_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![command.claim.claim_id.as_str()]
+        );
         let mut changed = command;
         changed.claim.envelope.known_gaps = "different valid claim meaning".to_owned();
         assert!(matches!(
@@ -1561,14 +1945,11 @@ async fn sealed_authority_size_is_flat_between_consecutive_admissions() {
         store.list_contribution_records(&operator).await.unwrap(),
         rows
     );
-    let mut request = projection_request();
-    request.limit = Some(u16::try_from(ADMISSIONS + 1).unwrap());
     let projection = restarted
-        .owner_presented_passport_projection(&fixture.consumer, request, NOW)
+        .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+        .await
         .unwrap();
-    let expected_claims = std::iter::once("claim-poison-operation".to_owned())
-        .chain((0..ADMISSIONS).map(|index| format!("sealed-size-claim-{index:02}")))
-        .collect::<Vec<_>>();
+    let expected_claims = vec!["claim-poison-operation".to_owned()];
     assert_eq!(
         projection
             .signals
@@ -1576,5 +1957,224 @@ async fn sealed_authority_size_is_flat_between_consecutive_admissions() {
             .map(|signal| signal.claim.claim_id.clone())
             .collect::<Vec<_>>(),
         expected_claims
+    );
+}
+
+#[tokio::test]
+async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_restart() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let consumer = fixture.consumer;
+    let mut service = fixture.service;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let command = |claim_id: &str, epoch| {
+        let mut claim = persist_02_claim();
+        claim.claim_id = claim_id.to_owned();
+        claim.envelope.subject = "subject-derived-epoch".to_owned();
+        SubmitTypedClaimCommand {
+            idempotency_key: format!("epoch-derivation-{claim_id}"),
+            created_at_unix_seconds: NOW,
+            expected_participation_epoch: epoch,
+            claim,
+        }
+    };
+    let initial_seal = service.seal_state().unwrap().to_bytes().unwrap();
+    assert!(matches!(
+        service
+            .submit_typed_claim(&consumer, command("claim-zero-epoch", 0), NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "participation-epoch-mismatch",
+            ..
+        })
+    ));
+    assert_eq!(
+        service.seal_state().unwrap().to_bytes().unwrap(),
+        initial_seal
+    );
+    let first = service
+        .submit_typed_claim(&consumer, command("claim-first-derived-epoch", 7), NOW)
+        .await
+        .unwrap();
+    assert_eq!(first.result.participation_epoch, 7);
+    service
+        .submit_contribution_lifecycle_event(
+            &consumer,
+            SubmitLifecycleEventCommand {
+                idempotency_key: "epoch-derivation-withdraw-first".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 7,
+                event: ContributionLifecycleEvent {
+                    event_id: "event-withdraw-first-epoch".to_owned(),
+                    target_claim_id: "claim-first-derived-epoch".to_owned(),
+                    kind: ContributionLifecycleKind::Withdrawal,
+                    actor: "actor".to_owned(),
+                    reason: "withdraw without resetting the subject epoch".to_owned(),
+                    occurred_at_unix_seconds: NOW,
+                    replacement_claim_id: None,
+                },
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    for phase in ["live", "restarted"] {
+        if phase == "restarted" {
+            service = PersistedService::start(config(), store.clone())
+                .await
+                .unwrap();
+        }
+        let checkpoint = service.seal_state().unwrap().to_bytes().unwrap();
+        let snapshot = store.get_service_snapshot(&operator).await.unwrap();
+        let rows = store.list_contribution_records(&operator).await.unwrap();
+        assert!(matches!(
+            service
+                .submit_typed_claim(
+                    &consumer,
+                    command(&format!("claim-{phase}-wrong-epoch"), 8),
+                    NOW,
+                )
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "participation-epoch-mismatch",
+                ..
+            })
+        ));
+        let mut duplicate = command("claim-first-derived-epoch", 7);
+        duplicate.idempotency_key = format!("epoch-derived-duplicate-{phase}");
+        assert!(matches!(
+            service.submit_typed_claim(&consumer, duplicate, NOW).await,
+            Err(ServiceError::ConsumerRefused {
+                code: "claim-conflict",
+                ..
+            })
+        ));
+        assert_eq!(
+            service.seal_state().unwrap().to_bytes().unwrap(),
+            checkpoint
+        );
+        assert_eq!(
+            store.get_service_snapshot(&operator).await.unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            store.list_contribution_records(&operator).await.unwrap(),
+            rows
+        );
+        let claim_id = format!("claim-{phase}-matching-epoch");
+        let admitted = service
+            .submit_typed_claim(&consumer, command(&claim_id, 7), NOW)
+            .await
+            .unwrap();
+        assert_eq!(admitted.result.participation_epoch, 7);
+        let dispute = service
+            .contribution_dispute_state(&consumer, &claim_id, NOW)
+            .await
+            .unwrap();
+        assert_eq!(dispute.participation_epoch, 7);
+        assert_eq!(dispute.state, ContributionClaimState::Active);
+    }
+    let mut request = projection_request();
+    request.subject = "subject-derived-epoch".to_owned();
+    let projection = service
+        .owner_presented_passport_projection(&consumer, request, NOW)
+        .await
+        .unwrap();
+    assert_eq!(projection.counts_by_type["test:affirmation/v1"].active, 2);
+    assert_eq!(
+        service
+            .contribution_dispute_state(&consumer, "claim-first-derived-epoch", NOW)
+            .await
+            .unwrap()
+            .state,
+        ContributionClaimState::Withdrawn
+    );
+    // Another subject in the same workload keeps its independently established epoch.
+    assert_eq!(
+        service
+            .contribution_dispute_state(&consumer, "claim-poison-operation", NOW)
+            .await
+            .unwrap()
+            .participation_epoch,
+        1
+    );
+}
+
+#[tokio::test]
+async fn corrupt_event_preflight_refuses_without_hiding_a_committed_operation_replay() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let command = SubmitLifecycleEventCommand {
+        idempotency_key: "event-corruption-original-command".to_owned(),
+        created_at_unix_seconds: NOW,
+        expected_participation_epoch: 1,
+        event: ContributionLifecycleEvent {
+            event_id: "event-corruption-dispute".to_owned(),
+            target_claim_id: "claim-poison-operation".to_owned(),
+            kind: ContributionLifecycleKind::Dispute,
+            actor: "actor".to_owned(),
+            reason: "contest the original claim".to_owned(),
+            occurred_at_unix_seconds: NOW,
+            replacement_claim_id: None,
+        },
+    };
+    let original = fixture
+        .service
+        .submit_contribution_lifecycle_event(&fixture.consumer, command.clone(), NOW)
+        .await
+        .unwrap();
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    let mut corrupted = rows.clone();
+    corrupted
+        .iter_mut()
+        .find(|row| row.kind == ContributionRecordKind::Event)
+        .unwrap()
+        .record_bytes
+        .push(b' ');
+    *store.contribution_records_override.lock().unwrap() = Some(corrupted);
+    let checkpoint = fixture.service.seal_state().unwrap().to_bytes().unwrap();
+    let snapshot = store.get_service_snapshot(&operator).await.unwrap();
+    let replay = fixture
+        .service
+        .submit_contribution_lifecycle_event(&fixture.consumer, command.clone(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(replay.result_bytes, original.result_bytes);
+    let mut different_command = command;
+    different_command.idempotency_key = "event-corruption-new-command".to_owned();
+    assert!(matches!(
+        fixture
+            .service
+            .submit_contribution_lifecycle_event(&fixture.consumer, different_command, NOW,)
+            .await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+    assert_eq!(
+        fixture
+            .service
+            .contribution_dispute_state(&fixture.consumer, "claim-poison-operation", NOW,)
+            .await
+            .unwrap()
+            .state,
+        ContributionClaimState::Disputed
+    );
+    assert!(!fixture.service.is_poisoned());
+    assert_eq!(
+        fixture.service.seal_state().unwrap().to_bytes().unwrap(),
+        checkpoint
+    );
+    assert_eq!(
+        store.get_service_snapshot(&operator).await.unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        store
+            .inner
+            .list_contribution_records(&operator)
+            .await
+            .unwrap(),
+        rows
     );
 }

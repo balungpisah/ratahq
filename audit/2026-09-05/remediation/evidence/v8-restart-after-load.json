@@ -1,0 +1,19 @@
+{
+  "contribution_rows_before_restart": 20364,
+  "restart_to_edge_ready_seconds": 0.449,
+  "readiness_observations": [
+    502,
+    200
+  ],
+  "post_restart_passport_status": 200,
+  "post_restart_active_total": 10043,
+  "post_restart_passport_seconds": 0.347,
+  "ledger_before_restart": {
+    "snapshot_bytes": 64090,
+    "revision": 20434,
+    "contribution_rows": 20364,
+    "contribution_bytes": 35374764,
+    "operation_rows": 20365
+  },
+  "note": "Restart timing includes docker restart and edge readiness polling, not isolated internal restore time. Dense run followed the 64-subject run on the same disposable ledger."
+}

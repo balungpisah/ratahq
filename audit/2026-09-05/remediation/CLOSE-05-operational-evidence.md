@@ -129,6 +129,66 @@ under a fresh key → 409 `claim-conflict`; Dispute → `disputed`; Passport
 fixed idempotency key returned byte-identical receipts and left one `operations` row and one
 claim row.
 
+### Database-backed reads and v8 measurement (2026-09-06)
+
+The v8 cut removes the committed contribution index, derives subject epochs from first
+admissions, and base64-encodes the five composite component snapshots. Indexed store queries
+serve write preflights, Passport and dispute state. Tests preserve epoch-refusal precedence,
+withdrawal exclusion from Passport, current-row reads from stale handles, exact operation replay,
+startup head/count refusal, and constant sealed size across 64 independently established subjects.
+
+Measured after verification/build jobs finished, using the same M1 Pro / Docker Desktop /
+PostgreSQL 17 / pinned-TLS Caddy release stack as above. Each profile used 32 workers,
+90 s writes, 20 s reads, 20 s mixed, and 32 replay senders. The dense profile followed the
+64-subject profile on the same disposable ledger; its subject had about 167 prior stress claims.
+
+| Observation | 64 subjects | One dense subject |
+| --- | ---: | ---: |
+| Write admissions / rate | 9,700 / 107.5/s | 9,841 / 109.0/s |
+| Write p50 / p95 / p99 | 277 / 407 / 652 ms | 276 / 395 / 564 ms |
+| Last-third / first-third write rate | 1.04 | 0.95 |
+| Passport read rate | 193.5/s | 2.8/s |
+| Passport read p50 / p95 | 162 / 186 ms | 10,587 / 11,711 ms |
+| Mixed request rate | 154.6/s | 4.1/s |
+| Peak API / PostgreSQL container memory | 13.6 / 191.8 MiB | 115.0 / 205.1 MiB |
+| Admitted stress claims accounted for | 10,488 | 9,875 new; 10,042 visible with prior claims |
+| Readiness / restarts during load | 19/19 / 0 | 22/22 / 0 |
+
+All implemented stress verdicts passed, including write flatness (threshold 0.60), exact replay,
+claim accounting and the 512 MiB API ceiling. **There is no dense-read latency verdict.**
+Dense reads regressed from the earlier v7 measurement of 14/s: fetching and decoding all latest
+claims for a subject before filtering/counting/paging remains expensive. This cut does not
+solve that problem; SQL-side filtering/counting/paging is still needed before claiming dense-read
+scalability. The dense read phase drained in 31.8 s despite its configured 20 s launch window.
+
+After 64 subjects: 10,489 contribution rows (18,310,766 payload bytes), 10,490 operations,
+44,802-byte snapshot at revision 10,527. After the dense run: 20,364 contribution rows
+(35,374,764 payload bytes), 20,365 operations, 64,090-byte snapshot at revision 20,434.
+Snapshot differences between these runs include another 32 token exchanges, not retained claims.
+Restart after that load reached edge readiness in 0.449 s including Docker restart and polling;
+one subsequent Passport request returned the full authorized selection's count correctly (10,043 active
+claims for the dense subject) in 0.347 s without contention. This is not an isolated startup
+benchmark. Evidence: [64-subject observations](evidence/v8-stress-64-subjects.json),
+[dense report](evidence/v8-stress-dense-subject.json),
+[restart observations](evidence/v8-restart-after-load.json).
+
+Verification: `PRODUCTION_CONSUMER_WORKSPACE_OK` with real PostgreSQL/process paths and strict
+Clippy/fmt; standalone PostgreSQL gate 28 passed; standalone restart/replay suite 16 passed;
+`wire_ceremony` passed; public contract, all Raya fixtures, contribution authority, configuration,
+runbook, observability, aggregate gates, production docs, edge-route and version-script contracts
+all exited zero. The first workspace attempt timed out during migrate-only; the final complete
+run above passed without relaxing its timeout. Final container smoke confirmed HTTP 409
+`participation-epoch-mismatch` takes precedence over a duplicate claim. Browser smoke confirmed
+dispute write → persisted dispute read → rendered Passport with active 0 / disputed 1.
+The v7 (`e21bb94`) to v8 rehearsal produced `VERSION_COMPATIBILITY_OK` with both cross-version
+directions refused, old backup restored to readiness and cleanup verified.
+
+Integrity scope: head-only startup is not a complete audit. Serving reads check fetched byte
+digests and decoded identities, but cannot prove indexed-query completeness or detect interior
+rewrites accompanied by recomputed unkeyed digests. The database remains trusted; runtime grants
+deny contribution UPDATE/DELETE. Full audit reads check gapless sequences and chain continuity.
+No deployment or external production admission is implied.
+
 ### Gate honesty (T06) and admission (T01)
 
 `probe_t06_workspace_gates.py` → `T06_WORKSPACE_GATES_OK`; a zero-passed/all-skipped record is now
@@ -140,7 +200,8 @@ preserved counterexample independently and reports `PROBE_COUNTEREXAMPLES refuse
 - **Peak RSS and p95 write time** (PERSIST-07): measured on a developer host (M1 Pro, Docker
   Desktop, release images; see "Sealed-state scaling cut"), not on the `cx23` deployment host.
   The 512 MiB publication budget is enforced as a preflight predicate; the remaining growth terms
-  (per-subject read cost, in-memory claim index) are architectural and recorded, not budgeted.
+  (dense-subject read cost and transient row materialization) remain unbudgeted; v8 removed the
+  committed in-memory claim index but exposed a dense-read latency regression.
 - **CI runner isolation** (T08): repo-owned hardening only (distinct runner **labels**, declared
   `release` environment, SHA-pinned actions). Labels are not protected groups. Read-only inspection
   found only the legacy `sabrang-ci` runner label and no `release` environment. Protected-group

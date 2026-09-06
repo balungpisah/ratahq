@@ -1,0 +1,84 @@
+{
+  "profile": "64 subjects",
+  "environment": "M1 Pro, macOS, Docker Desktop, release images, PostgreSQL 17, Caddy pinned TLS",
+  "workers": 32,
+  "configured_seconds": {
+    "write": 90,
+    "read": 20,
+    "mixed": 20
+  },
+  "write": {
+    "requests": 9700,
+    "seconds": 90.2,
+    "rps": 107.5,
+    "p50_ms": 276.9,
+    "p95_ms": 407.3,
+    "p99_ms": 651.5,
+    "max_ms": 2204.1,
+    "full_10s_rps": [
+      107.1,
+      106.1,
+      93.9,
+      106.5,
+      119.7,
+      113.1,
+      113.0,
+      107.9,
+      99.5
+    ],
+    "flatness_ratio": 1.04
+  },
+  "read": {
+    "requests": 3900,
+    "seconds": 20.2,
+    "rps": 193.5,
+    "p50_ms": 162.1,
+    "p95_ms": 185.8
+  },
+  "mixed": {
+    "requests": 3129,
+    "seconds": 20.2,
+    "rps": 154.6,
+    "p50_ms": 200.3,
+    "p95_ms": 256.3
+  },
+  "replay": {
+    "senders": 32,
+    "http_200": 32,
+    "distinct_success_bodies": 1,
+    "divergent_status": 409,
+    "divergent_code": "idempotency-conflict"
+  },
+  "peak_container_memory_mib": {
+    "api": 13.6,
+    "postgres": 191.8
+  },
+  "peak_cpu_percent": {
+    "api": 69.55,
+    "postgres": 77.93
+  },
+  "readiness": {
+    "200": 19
+  },
+  "restarts": 0,
+  "accepted_admissions": 10488,
+  "passport_stress_signals": 10488,
+  "passport_pages": 64,
+  "passport_active_total": 10489,
+  "all_verdicts_passed": true,
+  "ledger_before": {
+    "snapshot_bytes": 22530,
+    "revision": 7,
+    "contribution_rows": 1,
+    "contribution_bytes": 1726,
+    "operation_rows": 2
+  },
+  "ledger_after": {
+    "snapshot_bytes": 44802,
+    "revision": 10527,
+    "contribution_rows": 10489,
+    "contribution_bytes": 18310766,
+    "operation_rows": 10490
+  },
+  "note": "Structured transcription of observed stress output; the ledger included one successful epoch-precedence smoke claim before load. All verification/build jobs finished before this load."
+}

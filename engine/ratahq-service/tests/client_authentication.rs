@@ -198,7 +198,7 @@ fn assertion_replay_and_stale_authority_refuse_across_restart() {
     let restored_state = serde_json::from_slice(&serialized)
         .unwrap_or_else(|error| panic!("state must deserialize: {error}"));
     assert_eq!(
-        ClientAuthAuthority::restore_with_records(restored_state, Vec::new()),
+        ClientAuthAuthority::restore_with_chain_head(restored_state, None),
         Err(ClientAuthError::InvalidOperation),
         "an unconfigured standalone authentication cache is not a restorable service authority"
     );
@@ -336,7 +336,7 @@ fn opaque_workload_tokens_are_bounded_and_separately_authorized() {
     let restored_state = serde_json::from_str(&persisted)
         .unwrap_or_else(|error| panic!("state must deserialize: {error}"));
     assert_eq!(
-        ClientAuthAuthority::restore_with_records(restored_state, Vec::new()),
+        ClientAuthAuthority::restore_with_chain_head(restored_state, None),
         Err(ClientAuthError::InvalidOperation),
         "only a fully installed service authority is restartable"
     );

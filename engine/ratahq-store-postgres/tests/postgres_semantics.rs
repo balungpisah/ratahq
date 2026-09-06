@@ -299,6 +299,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     let readiness_records = [ContributionRecordWrite {
         kind: ContributionRecordKind::Claim,
         record_key: "tenant\u{1f}application\u{1f}readiness".to_owned(),
+        scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
         record_bytes: b"readiness-claim".to_vec(),
     }];
     store
@@ -853,11 +854,13 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
         ContributionRecordWrite {
             kind: ContributionRecordKind::Claim,
             record_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
+            scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
             record_bytes: b"claim-bytes".to_vec(),
         },
         ContributionRecordWrite {
             kind: ContributionRecordKind::Event,
             record_key: "tenant\u{1f}application\u{1f}event-1".to_owned(),
+            scope_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
             record_bytes: b"event-bytes".to_vec(),
         },
     ];
@@ -962,7 +965,7 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
         rows
     );
     assert_eq!(store.journal(0, 100).await.unwrap(), journal);
-    // Repeated claim keys append rather than replace; the service rebuild chooses the latest.
+    // Repeated claim keys append rather than replace; indexed reads choose the latest.
     let updated = [ContributionRecordWrite {
         record_bytes: b"claim-updated".to_vec(),
         ..records[0].clone()
@@ -995,6 +998,251 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
     assert!(matches!(
         store.list_contribution_records(&operator).await,
         Err(StoreError::Backend { .. }),
+    ));
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let principal = OperatorPrincipal::new("read-scopes").unwrap();
+    let snapshot = service_snapshot(b"sealed");
+    store
+        .put_service_snapshot(&principal, &snapshot, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.contribution_chain_head(&principal).await.unwrap(),
+        None
+    );
+    let mut operation = operation();
+    let make_record = |kind, key: &str, scope: &str, bytes: &[u8]| ContributionRecordWrite {
+        kind,
+        record_key: key.to_owned(),
+        scope_key: scope.to_owned(),
+        record_bytes: bytes.to_vec(),
+    };
+    let records = [
+        make_record(ContributionRecordKind::Claim, "zeta", "subject", b"zeta-v1"),
+        make_record(
+            ContributionRecordKind::Claim,
+            "alpha",
+            "subject",
+            b"alpha-v1",
+        ),
+        make_record(ContributionRecordKind::Event, "event", "subject", b"event"),
+        make_record(
+            ContributionRecordKind::Claim,
+            "beta",
+            "other-subject",
+            b"beta",
+        ),
+    ];
+    store
+        .put_service_snapshot_and_operation(
+            &principal,
+            &snapshot,
+            SnapshotRevision(1),
+            &operation,
+            0,
+            &records,
+            0,
+        )
+        .await
+        .unwrap();
+    operation.operation_id = "second".to_owned();
+    operation.key.idempotency_key = "second".to_owned();
+    let update = [make_record(
+        ContributionRecordKind::Claim,
+        "zeta",
+        "subject",
+        b"zeta-v2",
+    )];
+    store
+        .put_service_snapshot_and_operation(
+            &principal,
+            &snapshot,
+            SnapshotRevision(2),
+            &operation,
+            0,
+            &update,
+            4,
+        )
+        .await
+        .unwrap();
+    let rows = store.list_contribution_records(&principal).await.unwrap();
+    let expected_head = records.iter().chain(update.iter()).fold(
+        ratahq_store::contribution_chain_genesis_sha256(),
+        |head, row| {
+            ratahq_store::contribution_chain_step_sha256(
+                &head,
+                row.kind,
+                &row.record_key,
+                &ratahq_store::contribution_record_sha256(&row.record_bytes),
+            )
+        },
+    );
+    assert_eq!(
+        store.contribution_chain_head(&principal).await.unwrap(),
+        Some(ratahq_store::ContributionChainHead {
+            sequence: 5,
+            chain_sha256: expected_head
+        })
+    );
+    assert_eq!(
+        store
+            .latest_contribution_record(&principal, ContributionRecordKind::Claim, "zeta")
+            .await
+            .unwrap(),
+        Some(rows[4].clone())
+    );
+    assert_eq!(
+        store
+            .first_contribution_record_in_scope(
+                &principal,
+                ContributionRecordKind::Claim,
+                "subject"
+            )
+            .await
+            .unwrap(),
+        Some(rows[0].clone())
+    );
+    assert_eq!(
+        store
+            .latest_contribution_records_in_scope(
+                &principal,
+                ContributionRecordKind::Claim,
+                "subject"
+            )
+            .await
+            .unwrap(),
+        vec![rows[1].clone(), rows[4].clone()]
+    );
+    assert_eq!(
+        store
+            .latest_contribution_record(&principal, ContributionRecordKind::Claim, "missing")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .first_contribution_record_in_scope(
+                &principal,
+                ContributionRecordKind::Claim,
+                "missing"
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        store
+            .latest_contribution_records_in_scope(
+                &principal,
+                ContributionRecordKind::Claim,
+                "missing"
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .latest_contribution_record(
+                &OperatorPrincipal::new("other-operator").unwrap(),
+                ContributionRecordKind::Claim,
+                "zeta"
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    let damaged = OperatorPrincipal::new("damaged").unwrap();
+    store
+        .put_service_snapshot(&damaged, &snapshot, None)
+        .await
+        .unwrap();
+    store
+        .put_service_snapshot_and_operation(
+            &damaged,
+            &snapshot,
+            SnapshotRevision(1),
+            &operation,
+            0,
+            &update,
+            0,
+        )
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{}\".contribution_records SET record_bytes = $1 WHERE operator_principal = $2",
+        harness.schema,
+    )))
+    .bind(b"tampered".as_slice())
+    .bind(damaged.as_str())
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.contribution_chain_head(&damaged).await,
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        store
+            .latest_contribution_record(&damaged, ContributionRecordKind::Claim, "zeta")
+            .await,
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        store
+            .first_contribution_record_in_scope(&damaged, ContributionRecordKind::Claim, "subject")
+            .await,
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        store
+            .latest_contribution_records_in_scope(
+                &damaged,
+                ContributionRecordKind::Claim,
+                "subject"
+            )
+            .await,
+        Err(StoreError::Backend { .. })
+    ));
+    assert!(matches!(
+        store.list_contribution_records(&damaged).await,
+        Err(StoreError::Backend { .. })
+    ));
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{}\".contribution_records SET record_bytes = $1, chain_sha256 = $2 WHERE operator_principal = $3", harness.schema,
+    ))).bind(&update[0].record_bytes).bind(ratahq_store::contribution_chain_genesis_sha256()).bind(damaged.as_str()).execute(&harness.admin).await.unwrap();
+    assert!(matches!(
+        store.list_contribution_records(&damaged).await,
+        Err(StoreError::Backend { .. })
+    ));
+    let invalid_scope = [make_record(
+        ContributionRecordKind::Claim,
+        "valid",
+        "bad\nscope",
+        b"bytes",
+    )];
+    operation.operation_id = "invalid-scope".to_owned();
+    operation.key.idempotency_key = "invalid-scope".to_owned();
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &principal,
+                &snapshot,
+                SnapshotRevision(3),
+                &operation,
+                0,
+                &invalid_scope,
+                5,
+            )
+            .await,
+        Err(StoreError::RecordRefused { .. })
     ));
     harness.teardown().await;
 }

@@ -179,16 +179,18 @@ credentials remain mode 0600 owned by UID 65532. Docker must support bind-mount 
 
 ```sh
 LOCAL_STACK_KEEP=1 scripts/development/local-stack.sh > summary.json
-scripts/development/stress-local-stack.py summary.json --workers 32 --write-seconds 60
+scripts/development/stress-local-stack.py summary.json --workers 32 --write-seconds 90 --subjects 64
 ```
 
 The stress tool bypasses the shell (its demo limiter is a feature) and drives the API through Caddy
 with pinned TLS: every worker exchanges the demo credential for its own bearer token and then submits
-typed claims, pages the Passport, and replays one idempotency key from many senders at once. It
-samples container memory/CPU and edge readiness during the run and fails if any 5xx appears, if a
-replay produced more than one effect or a divergent replay was not refused, if the Passport does not
-account for every accepted admission, if readiness dropped, if a container restarted, or if the API
-exceeded half its ceiling. Requires the `cryptography` Python package.
+typed claims spread over `--subjects` subjects, pages the Passport, and replays one idempotency key
+from many senders at once. It samples container memory/CPU and edge readiness during the run and
+fails if any 5xx appears, if a replay produced more than one effect or a divergent replay was not
+refused, if any subject's Passport does not account for every accepted admission, if readiness
+dropped, if a container restarted, if the API exceeded half its ceiling, or if write throughput
+decayed as the ledger grew (last third of a ≥60 s write phase below 60% of the first third).
+Requires the `cryptography` Python package.
 
 Measured 2026-09-06 on an M1 Pro with 32 concurrent writers, after contribution rows and the
 idempotency ledger moved out of the sealed snapshot: token exchange p50 148 ms; admissions 106/s
@@ -227,9 +229,23 @@ the `ratahq` job `up`, a public `404` for `/metrics`, `check-edge-policy.sh`, an
 When a release changes the sealed record format (2026-09-05: typed claims moved from
 `claim_type` to `signal_type` + `category`, and `finalized` became a required field; 2026-09-06:
 contribution rows and the idempotency ledger left the sealed snapshot for their own tables, the
-migration history was rebaselined to one schema file, and the sealed state format became v7), the
-new build **refuses** a ledger written by the previous build at startup. There is no in-place
-migration and no compatibility decoder. `scripts/development/rehearse-version-compatibility.sh`
+migration history was rebaselined to one schema file, and the sealed state format became v8), the
+new build **refuses** a ledger written by the previous build at startup. All component snapshots
+use padded standard base64 strings rather than JSON integer arrays. Subject participation epochs
+are derived from each subject's first admitted claim row, not stored in the seal.
+`contribution_records` carries `scope_key` and the post-row `chain_sha256`; Passport and dispute
+reads and contribution write preflights query these database rows rather than a committed
+in-memory contribution index. Startup compares the last row's sequence and chain head with the
+sealed O(1) contribution chain (`length`, `head_sha256`), without replaying all rows.
+This is a head check, not a full-ledger integrity audit: serving reads verify fetched byte digests
+and decoded identities, but do not prove query completeness or detect an interior rewrite whose
+unkeyed digest was also replaced. The database and its indexed selection remain trusted;
+runtime grants prohibit updating or deleting contribution rows. Full audit reads verify
+gapless sequences and chain continuity. Passport work is proportional to the selected subject's
+latest claims, not the entire workload; it still fetches those rows before filtering and paging,
+so a single dense subject does not have constant read cost or memory.
+There is no in-place migration and no runtime compatibility decoder.
+`scripts/development/rehearse-version-compatibility.sh`
 proves that both directions fail closed whenever the base revision (`RATAHQ_VERSION_BASE`, default
 `294c4724`) carries the synthetic fixture generator; a base without it refuses the rehearsal by
 name, and the roll is a ledger reset regardless:

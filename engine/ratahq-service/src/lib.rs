@@ -99,16 +99,20 @@
 //!   policy and confidential-workload authority. Contribution claims and lifecycle events are
 //!   append-only rows published in the same transaction; the client authority seals their chain
 //!   length and head digest instead of copying the ledger. Startup verifies every component and
-//!   the six-way binding, replays all contribution rows against that witness, and refuses any
-//!   missing, extra, or altered row. Typed genesis publishes the complete state at revision 1;
-//!   this snapshot is the sole durable revision authority.
+//!   the six-way binding, then checks the durable chain head against the sealed count and digest
+//!   in O(1), without replaying historical rows. Contribution reads query the store and verify
+//!   returned row bytes; startup head verification alone does not detect altered historical
+//!   bytes. Subject participation epochs are derived from the first admitted claim row, not
+//!   sealed per subject. The v8 composite encodes all component snapshots as base64 strings.
+//!   Typed genesis publishes the complete state at revision 1; this snapshot is the sole durable
+//!   revision authority.
 //!   Idempotency receipts live only in the store's operation table, atomically published with
 //!   the snapshot. Public persisted command methods return exact stored receipts on retry without
 //!   resealing or changing revision; the sealed client authority contains no per-operation map.
 //!
 //! - **The restore freshness anchor depends on the store.** The whole-state binding signs the
 //!   store revision the state was sealed at, and
-//!   [`service::RataHqService::restore_sealed_with_records`] refuses any sealed state whose revision is not
+//!   [`service::RataHqService::restore_sealed_with_chain_head`] refuses any sealed state whose revision is not
 //!   the store's current one. That claim is exactly: restores are fresh when the store is
 //!   reachable and the revision is current. It is not more: with the store unreachable a
 //!   restore refuses rather than skipping the check, and a writer that bypasses the store's

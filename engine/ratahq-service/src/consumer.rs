@@ -684,6 +684,29 @@ impl<C> PreparedConsumerOperation<C> {
     pub(crate) fn fingerprint(&self) -> &str {
         &self.intent.fingerprint
     }
+
+    pub(crate) fn command(&self) -> &C {
+        &self.command
+    }
+
+    pub(crate) fn workload(&self) -> &AuthorizedWorkload {
+        &self.intent.workload
+    }
+}
+
+pub(crate) struct TypedClaimRows {
+    pub claim_key: String,
+    pub subject_key: String,
+    pub claim: Option<ratahq_store::StoredContributionRecord>,
+    pub first_subject_claim: Option<ratahq_store::StoredContributionRecord>,
+}
+
+pub(crate) struct LifecycleEventRows {
+    pub claim_key: String,
+    pub event_key: String,
+    pub claim: Option<ratahq_store::StoredContributionRecord>,
+    pub event: Option<ratahq_store::StoredContributionRecord>,
+    pub replacement_claim: Option<ratahq_store::StoredContributionRecord>,
 }
 
 struct ConsumerOperationIntent {
@@ -1224,29 +1247,27 @@ impl RataHqService {
     pub(crate) fn submit_typed_claim(
         &mut self,
         prepared: PreparedConsumerOperation<SubmitTypedClaimCommand>,
+        rows: TypedClaimRows,
         now: u64,
     ) -> Result<OperationView<TypedClaimResult>, ServiceError> {
         let PreparedConsumerOperation { command, intent } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
-        let workload = &intent.workload;
         let operation_id = &intent.operation_id;
-        let claim_key = contribution_key(workload, &command.claim.claim_id);
-        let subject_epoch_key = contribution_key(workload, &command.claim.envelope.subject);
-
-        self.client_authority_mut()
-            .establish_contribution_subject_epoch(
-                subject_epoch_key,
-                command.expected_participation_epoch,
-            )
-            .map_err(|_| ServiceError::ConsumerRefused {
-                code: "participation-epoch-mismatch",
-                detail: "the expected participation epoch is not current".to_owned(),
-            })?;
-        if self
-            .client_authority()
-            .contribution_claim(&claim_key)
-            .is_some()
+        let subject_epoch = rows
+            .first_subject_claim
+            .as_ref()
+            .map(decode_contribution_claim)
+            .transpose()?
+            .map(|claim| claim.participation_epoch);
+        if command.expected_participation_epoch == 0
+            || subject_epoch.is_some_and(|epoch| epoch != command.expected_participation_epoch)
         {
+            return consumer_refusal(
+                "participation-epoch-mismatch",
+                "the expected participation epoch is not current",
+            );
+        }
+        if rows.claim.is_some() {
             return consumer_refusal(
                 "claim-conflict",
                 "claim identifier already names a different admitted claim",
@@ -1259,12 +1280,12 @@ impl RataHqService {
             finalized: false,
             lifecycle_event_ids: Vec::new(),
         };
-        self.client_authority_mut()
-            .put_contribution_claim(claim_key, encode(&stored)?)
-            .map_err(|_| ServiceError::ConsumerRefused {
-                code: "claim-conflict",
-                detail: "claim identifier already names a different admitted claim".to_owned(),
-            })?;
+        self.client_authority_mut().stage_contribution_record(
+            ratahq_store::ContributionRecordKind::Claim,
+            rows.claim_key,
+            rows.subject_key,
+            encode(&stored)?,
+        )?;
         let result = TypedClaimResult {
             operation_id: operation_id.clone(),
             claim_id: command.claim.claim_id,
@@ -1277,22 +1298,21 @@ impl RataHqService {
     pub(crate) fn submit_contribution_lifecycle_event(
         &mut self,
         prepared: PreparedConsumerOperation<SubmitLifecycleEventCommand>,
+        rows: LifecycleEventRows,
         now: u64,
     ) -> Result<OperationView<LifecycleEventResult>, ServiceError> {
         let PreparedConsumerOperation { command, intent } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         let workload = &intent.workload;
         let operation_id = &intent.operation_id;
-        let claim_key = contribution_key(workload, &command.event.target_claim_id);
-        let event_key = contribution_key(workload, &command.event.event_id);
-        let mut stored: StoredContributionClaim = decode(
-            self.client_authority()
-                .contribution_claim(&claim_key)
-                .ok_or_else(|| ServiceError::ConsumerRefused {
-                    code: "claim-not-found",
-                    detail: "target claim is not admitted for this workload".to_owned(),
-                })?,
-        )?;
+        let stored_row = rows
+            .claim
+            .as_ref()
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "claim-not-found",
+                detail: "target claim is not admitted for this workload".to_owned(),
+            })?;
+        let mut stored = decode_contribution_claim(stored_row)?;
         if stored.participation_epoch != command.expected_participation_epoch {
             return consumer_refusal(
                 "participation-epoch-mismatch",
@@ -1300,17 +1320,18 @@ impl RataHqService {
             );
         }
 
-        if self
-            .client_authority()
-            .contribution_event(&event_key)
-            .is_some()
-        {
+        if rows.event.is_some() {
             return consumer_refusal(
                 "lifecycle-event-conflict",
                 "event identifier already names a different lifecycle event",
             );
         }
-        let next_state = lifecycle_next_state(&mut stored, &command.event, self, workload)?;
+        let replacement = rows
+            .replacement_claim
+            .as_ref()
+            .map(decode_contribution_claim)
+            .transpose()?;
+        let next_state = lifecycle_next_state(&mut stored, &command.event, replacement.is_some())?;
         stored
             .lifecycle_event_ids
             .push(command.event.event_id.clone());
@@ -1319,18 +1340,18 @@ impl RataHqService {
             participation_epoch: command.expected_participation_epoch,
             resulting_state: next_state,
         };
-        self.client_authority_mut()
-            .put_contribution_event(event_key, encode(&event)?)
-            .map_err(|_| ServiceError::ConsumerRefused {
-                code: "lifecycle-event-conflict",
-                detail: "event identifier already names a different lifecycle event".to_owned(),
-            })?;
-        self.client_authority_mut()
-            .update_contribution_claim(&claim_key, encode(&stored)?)
-            .map_err(|_| ServiceError::StartRefused {
-                detail: "authoritative lifecycle update conflicted with its loaded claim"
-                    .to_owned(),
-            })?;
+        self.client_authority_mut().stage_contribution_record(
+            ratahq_store::ContributionRecordKind::Event,
+            rows.event_key,
+            rows.claim_key.clone(),
+            encode(&event)?,
+        )?;
+        self.client_authority_mut().stage_contribution_record(
+            ratahq_store::ContributionRecordKind::Claim,
+            rows.claim_key,
+            contribution_key(workload, &stored.claim.envelope.subject),
+            encode(&stored)?,
+        )?;
         let result = LifecycleEventResult {
             operation_id: operation_id.clone(),
             event_id: command.event.event_id,
@@ -1341,21 +1362,27 @@ impl RataHqService {
         store_view(self, intent, now, now, result)
     }
 
-    pub fn owner_presented_passport_projection(
+    pub(crate) fn prepare_passport_read(
         &self,
         presented_token: &str,
-        request: OwnerPresentedProjectionRequest,
+        request: &OwnerPresentedProjectionRequest,
         now: u64,
-    ) -> Result<PassportProjection, ServiceError> {
-        validate_projection_request(&request)?;
+    ) -> Result<String, ServiceError> {
+        validate_projection_request(request)?;
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let prefix = contribution_prefix(&workload);
+        Ok(contribution_key(&workload, &request.subject))
+    }
+
+    pub(crate) fn project_contribution_rows(
+        request: OwnerPresentedProjectionRequest,
+        rows: Vec<ratahq_store::StoredContributionRecord>,
+    ) -> Result<PassportProjection, ServiceError> {
         let limit = usize::from(request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT));
         let mut matched_grant = false;
         let mut counts_by_type = BTreeMap::<String, SignalTypeCounts>::new();
         let mut signals = Vec::with_capacity(limit.saturating_add(1));
-        for (_, bytes) in self.client_authority().contribution_claims(&prefix) {
-            let stored: StoredContributionClaim = decode(bytes)?;
+        for row in rows {
+            let stored = decode_contribution_claim(&row)?;
             let envelope = &stored.claim.envelope;
             if envelope.subject != request.subject
                 || envelope.consent_grant_id != request.owner_presentation_grant_id
@@ -1428,22 +1455,25 @@ impl RataHqService {
         })
     }
 
-    pub fn contribution_dispute_state(
+    pub(crate) fn prepare_dispute_read(
         &self,
         presented_token: &str,
         claim_id: &str,
         now: u64,
-    ) -> Result<DisputeState, ServiceError> {
+    ) -> Result<String, ServiceError> {
         validate_text("claim_id", claim_id, 128)?;
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let stored: StoredContributionClaim = decode(
-            self.client_authority()
-                .contribution_claim(&contribution_key(&workload, claim_id))
-                .ok_or_else(|| ServiceError::ConsumerRefused {
-                    code: "claim-not-found",
-                    detail: "claim is not admitted for this workload".to_owned(),
-                })?,
-        )?;
+        Ok(contribution_key(&workload, claim_id))
+    }
+
+    pub(crate) fn dispute_state_from_row(
+        row: Option<ratahq_store::StoredContributionRecord>,
+    ) -> Result<DisputeState, ServiceError> {
+        let row = row.ok_or_else(|| ServiceError::ConsumerRefused {
+            code: "claim-not-found",
+            detail: "claim is not admitted for this workload".to_owned(),
+        })?;
+        let stored = decode_contribution_claim(&row)?;
         Ok(DisputeState {
             claim_id: stored.claim.claim_id,
             participation_epoch: stored.participation_epoch,
@@ -1546,91 +1576,40 @@ fn accumulate_signal_type_count(
     Ok(())
 }
 
-fn contribution_key(workload: &AuthorizedWorkload, identifier: &str) -> String {
+pub(crate) fn contribution_key(workload: &AuthorizedWorkload, identifier: &str) -> String {
     format!("{}{identifier}", contribution_prefix(workload))
 }
 
-impl crate::client_auth::ContributionIndex {
-    pub(crate) fn is_valid(&self, subject_epochs: &BTreeMap<String, u64>) -> bool {
-        let claims = &self.claims;
-        let events = &self.events;
-        for (key, bytes) in claims {
-            let Ok(stored) = serde_json::from_slice::<StoredContributionClaim>(bytes) else {
-                return false;
-            };
-            let Some((prefix, identifier)) = key.rsplit_once('\u{1f}') else {
-                return false;
-            };
-            let Some((tenant_id, application_id)) = prefix.split_once('\u{1f}') else {
-                return false;
-            };
-            let expected_platform_authority =
-                format!("tenant:{tenant_id}/application:{application_id}");
-            if stored.state == ContributionClaimState::Final && !stored.finalized {
-                return false;
-            }
-            let epoch_key = format!("{prefix}\u{1f}{}", stored.claim.envelope.subject);
-            if identifier != stored.claim.claim_id
-                || stored.participation_epoch == 0
-                || subject_epochs.get(&epoch_key) != Some(&stored.participation_epoch)
-                || validate_typed_claim(&stored.claim).is_err()
-                || stored.claim.envelope.protected_origin_attribution != expected_platform_authority
-                || stored.claim.envelope.accountable_operator != expected_platform_authority
-                || stored.claim.envelope.witness_source != application_id
-                || stored
-                    .lifecycle_event_ids
-                    .iter()
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    != stored.lifecycle_event_ids.len()
-                || stored
-                    .lifecycle_event_ids
-                    .iter()
-                    .any(|event_id| !events.contains_key(&format!("{prefix}\u{1f}{event_id}")))
-            {
-                return false;
-            }
-            if stored.finalized
-                && !stored.lifecycle_event_ids.is_empty()
-                && !stored.lifecycle_event_ids.iter().any(|event_id| {
-                    events
-                        .get(&format!("{prefix}\u{1f}{event_id}"))
-                        .and_then(|event_bytes| {
-                            serde_json::from_slice::<StoredContributionLifecycleEvent>(event_bytes)
-                                .ok()
-                        })
-                        .is_some_and(|event| {
-                            event.event.kind == ContributionLifecycleKind::Finality
-                        })
-                })
-            {
-                return false;
-            }
-        }
-        for (key, bytes) in events {
-            let Ok(stored) = serde_json::from_slice::<StoredContributionLifecycleEvent>(bytes)
-            else {
-                return false;
-            };
-            let Some((prefix, identifier)) = key.rsplit_once('\u{1f}') else {
-                return false;
-            };
-            let claim_key = format!("{prefix}\u{1f}{}", stored.event.target_claim_id);
-            let Ok(claim) = claims.get(&claim_key).ok_or(()).and_then(|bytes| {
-                serde_json::from_slice::<StoredContributionClaim>(bytes).map_err(|_| ())
-            }) else {
-                return false;
-            };
-            if identifier != stored.event.event_id
-                || stored.participation_epoch != claim.participation_epoch
-                || !claim.lifecycle_event_ids.contains(&stored.event.event_id)
-                || validate_lifecycle_event(&stored.event).is_err()
-            {
-                return false;
-            }
-        }
-        subject_epochs.values().all(|epoch| *epoch > 0)
+fn decode_contribution_claim(
+    row: &ratahq_store::StoredContributionRecord,
+) -> Result<StoredContributionClaim, ServiceError> {
+    let invalid = || ServiceError::DurableStateUnreadable {
+        detail: "a stored contribution claim has invalid content or coordinates".to_owned(),
+    };
+    let stored: StoredContributionClaim =
+        serde_json::from_slice(&row.record_bytes).map_err(|_| invalid())?;
+    let (prefix, identifier) = row.record_key.rsplit_once('\u{1f}').ok_or_else(invalid)?;
+    let (tenant_id, application_id) = prefix.split_once('\u{1f}').ok_or_else(invalid)?;
+    let platform_authority = format!("tenant:{tenant_id}/application:{application_id}");
+    if row.kind != ratahq_store::ContributionRecordKind::Claim
+        || identifier != stored.claim.claim_id
+        || row.scope_key != format!("{prefix}\u{1f}{}", stored.claim.envelope.subject)
+        || stored.participation_epoch == 0
+        || (stored.state == ContributionClaimState::Final && !stored.finalized)
+        || validate_typed_claim(&stored.claim).is_err()
+        || stored.claim.envelope.protected_origin_attribution != platform_authority
+        || stored.claim.envelope.accountable_operator != platform_authority
+        || stored.claim.envelope.witness_source != application_id
+        || stored
+            .lifecycle_event_ids
+            .iter()
+            .collect::<BTreeSet<_>>()
+            .len()
+            != stored.lifecycle_event_ids.len()
+    {
+        return Err(invalid());
     }
+    Ok(stored)
 }
 
 fn validate_text(_field: &'static str, value: &str, max: usize) -> Result<(), ServiceError> {
@@ -2019,8 +1998,7 @@ fn claim_is_terminal(stored: &StoredContributionClaim) -> bool {
 fn lifecycle_next_state(
     stored: &mut StoredContributionClaim,
     event: &ContributionLifecycleEvent,
-    service: &RataHqService,
-    workload: &AuthorizedWorkload,
+    replacement_exists: bool,
 ) -> Result<ContributionClaimState, ServiceError> {
     if claim_is_terminal(stored) {
         return consumer_refusal(
@@ -2037,12 +2015,7 @@ fn lifecycle_next_state(
         }
         ContributionLifecycleKind::Supersession => {
             let replacement = event.replacement_claim_id.as_deref().unwrap_or_default();
-            if replacement == event.target_claim_id
-                || service
-                    .client_authority()
-                    .contribution_claim(&contribution_key(workload, replacement))
-                    .is_none()
-            {
+            if replacement == event.target_claim_id || !replacement_exists {
                 return consumer_refusal(
                     "lifecycle-transition-invalid",
                     "Supersession requires a distinct admitted replacement claim",

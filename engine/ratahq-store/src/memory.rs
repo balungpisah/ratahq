@@ -16,15 +16,18 @@ use ratahq_engine::{
 };
 
 use crate::{
-    AtomicServiceOperationOutcome, ContributionRecordWrite, EvidenceDeliveryKey,
-    EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope,
-    EvidenceTransitionEnvelope, JournalRecord, MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey,
-    OperationRecord, SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, Store,
-    StoreError, StoreEvent, StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
-    StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
-    check_contribution_record, check_evidence_delivery_key, check_evidence_erasure_request,
-    check_evidence_record_envelope, check_evidence_transition_envelope, check_operation,
-    check_operation_key, check_sealed_service_snapshot, content_sha256, contribution_record_sha256,
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind,
+    ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
+    MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey, OperationRecord, SealedContinuityRoster,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
+    StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
+    StoredServiceSnapshot, bytes_sha256, check_continuity_roster, check_contribution_record,
+    check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
+    check_evidence_erasure_request, check_evidence_record_envelope,
+    check_evidence_transition_envelope, check_operation, check_operation_key,
+    check_sealed_service_snapshot, check_stored_contribution_record, content_sha256,
+    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
 };
 struct MemoryOperation {
     record: OperationRecord,
@@ -398,18 +401,38 @@ impl Store for InMemoryStore {
                 });
             }
             let mut sequence = actual;
+            let mut head = match state
+                .contribution_records
+                .get(&operator)
+                .and_then(|rows| rows.last())
+            {
+                Some(row) => {
+                    check_stored_contribution_record(row)?;
+                    row.chain_sha256.clone()
+                }
+                None => contribution_chain_genesis_sha256(),
+            };
             let additions = records
                 .iter()
                 .map(|record| {
                     sequence = sequence.checked_add(1).ok_or_else(|| StoreError::Backend {
                         reason: "contribution record sequence numbering is exhausted".to_owned(),
                     })?;
+                    let record_sha256 = contribution_record_sha256(&record.record_bytes);
+                    head = contribution_chain_step_sha256(
+                        &head,
+                        record.kind,
+                        &record.record_key,
+                        &record_sha256,
+                    );
                     Ok(StoredContributionRecord {
                         sequence,
                         kind: record.kind,
                         record_key: record.record_key.clone(),
+                        scope_key: record.scope_key.clone(),
                         record_bytes: record.record_bytes.clone(),
-                        record_sha256: contribution_record_sha256(&record.record_bytes),
+                        record_sha256,
+                        chain_sha256: head.clone(),
                     })
                 })
                 .collect::<Result<Vec<_>, StoreError>>()?;
@@ -478,16 +501,104 @@ impl Store for InMemoryStore {
                 return Ok(Vec::new());
             };
             for row in rows {
-                if contribution_record_sha256(&row.record_bytes) != row.record_sha256 {
-                    return Err(StoreError::Backend {
-                        reason: format!(
-                            "stored contribution record {} digest mismatch",
-                            row.sequence
-                        ),
-                    });
+                check_stored_contribution_record(row)?;
+            }
+            check_contribution_record_chain(rows)?;
+            Ok(rows.clone())
+        })?
+    }
+
+    async fn contribution_chain_head(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<ContributionChainHead>, StoreError> {
+        self.with_state(|state| {
+            state
+                .contribution_records
+                .get(operator.as_str())
+                .and_then(|rows| rows.last())
+                .map(|row| {
+                    check_stored_contribution_record(row)?;
+                    Ok(ContributionChainHead {
+                        sequence: row.sequence,
+                        chain_sha256: row.chain_sha256.clone(),
+                    })
+                })
+                .transpose()
+        })?
+    }
+
+    async fn latest_contribution_record(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        record_key: &str,
+    ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        check_contribution_record_key(record_key)?;
+        self.with_state(|state| {
+            state
+                .contribution_records
+                .get(operator.as_str())
+                .and_then(|rows| {
+                    rows.iter()
+                        .rev()
+                        .find(|row| row.kind == kind && row.record_key == record_key)
+                })
+                .map(|row| {
+                    check_stored_contribution_record(row)?;
+                    Ok(row.clone())
+                })
+                .transpose()
+        })?
+    }
+
+    async fn first_contribution_record_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        check_contribution_record_key(scope_key)?;
+        self.with_state(|state| {
+            state
+                .contribution_records
+                .get(operator.as_str())
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row.kind == kind && row.scope_key == scope_key)
+                })
+                .map(|row| {
+                    check_stored_contribution_record(row)?;
+                    Ok(row.clone())
+                })
+                .transpose()
+        })?
+    }
+
+    async fn latest_contribution_records_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        check_contribution_record_key(scope_key)?;
+        self.with_state(|state| {
+            let mut latest = BTreeMap::new();
+            if let Some(rows) = state.contribution_records.get(operator.as_str()) {
+                for row in rows
+                    .iter()
+                    .filter(|row| row.kind == kind && row.scope_key == scope_key)
+                {
+                    latest.insert(&row.record_key, row);
                 }
             }
-            Ok(rows.clone())
+            latest
+                .into_values()
+                .map(|row| {
+                    check_stored_contribution_record(row)?;
+                    Ok(row.clone())
+                })
+                .collect()
         })?
     }
 
@@ -1484,11 +1595,13 @@ mod tests {
             ContributionRecordWrite {
                 kind: crate::ContributionRecordKind::Claim,
                 record_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
+                scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
                 record_bytes: b"claim-bytes".to_vec(),
             },
             ContributionRecordWrite {
                 kind: crate::ContributionRecordKind::Event,
                 record_key: "tenant\u{1f}application\u{1f}event-1".to_owned(),
+                scope_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
                 record_bytes: b"event-bytes".to_vec(),
             },
         ];
@@ -1624,6 +1737,7 @@ mod tests {
         let mut record = ContributionRecordWrite {
             kind: crate::ContributionRecordKind::Claim,
             record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
+            scope_key: "tenant\u{1f}application\u{1f}subject".to_owned(),
             record_bytes: b"claim".to_vec(),
         };
         assert_eq!(check_contribution_record(&record), Ok(()));
@@ -1638,6 +1752,267 @@ mod tests {
         assert!(matches!(
             check_contribution_record(&record),
             Err(StoreError::RecordRefused { .. })
+        ));
+        record.record_key = "valid".to_owned();
+        for scope in [
+            "",
+            "tenant\0subject",
+            "tenant\nsubject",
+            "tenant\u{7f}subject",
+            &"s".repeat(crate::MAX_CONTRIBUTION_RECORD_KEY_BYTES + 1),
+        ] {
+            record.scope_key = scope.to_owned();
+            assert!(matches!(
+                check_contribution_record(&record),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn contribution_reads_select_scope_versions_and_refuse_corruption() {
+        let store = InMemoryStore::new();
+        let principal = operator("read-scopes");
+        let snapshot = SealedServiceSnapshot {
+            snapshot_bytes: b"sealed".to_vec(),
+        };
+        store
+            .put_service_snapshot(&principal, &snapshot, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.contribution_chain_head(&principal).await.unwrap(),
+            None
+        );
+        let mut operation = OperationRecord {
+            key: OperationKey {
+                client_id: "client".to_owned(),
+                application_id: "application".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "submission".to_owned(),
+                idempotency_key: "first".to_owned(),
+            },
+            operation_id: "first".to_owned(),
+            semantic_fingerprint_sha256: bytes_sha256(b"first"),
+            created_at_unix_seconds: 100,
+            result_bytes: b"result".to_vec(),
+        };
+        let make_record = |kind, key: &str, scope: &str, bytes: &[u8]| ContributionRecordWrite {
+            kind,
+            record_key: key.to_owned(),
+            scope_key: scope.to_owned(),
+            record_bytes: bytes.to_vec(),
+        };
+        let records = [
+            make_record(ContributionRecordKind::Claim, "zeta", "subject", b"zeta-v1"),
+            make_record(
+                ContributionRecordKind::Claim,
+                "alpha",
+                "subject",
+                b"alpha-v1",
+            ),
+            make_record(ContributionRecordKind::Event, "event", "subject", b"event"),
+            make_record(
+                ContributionRecordKind::Claim,
+                "beta",
+                "other-subject",
+                b"beta",
+            ),
+        ];
+        store
+            .put_service_snapshot_and_operation(
+                &principal,
+                &snapshot,
+                SnapshotRevision(1),
+                &operation,
+                0,
+                &records,
+                0,
+            )
+            .await
+            .unwrap();
+        operation.operation_id = "second".to_owned();
+        operation.key.idempotency_key = "second".to_owned();
+        let update = [make_record(
+            ContributionRecordKind::Claim,
+            "zeta",
+            "subject",
+            b"zeta-v2",
+        )];
+        store
+            .put_service_snapshot_and_operation(
+                &principal,
+                &snapshot,
+                SnapshotRevision(2),
+                &operation,
+                0,
+                &update,
+                4,
+            )
+            .await
+            .unwrap();
+        let rows = store.list_contribution_records(&principal).await.unwrap();
+        let expected_head = records.iter().chain(update.iter()).fold(
+            contribution_chain_genesis_sha256(),
+            |head, row| {
+                contribution_chain_step_sha256(
+                    &head,
+                    row.kind,
+                    &row.record_key,
+                    &contribution_record_sha256(&row.record_bytes),
+                )
+            },
+        );
+        assert_eq!(
+            store.contribution_chain_head(&principal).await.unwrap(),
+            Some(ContributionChainHead {
+                sequence: 5,
+                chain_sha256: expected_head
+            })
+        );
+        assert_eq!(
+            store
+                .latest_contribution_record(&principal, ContributionRecordKind::Claim, "zeta")
+                .await
+                .unwrap(),
+            Some(rows[4].clone())
+        );
+        assert_eq!(
+            store
+                .first_contribution_record_in_scope(
+                    &principal,
+                    ContributionRecordKind::Claim,
+                    "subject"
+                )
+                .await
+                .unwrap(),
+            Some(rows[0].clone())
+        );
+        assert_eq!(
+            store
+                .latest_contribution_records_in_scope(
+                    &principal,
+                    ContributionRecordKind::Claim,
+                    "subject"
+                )
+                .await
+                .unwrap(),
+            vec![rows[1].clone(), rows[4].clone()]
+        );
+        assert_eq!(
+            store
+                .latest_contribution_record(&principal, ContributionRecordKind::Claim, "missing")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .first_contribution_record_in_scope(
+                    &principal,
+                    ContributionRecordKind::Claim,
+                    "missing"
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            store
+                .latest_contribution_records_in_scope(
+                    &principal,
+                    ContributionRecordKind::Claim,
+                    "missing"
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .latest_contribution_record(
+                    &operator("other-operator"),
+                    ContributionRecordKind::Claim,
+                    "zeta"
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        let damaged = operator("damaged");
+        store
+            .put_service_snapshot(&damaged, &snapshot, None)
+            .await
+            .unwrap();
+        store
+            .put_service_snapshot_and_operation(
+                &damaged,
+                &snapshot,
+                SnapshotRevision(1),
+                &operation,
+                0,
+                &update,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .with_state(|state| {
+                state
+                    .contribution_records
+                    .get_mut(damaged.as_str())
+                    .unwrap()[0]
+                    .record_bytes = b"tampered".to_vec();
+            })
+            .unwrap();
+        assert!(matches!(
+            store.contribution_chain_head(&damaged).await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .latest_contribution_record(&damaged, ContributionRecordKind::Claim, "zeta")
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .first_contribution_record_in_scope(
+                    &damaged,
+                    ContributionRecordKind::Claim,
+                    "subject"
+                )
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store
+                .latest_contribution_records_in_scope(
+                    &damaged,
+                    ContributionRecordKind::Claim,
+                    "subject"
+                )
+                .await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert!(matches!(
+            store.list_contribution_records(&damaged).await,
+            Err(StoreError::Backend { .. })
+        ));
+        store
+            .with_state(|state| {
+                let row = &mut state
+                    .contribution_records
+                    .get_mut(damaged.as_str())
+                    .unwrap()[0];
+                row.record_bytes = update[0].record_bytes.clone();
+                row.chain_sha256 = contribution_chain_genesis_sha256();
+            })
+            .unwrap();
+        assert!(matches!(
+            store.list_contribution_records(&damaged).await,
+            Err(StoreError::Backend { .. })
         ));
     }
 

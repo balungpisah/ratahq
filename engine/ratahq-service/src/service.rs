@@ -397,12 +397,12 @@ impl RataHqService {
         &mut self.client_auth
     }
 
-    pub(crate) fn install_contribution_records(
-        &mut self,
-        records: Vec<ratahq_store::StoredContributionRecord>,
+    pub(crate) fn verify_contribution_chain_head(
+        &self,
+        head: Option<&ratahq_store::ContributionChainHead>,
     ) -> Result<(), ServiceError> {
         self.client_auth
-            .install_contribution_records(records)
+            .verify_contribution_chain_head(head)
             .map_err(|error| ServiceError::StartRefused {
                 detail: format!(
                     "the contribution ledger does not match its sealed authority: {error}"
@@ -937,8 +937,8 @@ impl RataHqService {
         self.pdp = verified.pdp;
         self.directory = verified.directory;
         self.registry = verified.registry;
-        self.client_auth =
-            ClientAuthAuthority::restore_with_index(verified.client_auth, &mut self.client_auth);
+        self.client_auth.discard_pending();
+        self.client_auth = verified.client_auth;
         // Pending operation bytes are transaction-local and are never sealed into authority.
         self.pending_operation = None;
         Ok(())
@@ -972,21 +972,22 @@ impl RataHqService {
     /// custody and configured id can open its administration doors. Custody is established
     /// here, before decode, so instance binding cannot be folded into cryptographic restore.
     ///
-    /// All contribution rows must be supplied in sequence order. Their bytes, contiguity, chain
-    /// head, and lifecycle consistency are verified before the restored service is returned.
-    pub fn restore_sealed_with_records(
+    /// The durable contribution chain head must match the sealed count and digest exactly.
+    /// An absent head is accepted only for an empty sealed chain. This O(1) check does not
+    /// replay historical rows; contribution reads query the store and verify returned bytes.
+    pub fn restore_sealed_with_chain_head(
         config: ServiceConfig,
         sealed: &SealedServiceState,
         current_revision: ratahq_store::SnapshotRevision,
-        records: Vec<ratahq_store::StoredContributionRecord>,
+        head: Option<ratahq_store::ContributionChainHead>,
     ) -> Result<Self, ServiceError> {
-        let mut service = Self::restore_sealed(config, sealed, current_revision)?;
-        service.install_contribution_records(records)?;
+        let service = Self::restore_sealed(config, sealed, current_revision)?;
+        service.verify_contribution_chain_head(head.as_ref())?;
         Ok(service)
     }
 
-    /// Composite-only restore for the persistence boundary, which loads and verifies rows before
-    /// returning any service to callers.
+    /// Composite-only restore for the persistence boundary, which verifies the durable chain
+    /// head before returning any service to callers.
     pub(crate) fn restore_sealed(
         config: ServiceConfig,
         sealed: &SealedServiceState,
@@ -1172,17 +1173,25 @@ pub struct SealedServiceState {
     pub revision: ratahq_store::SnapshotRevision,
 }
 
-const SEALED_SERVICE_STATE_FORMAT_VERSION: u32 = 7;
+const SEALED_SERVICE_STATE_FORMAT_VERSION: u32 = 8;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SealedComponentWire {
+    #[serde(with = "crate::sealed_bytes::bytes")]
+    snapshot: Vec<u8>,
+    signature_hex: String,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SealedServiceStateWire {
     format_version: u32,
-    identity: ratahq_identity::snapshot::SealedRegisterSnapshot,
-    sessions: ratahq_authn::authority_snapshot::SealedAuthoritySnapshot,
-    decisions: ratahq_authz::snapshot::SealedPdpSnapshot,
-    directory: SealedDirectorySnapshot,
-    registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot,
+    identity: SealedComponentWire,
+    sessions: SealedComponentWire,
+    decisions: SealedComponentWire,
+    directory: SealedComponentWire,
+    registry: SealedComponentWire,
     #[serde(with = "crate::sealed_bytes::bytes")]
     client_authority: Vec<u8>,
     binding_signature_hex: String,
@@ -1195,11 +1204,26 @@ impl SealedServiceState {
     pub fn to_bytes(&self) -> Result<Vec<u8>, ServiceError> {
         serde_json::to_vec(&SealedServiceStateWire {
             format_version: SEALED_SERVICE_STATE_FORMAT_VERSION,
-            identity: self.identity.clone(),
-            sessions: self.sessions.clone(),
-            decisions: self.decisions.clone(),
-            directory: self.directory.clone(),
-            registry: self.registry.clone(),
+            identity: SealedComponentWire {
+                snapshot: self.identity.snapshot.clone(),
+                signature_hex: self.identity.signature_hex.clone(),
+            },
+            sessions: SealedComponentWire {
+                snapshot: self.sessions.snapshot.clone(),
+                signature_hex: self.sessions.signature_hex.clone(),
+            },
+            decisions: SealedComponentWire {
+                snapshot: self.decisions.snapshot.clone(),
+                signature_hex: self.decisions.signature_hex.clone(),
+            },
+            directory: SealedComponentWire {
+                snapshot: self.directory.snapshot.clone(),
+                signature_hex: self.directory.signature_hex.clone(),
+            },
+            registry: SealedComponentWire {
+                snapshot: self.registry.snapshot.clone(),
+                signature_hex: self.registry.signature_hex.clone(),
+            },
             client_authority: self.client_authority.clone(),
             binding_signature_hex: self.binding_signature_hex.clone(),
             revision: self.revision.0,
@@ -1210,7 +1234,7 @@ impl SealedServiceState {
     }
 
     /// Decode the complete opaque store payload. Cryptographic and semantic revalidation still
-    /// happens in [`RataHqService::restore_sealed_with_records`] or `install_sealed_candidate`.
+    /// happens in [`RataHqService::restore_sealed_with_chain_head`] or `install_sealed_candidate`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ServiceError> {
         let wire: SealedServiceStateWire =
             serde_json::from_slice(bytes).map_err(|error| ServiceError::StartRefused {
@@ -1225,11 +1249,26 @@ impl SealedServiceState {
             });
         }
         Ok(Self {
-            identity: wire.identity,
-            sessions: wire.sessions,
-            decisions: wire.decisions,
-            directory: wire.directory,
-            registry: wire.registry,
+            identity: ratahq_identity::snapshot::SealedRegisterSnapshot {
+                snapshot: wire.identity.snapshot,
+                signature_hex: wire.identity.signature_hex,
+            },
+            sessions: ratahq_authn::authority_snapshot::SealedAuthoritySnapshot {
+                snapshot: wire.sessions.snapshot,
+                signature_hex: wire.sessions.signature_hex,
+            },
+            decisions: ratahq_authz::snapshot::SealedPdpSnapshot {
+                snapshot: wire.decisions.snapshot,
+                signature_hex: wire.decisions.signature_hex,
+            },
+            directory: SealedDirectorySnapshot {
+                snapshot: wire.directory.snapshot,
+                signature_hex: wire.directory.signature_hex,
+            },
+            registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot {
+                snapshot: wire.registry.snapshot,
+                signature_hex: wire.registry.signature_hex,
+            },
             client_authority: wire.client_authority,
             binding_signature_hex: wire.binding_signature_hex,
             revision: ratahq_store::SnapshotRevision(wire.revision),
@@ -1638,13 +1677,15 @@ mod tests {
     }
 
     #[test]
-    fn refused_staged_contribution_restores_checkpoint_and_discards_overlay() {
+    fn refused_staged_contribution_restores_checkpoint_and_discards_pending() {
         let mut service = started();
         let checkpoint = service.seal(EARLIER).unwrap().to_bytes().unwrap();
         let key = "tenant\u{1f}application\u{1f}claim";
         let outcome = service.stage_command(EARLIER, LATER, |owner| {
-            owner.client_authority_mut().put_contribution_claim(
+            owner.client_authority_mut().stage_contribution_record(
+                ratahq_store::ContributionRecordKind::Claim,
                 key.to_owned(),
+                "tenant\u{1f}application\u{1f}subject".to_owned(),
                 br#"{"claim":"transaction-local"}"#.to_vec(),
             )?;
             Err::<(), _>(ServiceError::ConsumerRefused {
@@ -1663,7 +1704,8 @@ mod tests {
             service.seal(EARLIER).unwrap().to_bytes().unwrap(),
             checkpoint
         );
-        assert!(service.client_authority().contribution_claim(key).is_none());
+        assert_eq!(service.client_authority().contribution_record_count(), 0);
+        assert!(service.client_authority_mut().take_pending().is_empty());
     }
 
     #[test]
@@ -1672,8 +1714,10 @@ mod tests {
         let checkpoint = service.seal(EARLIER).unwrap().to_bytes().unwrap();
         let key = "tenant\u{1f}application\u{1f}claim";
         let outcome = service.stage_command(EARLIER, LATER, |owner| {
-            owner.client_authority_mut().put_contribution_claim(
+            owner.client_authority_mut().stage_contribution_record(
+                ratahq_store::ContributionRecordKind::Claim,
                 key.to_owned(),
+                "tenant\u{1f}application\u{1f}subject".to_owned(),
                 br#"{"claim":"transaction-local"}"#.to_vec(),
             )?;
             Ok(())
@@ -1686,7 +1730,8 @@ mod tests {
             service.seal(EARLIER).unwrap().to_bytes().unwrap(),
             checkpoint
         );
-        assert!(service.client_authority().contribution_claim(key).is_none());
+        assert_eq!(service.client_authority().contribution_record_count(), 0);
+        assert!(service.client_authority_mut().take_pending().is_empty());
     }
 
     fn prepared_pdp(actor: &str, action: &str, prohibit: bool) -> PolicyDecisionPoint {

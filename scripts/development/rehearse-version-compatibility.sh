@@ -119,6 +119,25 @@ git -C "$repo" worktree add --detach "$old" "$revision" >/dev/null
 generator=engine/ratahq-api/tests/production_consumer_process.rs
 grep -q generate_synthetic_version_compatibility_fixture "$old/$generator" \
   || refuse "base $revision has no synthetic fixture generator; roll it as a fresh-ledger cutover"
+# Read the expected PDP schema from each source, independently of its persisted output.
+# The deployed base predates schema_version; v7 and v8 both carry PDP schema 2 even
+# though their enclosing service snapshots use different byte encodings.
+source_pdp_schema() {
+    python3 -c '
+import pathlib, re, sys
+source = (pathlib.Path(sys.argv[1]) / "engine/ratahq-authz/src/snapshot.rs").read_text()
+version = re.search(r"pub const PDP_SNAPSHOT_SCHEMA_VERSION:\s*u32\s*=\s*(\d+)\s*;", source)
+if version:
+    print(version.group(1))
+else:
+    wire = re.search(r"struct PdpSnapshotWire\s*\{([^}]*)\}", source)
+    assert wire and "schema_version" not in wire.group(1), "cannot derive source PDP schema"
+    assert re.search(r"PDP_SNAPSHOT_SIGNING_DOMAIN:\s*&str\s*=\s*\"ratahq:authz:pdp-snapshot:v1\"", source), "unknown unversioned PDP schema"
+    print("legacy")
+' "$1"
+}
+old_pdp_schema=$(source_pdp_schema "$old")
+new_pdp_schema=$(source_pdp_schema "$repo")
 generate_fixture() {
     local tree=$1 source=$2
     mkdir -m 700 "$source"
@@ -222,19 +241,29 @@ snapshot() { sql "$1" -Atc "select operator_principal || ':' || snapshot_sha256 
 
 assert_pdp_schema() {
     sql "$1" -Atc "select encode(snapshot_bytes, 'hex') from service_snapshots" | python3 -c '
-import json, sys
+import base64, json, sys
 rows = sys.stdin.read().splitlines()
 assert len(rows) == 1, "expected exactly one persisted service snapshot"
 outer = json.loads(bytes.fromhex(rows[0]))
-pdp = json.loads(bytes(outer["decisions"]["snapshot"]))
+# Only this offline inspector accepts both wires; neither runtime gets a compatibility path.
+encoded = outer["decisions"]["snapshot"]
+if isinstance(encoded, str):
+    payload = base64.b64decode(encoded, validate=True)
+else:
+    assert isinstance(encoded, list) and all(type(byte) is int and 0 <= byte <= 255 for byte in encoded), "invalid PDP snapshot byte array"
+    payload = bytes(encoded)
+pdp = json.loads(payload)
 expected = None if sys.argv[1] == "legacy" else int(sys.argv[1])
-assert pdp.get("schema_version") == expected, "persisted PDP schema does not match image source"
+if expected is None:
+    assert "schema_version" not in pdp, "legacy PDP snapshot unexpectedly has a schema version"
+else:
+    assert type(pdp.get("schema_version")) is int and pdp["schema_version"] == expected, "persisted PDP schema does not match image source"
 print("VERSION_COMPATIBILITY_PDP_SCHEMA_OK", sys.argv[1])
 ' "$2"
 }
 
 migrate "$old_image" old_state; start "$old_image" old_state old-seed-$tag; ready old-seed-$tag || { refusal_diagnostic old-seed-$tag; refuse 'old seed not ready'; }
-assert_pdp_schema old_state legacy
+assert_pdp_schema old_state "$old_pdp_schema"
 before=$(snapshot old_state); docker stop -t 20 old-seed-$tag >/dev/null; docker exec "$pg" pg_dump -Fc -U ratahq_migration old_state >"$tmp/pre-upgrade.dump"
 # The development ledger is rebaselined, not migrated from the old migration history. SQLx refuses
 # the foreign applied-version history before any state mutation; the process reports only the
@@ -253,7 +282,7 @@ refused new-on-old-$tag 'database migration failed|migration|checksum|version|sc
 [[ $(snapshot old_state) == "$before" ]] || refuse 'refused startup changed the old snapshot'
 echo 'VERSION_COMPATIBILITY_PHASE_OK old_to_new'
 migrate "$new_image" new_state; start "$new_image" new_state new-seed-$tag; ready new-seed-$tag || { refusal_diagnostic new-seed-$tag; refuse 'new seed not ready'; }
-assert_pdp_schema new_state 2
+assert_pdp_schema new_state "$new_pdp_schema"
 docker stop -t 20 new-seed-$tag >/dev/null; start "$old_image" new_state old-on-new-$tag; refused old-on-new-$tag 'snapshot|signature|restore|decode|migration|checksum|version|schema'; echo 'VERSION_COMPATIBILITY_PHASE_OK new_to_old'
 docker exec -i "$pg" pg_restore -U ratahq_migration -d recovered_old --exit-on-error --single-transaction <"$tmp/pre-upgrade.dump"
 sql recovered_old -v ratahq_schema=public -v ratahq_runtime_role=ratahq_runtime -v ratahq_migration_role=ratahq_migration -f - <"$old/deploy/sql/least-privilege.sql.example" >/dev/null

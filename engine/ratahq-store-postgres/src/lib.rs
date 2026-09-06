@@ -110,16 +110,19 @@ use ratahq_engine::{
     OperatorPrincipal,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionRecordKind, ContributionRecordWrite,
-    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
-    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind,
+    ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
     MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey, OperationRecord, SealedContinuityRoster,
     SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
     StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
     StoredServiceSnapshot, bytes_sha256, check_continuity_roster, check_contribution_record,
-    check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
+    check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
+    check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_operation, check_operation_key,
-    check_sealed_service_snapshot, check_store_key, content_sha256, contribution_record_sha256,
+    check_sealed_service_snapshot, check_store_key, check_stored_contribution_record,
+    content_sha256, contribution_chain_genesis_sha256, contribution_chain_step_sha256,
+    contribution_record_sha256,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -637,6 +640,47 @@ fn operation_row(
     Ok(operation)
 }
 
+fn contribution_kind_name(kind: ContributionRecordKind) -> &'static str {
+    match kind {
+        ContributionRecordKind::Claim => "claim",
+        ContributionRecordKind::Event => "event",
+    }
+}
+
+fn contribution_row(row: &sqlx::postgres::PgRow) -> Result<StoredContributionRecord, StoreError> {
+    let sequence = row.try_get::<i64, _>("sequence").map_err(read_failed)?;
+    let sequence = u64::try_from(sequence)
+        .ok()
+        .filter(|sequence| *sequence > 0)
+        .ok_or_else(|| StoreError::Backend {
+            reason: "stored contribution sequence is not positive".to_owned(),
+        })?;
+    let kind = match row
+        .try_get::<String, _>("kind")
+        .map_err(read_failed)?
+        .as_str()
+    {
+        "claim" => ContributionRecordKind::Claim,
+        "event" => ContributionRecordKind::Event,
+        _ => {
+            return Err(StoreError::Backend {
+                reason: "stored contribution kind is invalid".to_owned(),
+            });
+        }
+    };
+    let record = StoredContributionRecord {
+        sequence,
+        kind,
+        record_key: row.try_get("record_key").map_err(read_failed)?,
+        scope_key: row.try_get("scope_key").map_err(read_failed)?,
+        record_bytes: row.try_get("record_bytes").map_err(read_failed)?,
+        record_sha256: row.try_get("record_sha256").map_err(read_failed)?,
+        chain_sha256: row.try_get("chain_sha256").map_err(read_failed)?,
+    };
+    check_stored_contribution_record(&record)?;
+    Ok(record)
+}
+
 /// Translate a journal page request into database bounds, or `None` when no row can match.
 fn journal_bounds(after_sequence: u64, limit: usize) -> Option<(i64, i64)> {
     if limit == 0 {
@@ -1100,16 +1144,17 @@ impl Store for PostgresStore {
                 }
                 // The service snapshot row lock serializes this operator's appends, including
                 // the empty ledger. Do not lock contribution rows: FOR UPDATE would require
-                // UPDATE privileges on the append-only table (and cannot lock an aggregate).
-                let actual: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(MAX(sequence), 0) FROM contribution_records WHERE operator_principal = $1",
+                // UPDATE privileges on the append-only table.
+                let last = sqlx::query(
+                    "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+                     FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1",
                 )
                 .bind(&operator)
-                .fetch_one(&mut *connection)
-                .await?;
-                let actual = u64::try_from(actual).map_err(|_| StoreError::Backend {
-                    reason: "stored contribution sequence is negative".to_owned(),
-                })?;
+                .fetch_optional(&mut *connection)
+                .await?
+                .as_ref().map(contribution_row).transpose()?;
+                let actual = last.as_ref().map_or(0, |row| row.sequence);
+                let mut chain_head = last.map_or_else(contribution_chain_genesis_sha256, |row| row.chain_sha256);
                 if actual != expected_record_count {
                     return Err(AttemptError::Refused(StoreError::RevisionConflict {
                         expected: Some(expected_record_count),
@@ -1177,19 +1222,21 @@ impl Store for PostgresStore {
                     let sequence_column = i64::try_from(sequence).map_err(|_| StoreError::RecordRefused {
                         reason: "contribution record sequence is not PostgreSQL-representable".to_owned(),
                     })?;
+                    chain_head = contribution_chain_step_sha256(
+                        &chain_head, record.kind, &record.record_key, digest,
+                    );
                     sqlx::query(
-                        "INSERT INTO contribution_records (operator_principal, sequence, kind, record_key, record_bytes, record_sha256) \
-                         VALUES ($1, $2, $3, $4, $5, $6)",
+                        "INSERT INTO contribution_records (operator_principal, sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                     )
                     .bind(&operator)
                     .bind(sequence_column)
-                    .bind(match record.kind {
-                        ContributionRecordKind::Claim => "claim",
-                        ContributionRecordKind::Event => "event",
-                    })
+                    .bind(contribution_kind_name(record.kind))
                     .bind(&record.record_key)
+                    .bind(&record.scope_key)
                     .bind(&record.record_bytes)
                     .bind(digest)
+                    .bind(&chain_head)
                     .execute(&mut *connection)
                     .await?;
                 }
@@ -1213,47 +1260,97 @@ impl Store for PostgresStore {
         operator: &OperatorPrincipal,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
         let rows = sqlx::query(
-            "SELECT sequence, kind, record_key, record_bytes, record_sha256 \
+            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
              FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence",
         )
         .bind(operator.as_str())
         .fetch_all(&self.pool)
         .await
         .map_err(read_failed)?;
-        rows.into_iter()
-            .map(|row| {
-                let sequence = row.try_get::<i64, _>("sequence").map_err(read_failed)?;
-                let sequence = u64::try_from(sequence)
-                    .ok()
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| StoreError::Backend {
-                        reason: "stored contribution sequence is not positive".to_owned(),
-                    })?;
-                let kind = match row
-                    .try_get::<String, _>("kind")
-                    .map_err(read_failed)?
-                    .as_str()
-                {
-                    "claim" => ContributionRecordKind::Claim,
-                    "event" => ContributionRecordKind::Event,
-                    _ => {
-                        return Err(StoreError::Backend {
-                            reason: "stored contribution kind is invalid".to_owned(),
-                        });
-                    }
-                };
-                let record_bytes: Vec<u8> = row.try_get("record_bytes").map_err(read_failed)?;
-                let record_sha256: String = row.try_get("record_sha256").map_err(read_failed)?;
-                verify_bytes_digest(&record_bytes, &record_sha256, "contribution record")?;
-                Ok(StoredContributionRecord {
-                    sequence,
-                    kind,
-                    record_key: row.try_get("record_key").map_err(read_failed)?,
-                    record_bytes,
-                    record_sha256,
+        let records = rows
+            .iter()
+            .map(contribution_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        check_contribution_record_chain(&records)?;
+        Ok(records)
+    }
+
+    async fn contribution_chain_head(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<ContributionChainHead>, StoreError> {
+        let row = sqlx::query(
+            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+             FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(operator.as_str())
+        .fetch_optional(&self.pool).await.map_err(read_failed)?;
+        row.as_ref()
+            .map(contribution_row)
+            .transpose()
+            .map(|record| {
+                record.map(|row| ContributionChainHead {
+                    sequence: row.sequence,
+                    chain_sha256: row.chain_sha256,
                 })
             })
-            .collect()
+    }
+
+    async fn latest_contribution_record(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        record_key: &str,
+    ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        check_contribution_record_key(record_key)?;
+        let row = sqlx::query(
+            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+             FROM contribution_records WHERE operator_principal = $1 AND kind = $2 AND record_key = $3 \
+             ORDER BY sequence DESC LIMIT 1",
+        )
+        .bind(operator.as_str())
+        .bind(contribution_kind_name(kind))
+        .bind(record_key)
+        .fetch_optional(&self.pool).await.map_err(read_failed)?;
+        row.as_ref().map(contribution_row).transpose()
+    }
+
+    async fn first_contribution_record_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        check_contribution_record_key(scope_key)?;
+        let row = sqlx::query(
+            "SELECT sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+             FROM contribution_records WHERE operator_principal = $1 AND kind = $2 AND scope_key = $3 \
+             ORDER BY sequence LIMIT 1",
+        )
+        .bind(operator.as_str())
+        .bind(contribution_kind_name(kind))
+        .bind(scope_key)
+        .fetch_optional(&self.pool).await.map_err(read_failed)?;
+        row.as_ref().map(contribution_row).transpose()
+    }
+
+    async fn latest_contribution_records_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        check_contribution_record_key(scope_key)?;
+        let rows = sqlx::query(
+            "SELECT DISTINCT ON (record_key) sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256 \
+             FROM contribution_records WHERE operator_principal = $1 AND kind = $2 AND scope_key = $3 \
+             ORDER BY record_key, sequence DESC",
+        )
+        .bind(operator.as_str())
+        .bind(contribution_kind_name(kind))
+        .bind(scope_key)
+        .fetch_all(&self.pool).await.map_err(read_failed)?;
+        rows.iter().map(contribution_row).collect()
     }
 
     async fn get_operation(

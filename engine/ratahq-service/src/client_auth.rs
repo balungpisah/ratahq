@@ -13,7 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 use ratahq_store::{
-    ContributionRecordKind, ContributionRecordWrite, StoredContributionRecord,
+    ContributionChainHead, ContributionRecordKind, ContributionRecordWrite,
     check_contribution_record, contribution_chain_genesis_sha256, contribution_chain_step_sha256,
     contribution_record_sha256,
 };
@@ -215,8 +215,6 @@ pub struct ClientAuthState {
     eligible_clients: BTreeSet<String>,
     /// Constant-size witness over append-only contribution rows stored with each revision.
     contribution_chain: ContributionChain,
-    /// The current participation epoch first established by an admitted typed claim.
-    contribution_subject_epochs: BTreeMap<String, u64>,
     consumed_onboarding_packages: BTreeSet<String>,
     replay: BTreeMap<String, ReplayRecord>,
     tokens: BTreeMap<String, TokenRecord>,
@@ -225,7 +223,7 @@ pub struct ClientAuthState {
 impl Default for ClientAuthState {
     fn default() -> Self {
         Self {
-            version: 7,
+            version: 8,
             retention_policy: Some(RetentionPolicy {
                 idempotency_max_age_seconds: MAX_IDEMPOTENCY_AGE_SECONDS,
                 idempotency_max_future_skew_seconds: MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS,
@@ -240,7 +238,6 @@ impl Default for ClientAuthState {
             onboarding_packages: BTreeMap::new(),
             eligible_clients: BTreeSet::new(),
             contribution_chain: ContributionChain::default(),
-            contribution_subject_epochs: BTreeMap::new(),
             consumed_onboarding_packages: BTreeSet::new(),
             replay: BTreeMap::new(),
             tokens: BTreeMap::new(),
@@ -262,13 +259,6 @@ impl Default for ContributionChain {
             head_sha256: contribution_chain_genesis_sha256(),
         }
     }
-}
-
-/// Rebuilt only at restore. Command checkpoints carry this index without copying the ledger.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ContributionIndex {
-    pub(crate) claims: BTreeMap<String, Vec<u8>>,
-    pub(crate) events: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -321,108 +311,21 @@ pub struct RetentionPolicy {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientAuthAuthority {
     state: ClientAuthState,
-    contribution_index: ContributionIndex,
     pending_records: Vec<ContributionRecordWrite>,
-    // Offsets into pending_records keep the overlay from copying record payloads.
-    pending_claims: BTreeMap<String, usize>,
-    pending_events: BTreeMap<String, usize>,
 }
 
 impl ClientAuthAuthority {
-    pub(crate) fn contribution_claim(&self, key: &str) -> Option<&[u8]> {
-        self.pending_claims
-            .get(key)
-            .map(|index| self.pending_records[*index].record_bytes.as_slice())
-            .or_else(|| self.contribution_index.claims.get(key).map(Vec::as_slice))
-    }
-
-    pub(crate) fn contribution_claims<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> impl Iterator<Item = (&'a str, &'a [u8])> {
-        use std::ops::Bound::{Included, Unbounded};
-
-        let mut committed = self
-            .contribution_index
-            .claims
-            .range::<str, _>((Included(prefix), Unbounded))
-            .take_while(move |(key, _)| key.starts_with(prefix))
-            .peekable();
-        let mut pending = self
-            .pending_claims
-            .range::<str, _>((Included(prefix), Unbounded))
-            .take_while(move |(key, _)| key.starts_with(prefix))
-            .map(|(key, index)| (key, &self.pending_records[*index].record_bytes))
-            .peekable();
-        std::iter::from_fn(move || {
-            let next = match (committed.peek(), pending.peek()) {
-                (Some((left, _)), Some((right, _))) => match left.cmp(right) {
-                    std::cmp::Ordering::Less => committed.next(),
-                    std::cmp::Ordering::Equal => {
-                        committed.next();
-                        pending.next()
-                    }
-                    std::cmp::Ordering::Greater => pending.next(),
-                },
-                (Some(_), None) => committed.next(),
-                (None, Some(_)) => pending.next(),
-                (None, None) => None,
-            };
-            next.map(|(key, value)| (key.as_str(), value.as_slice()))
-        })
-    }
-
-    pub(crate) fn put_contribution_claim(
-        &mut self,
-        key: String,
-        value: Vec<u8>,
-    ) -> Result<(), ClientAuthError> {
-        match self.contribution_claim(&key) {
-            Some(existing) if existing == value.as_slice() => Ok(()),
-            Some(_) => Err(ClientAuthError::OperationConflict),
-            None => self.stage_contribution_record(ContributionRecordKind::Claim, key, value),
-        }
-    }
-
-    pub(crate) fn update_contribution_claim(
-        &mut self,
-        key: &str,
-        value: Vec<u8>,
-    ) -> Result<(), ClientAuthError> {
-        if self.contribution_claim(key).is_none() {
-            return Err(ClientAuthError::InvalidOperation);
-        }
-        self.stage_contribution_record(ContributionRecordKind::Claim, key.to_owned(), value)
-    }
-
-    pub(crate) fn contribution_event(&self, key: &str) -> Option<&[u8]> {
-        self.pending_events
-            .get(key)
-            .map(|index| self.pending_records[*index].record_bytes.as_slice())
-            .or_else(|| self.contribution_index.events.get(key).map(Vec::as_slice))
-    }
-
-    pub(crate) fn put_contribution_event(
-        &mut self,
-        key: String,
-        value: Vec<u8>,
-    ) -> Result<(), ClientAuthError> {
-        match self.contribution_event(&key) {
-            Some(existing) if existing == value.as_slice() => Ok(()),
-            Some(_) => Err(ClientAuthError::OperationConflict),
-            None => self.stage_contribution_record(ContributionRecordKind::Event, key, value),
-        }
-    }
-
-    fn stage_contribution_record(
+    pub(crate) fn stage_contribution_record(
         &mut self,
         kind: ContributionRecordKind,
         record_key: String,
+        scope_key: String,
         record_bytes: Vec<u8>,
     ) -> Result<(), ClientAuthError> {
         let record = ContributionRecordWrite {
             kind,
             record_key,
+            scope_key,
             record_bytes,
         };
         check_contribution_record(&record).map_err(|_| ClientAuthError::InvalidOperation)?;
@@ -438,11 +341,6 @@ impl ClientAuthAuthority {
             &record.record_key,
             &contribution_record_sha256(&record.record_bytes),
         );
-        match kind {
-            ContributionRecordKind::Claim => &mut self.pending_claims,
-            ContributionRecordKind::Event => &mut self.pending_events,
-        }
-        .insert(record.record_key.clone(), self.pending_records.len());
         self.pending_records.push(record);
         self.state.contribution_chain = ContributionChain {
             length,
@@ -456,108 +354,28 @@ impl ClientAuthAuthority {
     }
 
     pub(crate) fn take_pending(&mut self) -> Vec<ContributionRecordWrite> {
-        self.pending_claims.clear();
-        self.pending_events.clear();
         std::mem::take(&mut self.pending_records)
     }
 
     pub(crate) fn discard_pending(&mut self) {
         self.pending_records.clear();
-        self.pending_claims.clear();
-        self.pending_events.clear();
     }
 
-    /// Called only after the matching sealed candidate is durably installed.
-    pub(crate) fn commit_pending(&mut self, records: Vec<ContributionRecordWrite>) {
-        for record in records {
-            match record.kind {
-                ContributionRecordKind::Claim => &mut self.contribution_index.claims,
-                ContributionRecordKind::Event => &mut self.contribution_index.events,
-            }
-            .insert(record.record_key, record.record_bytes);
-        }
-    }
-
-    pub(crate) fn install_contribution_records(
-        &mut self,
-        rows: Vec<StoredContributionRecord>,
+    pub(crate) fn verify_contribution_chain_head(
+        &self,
+        head: Option<&ContributionChainHead>,
     ) -> Result<(), ClientAuthError> {
-        let mut index = ContributionIndex::default();
-        let mut chain = ContributionChain::default();
-        for row in rows {
-            let sequence = chain
-                .length
-                .checked_add(1)
-                .ok_or(ClientAuthError::InvalidOperation)?;
-            if row.sequence != sequence
-                || row.sequence > self.state.contribution_chain.length
-                || row.record_sha256 != contribution_record_sha256(&row.record_bytes)
-            {
-                return Err(ClientAuthError::InvalidOperation);
+        let matches = match head {
+            None => self.state.contribution_chain.length == 0,
+            Some(head) => {
+                head.sequence == self.state.contribution_chain.length
+                    && head.chain_sha256 == self.state.contribution_chain.head_sha256
             }
-            let record = ContributionRecordWrite {
-                kind: row.kind,
-                record_key: row.record_key,
-                record_bytes: row.record_bytes,
-            };
-            check_contribution_record(&record).map_err(|_| ClientAuthError::InvalidOperation)?;
-            chain.head_sha256 = contribution_chain_step_sha256(
-                &chain.head_sha256,
-                record.kind,
-                &record.record_key,
-                &row.record_sha256,
-            );
-            chain.length = sequence;
-            match record.kind {
-                ContributionRecordKind::Claim => {
-                    index.claims.insert(record.record_key, record.record_bytes);
-                }
-                ContributionRecordKind::Event => {
-                    if index
-                        .events
-                        .insert(record.record_key, record.record_bytes)
-                        .is_some()
-                    {
-                        return Err(ClientAuthError::InvalidOperation);
-                    }
-                }
-            }
-        }
-        if chain != self.state.contribution_chain
-            || !index.is_valid(&self.state.contribution_subject_epochs)
-        {
+        };
+        if !matches {
             return Err(ClientAuthError::InvalidOperation);
         }
-        self.contribution_index = index;
-        self.discard_pending();
         Ok(())
-    }
-
-    /// Move the committed index across a verified checkpoint/candidate installation.
-    pub(crate) fn restore_with_index(restored: Self, previous: &mut Self) -> Self {
-        previous.discard_pending();
-        Self {
-            contribution_index: std::mem::take(&mut previous.contribution_index),
-            ..restored
-        }
-    }
-
-    pub(crate) fn establish_contribution_subject_epoch(
-        &mut self,
-        key: String,
-        epoch: u64,
-    ) -> Result<(), ClientAuthError> {
-        if epoch == 0 {
-            return Err(ClientAuthError::LifecycleStale);
-        }
-        match self.state.contribution_subject_epochs.get(&key) {
-            Some(current) if *current == epoch => Ok(()),
-            Some(_) => Err(ClientAuthError::LifecycleStale),
-            None => {
-                self.state.contribution_subject_epochs.insert(key, epoch);
-                Ok(())
-            }
-        }
     }
 
     pub(crate) fn validate_registration_grant(
@@ -570,25 +388,22 @@ impl ClientAuthAuthority {
     pub fn new() -> Self {
         Self {
             state: ClientAuthState::default(),
-            contribution_index: ContributionIndex::default(),
             pending_records: Vec::new(),
-            pending_claims: BTreeMap::new(),
-            pending_events: BTreeMap::new(),
         }
     }
 
-    /// Restore both sealed authority and its complete contribution ledger before exposing reads.
-    pub fn restore_with_records(
+    /// Restore sealed authority only when the store's current contribution head matches it.
+    pub fn restore_with_chain_head(
         state: ClientAuthState,
-        records: Vec<StoredContributionRecord>,
+        head: Option<ContributionChainHead>,
     ) -> Result<Self, ClientAuthError> {
-        let mut authority = Self::restore(state)?;
-        authority.install_contribution_records(records)?;
+        let authority = Self::restore(state)?;
+        authority.verify_contribution_chain_head(head.as_ref())?;
         Ok(authority)
     }
 
     pub(crate) fn restore(state: ClientAuthState) -> Result<Self, ClientAuthError> {
-        if state.version != 7 {
+        if state.version != 8 {
             return Err(ClientAuthError::UnsupportedStateVersion);
         }
         validate_restored_state(&state)?;
@@ -1289,7 +1104,6 @@ pub enum ClientAuthError {
     InsufficientScope,
     UnsupportedStateVersion,
     InvalidOperation,
-    OperationConflict,
     OnboardingClosed,
     BootstrapMismatch,
     RetentionPolicyMissing,
@@ -1334,7 +1148,6 @@ impl ClientAuthError {
             Self::InsufficientScope => "access_token_scope_insufficient",
             Self::UnsupportedStateVersion => "client_auth_state_version_unsupported",
             Self::InvalidOperation => "operation_invalid",
-            Self::OperationConflict => "idempotency-conflict",
             Self::OnboardingClosed => "application-onboarding-closed",
             Self::BootstrapMismatch => "management-bootstrap-mismatch",
             Self::RetentionPolicyMissing => "retention-policy-missing",
@@ -1545,10 +1358,6 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
     if !valid_sha256(&state.contribution_chain.head_sha256)
         || (state.contribution_chain.length == 0
             && state.contribution_chain.head_sha256 != contribution_chain_genesis_sha256())
-        || state
-            .contribution_subject_epochs
-            .values()
-            .any(|epoch| *epoch == 0)
     {
         return Err(ClientAuthError::InvalidOperation);
     }
@@ -1558,7 +1367,6 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || !state.onboarding_packages.is_empty()
         || !state.eligible_clients.is_empty()
         || state.contribution_chain.length != 0
-        || !state.contribution_subject_epochs.is_empty()
         || !state.consumed_onboarding_packages.is_empty()
         || !state.replay.is_empty()
         || !state.tokens.is_empty();

@@ -4,11 +4,9 @@
 //! restarted. This module derives publication budgets from the **real** encoding and backend:
 //!
 //! 1. PostgreSQL `bytea` cannot hold more than [`POSTGRES_BYTEA_MAX_BYTES`].
-//! 2. The public complete snapshot is JSON (`serde_json` compact arrays/objects). Sibling
-//!    component `Vec<u8>` payloads are integer arrays — worst case four encoded bytes per payload
-//!    byte (`255` plus a comma), plus brackets. The client authority, which carries the
-//!    unbounded contribution record maps, is a standard base64 string: four encoded bytes per
-//!    three payload bytes, plus quotes.
+//! 2. The public complete snapshot is compact JSON. All six component payloads are padded
+//!    standard-base64 strings: four encoded bytes per three payload bytes, plus quotes.
+//!    Contribution records and retained operations live in their own tables, not in the seal.
 //! 3. Retained history (lifecycle transitions, credential epochs, identity events, authn
 //!    journals) is included in the partial estimate. Identity events and the authn journal have
 //!    no producer count cap besides `u64` exhaustion; they are fenced only by the encoded
@@ -32,23 +30,9 @@ use crate::StoreError;
 /// production adapter, regardless of the in-memory reference.
 pub const POSTGRES_BYTEA_MAX_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Compact JSON integer-array encoding of `n` bytes of `255`: `[255,255,…]` is `4n+1` bytes
-/// (`[` + `255` per byte + `,` between bytes + `]`). Empty payload is `[]` (2 bytes).
-pub const fn json_u8_array_worst_encoded_len(payload_len: u64) -> u64 {
-    if payload_len == 0 {
-        2
-    } else {
-        payload_len.saturating_mul(4).saturating_add(1)
-    }
-}
-
-/// Largest payload whose worst-case JSON integer-array encoding still fits in `encoded_budget`.
-pub const fn max_payload_for_json_u8_array_budget(encoded_budget: u64) -> u64 {
-    if encoded_budget <= 2 {
-        0
-    } else {
-        encoded_budget.saturating_sub(1) / 4
-    }
+/// Largest payload whose padded base64 JSON string fits in `encoded_budget`.
+pub const fn max_payload_for_base64_budget(encoded_budget: u64) -> u64 {
+    3 * (encoded_budget.saturating_sub(2) / 4)
 }
 
 /// Compact JSON standard-base64 string encoding of `n` payload bytes: `"` + 4·⌈n/3⌉ + `"`.
@@ -56,7 +40,7 @@ pub const fn json_base64_string_encoded_len(payload_len: u64) -> u64 {
     payload_len.div_ceil(3).saturating_mul(4).saturating_add(2)
 }
 
-/// JSON keys, `format_version`, revision, six signature strings, and empty sibling arrays in
+/// JSON keys, `format_version`, revision, six signature strings, and empty component strings in
 /// the complete composite. Measured from [`minimal_complete_composite_envelope_bytes`] in tests;
 /// this reserve is strictly larger so the derived registry cap stays inside the publication
 /// budget even if field names grow slightly.
@@ -140,7 +124,7 @@ impl CollectionTerm {
             count,
             bytes_per_item_estimate,
             payload_estimate,
-            worst_nested_json_estimate: json_u8_array_worst_encoded_len(payload_estimate),
+            worst_nested_json_estimate: json_base64_string_encoded_len(payload_estimate),
         }
     }
 }
@@ -230,7 +214,7 @@ impl CapacityModel {
                 .saturating_add(tenant_payload)
                 .saturating_add(attempt_payload)
                 .saturating_add(tombstone_payload),
-            worst_nested_json_estimate: json_u8_array_worst_encoded_len(
+            worst_nested_json_estimate: json_base64_string_encoded_len(
                 bounds
                     .applications
                     .saturating_mul(per_application_other)
@@ -299,16 +283,16 @@ impl CapacityModel {
             .saturating_add(client_authority_assertions.payload_estimate);
         let modelled_components_worst_nested_json_estimate =
             COMPLETE_COMPOSITE_ENVELOPE_RESERVE_BYTES
-                .saturating_add(json_u8_array_worst_encoded_len(registry_document_payload))
-                .saturating_add(json_u8_array_worst_encoded_len(identity_event_payload))
-                .saturating_add(json_u8_array_worst_encoded_len(authn_journal_payload))
+                .saturating_add(json_base64_string_encoded_len(registry_document_payload))
+                .saturating_add(json_base64_string_encoded_len(identity_event_payload))
+                .saturating_add(json_base64_string_encoded_len(authn_journal_payload))
                 .saturating_add(directory_principals.worst_nested_json_estimate)
                 .saturating_add(json_base64_string_encoded_len(client_authority_payload));
-        // Decisions (PDP policies/delegations) are an additional nested `Vec<u8>` not bounded
+        // Decisions (PDP policies/delegations) are an additional base64 payload not bounded
         // by the tenancy/directory/client-auth maxima above. Consequently this comparison must
         // not be interpreted as asserting that a complete snapshot fits.
 
-        let derived_max_registry_snapshot_bytes = max_payload_for_json_u8_array_budget(
+        let derived_max_registry_snapshot_bytes = max_payload_for_base64_budget(
             publication_budget.saturating_sub(COMPLETE_COMPOSITE_ENVELOPE_RESERVE_BYTES),
         );
 
@@ -349,27 +333,6 @@ impl CapacityModel {
     }
 }
 
-/// Exact compact `serde_json` length of a `Vec<u8>` integer array (`[1,2,255]`).
-pub fn json_u8_array_exact_encoded_len(bytes: &[u8]) -> usize {
-    if bytes.is_empty() {
-        return 2;
-    }
-    let mut len = 1;
-    for (index, byte) in bytes.iter().enumerate() {
-        if index > 0 {
-            len += 1;
-        }
-        len += if *byte < 10 {
-            1
-        } else if *byte < 100 {
-            2
-        } else {
-            3
-        };
-    }
-    len + 1
-}
-
 /// Wire shape matching `ratahq-service` `SealedServiceStateWire` field names and types so the
 /// store crate can measure nested encoding without depending on the service crate.
 #[derive(Serialize)]
@@ -387,7 +350,7 @@ struct CompleteCompositeWire<'a> {
 
 #[derive(Serialize)]
 struct SealedComponentWire<'a> {
-    snapshot: &'a [u8],
+    snapshot: String,
     signature_hex: &'a str,
 }
 
@@ -404,25 +367,25 @@ pub fn complete_composite_encoded_len(
     revision: u64,
 ) -> Result<usize, StoreError> {
     let wire = CompleteCompositeWire {
-        format_version: 7,
+        format_version: 8,
         identity: SealedComponentWire {
-            snapshot: identity,
+            snapshot: STANDARD.encode(identity),
             signature_hex: MODEL_SIGNATURE_HEX,
         },
         sessions: SealedComponentWire {
-            snapshot: sessions,
+            snapshot: STANDARD.encode(sessions),
             signature_hex: MODEL_SIGNATURE_HEX,
         },
         decisions: SealedComponentWire {
-            snapshot: decisions,
+            snapshot: STANDARD.encode(decisions),
             signature_hex: MODEL_SIGNATURE_HEX,
         },
         directory: SealedComponentWire {
-            snapshot: directory,
+            snapshot: STANDARD.encode(directory),
             signature_hex: MODEL_SIGNATURE_HEX,
         },
         registry: SealedComponentWire {
-            snapshot: registry,
+            snapshot: STANDARD.encode(registry),
             signature_hex: MODEL_SIGNATURE_HEX,
         },
         client_authority: STANDARD.encode(client_authority),
@@ -436,7 +399,7 @@ pub fn complete_composite_encoded_len(
         })
 }
 
-/// Envelope size: empty component payloads, real signature width, format version 5.
+/// Envelope size: empty component payloads, real signature width, and the current format.
 pub fn minimal_complete_composite_envelope_bytes() -> Result<usize, StoreError> {
     complete_composite_encoded_len(b"", b"", b"", b"", b"", b"", 1)
 }
@@ -480,32 +443,6 @@ mod persist_07_tests {
     const SMALL_BUDGETS: &[usize] = &[32, 64, 128, 256, 512];
 
     #[test]
-    fn remediation_persist_07_json_u8_array_matches_serde_and_worst_case_bound() {
-        for bytes in [
-            Vec::<u8>::new(),
-            vec![0],
-            vec![9],
-            vec![10],
-            vec![99],
-            vec![100],
-            vec![255],
-            vec![0, 10, 99, 100, 255],
-            (0u8..=255).collect::<Vec<_>>(),
-        ] {
-            let serde_len = serde_json::to_vec(&bytes).unwrap().len();
-            assert_eq!(
-                json_u8_array_exact_encoded_len(&bytes),
-                serde_len,
-                "exact formula must match serde_json compact encoding"
-            );
-            assert!(
-                json_u8_array_worst_encoded_len(bytes.len() as u64) >= serde_len as u64,
-                "worst-case bound must cover every byte distribution"
-            );
-        }
-    }
-
-    #[test]
     fn remediation_persist_07_base64_string_length_matches_serde() {
         for len in [0usize, 1, 2, 3, 4, 5, 6, 255, 256, 3 * 1024 + 1] {
             let payload = vec![0xA5u8; len];
@@ -525,16 +462,10 @@ mod persist_07_tests {
         for &budget in SMALL_BUDGETS {
             check_encoded_len_against_budget(budget, budget, "at-budget").unwrap();
             check_encoded_len_against_budget(1.min(budget), budget, "one-byte").unwrap();
-            let over = match check_encoded_len_against_budget(budget + 1, budget, "over-budget") {
-                Err(error) => error,
-                Ok(()) => panic!("over-budget must refuse"),
-            };
-            match over {
-                StoreError::RecordRefused { reason } => {
-                    assert!(reason.contains("persistable publication budget"));
-                }
-                other => panic!("expected RecordRefused, got {other:?}"),
-            }
+            assert!(matches!(
+                check_encoded_len_against_budget(budget + 1, budget, "over-budget"),
+                Err(StoreError::RecordRefused { .. }),
+            ));
             assert!(
                 check_encoded_len_against_budget(0, budget, "empty").is_err(),
                 "empty encoded payload is not a complete snapshot"
@@ -543,18 +474,29 @@ mod persist_07_tests {
     }
 
     #[test]
-    fn remediation_persist_07_nested_composite_encoding_is_integer_array_expansion() {
-        let registry = vec![255u8; 8];
-        let encoded =
-            complete_composite_encoded_len(&[1], &[2], &[3], &[4], &registry, &[5, 6], 7).unwrap();
-        let registry_array = json_u8_array_exact_encoded_len(&registry);
-        assert!(
-            encoded >= registry_array + 32,
-            "composite must include nested registry integer array plus envelope"
-        );
-        let worst = json_u8_array_worst_encoded_len(registry.len() as u64);
-        assert_eq!(worst, registry_array as u64);
-        assert!(encoded_complete_composite_is_persistable(encoded));
+    fn complete_composite_base64_length_is_exact_for_every_component() {
+        let empty = minimal_complete_composite_envelope_bytes().unwrap();
+        for len in [0usize, 1, 2, 3, 4, 255, 256] {
+            let bytes = vec![255; len];
+            let encoded =
+                complete_composite_encoded_len(&bytes, &bytes, &bytes, &bytes, &bytes, &bytes, 1)
+                    .unwrap();
+            assert_eq!(
+                encoded as u64,
+                empty as u64 + 6 * (json_base64_string_encoded_len(len as u64) - 2),
+            );
+        }
+    }
+
+    #[test]
+    fn base64_budget_inverse_admits_exactly_the_largest_payload() {
+        for budget in 2..=256 {
+            let payload = max_payload_for_base64_budget(budget);
+            assert!(json_base64_string_encoded_len(payload) <= budget);
+            assert!(json_base64_string_encoded_len(payload + 1) > budget);
+        }
+        assert_eq!(max_payload_for_base64_budget(0), 0);
+        assert_eq!(max_payload_for_base64_budget(1), 0);
     }
 
     #[test]
@@ -589,7 +531,7 @@ mod persist_07_tests {
             assert!(MAX_REGISTRY_SNAPSHOT_BYTES < MAX_SERVICE_SNAPSHOT_BYTES);
         }
         assert!(
-            json_u8_array_worst_encoded_len(MAX_REGISTRY_SNAPSHOT_BYTES as u64)
+            json_base64_string_encoded_len(MAX_REGISTRY_SNAPSHOT_BYTES as u64)
                 + COMPLETE_COMPOSITE_ENVELOPE_RESERVE_BYTES
                 <= MAX_SERVICE_SNAPSHOT_BYTES as u64,
             "a max-size registry nested into an otherwise-empty composite must still fit"

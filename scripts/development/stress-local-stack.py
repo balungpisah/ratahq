@@ -4,15 +4,19 @@
 Usage:
   LOCAL_STACK_KEEP=1 scripts/development/local-stack.sh > summary.json
   scripts/development/stress-local-stack.py summary.json [--workers 32] [--write-seconds 60]
-      [--read-seconds 30] [--mixed-seconds 30] [--replay 64]
+      [--read-seconds 30] [--mixed-seconds 30] [--replay 64] [--subjects 1]
 
 Every worker is its own consumer client: it exchanges the demo credential for a bearer token
 (EdDSA client assertion, exactly like ratahq-consumer) and then drives the public API on a
 persistent TLS connection. The shell BFF is deliberately bypassed: its demo rate limiter is a
-feature, not the thing under test. While the phases run, a sampler records container memory/CPU
-and edge readiness every few seconds. Afterwards the tool checks that concurrency never produced
-an inconsistent ledger: identical replays return identical bytes, a divergent replay is refused,
-and the owner-presented Passport accounts for exactly the accepted admissions.
+feature, not the thing under test. Admissions are spread over `--subjects` subjects (the demo
+subject plus generated ones) so per-subject read cost and per-subject sealed terms are both
+measurable. While the phases run, a sampler records container memory/CPU and edge readiness
+every few seconds. Afterwards the tool checks that concurrency never produced an inconsistent
+ledger: identical replays return identical bytes, a divergent replay is refused, the
+owner-presented Passport of every subject accounts for exactly the accepted admissions, and
+write throughput did not decay as the ledger grew (last third of the write phase at least 60% of
+the first third, measured over full 10 s buckets; needs a write phase of 60 s or more).
 
 Output: one JSON report on stdout (phases, latency percentiles, status distribution, resource
 peaks, verdicts); human-readable progress on stderr. Exit 1 when any verdict fails.
@@ -146,9 +150,8 @@ def idempotency_key() -> str:
     return "stress_" + secrets.token_hex(12)
 
 
-def claim_body(bootstrap: dict, receipt: str) -> dict:
+def claim_body(bootstrap: dict, receipt: str, subject: str) -> dict:
     iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    subject = bootstrap["demo_subject"]
     return {
         "intended_use": "living_record",
         "subject": subject,
@@ -181,7 +184,7 @@ def claim_headers(bootstrap: dict, key: str) -> dict:
     }
 
 
-def passport_path(bootstrap: dict, limit: int = 200, after: str | None = None) -> str:
+def passport_path(bootstrap: dict, subject: str, limit: int = 200, after: str | None = None) -> str:
     query = (
         f"owner_presentation_grant_id={bootstrap['owner_presentation_grant_id']}"
         f"&purpose={bootstrap['demo_purpose']}&recipient={bootstrap['demo_recipient']}"
@@ -191,7 +194,20 @@ def passport_path(bootstrap: dict, limit: int = 200, after: str | None = None) -
     )
     if after:
         query += f"&after_claim_id={after}"
-    return f"/api/v1/passport/subjects/{bootstrap['demo_subject']}/projection?{query}"
+    return f"/api/v1/passport/subjects/{subject}/projection?{query}"
+
+
+def write_flatness(per_10s: list[dict], seconds: int) -> dict | None:
+    """Throughput of the last third of full buckets against the first third; None when the phase
+    is too short to say anything (fewer than six full buckets)."""
+    full = [bucket["rps"] for bucket in per_10s if bucket["t"] + 10 <= seconds]
+    if len(full) < 6:
+        return None
+    third = len(full) // 3
+    first = sum(full[:third]) / third
+    last = sum(full[-third:]) / third
+    return {"full_buckets": len(full), "first_third_rps": round(first, 1), "last_third_rps": round(last, 1),
+            "ratio": round(last / first, 2) if first else 0.0}
 
 
 class Sampler(threading.Thread):
@@ -253,13 +269,13 @@ def percentiles(values: list[float]) -> dict:
 
 def run_phase(name: str, seconds: int, clients: list[Client], action) -> tuple[dict, list]:
     log(f"phase {name}: {len(clients)} workers for {seconds}s")
-    deadline = time.time() + seconds
+    started = time.time()
+    deadline = started + seconds
     lock = threading.Lock()
     latencies: list[float] = []
     statuses: Counter = Counter()
     accepted: list = []
-    buckets: dict[int, list[float]] = {}
-    started = time.time()
+    buckets: dict[int, list[float]] = {index: [] for index in range(seconds // 10)}
 
     def worker(client: Client) -> None:
         while time.time() < deadline:
@@ -282,7 +298,7 @@ def run_phase(name: str, seconds: int, clients: list[Client], action) -> tuple[d
         "latency": percentiles(latencies),
         # Per-10s buckets: a downward trend means per-request cost grows with the ledger.
         "per_10s": [
-            {"t": index * 10, "rps": round(len(values) / 10, 1), "p50_ms": percentiles(values)["p50_ms"]}
+            {"t": index * 10, "rps": round(len(values) / 10, 1), "p50_ms": percentiles(values).get("p50_ms")}
             for index, values in sorted(buckets.items())
         ],
     }
@@ -298,7 +314,11 @@ def main() -> int:
     parser.add_argument("--read-seconds", type=int, default=30)
     parser.add_argument("--mixed-seconds", type=int, default=30)
     parser.add_argument("--replay", type=int, default=64)
+    parser.add_argument("--subjects", type=int, default=1,
+                        help="spread admissions over this many subjects (the demo subject plus generated ones)")
     args = parser.parse_args()
+    if args.subjects < 1:
+        parser.error("--subjects must be positive")
 
     summary = json.load(open(args.summary, encoding="utf-8"))
     bootstrap = summary["bootstrap_summary"]
@@ -308,7 +328,10 @@ def main() -> int:
 
     sampler = Sampler(summary["project_name"], edge)
     sampler.start()
-    report: dict = {"workers": args.workers, "phases": {}, "verdicts": {}}
+    report: dict = {"workers": args.workers, "subjects": args.subjects, "phases": {}, "verdicts": {}}
+    subjects = [bootstrap["demo_subject"]] + [
+        f"subject-stress-{index:04d}-{secrets.token_hex(3)}" for index in range(1, args.subjects)
+    ]
 
     # Authentication: every worker exchanges its own token; measured as its own phase.
     clients = [Client(edge, credential, audience) for _ in range(args.workers)]
@@ -318,21 +341,24 @@ def main() -> int:
     log(f"token exchange: {report['phases']['token_exchange']}")
 
     accepted_claims: set[str] = set()
+    accepted_subjects: set[str] = set()
 
     def write(client: Client):
         receipt = "receipt-stress-" + secrets.token_hex(8)
+        subject = subjects[secrets.randbelow(len(subjects))]
         status, data, elapsed = client.request(
             "POST",
             "/api/v1/contribution/typed-claims",
-            claim_body(bootstrap, receipt),
+            claim_body(bootstrap, receipt, subject),
             claim_headers(bootstrap, idempotency_key()),
         )
         if status == 200:
             accepted_claims.add(json.loads(data)["result"]["claim_id"])
+            accepted_subjects.add(subject)
         return status, data, elapsed
 
     def read(client: Client):
-        return client.request("GET", passport_path(bootstrap))
+        return client.request("GET", passport_path(bootstrap, subjects[secrets.randbelow(len(subjects))]))
 
     def mixed(client: Client):
         return write(client) if secrets.randbelow(4) == 0 else read(client)
@@ -343,7 +369,7 @@ def main() -> int:
 
     # Idempotent replay under contention: one key, one body, many simultaneous senders.
     key = idempotency_key()
-    body = claim_body(bootstrap, "receipt-stress-replay-" + secrets.token_hex(4))
+    body = claim_body(bootstrap, "receipt-stress-replay-" + secrets.token_hex(4), subjects[0])
     headers = claim_headers(bootstrap, key)
     replayers = clients[: min(args.replay, len(clients))]
 
@@ -360,6 +386,7 @@ def main() -> int:
     )
     if replay_statuses.get(200):
         accepted_claims.add(json.loads(next(iter(replay_bodies)))["result"]["claim_id"])
+        accepted_subjects.add(subjects[0])
     report["phases"]["replay"] = {
         "senders": len(replayers),
         "status": dict(replay_statuses),
@@ -371,26 +398,30 @@ def main() -> int:
     sampler.stop.set()
     sampler.join(timeout=15)
 
-    # Ledger accounting: page the Passport and reconcile with every accepted admission.
+    # Ledger accounting: page subjects with accepted admissions; untouched subjects may not exist.
     seen: set[str] = set()
-    after = None
     pages = 0
-    counts = None
-    while True:
-        status, data, _ = clients[0].request("GET", passport_path(bootstrap, 200, after))
-        if status != 200:
-            report["verdicts"]["passport_paging"] = f"HTTP {status}"
-            break
-        page = json.loads(data)
-        pages += 1
-        counts = page["counts_by_type"]
-        for signal in page["signals"]:
-            seen.add(signal["claim"]["claim_id"])
-        after = page.get("next_cursor")
-        if not after:
+    active_total = 0
+    for subject in subjects:
+        if subject not in accepted_subjects:
+            continue
+        after = None
+        while True:
+            status, data, _ = clients[0].request("GET", passport_path(bootstrap, subject, 200, after))
+            if status != 200:
+                report["verdicts"]["passport_paging"] = f"HTTP {status} for {subject}"
+                break
+            page = json.loads(data)
+            pages += 1
+            for signal in page["signals"]:
+                seen.add(signal["claim"]["claim_id"])
+            after = page.get("next_cursor")
+            if not after:
+                active_total += sum(item["active"] for item in page["counts_by_type"].values())
+                break
+        if "passport_paging" in report["verdicts"]:
             break
     stress_seen = {claim for claim in seen if claim.startswith("receipt-stress-")}
-    active_total = sum(item["active"] for item in (counts or {}).values())
 
     peaks = {}
     for sample in sampler.samples:
@@ -432,6 +463,12 @@ def main() -> int:
     api_peak = peaks.get("ratahq", {}).get("mem_mib", 0.0)
     verdicts["api_within_ceiling"] = api_peak < 1024 * 0.5
     verdicts.setdefault("passport_paging", "ok")
+    flatness = write_flatness(report["phases"]["write"]["per_10s"], args.write_seconds)
+    if flatness is None:
+        log("write flatness not measured: fewer than six full 10 s buckets")
+    else:
+        report["phases"]["write"]["flatness"] = flatness
+        verdicts["write_throughput_flat"] = flatness["ratio"] >= 0.6
 
     print(json.dumps(report, indent=2))
     failed = [name for name, value in verdicts.items() if value is not True and value != "ok"]

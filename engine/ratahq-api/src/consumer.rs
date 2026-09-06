@@ -396,6 +396,7 @@ async fn get_passport_projection<S: Store>(
             query.into_request(subject),
             now,
         )
+        .await
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -408,6 +409,7 @@ async fn get_dispute_state<S: Store>(
     let (service, now) = state.lock_for_authorized_now().await?;
     service
         .contribution_dispute_state(token.expose_to_service(), &claim_id, now)
+        .await
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -539,7 +541,6 @@ fn map_token_error(error: ServiceError) -> ApiError {
             | ClientAuthError::TokenExpired
             | ClientAuthError::ContextMismatch
             | ClientAuthError::InsufficientScope
-            | ClientAuthError::OperationConflict
             | ClientAuthError::OnboardingClosed
             | ClientAuthError::OperationStale
             | ClientAuthError::LifecycleStale
@@ -660,13 +661,13 @@ fn map_protected_client_error(reason: ClientAuthError) -> ApiError {
                 detail: "workload authority is stale".to_owned(),
             }
         }
-        reason @ (ClientAuthError::OperationConflict
-        | ClientAuthError::OperationStale
-        | ClientAuthError::RegistrationConflict) => ApiError::TypedRefusal {
-            status: StatusCode::CONFLICT,
-            code: reason.code(),
-            detail: "the request conflicts with durable authority or replay state".to_owned(),
-        },
+        reason @ (ClientAuthError::OperationStale | ClientAuthError::RegistrationConflict) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::CONFLICT,
+                code: reason.code(),
+                detail: "the request conflicts with durable authority or replay state".to_owned(),
+            }
+        }
         reason @ (ClientAuthError::ReplayCapacity | ClientAuthError::TokenCapacity) => {
             ApiError::TypedRefusal {
                 status: StatusCode::TOO_MANY_REQUESTS,
@@ -828,10 +829,11 @@ mod tests {
             let protected = (StatusCode::CONFLICT, reason.code());
             assert_client_mapping(reason, invalid_client, protected);
         }
-        for reason in [C::OperationConflict, C::OperationStale] {
-            let protected = (StatusCode::CONFLICT, reason.code());
-            assert_client_mapping(reason, invalid_client, protected);
-        }
+        assert_client_mapping(
+            C::OperationStale,
+            invalid_client,
+            (StatusCode::CONFLICT, C::OperationStale.code()),
+        );
         for reason in [C::ReplayCapacity, C::TokenCapacity] {
             let capacity = (StatusCode::TOO_MANY_REQUESTS, reason.code());
             assert_client_mapping(reason, capacity, capacity);

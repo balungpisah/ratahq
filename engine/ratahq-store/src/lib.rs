@@ -56,8 +56,7 @@ use thiserror::Error;
 pub use capacity::{
     CAPACITY_MEASUREMENT_RESIDUAL, CapacityModel, POSTGRES_BYTEA_MAX_BYTES, ProducerBounds,
     check_encoded_len_against_budget, complete_composite_encoded_len,
-    encoded_complete_composite_is_persistable, json_u8_array_exact_encoded_len,
-    json_u8_array_worst_encoded_len,
+    encoded_complete_composite_is_persistable,
 };
 pub use memory::InMemoryStore;
 
@@ -115,6 +114,7 @@ pub enum ContributionRecordKind {
 pub struct ContributionRecordWrite {
     pub kind: ContributionRecordKind,
     pub record_key: String,
+    pub scope_key: String,
     pub record_bytes: Vec<u8>,
 }
 
@@ -123,8 +123,16 @@ pub struct StoredContributionRecord {
     pub sequence: u64,
     pub kind: ContributionRecordKind,
     pub record_key: String,
+    pub scope_key: String,
     pub record_bytes: Vec<u8>,
     pub record_sha256: String,
+    pub chain_sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContributionChainHead {
+    pub sequence: u64,
+    pub chain_sha256: String,
 }
 
 pub const MAX_CONTRIBUTION_RECORD_KEY_BYTES: usize = 1024;
@@ -132,22 +140,69 @@ pub const MAX_CONTRIBUTION_RECORD_BYTES: usize = 1024 * 1024;
 pub const CONTRIBUTION_CHAIN_DOMAIN: &str = "ratahq-contribution-chain/1";
 
 pub fn check_contribution_record(record: &ContributionRecordWrite) -> Result<(), StoreError> {
-    if record.record_key.is_empty()
-        || record.record_key.len() > MAX_CONTRIBUTION_RECORD_KEY_BYTES
-        || record
-            .record_key
-            .chars()
-            .any(|character| character.is_control() && character != '\u{1f}')
-    {
-        return Err(StoreError::RecordRefused {
-            reason: "contribution record key must contain 1..=1024 bytes and no control characters except U+001F"
-                .to_owned(),
-        });
-    }
+    check_contribution_record_key(&record.record_key)?;
+    check_contribution_record_key(&record.scope_key)?;
     if record.record_bytes.is_empty() || record.record_bytes.len() > MAX_CONTRIBUTION_RECORD_BYTES {
         return Err(StoreError::RecordRefused {
             reason: "contribution record must contain 1..=1048576 bytes".to_owned(),
         });
+    }
+    Ok(())
+}
+
+pub fn check_contribution_record_key(key: &str) -> Result<(), StoreError> {
+    if key.is_empty()
+        || key.len() > MAX_CONTRIBUTION_RECORD_KEY_BYTES
+        || key
+            .chars()
+            .any(|character| character.is_control() && character != '\u{1f}')
+    {
+        return Err(StoreError::RecordRefused {
+            reason: "contribution key must contain 1..=1024 bytes and no control characters except U+001F"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub fn check_stored_contribution_record(
+    record: &StoredContributionRecord,
+) -> Result<(), StoreError> {
+    if contribution_record_sha256(&record.record_bytes) != record.record_sha256 {
+        return Err(StoreError::Backend {
+            reason: format!(
+                "stored contribution record {} digest mismatch",
+                record.sequence
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Verify sequence and chain continuity; callers verify each row's byte digest separately.
+pub fn check_contribution_record_chain(
+    records: &[StoredContributionRecord],
+) -> Result<(), StoreError> {
+    let mut head = contribution_chain_genesis_sha256();
+    let mut sequence = 0u64;
+    for record in records {
+        sequence = sequence.checked_add(1).ok_or_else(|| StoreError::Backend {
+            reason: "contribution sequence numbering is exhausted".to_owned(),
+        })?;
+        head = contribution_chain_step_sha256(
+            &head,
+            record.kind,
+            &record.record_key,
+            &record.record_sha256,
+        );
+        if record.sequence != sequence || record.chain_sha256 != head {
+            return Err(StoreError::Backend {
+                reason: format!(
+                    "stored contribution record {} chain mismatch",
+                    record.sequence
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -252,8 +307,8 @@ pub const MAX_SERVICE_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
 /// The largest sealed registry component the complete service snapshot may contain.
 ///
 /// Derived from the complete-service publication budget and the real nested encoding: the
-/// public composite JSON-encodes each component `Vec<u8>` as an integer array (worst case
-/// `4n+1` bytes). A registry that nested at this cap into an otherwise-empty composite still
+/// public composite JSON-encodes each component as a padded base64 string (`4·⌈n/3⌉+2`
+/// bytes). A registry that nested at this cap into an otherwise-empty composite still
 /// fits in [`MAX_SERVICE_SNAPSHOT_BYTES`], which itself fits in PostgreSQL `bytea`.
 ///
 /// Declared tenancy maxima (50,000 applications × 256 capabilities × 128-byte identifiers,
@@ -264,7 +319,7 @@ pub const MAX_SERVICE_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
 /// makes no complete-state fit assertion. Publication refuses oversized snapshots before a
 /// write; an accepted snapshot remains restorable. Peak RSS and p95 write time on named hardware are unmeasured
 /// ([`CAPACITY_MEASUREMENT_RESIDUAL`]).
-pub const MAX_REGISTRY_SNAPSHOT_BYTES: usize = capacity::max_payload_for_json_u8_array_budget(
+pub const MAX_REGISTRY_SNAPSHOT_BYTES: usize = capacity::max_payload_for_base64_budget(
     MAX_SERVICE_SNAPSHOT_BYTES as u64 - capacity::COMPLETE_COMPOSITE_ENVELOPE_RESERVE_BYTES,
 ) as usize;
 
@@ -591,10 +646,41 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
 
     /// Read the operator's complete append-only contribution ledger in sequence order,
-    /// refusing any row whose digest does not match its exact bytes.
+    /// refusing byte-digest, sequence-continuity or per-row chain-head mismatches.
     fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
+    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
+
+    /// Read the last contribution row's head after verifying its byte digest.
+    fn contribution_chain_head(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> impl Future<Output = Result<Option<ContributionChainHead>, StoreError>> + Send;
+
+    /// Read the highest-sequence row for this identity, verifying its byte digest.
+    fn latest_contribution_record(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        record_key: &str,
+    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
+
+    /// Read the lowest-sequence row in this scope, verifying its byte digest.
+    fn first_contribution_record_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
+
+    /// Read the newest row per distinct key in this scope, ordered by record key and
+    /// verifying every returned row's byte digest.
+    fn latest_contribution_records_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
     ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
 
     /// Read a supported operation result in the authenticated service operator's partition.

@@ -58,8 +58,9 @@
 //!
 //! Complete service snapshots are the sole durable revision authority. Contribution claims and
 //! lifecycle events are append-only rows, atomically published with the snapshot and witnessed by
-//! its sealed length/head chain. Startup rebuilds the index only after verifying that complete
-//! chain; missing, extra, or altered rows refuse rather than silently changing a Passport.
+//! its sealed length/head chain. Startup compares the current stored head and sequence with that
+//! witness in O(1); it does not replay historical bytes. Queries verify returned row digests, and
+//! a full audit read verifies the historical chain. No contribution index is retained in memory.
 //! Typed genesis publishes revision 1. Without a snapshot or contribution rows, startup requires
 //! genesis.
 //! Operation receipts in the store are the sole idempotency authority. A prepared command reads
@@ -80,7 +81,8 @@
 //!   journal); the fence does not govern direct SQL writers.
 //! - **Sealing covers authority, not the contribution ledger, on every change.** Each command
 //!   writes only its new contribution rows and a constant-size chain witness. Other authoritative
-//!   state (including subject participation epochs, tokens, and assertion replay metadata) remains sealed.
+//!   state (including tokens and assertion replay metadata) remains sealed. Subject participation
+//!   epochs are derived from the first admitted claim row in each subject scope.
 //! - **No external commit oracle.** Exact-byte readback resolves outcomes the configured store
 //!   can observe, including a retry conflict after a lost acknowledgement. If both write and
 //!   observation are unavailable, the instance still poisons and only restart settles truth;
@@ -90,8 +92,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ratahq_store::{
-    AtomicServiceOperationOutcome, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store,
-    StoreError, StoredContributionRecord,
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, OperationRecord,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
 };
 use ratahq_tenancy::{
     GenesisOwnerReceipt, GenesisPlanDigest, GenesisPublicationRevision, GenesisRegistryPlan,
@@ -108,9 +110,9 @@ pub const MAX_WRITE_ATTEMPTS: usize = 3;
 use crate::{
     consumer::{
         ClientLifecycleCommand, ClientLifecycleResult, ConsumerSubmissionCommand,
-        LifecycleEventResult, ManagementOnboardingCommand, OnboardingResult, OperationView,
-        PreparedConsumerOperation, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
-        TrustResult, TypedClaimResult,
+        LifecycleEventResult, LifecycleEventRows, ManagementOnboardingCommand, OnboardingResult,
+        OperationView, PreparedConsumerOperation, SubmitLifecycleEventCommand,
+        SubmitTypedClaimCommand, TrustResult, TypedClaimResult, TypedClaimRows, contribution_key,
     },
     error::ServiceError,
     service::{LocalGenesisApproval, RataHqService, ServiceConfig},
@@ -223,9 +225,11 @@ impl<S: Store> PersistedService<S> {
         if let Some(stored) = complete {
             let sealed =
                 crate::service::SealedServiceState::from_bytes(&stored.snapshot.snapshot_bytes)?;
-            let mut service = RataHqService::restore_sealed(config, &sealed, stored.revision)?;
-            service.install_contribution_records(
-                load_contribution_records(&store, &operator).await?,
+            let service = RataHqService::restore_sealed(config, &sealed, stored.revision)?;
+            service.verify_contribution_chain_head(
+                load_contribution_chain_head(&store, &operator)
+                    .await?
+                    .as_ref(),
             )?;
             return Ok(Self {
                 service,
@@ -238,9 +242,9 @@ impl<S: Store> PersistedService<S> {
             });
         }
 
-        if !load_contribution_records(&store, &operator)
+        if load_contribution_chain_head(&store, &operator)
             .await?
-            .is_empty()
+            .is_some()
         {
             return Err(ServiceError::StartRefused {
                 detail: "contribution records exist without a complete service snapshot".to_owned(),
@@ -333,7 +337,7 @@ impl<S: Store> PersistedService<S> {
     ///
     /// Restores are fresh when the store is reachable and the revision is current. This is the
     /// caller that reads the revision: it asks the store for the operator's current snapshot
-    /// and hands that revision to [`crate::service::RataHqService::restore_sealed_with_records`]. An
+    /// and hands that revision to [`crate::service::RataHqService::restore_sealed_with_chain_head`]. An
     /// unreachable store fails that read and refuses with
     /// [`ServiceError::DurableStateUnreadable`] — it never falls back to skipping the
     /// comparison. A store that holds no snapshot has no current revision for the sealed state
@@ -356,9 +360,9 @@ impl<S: Store> PersistedService<S> {
                 ),
             })?;
         if stored.is_none()
-            && !load_contribution_records(store, &operator)
+            && load_contribution_chain_head(store, &operator)
                 .await?
-                .is_empty()
+                .is_some()
         {
             return Err(ServiceError::StartRefused {
                 detail: "contribution records exist without a complete service snapshot".to_owned(),
@@ -373,8 +377,12 @@ impl<S: Store> PersistedService<S> {
                 ),
             })?
             .revision;
-        let mut service = RataHqService::restore_sealed(config, sealed, current_revision)?;
-        service.install_contribution_records(load_contribution_records(store, &operator).await?)?;
+        let service = RataHqService::restore_sealed(config, sealed, current_revision)?;
+        service.verify_contribution_chain_head(
+            load_contribution_chain_head(store, &operator)
+                .await?
+                .as_ref(),
+        )?;
         Ok(service)
     }
 
@@ -599,7 +607,39 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .prepare_typed_claim(presented_token, command, now)?;
-        self.run_consumer_operation(prepared, now, RataHqService::submit_typed_claim)
+        if let Some(original) = self.existing_consumer_operation(&prepared).await? {
+            return Ok(original);
+        }
+        let claim_key = contribution_key(prepared.workload(), &prepared.command().claim.claim_id);
+        let subject_key = contribution_key(
+            prepared.workload(),
+            &prepared.command().claim.envelope.subject,
+        );
+        let claim = self
+            .store
+            .latest_contribution_record(&self.operator, ContributionRecordKind::Claim, &claim_key)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        let first_subject_claim = self
+            .store
+            .first_contribution_record_in_scope(
+                &self.operator,
+                ContributionRecordKind::Claim,
+                &subject_key,
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        let rows = TypedClaimRows {
+            claim_key,
+            subject_key,
+            claim,
+            first_subject_claim,
+        };
+        self.run(move |service| service.submit_typed_claim(prepared, rows, now))
             .await
     }
 
@@ -613,12 +653,67 @@ impl<S: Store> PersistedService<S> {
         let prepared =
             self.service
                 .prepare_contribution_lifecycle_event(presented_token, command, now)?;
-        self.run_consumer_operation(
-            prepared,
-            now,
-            RataHqService::submit_contribution_lifecycle_event,
-        )
-        .await
+        if let Some(original) = self.existing_consumer_operation(&prepared).await? {
+            return Ok(original);
+        }
+        let claim_key = contribution_key(
+            prepared.workload(),
+            &prepared.command().event.target_claim_id,
+        );
+        let event_key = contribution_key(prepared.workload(), &prepared.command().event.event_id);
+        let claim = self
+            .store
+            .latest_contribution_record(&self.operator, ContributionRecordKind::Claim, &claim_key)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        let event = if claim.is_some() {
+            self.store
+                .latest_contribution_record(
+                    &self.operator,
+                    ContributionRecordKind::Event,
+                    &event_key,
+                )
+                .await
+                .map_err(|error| ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })?
+        } else {
+            None
+        };
+        let replacement_claim = if claim.is_some()
+            && event.is_none()
+            && prepared.command().event.kind
+                == crate::consumer::ContributionLifecycleKind::Supersession
+        {
+            if let Some(replacement_id) = &prepared.command().event.replacement_claim_id {
+                let replacement_key = contribution_key(prepared.workload(), replacement_id);
+                self.store
+                    .latest_contribution_record(
+                        &self.operator,
+                        ContributionRecordKind::Claim,
+                        &replacement_key,
+                    )
+                    .await
+                    .map_err(|error| ServiceError::DurableStateUnreadable {
+                        detail: error.to_string(),
+                    })?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let rows = LifecycleEventRows {
+            claim_key,
+            event_key,
+            claim,
+            event,
+            replacement_claim,
+        };
+        self.run(move |service| service.submit_contribution_lifecycle_event(prepared, rows, now))
+            .await
     }
 
     /// Lookup is read-only: cancellation here cannot leave an unpublished mutation. Only an
@@ -633,6 +728,16 @@ impl<S: Store> PersistedService<S> {
             u64,
         ) -> Result<OperationView<T>, ServiceError>,
     ) -> Result<OperationView<T>, ServiceError> {
+        if let Some(original) = self.existing_consumer_operation(&prepared).await? {
+            return Ok(original);
+        }
+        self.run(move |service| apply(service, prepared, now)).await
+    }
+
+    async fn existing_consumer_operation<C, T: serde::de::DeserializeOwned>(
+        &self,
+        prepared: &PreparedConsumerOperation<C>,
+    ) -> Result<Option<OperationView<T>>, ServiceError> {
         if let Some(original) = self
             .store
             .get_operation(&self.operator, prepared.key())
@@ -647,9 +752,9 @@ impl<S: Store> PersistedService<S> {
                     detail: "the operation key already names different meaning".to_owned(),
                 });
             }
-            return crate::consumer::decode_operation_view(original.result_bytes);
+            return crate::consumer::decode_operation_view(original.result_bytes).map(Some);
         }
-        self.run(move |service| apply(service, prepared, now)).await
+        Ok(None)
     }
 
     async fn run<Outcome>(
@@ -727,11 +832,6 @@ impl<S: Store> PersistedService<S> {
         }
         self.service
             .install_sealed_candidate(&candidate, candidate_revision)?;
-        if let Some(pending) = pending_operation {
-            self.service
-                .client_authority_mut()
-                .commit_pending(pending.records);
-        }
         self.revision = Some(revision);
         self.clear_poisoned();
         Ok(outcome)
@@ -900,28 +1000,50 @@ impl<S: Store> PersistedService<S> {
             .transpose()
     }
 
-    /// Authenticated read-only projection over the last durably installed service state.
-    pub fn owner_presented_passport_projection(
+    /// Authenticated projection over current digest-verified contribution rows in the store.
+    pub async fn owner_presented_passport_projection(
         &self,
         presented_token: &str,
         request: crate::consumer::OwnerPresentedProjectionRequest,
         now: u64,
     ) -> Result<crate::consumer::PassportProjection, ServiceError> {
         self.ensure_not_poisoned()?;
-        self.service
-            .owner_presented_passport_projection(presented_token, request, now)
+        let subject_key = self
+            .service
+            .prepare_passport_read(presented_token, &request, now)?;
+        let rows = self
+            .store
+            .latest_contribution_records_in_scope(
+                &self.operator,
+                ContributionRecordKind::Claim,
+                &subject_key,
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        RataHqService::project_contribution_rows(request, rows)
     }
 
-    /// Authenticated read-only dispute state over the last durably installed service state.
-    pub fn contribution_dispute_state(
+    /// Authenticated dispute state from the latest digest-verified claim row.
+    pub async fn contribution_dispute_state(
         &self,
         presented_token: &str,
         claim_id: &str,
         now: u64,
     ) -> Result<crate::consumer::DisputeState, ServiceError> {
         self.ensure_not_poisoned()?;
-        self.service
-            .contribution_dispute_state(presented_token, claim_id, now)
+        let claim_key = self
+            .service
+            .prepare_dispute_read(presented_token, claim_id, now)?;
+        let row = self
+            .store
+            .latest_contribution_record(&self.operator, ContributionRecordKind::Claim, &claim_key)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        RataHqService::dispute_state_from_row(row)
     }
 
     /// Persist exact sealed bytes while resolving acknowledgement ambiguity conservatively.
@@ -1005,15 +1127,15 @@ impl<S: Store> PersistedService<S> {
     }
 }
 
-async fn load_contribution_records(
+async fn load_contribution_chain_head(
     store: &impl Store,
     operator: &ratahq_engine::OperatorPrincipal,
-) -> Result<Vec<StoredContributionRecord>, ServiceError> {
+) -> Result<Option<ContributionChainHead>, ServiceError> {
     store
-        .list_contribution_records(operator)
+        .contribution_chain_head(operator)
         .await
-        .map_err(|error| ServiceError::StartRefused {
-            detail: format!("the contribution ledger could not be verified: {error}"),
+        .map_err(|error| ServiceError::DurableStateUnreadable {
+            detail: format!("the contribution chain head could not be read: {error}"),
         })
 }
 

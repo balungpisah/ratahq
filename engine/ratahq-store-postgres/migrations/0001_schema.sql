@@ -86,11 +86,16 @@ CREATE TABLE contribution_records (
     sequence BIGINT NOT NULL CHECK (sequence > 0),
     kind TEXT NOT NULL CHECK (kind IN ('claim', 'event')),
     record_key TEXT NOT NULL CHECK (octet_length(record_key) BETWEEN 1 AND 1024),
+    scope_key TEXT NOT NULL CHECK (octet_length(scope_key) BETWEEN 1 AND 1024),
     record_bytes BYTEA NOT NULL CHECK (octet_length(record_bytes) BETWEEN 1 AND 1048576),
     record_sha256 TEXT NOT NULL CHECK (record_sha256 ~ '^sha256:[0-9a-f]{64}$'),
+    chain_sha256 TEXT NOT NULL CHECK (chain_sha256 ~ '^sha256:[0-9a-f]{64}$'),
     PRIMARY KEY (operator_principal, sequence)
 );
 CREATE INDEX contribution_records_by_key ON contribution_records (operator_principal, kind, record_key, sequence);
+CREATE INDEX contribution_records_by_scope ON contribution_records (operator_principal, kind, scope_key, record_key, sequence);
+-- First-admission lookup runs on every typed-claim write; do not scan or sort the subject's rows.
+CREATE INDEX contribution_records_by_scope_sequence ON contribution_records (operator_principal, kind, scope_key, sequence);
 
 CREATE TABLE operations (
     operator_principal TEXT NOT NULL CHECK (octet_length(operator_principal) BETWEEN 1 AND 512),

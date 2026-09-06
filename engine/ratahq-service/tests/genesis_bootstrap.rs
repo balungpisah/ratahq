@@ -374,6 +374,42 @@ impl Store for TestStore {
     ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
         self.inner.list_contribution_records(operator).await
     }
+    async fn contribution_chain_head(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<ratahq_store::ContributionChainHead>, StoreError> {
+        self.inner.contribution_chain_head(operator).await
+    }
+    async fn latest_contribution_record(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ratahq_store::ContributionRecordKind,
+        record_key: &str,
+    ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
+        self.inner
+            .latest_contribution_record(operator, kind, record_key)
+            .await
+    }
+    async fn first_contribution_record_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ratahq_store::ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
+        self.inner
+            .first_contribution_record_in_scope(operator, kind, scope_key)
+            .await
+    }
+    async fn latest_contribution_records_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ratahq_store::ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
+        self.inner
+            .latest_contribution_records_in_scope(operator, kind, scope_key)
+            .await
+    }
 
     async fn get_operation(
         &self,

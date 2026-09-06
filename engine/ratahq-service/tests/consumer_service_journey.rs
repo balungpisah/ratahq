@@ -1891,9 +1891,10 @@ fn projection_request() -> OwnerPresentedProjectionRequest {
     }
 }
 
-fn affirmation_count(service: &PersistedService<InMemoryStore>, token: &str) -> u32 {
+async fn affirmation_count(service: &PersistedService<InMemoryStore>, token: &str) -> u32 {
     service
         .owner_presented_passport_projection(token, projection_request(), NOW)
+        .await
         .unwrap()
         .counts_by_type
         .get("test:affirmation/v1")
@@ -2015,7 +2016,7 @@ async fn remediation_persist_01_inactive_finality_keeps_projection_excluded() {
             .await,
             expected_state
         );
-        let after_inactive = affirmation_count(&service, &token);
+        let after_inactive = affirmation_count(&service, &token).await;
         assert_eq!(
             apply_lifecycle(
                 &mut service,
@@ -2030,12 +2031,13 @@ async fn remediation_persist_01_inactive_finality_keeps_projection_excluded() {
             "Finality must keep {expected_state:?}"
         );
         assert_eq!(
-            affirmation_count(&service, &token),
+            affirmation_count(&service, &token).await,
             after_inactive,
             "finalizing {expected_state:?} must not restore credit"
         );
         let dispute = service
             .contribution_dispute_state(&token, &claim_id, NOW)
+            .await
             .unwrap();
         assert_eq!(dispute.state, expected_state);
         let refused = service
@@ -2085,7 +2087,7 @@ async fn remediation_persist_01_inactive_finality_keeps_projection_excluded() {
 async fn remediation_persist_01_active_finality_remains_eligible_and_terminal() {
     let (mut service, token) = onboarded().await;
     admit_claim(&mut service, &token, "claim-active-final").await;
-    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(affirmation_count(&service, &token).await, 1);
     assert_eq!(
         apply_lifecycle(
             &mut service,
@@ -2098,9 +2100,10 @@ async fn remediation_persist_01_active_finality_remains_eligible_and_terminal() 
         .await,
         ContributionClaimState::Final
     );
-    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(affirmation_count(&service, &token).await, 1);
     let dispute = service
         .contribution_dispute_state(&token, "claim-active-final", NOW)
+        .await
         .unwrap();
     assert_eq!(dispute.state, ContributionClaimState::Final);
     let refused = service
@@ -2137,7 +2140,7 @@ async fn remediation_persist_01_supersession_cannot_double_count_after_finality(
     let (mut service, token) = onboarded().await;
     admit_claim(&mut service, &token, "claim-original").await;
     admit_claim(&mut service, &token, "claim-replacement").await;
-    assert_eq!(affirmation_count(&service, &token), 2);
+    assert_eq!(affirmation_count(&service, &token).await, 2);
     assert_eq!(
         apply_lifecycle(
             &mut service,
@@ -2150,7 +2153,7 @@ async fn remediation_persist_01_supersession_cannot_double_count_after_finality(
         .await,
         ContributionClaimState::Superseded
     );
-    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(affirmation_count(&service, &token).await, 1);
     assert_eq!(
         apply_lifecycle(
             &mut service,
@@ -2163,7 +2166,7 @@ async fn remediation_persist_01_supersession_cannot_double_count_after_finality(
         .await,
         ContributionClaimState::Superseded
     );
-    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(affirmation_count(&service, &token).await, 1);
     assert_eq!(
         apply_lifecycle(
             &mut service,
@@ -2176,7 +2179,7 @@ async fn remediation_persist_01_supersession_cannot_double_count_after_finality(
         .await,
         ContributionClaimState::Final
     );
-    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(affirmation_count(&service, &token).await, 1);
 }
 
 #[tokio::test]
@@ -2275,15 +2278,16 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
         None,
     )
     .await;
-    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(affirmation_count(&service, &token).await, 1);
     let durable_rows = store.list_contribution_records(&operator).await.unwrap();
     drop(service);
     let mut restarted = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
-    assert_eq!(affirmation_count(&restarted, &token), 1);
+    assert_eq!(affirmation_count(&restarted, &token).await, 1);
     let projection = restarted
         .owner_presented_passport_projection(&token, projection_request(), NOW)
+        .await
         .unwrap();
     assert_eq!(projection.counts_by_type["test:affirmation/v1"].disputed, 1);
     let disputed = projection
@@ -2296,6 +2300,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
     assert_eq!(
         restarted
             .contribution_dispute_state(&token, "claim-revoked-restart", NOW)
+            .await
             .unwrap()
             .state,
         ContributionClaimState::Revoked
@@ -2303,6 +2308,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
     assert_eq!(
         restarted
             .contribution_dispute_state(&token, "claim-active-restart", NOW)
+            .await
             .unwrap()
             .state,
         ContributionClaimState::Final
