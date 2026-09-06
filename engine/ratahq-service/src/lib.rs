@@ -224,7 +224,9 @@ pub use consumer::{
     TestimonyVantage, TrustResult, TypedClaimResult, TypedContributionClaim,
 };
 pub use error::ServiceError;
-pub use persistence::{DurableGenesisReceipt, PersistedService};
+pub use persistence::{
+    DurableGenesisReceipt, FetchedPassportRead, PersistedService, PreparedPassportRead,
+};
 pub use reliability_derivation::{
     AdverseMaterialSummary, BaselineMode, DerivationCaps, DerivedReliability, MappingLineage,
     PASSPORT_DERIVATION_PARAMETER_SCHEMA, PassportDerivationParameterSet,

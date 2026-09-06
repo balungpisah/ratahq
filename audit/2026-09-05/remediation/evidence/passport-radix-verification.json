@@ -1,0 +1,378 @@
+{
+  "base_revision": "53285eb",
+  "postgres": {
+    "command": [
+      "bash",
+      "scripts/production-consumer/postgres-gate.sh"
+    ],
+    "exit": 0,
+    "seconds": 274.4,
+    "log_sha256": "38f0132eaae1357965c4ffc92a6cf72b34c321679586bb7391fea3c6229fc8a8",
+    "completion_markers": [
+      "PRODUCTION_CONSUMER_POSTGRES_OK"
+    ],
+    "test_results": {
+      "passed": 35,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 1
+    }
+  },
+  "service": {
+    "command": [
+      "cargo",
+      "test",
+      "--manifest-path",
+      "engine/Cargo.toml",
+      "-p",
+      "ratahq-service",
+      "--test",
+      "consumer_restart_replay",
+      "--test",
+      "consumer_service_journey"
+    ],
+    "exit": 0,
+    "seconds": 120.24,
+    "log_sha256": "8615105e2f157871d30e1a7e5ffd3262b794b98c78d68699f14895047fa63071",
+    "completion_markers": [],
+    "test_results": {
+      "passed": 45,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 2
+    }
+  },
+  "api_concurrency": {
+    "command": [
+      "cargo",
+      "test",
+      "--manifest-path",
+      "engine/Cargo.toml",
+      "-p",
+      "ratahq-api",
+      "--lib",
+      "passport_concurrency"
+    ],
+    "exit": 0,
+    "seconds": 189.91,
+    "log_sha256": "de689006ed2ebca8b8b975faf426fedf0054456461ff7960fa68d4bd8c606dbd",
+    "completion_markers": [],
+    "test_results": {
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 1
+    }
+  },
+  "strict_clippy": {
+    "command": [
+      "cargo",
+      "clippy",
+      "--manifest-path",
+      "engine/Cargo.toml",
+      "--locked",
+      "--workspace",
+      "--all-targets",
+      "--all-features",
+      "--",
+      "-D",
+      "warnings"
+    ],
+    "exit": 0,
+    "seconds": 432.71,
+    "log_sha256": "1e02bd3547e153656aadcd50d893b9ca9ab9a8c0a8b09499379f1398ccc0419b",
+    "completion_markers": [],
+    "test_results": {
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 0
+    }
+  },
+  "contracts": [
+    {
+      "command": [
+        "python3",
+        "scripts/check_public_contract.py",
+        "api/production-consumer-v1"
+      ],
+      "exit": 0,
+      "seconds": 0.35,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "completion_markers": [],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/check_raya_fixtures.py",
+        "--all"
+      ],
+      "exit": 0,
+      "seconds": 0.23,
+      "log_sha256": "a6af459c0ac17d1ae0da4d33e27502a831de5bfee05da9c7e5b6efe19e566e63",
+      "completion_markers": [
+        "RAYA_CONTRACT_RESPONSE_OK",
+        "RAYA_OPENAPI_EXAMPLES_OK: 12/12",
+        "RAYA_RESPONSE_FIELDS_OK: 4/4",
+        "RAYA_FIXTURES_OK: 8/8"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/production-consumer/check-contribution-authority.sh"
+      ],
+      "exit": 0,
+      "seconds": 59.59,
+      "log_sha256": "6d42805ec80a38bfa215a45f61dd460d056f9f9684f4b4235d1320ba3e05dc31",
+      "completion_markers": [
+        "PRODUCTION_CONTRIBUTION_AUTHORITY_OK"
+      ],
+      "test_results": {
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 3
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/production-consumer/check-config.sh"
+      ],
+      "exit": 0,
+      "seconds": 0.45,
+      "log_sha256": "8aede240e664e92aa0b0058a52672397ddc0ed94aa3ab6e6e0a85fef6ccf62d2",
+      "completion_markers": [
+        "PRODUCTION_CONSUMER_CONFIG_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/production-consumer/check-runbook.sh"
+      ],
+      "exit": 0,
+      "seconds": 0.23,
+      "log_sha256": "8e3d9747a76526474830de6da998a286be4d0c83d1afbf61137de81e2a6745e3",
+      "completion_markers": [
+        "PRODUCTION_CONSUMER_RUNBOOK_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/production-consumer/check-observability.sh"
+      ],
+      "exit": 0,
+      "seconds": 388.2,
+      "log_sha256": "0003401b46567cde11ff030f765b4c25be0fd3b4330478d2a26515a261013090",
+      "completion_markers": [
+        "PRODUCTION_CONSUMER_OBSERVABILITY_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/test_all_gates.sh"
+      ],
+      "exit": 0,
+      "seconds": 3.45,
+      "log_sha256": "bcd6cce86c4c596832631d252bc20ff19011f72ea943c229e123ed501cb1c662",
+      "completion_markers": [
+        "ALL_CURRENT_GATES_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/test_production_docs.sh"
+      ],
+      "exit": 0,
+      "seconds": 5.85,
+      "log_sha256": "4d75edccf603b4ac0f126414f3ddf2767aa17fce283165e686ad81915b653087",
+      "completion_markers": [
+        "ALL_PRODUCTION_DOCUMENTATION_GATES_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "python3",
+        "scripts/development/check-edge-route-contract.py"
+      ],
+      "exit": 0,
+      "seconds": 2.65,
+      "log_sha256": "db1d49267d5ae76a8e3f3a1179ed876a7bb812ef5f8675350b49eef33c0f8037",
+      "completion_markers": [
+        "DEVELOPMENT_EDGE_ROUTE_CONTRACT_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    },
+    {
+      "command": [
+        "bash",
+        "scripts/development/test-version-compatibility-contract.sh"
+      ],
+      "exit": 0,
+      "seconds": 62.71,
+      "log_sha256": "448240b38f8bda8b9131235f69285776894ca8309aa787f1d4ed1dcf2e62002d",
+      "completion_markers": [
+        "VERSION_COMPATIBILITY_CONTRACT_TEST_OK"
+      ],
+      "test_results": {
+        "passed": 0,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 0
+      }
+    }
+  ],
+  "version_compatibility": {
+    "command": [
+      "bash",
+      "scripts/development/rehearse-version-compatibility.sh"
+    ],
+    "exit": 0,
+    "seconds": 514.34,
+    "log_sha256": "6acdf894375a6eff8899dac0d9079982721e11147b5043241f44715b81a08bbe",
+    "completion_markers": [
+      "VERSION_COMPATIBILITY_PDP_SCHEMA_OK 2",
+      "VERSION_COMPATIBILITY_PHASE_OK old_to_new",
+      "VERSION_COMPATIBILITY_PDP_SCHEMA_OK 2",
+      "VERSION_COMPATIBILITY_PHASE_OK new_to_old",
+      "VERSION_COMPATIBILITY_PHASE_OK backup_restore",
+      "VERSION_COMPATIBILITY_OK head=53285eb old_to_new=refused new_to_old=refused backup_restore=ready cleanup=verified"
+    ],
+    "test_results": {
+      "passed": 0,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 0
+    },
+    "environment": {
+      "RATAHQ_VERSION_BASE": "53285eb"
+    }
+  },
+  "deployment_performed": false,
+  "initial_workspace_attempt": {
+    "command": [
+      "bash",
+      "scripts/production-consumer/workspace-gate.sh"
+    ],
+    "exit": 1,
+    "seconds": 2481.18,
+    "log_sha256": "979bd1fd0a7713dcad09dd8477c7098affbc99a9cfd77a8e2242bbb848c7b807",
+    "completion_markers": [],
+    "test_results": {
+      "passed": 1151,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 41
+    },
+    "outcome": "Unchanged 2400-second cargo-test limit expired; reported tests had no failures. Retried without altering timeout or assertions."
+  },
+  "startup_diagnostic": {
+    "direct_last_test_binary": {
+      "command": [
+        "engine/target/debug/deps/genesis_transition-dc8720de79ea8da2",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "seconds": 0.13,
+      "log_sha256": "dc0de0be9fc3f6f480b96aa9d5b4166fd4cf028cd360fcfad94405c341789115",
+      "completion_markers": [],
+      "test_results": {
+        "passed": 8,
+        "failed": 0,
+        "ignored": 0,
+        "result_lines": 1
+      }
+    },
+    "observed_stack": "884 of 884 samples at _dyld_start + 0; application test code had not started during this sample.",
+    "sample_log_sha256": "4bdcd15e5f13ca456339892ead1fda2f63bf405056dfed1b244634040ed25591",
+    "cause": "Not established; no host security settings were changed.",
+    "initial_test_compilation_seconds": 165,
+    "retry_test_compilation_seconds": 0.24
+  },
+  "workspace": {
+    "command": [
+      "bash",
+      "scripts/production-consumer/workspace-gate.sh"
+    ],
+    "exit": 0,
+    "seconds": 1432.99,
+    "log_sha256": "d21bf8337b6c848bf07fc8845ee0eb9d49b66f37b10f1b4df3b4e3a5027f0763",
+    "completion_markers": [
+      "PRODUCTION_CONSUMER_WORKSPACE_OK"
+    ],
+    "test_results": {
+      "passed": 1151,
+      "failed": 0,
+      "ignored": 0,
+      "result_lines": 41
+    }
+  },
+  "cleanup": {
+    "evidence": "passport-radix-cleanup.json",
+    "final_workspace_process_containers": [],
+    "final_workspace_process_volumes": []
+  },
+  "performance_evidence": [
+    "passport-radix-100k.json",
+    "passport-radix-100k-plan.json",
+    "passport-radix-1m.json",
+    "passport-radix-1m-plan.json",
+    "passport-radix-jit-comparison.json",
+    "passport-radix-http.json",
+    "passport-radix-restart.json",
+    "passport-radix-measurements.json"
+  ]
+}

@@ -4,7 +4,7 @@
 -- decision: the schema is read here, not inferred from Rust structs. Objects are created
 -- unqualified so that they land in the first schema of the connection's `search_path`;
 -- the operator chooses that schema through the connection URL, and this file embeds no
--- database, schema, role, or grant of its own.
+-- database, schema, or role of its own. Projection functions revoke default PUBLIC execution.
 --
 -- Shape notes, matching the `ratahq_store::Store` contract:
 --
@@ -99,7 +99,7 @@ CREATE TABLE contribution_records (
     projection_confidential BOOLEAN,
     projection_signal_type TEXT CHECK (octet_length(projection_signal_type) BETWEEN 1 AND 256),
     projection_state TEXT CHECK (projection_state IN ('active', 'disputed', 'ineligible')),
-    CHECK (projection_consent_start <= projection_consent_end),
+    CHECK (projection_consent_start <= projection_activity_at AND projection_activity_at <= projection_consent_end),
     CHECK (
         (kind = 'claim' AND
          projection_grant_id IS NOT NULL AND projection_purpose IS NOT NULL AND
@@ -121,10 +121,45 @@ CREATE INDEX contribution_records_by_key ON contribution_records (operator_princ
 -- First-admission lookup runs on every typed-claim write; do not scan or sort the subject's rows.
 CREATE INDEX contribution_records_by_scope_sequence ON contribution_records (operator_principal, kind, scope_key, sequence);
 
+-- Length-framed UTF-8 binds the complete authorization identity, including wide store keys.
+-- Numeric stores all 256 SHA bits (not a truncation), and is also a core GiST range endpoint.
+CREATE FUNCTION contribution_partition_id(
+    operator_key TEXT, scope TEXT, grant_key TEXT, purpose TEXT, recipient TEXT
+) RETURNS NUMERIC LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
+DECLARE
+    digest BYTEA := sha256(
+        int4send(octet_length(operator_key)) || convert_to(operator_key, 'UTF8') ||
+        int4send(octet_length(scope)) || convert_to(scope, 'UTF8') ||
+        int4send(octet_length(grant_key)) || convert_to(grant_key, 'UTF8') ||
+        int4send(octet_length(purpose)) || convert_to(purpose, 'UTF8') ||
+        int4send(octet_length(recipient)) || convert_to(recipient, 'UTF8'));
+    result NUMERIC := 0;
+BEGIN
+    FOR index IN 0..31 LOOP
+        result := result * 256 + get_byte(digest, index);
+    END LOOP;
+    RETURN result;
+END;
+$$;
+REVOKE ALL ON FUNCTION contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
+
+-- The full identity is collision-checked on writes AND reads; it is never a wide index tuple.
+CREATE TABLE contribution_projection_partitions (
+    partition_id NUMERIC(78, 0) PRIMARY KEY CHECK (partition_id >= 0),
+    operator_principal TEXT NOT NULL CHECK (octet_length(operator_principal) BETWEEN 1 AND 512),
+    scope_key TEXT NOT NULL CHECK (octet_length(scope_key) BETWEEN 1 AND 1024),
+    projection_grant_id TEXT NOT NULL CHECK (octet_length(projection_grant_id) BETWEEN 1 AND 512),
+    projection_purpose TEXT NOT NULL CHECK (projection_purpose IN ('living_record', 'standing_evidence', 'safety')),
+    projection_recipient TEXT NOT NULL CHECK (octet_length(projection_recipient) BETWEEN 1 AND 512),
+    CHECK (partition_id = contribution_partition_id(
+        operator_principal, scope_key, projection_grant_id, projection_purpose, projection_recipient))
+);
+
 -- Derived current selection index; the immutable payload/history stays in contribution_records.
 -- The append transaction replaces these fields and pointer together with each new claim version.
--- The primary key supports bounded Rust-order pages without including payloads or wide metadata.
+-- The primary key resolves prior versions; Passport pages use eligible radix memberships below.
 CREATE TABLE contribution_projection_current (
+    partition_id NUMERIC(78, 0) NOT NULL REFERENCES contribution_projection_partitions (partition_id),
     operator_principal TEXT NOT NULL CHECK (octet_length(operator_principal) BETWEEN 1 AND 512),
     scope_key TEXT NOT NULL CHECK (octet_length(scope_key) BETWEEN 1 AND 1024),
     record_key TEXT COLLATE "C" NOT NULL CHECK (octet_length(record_key) BETWEEN 1 AND 1024),
@@ -138,10 +173,188 @@ CREATE TABLE contribution_projection_current (
     projection_confidential BOOLEAN NOT NULL,
     projection_signal_type TEXT NOT NULL CHECK (octet_length(projection_signal_type) BETWEEN 1 AND 256),
     projection_state TEXT NOT NULL CHECK (projection_state IN ('active', 'disputed', 'ineligible')),
-    CHECK (projection_consent_start <= projection_consent_end),
+    CHECK (projection_consent_start <= projection_activity_at AND projection_activity_at <= projection_consent_end),
     PRIMARY KEY (operator_principal, scope_key, record_key),
     FOREIGN KEY (operator_principal, sequence) REFERENCES contribution_records (operator_principal, sequence)
 );
+-- Both dimensions use PostgreSQL's built-in range GiST opclass; no extension or sequence is
+-- needed. The singleton first dimension is the exact full SHA256 partition, not a hash prefix.
+-- The second dimension includes ALL current claims, even ineligible/confidential ones.
+CREATE INDEX contribution_projection_grant_overlap ON contribution_projection_current USING gist (
+    numrange(partition_id, partition_id, '[]'),
+    numrange(projection_consent_start, projection_consent_end, '[]')
+);
+
+-- Radix16 over all 64 activity bits: point leaf at level0, entire u64 domain at level16.
+CREATE TABLE contribution_projection_counts (
+    partition_id NUMERIC(78, 0) NOT NULL REFERENCES contribution_projection_partitions (partition_id),
+    node_level SMALLINT NOT NULL CHECK (node_level BETWEEN 0 AND 16),
+    node_prefix NUMERIC(20, 0) NOT NULL CHECK (
+        node_prefix >= 0 AND node_prefix < power(16::numeric, 16 - node_level)),
+    signal_type TEXT NOT NULL CHECK (octet_length(signal_type) BETWEEN 1 AND 256),
+    active BIGINT NOT NULL CHECK (active >= 0),
+    disputed BIGINT NOT NULL CHECK (disputed >= 0),
+    CHECK (active > 0 OR disputed > 0),
+    PRIMARY KEY (partition_id, node_level, node_prefix, signal_type)
+);
+
+-- No rejected metadata lies between consecutive entries of an authorized eligible page.
+-- Cover-node candidates are capped before the global merge, then payloads are fetched once.
+CREATE TABLE contribution_projection_members (
+    partition_id NUMERIC(78, 0) NOT NULL REFERENCES contribution_projection_partitions (partition_id),
+    node_level SMALLINT NOT NULL CHECK (node_level BETWEEN 0 AND 16),
+    node_prefix NUMERIC(20, 0) NOT NULL CHECK (
+        node_prefix >= 0 AND node_prefix < power(16::numeric, 16 - node_level)),
+    record_key TEXT COLLATE "C" NOT NULL CHECK (octet_length(record_key) BETWEEN 1 AND 1024),
+    sequence BIGINT NOT NULL CHECK (sequence > 0),
+    PRIMARY KEY (partition_id, node_level, node_prefix, record_key)
+);
+
+-- Called once for an atomic ledger append, under the operator's service-snapshot lock.
+-- The ledger keeps every version; DISTINCT ON selects only each key's final batch version.
+-- Grouped old/new deltas update a hot count node at most once, and skip cancelling changes.
+CREATE FUNCTION contribution_projection_apply(
+    operator_key TEXT, first_sequence BIGINT, last_sequence BIGINT
+) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+    identities contribution_projection_partitions[];
+BEGIN
+    -- Hash each DISTINCT authorization identity, not each record or ancestor. A typed local
+    -- array reuses that exact mapping across statements without temporary tables or caches.
+    SELECT array_agg(ROW(
+        contribution_partition_id(operator_principal, scope_key, projection_grant_id,
+            projection_purpose, projection_recipient),
+        operator_principal, scope_key, projection_grant_id, projection_purpose,
+        projection_recipient)::contribution_projection_partitions)
+    INTO identities
+    FROM (
+        SELECT DISTINCT operator_principal, scope_key, projection_grant_id,
+            projection_purpose, projection_recipient
+        FROM contribution_records
+        WHERE operator_principal = operator_key AND sequence BETWEEN first_sequence AND last_sequence
+          AND kind = 'claim'
+    ) AS distinct_identities;
+
+    INSERT INTO contribution_projection_partitions
+    SELECT * FROM unnest(identities)
+    ON CONFLICT (partition_id) DO NOTHING;
+
+    IF EXISTS (
+        SELECT 1 FROM unnest(identities) AS identity
+        JOIN contribution_projection_partitions AS partition USING (partition_id)
+        WHERE (partition.operator_principal, partition.scope_key, partition.projection_grant_id,
+               partition.projection_purpose, partition.projection_recipient) IS DISTINCT FROM
+              (identity.operator_principal, identity.scope_key, identity.projection_grant_id,
+               identity.projection_purpose, identity.projection_recipient)
+    ) THEN
+        RAISE EXCEPTION 'contribution authorization partition collision' USING ERRCODE = '23514';
+    END IF;
+
+    WITH latest AS MATERIALIZED (
+        SELECT DISTINCT ON (record.scope_key, record.record_key)
+            identity.partition_id, record.operator_principal, record.scope_key, record.record_key,
+            record.sequence, record.projection_grant_id, record.projection_purpose,
+            record.projection_recipient, record.projection_consent_start,
+            record.projection_consent_end, record.projection_activity_at, record.projection_confidential,
+            record.projection_signal_type, record.projection_state
+        FROM contribution_records AS record JOIN unnest(identities) AS identity
+          ON (record.operator_principal, record.scope_key, record.projection_grant_id,
+              record.projection_purpose, record.projection_recipient) =
+             (identity.operator_principal, identity.scope_key, identity.projection_grant_id,
+              identity.projection_purpose, identity.projection_recipient)
+        WHERE record.operator_principal = operator_key
+          AND record.sequence BETWEEN first_sequence AND last_sequence AND record.kind = 'claim'
+        ORDER BY record.scope_key, record.record_key, record.sequence DESC
+    ), prior AS MATERIALIZED (
+        SELECT current.* FROM latest CROSS JOIN LATERAL (
+            SELECT * FROM contribution_projection_current
+            WHERE operator_principal = operator_key AND scope_key = latest.scope_key
+              AND record_key = latest.record_key
+            LIMIT 1
+        ) AS current
+    ), changes AS (
+        SELECT partition_id, projection_activity_at, projection_signal_type, projection_state, -1 AS delta
+        FROM prior WHERE projection_state IN ('active', 'disputed')
+          AND (NOT projection_confidential OR projection_purpose = 'safety')
+        UNION ALL
+        SELECT partition_id, projection_activity_at, projection_signal_type, projection_state, 1
+        FROM latest WHERE projection_state IN ('active', 'disputed')
+          AND (NOT projection_confidential OR projection_purpose = 'safety')
+    ), deltas AS MATERIALIZED (
+        SELECT partition_id, level::smallint AS node_level,
+            div(projection_activity_at, power(16::numeric, level)) AS node_prefix,
+            projection_signal_type AS signal_type,
+            sum(delta) FILTER (WHERE projection_state = 'active') AS active,
+            sum(delta) FILTER (WHERE projection_state = 'disputed') AS disputed
+        FROM changes CROSS JOIN generate_series(0, 16) AS level
+        GROUP BY partition_id, level, node_prefix, projection_signal_type
+        HAVING coalesce(sum(delta) FILTER (WHERE projection_state = 'active'), 0) <> 0
+            OR coalesce(sum(delta) FILTER (WHERE projection_state = 'disputed'), 0) <> 0
+    ), totals AS MATERIALIZED (
+        SELECT delta.partition_id, delta.node_level, delta.node_prefix, delta.signal_type,
+            coalesce(current.active, 0) + coalesce(delta.active, 0) AS active,
+            coalesce(current.disputed, 0) + coalesce(delta.disputed, 0) AS disputed
+        FROM deltas AS delta LEFT JOIN contribution_projection_counts AS current
+          USING (partition_id, node_level, node_prefix, signal_type)
+    ), removed_counts AS (
+        DELETE FROM contribution_projection_counts AS current USING totals
+        WHERE (current.partition_id, current.node_level, current.node_prefix, current.signal_type) =
+              (totals.partition_id, totals.node_level, totals.node_prefix, totals.signal_type)
+          AND totals.active = 0 AND totals.disputed = 0
+    ), written_counts AS (
+        INSERT INTO contribution_projection_counts
+            (partition_id, node_level, node_prefix, signal_type, active, disputed)
+        SELECT partition_id, node_level, node_prefix, signal_type, active, disputed
+        FROM totals WHERE active <> 0 OR disputed <> 0
+        ON CONFLICT (partition_id, node_level, node_prefix, signal_type) DO UPDATE
+        SET active = EXCLUDED.active, disputed = EXCLUDED.disputed
+    ), next_members AS MATERIALIZED (
+        SELECT partition_id, level::smallint AS node_level,
+            div(projection_activity_at, power(16::numeric, level)) AS node_prefix,
+            record_key, sequence
+        FROM latest CROSS JOIN generate_series(0, 16) AS level
+        WHERE projection_state IN ('active', 'disputed')
+          AND (NOT projection_confidential OR projection_purpose = 'safety')
+    ), old_members AS (
+        SELECT partition_id, level::smallint AS node_level,
+            div(projection_activity_at, power(16::numeric, level)) AS node_prefix, record_key
+        FROM prior CROSS JOIN generate_series(0, 16) AS level
+        WHERE projection_state IN ('active', 'disputed')
+          AND (NOT projection_confidential OR projection_purpose = 'safety')
+    ), removed_members AS (
+        DELETE FROM contribution_projection_members AS current USING old_members AS old
+        WHERE (current.partition_id, current.node_level, current.node_prefix, current.record_key) =
+              (old.partition_id, old.node_level, old.node_prefix, old.record_key)
+          AND NOT EXISTS (
+              SELECT 1 FROM next_members AS next
+              WHERE (next.partition_id, next.node_level, next.node_prefix, next.record_key) =
+                    (old.partition_id, old.node_level, old.node_prefix, old.record_key))
+    ), written_members AS (
+        INSERT INTO contribution_projection_members
+            (partition_id, node_level, node_prefix, record_key, sequence)
+        SELECT partition_id, node_level, node_prefix, record_key, sequence FROM next_members
+        ON CONFLICT (partition_id, node_level, node_prefix, record_key) DO UPDATE
+        SET sequence = EXCLUDED.sequence
+    )
+    INSERT INTO contribution_projection_current
+        (partition_id, operator_principal, scope_key, record_key, sequence, projection_grant_id,
+         projection_purpose, projection_recipient, projection_consent_start, projection_consent_end,
+         projection_activity_at, projection_confidential, projection_signal_type, projection_state)
+    SELECT partition_id, operator_principal, scope_key, record_key, sequence, projection_grant_id,
+        projection_purpose, projection_recipient, projection_consent_start, projection_consent_end,
+        projection_activity_at, projection_confidential, projection_signal_type, projection_state
+    FROM latest
+    ON CONFLICT (operator_principal, scope_key, record_key) DO UPDATE
+    SET partition_id = EXCLUDED.partition_id, sequence = EXCLUDED.sequence,
+        projection_grant_id = EXCLUDED.projection_grant_id,
+        projection_purpose = EXCLUDED.projection_purpose, projection_recipient = EXCLUDED.projection_recipient,
+        projection_consent_start = EXCLUDED.projection_consent_start,
+        projection_consent_end = EXCLUDED.projection_consent_end, projection_activity_at = EXCLUDED.projection_activity_at,
+        projection_confidential = EXCLUDED.projection_confidential,
+        projection_signal_type = EXCLUDED.projection_signal_type, projection_state = EXCLUDED.projection_state;
+END;
+$$;
+REVOKE ALL ON FUNCTION contribution_projection_apply(TEXT, BIGINT, BIGINT) FROM PUBLIC;
 
 CREATE TABLE operations (
     operator_principal TEXT NOT NULL CHECK (octet_length(operator_principal) BETWEEN 1 AND 512),

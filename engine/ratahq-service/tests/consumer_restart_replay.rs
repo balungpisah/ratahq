@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
 use ed25519_dalek::{Signer, SigningKey};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{Future, pending},
     sync::Arc,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -72,6 +72,8 @@ struct SharedStore {
     fail_contribution_reads: Arc<AtomicBool>,
     contribution_records_override: Arc<Mutex<Option<Vec<StoredContributionRecord>>>>,
     contribution_page_override: Arc<Mutex<Option<ratahq_store::ContributionProjectionPage>>>,
+    block_projection: Arc<AtomicBool>,
+    projection_release: Arc<tokio::sync::Notify>,
 }
 
 impl SharedStore {
@@ -89,7 +91,7 @@ impl SharedStore {
         &self,
         query: &ratahq_store::ContributionProjectionQuery,
     ) -> Result<Option<ratahq_store::ContributionProjectionPage>, StoreError> {
-        let override_rows = self.contribution_records_override.lock().unwrap();
+        let override_rows = self.contribution_records_override.lock();
         let Some(rows) = override_rows.as_ref() else {
             return Ok(None);
         };
@@ -240,7 +242,7 @@ impl Store for SharedStore {
         operator: &OperatorPrincipal,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
         self.contribution_read()?;
-        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+        if let Some(rows) = self.contribution_records_override.lock().as_ref() {
             for row in rows {
                 ratahq_store::check_stored_contribution_record(row)?;
             }
@@ -254,7 +256,7 @@ impl Store for SharedStore {
         operator: &OperatorPrincipal,
     ) -> Result<Option<ContributionChainHead>, StoreError> {
         self.contribution_read()?;
-        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+        if let Some(rows) = self.contribution_records_override.lock().as_ref() {
             return rows
                 .iter()
                 .max_by_key(|row| row.sequence)
@@ -277,7 +279,7 @@ impl Store for SharedStore {
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         self.contribution_read()?;
         ratahq_store::check_contribution_record_key(record_key)?;
-        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+        if let Some(rows) = self.contribution_records_override.lock().as_ref() {
             return rows
                 .iter()
                 .filter(|row| row.kind == kind && row.record_key == record_key)
@@ -300,7 +302,7 @@ impl Store for SharedStore {
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
         self.contribution_read()?;
         ratahq_store::check_contribution_record_key(scope_key)?;
-        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+        if let Some(rows) = self.contribution_records_override.lock().as_ref() {
             return rows
                 .iter()
                 .filter(|row| row.kind == kind && row.scope_key == scope_key)
@@ -320,16 +322,28 @@ impl Store for SharedStore {
         operator: &OperatorPrincipal,
         query: &ratahq_store::ContributionProjectionQuery,
     ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
-        self.contribution_read()?;
-        ratahq_store::check_contribution_projection_query(query)?;
-        let page_override = self.contribution_page_override.lock().unwrap().clone();
-        if let Some(page) = page_override {
-            return Ok(page);
+        let result = async {
+            self.contribution_read()?;
+            ratahq_store::check_contribution_projection_query(query)?;
+            let page_override = self.contribution_page_override.lock().clone();
+            if let Some(page) = page_override {
+                return Ok(page);
+            }
+            if let Some(mut page) = self.projection_override(query)? {
+                page.snapshot_revision = self
+                    .inner
+                    .get_service_snapshot(operator)
+                    .await?
+                    .map(|snapshot| snapshot.revision);
+                return Ok(page);
+            }
+            self.inner.contribution_projection(operator, query).await
         }
-        if let Some(page) = self.projection_override(query)? {
-            return Ok(page);
+        .await;
+        if self.block_projection.load(Ordering::SeqCst) {
+            self.projection_release.notified().await;
         }
-        self.inner.contribution_projection(operator, query).await
+        result
     }
 
     async fn get_operation(
@@ -935,7 +949,7 @@ async fn assert_poisoned_business_reads(
         "poisoned GET operation must not read the store"
     );
     let projection = service
-        .owner_presented_passport_projection(consumer, projection_request(), NOW)
+        .owner_presented_passport_projection(consumer, projection_request(), || NOW)
         .await;
     assert!(
         matches!(projection, Err(ServiceError::Poisoned)),
@@ -1358,7 +1372,7 @@ async fn remediation_persist_02_clean_restart_restores_authoritative_access() {
             .is_some()
     );
     let projection = restarted
-        .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+        .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
         .await
         .unwrap();
     assert_eq!(projection.signals.len(), 1);
@@ -1500,12 +1514,12 @@ async fn contribution_chain_refuses_changed_head_missing_or_extra_rows_without_w
         .unwrap();
     assert_eq!(
         restored
-            .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+            .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
             .await
             .unwrap(),
         fixture
             .service
-            .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+            .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
             .await
             .unwrap()
     );
@@ -1536,7 +1550,7 @@ async fn contribution_chain_refuses_changed_head_missing_or_extra_rows_without_w
         ("missing", Vec::new()),
         ("extra", extra),
     ] {
-        *store.contribution_records_override.lock().unwrap() = Some(corrupted.clone());
+        *store.contribution_records_override.lock() = Some(corrupted.clone());
         assert!(
             matches!(
                 PersistedService::start(config(), store.clone()).await,
@@ -1611,7 +1625,7 @@ async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_h
     let mut corrupted = rows.clone();
     // Do not re-sign the row checksum; the untouched last row remains a valid startup anchor.
     corrupted[0].record_bytes.push(b' ');
-    *store.contribution_records_override.lock().unwrap() = Some(corrupted);
+    *store.contribution_records_override.lock() = Some(corrupted);
     let restarted = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
@@ -1622,7 +1636,11 @@ async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_h
     for service in [&fixture.service, &restarted] {
         assert!(matches!(
             service
-                .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW,)
+                .owner_presented_passport_projection(
+                    &fixture.consumer,
+                    projection_request(),
+                    || NOW
+                )
                 .await,
             Err(ServiceError::DurableStateUnreadable { .. })
         ));
@@ -1736,13 +1754,13 @@ async fn passport_decodes_only_the_cursor_bounded_page_and_its_lookahead() {
             row.record_sha256 = ratahq_store::contribution_record_sha256(&row.record_bytes);
         }
     }
-    *store.contribution_records_override.lock().unwrap() = Some(rows);
+    *store.contribution_records_override.lock() = Some(rows);
     let mut request = projection_request();
     request.limit = Some(1);
     request.after_claim_id = Some("claim-a".to_owned());
     let page = fixture
         .service
-        .owner_presented_passport_projection(&fixture.consumer, request.clone(), NOW)
+        .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
         .await
         .unwrap();
     assert_eq!(
@@ -1761,7 +1779,7 @@ async fn passport_decodes_only_the_cursor_bounded_page_and_its_lookahead() {
     assert!(matches!(
         fixture
             .service
-            .owner_presented_passport_projection(&fixture.consumer, request, NOW)
+            .owner_presented_passport_projection(&fixture.consumer, request, || NOW)
             .await,
         Err(ServiceError::DurableStateUnreadable { .. })
     ));
@@ -1781,11 +1799,15 @@ async fn passport_and_dispute_reads_refuse_payload_projection_disagreement() {
         } else {
             fields.signal_type = "test:misattributed/v1".to_owned();
         }
-        *store.contribution_records_override.lock().unwrap() = Some(corrupted);
+        *store.contribution_records_override.lock() = Some(corrupted);
         assert!(matches!(
             fixture
                 .service
-                .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+                .owner_presented_passport_projection(
+                    &fixture.consumer,
+                    projection_request(),
+                    || NOW
+                )
                 .await,
             Err(ServiceError::DurableStateUnreadable { .. })
         ));
@@ -1850,16 +1872,16 @@ async fn passport_refuses_foreign_scope_disordered_and_out_of_bound_store_pages(
     ];
     for (cursor, records) in cases {
         request.after_claim_id = cursor.map(str::to_owned);
-        *store.contribution_page_override.lock().unwrap() =
-            Some(ratahq_store::ContributionProjectionPage {
-                matched_grant: true,
-                counts_by_type: counts_by_type.clone(),
-                records,
-            });
+        *store.contribution_page_override.lock() = Some(ratahq_store::ContributionProjectionPage {
+            snapshot_revision: fixture.service.revision(),
+            matched_grant: true,
+            counts_by_type: counts_by_type.clone(),
+            records,
+        });
         assert!(matches!(
             fixture
                 .service
-                .owner_presented_passport_projection(&fixture.consumer, request.clone(), NOW)
+                .owner_presented_passport_projection(&fixture.consumer, request.clone(), || NOW)
                 .await,
             Err(ServiceError::DurableStateUnreadable { .. })
         ));
@@ -1875,20 +1897,20 @@ async fn passport_preserves_count_width_boundaries_without_wrapping() {
         (u64::from(u32::MAX) + 1, 0, true),
         (0, u64::from(u32::MAX) + 1, true),
     ] {
-        *store.contribution_page_override.lock().unwrap() =
-            Some(ratahq_store::ContributionProjectionPage {
-                matched_grant: true,
-                counts_by_type: BTreeMap::from([(
-                    "test:affirmation/v1".to_owned(),
-                    ratahq_store::ContributionProjectionCounts { active, disputed },
-                )]),
-                records: Vec::new(),
-            });
+        *store.contribution_page_override.lock() = Some(ratahq_store::ContributionProjectionPage {
+            snapshot_revision: fixture.service.revision(),
+            matched_grant: true,
+            counts_by_type: BTreeMap::from([(
+                "test:affirmation/v1".to_owned(),
+                ratahq_store::ContributionProjectionCounts { active, disputed },
+            )]),
+            records: Vec::new(),
+        });
         let mut request = projection_request();
         request.after_claim_id = Some("claim-z".to_owned());
         let result = fixture
             .service
-            .owner_presented_passport_projection(&fixture.consumer, request, NOW)
+            .owner_presented_passport_projection(&fixture.consumer, request, || NOW)
             .await;
         if overflows {
             assert!(matches!(
@@ -1928,7 +1950,7 @@ async fn unavailable_contribution_reads_refuse_queries_and_startup_without_mutat
     assert!(matches!(
         fixture
             .service
-            .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW,)
+            .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
             .await,
         Err(ServiceError::DurableStateUnreadable { .. })
     ));
@@ -1970,7 +1992,7 @@ async fn contribution_rows_without_a_complete_snapshot_refuse_start_and_restore(
     let sealed = fixture.service.seal_state().unwrap();
     let rows = source.list_contribution_records(&operator).await.unwrap();
     let orphaned = SharedStore::default();
-    *orphaned.contribution_records_override.lock().unwrap() = Some(rows.clone());
+    *orphaned.contribution_records_override.lock() = Some(rows.clone());
     assert!(matches!(
         PersistedService::start(config(), orphaned.clone()).await,
         Err(ServiceError::StartRefused { .. })
@@ -1990,7 +2012,7 @@ async fn contribution_rows_without_a_complete_snapshot_refuse_start_and_restore(
 }
 
 #[tokio::test]
-async fn ambiguous_contribution_success_and_stale_replay_read_current_rows() {
+async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passport_reads() {
     let store = SharedStore::default();
     let mut fixture = poisoned_consumer_fixture(store.clone()).await;
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
@@ -2027,17 +2049,12 @@ async fn ambiguous_contribution_success_and_stale_replay_read_current_rows() {
         overlapping.seal_state().unwrap().to_bytes().unwrap(),
         overlapping_checkpoint
     );
-    assert_eq!(
+    assert!(matches!(
         overlapping
-            .owner_presented_passport_projection(&consumer, projection_request(), NOW)
-            .await
-            .unwrap()
-            .signals
-            .iter()
-            .map(|signal| signal.claim.claim_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["claim-after-lost-ack", "claim-poison-operation"]
-    );
+            .owner_presented_passport_projection(&consumer, projection_request(), || NOW)
+            .await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
     let durable_rows = store.list_contribution_records(&operator).await.unwrap();
     assert_eq!(durable_rows.len(), 2);
     assert_eq!(durable_rows[0], rows[0]);
@@ -2047,7 +2064,7 @@ async fn ambiguous_contribution_success_and_stale_replay_read_current_rows() {
     for service in [&fixture.service, &restarted] {
         assert_eq!(
             service
-                .owner_presented_passport_projection(&consumer, projection_request(), NOW)
+                .owner_presented_passport_projection(&consumer, projection_request(), || NOW)
                 .await
                 .unwrap()
                 .signals
@@ -2061,7 +2078,7 @@ async fn ambiguous_contribution_success_and_stale_replay_read_current_rows() {
         store.list_contribution_records(&operator).await.unwrap(),
         durable_rows
     );
-    // Lifecycle re-appends the same claim key. A stale reader must see only its newest row.
+    // Dispute reads retain their existing behavior; Passport requires current local authority.
     fixture
         .service
         .submit_contribution_lifecycle_event(
@@ -2092,8 +2109,15 @@ async fn ambiguous_contribution_success_and_stale_replay_read_current_rows() {
             .state,
         ContributionClaimState::Withdrawn
     );
-    let projection = overlapping
-        .owner_presented_passport_projection(&consumer, projection_request(), NOW)
+    assert!(matches!(
+        overlapping
+            .owner_presented_passport_projection(&consumer, projection_request(), || NOW)
+            .await,
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+    let projection = fixture
+        .service
+        .owner_presented_passport_projection(&consumer, projection_request(), || NOW)
         .await
         .unwrap();
     assert_eq!(projection.counts_by_type["test:affirmation/v1"].active, 1);
@@ -2174,7 +2198,7 @@ async fn sealed_authority_size_is_flat_between_consecutive_admissions() {
         let mut request = projection_request();
         request.subject = command.claim.envelope.subject.clone();
         let projection = restarted
-            .owner_presented_passport_projection(&fixture.consumer, request, NOW)
+            .owner_presented_passport_projection(&fixture.consumer, request, || NOW)
             .await
             .unwrap();
         assert_eq!(
@@ -2206,7 +2230,7 @@ async fn sealed_authority_size_is_flat_between_consecutive_admissions() {
         rows
     );
     let projection = restarted
-        .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+        .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
         .await
         .unwrap();
     let expected_claims = vec!["claim-poison-operation".to_owned()];
@@ -2338,7 +2362,7 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
     let mut request = projection_request();
     request.subject = "subject-derived-epoch".to_owned();
     let projection = service
-        .owner_presented_passport_projection(&consumer, request, NOW)
+        .owner_presented_passport_projection(&consumer, request, || NOW)
         .await
         .unwrap();
     assert_eq!(projection.counts_by_type["test:affirmation/v1"].active, 2);
@@ -2393,7 +2417,7 @@ async fn corrupt_event_preflight_refuses_without_hiding_a_committed_operation_re
         .unwrap()
         .record_bytes
         .push(b' ');
-    *store.contribution_records_override.lock().unwrap() = Some(corrupted);
+    *store.contribution_records_override.lock() = Some(corrupted);
     let checkpoint = fixture.service.seal_state().unwrap().to_bytes().unwrap();
     let snapshot = store.get_service_snapshot(&operator).await.unwrap();
     let replay = fixture
@@ -2436,5 +2460,209 @@ async fn corrupt_event_preflight_refuses_without_hiding_a_committed_operation_re
             .await
             .unwrap(),
         rows
+    );
+}
+
+#[tokio::test]
+async fn passport_in_flight_lifecycle_read_keeps_its_coherent_old_snapshot() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    store.block_projection.store(true, Ordering::SeqCst);
+    let prepared = fixture
+        .service
+        .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
+        .unwrap();
+    let mut fetch = Box::pin(prepared.fetch());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(fetch.as_mut().poll(&mut context), Poll::Pending));
+
+    fixture
+        .service
+        .submit_contribution_lifecycle_event(
+            &fixture.consumer,
+            SubmitLifecycleEventCommand {
+                idempotency_key: "in-flight-snapshot-withdrawal".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                event: ContributionLifecycleEvent {
+                    event_id: "event-in-flight-withdrawal".to_owned(),
+                    target_claim_id: "claim-poison-operation".to_owned(),
+                    kind: ContributionLifecycleKind::Withdrawal,
+                    actor: "actor".to_owned(),
+                    reason: "withdraw while the earlier snapshot is in flight".to_owned(),
+                    occurred_at_unix_seconds: NOW,
+                    replacement_claim_id: None,
+                },
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    store.projection_release.notify_waiters();
+    let old = fixture
+        .service
+        .finalize_passport_read(fetch.await, NOW)
+        .unwrap();
+    assert_eq!(old.counts_by_type["test:affirmation/v1"].active, 1);
+    assert_eq!(old.signals[0].state, ContributionClaimState::Active);
+
+    store.block_projection.store(false, Ordering::SeqCst);
+    let current = fixture
+        .service
+        .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW)
+        .await
+        .unwrap();
+    assert!(current.signals.is_empty());
+    assert!(current.counts_by_type.is_empty());
+}
+
+#[tokio::test]
+async fn passport_public_read_resamples_expiry_before_releasing_success_or_store_failure() {
+    for failed_fetch in [false, true] {
+        let store = SharedStore::default();
+        let fixture = poisoned_consumer_fixture(store.clone()).await;
+        store.block_projection.store(true, Ordering::SeqCst);
+        store
+            .fail_contribution_reads
+            .store(failed_fetch, Ordering::SeqCst);
+        let clock = AtomicU64::new(NOW);
+        let mut read = Box::pin(fixture.service.owner_presented_passport_projection(
+            &fixture.consumer,
+            projection_request(),
+            || clock.load(Ordering::SeqCst),
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(read.as_mut().poll(&mut context), Poll::Pending));
+        clock.store(NOW + 600, Ordering::SeqCst);
+        store.projection_release.notify_waiters();
+        assert!(matches!(
+            read.await,
+            Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_expired"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn passport_revocation_during_fetch_refuses_success_and_decode_failure() {
+    for malformed_page in [false, true] {
+        let store = SharedStore::default();
+        let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+        store.block_projection.store(true, Ordering::SeqCst);
+        if malformed_page {
+            *store.contribution_page_override.lock() =
+                Some(ratahq_store::ContributionProjectionPage {
+                    snapshot_revision: fixture.service.revision(),
+                    matched_grant: true,
+                    counts_by_type: BTreeMap::from([(
+                        "test:affirmation/v1".to_owned(),
+                        ratahq_store::ContributionProjectionCounts {
+                            active: u64::from(u32::MAX) + 1,
+                            disputed: 0,
+                        },
+                    )]),
+                    records: Vec::new(),
+                });
+        }
+        let prepared = fixture
+            .service
+            .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
+            .unwrap();
+        let mut fetch = Box::pin(prepared.fetch());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(fetch.as_mut().poll(&mut context), Poll::Pending));
+        fixture
+            .service
+            .manage_client_lifecycle(&fixture.manager, disable_consumer(), NOW)
+            .await
+            .unwrap();
+        store.projection_release.notify_waiters();
+        assert!(matches!(
+            fixture.service.finalize_passport_read(fetch.await, NOW),
+            Err(ServiceError::ClientAuth(error)) if error.code() == "workload_authority_revoked"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn passport_poison_during_fetch_refuses_success_and_store_failure() {
+    for failed_fetch in [false, true] {
+        let store = SharedStore::default();
+        let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+        store.block_projection.store(true, Ordering::SeqCst);
+        store
+            .fail_contribution_reads
+            .store(failed_fetch, Ordering::SeqCst);
+        let prepared = fixture
+            .service
+            .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
+            .unwrap();
+        let mut fetch = Box::pin(prepared.fetch());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(fetch.as_mut().poll(&mut context), Poll::Pending));
+        store.block_service_put.store(true, Ordering::SeqCst);
+        let mut write = Box::pin(fixture.service.commit(|_| Ok(())));
+        assert!(matches!(write.as_mut().poll(&mut context), Poll::Pending));
+        drop(write);
+        store.projection_release.notify_waiters();
+        assert!(matches!(
+            fixture.service.finalize_passport_read(fetch.await, NOW),
+            Err(ServiceError::Poisoned)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn passport_refuses_missing_rolled_back_and_external_snapshot_revisions() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let revision = fixture.service.revision().unwrap();
+    for observed in [
+        None,
+        Some(SnapshotRevision(revision.0 - 1)),
+        Some(SnapshotRevision(revision.0 + 1)),
+    ] {
+        *store.contribution_page_override.lock() = Some(ratahq_store::ContributionProjectionPage {
+            snapshot_revision: observed,
+            matched_grant: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            fixture
+                .service
+                .owner_presented_passport_projection(
+                    &fixture.consumer,
+                    projection_request(),
+                    || NOW,
+                )
+                .await,
+            Err(ServiceError::DurableStateUnreadable { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn passport_capability_cannot_cross_instances_even_with_identical_store_and_authority() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let other = PersistedService::start(config(), store).await.unwrap();
+    let prepared = fixture
+        .service
+        .prepare_passport_read(&fixture.consumer, projection_request(), NOW)
+        .unwrap();
+    let fetched = prepared.fetch().await;
+    assert!(matches!(
+        other.finalize_passport_read(fetched, NOW),
+        Err(ServiceError::DurableStateUnreadable { .. })
+    ));
+    assert_eq!(
+        fixture
+            .service
+            .owner_presented_passport_projection(&fixture.consumer, projection_request(), || NOW,)
+            .await
+            .unwrap()
+            .signals[0]
+            .claim
+            .claim_id,
+        "claim-poison-operation",
     );
 }

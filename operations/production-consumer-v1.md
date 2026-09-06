@@ -51,7 +51,7 @@ smaller per-field and per-collection bounds after the transport limit.
 ## Database preparation and least privilege
 
 Use separate migration and runtime roles. The migration role owns the deployment schema; the
-runtime role receives only schema usage and DML. Never grant either role superuser,
+runtime role receives only schema usage, required DML and named invoker-function execution. Never grant either role superuser,
 `CREATEDB`, `CREATEROLE`, replication, or bypass-RLS privileges.
 
 1. Create an empty deployment database/schema and the two login roles through the platform's
@@ -65,8 +65,8 @@ runtime role receives only schema usage and DML. Never grant either role superus
    explicit `ratahq_schema`, `ratahq_runtime_role`, and `ratahq_migration_role` psql
    variables. Review the resolved statements before execution.
 4. Replace `RATAHQ_DATABASE_URL` with the runtime-role URL. Normal startup verifies
-   migration compatibility, writable-primary posture, and the exact supported-path table
-   privileges in a rolled-back metadata transaction, but cannot create or alter schema objects.
+   migration compatibility, writable-primary posture, and the exact supported-path table and
+   function privileges in a rolled-back metadata transaction, but cannot create or alter schema objects.
    The runtime role has `SELECT` only on `_sqlx_migrations`; migration-ledger mutation is
    explicitly revoked. Prove this by denying `CREATE` on the schema and starting the candidate
    before admission.
@@ -76,9 +76,22 @@ connection and before service restore, genesis, or bootstrap publication; the sa
 runs periodically. An owner, superuser, or otherwise overprivileged runtime login refuses
 startup and must leave the configured operator's durable state absent.
 
+Immutable contribution rows remain SELECT/INSERT-only. The current projection pointer permits
+UPDATE but not DELETE; partitions permit SELECT/INSERT; exact temporal counts and eligible-page
+memberships permit SELECT/INSERT/UPDATE/DELETE. Grant EXECUTE on the two invoker functions named
+in the privilege example, with PUBLIC execution revoked. Their updates are inseparable from
+the fenced ledger append, sealed snapshot and durable operation publication.
+
 Do not let multiple replicas race first genesis. The supplied manifest starts one replica
 with `Recreate`; change that only after process-level concurrency and deployment evidence
 supports it.
+
+Passport reads release the local service mutex during SQL and bounded payload decoding, then
+resample trusted time and reauthorize before returning. Counts and page data share one database
+snapshot, which may precede an overlapping local lifecycle write. A snapshot newer than the
+instance's local authorization revision refuses instead of serving under stale authority.
+This is not automatic multi-replica state synchronization; a stale instance must restore current
+state before serving again.
 
 Before applying the supplied Kubernetes objects, the operator must create `ratahq-config`
 with key `production-consumer-v1.json`, `ratahq-genesis-plan` with key
@@ -229,8 +242,9 @@ after each supported authority transition.
 
 Take PostgreSQL backups with a mechanism that yields one transactionally consistent database
 state and includes the SQLx migration table, sealed complete-service snapshot, assertions'
-replay records, opaque token verifiers, current authority epochs, and exact operations. For
-this v1 consumer flow, the authoritative consumer record is the
+replay records, opaque token verifiers, current authority epochs, exact operations, immutable
+contribution rows, and every transactionally maintained projection table (current metadata,
+partitions, counts and eligible memberships). For the submission flow, the authoritative record is the
 sealed complete-service state plus each exact durable operation result, which embeds the
 derived manifest and complete admission provenance. Raw HTTP request inputs and submitted
 evidence are not separately retained by this flow; pre-existing generic input, manifest, or

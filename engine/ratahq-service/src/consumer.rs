@@ -1430,7 +1430,7 @@ impl RataHqService {
     }
 
     pub(crate) fn project_contribution_page(
-        request: OwnerPresentedProjectionRequest,
+        request: &OwnerPresentedProjectionRequest,
         query: &ratahq_store::ContributionProjectionQuery,
         page: ratahq_store::ContributionProjectionPage,
     ) -> Result<PassportProjection, ServiceError> {
@@ -1499,11 +1499,11 @@ impl RataHqService {
             vec![ContributionCoverageState::ObservedActivity]
         };
         Ok(PassportProjection {
-            subject: request.subject,
-            owner_presentation_grant_id: request.owner_presentation_grant_id,
+            subject: request.subject.clone(),
+            owner_presentation_grant_id: request.owner_presentation_grant_id.clone(),
             purpose: request.purpose,
-            recipient: request.recipient,
-            period: request.period,
+            recipient: request.recipient.clone(),
+            period: request.period.clone(),
             signals,
             counts_by_type,
             next_cursor,

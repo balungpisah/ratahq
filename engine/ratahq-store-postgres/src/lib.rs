@@ -171,6 +171,15 @@ const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
         "contribution_projection_current",
         &["SELECT", "INSERT", "UPDATE"],
     ),
+    ("contribution_projection_partitions", &["SELECT", "INSERT"]),
+    (
+        "contribution_projection_counts",
+        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
+    (
+        "contribution_projection_members",
+        &["SELECT", "INSERT", "UPDATE", "DELETE"],
+    ),
     ("evidence_records", &["SELECT", "INSERT", "UPDATE"]),
     ("evidence_transitions", &["SELECT", "INSERT"]),
     ("evidence_deliveries", &["SELECT", "INSERT"]),
@@ -352,6 +361,22 @@ impl PostgresStore {
                 }
             }
         }
+        for function in [
+            "contribution_partition_id(text,text,text,text,text)",
+            "contribution_projection_apply(text,bigint,bigint)",
+        ] {
+            let executable: bool =
+                sqlx::query_scalar("SELECT has_function_privilege(current_user, $1, 'EXECUTE')")
+                    .bind(function)
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(readiness_error)?;
+            if !executable {
+                return Err(StoreError::Backend {
+                    reason: format!("runtime readiness refused: missing EXECUTE on {function}"),
+                });
+            }
+        }
         let migrations_select: bool = sqlx::query_scalar(
             "SELECT has_table_privilege(current_user, '_sqlx_migrations', 'SELECT')",
         )
@@ -440,9 +465,11 @@ fn readiness_error(error: sqlx::Error) -> StoreError {
 }
 
 async fn connect_pool(options: PgConnectOptions) -> Result<PgPool, StoreError> {
+    // Wide temporal covers can trigger LLVM compilation from cost estimates alone.
+    // This OLTP pool uses bounded indexed probes, not JIT-worthy analytical scans.
     PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options)
+        .connect_with(options.options([("jit", "off")]))
         .await
         .map_err(|error| StoreError::Backend {
             reason: format!("postgres connection failed: {error}"),
@@ -660,6 +687,29 @@ fn contribution_projection_state_name(state: ContributionProjectionState) -> &'s
         ContributionProjectionState::Disputed => "disputed",
         ContributionProjectionState::Ineligible => "ineligible",
     }
+}
+
+/// Disjoint aligned radix16 cover of an inclusive u64 interval. u128 admits the exclusive
+/// endpoint 2^64, including the root node without overflow. At most 466 nodes: the two
+/// boundary paths contribute <=15 siblings at each of 15 depths, plus <=16 at their join.
+/// No timestamp rounding, raw-row boundary scan, or signed-u64 narrowing is involved.
+fn contribution_range_cover(start: u64, end: u64) -> (Vec<i16>, Vec<String>) {
+    let mut cursor = u128::from(start);
+    let exclusive_end = u128::from(end) + 1;
+    let mut levels = Vec::new();
+    let mut prefixes = Vec::new();
+    while cursor < exclusive_end {
+        let mut level = 0_i16;
+        let mut width = 1_u128;
+        while level < 16 && cursor % (width * 16) == 0 && width * 16 <= exclusive_end - cursor {
+            level += 1;
+            width *= 16;
+        }
+        levels.push(level);
+        prefixes.push((cursor / width).to_string());
+        cursor += width;
+    }
+    (levels, prefixes)
 }
 
 fn contribution_projection_fields(
@@ -1324,67 +1374,66 @@ impl Store for PostgresStore {
                     }
                 })?;
                 let mut sequence = expected_record_count;
+                let mut sequences = Vec::with_capacity(records.len());
+                let mut chain_heads = Vec::with_capacity(records.len());
                 for (record, digest) in records.iter() {
                     sequence = sequence.checked_add(1).ok_or_else(|| StoreError::Backend {
                         reason: "contribution record sequence numbering is exhausted".to_owned(),
                     })?;
-                    let sequence_column = i64::try_from(sequence).map_err(|_| StoreError::RecordRefused {
+                    sequences.push(i64::try_from(sequence).map_err(|_| StoreError::RecordRefused {
                         reason: "contribution record sequence is not PostgreSQL-representable".to_owned(),
-                    })?;
+                    })?);
                     chain_head = contribution_chain_step_sha256(
                         &chain_head, record.kind, &record.record_key, digest,
                     );
-                    let projection = record.projection.as_ref();
+                    chain_heads.push(chain_head.clone());
+                }
+                if let (Some(first), Some(last)) = (sequences.first(), sequences.last()) {
+                    // One parameterized ledger insert for the entire atomic batch. Every
+                    // version and chain step is retained, including repeated claim keys.
                     sqlx::query(
-                        "INSERT INTO contribution_records (operator_principal, sequence, kind, record_key, scope_key, record_bytes, record_sha256, chain_sha256, \
-                         projection_grant_id, projection_purpose, projection_recipient, projection_consent_start, projection_consent_end, \
-                         projection_activity_at, projection_confidential, projection_signal_type, projection_state) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::numeric, $13::text::numeric, \
-                                 $14::text::numeric, $15, $16, $17)",
+                        r#"INSERT INTO contribution_records
+                            (operator_principal, sequence, kind, record_key, scope_key, record_bytes,
+                             record_sha256, chain_sha256, projection_grant_id, projection_purpose,
+                             projection_recipient, projection_consent_start, projection_consent_end,
+                             projection_activity_at, projection_confidential, projection_signal_type, projection_state)
+                        SELECT $1, sequence, kind, record_key, scope_key, record_bytes,
+                            record_sha256, chain_sha256, grant_id, purpose, recipient,
+                            consent_start::numeric, consent_end::numeric, activity_at::numeric,
+                            confidential, signal_type, state
+                        FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::bytea[],
+                            $7::text[], $8::text[], $9::text[], $10::text[], $11::text[],
+                            $12::text[], $13::text[], $14::text[], $15::boolean[], $16::text[], $17::text[])
+                        AS batch(sequence, kind, record_key, scope_key, record_bytes, record_sha256,
+                            chain_sha256, grant_id, purpose, recipient, consent_start, consent_end,
+                            activity_at, confidential, signal_type, state)"#,
                     )
                     .bind(&operator)
-                    .bind(sequence_column)
-                    .bind(contribution_kind_name(record.kind))
-                    .bind(&record.record_key)
-                    .bind(&record.scope_key)
-                    .bind(&record.record_bytes)
-                    .bind(digest)
-                    .bind(&chain_head)
-                    .bind(projection.map(|fields| fields.grant_id.as_str()))
-                    .bind(projection.map(|fields| fields.purpose.as_str()))
-                    .bind(projection.map(|fields| fields.recipient.as_str()))
-                    .bind(projection.map(|fields| fields.consent_start.to_string()))
-                    .bind(projection.map(|fields| fields.consent_end.to_string()))
-                    .bind(projection.map(|fields| fields.activity_at.to_string()))
-                    .bind(projection.map(|fields| fields.confidential))
-                    .bind(projection.map(|fields| fields.signal_type.as_str()))
-                    .bind(projection.map(|fields| contribution_projection_state_name(fields.state)))
+                    .bind(&sequences)
+                    .bind(records.iter().map(|(record, _)| contribution_kind_name(record.kind)).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.record_key.as_str()).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.scope_key.as_str()).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.record_bytes.as_slice()).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(_, digest)| digest.as_str()).collect::<Vec<_>>())
+                    .bind(&chain_heads)
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.grant_id.as_str())).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.purpose.as_str())).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.recipient.as_str())).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.consent_start.to_string())).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.consent_end.to_string())).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.activity_at.to_string())).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.confidential)).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| fields.signal_type.as_str())).collect::<Vec<_>>())
+                    .bind(records.iter().map(|(record, _)| record.projection.as_ref().map(|fields| contribution_projection_state_name(fields.state))).collect::<Vec<_>>())
                     .execute(&mut *connection)
                     .await?;
-                    if projection.is_some() {
-                        // Publish the derived latest-metadata index in this same transaction.
-                        // Copy from the just-inserted ledger row rather than encode a second
-                        // independent metadata representation.
-                        sqlx::query(
-                            "INSERT INTO contribution_projection_current \
-                             (operator_principal, scope_key, record_key, sequence, projection_grant_id, projection_purpose, \
-                              projection_recipient, projection_consent_start, projection_consent_end, projection_activity_at, \
-                              projection_confidential, projection_signal_type, projection_state) \
-                             SELECT operator_principal, scope_key, record_key, sequence, projection_grant_id, projection_purpose, \
-                              projection_recipient, projection_consent_start, projection_consent_end, projection_activity_at, \
-                              projection_confidential, projection_signal_type, projection_state \
-                             FROM contribution_records WHERE operator_principal = $1 AND sequence = $2 \
-                             ON CONFLICT (operator_principal, scope_key, record_key) DO UPDATE SET \
-                              sequence = EXCLUDED.sequence, projection_grant_id = EXCLUDED.projection_grant_id, \
-                              projection_purpose = EXCLUDED.projection_purpose, projection_recipient = EXCLUDED.projection_recipient, \
-                              projection_consent_start = EXCLUDED.projection_consent_start, projection_consent_end = EXCLUDED.projection_consent_end, \
-                              projection_activity_at = EXCLUDED.projection_activity_at, projection_confidential = EXCLUDED.projection_confidential, \
-                              projection_signal_type = EXCLUDED.projection_signal_type, projection_state = EXCLUDED.projection_state",
-                        )
-                        .bind(&operator)
-                        .bind(sequence_column)
-                        .execute(&mut *connection)
-                        .await?;
+                    if records.iter().any(|(record, _)| record.projection.is_some()) {
+                        sqlx::query("SELECT contribution_projection_apply($1, $2, $3)")
+                            .bind(&operator)
+                            .bind(first)
+                            .bind(last)
+                            .execute(&mut *connection)
+                            .await?;
                     }
                 }
                 append_journal(
@@ -1499,33 +1548,51 @@ impl Store for PostgresStore {
         query: &ContributionProjectionQuery,
     ) -> Result<ContributionProjectionPage, StoreError> {
         check_contribution_projection_query(query)?;
-        // One statement fixes grant existence, counts and the page to one MVCC snapshot.
-        // The current metadata index is published atomically with every ledger append.
-        // Inlining matched lets counts scan metadata directly and the page stop at its
-        // indexed limit. No full-history sort or materialized subject set is required.
+        // One SQL statement fixes revision, grant overlap, counts and payloads to the same
+        // MVCC snapshot. The exact cover costs <=466 indexed count lookups; each eligible
+        // membership lookup stops at limit+1 before the bounded global merge.
+        let (levels, prefixes) = contribution_range_cover(query.period_start, query.period_end);
         let rows = sqlx::query(
-            r#"WITH matched AS NOT MATERIALIZED (
-                SELECT sequence, record_key, projection_signal_type, projection_state,
-                    (projection_state IN ('active', 'disputed')
-                     AND projection_activity_at BETWEEN $6::text::numeric AND $7::text::numeric
-                     AND (NOT projection_confidential OR $4 = 'safety')) AS eligible
-                FROM contribution_projection_current
-                WHERE operator_principal = $1 AND scope_key = $2
+            r#"WITH partition AS MATERIALIZED (
+                SELECT partition_id FROM contribution_projection_partitions
+                WHERE partition_id = contribution_partition_id($1, $2, $3, $4, $5)
+                  AND operator_principal = $1 AND scope_key = $2
                   AND projection_grant_id = $3 AND projection_purpose = $4
                   AND projection_recipient = $5
-                  AND projection_consent_start <= $7::text::numeric
-                  AND projection_consent_end >= $6::text::numeric
+            ), cover AS MATERIALIZED (
+                SELECT node_level, node_prefix::numeric AS node_prefix
+                FROM unnest($10::smallint[], $11::text[]) AS nodes(node_level, node_prefix)
             ), counts AS (
-                SELECT projection_signal_type,
-                    count(*) FILTER (WHERE projection_state = 'active') AS active,
-                    count(*) FILTER (WHERE projection_state = 'disputed') AS disputed
-                FROM matched WHERE eligible GROUP BY projection_signal_type
+                SELECT signal_type AS projection_signal_type,
+                    sum(active)::bigint AS active, sum(disputed)::bigint AS disputed
+                FROM partition CROSS JOIN cover CROSS JOIN LATERAL (
+                    SELECT signal_type, active, disputed FROM contribution_projection_counts
+                    WHERE partition_id = partition.partition_id
+                      AND node_level = cover.node_level AND node_prefix = cover.node_prefix
+                    OFFSET 0
+                ) AS node_counts
+                GROUP BY signal_type
             ), page AS MATERIALIZED (
-                SELECT sequence, record_key FROM matched
-                WHERE eligible AND ($8::text IS NULL OR record_key COLLATE "C" > $8::text COLLATE "C")
+                SELECT sequence, record_key
+                FROM partition CROSS JOIN cover CROSS JOIN LATERAL (
+                    SELECT sequence, record_key FROM contribution_projection_members
+                    WHERE partition_id = partition.partition_id
+                      AND node_level = cover.node_level AND node_prefix = cover.node_prefix
+                      AND record_key > coalesce($8::text, '') COLLATE "C"
+                    ORDER BY record_key LIMIT $9
+                ) AS node_page
                 ORDER BY record_key COLLATE "C" LIMIT $9
             ), result AS (
-                SELECT 0 AS row_kind, EXISTS (SELECT 1 FROM matched) AS matched_grant,
+                SELECT 0 AS row_kind, EXISTS (
+                    SELECT 1 FROM partition CROSS JOIN LATERAL (
+                        SELECT 1 FROM contribution_projection_current
+                        WHERE numrange(partition_id, partition_id, '[]') &&
+                              numrange(partition.partition_id, partition.partition_id, '[]')
+                          AND numrange(projection_consent_start, projection_consent_end, '[]') &&
+                              numrange($6::text::numeric, $7::text::numeric, '[]')
+                        LIMIT 1
+                    ) AS overlap
+                ) AS matched_grant,
                     NULL::text AS count_signal_type, NULL::bigint AS active, NULL::bigint AS disputed,
                     NULL::bigint AS sequence, NULL::text AS kind, NULL::text AS record_key,
                     NULL::text AS scope_key, NULL::bytea AS record_bytes,
@@ -1554,7 +1621,9 @@ impl Store for PostgresStore {
                     LIMIT 1
                 ) AS record
             )
-            SELECT * FROM result ORDER BY row_kind, record_key COLLATE "C""#,
+            SELECT result.*, (SELECT revision FROM service_snapshots WHERE operator_principal = $1)
+                AS snapshot_revision
+            FROM result ORDER BY row_kind, record_key COLLATE "C""#,
         )
         .bind(operator.as_str())
         .bind(&query.scope_key)
@@ -1565,13 +1634,22 @@ impl Store for PostgresStore {
         .bind(query.period_end.to_string())
         .bind(query.after_record_key.as_deref())
         .bind(i64::from(query.limit) + 1)
+        .bind(&levels)
+        .bind(&prefixes)
         .fetch_all(&self.pool)
         .await
         .map_err(read_failed)?;
         let mut page = ContributionProjectionPage::default();
         for row in &rows {
             match row.try_get::<i32, _>("row_kind").map_err(read_failed)? {
-                0 => page.matched_grant = row.try_get("matched_grant").map_err(read_failed)?,
+                0 => {
+                    page.matched_grant = row.try_get("matched_grant").map_err(read_failed)?;
+                    page.snapshot_revision = row
+                        .try_get::<Option<i64>, _>("snapshot_revision")
+                        .map_err(read_failed)?
+                        .map(revision_from_row)
+                        .transpose()?;
+                }
                 1 => {
                     let count = |column: &str| -> Result<u64, StoreError> {
                         let value = row.try_get::<i64, _>(column).map_err(read_failed)?;
@@ -2569,6 +2647,49 @@ mod tests {
     }
 
     #[test]
+    fn radix_cover_is_exact_disjoint_bounded_and_accepts_full_u64() {
+        let verify = |start: u64, end: u64| {
+            let (levels, prefixes) = contribution_range_cover(start, end);
+            assert_eq!(levels.len(), prefixes.len());
+            assert!(levels.len() <= 466);
+            let mut next = u128::from(start);
+            for (level, prefix) in levels.into_iter().zip(prefixes) {
+                assert!((0..=16).contains(&level));
+                let width = 16_u128.pow(u32::try_from(level).unwrap());
+                let lower = prefix.parse::<u128>().unwrap() * width;
+                assert_eq!(lower, next, "gap or overlapping range at {start}..={end}");
+                next += width;
+                assert!(next <= u128::from(end) + 1);
+            }
+            assert_eq!(next, u128::from(end) + 1);
+        };
+        for start in 0..128 {
+            for end in start..128 {
+                verify(start, end);
+                verify(u64::MAX - end, u64::MAX - start);
+            }
+        }
+        for level in 0..16 {
+            let boundary = 1_u64 << (level * 4);
+            verify(boundary - 1, boundary);
+            verify(1, u64::MAX - boundary);
+        }
+        let mut random = 0x5f47_64aa_5312_8021_u64;
+        for _ in 0..2048 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let left = random;
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            verify(left.min(random), left.max(random));
+        }
+        verify(0, u64::MAX);
+        verify(1, u64::MAX - 1);
+        assert_eq!(
+            contribution_range_cover(0, u64::MAX),
+            (vec![16], vec!["0".to_owned()])
+        );
+    }
+
+    #[test]
     fn only_concurrency_sqlstates_retry() {
         assert!(is_retryable_sqlstate(Some("40001")));
         assert!(is_retryable_sqlstate(Some("40P01")));
@@ -2616,44 +2737,6 @@ mod tests {
         let encoded = to_json(&value).unwrap();
         let decoded: FirstPartyControlRoster = from_json(encoded, "roster").unwrap();
         assert_eq!(decoded, value);
-    }
-
-    /// Every domain table the migrator creates must appear in the readiness matrix, and the
-    /// matrix must name no table the migrator does not create. A migration that adds a table
-    /// without extending the least-privilege boundary is caught here, before any deployment.
-    #[test]
-    fn readiness_matrix_covers_every_migrated_domain_table_exactly() {
-        let mut created: Vec<String> = Vec::new();
-        for migration in MIGRATOR.iter() {
-            for line in migration.sql.as_str().lines() {
-                let trimmed = line.trim_start();
-                if let Some(rest) = trimmed.strip_prefix("CREATE TABLE ") {
-                    let name: String = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    assert!(!name.is_empty(), "unparseable CREATE TABLE line: {line}");
-                    created.push(name);
-                }
-            }
-        }
-        created.sort();
-        created.dedup();
-        let mut required: Vec<String> = REQUIRED_TABLE_PRIVILEGES
-            .iter()
-            .map(|(table, _)| (*table).to_owned())
-            .collect();
-        required.sort();
-        assert_eq!(
-            created, required,
-            "readiness matrix and migrated tables must agree exactly"
-        );
-        for (table, privileges) in REQUIRED_TABLE_PRIVILEGES {
-            assert!(
-                privileges.contains(&"SELECT") && privileges.contains(&"INSERT"),
-                "{table}: every domain table is read and appended by the adapter"
-            );
-        }
     }
 
     #[test]

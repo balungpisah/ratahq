@@ -20,8 +20,9 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+parking_lot = "0.12"
 pretty_assertions.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [lints.rust]
 unsafe_code = "forbid"

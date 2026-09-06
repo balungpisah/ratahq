@@ -593,7 +593,13 @@ impl Store for InMemoryStore {
                     latest.insert(row.record_key.as_str(), row);
                 }
             }
-            let mut page = ContributionProjectionPage::default();
+            let mut page = ContributionProjectionPage {
+                snapshot_revision: state
+                    .service_snapshots
+                    .get(operator.as_str())
+                    .map(|snapshot| snapshot.revision),
+                ..ContributionProjectionPage::default()
+            };
             let mut counts_by_type: BTreeMap<&str, ContributionProjectionCounts> = BTreeMap::new();
             let maximum = usize::from(query.limit) + 1;
             for row in latest.into_values() {
@@ -1276,6 +1282,11 @@ mod tests {
             |fields| fields.signal_type = "é".repeat(129),
             |fields| fields.purpose = "living-record".to_owned(),
             |fields| fields.consent_start = 2,
+            |fields| {
+                fields.consent_start = 1;
+                fields.activity_at = 0;
+            },
+            |fields| fields.activity_at = 2,
         ];
         for change in invalid {
             let mut fields = projection_fields();
@@ -2095,7 +2106,10 @@ mod tests {
                 .contribution_projection(&principal, &projection_query("missing"))
                 .await
                 .unwrap(),
-            ContributionProjectionPage::default()
+            ContributionProjectionPage {
+                snapshot_revision: Some(SnapshotRevision(3)),
+                ..ContributionProjectionPage::default()
+            }
         );
         assert_eq!(
             store

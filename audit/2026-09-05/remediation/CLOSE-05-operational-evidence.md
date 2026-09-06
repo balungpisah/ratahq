@@ -189,7 +189,7 @@ rewrites accompanied by recomputed unkeyed digests. The database remains trusted
 deny contribution UPDATE/DELETE. Full audit reads check gapless sequences and chain continuity.
 No deployment or external production admission is implied.
 
-### SQL-bounded Passport projection correction (2026-09-06)
+### First SQL-bounded Passport correction (historical `53285eb`, 2026-09-06)
 
 The projection now stores validated grant, period, confidentiality, signal-type and lifecycle
 metadata beside every immutable claim version. A metadata-only `contribution_projection_current`
@@ -262,6 +262,139 @@ observability, gate-honesty, production-doc, edge-route and version-contract che
 [Verification record](evidence/passport-projection-verification.json). Both measured stacks
 were torn down and their owned containers/volumes verified absent. No deployment was performed.
 
+### Exact temporal projection and concurrent Passport reads (2026-09-06 UTC)
+
+The follow-up removes the two remaining cardinality-dependent read paths rather than treating
+a fresh ledger as a scaling fix. Eligible claims contribute to 17 exact radix16 ancestors.
+An arbitrary inclusive unsigned-64-bit period decomposes into at most 466 disjoint nodes;
+there is no timestamp rounding or raw-row boundary scan. SQL uses integer `div`, including
+near `u64::MAX`. Each node contains active/disputed counts by signal type and byte-ordered
+eligible-key memberships. Per-node cursor seeks contribute at most `limit + 1` keys to a
+bounded global merge, followed by at most `limit + 1` immutable payload fetches.
+Grant existence remains a separate GiST consent-overlap lookup, including confidential and
+ineligible claims. Activity-within-consent is checked by both Store validation and SQL constraints.
+
+One fenced transaction publishes the immutable batch append, latest metadata, grouped old/new
+count deltas, membership changes, sealed snapshot and durable operation. Net-zero deltas cancel;
+empty count nodes and obsolete memberships are removed. The append uses one `UNNEST` insert,
+and maintenance considers final versions in the batch and indexed prior current rows, not
+historical versions. Full authorization identities are retained and collision-checked beside
+their length-framed, full-width SHA-256 partition key. No PostgreSQL extension is required.
+
+The API now prepares under its service mutex, releases it for SQL and bounded payload decoding,
+then reacquires it and resamples trusted time before final authorization. Opaque prepared/fetched
+values cannot release data directly or cross service instances. Health, current authority and
+the same query are checked again; `prepared_revision <= observed_revision <= current_revision`
+permits coherent overlapping local writes without an equality-retry loop. An observed database
+revision ahead of local authority, or below the prepared revision, refuses. This is not
+multi-replica authorization synchronization or whole-database rollback resistance across restarts.
+
+#### Final storage profiles
+
+Fresh 100,000- and 1,000,000-current-claim datasets were populated through the production Store
+atomic write API, not by inserting derived rows manually. Fixtures use deterministic,
+high-entropy 1,792-byte opaque payloads; returned payloads bind both claim index and lifecycle.
+They are **Store-level fixtures, not HTTP/domain admissions**. Half the timestamps are identical;
+the remainder span one million seconds, with sparse grants, confidentiality and lifecycle states.
+Every request checks exact global counts and page contents. These runs used the M1 Pro
+(16 GiB host RAM), Docker Desktop (8 virtual CPUs), PostgreSQL 17.11 constrained to **1 CPU /
+1 GiB**, release code, the unchanged 8-connection Store pool, 32 readers, 10-second selections
+and 20 seconds of concurrent lifecycle churn.
+
+| Selection | 100k reads/s / p95 ms | 1m reads/s / p95 ms |
+| --- | ---: | ---: |
+| Full unsigned range | 241.7 / 169.1 | 239.1 / 186.2 |
+| Maximal measured cover, 464 nodes | 168.4 / 252.6 | 147.1 / 320.9 |
+| Concentrated single second | 255.8 / 177.2 | 258.2 / 160.0 |
+| Nonaligned spread period, 80 nodes | 209.3 / 196.1 | 113.1 / 371.3 |
+| Sparse grant | 572.6 / 77.9 | 211.2 / 242.7 |
+| Sparse time window, eight payloads | 1,544.1 / 51.7 | 1,413.1 / 56.1 |
+| Cursor past 99% of keys | 255.3 / 177.8 | 252.0 / 177.8 |
+| Exhausted cursor | 2,243.7 / 46.3 | 1,676.3 / 56.2 |
+| Empty activity period | 2,098.8 / 47.7 | 1,831.8 / 54.2 |
+| Missing grant | 3,714.6 / 13.4 | 3,606.0 / 13.8 |
+| Safety including confidential claims | 263.6 / 175.5 | 242.5 / 200.1 |
+| Reads during lifecycle churn | 266.2 / 164.3 | 252.3 / 168.3 |
+
+All twelve phases at both sizes pass the unchanged **32 reads/s / 1,000 ms p95** gates with
+zero correctness errors. These are local regression thresholds, not production SLOs.
+SQL cardinality checks confirm exactly 100,000 / 1,000,000 current claims and 1,542,920 /
+15,429,200 memberships: 17 for each of the 90,760 / 907,600 eligible current claims.
+
+Both custom and generic plans were executed for all eleven static selections at each size.
+None sequentially scans the claim, current-metadata, count or membership tables; small scans of
+the four partition identities and one snapshot row remain legitimate. Membership scans reject
+zero rows after lookup. The largest measured candidate merges are 2,074 / 5,646 metadata rows;
+the bound is `cover_nodes * 201`, **not 201 metadata rows**. Payload fetches never exceed 201,
+and no plan writes temporary blocks.
+
+A forced-custom million-row query initially triggered LLVM JIT and took 1,408 ms. Repeated
+JIT-enabled executions took 41–62 ms versus 4.3–5.5 ms with JIT disabled; the initial startup
+cost was not separately isolated. Store connections now set `jit=off` for this OLTP workload,
+not just in the benchmark. Final profiles were rerun on fresh datasets with that source change.
+The final 464-node custom plan took 5.133 ms, without JIT.
+
+#### Write and storage costs
+
+| Observation | 100k | 1m |
+| --- | ---: | ---: |
+| Atomic batch size | 1,000 claims | 1,000 claims |
+| Batch population rate | 2,211.9 claims/s | 2,238.8 claims/s |
+| Single lifecycle transitions under 32 readers | 119 in 20 s | 113 in 20 s |
+| Transition rate / p95 | 5.94/s / 223.1 ms | 5.62/s / 244.5 ms |
+| Derived projection tables and indexes | 0.602 GiB | 6.019 GiB |
+| Immutable contribution table, indexes and TOAST | 0.255 GiB | 2.545 GiB |
+
+The 17 memberships per eligible claim are a substantial storage/write tradeoff. Sizes are
+after population and exclude WAL, backups and replicas. Batch ingestion and a single lifecycle
+writer under saturated readers are different workloads; neither is individual HTTP admission
+throughput nor an isolated paired measurement of index overhead.
+
+#### Real HTTP integration
+
+The final release API also passed the actual pinned-TLS Caddy stress path with 32 clients:
+90 seconds of writes, 20 seconds of reads, 20 seconds of mixed traffic and 32 replay senders.
+It had **18,096 active claims during reads**, reaching 18,858 after the profile. Passport reads
+reached **206.7/s at 282.5 ms p95**; writes reached 88.5/s at 547.2 ms p95, with a 0.91
+last-third/first-third ratio. Every stress verdict passed, including admission accounting,
+cursor paging, readiness, replay singularity and absence of server errors or restarts.
+Sampled API container memory peaked at 22.8 MiB. The API limit was 2 CPUs / 1 GiB; PostgreSQL
+had 1 GiB and no explicit CPU cap. This is not a million-claim HTTP measurement.
+
+A subsequent actual API restart preserved the same bearer token, limit-one page, full counts,
+cursor and exclusive next page at 18,858 claims. Readiness returned in 0.818 s, including restart
+and polling, and the first read took 72 ms. Independent verification gates were running, so this
+is a correctness smoke, not an isolated startup benchmark.
+
+Evidence: [100k profile](evidence/passport-radix-100k.json),
+[1m profile](evidence/passport-radix-1m.json),
+[100k plans](evidence/passport-radix-100k-plan.json),
+[1m plans](evidence/passport-radix-1m-plan.json),
+[JIT comparison](evidence/passport-radix-jit-comparison.json),
+[HTTP report](evidence/passport-radix-http.json),
+[restart](evidence/passport-radix-restart.json), and
+[physical cardinalities, storage and resource limits](evidence/passport-radix-measurements.json).
+The reproducible driver is `engine/ratahq-store-postgres/examples/passport_scaling.rs`.
+
+The schema checksum changes relative to `53285eb`, while sealed JSON remains v8. This is a
+fresh-ledger cut, not an in-place migration or backfill. Immutable rows remain SELECT/INSERT-only;
+current metadata permits UPDATE, partitions SELECT/INSERT, and counts/memberships
+SELECT/INSERT/UPDATE/DELETE. The two named invoker functions require explicit EXECUTE with
+PUBLIC execution revoked. Runtime readiness and the deployment grant example enforce this split.
+
+Final verification passed `PRODUCTION_CONSUMER_WORKSPACE_OK`: **1,151 tests across 41 result
+groups**, zero failures or skips, with real PostgreSQL/process paths and strict Clippy/fmt.
+The first attempt hit the unchanged 2,400-second Cargo limit with no reported test failures;
+the unchanged retry completed successfully. The focused PostgreSQL gate passed 35 tests,
+service restart/journey suites passed 45, and API concurrency checks passed 3. All ten
+operational/public-contract checks passed. The `RATAHQ_VERSION_BASE=53285eb` rehearsal refused
+both incompatible schema directions, restored the matching backup to readiness, and verified
+cleanup. [Verification record](evidence/passport-radix-verification.json).
+
+The benchmark database, retained schemas and owned volume, HTTP stack, images and scratch
+were removed; the final workspace gate also left no owned process containers or volumes.
+[Cleanup record](evidence/passport-radix-cleanup.json). No deployment was performed.
+
 ### Gate honesty (T06) and admission (T01)
 
 `probe_t06_workspace_gates.py` → `T06_WORKSPACE_GATES_OK`; a zero-passed/all-skipped record is now
@@ -272,10 +405,10 @@ preserved counterexample independently and reports `PROBE_COUNTEREXAMPLES refuse
 
 - **Peak RSS and p95 write time** (PERSIST-07): measured on a developer host (M1 Pro, Docker
   Desktop, release images; see "Sealed-state scaling cut"), not on the `cx23` deployment host.
-  The 512 MiB publication budget is enforced as a preflight predicate; the remaining growth terms
-  (current-selection metadata scans and bounded-page payload size) still need production-host
-  measurement. The SQL projection correction passes explicit local dense-read gates through
-  26,548 current claims, but counts remain proportional to the selected metadata population.
+  The 512 MiB publication budget remains enforced. Bounded payload size, per-cover candidate
+  merges, hot count-node writes and index/ledger storage still need production-host capacity
+  measurements. Local Store profiles pass at 100k and 1m current claims; real HTTP evidence is
+  at 18,096 read-phase claims. Neither establishes a production SLO or million-claim HTTP capacity.
 - **CI runner isolation** (T08): repo-owned hardening only (distinct runner **labels**, declared
   `release` environment, SHA-pinned actions). Labels are not protected groups. Read-only inspection
   found only the legacy `sabrang-ci` runner label and no `release` environment. Protected-group

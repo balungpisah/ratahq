@@ -52,6 +52,8 @@ pub mod security;
 pub mod telemetry;
 
 #[cfg(test)]
+mod passport_concurrency;
+#[cfg(test)]
 mod remediation;
 #[cfg(test)]
 mod test_support;

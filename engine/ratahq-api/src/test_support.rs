@@ -334,7 +334,13 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
 }
 
 pub(crate) async fn initialized_service_at(at: u64) -> PersistedService<InMemoryStore> {
-    let store = InMemoryStore::new();
+    initialized_service_with_store_at(at, InMemoryStore::new()).await
+}
+
+pub(crate) async fn initialized_service_with_store_at<S: ratahq_store::Store>(
+    at: u64,
+    store: S,
+) -> PersistedService<S> {
     let mut service = PersistedService::start(config(at), store).await.unwrap();
     service
         .genesis(

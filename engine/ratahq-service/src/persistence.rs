@@ -169,7 +169,7 @@ impl GenesisCapability {
 /// A service whose registry is written through to a durable store.
 pub struct PersistedService<S: Store> {
     service: RataHqService,
-    store: S,
+    store: Arc<S>,
     operator: ratahq_engine::OperatorPrincipal,
     /// The revision this service last saw. `None` until it has read or written one, which is
     /// also what fences its first write against a row appearing underneath it.
@@ -182,6 +182,61 @@ pub struct PersistedService<S: Store> {
     /// treats `poisoned && !commit_in_flight` as terminal and `poisoned && commit_in_flight` as
     /// ordinary healthy work.
     commit_in_flight: Arc<AtomicBool>,
+}
+
+/// An authorized, instance-bound Passport read. Fetching owns no service borrow or lock.
+/// The token, selection and revision cannot be substituted by callers or exposed via Debug.
+pub struct PreparedPassportRead<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    request: crate::consumer::OwnerPresentedProjectionRequest,
+    query: ratahq_store::ContributionProjectionQuery,
+    revision: SnapshotRevision,
+}
+
+/// An opaque fetched result that must be finalized by its originating service before release.
+pub struct FetchedPassportRead<S: Store> {
+    prepared: PreparedPassportRead<S>,
+    outcome: PassportFetchOutcome,
+}
+
+enum PassportFetchOutcome {
+    Page {
+        revision: Option<SnapshotRevision>,
+        projection: Result<crate::consumer::PassportProjection, ServiceError>,
+    },
+    StoreFailure(ServiceError),
+}
+
+impl<S: Store> PreparedPassportRead<S> {
+    /// Run the store query and decode at most limit + 1 payloads outside the service mutex.
+    /// Even failures remain opaque until final authorization has been checked.
+    pub async fn fetch(self) -> FetchedPassportRead<S> {
+        let outcome = match self
+            .store
+            .contribution_projection(&self.operator, &self.query)
+            .await
+        {
+            Ok(page) => PassportFetchOutcome::Page {
+                revision: page.snapshot_revision,
+                projection: RataHqService::project_contribution_page(
+                    &self.request,
+                    &self.query,
+                    page,
+                ),
+            },
+            Err(error) => {
+                PassportFetchOutcome::StoreFailure(ServiceError::DurableStateUnreadable {
+                    detail: error.to_string(),
+                })
+            }
+        };
+        FetchedPassportRead {
+            prepared: self,
+            outcome,
+        }
+    }
 }
 
 /// Clears the in-flight marker when the commit future completes or is dropped, so a cancelled
@@ -233,7 +288,7 @@ impl<S: Store> PersistedService<S> {
             )?;
             return Ok(Self {
                 service,
-                store,
+                store: Arc::new(store),
                 operator,
                 revision: Some(stored.revision),
                 genesis_approval,
@@ -255,7 +310,7 @@ impl<S: Store> PersistedService<S> {
 
         Ok(Self {
             service,
-            store,
+            store: Arc::new(store),
             operator,
             revision: None,
             genesis_approval,
@@ -1000,25 +1055,89 @@ impl<S: Store> PersistedService<S> {
             .transpose()
     }
 
-    /// Authenticated projection over current digest-verified contribution rows in the store.
-    pub async fn owner_presented_passport_projection(
+    /// Prepare under the owning-service lock, fetch without it, then finalize under that lock
+    /// with a freshly sampled trusted time. An unpublished instance cannot authorize a read.
+    pub fn prepare_passport_read(
         &self,
         presented_token: &str,
         request: crate::consumer::OwnerPresentedProjectionRequest,
         now: u64,
-    ) -> Result<crate::consumer::PassportProjection, ServiceError> {
+    ) -> Result<PreparedPassportRead<S>, ServiceError> {
         self.ensure_not_poisoned()?;
         let query = self
             .service
             .prepare_passport_read(presented_token, &request, now)?;
-        let page = self
-            .store
-            .contribution_projection(&self.operator, &query)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
+        let revision = self
+            .revision
+            .ok_or_else(|| ServiceError::DurableStateUnreadable {
+                detail: "Passport authorization has no durable publication revision".to_owned(),
             })?;
-        RataHqService::project_contribution_page(request, &query, page)
+        Ok(PreparedPassportRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            request,
+            query,
+            revision,
+        })
+    }
+
+    /// Release a fetched success or failure only after reauthorization by the same instance.
+    /// The SQL snapshot may precede intervening local writes, but may neither predate prepare
+    /// nor exceed this instance's published authority. External writers therefore fail closed.
+    pub fn finalize_passport_read(
+        &self,
+        fetched: FetchedPassportRead<S>,
+        now: u64,
+    ) -> Result<crate::consumer::PassportProjection, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "Passport read belongs to a different service instance".to_owned(),
+            });
+        }
+        let query = self.service.prepare_passport_read(
+            &prepared.presented_token,
+            &prepared.request,
+            now,
+        )?;
+        if query != prepared.query {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "Passport authorization changed its selection during fetch".to_owned(),
+            });
+        }
+        match fetched.outcome {
+            PassportFetchOutcome::StoreFailure(error) => Err(error),
+            PassportFetchOutcome::Page {
+                revision,
+                projection,
+            } => {
+                if !matches!((revision, self.revision), (Some(observed), Some(current))
+                    if prepared.revision <= observed && observed <= current)
+                {
+                    return Err(ServiceError::DurableStateUnreadable {
+                        detail: "Passport snapshot is outside the authorized publication interval"
+                            .to_owned(),
+                    });
+                }
+                projection
+            }
+        }
+    }
+
+    /// Authenticated projection for callers with exclusive ownership of the service.
+    /// Shared owners must use prepare/fetch/finalize so the store await and decode do not hold
+    /// their service lock. The trusted clock is sampled both before and after the fetch.
+    pub async fn owner_presented_passport_projection(
+        &self,
+        presented_token: &str,
+        request: crate::consumer::OwnerPresentedProjectionRequest,
+        trusted_now: impl Fn() -> u64,
+    ) -> Result<crate::consumer::PassportProjection, ServiceError> {
+        let prepared = self.prepare_passport_read(presented_token, request, trusted_now())?;
+        let fetched = prepared.fetch().await;
+        self.finalize_passport_read(fetched, trusted_now())
     }
 
     /// Authenticated dispute state from the latest digest-verified claim row.

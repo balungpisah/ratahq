@@ -265,6 +265,15 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         format!(
             "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".contribution_projection_current TO \"{role}\""
         ),
+        format!(
+            "GRANT SELECT, INSERT ON \"{schema}\".contribution_projection_partitions TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".contribution_projection_counts, \"{schema}\".contribution_projection_members TO \"{role}\""
+        ),
+        format!(
+            "GRANT EXECUTE ON FUNCTION \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
+        ),
         // Contextual Passport v2 evidence tables. Each grant mirrors
         // exactly the statements the adapter issues: records are inserted and later UPDATEd by
         // lifecycle advancement and erasure (bytes nulled, tombstone written); transitions and
@@ -339,6 +348,44 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             .record_bytes,
         readiness_records[0].record_bytes,
     );
+    for (offset, state) in [
+        ContributionProjectionState::Disputed,
+        ContributionProjectionState::Ineligible,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut next = readiness_records[0].clone();
+        next.projection.as_mut().unwrap().state = state;
+        append_projection_batch(
+            &store,
+            &readiness_operator,
+            2 + offset as u64,
+            1 + offset as u64,
+            &[next],
+        )
+        .await;
+        let page = store
+            .contribution_projection(
+                &readiness_operator,
+                &projection_query(&readiness_records[0].scope_key),
+            )
+            .await
+            .unwrap();
+        assert!(page.matched_grant);
+        if state == ContributionProjectionState::Ineligible {
+            assert!(page.records.is_empty());
+            assert!(page.counts_by_type.is_empty());
+        } else {
+            assert_eq!(
+                page.counts_by_type["signal"],
+                ContributionProjectionCounts {
+                    active: 0,
+                    disputed: 1
+                }
+            );
+        }
+    }
     let runtime = PgPool::connect_with(runtime_options.clone()).await.unwrap();
     for statement in [
         "UPDATE contribution_records SET record_bytes = record_bytes",
@@ -455,6 +502,16 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("contribution_projection_current", "SELECT"),
         ("contribution_projection_current", "INSERT"),
         ("contribution_projection_current", "UPDATE"),
+        ("contribution_projection_partitions", "SELECT"),
+        ("contribution_projection_partitions", "INSERT"),
+        ("contribution_projection_counts", "SELECT"),
+        ("contribution_projection_counts", "INSERT"),
+        ("contribution_projection_counts", "UPDATE"),
+        ("contribution_projection_counts", "DELETE"),
+        ("contribution_projection_members", "SELECT"),
+        ("contribution_projection_members", "INSERT"),
+        ("contribution_projection_members", "UPDATE"),
+        ("contribution_projection_members", "DELETE"),
         ("evidence_records", "SELECT"),
         ("evidence_records", "INSERT"),
         ("evidence_records", "UPDATE"),
@@ -502,6 +559,8 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("contribution_records", "UPDATE"),
         ("contribution_records", "DELETE"),
         ("contribution_projection_current", "DELETE"),
+        ("contribution_projection_partitions", "UPDATE"),
+        ("contribution_projection_partitions", "DELETE"),
         // Evidence rows are never deleted (erasure is an UPDATE to a tombstone); transitions
         // and delivery bindings are append-only.
         ("evidence_records", "DELETE"),
@@ -522,6 +581,9 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "operations",
             "contribution_records",
             "contribution_projection_current",
+            "contribution_projection_partitions",
+            "contribution_projection_counts",
+            "contribution_projection_members",
             "evidence_records",
             "evidence_transitions",
             "evidence_deliveries",
@@ -550,6 +612,28 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         store.close().await;
         sqlx::query(AssertSqlSafe(format!(
             "REVOKE {privilege} ON \"{schema}\".{table} FROM \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    for function in [
+        "contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT)",
+        "contribution_projection_apply(TEXT, BIGINT, BIGINT)",
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "REVOKE EXECUTE ON FUNCTION \"{schema}\".{function} FROM \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        let store = PostgresStore::connect_runtime_with_options(runtime_options.clone())
+            .await
+            .unwrap();
+        assert!(store.check_runtime_readiness().await.is_err());
+        store.close().await;
+        sqlx::query(AssertSqlSafe(format!(
+            "GRANT EXECUTE ON FUNCTION \"{schema}\".{function} TO \"{role}\""
         )))
         .execute(&admin)
         .await
@@ -885,6 +969,451 @@ fn projection_query(scope_key: &str) -> ContributionProjectionQuery {
         after_record_key: None,
         limit: 200,
     }
+}
+
+async fn append_projection_batch<S: Store>(
+    store: &S,
+    operator: &OperatorPrincipal,
+    revision: u64,
+    previous_records: u64,
+    records: &[ContributionRecordWrite],
+) {
+    let mut next = operation();
+    next.key.idempotency_key = format!("projection-{revision}");
+    next.operation_id = format!("operation.projection-{revision}");
+    assert_eq!(
+        store
+            .put_service_snapshot_and_operation(
+                operator,
+                &service_snapshot(b"projection-state"),
+                SnapshotRevision(revision),
+                &next,
+                0,
+                records,
+                previous_records,
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(revision + 1)
+        },
+    );
+}
+
+fn projection_claim(key: &str, scope: &str, activity: u64) -> ContributionRecordWrite {
+    ContributionRecordWrite {
+        kind: ContributionRecordKind::Claim,
+        record_key: key.to_owned(),
+        scope_key: scope.to_owned(),
+        record_bytes: key.as_bytes().to_vec(),
+        projection: Some(ContributionProjectionFields {
+            activity_at: activity,
+            ..projection_fields()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn temporal_projection_matches_memory_for_arbitrary_ranges_and_sparse_pages() {
+    let harness = required_harness().await;
+    let memory = ratahq_store::InMemoryStore::new();
+    let operator = OperatorPrincipal::new("temporal-ranges").unwrap();
+    let scope = "scope";
+    let mut records = Vec::new();
+    let mut boundaries = vec![0, 1, u64::MAX - 1, u64::MAX];
+    for level in 1..16 {
+        let boundary = 1_u64 << (level * 4);
+        boundaries.extend([boundary - 1, boundary, boundary + 1]);
+    }
+    for (index, activity) in boundaries.iter().copied().enumerate() {
+        records.push(projection_claim(&format!("z-{index:03}"), scope, activity));
+    }
+    // Rejected rows precede and separate valid pages; none may consume the payload budget.
+    for index in 0..512 {
+        let mut record = projection_claim(&format!("a-{index:03}"), scope, 16);
+        let fields = record.projection.as_mut().unwrap();
+        match index % 4 {
+            0 => fields.state = ContributionProjectionState::Ineligible,
+            1 => fields.confidential = true,
+            2 => fields.grant_id = "other-grant".to_owned(),
+            _ => fields.recipient = "other-recipient".to_owned(),
+        }
+        records.push(record);
+    }
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    memory
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    append_projection_batch(&harness.store, &operator, 1, 0, &records).await;
+    append_projection_batch(&memory, &operator, 1, 0, &records).await;
+    let mut ranges = vec![(0, u64::MAX), (1, u64::MAX - 1), (u64::MAX, u64::MAX)];
+    ranges.extend(
+        boundaries
+            .iter()
+            .map(|&time| (time.saturating_sub(1), time)),
+    );
+    for (start, end) in ranges {
+        let mut query = projection_query(scope);
+        query.period_start = start;
+        query.period_end = end;
+        query.limit = 3;
+        loop {
+            let expected = memory
+                .contribution_projection(&operator, &query)
+                .await
+                .unwrap();
+            let actual = harness
+                .store
+                .contribution_projection(&operator, &query)
+                .await
+                .unwrap();
+            assert_eq!(
+                actual, expected,
+                "range {start}..={end}, cursor {:?}",
+                query.after_record_key
+            );
+            assert!(actual.records.len() <= 4);
+            if actual.records.len() <= 3 {
+                break;
+            }
+            query.after_record_key = Some(actual.records[2].record_key.clone());
+        }
+    }
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn temporal_projection_batches_cancel_deltas_and_remove_old_partitions() {
+    let harness = required_harness().await;
+    let memory = ratahq_store::InMemoryStore::new();
+    let operator = OperatorPrincipal::new("temporal-transitions").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    memory
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let initial = vec![
+        projection_claim("a", "scope", 1),
+        projection_claim("b", "scope", 17),
+    ];
+    append_projection_batch(&harness.store, &operator, 1, 0, &initial).await;
+    append_projection_batch(&memory, &operator, 1, 0, &initial).await;
+    let mut disputed = initial[0].clone();
+    disputed.projection.as_mut().unwrap().state = ContributionProjectionState::Disputed;
+    let mut moved = disputed.clone();
+    moved.record_bytes = b"final-moved-version".to_vec();
+    let fields = moved.projection.as_mut().unwrap();
+    fields.activity_at = u64::MAX;
+    fields.grant_id = "moved".to_owned();
+    fields.signal_type = "new-type".to_owned();
+    let mut removed = initial[1].clone();
+    removed.projection.as_mut().unwrap().state = ContributionProjectionState::Ineligible;
+    let batches = [
+        vec![
+            disputed.clone(),
+            initial[0].clone(),
+            disputed,
+            moved.clone(),
+            moved,
+        ],
+        vec![removed],
+    ];
+    let mut previous = 2;
+    for (index, batch) in batches.iter().enumerate() {
+        let revision = 2 + index as u64;
+        append_projection_batch(&harness.store, &operator, revision, previous, batch).await;
+        append_projection_batch(&memory, &operator, revision, previous, batch).await;
+        for grant in ["grant", "moved", "absent"] {
+            for (start, end) in [(0, u64::MAX), (0, 16), (17, 17), (u64::MAX, u64::MAX)] {
+                let mut query = projection_query("scope");
+                query.grant_id = grant.to_owned();
+                query.period_start = start;
+                query.period_end = end;
+                assert_eq!(
+                    harness
+                        .store
+                        .contribution_projection(&operator, &query)
+                        .await
+                        .unwrap(),
+                    memory
+                        .contribution_projection(&operator, &query)
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        // An exact replay after the commit cannot re-apply any counter or membership delta.
+        let mut replay = operation();
+        replay.key.idempotency_key = format!("projection-{revision}");
+        replay.operation_id = format!("operation.projection-{revision}");
+        let mut moved_query = projection_query("scope");
+        moved_query.grant_id = "moved".to_owned();
+        let before_replay = harness
+            .store
+            .contribution_projection(&operator, &moved_query)
+            .await
+            .unwrap();
+        assert!(matches!(
+            harness
+                .store
+                .put_service_snapshot_and_operation(
+                    &operator,
+                    &service_snapshot(b"projection-state"),
+                    SnapshotRevision(revision),
+                    &replay,
+                    0,
+                    batch,
+                    previous,
+                )
+                .await
+                .unwrap(),
+            AtomicServiceOperationOutcome::Existing { .. },
+        ));
+        assert_eq!(
+            harness
+                .store
+                .contribution_projection(&operator, &moved_query)
+                .await
+                .unwrap(),
+            before_replay,
+        );
+        previous += batch.len() as u64;
+    }
+    assert_eq!(
+        harness
+            .store
+            .list_contribution_records(&operator)
+            .await
+            .unwrap(),
+        memory.list_contribution_records(&operator).await.unwrap(),
+    );
+    let before = harness
+        .store
+        .contribution_projection(&operator, &projection_query("scope"))
+        .await
+        .unwrap();
+    assert!(before.matched_grant);
+    assert!(before.counts_by_type.is_empty());
+    // The journal is appended AFTER the derived function completes: this is a genuinely
+    // late failure, not an input rejection before counters and memberships were touched.
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE \"{}\".journal ADD CONSTRAINT refuse_late_append CHECK (false) NOT VALID",
+        harness.schema,
+    )))
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let mut failed = operation();
+    failed.key.idempotency_key = "late-failure".to_owned();
+    failed.operation_id = "operation.late-failure".to_owned();
+    assert!(
+        harness
+            .store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &service_snapshot(b"refused"),
+                SnapshotRevision(4),
+                &failed,
+                0,
+                &initial,
+                previous,
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        harness
+            .store
+            .contribution_projection(&operator, &projection_query("scope"))
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        harness
+            .store
+            .get_operation(&operator, &failed.key)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        harness
+            .store
+            .list_contribution_records(&operator)
+            .await
+            .unwrap(),
+        memory.list_contribution_records(&operator).await.unwrap(),
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn grant_overlap_is_independent_of_eligibility_and_preserves_wide_identities() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("o".repeat(128)).unwrap();
+    let scope = "s".repeat(1024);
+    let mut record = projection_claim(&"k".repeat(1024), &scope, u64::MAX);
+    let fields = record.projection.as_mut().unwrap();
+    fields.grant_id = "g".repeat(512);
+    fields.recipient = "r".repeat(512);
+    fields.consent_start = u64::MAX - 16;
+    fields.confidential = true;
+    fields.state = ContributionProjectionState::Ineligible;
+    let mut query = projection_query(&scope);
+    query.grant_id = fields.grant_id.clone();
+    query.recipient = fields.recipient.clone();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    append_projection_batch(&harness.store, &operator, 1, 0, &[record]).await;
+    for (end, matched) in [
+        (u64::MAX - 17, false),
+        (u64::MAX - 16, true),
+        (u64::MAX, true),
+    ] {
+        query.period_start = end;
+        query.period_end = end;
+        let page = harness
+            .store
+            .contribution_projection(&operator, &query)
+            .await
+            .unwrap();
+        assert_eq!(page.snapshot_revision, Some(SnapshotRevision(2)));
+        assert_eq!(page.matched_grant, matched);
+        assert!(page.records.is_empty());
+        assert!(page.counts_by_type.is_empty());
+    }
+    // Privileged constraint probes are rejected; no fixture writes bypass production upkeep.
+    for table in ["contribution_records", "contribution_projection_current"] {
+        let error = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{}\".{table} SET projection_activity_at = $1::text::numeric WHERE operator_principal = $2",
+            harness.schema,
+        )))
+        .bind((u64::MAX - 17).to_string())
+        .bind(operator.as_str())
+        .execute(&harness.admin)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+    }
+    query.recipient.replace_range(..1, "x");
+    assert!(
+        !harness
+            .store
+            .contribution_projection(&operator, &query)
+            .await
+            .unwrap()
+            .matched_grant
+    );
+    let unseen = OperatorPrincipal::new("unseen").unwrap();
+    assert_eq!(
+        harness
+            .store
+            .contribution_projection(&unseen, &query)
+            .await
+            .unwrap()
+            .snapshot_revision,
+        None,
+    );
+    let mut framed_a = projection_claim("framed-one", "a", 16);
+    framed_a.projection.as_mut().unwrap().grant_id = "bc".to_owned();
+    let mut framed_b = projection_claim("framed-two", "ab", 16);
+    framed_b.projection.as_mut().unwrap().grant_id = "c".to_owned();
+    append_projection_batch(&harness.store, &operator, 2, 1, &[framed_a, framed_b]).await;
+    for (scope, grant, key) in [("a", "bc", "framed-one"), ("ab", "c", "framed-two")] {
+        let mut query = projection_query(scope);
+        query.grant_id = grant.to_owned();
+        let page = harness
+            .store
+            .contribution_projection(&operator, &query)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.records
+                .iter()
+                .map(|record| record.record_key.as_str())
+                .collect::<Vec<_>>(),
+            [key]
+        );
+        assert_eq!(
+            page.counts_by_type["signal"],
+            ContributionProjectionCounts {
+                active: 1,
+                disputed: 0
+            }
+        );
+        assert_eq!(page.snapshot_revision, Some(SnapshotRevision(3)));
+    }
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn projection_revision_counts_and_payload_share_one_snapshot_under_writes() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("coherent-projection").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let writer = harness.store.clone();
+    let writer_operator = operator.clone();
+    let task = tokio::spawn(async move {
+        for revision in 1..=32_u64 {
+            let mut record = projection_claim("only", "scope", 16);
+            record.record_bytes = (revision + 1).to_be_bytes().to_vec();
+            if (revision + 1) % 2 == 1 {
+                record.projection.as_mut().unwrap().state = ContributionProjectionState::Disputed;
+            }
+            append_projection_batch(&writer, &writer_operator, revision, revision - 1, &[record])
+                .await;
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut reads = 0;
+    while reads < 64 || !task.is_finished() {
+        let page = harness
+            .store
+            .contribution_projection(&operator, &projection_query("scope"))
+            .await
+            .unwrap();
+        let revision = page.snapshot_revision.unwrap().0;
+        if revision == 1 {
+            assert!(!page.matched_grant);
+            assert!(page.records.is_empty());
+            assert!(page.counts_by_type.is_empty());
+        } else {
+            assert!(page.matched_grant);
+            assert_eq!(page.records.len(), 1);
+            assert_eq!(page.records[0].record_bytes, revision.to_be_bytes());
+            assert_eq!(
+                page.counts_by_type["signal"],
+                ContributionProjectionCounts {
+                    active: u64::from(revision % 2 == 0),
+                    disputed: u64::from(revision % 2 == 1),
+                }
+            );
+        }
+        reads += 1;
+        tokio::task::yield_now().await;
+    }
+    task.await.unwrap();
+    harness.teardown().await;
 }
 
 #[tokio::test]
@@ -1492,7 +2021,10 @@ async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_
         format!("CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"),
         format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\""),
         format!(
-            "GRANT SELECT ON \"{schema}\"._sqlx_migrations, \"{schema}\".contribution_records, \"{schema}\".contribution_projection_current TO \"{role}\""
+            "GRANT SELECT ON \"{schema}\"._sqlx_migrations, \"{schema}\".service_snapshots, \"{schema}\".contribution_records, \"{schema}\".contribution_projection_current, \"{schema}\".contribution_projection_partitions, \"{schema}\".contribution_projection_counts, \"{schema}\".contribution_projection_members TO \"{role}\""
+        ),
+        format!(
+            "GRANT EXECUTE ON FUNCTION \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT) TO \"{role}\""
         ),
         format!(
             "CREATE FUNCTION \"{schema}\".projection_snapshot_gate() RETURNS boolean \

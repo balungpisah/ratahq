@@ -1,0 +1,10 @@
+{
+  "benchmark_containers": [],
+  "benchmark_volumes": [],
+  "http_containers": [],
+  "http_volumes": [],
+  "http_networks": [],
+  "http_image_tags": [],
+  "scratch_removed": true,
+  "version_rehearsal_cleanup_verified": true
+}

@@ -181,6 +181,8 @@ pub struct ContributionProjectionCounts {
 /// eligible matches irrespective of cursor; rows contain at most limit + 1 payloads.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContributionProjectionPage {
+    /// Operator publication revision observed in the same snapshot as counts and payloads.
+    pub snapshot_revision: Option<SnapshotRevision>,
     pub matched_grant: bool,
     pub counts_by_type: std::collections::BTreeMap<String, ContributionProjectionCounts>,
     pub records: Vec<StoredContributionRecord>,
@@ -226,6 +228,9 @@ pub fn check_contribution_projection_fields(
     check_contribution_projection_text(&fields.signal_type, "signal type", 256)?;
     if fields.consent_start > fields.consent_end {
         return refused("contribution consent period starts after it ends");
+    }
+    if fields.activity_at < fields.consent_start || fields.activity_at > fields.consent_end {
+        return refused("contribution activity must lie within its consent period");
     }
     Ok(())
 }
@@ -811,7 +816,8 @@ pub trait Store: Send + Sync {
     /// recipient and overlapping consent period before checking eligibility. Confidential
     /// claims are eligible only for safety; activity must lie within the requested period.
     /// Counts ignore the cursor; rows are ordered by record key using Rust byte ordering
-    /// and bounded to limit + 1. Verify every returned payload's digest.
+    /// and bounded to limit + 1. Verify every returned payload's digest. Return the operator
+    /// snapshot revision from that same snapshot, including when the selection is empty.
     fn contribution_projection(
         &self,
         operator: &OperatorPrincipal,

@@ -1,0 +1,13 @@
+{
+  "current_claims": 18858,
+  "retained_token_survived": true,
+  "first_page_counts_and_cursor_preserved": true,
+  "exclusive_next_page_preserved": true,
+  "readiness_statuses": [
+    502,
+    200
+  ],
+  "restart_and_readiness_seconds": 0.818,
+  "post_restart_read_seconds": 0.072,
+  "timing_scope": "Correctness smoke while independent verification gates ran; not an isolated startup benchmark."
+}

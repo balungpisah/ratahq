@@ -1893,7 +1893,7 @@ fn projection_request() -> OwnerPresentedProjectionRequest {
 
 async fn affirmation_count(service: &PersistedService<InMemoryStore>, token: &str) -> u32 {
     service
-        .owner_presented_passport_projection(token, projection_request(), NOW)
+        .owner_presented_passport_projection(token, projection_request(), || NOW)
         .await
         .unwrap()
         .counts_by_type
@@ -2055,7 +2055,7 @@ async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
         ("claim-中", ContributionClaimState::Active, false, None),
     ] {
         let page = service
-            .owner_presented_passport_projection(&token, request.clone(), NOW)
+            .owner_presented_passport_projection(&token, request.clone(), || NOW)
             .await
             .unwrap();
         assert_eq!(
@@ -2077,7 +2077,7 @@ async fn passport_pages_keep_global_counts_and_latest_lifecycle_dispositions() {
         request.after_claim_id = Some(claim_id.to_owned());
     }
     let exhausted = service
-        .owner_presented_passport_projection(&token, request, NOW)
+        .owner_presented_passport_projection(&token, request, || NOW)
         .await
         .unwrap();
     assert!(exhausted.signals.is_empty());
@@ -2133,7 +2133,7 @@ async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
             ends_at_unix_seconds: NOW - 10,
         };
         let projection = service
-            .owner_presented_passport_projection(&token, request, NOW)
+            .owner_presented_passport_projection(&token, request, || NOW)
             .await
             .unwrap();
         assert_eq!(
@@ -2165,7 +2165,7 @@ async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
         ends_at_unix_seconds: NOW + 100,
     };
     let empty = service
-        .owner_presented_passport_projection(&token, request.clone(), NOW)
+        .owner_presented_passport_projection(&token, request.clone(), || NOW)
         .await
         .unwrap();
     assert!(empty.signals.is_empty());
@@ -2187,7 +2187,7 @@ async fn passport_keeps_purpose_confidentiality_and_empty_match_semantics() {
         }
         assert!(matches!(
             service
-                .owner_presented_passport_projection(&token, refused, NOW)
+                .owner_presented_passport_projection(&token, refused, || NOW)
                 .await,
             Err(ServiceError::ConsumerRefused {
                 code: "owner-presentation-refused",
@@ -2494,7 +2494,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
         .unwrap();
     assert_eq!(affirmation_count(&restarted, &token).await, 1);
     let projection = restarted
-        .owner_presented_passport_projection(&token, projection_request(), NOW)
+        .owner_presented_passport_projection(&token, projection_request(), || NOW)
         .await
         .unwrap();
     assert_eq!(projection.counts_by_type["test:affirmation/v1"].disputed, 1);

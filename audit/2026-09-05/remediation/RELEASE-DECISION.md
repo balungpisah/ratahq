@@ -5,6 +5,10 @@ excluded path and every intentionally unpromoted candidate after two remediation
 independent review. Tested revision: working tree on top of base `294c4724462ac0d54a7b25e5b5a1e112a37dc86b`
 (uncommitted; commit deliberately withheld until asked).
 
+Later Passport scaling changes and their current local measurements are recorded separately in
+[CLOSE-05](CLOSE-05-operational-evidence.md). They do not replace the original independent review
+or authorize deployment; the original review dispositions and external release gates remain.
+
 ## What is safe to say
 
 - The **current public consumer contract** has repository repairs and review evidence for
@@ -83,7 +87,8 @@ rollback resistance. None of these can be closed from this repository.
 | Evidence tombstone `ratahq-evidence-tombstone/2` | v1 has no retained-field MAC and is refused | Candidate only. Authenticate the complete retained tombstone before deleting the original entry. Available authenticated entries and pending erasures can complete into v2. Already-erased v1 rows cannot be safely upgraded from their untrusted bytes: refuse candidate startup and recover from trusted source material under an explicit migration decision; do not attach a new MAC or reconstruct erased content automatically. Old readers likewise reject v2's new required field. Keep code, database backup and attestation secret matched on rollback. |
 | Population campaign schema v2 (`unpaired-dense-family`) | v1 reports still replay | Frozen v1 bytes untouched. |
 | Backup manifest `schema_version: 2`, holder `application_name`, lock fd closed in children | v1 manifests restore unchanged | Operational only. |
-| Passport selection columns and transactional `contribution_projection_current` table | Pre-projection v8 has a different embedded schema checksum | Fresh ledger, not an in-place migration or backfill. Sealed JSON remains v8. Preserve the matching old image and whole-database backup; rehearse with `RATAHQ_VERSION_BASE=6787ba2`. Immutable contribution rows retain SELECT/INSERT-only runtime grants; only the derived current metadata index gains UPDATE. |
+| First Passport selection columns and transactional current metadata index (`53285eb`) | Pre-projection v8 has a different embedded schema checksum | Historical fresh-ledger cut; sealed JSON remains v8. Preserve the matching old image and whole-database backup. Its rehearsal used `RATAHQ_VERSION_BASE=6787ba2`. |
+| Exact temporal counts, eligible memberships and projection maintenance functions | The first indexed v8 ledger (`53285eb`) has a different embedded schema checksum | Fresh ledger, not an in-place migration or backfill. Sealed JSON remains v8; rehearse with `RATAHQ_VERSION_BASE=53285eb`. Immutable rows stay SELECT/INSERT-only; current metadata gains UPDATE, partitions SELECT/INSERT, and counts/memberships SELECT/INSERT/UPDATE/DELETE. Grant the two named invoker functions EXECUTE and revoke PUBLIC execution. Preserve old image and complete old database together. |
 | Readiness reads `commit_in_flight` next to poison | none | Process restart applies it. |
 | Actions pinned to commit SHAs | tags | Update pins by reviewed change. |
 

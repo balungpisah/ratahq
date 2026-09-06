@@ -389,14 +389,16 @@ async fn get_passport_projection<S: Store>(
     ApiPath(subject): ApiPath<String>,
     ApiQuery(query): ApiQuery<PassportProjectionQuery>,
 ) -> Result<Json<ratahq_service::PassportProjection>, ApiError> {
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_passport_read(token.expose_to_service(), query.into_request(subject), now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
     let (service, now) = state.lock_for_authorized_now().await?;
     service
-        .owner_presented_passport_projection(
-            token.expose_to_service(),
-            query.into_request(subject),
-            now,
-        )
-        .await
+        .finalize_passport_read(fetched, now)
         .map(Json)
         .map_err(map_protected_error)
 }

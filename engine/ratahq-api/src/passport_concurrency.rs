@@ -1,0 +1,413 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+use axum::{Router, body::Body, http::StatusCode};
+use ratahq_engine::{
+    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
+    OperatorPrincipal,
+};
+use ratahq_service::{
+    AffectedParties, ContributionClaimEnvelope, ContributionClaimType, ContributionEvidenceKind,
+    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+    SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
+};
+use ratahq_store::{
+    AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionPage,
+    ContributionProjectionQuery, ContributionRecordKind, ContributionRecordWrite, InMemoryStore,
+    JournalRecord, OperationKey, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store,
+    StoreError, StoredContributionRecord, StoredServiceSnapshot,
+};
+use serde_json::json;
+use tokio::sync::Semaphore;
+
+use crate::{
+    consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
+    test_support::{
+        PUBLIC_ISSUER, assertion, command_request, exchange_token,
+        initialized_service_with_store_at, request, send,
+    },
+};
+
+const NOW: u64 = 1_700_000_000;
+const READ_PATH: &str = "/api/v1/passport/subjects/subject/projection?owner_presentation_grant_id=grant&purpose=living_record&recipient=recipient&period_starts_at_unix_seconds=1699999900&period_ends_at_unix_seconds=1700000100";
+const DEADLINE: Duration = Duration::from_secs(15);
+
+struct ReadGate {
+    entered: Semaphore,
+    release: Semaphore,
+    enabled: AtomicBool,
+    fail: AtomicBool,
+}
+
+impl ReadGate {
+    fn new() -> Self {
+        Self {
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+            enabled: AtomicBool::new(false),
+            fail: AtomicBool::new(false),
+        }
+    }
+
+    async fn wait_for_reads(&self, count: u32) {
+        tokio::time::timeout(DEADLINE, self.entered.acquire_many(count))
+            .await
+            .expect("Passport reads did not overlap at the store")
+            .unwrap()
+            .forget();
+    }
+}
+
+// Deliberately not Clone: detached reads retain the owner's Arc, not cloned store adapters.
+struct GatedStore {
+    inner: InMemoryStore,
+    gate: Arc<ReadGate>,
+}
+
+impl Store for GatedStore {
+    async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
+        self.inner.put_roster(roster).await
+    }
+    async fn get_roster(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
+        self.inner.get_roster(operator).await
+    }
+    async fn put_service_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<SnapshotRevision, StoreError> {
+        self.inner
+            .put_service_snapshot(operator, snapshot, expected)
+            .await
+    }
+    async fn get_service_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+        self.inner.get_service_snapshot(operator).await
+    }
+    async fn put_service_snapshot_and_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot: &SealedServiceSnapshot,
+        expected: SnapshotRevision,
+        operation: &OperationRecord,
+        prune_before_unix_seconds: u64,
+        records: &[ContributionRecordWrite],
+        expected_record_count: u64,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        self.inner
+            .put_service_snapshot_and_operation(
+                operator,
+                snapshot,
+                expected,
+                operation,
+                prune_before_unix_seconds,
+                records,
+                expected_record_count,
+            )
+            .await
+    }
+    async fn list_contribution_records(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        self.inner.list_contribution_records(operator).await
+    }
+    async fn contribution_chain_head(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Option<ContributionChainHead>, StoreError> {
+        self.inner.contribution_chain_head(operator).await
+    }
+    async fn latest_contribution_record(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        record_key: &str,
+    ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        self.inner
+            .latest_contribution_record(operator, kind, record_key)
+            .await
+    }
+    async fn first_contribution_record_in_scope(
+        &self,
+        operator: &OperatorPrincipal,
+        kind: ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        self.inner
+            .first_contribution_record_in_scope(operator, kind, scope_key)
+            .await
+    }
+    async fn contribution_projection(
+        &self,
+        operator: &OperatorPrincipal,
+        query: &ContributionProjectionQuery,
+    ) -> Result<ContributionProjectionPage, StoreError> {
+        let result = if self.gate.fail.load(Ordering::SeqCst) {
+            Err(StoreError::Backend {
+                reason: "injected Passport read failure".to_owned(),
+            })
+        } else {
+            self.inner.contribution_projection(operator, query).await
+        };
+        if self.gate.enabled.load(Ordering::SeqCst) {
+            self.gate.entered.add_permits(1);
+            self.gate.release.acquire().await.unwrap().forget();
+        }
+        result
+    }
+    async fn get_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        key: &OperationKey,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.inner.get_operation(operator, key).await
+    }
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.inner.get_operation_by_id(operator, operation_id).await
+    }
+    async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
+        self.inner.put_snapshot(snapshot).await
+    }
+    async fn get_snapshot(
+        &self,
+        consumer_id: &str,
+        epoch: &str,
+    ) -> Result<Option<ObservationSnapshot>, StoreError> {
+        self.inner.get_snapshot(consumer_id, epoch).await
+    }
+    async fn put_manifest(&self, manifest: &MechanismManifest) -> Result<(), StoreError> {
+        self.inner.put_manifest(manifest).await
+    }
+    async fn get_manifest(&self, digest: &str) -> Result<Option<MechanismManifest>, StoreError> {
+        self.inner.get_manifest(digest).await
+    }
+    async fn put_artifact(&self, artifact: &ExecutionArtifact) -> Result<String, StoreError> {
+        self.inner.put_artifact(artifact).await
+    }
+    async fn get_artifact(&self, digest: &str) -> Result<Option<ExecutionArtifact>, StoreError> {
+        self.inner.get_artifact(digest).await
+    }
+    async fn journal(&self, after: u64, limit: usize) -> Result<Vec<JournalRecord>, StoreError> {
+        self.inner.journal(after, limit).await
+    }
+}
+
+struct Fixture {
+    app: Router,
+    state: ConsumerAppState<GatedStore>,
+    gate: Arc<ReadGate>,
+    clock: Arc<AtomicU64>,
+    token: String,
+}
+
+async fn fixture() -> Fixture {
+    let gate = Arc::new(ReadGate::new());
+    let service = initialized_service_with_store_at(
+        NOW,
+        GatedStore {
+            inner: InMemoryStore::new(),
+            gate: Arc::clone(&gate),
+        },
+    )
+    .await;
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let state = ConsumerAppState::for_test(
+        service,
+        PUBLIC_ISSUER,
+        Arc::clone(&clock),
+        SERVICE_LOCK_WAIT,
+    )
+    .unwrap();
+    let app = consumer_router(state.clone());
+    let manager = exchange_token(&app, NOW).await;
+    let (status, _, body) = send(
+        &app,
+        command_request(
+            "/api/v1/management/applications",
+            json!({"created_at_unix_seconds": NOW, "application_id": "application-http-consumer"}),
+            &manager,
+            "passport-concurrency-onboard",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(&app, request(
+        "POST", "/api/v1/token",
+        json!({
+            "client_id": "client-http-consumer",
+            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            "client_assertion": assertion("client-http-consumer", "consumer-http-key", 12, NOW, 120),
+        }).to_string(),
+        None,
+    )).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = body["access_token"].as_str().unwrap().to_owned();
+    state
+        .shared_service()
+        .lock()
+        .await
+        .submit_typed_claim(
+            &token,
+            SubmitTypedClaimCommand {
+                idempotency_key: "passport-concurrency-claim".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                claim: claim(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    gate.enabled.store(true, Ordering::SeqCst);
+    Fixture {
+        app,
+        state,
+        gate,
+        clock,
+        token,
+    }
+}
+
+fn claim() -> TypedContributionClaim {
+    TypedContributionClaim {
+        claim_id: "claim-concurrent".to_owned(),
+        signal_type: "test:affirmation/v1".to_owned(),
+        evidence_kind: ContributionEvidenceKind::HumanTestimony,
+        category: ContributionClaimType::Affirmation,
+        origin: ContributionOrigin::Human,
+        envelope: ContributionClaimEnvelope {
+            actor: "actor".to_owned(),
+            subject: "subject".to_owned(),
+            protected_origin_attribution: "origin".to_owned(),
+            activity_context: "context".to_owned(),
+            witness_source: "source".to_owned(),
+            vantage: Some(TestimonyVantage::Direct),
+            authority: "authority".to_owned(),
+            audience_purpose: ContributionPurpose::LivingRecord,
+            evidence_uris: vec!["test://evidence/affirmation".to_owned()],
+            known_gaps: "none".to_owned(),
+            activity_at_unix_seconds: NOW - 10,
+            observed_at_unix_seconds: NOW - 9,
+            claimed_at_unix_seconds: NOW - 8,
+            book_open_at_unix_seconds: NOW - 20,
+            consent_grant_id: "grant".to_owned(),
+            consent_recipient: "recipient".to_owned(),
+            consent_period: ContributionPeriod {
+                starts_at_unix_seconds: NOW - 100,
+                ends_at_unix_seconds: NOW + 100,
+            },
+            contest_path: "contest".to_owned(),
+            sensitivity: ContributionSensitivity::MemberVisible,
+            processing_basis: "basis".to_owned(),
+            jurisdiction: "jurisdiction".to_owned(),
+            affected_parties: AffectedParties::Available(vec![]),
+            accountable_operator: "operator".to_owned(),
+        },
+        domain: None,
+        claim_text: None,
+        basis: None,
+        modifier: None,
+        stake: None,
+        outcome: None,
+        criteria: None,
+        role_label: None,
+        period: None,
+        assisted_by: None,
+        supersedes: None,
+        value: Some(json!({"expression": "negative"})),
+        incentive_context: None,
+    }
+}
+
+fn spawn_read(
+    fixture: &Fixture,
+) -> tokio::task::JoinHandle<(StatusCode, axum::http::HeaderMap, serde_json::Value)> {
+    let app = fixture.app.clone();
+    let token = fixture.token.clone();
+    tokio::spawn(
+        async move { send(&app, request("GET", READ_PATH, Body::empty(), Some(&token))).await },
+    )
+}
+
+#[tokio::test]
+async fn passport_http_reads_overlap_and_completed_writes_do_not_restart_them() {
+    let fixture = fixture().await;
+    let first = spawn_read(&fixture);
+    let second = spawn_read(&fixture);
+    fixture.gate.wait_for_reads(2).await;
+
+    // This real token exchange commits while both SQL snapshots are held in flight.
+    let _manager = tokio::time::timeout(DEADLINE, exchange_token(&fixture.app, NOW))
+        .await
+        .expect("an unrelated token write was blocked by Passport reads");
+
+    fixture.gate.release.add_permits(2);
+    for read in [first, second] {
+        let (status, _, body) = tokio::time::timeout(DEADLINE, read)
+            .await
+            .expect("read retried instead of accepting its coherent snapshot")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["signals"][0]["claim"]["claim_id"], "claim-concurrent");
+        assert_eq!(body["counts_by_type"]["test:affirmation/v1"]["active"], 1);
+    }
+}
+
+#[tokio::test]
+async fn passport_http_resamples_trusted_time_after_fetch_including_failures() {
+    for failed_fetch in [false, true] {
+        let fixture = fixture().await;
+        fixture.gate.fail.store(failed_fetch, Ordering::SeqCst);
+        let read = spawn_read(&fixture);
+        fixture.gate.wait_for_reads(1).await;
+        fixture.clock.store(NOW + 600, Ordering::SeqCst);
+        fixture.gate.release.add_permits(1);
+        let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], "invalid-token");
+        assert!(body.get("signals").is_none());
+    }
+}
+
+#[tokio::test]
+async fn passport_http_rechecks_time_after_waiting_to_finalize() {
+    let fixture = fixture().await;
+    let mut read = Box::pin(send(
+        &fixture.app,
+        request("GET", READ_PATH, Body::empty(), Some(&fixture.token)),
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(read.as_mut().poll(&mut context), Poll::Pending));
+    fixture.gate.wait_for_reads(1).await;
+    let guard = tokio::time::timeout(DEADLINE, fixture.state.shared_service().lock())
+        .await
+        .expect("the Passport fetch retained the service lock");
+    fixture.gate.release.add_permits(1);
+    // Drive through decode into the held finalize lock before advancing the clock.
+    assert!(matches!(read.as_mut().poll(&mut context), Poll::Pending));
+    fixture.clock.store(NOW + 600, Ordering::SeqCst);
+    drop(guard);
+    let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "invalid-token");
+}

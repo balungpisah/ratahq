@@ -1,0 +1,147 @@
+{
+  "base_revision": "53285eb",
+  "recorded_utc": "2026-09-06T17:40:39Z",
+  "environment": {
+    "host": {
+      "os": "26.5",
+      "architecture": "arm64",
+      "memory_bytes": 17179869184
+    },
+    "docker": "8 8319770624 Docker Desktop",
+    "postgres_container": "name=/ratahq-passport-scaling-1788709678 image=sha256:051f7b7b3abdd564d5d1bd1e8c4b9c1b6e77087d1dd22020ede611c096a272e0 nano_cpus=1000000000 memory_bytes=1073741824"
+  },
+  "postgres_version": "17.11",
+  "store_connection_profile": {
+    "max_connections": 8,
+    "jit": "off"
+  },
+  "store_fixture": {
+    "payload_bytes": 1792,
+    "payload_encoding": "deterministic high-entropy opaque bytes, index and lifecycle marker bound to returned records",
+    "population": "production Store atomic batches; not HTTP/domain admissions",
+    "concentrated_fraction": "one half at 1700000000, remainder spread across 1000000 seconds",
+    "read_workers": 32,
+    "phase_seconds": 10,
+    "churn_seconds": 20,
+    "limits": {
+      "min_read_rps": 32,
+      "max_read_p95_ms": 1000,
+      "page_limit": 200,
+      "maximum_payloads": 201,
+      "maximum_cover_nodes": 466,
+      "measured_maximum_cover_nodes": 464
+    }
+  },
+  "catalog": [
+    {
+      "schema": "passport_scaling_16736_1788714065342297000",
+      "actual_after_churn": {
+        "current_claims": 100000,
+        "historical_rows": 100240,
+        "membership_rows": 1542920,
+        "eligible_root_count": 90760,
+        "snapshot_revision": 221
+      },
+      "population": {
+        "batch_size": 1000,
+        "claims_per_second": 2211.8531325449294,
+        "new_claims": 100000,
+        "seconds": 45.210958417,
+        "surface": "production Store atomic batch writes; not individual HTTP admissions"
+      },
+      "concurrent_writes": {
+        "committed_lifecycle_transitions": 119,
+        "p95_ms": 223.094,
+        "seconds": 20.02033775,
+        "transitions_per_second": 5.943955665782911
+      },
+      "projection_total_bytes": 646586368,
+      "immutable_records_total_bytes": 273375232
+    },
+    {
+      "schema": "passport_scaling_36441_1788714438762867000",
+      "actual_after_churn": {
+        "current_claims": 1000000,
+        "historical_rows": 1000228,
+        "membership_rows": 15429200,
+        "eligible_root_count": 907600,
+        "snapshot_revision": 1115
+      },
+      "population": {
+        "batch_size": 1000,
+        "claims_per_second": 2238.8011577693105,
+        "new_claims": 1000000,
+        "seconds": 446.667626792,
+        "surface": "production Store atomic batch writes; not individual HTTP admissions"
+      },
+      "concurrent_writes": {
+        "committed_lifecycle_transitions": 113,
+        "p95_ms": 244.548875,
+        "seconds": 20.102508417,
+        "transitions_per_second": 5.621189040490081
+      },
+      "projection_total_bytes": 6462775296,
+      "immutable_records_total_bytes": 2732728320
+    }
+  ],
+  "storage_limit": "Table/index/TOAST bytes after population; excludes WAL, backups and replica copies. Not a paired write-overhead comparison.",
+  "http": {
+    "containers": [
+      {
+        "name": "/ratahq-local-20260906161105-51966-ratahq-1",
+        "image_id": "sha256:9aad4c8e23e5be5db350107ee80f454f13f84377ef4e583d4e4a4a8d61f2fc24",
+        "image_ref": "ratahq-local-20260906161105-51966-runtime:local",
+        "nano_cpus": 2000000000,
+        "memory_bytes": 1073741824,
+        "oom_killed": false,
+        "restart_count": 0
+      },
+      {
+        "name": "/ratahq-local-20260906161105-51966-postgres-1",
+        "image_id": "sha256:051f7b7b3abdd564d5d1bd1e8c4b9c1b6e77087d1dd22020ede611c096a272e0",
+        "image_ref": "postgres:17-bookworm",
+        "nano_cpus": 0,
+        "memory_bytes": 1073741824,
+        "oom_killed": false,
+        "restart_count": 0
+      },
+      {
+        "name": "/ratahq-local-20260906161105-51966-caddy-1",
+        "image_id": "sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d",
+        "image_ref": "caddy:2.10-alpine",
+        "nano_cpus": 0,
+        "memory_bytes": 268435456,
+        "oom_killed": false,
+        "restart_count": 0
+      },
+      {
+        "name": "/ratahq-local-20260906161105-51966-shell-1",
+        "image_id": "sha256:b18249406a4f0bfcf31716e3b31e280e02e4909cf3616e8828c954ca8828a04b",
+        "image_ref": "ratahq-local-20260906161105-51966-shell:local",
+        "nano_cpus": 1000000000,
+        "memory_bytes": 268435456,
+        "oom_killed": false,
+        "restart_count": 0
+      }
+    ],
+    "runtime_image_replacement_readiness": {
+      "status": 200,
+      "body": "{\"status\":\"ready\"}",
+      "image": "sha256:9aad4c8e23e5be5db350107ee80f454f13f84377ef4e583d4e4a4a8d61f2fc24"
+    },
+    "read_phase_current_claims": 18096,
+    "final_current_claims": 18858,
+    "report": "passport-radix-http.json",
+    "scale_limit": "HTTP authentication/domain/edge measurements are at 18096 read-phase claims, not at one million claims."
+  },
+  "plan_evidence": {
+    "custom_and_generic_cases_per_scale": 22,
+    "no_claim_table_sequential_scans": true,
+    "no_membership_rows_rejected": true,
+    "payload_rows_at_most": 201,
+    "temporary_blocks_written": 0,
+    "maximum_metadata_candidates_at_100k": 2074,
+    "maximum_metadata_candidates_at_1m": 5646
+  },
+  "deployment_performed": false
+}

@@ -202,19 +202,49 @@ idempotency ledger moved out of the sealed snapshot: token exchange p50 148 ms; 
 flat across 90 s (per-10 s buckets 86–123/s, p50 281 ms, p99 711 ms) reaching 9,675 signals while
 the sealed snapshot stayed at 63 KB (revision 9,712; 9,675 contribution rows and 9,676 operation
 rows live in their own tables). Peak API RSS 33 MiB. Commits no longer re-seal claim history.
-The first DB-backed read cut then regressed dense Passport reads to 2.8/s at roughly 10,000
-claims because it transferred and decoded the whole subject for every page. The current
-projection cut stores service-validated selection metadata beside each immutable claim version
-and atomically maintains a metadata-only `contribution_projection_current` row per scoped claim.
-One PostgreSQL statement matches authorization and eligibility, counts the complete selection
-independently of the cursor, and fetches only `limit + 1` payloads through indexed pointers.
-It neither sorts historical versions nor materializes the subject's full payload set.
-Reads and writes still serialize on one service lock. Measured profiles and remaining
-limits are recorded in `audit/2026-09-05/remediation/CLOSE-05-operational-evidence.md`.
-Three consecutive one-subject profiles reached 8,557, 16,953 and 26,548 active claims during
-their read phases: 48.2–53.6 Passport reads/s, p95 729–767 ms, and sampled API container peaks
-of 11.7–13.4 MiB. All pass the unchanged 32/s and 1000 ms read gates. Each limit-200 execution
-plan fetched 201 payload rows without temporary-file spill; counts still scan current metadata.
+The first DB-backed read cut regressed dense Passport reads to 2.8/s at roughly 10,000 claims
+because it transferred and decoded the whole subject for every page. The first indexed correction
+(`53285eb`) fetched only `limit + 1` payloads but still scanned current metadata for counts and
+serialized reads with writes. Its three dense profiles reached 8,557, 16,953 and 26,548 active
+claims during reads: 48.2–53.6 reads/s and p95 729–767 ms.
+
+The current cut transactionally maintains exact radix16 temporal counts and eligible-key
+memberships alongside the latest metadata pointer. An arbitrary inclusive unsigned-64-bit period
+has at most 466 disjoint cover nodes; count lookups no longer scan the subject's current claims.
+Each node seeks directly past the byte-ordered cursor and contributes at most `limit + 1` eligible
+keys. The global merge precedes payload fetching, so only `limit + 1` payloads are transferred
+and decoded. Metadata candidates are bounded by `cover_nodes * (limit + 1)`, not just the page
+size. A separate GiST consent-overlap lookup preserves grant existence even when every matching
+claim is ineligible or confidential.
+Store connections set PostgreSQL `jit=off`: a wide custom plan must not compile LLVM code for
+these bounded indexed probes. This is the runtime session profile, not benchmark-only tuning.
+
+The API holds its service mutex only for preparation and final authorization. SQL and bounded
+payload decoding run outside it. Finalization resamples trusted time, checks current authority
+and health, and requires the database snapshot revision to lie between the prepared and current
+local revisions. Coherent older data from an overlapping local write is allowed; stale authority,
+a different service instance, a revision below the prepared revision, or an externally advanced
+database fails closed. This does not detect a whole-database rollback across process restarts.
+
+This trades storage and transactional write work for bounded reads: each eligible current claim
+has 17 temporal memberships, with exact count deltas coalesced across a write batch. Historical
+claim versions remain immutable. Measured profiles, write costs and remaining limits are recorded
+in `audit/2026-09-05/remediation/CLOSE-05-operational-evidence.md`.
+
+To reproduce storage-scale profiles, set `RATAHQ_BENCH_DATABASE_URL` to a disposable PostgreSQL
+database whose login can create schemas, then run:
+
+```sh
+cargo run --manifest-path engine/Cargo.toml --release -p ratahq-store-postgres \
+  --example passport_scaling -- --rows 100000,1000000 --workers 32
+```
+
+The example populates through the production Store transaction, checks exact counts and page
+contents during lifecycle churn, and reports batch-write rate, single-transition latency and
+table/index bytes. Its deterministic 1,792-byte opaque payloads are storage fixtures, not HTTP
+admissions. It creates its own schema and drops it by default; `--keep-schema` retains it for
+execution plans. Read gates remain 32/s and 1,000 ms p95. Use the HTTP stress tool separately
+to exercise authentication, API locking, domain decoding and the pinned-TLS edge.
 
 ## Rolling a new image
 
@@ -256,16 +286,20 @@ This is a head check, not a full-ledger integrity audit: serving reads verify fe
 and decoded identities, but do not prove query completeness or detect an interior rewrite whose
 unkeyed digest was also replaced. The database and its indexed selection remain trusted;
 runtime grants prohibit updating or deleting contribution rows. The derived current projection
-table has SELECT/INSERT/UPDATE, but no DELETE permission; its metadata and ledger pointer advance
-inside the same fenced transaction as the immutable append, snapshot and operation result.
-Full audit reads verify gapless sequences and chain continuity. Passport counts scan current
-metadata for the selected subject; they do not have constant database cost as the number of
-current claims grows. Only the bounded page and its lookahead payload are fetched and decoded;
-counts and page share one statement snapshot. Confidentiality, consent/activity periods, current
-lifecycle eligibility, and byte-ordered exclusive claim-ID cursors are applied inside that selection.
-The projection-column and derived-table additions change the embedded migration checksum:
+table has SELECT/INSERT/UPDATE, but no DELETE permission. Partitions have SELECT/INSERT; temporal
+counts and eligible memberships require SELECT/INSERT/UPDATE/DELETE. The runtime may execute
+only the two named invoker projection functions supplied by `deploy/sql/least-privilege.sql.example`;
+their PUBLIC execution grants are revoked. No extension, sequence grant or security-definer
+function is needed.
+All derived changes publish inside the same fenced transaction as the immutable append,
+snapshot and operation result. Full audit reads verify gapless sequences and chain continuity.
+Passport counts use exact temporal summaries rather than current-claim scans. Only the bounded
+page and its lookahead payload are fetched and decoded; revision, grant existence, counts and
+page share one statement snapshot. Confidentiality, consent/activity periods, current lifecycle
+eligibility, and byte-ordered exclusive claim-ID cursors are applied inside that selection.
+The temporal-table, function and index additions change the embedded migration checksum:
 this is another fresh-ledger cut even though the sealed JSON wire remains v8.
-Use `RATAHQ_VERSION_BASE=6787ba2` to rehearse the pre-projection v8 ledger against this schema.
+Use `RATAHQ_VERSION_BASE=53285eb` to rehearse the first indexed v8 ledger against this schema.
 No backfill, in-place migration or runtime
 compatibility decoder is provided.
 `scripts/development/rehearse-version-compatibility.sh`
