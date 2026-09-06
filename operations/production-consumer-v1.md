@@ -31,7 +31,7 @@ management bootstrap file contains the initial management-client authority, betw
 package seals its tenant/application templates, client registration and grant, roster and
 admission policy, activation references, and credential timing; the HTTP caller selects only
 the approved application identifier. The retention policy has positive idempotency age/future-skew bounds, a replay horizon covering their
-sum, and positive `max_operations`, `max_assertion_replays`, and `max_tokens`. Those protected
+sum, and positive `max_assertion_replays` and `max_tokens`. Those protected
 files are mounted read-only and are never stored in this repository.
 
 `public_issuer` is one validated HTTPS origin: a validated host with an optional nonzero port

@@ -56,39 +56,47 @@
 //!
 //! # What is durable, and what is not
 //!
-//! Complete service snapshots are the authoritative format. Registry-only snapshots remain a
-//! read-only migration input: startup restores one when no complete snapshot exists, and the next
-//! successful command publishes the complete format.
+//! Complete service snapshots are the sole durable revision authority. Contribution claims and
+//! lifecycle events are append-only rows, atomically published with the snapshot and witnessed by
+//! its sealed length/head chain. Startup rebuilds the index only after verifying that complete
+//! chain; missing, extra, or altered rows refuse rather than silently changing a Passport.
+//! Typed genesis publishes revision 1. Without a snapshot or contribution rows, startup requires
+//! genesis.
+//! Operation receipts in the store are the sole idempotency authority. A prepared command reads
+//! its canonical operation key before staging any mutation; an exact retry returns the original
+//! bytes without a write or a new revision. No per-operation ledger is serialized into the seal.
 //!
 //! # What this module does NOT establish
 //!
 //! - **The single writer is an assumption, not an invariant.** `&mut self` serializes commits
 //!   within one [`PersistedService`] value, and that is the whole of the guarantee. It is a
 //!   property of Rust exclusivity on one in-process value, not something the database upholds.
-//!   The registry write is fenced by a revision compare-and-set, so a second writer
+//!   The complete-state write is fenced by a revision compare-and-set, so a second writer
 //!   against the same operator row — a second process, a replica, an overlapping restart, or an
 //!   operations tool that also writes — is refused with a conflict rather than discarding the
 //!   other's state. The fence detects the collision; it does not decide which writer should
 //!   have existed, and a direct SQL writer that does not advance the revision defeats it. The stack
-//!   around this is emphatically concurrent (pooled connections, async I/O, SERIALIZABLE retries
-//!   on the journal); what is missing is a fence on this row specifically.
-//! - **Sealing is whole-registry on every change.** Cost grows with the registry. Nothing here
-//!   batches, debounces, or writes incrementally.
+//!   around this is concurrent (pooled connections, async I/O, SERIALIZABLE retries on the
+//!   journal); the fence does not govern direct SQL writers.
+//! - **Sealing covers authority, not the contribution ledger, on every change.** Each command
+//!   writes only its new contribution rows and a constant-size chain witness. Other authoritative
+//!   state (including subject participation epochs, tokens, and assertion replay metadata) remains sealed.
 //! - **No external commit oracle.** Exact-byte readback resolves outcomes the configured store
 //!   can observe, including a retry conflict after a lost acknowledgement. If both write and
 //!   observation are unavailable, the instance still poisons and only restart settles truth;
 //!   "poisoned" therefore does not by itself prove either committed or absent.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ratahq_store::{
-    AtomicServiceOperationOutcome, OperationRecord,
-    SealedRegistrySnapshot as StoredRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision,
-    Store, StoreError,
+    AtomicServiceOperationOutcome, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store,
+    StoreError, StoredContributionRecord,
 };
 use ratahq_tenancy::{
     GenesisOwnerReceipt, GenesisPlanDigest, GenesisPublicationRevision, GenesisRegistryPlan,
     GenesisRegistryRequest,
     domain::{AttemptId, UnixSeconds},
-    snapshot::SealedRegistrySnapshot,
 };
 
 /// How many times a durable write is attempted before the service gives up.
@@ -98,6 +106,12 @@ use ratahq_tenancy::{
 pub const MAX_WRITE_ATTEMPTS: usize = 3;
 
 use crate::{
+    consumer::{
+        ClientLifecycleCommand, ClientLifecycleResult, ConsumerSubmissionCommand,
+        LifecycleEventResult, ManagementOnboardingCommand, OnboardingResult, OperationView,
+        PreparedConsumerOperation, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+        TrustResult, TypedClaimResult,
+    },
     error::ServiceError,
     service::{LocalGenesisApproval, RataHqService, ServiceConfig},
 };
@@ -160,7 +174,22 @@ pub struct PersistedService<S: Store> {
     revision: Option<SnapshotRevision>,
     /// Exact local operator intent fixed before this persisted service was started.
     genesis_approval: Option<LocalGenesisApproval>,
-    poisoned: bool,
+    poisoned: Arc<AtomicBool>,
+    /// True only while a durable write is awaiting the store. The poison flag is set for that
+    /// whole window too (cancellation must leave the wrapper poisoned), so a readiness probe
+    /// treats `poisoned && !commit_in_flight` as terminal and `poisoned && commit_in_flight` as
+    /// ordinary healthy work.
+    commit_in_flight: Arc<AtomicBool>,
+}
+
+/// Clears the in-flight marker when the commit future completes or is dropped, so a cancelled
+/// or failed commit is observed as terminal poison rather than as pending work.
+struct InFlightCommit(Arc<AtomicBool>);
+
+impl Drop for InFlightCommit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl<S: Store> std::fmt::Debug for PersistedService<S> {
@@ -169,15 +198,15 @@ impl<S: Store> std::fmt::Debug for PersistedService<S> {
             .debug_struct("PersistedService")
             .field("operator", &self.operator)
             .field("revision", &self.revision)
-            .field("poisoned", &self.poisoned)
+            .field("poisoned", &self.poisoned.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
 }
 
 impl<S: Store> PersistedService<S> {
-    /// Start a service, restoring its registry from the store if one was written before.
+    /// Start a service, restoring its complete sealed state if one was written before.
     ///
-    /// An absent snapshot starts an empty registry — a first run. A snapshot that fails to
+    /// An absent snapshot starts a fresh service requiring genesis. A snapshot that fails to
     /// verify or revalidate refuses: starting empty because durable state looked wrong would
     /// silently discard every registered application and free every tombstoned identifier for
     /// reuse, which is the one outcome the registry contract calls release-blocking.
@@ -194,42 +223,40 @@ impl<S: Store> PersistedService<S> {
         if let Some(stored) = complete {
             let sealed =
                 crate::service::SealedServiceState::from_bytes(&stored.snapshot.snapshot_bytes)?;
-            let service = RataHqService::restore_sealed(config, &sealed, stored.revision)?;
+            let mut service = RataHqService::restore_sealed(config, &sealed, stored.revision)?;
+            service.install_contribution_records(
+                load_contribution_records(&store, &operator).await?,
+            )?;
             return Ok(Self {
                 service,
                 store,
                 operator,
                 revision: Some(stored.revision),
                 genesis_approval,
-                poisoned: false,
+                poisoned: Arc::new(AtomicBool::new(false)),
+                commit_in_flight: Arc::new(AtomicBool::new(false)),
             });
         }
 
-        let (mut service, _maintenance) = RataHqService::start(config)?;
-
-        let stored = store
-            .get_registry_snapshot(&operator)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?;
-
-        let mut revision = None;
-        if let Some(stored) = stored {
-            service.install_restored_registry(&SealedRegistrySnapshot {
-                snapshot: stored.snapshot.snapshot_bytes,
-                signature_hex: stored.snapshot.signature_hex,
-            })?;
-            revision = Some(stored.revision);
+        if !load_contribution_records(&store, &operator)
+            .await?
+            .is_empty()
+        {
+            return Err(ServiceError::StartRefused {
+                detail: "contribution records exist without a complete service snapshot".to_owned(),
+            });
         }
+
+        let (service, _maintenance) = RataHqService::start(config)?;
 
         Ok(Self {
             service,
             store,
             operator,
-            revision,
+            revision: None,
             genesis_approval,
-            poisoned: false,
+            poisoned: Arc::new(AtomicBool::new(false)),
+            commit_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -241,7 +268,45 @@ impl<S: Store> PersistedService<S> {
 
     /// Whether an earlier durable write failed.
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.poisoned.load(Ordering::SeqCst)
+    }
+
+    /// Lock-free poison flag for readiness probes. The same atomic is stored `true` on every
+    /// poison path and `false` when a durable write successfully installs. Diagnostic
+    /// [`Self::service`] remains readable while this flag is set.
+    pub fn poison_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.poisoned)
+    }
+
+    /// Lock-free marker that a durable write is currently awaiting the store. Readiness reads it
+    /// next to [`Self::poison_flag`]: poison with a commit in flight is healthy work, poison
+    /// without one is terminal.
+    pub fn commit_in_flight_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.commit_in_flight)
+    }
+
+    /// Poison the wrapper for the duration of one durable write. The returned guard clears the
+    /// in-flight marker on completion or cancellation; only a successful install clears poison.
+    fn begin_commit(&self) -> InFlightCommit {
+        self.commit_in_flight.store(true, Ordering::SeqCst);
+        self.mark_poisoned();
+        InFlightCommit(Arc::clone(&self.commit_in_flight))
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<(), ServiceError> {
+        if self.is_poisoned() {
+            Err(ServiceError::Poisoned)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn mark_poisoned(&self) {
+        self.poisoned.store(true, Ordering::SeqCst);
+    }
+
+    fn clear_poisoned(&self) {
+        self.poisoned.store(false, Ordering::SeqCst);
     }
 
     /// The durable revision this service last saw.
@@ -268,7 +333,7 @@ impl<S: Store> PersistedService<S> {
     ///
     /// Restores are fresh when the store is reachable and the revision is current. This is the
     /// caller that reads the revision: it asks the store for the operator's current snapshot
-    /// and hands that revision to [`crate::service::RataHqService::restore_sealed`]. An
+    /// and hands that revision to [`crate::service::RataHqService::restore_sealed_with_records`]. An
     /// unreachable store fails that read and refuses with
     /// [`ServiceError::DurableStateUnreadable`] — it never falls back to skipping the
     /// comparison. A store that holds no snapshot has no current revision for the sealed state
@@ -290,35 +355,27 @@ impl<S: Store> PersistedService<S> {
                      sealed-state restore: {error}"
                 ),
             })?;
-        let current_revision = if let Some(stored) = stored {
-            stored.revision
-        } else {
-            // Migration compatibility: before the complete-state cutover the registry row was
-            // the one revision authority. A caller may still verify an explicitly supplied
-            // complete seal against that current legacy revision; startup itself never invents
-            // a complete state from the registry row.
-            match store
-                .get_registry_snapshot(&operator)
-                .await
-                .map_err(|error| ServiceError::DurableStateUnreadable {
-                    detail: format!(
-                        "the store could not be reached to establish the legacy current \
-                         revision for a sealed-state restore: {error}"
-                    ),
-                })? {
-                Some(stored) => stored.revision,
-                None => {
-                    return Err(ServiceError::StaleSealedState {
-                        detail: format!(
-                            "sealed at revision {} but the store holds no complete or legacy \
-                             snapshot for this operator, so no revision is current",
-                            sealed.revision
-                        ),
-                    });
-                }
-            }
-        };
-        RataHqService::restore_sealed(config, sealed, current_revision)
+        if stored.is_none()
+            && !load_contribution_records(store, &operator)
+                .await?
+                .is_empty()
+        {
+            return Err(ServiceError::StartRefused {
+                detail: "contribution records exist without a complete service snapshot".to_owned(),
+            });
+        }
+        let current_revision = stored
+            .ok_or_else(|| ServiceError::StaleSealedState {
+                detail: format!(
+                    "sealed at revision {} but the store holds no complete snapshot for this \
+                     operator, so no revision is current",
+                    sealed.revision
+                ),
+            })?
+            .revision;
+        let mut service = RataHqService::restore_sealed(config, sealed, current_revision)?;
+        service.install_contribution_records(load_contribution_records(store, &operator).await?)?;
+        Ok(service)
     }
 
     /// Publish the exact locally approved epoch-one registry plan and return its durable receipt.
@@ -332,11 +389,9 @@ impl<S: Store> PersistedService<S> {
     /// credential boundaries. This local service samples no wall clock and does not claim that
     /// the supplied value is trusted; deployment must provide that trust.
     ///
-    /// The transition is staged and sealed on a detached registry clone. Its disposition records
-    /// the exact revision predicted from the store fence (`None -> 1`, `Some(r) -> r + 1`), and
-    /// the write or exact readback must return that same revision. This permits a correctly
-    /// restored legacy-empty row to publish at revision 2 or later while keeping the original
-    /// publication revision stable across later writes and restart.
+    /// The registry transition is staged on a detached clone and sealed with every other service
+    /// component at revision 1. The write or exact readback must return that same revision.
+    /// The original receipt remains stable across later writes and restart.
     ///
     /// The live service is
     /// updated only after the store acknowledges the write or exact-byte readback proves it.
@@ -348,9 +403,7 @@ impl<S: Store> PersistedService<S> {
         attempt: AttemptId,
         now: UnixSeconds,
     ) -> Result<DurableGenesisReceipt, ServiceError> {
-        if self.poisoned {
-            return Err(ServiceError::Poisoned);
-        }
+        self.ensure_not_poisoned()?;
 
         let plan_digest = plan.canonical_digest()?;
         let capability = self.approve_genesis(&attempt, &plan_digest)?;
@@ -365,27 +418,36 @@ impl<S: Store> PersistedService<S> {
             });
         }
 
-        let sealed = match self.service.seal_registry_candidate(&candidate) {
+        let sealed = match self
+            .service
+            .seal_with_registry(&candidate, publication_revision)
+        {
             Ok(sealed) => sealed,
             Err(error) => {
                 // Checked genesis plans are bounded/serializable and the current in-process
                 // Ed25519 signer is infallible, so this is a defensive boundary rather than a
                 // runtime-reachable fault today. Keep the safe disposition if either changes.
-                self.poisoned = true;
+                self.mark_poisoned();
                 return Err(ServiceError::PersistenceFailed {
-                    detail: format!("the staged genesis registry could not be sealed: {error}"),
+                    detail: format!(
+                        "the staged complete genesis state could not be sealed: {error}"
+                    ),
                 });
             }
         };
-        let stored = StoredRegistrySnapshot {
-            snapshot_bytes: sealed.snapshot,
-            signature_hex: sealed.signature_hex,
+        let stored = SealedServiceSnapshot {
+            snapshot_bytes: sealed.to_bytes()?,
         };
+        ratahq_store::check_sealed_service_snapshot(&stored).map_err(|error| {
+            ServiceError::PersistenceFailed {
+                detail: format!("complete genesis state exceeds the publication budget: {error}"),
+            }
+        })?;
 
         // Deliberately before the first await. Dropping this future at any persistence await
         // leaves the detached candidate uninstalled and this instance stopped.
-        self.poisoned = true;
-        let revision = self.persist_exact_snapshot(&stored).await?;
+        let _in_flight = self.begin_commit();
+        let revision = self.persist_exact_service_snapshot(&stored).await?;
         if revision != publication_revision {
             return Err(ServiceError::GenesisPublicationRevisionMismatch {
                 expected: publication_revision,
@@ -393,9 +455,10 @@ impl<S: Store> PersistedService<S> {
             });
         }
 
-        self.service.install_registry_candidate(candidate);
+        self.service
+            .install_sealed_candidate(&sealed, publication_revision)?;
         self.revision = Some(revision);
-        self.poisoned = false;
+        self.clear_poisoned();
         Ok(DurableGenesisReceipt {
             owner,
             publication_revision: revision,
@@ -451,19 +514,15 @@ impl<S: Store> PersistedService<S> {
         ))
     }
 
-    /// The exact revision the next fenced write must create, or the revision retained by a
-    /// completed disposition for an idempotent retry after later writes or restart.
+    /// Genesis creates revision 1 only; completed dispositions retain their original revision
+    /// for idempotent replay after later writes or restart.
     fn genesis_publication_revision(&self) -> Result<SnapshotRevision, ServiceError> {
         if let Some(disposition) = self.service.registry().genesis_disposition() {
             return Ok(SnapshotRevision(disposition.publication_revision().get()));
         }
         match self.revision {
             None => Ok(SnapshotRevision(1)),
-            Some(current) => current
-                .0
-                .checked_add(1)
-                .map(SnapshotRevision)
-                .ok_or(ServiceError::GenesisPublicationRevisionExhausted { current }),
+            Some(_) => Err(ServiceError::GenesisRequired),
         }
     }
 
@@ -471,29 +530,133 @@ impl<S: Store> PersistedService<S> {
     ///
     /// A command that refuses changes nothing, so nothing is written and the service is not
     /// poisoned: only a command that took effect can leave memory ahead of the store.
-    /// A truly never-attempted registry must cross typed genesis first. A restored non-empty
-    /// legacy registry is permanently ineligible for genesis but remains an ordinary durable
-    /// lineage, so this path must stay available for its maintenance and migration.
+    /// A fresh service must cross typed genesis before ordinary durable commands.
     pub async fn commit<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
-        if self.poisoned {
-            return Err(ServiceError::Poisoned);
-        }
+        self.ensure_command_ready()?;
+        self.run(command).await
+    }
+
+    fn ensure_command_ready(&self) -> Result<(), ServiceError> {
+        self.ensure_not_poisoned()?;
         if self.service.registry().requires_genesis() {
             return Err(ServiceError::GenesisRequired);
         }
-        self.run(command).await
+        Ok(())
+    }
+
+    pub async fn onboard_workload(
+        &mut self,
+        presented_token: &str,
+        command: ManagementOnboardingCommand,
+        now: u64,
+    ) -> Result<OperationView<OnboardingResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .prepare_onboarding(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::onboard_workload)
+            .await
+    }
+
+    pub async fn manage_client_lifecycle(
+        &mut self,
+        presented_token: &str,
+        command: ClientLifecycleCommand,
+        now: u64,
+    ) -> Result<OperationView<ClientLifecycleResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .prepare_client_lifecycle(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::manage_client_lifecycle)
+            .await
+    }
+
+    pub async fn submit_trust_input(
+        &mut self,
+        presented_token: &str,
+        command: ConsumerSubmissionCommand,
+        now: u64,
+    ) -> Result<OperationView<TrustResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .prepare_trust_input(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::submit_trust_input)
+            .await
+    }
+
+    pub async fn submit_typed_claim(
+        &mut self,
+        presented_token: &str,
+        command: SubmitTypedClaimCommand,
+        now: u64,
+    ) -> Result<OperationView<TypedClaimResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .prepare_typed_claim(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::submit_typed_claim)
+            .await
+    }
+
+    pub async fn submit_contribution_lifecycle_event(
+        &mut self,
+        presented_token: &str,
+        command: SubmitLifecycleEventCommand,
+        now: u64,
+    ) -> Result<OperationView<LifecycleEventResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .prepare_contribution_lifecycle_event(presented_token, command, now)?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::submit_contribution_lifecycle_event,
+        )
+        .await
+    }
+
+    /// Lookup is read-only: cancellation here cannot leave an unpublished mutation. Only an
+    /// absent receipt enters run(), whose write path poisons before its first store-write await.
+    async fn run_consumer_operation<C, T: serde::de::DeserializeOwned>(
+        &mut self,
+        prepared: PreparedConsumerOperation<C>,
+        now: u64,
+        apply: impl FnOnce(
+            &mut RataHqService,
+            PreparedConsumerOperation<C>,
+            u64,
+        ) -> Result<OperationView<T>, ServiceError>,
+    ) -> Result<OperationView<T>, ServiceError> {
+        if let Some(original) = self
+            .store
+            .get_operation(&self.operator, prepared.key())
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?
+        {
+            if original.semantic_fingerprint_sha256 != prepared.fingerprint() {
+                return Err(ServiceError::ConsumerRefused {
+                    code: "idempotency-conflict",
+                    detail: "the operation key already names different meaning".to_owned(),
+                });
+            }
+            return crate::consumer::decode_operation_view(original.result_bytes);
+        }
+        self.run(move |service| apply(service, prepared, now)).await
     }
 
     async fn run<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
-        if self.poisoned {
-            return Err(ServiceError::Poisoned);
-        }
+        self.ensure_not_poisoned()?;
 
         let current_revision = self.revision.ok_or_else(|| ServiceError::StartRefused {
             detail: "a complete service command cannot be staged without a durable revision"
@@ -513,15 +676,36 @@ impl<S: Store> PersistedService<S> {
         let stored = SealedServiceSnapshot {
             snapshot_bytes: candidate.to_bytes()?,
         };
+        // Capacity preflight before any poison: a command whose complete state cannot be
+        // published is refused as an ordinary error, the live checkpoint stays installed, and
+        // the next healthy command proceeds. Only an attempted durable write may poison.
+        ratahq_store::check_sealed_service_snapshot(&stored).map_err(|error| {
+            ServiceError::PersistenceFailed {
+                detail: format!("complete service state exceeds the publication budget: {error}"),
+            }
+        })?;
+        if let Some(pending) = &pending_operation {
+            ratahq_store::check_operation(&pending.record).map_err(|error| {
+                ServiceError::PersistenceFailed {
+                    detail: format!("operation record is not publishable: {error}"),
+                }
+            })?;
+            for record in &pending.records {
+                ratahq_store::check_contribution_record(record).map_err(|error| {
+                    ServiceError::PersistenceFailed {
+                        detail: format!("contribution record is not publishable: {error}"),
+                    }
+                })?;
+            }
+        }
 
         // Deliberately before the first await. Cancellation leaves the live checkpoint in place
         // and this wrapper poisoned until restart settles the durable outcome.
-        self.poisoned = true;
-        let revision = if let Some(pending) = pending_operation {
+        let _in_flight = self.begin_commit();
+        let revision = if let Some(pending) = &pending_operation {
             self.persist_atomic_service_operation(
                 &stored,
-                &pending.record,
-                pending.prune_before_unix_seconds,
+                pending,
                 current_revision,
                 candidate_revision,
             )
@@ -530,7 +714,7 @@ impl<S: Store> PersistedService<S> {
             self.persist_exact_service_snapshot(&stored).await?
         };
         if revision == current_revision {
-            self.poisoned = false;
+            self.clear_poisoned();
             return Ok(outcome);
         }
         if revision != candidate_revision {
@@ -543,19 +727,24 @@ impl<S: Store> PersistedService<S> {
         }
         self.service
             .install_sealed_candidate(&candidate, candidate_revision)?;
+        if let Some(pending) = pending_operation {
+            self.service
+                .client_authority_mut()
+                .commit_pending(pending.records);
+        }
         self.revision = Some(revision);
-        self.poisoned = false;
+        self.clear_poisoned();
         Ok(outcome)
     }
 
     async fn persist_atomic_service_operation(
         &mut self,
         stored: &SealedServiceSnapshot,
-        operation: &OperationRecord,
-        prune_before_unix_seconds: u64,
+        pending: &crate::service::PendingOperation,
         current_revision: SnapshotRevision,
         candidate_revision: SnapshotRevision,
     ) -> Result<SnapshotRevision, ServiceError> {
+        let operation = &pending.record;
         let mut last_error = String::new();
         for _ in 0..MAX_WRITE_ATTEMPTS {
             match self
@@ -565,7 +754,9 @@ impl<S: Store> PersistedService<S> {
                     stored,
                     current_revision,
                     operation,
-                    prune_before_unix_seconds,
+                    pending.prune_before_unix_seconds,
+                    &pending.records,
+                    pending.expected_record_count,
                 )
                 .await
             {
@@ -681,8 +872,8 @@ impl<S: Store> PersistedService<S> {
         })
     }
 
-    /// Authorize an opaque operation id through service-held metadata, then fetch its immutable
-    /// canonical result from the operator-owned store partition.
+    /// Authorize the workload, then fetch its immutable receipt by opaque id. Missing receipts
+    /// and receipts owned by another workload are indistinguishable to the caller.
     pub async fn get_consumer_operation<T: serde::de::DeserializeOwned>(
         &self,
         presented_token: &str,
@@ -690,21 +881,21 @@ impl<S: Store> PersistedService<S> {
         required_scope: &str,
         now: u64,
     ) -> Result<Option<crate::consumer::OperationView<T>>, ServiceError> {
-        let Some(key) = self.service.resolve_consumer_operation(
-            presented_token,
-            operation_id,
-            required_scope,
-            now,
-        )?
-        else {
-            return Ok(None);
-        };
+        self.ensure_not_poisoned()?;
+        let workload = self
+            .service
+            .authorize(presented_token, required_scope, now)?;
         self.store
-            .get_operation(&self.operator, &key)
+            .get_operation_by_id(&self.operator, operation_id)
             .await
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?
+            .filter(|record| {
+                record.key.client_id == workload.client_id
+                    && record.key.application_id == workload.application_id
+                    && record.key.tenant_id == workload.tenant_id
+            })
             .map(|record| crate::consumer::decode_operation_view(record.result_bytes))
             .transpose()
     }
@@ -716,9 +907,7 @@ impl<S: Store> PersistedService<S> {
         request: crate::consumer::OwnerPresentedProjectionRequest,
         now: u64,
     ) -> Result<crate::consumer::PassportProjection, ServiceError> {
-        if self.poisoned {
-            return Err(ServiceError::Poisoned);
-        }
+        self.ensure_not_poisoned()?;
         self.service
             .owner_presented_passport_projection(presented_token, request, now)
     }
@@ -730,9 +919,7 @@ impl<S: Store> PersistedService<S> {
         claim_id: &str,
         now: u64,
     ) -> Result<crate::consumer::DisputeState, ServiceError> {
-        if self.poisoned {
-            return Err(ServiceError::Poisoned);
-        }
+        self.ensure_not_poisoned()?;
         self.service
             .contribution_dispute_state(presented_token, claim_id, now)
     }
@@ -791,9 +978,11 @@ impl<S: Store> PersistedService<S> {
                     });
                 }
                 Ok(None) if self.revision.is_some() => {
-                    // A legacy registry-only lineage legitimately has no complete snapshot yet.
-                    // It remains safe to retry the first complete-state publication with the
-                    // registry revision as its expected predecessor.
+                    return Err(ServiceError::PersistenceConflict {
+                        detail:
+                            "the complete snapshot this service was continuing has been removed"
+                                .to_owned(),
+                    });
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -814,82 +1003,18 @@ impl<S: Store> PersistedService<S> {
             ),
         })
     }
-
-    async fn persist_exact_snapshot(
-        &mut self,
-        stored: &StoredRegistrySnapshot,
-    ) -> Result<SnapshotRevision, ServiceError> {
-        let mut last_error = String::new();
-        for _ in 0..MAX_WRITE_ATTEMPTS {
-            match self
-                .store
-                .put_registry_snapshot(&self.operator, stored, self.revision)
-                .await
-            {
-                Ok(revision) => return Ok(revision),
-                Err(error @ StoreError::RevisionConflict { .. }) => {
-                    // A lost acknowledgement may be followed by a stale/absent first readback;
-                    // the retry then conflicts with our own committed row. One final exact-byte
-                    // observation distinguishes that case from a foreign writer.
-                    return match self.store.get_registry_snapshot(&self.operator).await {
-                        Ok(Some(found)) if snapshots_match(&found.snapshot, stored) => {
-                            Ok(found.revision)
-                        }
-                        Ok(_) => Err(ServiceError::PersistenceConflict {
-                            detail: error.to_string(),
-                        }),
-                        Err(read_error) => Err(ServiceError::PersistenceUnobservable {
-                            detail: format!(
-                                "write conflicted after an earlier ambiguous outcome ({error}) \
-                                 and final readback failed: {read_error}"
-                            ),
-                        }),
-                    };
-                }
-                Err(error) => last_error = error.to_string(),
-            }
-
-            match self.store.get_registry_snapshot(&self.operator).await {
-                Ok(Some(found)) if snapshots_match(&found.snapshot, stored) => {
-                    return Ok(found.revision);
-                }
-                Ok(Some(found)) if Some(found.revision) != self.revision => {
-                    return Err(ServiceError::PersistenceConflict {
-                        detail: format!(
-                            "the durable revision moved to {} while this service held {:?}",
-                            found.revision, self.revision
-                        ),
-                    });
-                }
-                Ok(None) if self.revision.is_some() => {
-                    return Err(ServiceError::PersistenceConflict {
-                        detail: "the durable snapshot this service was continuing has been removed"
-                            .to_owned(),
-                    });
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(ServiceError::PersistenceUnobservable {
-                        detail: format!(
-                            "write failed ({last_error}) and the store could not be read back \
-                             to determine whether it landed: {error}"
-                        ),
-                    });
-                }
-            }
-        }
-
-        Err(ServiceError::PersistenceFailed {
-            detail: format!(
-                "after {MAX_WRITE_ATTEMPTS} attempts the store still does not hold the change: \
-                 {last_error}"
-            ),
-        })
-    }
 }
 
-fn snapshots_match(found: &StoredRegistrySnapshot, expected: &StoredRegistrySnapshot) -> bool {
-    found.snapshot_bytes == expected.snapshot_bytes && found.signature_hex == expected.signature_hex
+async fn load_contribution_records(
+    store: &impl Store,
+    operator: &ratahq_engine::OperatorPrincipal,
+) -> Result<Vec<StoredContributionRecord>, ServiceError> {
+    store
+        .list_contribution_records(operator)
+        .await
+        .map_err(|error| ServiceError::StartRefused {
+            detail: format!("the contribution ledger could not be verified: {error}"),
+        })
 }
 
 #[cfg(test)]

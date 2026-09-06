@@ -1,0 +1,8 @@
+{
+  "command": [
+    "bash",
+    "scripts/production-consumer/check-public-contract.sh"
+  ],
+  "exit_code": 0,
+  "elapsed_seconds": 0.34
+}

@@ -4,6 +4,7 @@
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use ratahq_consumer_client::{ConsumerClient, Credential};
+use subtle::ConstantTimeEq;
 use url::Url;
 
 const DEFAULT_HTTP_TIMEOUT_SECONDS: u64 = 10;
@@ -248,17 +249,16 @@ fn validate_token_audience_like(input: &str) -> Result<(), ()> {
     Ok(())
 }
 
-/// Compare two secrets without an early exit on the first differing byte.
-/// Length mismatch returns false immediately (length is not a secret here).
+/// Compare two secrets with `subtle::ConstantTimeEq`.
+///
+/// Length mismatch returns false immediately (length is not a secret here). The selected
+/// stack forbids a hand-written comparison loop, so this shell uses the same maintained
+/// primitive as `ratahq-authn`. That is not a claim that a timing oracle was observed here.
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut difference: u8 = 0;
-    for (a, b) in left.iter().zip(right.iter()) {
-        difference |= a ^ b;
-    }
-    difference == 0
+    left.ct_eq(right).into()
 }
 
 /// Generate a random 128-bit idempotency key as 32 lowercase hex chars.
@@ -335,6 +335,36 @@ mod tests {
             b"secret-token-valuf"
         ));
         assert!(!constant_time_eq(b"short", b"much-longer-value"));
+    }
+
+    #[test]
+    fn remediation_sec_risk_03_operator_token_compare_is_exact_equality() {
+        assert!(constant_time_eq(
+            b"secret-token-value",
+            b"secret-token-value"
+        ));
+        assert!(!constant_time_eq(
+            b"secret-token-value",
+            b"secret-token-valuf"
+        ));
+        assert!(!constant_time_eq(b"short", b"much-longer-value"));
+        assert!(constant_time_eq(&[], &[]));
+    }
+
+    #[test]
+    fn remediation_sec_risk_03_idempotency_grammar_matches_service_profile() {
+        assert!(valid_idempotency_key("a234567890123456789012"));
+        assert!(valid_idempotency_key(&"z".repeat(128)));
+        for invalid in [
+            "a23456789012345678901",
+            "a2345678901234567890.2",
+            "a2345678901234567890~2",
+            "a2345678901234567890 2",
+            "a2345678901234567890,2",
+        ] {
+            assert!(!valid_idempotency_key(invalid), "{invalid}");
+        }
+        assert!(!valid_idempotency_key(&"z".repeat(129)));
     }
 
     #[test]

@@ -7,21 +7,21 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA :"ratahq_schema" FROM PUBLIC;
 GRANT USAGE ON SCHEMA :"ratahq_schema" TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT ON TABLE
   :"ratahq_schema".journal,
+  :"ratahq_schema".contribution_records,
   :"ratahq_schema".snapshots,
   :"ratahq_schema".manifests,
   :"ratahq_schema".artifacts
 TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT, DELETE ON TABLE :"ratahq_schema".rosters TO :"ratahq_runtime_role";
--- UPDATE privilege is required by PostgreSQL for the store's SELECT ... FOR UPDATE/KEY SHARE
+-- UPDATE privilege is required by PostgreSQL for the store's SELECT ... FOR UPDATE
 -- locks; the supported store path still issues no UPDATE statement.
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
-  :"ratahq_schema".registry_snapshots,
   :"ratahq_schema".service_snapshots,
   :"ratahq_schema".operations
 TO :"ratahq_runtime_role";
--- Contextual Passport v2 evidence (migration 0005). Records are inserted and later UPDATEd by
--- erasure (content nulled, tombstone written) but never deleted; transitions and delivery
--- bindings are append-only.
+-- Contextual Passport v2 evidence. Records are inserted and later UPDATEd for lifecycle
+-- advancement and erasure (content nulled, tombstone written), but never deleted;
+-- transitions and delivery bindings are append-only.
 GRANT SELECT, INSERT, UPDATE ON TABLE :"ratahq_schema".evidence_records TO :"ratahq_runtime_role";
 GRANT SELECT, INSERT ON TABLE
   :"ratahq_schema".evidence_transitions,

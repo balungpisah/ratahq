@@ -22,7 +22,7 @@ okf_version: "0.2"
 
 * [Bounded reliance proposition](trust/reliance-proposition.md) - Every consequential request declares the exact relationship, entrusted act, risks, horizon, consequence, and decision before selecting evidence or graph paths.
 * [Trust model](trust/trust-model.md) - Ledger, graph, propagation, four noninterchangeable outputs, presentation, and use remain distinct.
-* [Trust ledger](trust/trust-ledger.md) - Durable scoped assertions and lifecycle events support reproducible derivation without storing a reputation balance.
+* [Trust ledger](trust/trust-ledger.md) - Durable scoped assertions and lifecycle events support lossless, owner-presented signals and type counts without a universal person score.
 * [Semantic object and dependency model](trust/semantic-object-and-dependency-model.md) - Events, observations, claims, artifacts, credentials, assessments, assertions, mappings, policy events, and derivations retain typed dependencies.
 * [Typed trust graph](trust/typed-trust-graph.md) - A global multilayer derivation retains edge meaning so relationships cannot be treated as interchangeable.
 * [Trust outputs](trust/trust-outputs.md) - Standing, recipient-relative trust, sufficiency, and bounded substantive assessment answer different questions.
@@ -174,7 +174,7 @@ okf_version: "0.2"
 # Edge applications
 
 * [Job-market passport](applications/job-market.md) - Community contribution and contextual trust can inform outside workflows without making RataHQ a marketplace or decision-maker.
-* [raya contribution seam](applications/raya-contribution-seam.md) - Alignment contract with raya opened 2026-09-04: the contribution unit, the act-to-claim mapping, envelope fill, twelve owned gaps, lifecycle word map, coverage states, consent shape, the candidate rating form, and eight handshake fixtures.
+* [raya contribution seam](applications/raya-contribution-seam.md) - Raya's fixture-backed native-act adapter into the platform-neutral signal_type/category wire, lifecycle and consent bindings, and lossless Passport; downstream UI policy stays separate.
 
 # Lineage and research
 

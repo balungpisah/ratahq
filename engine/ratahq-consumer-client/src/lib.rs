@@ -2,12 +2,13 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::OpenOptions,
     io::{Read, Write},
     path::Path,
     sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -43,10 +44,18 @@ pub enum Error {
     InvalidExpectedParticipationEpoch,
     #[error("invalid passport projection binding")]
     InvalidProjectionBinding,
+    #[error("invalid client id")]
+    InvalidClientId,
+    #[error("invalid passport page limit: expected a value from 1 through 200")]
+    InvalidPassportLimit,
     #[error("invalid application id")]
     InvalidApplicationId,
     #[error("invalid idempotency key")]
     InvalidIdempotencyKey,
+    #[error("invalid prepared onboarding request")]
+    InvalidPreparedOnboarding,
+    #[error("prepared onboarding request does not match application id or idempotency key")]
+    PreparedOnboardingMismatch,
     #[error("credential file already exists")]
     AlreadyExists,
     #[error("credential I/O failed: {0}")]
@@ -59,6 +68,8 @@ pub enum Error {
     Random,
     #[error("HTTP transport failed")]
     Transport,
+    #[error("token refresh waited longer than the configured timeout for the refresh in flight")]
+    RefreshDeadline,
     #[error("RATAHQ_EDGE_ROOT is not a readable PEM certificate")]
     InvalidEdgeRoot,
     #[error("RataHQ returned HTTP {status}{code}{detail}", code = format_optional(" code=", .code.as_deref()), detail = format_optional(" detail=", .detail.as_deref()))]
@@ -164,47 +175,8 @@ impl Credential {
 
     pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         self.signing_key()?;
-        let path = path.as_ref();
-        if path.exists() {
-            return Err(Error::AlreadyExists);
-        }
-        let parent = path
-            .parent()
-            .filter(|value| !value.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let name = path
-            .file_name()
-            .ok_or(Error::InvalidCredential)?
-            .to_string_lossy();
-        let temporary = parent.join(format!(".{name}.{}.tmp", random_id()?));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
         let data = serde_json::to_vec_pretty(self).map_err(|_| Error::InvalidCredential)?;
-        if let Err(error) = file
-            .write_all(&data)
-            .and_then(|_| file.write_all(b"\n"))
-            .and_then(|_| file.sync_all())
-        {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(Error::Io(error));
-        }
-        drop(file);
-        if let Err(error) = std::fs::hard_link(&temporary, path) {
-            let _ = std::fs::remove_file(&temporary);
-            return if error.kind() == std::io::ErrorKind::AlreadyExists {
-                Err(Error::AlreadyExists)
-            } else {
-                Err(Error::Io(error))
-            };
-        }
-        std::fs::remove_file(&temporary)?;
-        Ok(())
+        write_new_private_json(path.as_ref(), &data, Error::InvalidCredential)
     }
 
     pub fn signed_assertion(&self, audience: &str, now: u64) -> Result<String, Error> {
@@ -246,10 +218,252 @@ fn random_id() -> Result<String, Error> {
         }))
 }
 fn now() -> Result<u64, Error> {
+    #[cfg(test)]
+    if let Some(forced) = test_clock::get() {
+        return Ok(forced);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Clock)
         .map(|d| d.as_secs())
+}
+
+#[cfg(test)]
+mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub fn get() -> Option<u64> {
+        NOW.with(Cell::get)
+    }
+
+    pub fn set(value: u64) {
+        NOW.with(|cell| cell.set(Some(value)));
+    }
+
+    pub fn clear() {
+        NOW.with(|cell| cell.set(None));
+    }
+}
+
+const PREPARED_ONBOARDING_SCHEMA: &str = "ratahq-prepared-onboarding/1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedOnboardingRecord {
+    schema: String,
+    application_id: String,
+    created_at_unix_seconds: u64,
+    idempotency_key: String,
+}
+
+/// Durable onboarding attempt: the exact `created_at_unix_seconds` and
+/// idempotency key the service fingerprints together with `application_id`.
+///
+/// The in-process [`ConsumerClient`] cache reuses this record for the same
+/// application and key. That cache does not survive process restart. Persist
+/// the record with [`PreparedOnboarding::save_new`] / [`Self::load_or_create`]
+/// (the CLI writes `<credential>.onboard.<application-id>.json` by default)
+/// and replay it with [`ConsumerClient::onboard_prepared`]. Deleting the file
+/// and retrying in a later second with the same key changes the fingerprint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedOnboarding {
+    application_id: String,
+    created_at_unix_seconds: u64,
+    idempotency_key: String,
+}
+
+impl PreparedOnboarding {
+    pub fn prepare(application_id: &str, idempotency: Option<&str>) -> Result<Self, Error> {
+        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
+        let idempotency_key = match idempotency {
+            Some(value) => {
+                validate_idempotency_key(value).map_err(|_| Error::InvalidIdempotencyKey)?;
+                value.to_owned()
+            }
+            None => random_id()?,
+        };
+        Ok(Self {
+            application_id: application_id.to_owned(),
+            created_at_unix_seconds: now()?,
+            idempotency_key,
+        })
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let bytes = std::fs::read(path)?;
+        let record: PreparedOnboardingRecord =
+            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidPreparedOnboarding)?;
+        if record.schema != PREPARED_ONBOARDING_SCHEMA {
+            return Err(Error::InvalidPreparedOnboarding);
+        }
+        let prepared = Self {
+            application_id: record.application_id,
+            created_at_unix_seconds: record.created_at_unix_seconds,
+            idempotency_key: record.idempotency_key,
+        };
+        prepared.validate()?;
+        Ok(prepared)
+    }
+
+    pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        self.validate()?;
+        let record = PreparedOnboardingRecord {
+            schema: PREPARED_ONBOARDING_SCHEMA.to_owned(),
+            application_id: self.application_id.clone(),
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            idempotency_key: self.idempotency_key.clone(),
+        };
+        let data =
+            serde_json::to_vec_pretty(&record).map_err(|_| Error::InvalidPreparedOnboarding)?;
+        write_new_private_json(path.as_ref(), &data, Error::InvalidPreparedOnboarding)
+    }
+
+    /// Load an existing prepared request, or create and persist one.
+    ///
+    /// If two processes race on the same path, the loser loads the winner's
+    /// bytes so both send the fingerprint already hashed by the service.
+    pub fn load_or_create(
+        path: impl AsRef<Path>,
+        application_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Self, Error> {
+        let path = path.as_ref();
+        if path.exists() {
+            return Self::load_matching(path, application_id, idempotency);
+        }
+        let prepared = Self::prepare(application_id, idempotency)?;
+        match prepared.save_new(path) {
+            Ok(()) => Ok(prepared),
+            Err(Error::AlreadyExists) => Self::load_matching(path, application_id, idempotency),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn load_matching(
+        path: &Path,
+        application_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Self, Error> {
+        let prepared = Self::load(path)?;
+        if prepared.application_id != application_id {
+            return Err(Error::PreparedOnboardingMismatch);
+        }
+        if let Some(key) = idempotency
+            && prepared.idempotency_key != key
+        {
+            return Err(Error::PreparedOnboardingMismatch);
+        }
+        Ok(prepared)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        validate_consumer_identifier(&self.application_id)
+            .map_err(|_| Error::InvalidPreparedOnboarding)?;
+        validate_idempotency_key(&self.idempotency_key)
+            .map_err(|_| Error::InvalidPreparedOnboarding)?;
+        Ok(())
+    }
+
+    pub fn application_id(&self) -> &str {
+        &self.application_id
+    }
+
+    pub fn created_at_unix_seconds(&self) -> u64 {
+        self.created_at_unix_seconds
+    }
+
+    pub fn idempotency_key(&self) -> &str {
+        &self.idempotency_key
+    }
+
+    pub fn http_body(&self) -> Value {
+        json!({
+            "created_at_unix_seconds": self.created_at_unix_seconds,
+            "application_id": self.application_id,
+        })
+    }
+
+    pub fn http_body_bytes(&self) -> Result<Vec<u8>, Error> {
+        serde_json::to_vec(&self.http_body()).map_err(|_| Error::InvalidPreparedOnboarding)
+    }
+}
+
+fn write_new_private_json(path: &Path, data: &[u8], invalid_path: Error) -> Result<(), Error> {
+    if path.exists() {
+        return Err(Error::AlreadyExists);
+    }
+    let parent = path
+        .parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or(invalid_path)?.to_string_lossy();
+    let temporary = parent.join(format!(".{name}.{}.tmp", random_id()?));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    if let Err(error) = file
+        .write_all(data)
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Error::Io(error));
+    }
+    drop(file);
+    if let Err(error) = std::fs::hard_link(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return if error.kind() == std::io::ErrorKind::AlreadyExists {
+            Err(Error::AlreadyExists)
+        } else {
+            Err(Error::Io(error))
+        };
+    }
+    std::fs::remove_file(&temporary)?;
+    Ok(())
+}
+
+/// Complete binding for one authorized Passport projection page.
+///
+/// Identifiers are opaque. In particular, `after_claim_id` is sent exactly as
+/// the service returned it; the SDK does not parse or assign meaning to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PassportQuery<'a> {
+    pub subject: &'a str,
+    pub owner_presentation_grant_id: &'a str,
+    pub purpose: &'a str,
+    pub recipient: &'a str,
+    pub period_starts_at_unix_seconds: u64,
+    pub period_ends_at_unix_seconds: u64,
+    pub after_claim_id: Option<&'a str>,
+    pub limit: Option<u16>,
+}
+
+impl PassportQuery<'_> {
+    pub fn validate(&self) -> Result<(), Error> {
+        validate_subject_identifier(self.subject)?;
+        validate_projection_binding(self.owner_presentation_grant_id)?;
+        validate_projection_binding(self.purpose)?;
+        validate_projection_binding(self.recipient)?;
+        if self.period_starts_at_unix_seconds > self.period_ends_at_unix_seconds {
+            return Err(Error::InvalidProjectionBinding);
+        }
+        if let Some(after_claim_id) = self.after_claim_id {
+            validate_claim_identifier(after_claim_id)?;
+        }
+        if self.limit.is_some_and(|limit| !(1..=200).contains(&limit)) {
+            return Err(Error::InvalidPassportLimit);
+        }
+        Ok(())
+    }
 }
 
 pub struct ConsumerClient {
@@ -257,14 +471,32 @@ pub struct ConsumerClient {
     token_audience: String,
     http: Client,
     credential: Credential,
-    token_cache: Mutex<Option<CachedToken>>,
+    token_cache: Mutex<TokenCache>,
+    token_refresh: Mutex<()>,
+    /// Bound for waiting on `token_refresh`; equal to the HTTP timeout the client was built with.
+    http_timeout: Duration,
+    prepared_onboarding: Mutex<BTreeMap<(String, String), PreparedOnboarding>>,
 }
 
 /// A bearer token held in memory only: never logged, never written to disk,
-/// refreshed before it expires.
+/// refreshed before it expires. `generation` identifies the install so a
+/// delayed 401 cannot drop a newer cache entry.
 struct CachedToken {
     access_token: String,
     expires_at: u64,
+    generation: u64,
+}
+
+struct TokenCache {
+    token: Option<CachedToken>,
+    /// Monotonic even when `token` is cleared, so a delayed 401 for an older
+    /// generation cannot erase a newer install that reused the empty slot.
+    last_generation: u64,
+}
+
+struct IssuedToken {
+    access_token: String,
+    generation: u64,
 }
 impl ConsumerClient {
     pub fn new(
@@ -297,16 +529,68 @@ impl ConsumerClient {
             token_audience,
             http,
             credential,
-            token_cache: Mutex::new(None),
+            token_cache: Mutex::new(TokenCache {
+                token: None,
+                last_generation: 0,
+            }),
+            token_refresh: Mutex::new(()),
+            http_timeout: timeout,
+            prepared_onboarding: Mutex::new(BTreeMap::new()),
         })
     }
+    /// Onboard `application_id`.
+    ///
+    /// When `idempotency` is `Some`, this client reuses the first prepared
+    /// request (timestamp + key) for that pair for the lifetime of `self`.
+    /// Retries after a lost response therefore keep the fingerprint the
+    /// service hashes. The in-memory cache does not survive process restart;
+    /// persist [`PreparedOnboarding`] and call [`Self::onboard_prepared`].
     pub fn onboard(&self, application_id: &str, idempotency: Option<&str>) -> Result<Value, Error> {
-        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
+        self.onboard_prepared(&self.reuse_or_prepare_onboarding(application_id, idempotency)?)
+    }
+    pub fn onboard_prepared(&self, prepared: &PreparedOnboarding) -> Result<Value, Error> {
+        prepared.validate()?;
+        self.remember_prepared(prepared);
         self.post(
             "api/v1/management/applications",
-            &json!({"created_at_unix_seconds":now()?,"application_id":application_id}),
-            idempotency,
+            &prepared.http_body(),
+            Some(prepared.idempotency_key()),
         )
+    }
+    fn reuse_or_prepare_onboarding(
+        &self,
+        application_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<PreparedOnboarding, Error> {
+        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
+        if let Some(key) = idempotency {
+            validate_idempotency_key(key).map_err(|_| Error::InvalidIdempotencyKey)?;
+            let mut map = self
+                .prepared_onboarding
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cache_key = (application_id.to_owned(), key.to_owned());
+            if let Some(existing) = map.get(&cache_key) {
+                return Ok(existing.clone());
+            }
+            let prepared = PreparedOnboarding::prepare(application_id, Some(key))?;
+            map.insert(cache_key, prepared.clone());
+            return Ok(prepared);
+        }
+        PreparedOnboarding::prepare(application_id, None)
+    }
+    fn remember_prepared(&self, prepared: &PreparedOnboarding) {
+        let mut map = self
+            .prepared_onboarding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            (
+                prepared.application_id.clone(),
+                prepared.idempotency_key.clone(),
+            ),
+            prepared.clone(),
+        );
     }
     pub fn submit_typed_claim(
         &self,
@@ -358,24 +642,8 @@ impl ConsumerClient {
             .push("dispute-state");
         self.get_with_retry(&url)
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_passport_projection(
-        &self,
-        subject: &str,
-        owner_presentation_grant_id: &str,
-        purpose: &str,
-        recipient: &str,
-        period_starts_at_unix_seconds: u64,
-        period_ends_at_unix_seconds: u64,
-    ) -> Result<Value, Error> {
-        validate_subject_identifier(subject)?;
-        if owner_presentation_grant_id.is_empty()
-            || purpose.is_empty()
-            || recipient.is_empty()
-            || period_starts_at_unix_seconds > period_ends_at_unix_seconds
-        {
-            return Err(Error::InvalidProjectionBinding);
-        }
+    pub fn get_passport_projection(&self, query: &PassportQuery<'_>) -> Result<Value, Error> {
+        query.validate()?;
         let mut url = self
             .origin
             .join("api/v1/passport/subjects/")
@@ -383,21 +651,56 @@ impl ConsumerClient {
         url.path_segments_mut()
             .map_err(|_| Error::InvalidOrigin)?
             .pop_if_empty()
-            .push(subject)
+            .push(query.subject)
             .push("projection");
-        url.query_pairs_mut()
-            .append_pair("owner_presentation_grant_id", owner_presentation_grant_id)
-            .append_pair("purpose", purpose)
-            .append_pair("recipient", recipient)
-            .append_pair(
-                "period_starts_at_unix_seconds",
-                &period_starts_at_unix_seconds.to_string(),
-            )
-            .append_pair(
-                "period_ends_at_unix_seconds",
-                &period_ends_at_unix_seconds.to_string(),
-            );
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair(
+                    "owner_presentation_grant_id",
+                    query.owner_presentation_grant_id,
+                )
+                .append_pair("purpose", query.purpose)
+                .append_pair("recipient", query.recipient)
+                .append_pair(
+                    "period_starts_at_unix_seconds",
+                    &query.period_starts_at_unix_seconds.to_string(),
+                )
+                .append_pair(
+                    "period_ends_at_unix_seconds",
+                    &query.period_ends_at_unix_seconds.to_string(),
+                );
+            if let Some(after_claim_id) = query.after_claim_id {
+                pairs.append_pair("after_claim_id", after_claim_id);
+            }
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+        }
         self.get_with_retry(&url)
+    }
+    /// Apply a key rotation or authority disable request to a managed client.
+    ///
+    /// The request body is passed through unchanged so the SDK cannot assign
+    /// platform meaning to management extensions. Client identity and
+    /// idempotency are validated before token exchange or request transport.
+    pub fn manage_client_lifecycle(
+        &self,
+        client_id: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_consumer_identifier(client_id).map_err(|_| Error::InvalidClientId)?;
+        let mut url = self
+            .origin
+            .join("api/v1/management/clients/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(client_id)
+            .push("lifecycle");
+        self.post_url(&url, body, idempotency, None, None)
     }
     /// Read one management operation through the management origin. Same
     /// validation, bearer flow, cache, and single-401-retry as contribution reads.
@@ -409,17 +712,28 @@ impl ConsumerClient {
             .map_err(|_| Error::InvalidOrigin)?;
         self.get_with_retry(&url)
     }
-    /// GET with exactly one retry: on a 401 the cached token is dropped and
-    /// the request is sent once more with a fresh token. Any other outcome,
-    /// including a second 401, is returned as-is. The token exchange itself
-    /// is never retried.
+    /// Read one client-lifecycle operation through the management origin.
+    pub fn get_client_lifecycle_operation(&self, operation_id: &str) -> Result<Value, Error> {
+        validate_operation_id(operation_id)?;
+        let url = self
+            .origin
+            .join(&format!(
+                "api/v1/management/client-lifecycle-operations/{operation_id}"
+            ))
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.get_with_retry(&url)
+    }
+    /// GET with exactly one retry: on a 401 the cached token is dropped only
+    /// if that request's generation is still current, then the request is sent
+    /// once more with a fresh token. Any other outcome, including a second
+    /// 401, is returned as-is. The token exchange itself is never retried.
     fn get_with_retry(&self, url: &Url) -> Result<Value, Error> {
-        let token = self.token()?;
-        match self.send_get(url, &token) {
+        let issued = self.token()?;
+        match self.send_get(url, &issued.access_token) {
             Err(error) if is_unauthorized(&error) => {
-                self.clear_token_cache();
-                let token = self.token()?;
-                self.send_get(url, &token)
+                self.invalidate_generation(issued.generation);
+                let issued = self.token()?;
+                self.send_get(url, &issued.access_token)
             }
             outcome => outcome,
         }
@@ -433,17 +747,52 @@ impl ConsumerClient {
                 .map_err(|_| Error::Transport)?,
         )
     }
-    fn token(&self) -> Result<String, Error> {
+    /// Wait for the single refresh slot, but never longer than the configured HTTP timeout.
+    /// A refresh that is itself stuck on a slow token endpoint therefore delays a waiter by at
+    /// most one timeout period; the waiter then fails typed instead of queueing indefinitely.
+    fn acquire_refresh_slot(&self) -> Result<std::sync::MutexGuard<'_, ()>, Error> {
+        let deadline = Instant::now() + self.http_timeout;
+        loop {
+            match self.token_refresh.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(poisoned.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(Error::RefreshDeadline);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    fn token(&self) -> Result<IssuedToken, Error> {
         let current = now()?;
-        if let Some(cached) = self
-            .token_cache
+        if let Some(issued) = self.cached_token(current) {
+            return Ok(issued);
+        }
+        let _refresh = self.acquire_refresh_slot()?;
+        let current = now()?;
+        if let Some(issued) = self.cached_token(current) {
+            return Ok(issued);
+        }
+        self.exchange_and_store(current)
+    }
+    fn cached_token(&self, current: u64) -> Option<IssuedToken> {
+        self.token_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .token
             .as_ref()
             .filter(|cached| current + TOKEN_REFRESH_SKEW_SECONDS < cached.expires_at)
-        {
-            return Ok(cached.access_token.clone());
-        }
+            .map(|cached| IssuedToken {
+                access_token: cached.access_token.clone(),
+                generation: cached.generation,
+            })
+    }
+    fn exchange_and_store(&self, current: u64) -> Result<IssuedToken, Error> {
         let url = self
             .origin
             .join("api/v1/token")
@@ -474,23 +823,38 @@ impl ConsumerClient {
             return Err(Error::ResponseJson);
         }
         let access_token = token.access_token.clone();
-        *self
+        let mut cache = self
             .token_cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(CachedToken {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let generation = cache.last_generation.saturating_add(1);
+        cache.last_generation = generation;
+        cache.token = Some(CachedToken {
             access_token: token.access_token,
             expires_at: token.expires_at,
+            generation,
         });
-        Ok(access_token)
+        Ok(IssuedToken {
+            access_token,
+            generation,
+        })
     }
-    fn clear_token_cache(&self) {
-        *self
+    fn invalidate_generation(&self, generation: u64) {
+        let mut cache = self
             .token_cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache
+            .token
+            .as_ref()
+            .is_some_and(|cached| cached.generation == generation)
+        {
+            cache.token = None;
+        }
     }
     fn post(&self, path: &str, body: &Value, supplied: Option<&str>) -> Result<Value, Error> {
-        self.post_with_expected_epoch(path, body, supplied, None, None)
+        let url = self.origin.join(path).map_err(|_| Error::InvalidOrigin)?;
+        self.post_url(&url, body, supplied, None, None)
     }
     fn post_with_expected_epoch(
         &self,
@@ -500,33 +864,49 @@ impl ConsumerClient {
         expected_epoch: Option<u64>,
         owner_presentation_grant_id: Option<&str>,
     ) -> Result<Value, Error> {
+        let url = self.origin.join(path).map_err(|_| Error::InvalidOrigin)?;
+        self.post_url(
+            &url,
+            body,
+            supplied,
+            expected_epoch,
+            owner_presentation_grant_id,
+        )
+    }
+    fn post_url(
+        &self,
+        url: &Url,
+        body: &Value,
+        supplied: Option<&str>,
+        expected_epoch: Option<u64>,
+        owner_presentation_grant_id: Option<&str>,
+    ) -> Result<Value, Error> {
         let key = match supplied {
-            Some(v) => {
-                validate_idempotency_key(v).map_err(|_| Error::InvalidIdempotencyKey)?;
-                v.to_owned()
+            Some(value) => {
+                validate_idempotency_key(value).map_err(|_| Error::InvalidIdempotencyKey)?;
+                value.to_owned()
             }
             None => random_id()?,
         };
-        let url = self.origin.join(path).map_err(|_| Error::InvalidOrigin)?;
-        let token = self.token()?;
+        let issued = self.token()?;
         match self.send_post(
-            &url,
+            url,
             body,
             &key,
             expected_epoch,
             owner_presentation_grant_id,
-            &token,
+            &issued.access_token,
         ) {
             Err(error) if is_unauthorized(&error) => {
-                self.clear_token_cache();
-                let token = self.token()?;
+                self.invalidate_generation(issued.generation);
+                let issued = self.token()?;
                 self.send_post(
-                    &url,
+                    url,
                     body,
                     &key,
                     expected_epoch,
                     owner_presentation_grant_id,
-                    &token,
+                    &issued.access_token,
                 )
             }
             outcome => outcome,
@@ -571,6 +951,13 @@ fn validate_subject_identifier(value: &str) -> Result<(), Error> {
 fn validate_contribution_reference(value: &str, max_bytes: usize) -> Result<(), Error> {
     if value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
         return Err(Error::InvalidContributionIdentifier);
+    }
+    Ok(())
+}
+
+fn validate_projection_binding(value: &str) -> Result<(), Error> {
+    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+        return Err(Error::InvalidProjectionBinding);
     }
     Ok(())
 }
@@ -675,11 +1062,14 @@ struct TokenResponse {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use std::io::ErrorKind;
     use std::net::{TcpListener, TcpStream};
     use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     };
+    use std::thread;
 
     fn read_request(mut stream: &TcpStream) -> (String, Value) {
         stream
@@ -769,6 +1159,14 @@ mod tests {
             Err(Error::InvalidOperationId)
         ));
         assert!(matches!(
+            client.get_client_lifecycle_operation("not-an-operation"),
+            Err(Error::InvalidOperationId)
+        ));
+        assert!(matches!(
+            client.manage_client_lifecycle("-bad", &json!({}), None),
+            Err(Error::InvalidClientId)
+        ));
+        assert!(matches!(
             client.onboard("", None),
             Err(Error::InvalidApplicationId)
         ));
@@ -796,16 +1194,85 @@ mod tests {
             Err(Error::InvalidContributionIdentifier)
         ));
         assert!(matches!(
-            client.get_passport_projection(
-                &"x".repeat(513),
-                "owner-grant-client-001",
-                "living_record",
-                "raya://room/one",
-                1,
-                2,
-            ),
+            client.get_passport_projection(&PassportQuery {
+                subject: &"x".repeat(513),
+                owner_presentation_grant_id: "owner-grant-client-001",
+                purpose: "living_record",
+                recipient: "community-room-one",
+                period_starts_at_unix_seconds: 1,
+                period_ends_at_unix_seconds: 2,
+                after_claim_id: None,
+                limit: None,
+            }),
             Err(Error::InvalidContributionIdentifier)
         ));
+        for limit in [0, 201] {
+            assert!(matches!(
+                client.get_passport_projection(&PassportQuery {
+                    subject: "member-one",
+                    owner_presentation_grant_id: "owner-grant-client-001",
+                    purpose: "living_record",
+                    recipient: "community-room-one",
+                    period_starts_at_unix_seconds: 1,
+                    period_ends_at_unix_seconds: 2,
+                    after_claim_id: None,
+                    limit: Some(limit),
+                }),
+                Err(Error::InvalidPassportLimit)
+            ));
+        }
+        assert!(matches!(
+            client.get_passport_projection(&PassportQuery {
+                subject: "member-one",
+                owner_presentation_grant_id: "owner-grant-client-001",
+                purpose: "living_record",
+                recipient: "community-room-one",
+                period_starts_at_unix_seconds: 1,
+                period_ends_at_unix_seconds: 2,
+                after_claim_id: Some("line\nbreak"),
+                limit: Some(50),
+            }),
+            Err(Error::InvalidContributionIdentifier)
+        ));
+        PassportQuery {
+            subject: "member-one",
+            owner_presentation_grant_id: "owner-grant-client-001",
+            purpose: "living_record",
+            recipient: "community-room-one",
+            period_starts_at_unix_seconds: 1,
+            period_ends_at_unix_seconds: 2,
+            after_claim_id: Some("claim-opaque-0007"),
+            limit: Some(200),
+        }
+        .validate()
+        .unwrap();
+        for query in [
+            PassportQuery {
+                subject: "member-one",
+                owner_presentation_grant_id: "owner-grant-client-001",
+                purpose: "",
+                recipient: "community-room-one",
+                period_starts_at_unix_seconds: 1,
+                period_ends_at_unix_seconds: 2,
+                after_claim_id: None,
+                limit: None,
+            },
+            PassportQuery {
+                subject: "member-one",
+                owner_presentation_grant_id: "owner-grant-client-001",
+                purpose: "living_record",
+                recipient: "community-room-one",
+                period_starts_at_unix_seconds: 3,
+                period_ends_at_unix_seconds: 2,
+                after_claim_id: None,
+                limit: None,
+            },
+        ] {
+            assert!(matches!(
+                client.get_passport_projection(&query),
+                Err(Error::InvalidProjectionBinding)
+            ));
+        }
     }
 
     #[test]
@@ -921,7 +1388,13 @@ mod tests {
             assert!(normalized.contains("idempotency-key: abcdefghijklmnopqrstuvwxyz123456\r\n"));
             assert!(normalized.contains("expected-participation-epoch: 7\r\n"));
             assert!(normalized.contains("owner-presentation-grant-id: owner-grant-client-001\r\n"));
-            assert_eq!(submit_body, json!({"raya_act":"mandate_accounted"}));
+            assert_eq!(
+                submit_body,
+                json!({
+                    "signal_type":"collaboration:task-completed/v1",
+                    "category":"task_completion"
+                })
+            );
             respond(
                 submit_stream,
                 "200 OK",
@@ -938,7 +1411,10 @@ mod tests {
         .unwrap();
         let result = client
             .submit_typed_claim(
-                &json!({"raya_act":"mandate_accounted"}),
+                &json!({
+                    "signal_type":"collaboration:task-completed/v1",
+                    "category":"task_completion"
+                }),
                 7,
                 "owner-grant-client-001",
                 Some("abcdefghijklmnopqrstuvwxyz123456"),
@@ -1018,7 +1494,10 @@ mod tests {
         ] {
             client
                 .submit_typed_claim(
-                    &json!({"raya_act": "cached"}),
+                    &json!({
+                        "signal_type": "community:appreciation/v1",
+                        "category": "reaction"
+                    }),
                     1,
                     "owner-grant-client-001",
                     Some(key),
@@ -1060,7 +1539,10 @@ mod tests {
         ] {
             client
                 .submit_typed_claim(
-                    &json!({"raya_act": "skew"}),
+                    &json!({
+                        "signal_type": "learning:self-declared-skill/v1",
+                        "category": "self_declaration"
+                    }),
                     1,
                     "owner-grant-client-001",
                     Some(key),
@@ -1116,7 +1598,10 @@ mod tests {
         let client = cached_test_client(&address);
         let result = client
             .submit_typed_claim(
-                &json!({"raya_act": "retry"}),
+                &json!({
+                    "signal_type": "marketplace:delivery-review/v1",
+                    "category": "fulfilment"
+                }),
                 1,
                 "owner-grant-client-001",
                 Some("abcdefghijklmnopqrstuvwxyz123456"),
@@ -1151,7 +1636,10 @@ mod tests {
 
         let client = cached_test_client(&address);
         match client.submit_typed_claim(
-            &json!({"raya_act": "denied"}),
+            &json!({
+                "signal_type": "community:appreciation/v1",
+                "category": "affirmation"
+            }),
             1,
             "owner-grant-client-001",
             Some("abcdefghijklmnopqrstuvwxyz123456"),
@@ -1206,6 +1694,10 @@ mod tests {
             assert!(headers.contains("recipient=kegiatan-process"));
             assert!(headers.contains("period_starts_at_unix_seconds=1"));
             assert!(headers.contains("period_ends_at_unix_seconds=2"));
+            assert!(
+                headers.contains("after_claim_id=collaboration%3A%2F%2Fclaims%2Fopaque%2F0007")
+            );
+            assert!(headers.contains("limit=37"));
             respond(projection_stream, "200 OK", json!({"subject": SUBJECT}));
         });
 
@@ -1221,17 +1713,18 @@ mod tests {
             client.get_dispute_state(CLAIM_ID).unwrap()["claim_id"],
             CLAIM_ID
         );
+        let query = PassportQuery {
+            subject: SUBJECT,
+            owner_presentation_grant_id: "memegang amanah bendahara",
+            purpose: "living_record",
+            recipient: "kegiatan-process",
+            period_starts_at_unix_seconds: 1,
+            period_ends_at_unix_seconds: 2,
+            after_claim_id: Some("collaboration://claims/opaque/0007"),
+            limit: Some(37),
+        };
         assert_eq!(
-            client
-                .get_passport_projection(
-                    SUBJECT,
-                    "memegang amanah bendahara",
-                    "living_record",
-                    "kegiatan-process",
-                    1,
-                    2,
-                )
-                .unwrap()["subject"],
+            client.get_passport_projection(&query).unwrap()["subject"],
             SUBJECT
         );
         server.join().unwrap();
@@ -1244,9 +1737,15 @@ mod tests {
     }
 
     #[test]
-    fn management_operation_read_sends_bearer_and_passes_json_through() {
-        let operation_id = "c".repeat(64);
-        let expected_path = format!("GET /api/v1/management/operations/{operation_id} HTTP/1.1");
+    fn management_lifecycle_and_operation_reads_use_the_management_surface() {
+        let onboarding_operation_id = "c".repeat(64);
+        let lifecycle_operation_id = "d".repeat(64);
+        let lifecycle_operation_id_for_server = lifecycle_operation_id.clone();
+        let lifecycle_read_path = format!(
+            "GET /api/v1/management/client-lifecycle-operations/{lifecycle_operation_id} HTTP/1.1"
+        );
+        let onboarding_read_path =
+            format!("GET /api/v1/management/operations/{onboarding_operation_id} HTTP/1.1");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1255,28 +1754,749 @@ mod tests {
             assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
             respond(token_stream, "200 OK", token_body("rt1_mgmt_token", 600));
 
-            let (read_stream, _) = listener.accept().unwrap();
-            let headers = read_head(&read_stream);
-            assert!(headers.starts_with(&expected_path), "{headers}");
+            let (manage_stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&manage_stream);
+            assert!(headers.starts_with(
+                "POST /api/v1/management/clients/client-managed-one/lifecycle HTTP/1.1"
+            ));
+            let normalized = headers.to_ascii_lowercase();
+            assert!(normalized.contains("authorization: bearer rt1_mgmt_token\r\n"));
+            assert!(normalized.contains("idempotency-key: lifecycle-management-key-001\r\n"));
+            assert_eq!(
+                body,
+                json!({
+                    "created_at_unix_seconds": 1,
+                    "expected_client_epoch": 1,
+                    "expected_key_epoch": 1,
+                    "expected_grant_epoch": 1,
+                    "action": {"action": "disable-authority"}
+                })
+            );
+            respond(
+                manage_stream,
+                "200 OK",
+                json!({"result": {"operation_id": lifecycle_operation_id_for_server}}),
+            );
+
+            let (lifecycle_read_stream, _) = listener.accept().unwrap();
+            let headers = read_head(&lifecycle_read_stream);
+            assert!(headers.starts_with(&lifecycle_read_path), "{headers}");
             assert!(
                 headers
                     .to_ascii_lowercase()
                     .contains("authorization: bearer rt1_mgmt_token\r\n")
             );
             respond(
-                read_stream,
+                lifecycle_read_stream,
                 "200 OK",
-                json!({"result": {"operation_id": "mgmt-operation"}}),
+                json!({"result": {"operation_id": "lifecycle-operation"}}),
+            );
+
+            let (onboarding_read_stream, _) = listener.accept().unwrap();
+            let headers = read_head(&onboarding_read_stream);
+            assert!(headers.starts_with(&onboarding_read_path), "{headers}");
+            respond(
+                onboarding_read_stream,
+                "200 OK",
+                json!({"result": {"operation_id": "onboard-operation"}}),
+            );
+        });
+
+        let client = cached_test_client(&address);
+        let body = json!({
+            "created_at_unix_seconds": 1,
+            "expected_client_epoch": 1,
+            "expected_key_epoch": 1,
+            "expected_grant_epoch": 1,
+            "action": {"action": "disable-authority"}
+        });
+        let managed = client
+            .manage_client_lifecycle(
+                "client-managed-one",
+                &body,
+                Some("lifecycle-management-key-001"),
+            )
+            .unwrap();
+        assert_eq!(managed["result"]["operation_id"], lifecycle_operation_id);
+        let lifecycle = client
+            .get_client_lifecycle_operation(&lifecycle_operation_id)
+            .unwrap();
+        assert_eq!(lifecycle["result"]["operation_id"], "lifecycle-operation");
+        let onboarding = client
+            .get_management_operation(&onboarding_operation_id)
+            .unwrap();
+        assert_eq!(onboarding["result"]["operation_id"], "onboard-operation");
+        server.join().unwrap();
+    }
+
+    struct ForcedTime;
+
+    impl ForcedTime {
+        fn new(value: u64) -> Self {
+            test_clock::set(value);
+            Self
+        }
+
+        fn set(&self, value: u64) {
+            test_clock::set(value);
+        }
+    }
+
+    impl Drop for ForcedTime {
+        fn drop(&mut self) {
+            test_clock::clear();
+        }
+    }
+
+    const ONBOARD_KEY: &str = "abcdefghijklmnopqrstuvwxyz123456";
+    const ONBOARD_RESULT: &str = "onboard-operation-one";
+
+    fn idempotency_header(headers: &str) -> String {
+        headers
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("idempotency-key:"))
+            .and_then(|line| line.split_once(':'))
+            .map(|(_, value)| value.trim().to_owned())
+            .expect("idempotency key")
+    }
+
+    fn bearer_token(headers: &str) -> String {
+        headers
+            .lines()
+            .find(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("authorization: bearer ")
+            })
+            .and_then(|line| line.split_whitespace().nth(2))
+            .map(str::to_owned)
+            .expect("bearer")
+    }
+
+    fn read_http(mut stream: &TcpStream) -> (String, Option<Value>) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            assert_ne!(count, 0, "request ended before its declared body");
+            bytes.extend_from_slice(&buffer[..count]);
+            let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .and_then(|value| value.parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if bytes.len() >= header_end + 4 + content_length {
+                let body_bytes = &bytes[header_end + 4..header_end + 4 + content_length];
+                if body_bytes.is_empty() {
+                    return (headers, None);
+                }
+                return (headers, Some(serde_json::from_slice(body_bytes).unwrap()));
+            }
+        }
+    }
+
+    fn serve_until(
+        listener: TcpListener,
+        stop: Arc<AtomicBool>,
+        handler: impl Fn(TcpStream) + Send + Sync + 'static,
+    ) -> thread::JoinHandle<()> {
+        let handler = Arc::new(handler);
+        thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut children = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let handler = Arc::clone(&handler);
+                        children.push(thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            handler(stream);
+                        }));
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for child in children {
+                let _ = child.join();
+            }
+        })
+    }
+
+    fn recv_timeout<T: Send + 'static>(
+        timeout: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        rx.recv_timeout(timeout)
+            .expect("client operation timed out")
+    }
+
+    fn management_operation_id() -> String {
+        "c".repeat(64)
+    }
+
+    fn onboard_fingerprint(headers: &str, body: &Value) -> (String, u64, String) {
+        (
+            idempotency_header(headers),
+            body["created_at_unix_seconds"].as_u64().unwrap(),
+            body["application_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[test]
+    fn remediation_sec_06_later_second_retry_returns_same_result() {
+        let time = ForcedTime::new(1_700_000_000);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = Arc::clone(&seen);
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, body) = read_request(&stream);
+                if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                    respond(stream, "200 OK", token_body("rt1_onboard", 600));
+                    continue;
+                }
+                assert!(headers.starts_with("POST /api/v1/management/applications HTTP/1.1"));
+                server_seen
+                    .lock()
+                    .unwrap()
+                    .push(onboard_fingerprint(&headers, &body));
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"result": {"operation_id": ONBOARD_RESULT}}),
+                );
+            }
+        });
+
+        let client = cached_test_client(&address);
+        let first = client
+            .onboard("application-one", Some(ONBOARD_KEY))
+            .unwrap();
+        time.set(1_700_000_001);
+        let second = client
+            .onboard("application-one", Some(ONBOARD_KEY))
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first["result"]["operation_id"], ONBOARD_RESULT);
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], recorded[1]);
+        assert_eq!(recorded[0].1, 1_700_000_000);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn remediation_sec_06_lost_response_retry_reuses_prepared_body() {
+        let time = ForcedTime::new(1_700_000_100);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = Arc::clone(&seen);
+        let server = thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_onboard", 600));
+
+            let (lost, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&lost);
+            assert!(headers.starts_with("POST /api/v1/management/applications HTTP/1.1"));
+            server_seen
+                .lock()
+                .unwrap()
+                .push(onboard_fingerprint(&headers, &body));
+            drop(lost);
+
+            let (retry, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&retry);
+            server_seen
+                .lock()
+                .unwrap()
+                .push(onboard_fingerprint(&headers, &body));
+            respond(
+                retry,
+                "200 OK",
+                json!({"result": {"operation_id": ONBOARD_RESULT}}),
             );
         });
 
         let client = cached_test_client(&address);
         assert!(matches!(
-            client.get_management_operation("not-an-operation"),
-            Err(Error::InvalidOperationId)
+            client.onboard("application-one", Some(ONBOARD_KEY)),
+            Err(Error::Transport)
         ));
-        let result = client.get_management_operation(&operation_id).unwrap();
-        assert_eq!(result["result"]["operation_id"], "mgmt-operation");
+        time.set(1_700_000_101);
+        let recovered = client
+            .onboard("application-one", Some(ONBOARD_KEY))
+            .unwrap();
+        assert_eq!(recovered["result"]["operation_id"], ONBOARD_RESULT);
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], recorded[1]);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn remediation_sec_06_changed_semantic_request_conflicts() {
+        let _time = ForcedTime::new(1_700_000_200);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_onboard", 600));
+
+            let (first, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&first);
+            let original = onboard_fingerprint(&headers, &body);
+            respond(
+                first,
+                "200 OK",
+                json!({"result": {"operation_id": ONBOARD_RESULT}}),
+            );
+
+            let (second, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&second);
+            let replay = onboard_fingerprint(&headers, &body);
+            assert_eq!(replay.0, original.0);
+            assert_ne!(replay, original);
+            respond(
+                second,
+                "409 Conflict",
+                json!({"code": "idempotency-fingerprint-mismatch", "detail": "changed request"}),
+            );
+        });
+
+        let client = cached_test_client(&address);
+        let committed = client
+            .onboard("application-one", Some(ONBOARD_KEY))
+            .unwrap();
+        assert_eq!(committed["result"]["operation_id"], ONBOARD_RESULT);
+        match client.onboard("application-two", Some(ONBOARD_KEY)) {
+            Err(Error::Http { status, code, .. }) => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(code.as_deref(), Some("idempotency-fingerprint-mismatch"));
+            }
+            other => panic!("expected a fingerprint conflict, got {other:?}"),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn remediation_sec_06_prepared_body_bytes_identical_across_seconds() {
+        let time = ForcedTime::new(1_700_000_300);
+        let path =
+            std::env::temp_dir().join(format!("ratahq-prepared-{}.json", random_id().unwrap()));
+        let _ = std::fs::remove_file(&path);
+        let first = PreparedOnboarding::load_or_create(&path, "application-one", Some(ONBOARD_KEY))
+            .unwrap();
+        time.set(1_700_000_301);
+        let dropped = first.clone();
+        drop(dropped);
+        let second =
+            PreparedOnboarding::load_or_create(&path, "application-one", Some(ONBOARD_KEY))
+                .unwrap();
+        assert_eq!(
+            first.http_body_bytes().unwrap(),
+            second.http_body_bytes().unwrap()
+        );
+        assert_eq!(first.created_at_unix_seconds(), 1_700_000_300);
+        assert_eq!(second.created_at_unix_seconds(), 1_700_000_300);
+        assert!(matches!(
+            PreparedOnboarding::load_or_create(&path, "application-two", Some(ONBOARD_KEY)),
+            Err(Error::PreparedOnboardingMismatch)
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn remediation_sec_06_restart_loads_identical_prepared_bytes() {
+        let time = ForcedTime::new(1_700_000_400);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = Arc::clone(&seen);
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, body) = read_request(&stream);
+                if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                    respond(stream, "200 OK", token_body("rt1_onboard", 600));
+                    continue;
+                }
+                server_seen
+                    .lock()
+                    .unwrap()
+                    .push(onboard_fingerprint(&headers, &body));
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"result": {"operation_id": ONBOARD_RESULT}}),
+                );
+            }
+        });
+
+        let path = std::env::temp_dir().join(format!(
+            "ratahq-prepared-restart-{}.json",
+            random_id().unwrap()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let prepared =
+            PreparedOnboarding::load_or_create(&path, "application-one", Some(ONBOARD_KEY))
+                .unwrap();
+        let first_client = cached_test_client(&address);
+        let first = first_client.onboard_prepared(&prepared).unwrap();
+        drop(first_client);
+        time.set(1_700_000_401);
+        let restored = PreparedOnboarding::load(&path).unwrap();
+        assert_eq!(
+            prepared.http_body_bytes().unwrap(),
+            restored.http_body_bytes().unwrap()
+        );
+        let second_client = cached_test_client(&address);
+        let second = second_client.onboard_prepared(&restored).unwrap();
+        assert_eq!(first, second);
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], recorded[1]);
+        std::fs::remove_file(path).unwrap();
+        server.join().unwrap();
+    }
+
+    /// SEC-08 (independent review): waiting for the refresh slot is bounded by the client's
+    /// timeout. A refresh stuck behind a slow token endpoint delays a waiter by at most one
+    /// timeout period, after which the waiter fails typed instead of queueing without limit.
+    #[test]
+    fn remediation_sec_08_refresh_wait_is_bounded_by_the_timeout() {
+        let client = Arc::new(
+            ConsumerClient::new(
+                "http://127.0.0.1:9",
+                Some("https://public.example.test/api/v1/token"),
+                Credential::generate("client-deadline", "key-deadline").unwrap(),
+                Duration::from_millis(300),
+            )
+            .unwrap(),
+        );
+        let holder = {
+            let client = Arc::clone(&client);
+            thread::spawn(move || {
+                let _slot = client.token_refresh.lock().unwrap();
+                thread::sleep(Duration::from_millis(1_500));
+            })
+        };
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        let outcome = client.get_management_operation(&management_operation_id());
+        let waited = started.elapsed();
+        assert!(
+            matches!(outcome, Err(Error::RefreshDeadline)),
+            "{outcome:?}"
+        );
+        assert!(
+            waited >= Duration::from_millis(250) && waited < Duration::from_millis(1_200),
+            "waiter must give up at about one timeout, waited {waited:?}"
+        );
+        holder.join().unwrap();
+        // Once the slot is free the same client proceeds to a real exchange attempt (which
+        // fails on transport here, proving the deadline did not poison the client).
+        assert!(!matches!(
+            client.get_management_operation(&management_operation_id()),
+            Err(Error::RefreshDeadline)
+        ));
+    }
+
+    #[test]
+    fn remediation_sec_08_concurrent_cold_cache_one_exchange() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_hits = Arc::clone(&token_hits);
+        let server_stop = Arc::clone(&stop);
+        let server = serve_until(listener, server_stop, move |stream| {
+            let (headers, _) = read_http(&stream);
+            if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                respond(stream, "200 OK", token_body("rt1_single", 600));
+            } else {
+                respond(stream, "200 OK", json!({"result": {"ok": true}}));
+            }
+        });
+
+        let client = Arc::new(cached_test_client(&address));
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let operation_id = management_operation_id();
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..n {
+            let client = Arc::clone(&client);
+            let barrier = Arc::clone(&barrier);
+            let operation_id = operation_id.clone();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                let _ = tx.send(client.get_management_operation(&operation_id));
+            });
+        }
+        drop(tx);
+        for _ in 0..n {
+            rx.recv_timeout(Duration::from_secs(8))
+                .expect("waiter timed out")
+                .unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn remediation_sec_08_delayed_post_401_cannot_erase_newer_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&token_hits);
+        let (held_tx, held_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            respond(stream, "200 OK", token_body("rt1_gen1", 600));
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&stream);
+            assert!(headers.starts_with("POST /api/v1/contribution/typed-claims HTTP/1.1"));
+            respond(stream, "200 OK", json!({"result": {"ok": true}}));
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&stream);
+            assert!(headers.starts_with("POST /api/v1/contribution/typed-claims HTTP/1.1"));
+            assert_eq!(bearer_token(&headers), "rt1_gen1");
+            held_tx.send(stream).unwrap();
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&stream);
+            assert_eq!(bearer_token(&headers), "rt1_gen1");
+            respond(
+                stream,
+                "401 Unauthorized",
+                json!({"code": "invalid-token", "detail": "expired"}),
+            );
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&stream);
+            assert!(
+                headers.starts_with("POST /api/v1/token HTTP/1.1"),
+                "{headers}"
+            );
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            respond(stream, "200 OK", token_body("rt1_gen2", 600));
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&stream);
+            assert_eq!(bearer_token(&headers), "rt1_gen2");
+            respond(stream, "200 OK", json!({"result": {"ok": true}}));
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&stream);
+            assert!(
+                headers.starts_with("POST /api/v1/contribution/typed-claims HTTP/1.1"),
+                "delayed POST 401 must retry without a third exchange: {headers}"
+            );
+            assert_eq!(bearer_token(&headers), "rt1_gen2");
+            respond(stream, "200 OK", json!({"result": {"ok": true}}));
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_http(&stream);
+            assert_eq!(bearer_token(&headers), "rt1_gen2");
+            respond(stream, "200 OK", json!({"result": {"ok": true}}));
+        });
+
+        let client = Arc::new(cached_test_client(&address));
+        let body = json!({
+            "signal_type": "collaboration:task-completed/v1",
+            "category": "task_completion"
+        });
+        client
+            .submit_typed_claim(
+                &body,
+                1,
+                "owner-grant-client-001",
+                Some("warm-request-key-0000001"),
+            )
+            .unwrap();
+
+        let delayed = Arc::clone(&client);
+        let delayed_body = body.clone();
+        let delayed_thread = thread::spawn(move || {
+            delayed.submit_typed_claim(
+                &delayed_body,
+                1,
+                "owner-grant-client-001",
+                Some("delayed-request-key-0001"),
+            )
+        });
+        let held = held_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("held POST request");
+
+        client
+            .submit_typed_claim(
+                &body,
+                1,
+                "owner-grant-client-001",
+                Some("refresh-request-key-0001"),
+            )
+            .unwrap();
+
+        respond(
+            held,
+            "401 Unauthorized",
+            json!({"code": "invalid-token", "detail": "stale"}),
+        );
+        delayed_thread.join().unwrap().unwrap();
+        client
+            .submit_typed_claim(
+                &body,
+                1,
+                "owner-grant-client-001",
+                Some("final-request-key-000001"),
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn remediation_sec_08_failed_refresh_releases_waiters() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let allow = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_allow = Arc::clone(&allow);
+        let server_stop = Arc::clone(&stop);
+        let server = serve_until(listener, server_stop, move |stream| {
+            let (headers, _) = read_http(&stream);
+            if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                if server_allow.load(Ordering::SeqCst) {
+                    respond(stream, "200 OK", token_body("rt1_recovered", 600));
+                } else {
+                    respond(
+                        stream,
+                        "500 Internal Server Error",
+                        json!({"code": "token-unavailable", "detail": "denied"}),
+                    );
+                }
+            } else {
+                respond(stream, "200 OK", json!({"result": {"ok": true}}));
+            }
+        });
+
+        let client = Arc::new(cached_test_client(&address));
+        let operation_id = management_operation_id();
+        let n = 4;
+        let barrier = Arc::new(Barrier::new(n));
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..n {
+            let client = Arc::clone(&client);
+            let barrier = Arc::clone(&barrier);
+            let operation_id = operation_id.clone();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                let _ = tx.send(client.get_management_operation(&operation_id));
+            });
+        }
+        drop(tx);
+        for _ in 0..n {
+            assert!(
+                rx.recv_timeout(Duration::from_secs(8))
+                    .expect("failed waiter timed out")
+                    .is_err()
+            );
+        }
+        allow.store(true, Ordering::SeqCst);
+        recv_timeout(Duration::from_secs(8), {
+            let client = Arc::clone(&client);
+            let operation_id = operation_id.clone();
+            move || client.get_management_operation(&operation_id).unwrap()
+        });
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn remediation_sec_08_smallest_token_quota() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_hits = Arc::clone(&token_hits);
+        let server_stop = Arc::clone(&stop);
+        let server = serve_until(listener, server_stop, move |stream| {
+            let (headers, _) = read_http(&stream);
+            if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                let issued = server_hits.fetch_add(1, Ordering::SeqCst);
+                if issued == 0 {
+                    respond(stream, "200 OK", token_body("rt1_only", 600));
+                } else {
+                    respond(
+                        stream,
+                        "429 Too Many Requests",
+                        json!({"code": "token-capacity", "detail": "quota 1"}),
+                    );
+                }
+            } else {
+                respond(stream, "200 OK", json!({"result": {"ok": true}}));
+            }
+        });
+
+        let client = Arc::new(cached_test_client(&address));
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let operation_id = management_operation_id();
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..n {
+            let client = Arc::clone(&client);
+            let barrier = Arc::clone(&barrier);
+            let operation_id = operation_id.clone();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                let _ = tx.send(client.get_management_operation(&operation_id));
+            });
+        }
+        drop(tx);
+        for _ in 0..n {
+            rx.recv_timeout(Duration::from_secs(8))
+                .expect("quota waiter timed out")
+                .unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
     }
 }

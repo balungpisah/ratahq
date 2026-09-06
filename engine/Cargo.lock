@@ -1142,11 +1142,13 @@ name = "ratahq-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "num-rational",
  "ratahq-authn",
  "ratahq-authz",
+ "ratahq-consumer-client",
  "ratahq-engine",
  "ratahq-identity",
  "ratahq-service",
@@ -1156,6 +1158,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror",
  "tokio",
  "tower",
@@ -1244,6 +1247,7 @@ dependencies = [
 name = "ratahq-service"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ed25519-dalek",
  "pretty_assertions",
  "ratahq-authn",
@@ -1270,6 +1274,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "url",
 ]
@@ -1278,6 +1283,7 @@ dependencies = [
 name = "ratahq-store"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ratahq-engine",
  "serde",
  "serde_json",

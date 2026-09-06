@@ -3,20 +3,22 @@
 #
 # This script CHECKS an environment and GUIDES the operator; it never installs,
 # upgrades, or mutates anything. Everything it needs is derived from files that
-# are versioned in this repository (the two `rust-toolchain.toml` pins), so a
-# clean machine and a warm machine are held to the same declared contract.
+# are versioned in this repository (the two `rust-toolchain.toml` pins and
+# `scripts/requirements.txt`), so a clean machine and a warm machine are held
+# to the same declared contract.
 #
 # Exit status:
 #   0  every required tool is present at the declared version -> prints BOOTSTRAP_OK
 #   1  at least one required tool is missing or mismatched (each one is reported)
 #
-# Docker is optional and warn-only: the database-gated suites skip without it.
+# Docker is optional and warn-only here. Phase 4/5 workspace verification uses
+# a disposable PostgreSQL harness and fails closed if Docker is absent.
 #
 # Evidence: readiness-evidence/clean-environment-developer-setup/evidence.json
 # Gate:     scripts/readiness/clean_environment_setup.sh
 set -eu
 
-BOOTSTRAP_VERSION=1
+BOOTSTRAP_VERSION=2
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 engine_pin="$repository_root/engine/rust-toolchain.toml"
@@ -81,8 +83,11 @@ fi
 
 if command -v python3 >/dev/null 2>&1; then
     printf 'ok  python3: %s\n' "$(python3 --version 2>&1)"
+    if ! python3 "$repository_root/scripts/check_python_dependencies.py" --installed; then
+        missing=$((missing + 1))
+    fi
 else
-    report_missing 'python3 (gate scripts are stdlib-only Python 3)' \
+    report_missing 'python3 (gate scripts plus scripts/requirements.txt)' \
         'brew install python3  (macOS)  |  apt-get install python3  (Debian/Ubuntu)'
 fi
 

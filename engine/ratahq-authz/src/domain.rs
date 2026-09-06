@@ -199,6 +199,13 @@ canonical_counter!(
     RevocationEpoch
 );
 canonical_counter!(
+    /// The delegation-authority generation. It advances on every grant and every revocation,
+    /// so a cached denial taken before a later grant is detectably stale. Restore installs the
+    /// persisted generation rather than inventing a new one: the snapshot already accounts for
+    /// those mutations, and the process-local cache starts empty.
+    DelegationAuthorityGeneration
+);
+canonical_counter!(
     /// The position of the surrounding request context (session, root, and lifecycle facts
     /// the policy information point owns). A request that does not name the current epoch is
     /// deciding against facts this crate cannot vouch for, and denies.

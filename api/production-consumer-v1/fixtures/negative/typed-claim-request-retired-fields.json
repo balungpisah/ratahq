@@ -1,0 +1,20 @@
+{
+  "raya_act": "appreciate",
+  "rung": "affirmation",
+  "signal_type": "community:appreciation/v1",
+  "category": "affirmation",
+  "intended_use": "living_record",
+  "authority": "human",
+  "subject": "member-one",
+  "actor": "member-two",
+  "recorded_at": "2026-09-04T10:00:00Z",
+  "receipt": "receipt-retired-fields",
+  "context_ref": "context-one",
+  "entitlement": "participant",
+  "vantage": "direct",
+  "known_gaps": "none declared",
+  "contest_path": "case-one",
+  "sensitivity": "member-visible",
+  "evidence": ["evidence-one"],
+  "claimed_at": "2026-09-04T10:00:00Z"
+}

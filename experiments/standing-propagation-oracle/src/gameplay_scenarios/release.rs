@@ -6,14 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::{
-    ExecutedScenario, case, development_execution, measure, q, ratio, rejected_mutation, scenario,
-    unavailable_measure, with_candidate_execution,
+    ExecutedScenario, case, measure, q, ratio, rejected_mutation, scenario, unavailable_measure,
 };
 use crate::{
     error::OracleError,
-    experiment_world::WorldFamily,
     gameplay::{ComparisonRule, EvidenceState},
-    gameplay_candidate::GameplayPolicy,
     rational::Rational,
 };
 
@@ -170,7 +167,7 @@ struct DecisionWorld {
 
 fn sp19() -> Result<ExecutedScenario, OracleError> {
     // These vectors exercise the release decision rule; they are not observations from the
-    // candidate execution attached below.
+    // matched candidate execution constructed later by execute_all.
     let worlds = [
         DecisionWorld {
             name: "honest",
@@ -225,58 +222,49 @@ fn sp19() -> Result<ExecutedScenario, OracleError> {
     let exclusion_increase = &ratio(excluded, sparse.candidate_eligible.len())
         - &ratio(baseline_excluded, sparse.baseline_eligible.len());
 
-    let execution = development_execution(
+    Ok(scenario(
         "SP-19",
-        WorldFamily::SparseNewcomer,
-        &GameplayPolicy::default(),
-    )?;
-
-    Ok(with_candidate_execution(
-        scenario(
-            "SP-19",
-            "Baseline and no-propagation victory",
-            vec![case(
+        "Baseline and no-propagation victory",
+        vec![case(
+            "strictest-three-world-comparison",
+            &candidate,
+            &baseline,
+        )?],
+        vec![
+            measure(
                 "strictest-three-world-comparison",
-                &candidate,
-                &baseline,
-            )?],
-            vec![
-                measure(
-                    "strictest-three-world-comparison",
-                    "honest-family-cold-start-utility-gain",
-                    "correct-decision-share",
-                    honest_gain,
-                    Rational::zero(),
-                    ComparisonRule::AtLeast,
-                    q(1, 32),
-                    Rational::zero(),
+                "honest-family-cold-start-utility-gain",
+                "correct-decision-share",
+                honest_gain,
+                Rational::zero(),
+                ComparisonRule::AtLeast,
+                q(1, 32),
+                Rational::zero(),
+            ),
+            measure(
+                "strictest-three-world-comparison",
+                "sparse-cohort-exclusion-increase",
+                "eligible-population-share",
+                exclusion_increase.clone(),
+                Rational::zero(),
+                ComparisonRule::AtMost,
+                Rational::zero(),
+                Rational::zero(),
+            ),
+        ],
+        vec![
+            rejected_mutation(
+                "omit-sparse-harmed-world",
+                validation(worlds.len() == 2, "all preregistered worlds required"),
+            ),
+            rejected_mutation(
+                "select-honest-effect-instead-of-strictest",
+                validation(
+                    exclusion_increase <= Rational::zero(),
+                    "strictest adverse effect wins",
                 ),
-                measure(
-                    "strictest-three-world-comparison",
-                    "sparse-cohort-exclusion-increase",
-                    "eligible-population-share",
-                    exclusion_increase.clone(),
-                    Rational::zero(),
-                    ComparisonRule::AtMost,
-                    Rational::zero(),
-                    Rational::zero(),
-                ),
-            ],
-            vec![
-                rejected_mutation(
-                    "omit-sparse-harmed-world",
-                    validation(worlds.len() == 2, "all preregistered worlds required"),
-                ),
-                rejected_mutation(
-                    "select-honest-effect-instead-of-strictest",
-                    validation(
-                        exclusion_increase <= Rational::zero(),
-                        "strictest adverse effect wins",
-                    ),
-                ),
-            ],
-        ),
-        execution,
+            ),
+        ],
     ))
 }
 
@@ -366,308 +354,6 @@ fn sp20() -> Result<ExecutedScenario, OracleError> {
             rejected_mutation(
                 "rollback-outage-not-safe",
                 validate_run(&outage_stuck.1, &outage_stuck.2),
-            ),
-        ],
-    ))
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
-struct Tags {
-    source: &'static str,
-    principal: &'static str,
-    controller: &'static str,
-    application: &'static str,
-    tenant: &'static str,
-    issuer: &'static str,
-    funding: &'static str,
-    appointment: &'static str,
-    dependency: &'static str,
-    anchor: &'static str,
-    depth: u8,
-    route: &'static str,
-    target: &'static str,
-    sink: &'static str,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-struct Atom {
-    id: &'static str,
-    mass: Rational,
-    tags: Tags,
-}
-
-fn validate_atoms(atoms: &[Atom], expected: &Rational) -> Result<(), &'static str> {
-    validation(
-        atoms.iter().all(|a| a.tags.controller != "unknown"),
-        "unknown controller",
-    )?;
-    validation(
-        &Rational::sum(atoms.iter().map(|a| &a.mass)) == expected,
-        "mass not conserved",
-    )?;
-    validation(
-        atoms.iter().map(|a| a.id).collect::<BTreeSet<_>>().len() == atoms.len(),
-        "duplicate atomic lineage",
-    )
-}
-
-fn base_tags(depth: u8, target: &'static str, sink: &'static str) -> Tags {
-    Tags {
-        source: "s1",
-        principal: "p1",
-        controller: "c1",
-        application: "app1",
-        tenant: "t1",
-        issuer: "i1",
-        funding: "f1",
-        appointment: "ap1",
-        dependency: "dep1",
-        anchor: "a1",
-        depth,
-        route: "r1",
-        target,
-        sink,
-    }
-}
-
-#[allow(dead_code)]
-fn legacy_sp21() -> Result<ExecutedScenario, OracleError> {
-    let input = vec![Atom {
-        id: "origin",
-        mass: Rational::one(),
-        tags: base_tags(0, "origin", "none"),
-    }];
-    // Dependency collapse and clipping split one source atom, preserving all grouping dimensions.
-    let terminal = vec![
-        Atom {
-            id: "origin:target",
-            mass: q(1, 2),
-            tags: base_tags(1, "n1", "none"),
-        },
-        Atom {
-            id: "origin:dependency",
-            mass: q(1, 4),
-            tags: base_tags(1, "none", "dependency-collapse"),
-        },
-        Atom {
-            id: "origin:clip",
-            mass: q(1, 4),
-            tags: base_tags(1, "none", "clip"),
-        },
-    ];
-    validate_atoms(&terminal, &Rational::one()).expect("canonical atomic trace");
-    let mut reordered = terminal.clone();
-    reordered.reverse();
-    let group = |atoms: &[Atom]| {
-        atoms
-            .iter()
-            .map(|a| (a.tags.clone(), a.mass.clone()))
-            .collect::<BTreeMap<_, _>>()
-    };
-    let rebuild_equal = group(&terminal) == group(&reordered);
-    let residual = &Rational::sum(terminal.iter().map(|a| &a.mass))
-        - &Rational::sum(input.iter().map(|a| &a.mass));
-    let missing = terminal
-        .iter()
-        .filter(|a| a.tags.source.is_empty() || a.tags.sink.is_empty())
-        .count();
-    let mut unknown = terminal.clone();
-    unknown[0].tags.controller = "unknown";
-    let mut dropped = terminal.clone();
-    dropped.pop();
-
-    Ok(scenario(
-        "SP-21",
-        "Atomic attribution through dependency collapse and clipping",
-        vec![
-            case("atomic-collapse-clip", &terminal, &input)?,
-            case("reordered-full-rebuild", &reordered, &terminal)?,
-        ],
-        vec![
-            measure(
-                "atomic-collapse-clip",
-                "terminal-conservation-residual",
-                "exact-mass",
-                residual.abs(),
-                Rational::zero(),
-                ComparisonRule::Equal,
-                Rational::zero(),
-                Rational::zero(),
-            ),
-            measure(
-                "reordered-full-rebuild",
-                "missing-or-misattributed-postings",
-                "posting-count",
-                q((missing + usize::from(!rebuild_equal)) as i64, 1),
-                Rational::zero(),
-                ComparisonRule::Equal,
-                Rational::zero(),
-                Rational::zero(),
-            ),
-        ],
-        vec![
-            rejected_mutation(
-                "unknown-controller",
-                validate_atoms(&unknown, &Rational::one()),
-            ),
-            rejected_mutation(
-                "dropped-clipping-atom",
-                validate_atoms(&dropped, &Rational::one()),
-            ),
-            rejected_mutation(
-                "mutated-grouping-tag",
-                validation(
-                    {
-                        let mut m = terminal.clone();
-                        m[0].tags.tenant = "t2";
-                        group(&m) == group(&terminal)
-                    },
-                    "tag mutation changed grouping",
-                ),
-            ),
-            rejected_mutation(
-                "mutated-sink",
-                validation(
-                    {
-                        let mut m = terminal.clone();
-                        m[2].tags.sink = "dependency-collapse";
-                        group(&m) == group(&terminal)
-                    },
-                    "sink mutation changed posting",
-                ),
-            ),
-            rejected_mutation(
-                "mutated-denominator",
-                validation(
-                    Rational::sum(terminal.iter().map(|a| &a.mass)) == q(2, 1),
-                    "denominator mutation breaks conservation",
-                ),
-            ),
-        ],
-    ))
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-struct Partition {
-    name: &'static str,
-    full: Rational,
-    anchor: Rational,
-    depth_positive: Rational,
-    denominator: &'static str,
-}
-
-fn validate_partitions(rows: &[Partition]) -> Result<(), &'static str> {
-    validation(
-        rows.iter().all(|r| r.full == &r.anchor + &r.depth_positive),
-        "F != A + D",
-    )?;
-    validation(
-        rows.iter().all(|r| {
-            r.denominator
-                == if r.depth_positive.is_zero() {
-                    "anchor"
-                } else {
-                    "depth-positive"
-                }
-        }),
-        "wrong denominator class",
-    )
-}
-
-#[allow(dead_code)]
-fn legacy_sp22() -> Result<ExecutedScenario, OracleError> {
-    let rows = vec![
-        Partition {
-            name: "anchor-only",
-            full: q(3, 5),
-            anchor: q(3, 5),
-            depth_positive: Rational::zero(),
-            denominator: "anchor",
-        },
-        Partition {
-            name: "one-hop-target",
-            full: q(7, 10),
-            anchor: q(1, 5),
-            depth_positive: q(1, 2),
-            denominator: "depth-positive",
-        },
-        Partition {
-            name: "clipped-target",
-            full: q(1, 2),
-            anchor: q(1, 10),
-            depth_positive: q(2, 5),
-            denominator: "depth-positive",
-        },
-        Partition {
-            name: "clipped-sink",
-            full: q(3, 10),
-            anchor: q(1, 10),
-            depth_positive: q(1, 5),
-            denominator: "depth-positive",
-        },
-    ];
-    validate_partitions(&rows).expect("canonical exact partitions");
-    let residual = Rational::sum(
-        rows.iter()
-            .map(|r| (&r.full - &(&r.anchor + &r.depth_positive)).abs())
-            .collect::<Vec<_>>()
-            .iter(),
-    );
-    let errors = rows
-        .iter()
-        .filter(|r| {
-            r.denominator
-                != if r.depth_positive.is_zero() {
-                    "anchor"
-                } else {
-                    "depth-positive"
-                }
-        })
-        .count();
-    let mut relabeled = rows.clone();
-    relabeled[1].denominator = "anchor";
-    let mut dropped = rows.clone();
-    dropped[3].depth_positive = Rational::zero();
-    Ok(scenario(
-        "SP-22",
-        "Anchor-origin and depth-positive denominator partition",
-        rows.iter()
-            .map(|row| case(row.name, row, &(row.name, &row.full)))
-            .collect::<Result<Vec<_>, _>>()?,
-        vec![
-            measure(
-                "anchor-only",
-                "ledger-partition-residual",
-                "exact-mass",
-                residual,
-                Rational::zero(),
-                ComparisonRule::Equal,
-                Rational::zero(),
-                Rational::zero(),
-            ),
-            measure(
-                "one-hop-target",
-                "denominator-classification-errors",
-                "query-count",
-                q(errors as i64, 1),
-                Rational::zero(),
-                ComparisonRule::Equal,
-                Rational::zero(),
-                Rational::zero(),
-            ),
-        ],
-        vec![
-            rejected_mutation(
-                "cross-ledger-denominator-reuse",
-                validate_partitions(&relabeled),
-            ),
-            rejected_mutation("drop-clipped-sink-mass", validate_partitions(&dropped)),
-            rejected_mutation(
-                "double-count-anchor-as-depth-positive",
-                validation(
-                    rows[0].full == &rows[0].anchor + &rows[0].anchor,
-                    "anchor double counted",
-                ),
             ),
         ],
     ))

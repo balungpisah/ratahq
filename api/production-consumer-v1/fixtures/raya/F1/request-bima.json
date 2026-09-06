@@ -1,6 +1,6 @@
 {
-  "raya_act": "co_work",
-  "rung": "participation",
+  "signal_type": "collaboration:co-work/v1",
+  "category": "participation",
   "intended_use": "living_record",
   "authority": "app",
   "subject": "raya://orang/bima",

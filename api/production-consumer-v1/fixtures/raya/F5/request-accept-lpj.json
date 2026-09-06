@@ -1,6 +1,6 @@
 {
-  "raya_act": "accept_lpj",
-  "rung": "reviewed_outcome",
+  "signal_type": "community:accountability-review/v1",
+  "category": "reviewed_outcome",
   "intended_use": "living_record",
   "authority": "human",
   "subject": "raya://orang/ayu",

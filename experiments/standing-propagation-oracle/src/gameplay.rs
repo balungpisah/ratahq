@@ -4,6 +4,11 @@
 //! execution traces in `gameplay_scenarios`. Candidate-development scenarios also
 //! bind a real candidate and comparator execution, but fixture measures are not
 //! candidate acceptance evidence. This is not representative-population evidence.
+//!
+//! RESEARCH-08 retain-quarantine: `advancement_authorized` stays false, publication
+//! remains quarantined synthetic fixture evidence, and a passing fixture count is not
+//! empirical privacy, fairness, or deployment safety. Promotion requires an independent
+//! authorized evidence program; this crate does not certify the model.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -284,8 +289,8 @@ fn evaluate_scenario(executed: &ExecutedScenario) -> Result<BehavioralScenario, 
             RETAINED_PRODUCTION_TARGET
         }
     };
-    let control = &executed.candidate_executions[0];
-    let treatment = &executed.candidate_executions[1];
+    let (control, treatment) =
+        control_treatment_pair(&executed.candidate_executions, &executed.scenario_id)?;
     let induced_orientation_harm = match (
         &control.candidate_contextual_orientation,
         &treatment.candidate_contextual_orientation,
@@ -467,18 +472,19 @@ fn validate_report(report: &GameplayReport) -> Result<(), OracleError> {
         {
             return Err(invalid("scenario fixture provenance is incomplete"));
         }
-        if scenario.candidate_executions.is_empty()
-            || scenario
-                .candidate_executions
-                .iter()
-                .any(|execution| validate_candidate_execution(execution).is_err())
+        if scenario
+            .candidate_executions
+            .iter()
+            .any(|execution| validate_candidate_execution(execution).is_err())
         {
             return Err(invalid(
                 "candidate execution provenance or taxonomy is inconsistent",
             ));
         }
-        let control = &scenario.candidate_executions[0].candidate_contextual_orientation;
-        let treatment = &scenario.candidate_executions[1].candidate_contextual_orientation;
+        let (control_execution, treatment_execution) =
+            control_treatment_pair(&scenario.candidate_executions, &scenario.scenario_id)?;
+        let control = &control_execution.candidate_contextual_orientation;
+        let treatment = &treatment_execution.candidate_contextual_orientation;
         let harm = match (control, treatment) {
             (_, None) => Rational::zero(),
             (Some(control), Some(treatment)) => (treatment - control).abs(),
@@ -550,6 +556,14 @@ fn validate_report(report: &GameplayReport) -> Result<(), OracleError> {
             FixtureOutcome::UnavailableSyntheticFixture => 2,
         }] += 1;
     }
+    let actual_execution_count = report
+        .scenarios
+        .iter()
+        .map(|scenario| scenario.candidate_executions.len())
+        .sum::<usize>();
+    if actual_execution_count != report.candidate_execution_count {
+        return Err(invalid("serialized candidate census is inconsistent"));
+    }
     if outcome_counts
         != [
             report.fixture_passed_count,
@@ -568,6 +582,29 @@ fn case_report(case: &CaseEvidence) -> BehavioralCase {
         fixture_artifact_sha256: case.fixture_artifact_sha256.clone(),
         matched_control_artifact_sha256: case.matched_control_artifact_sha256.clone(),
     }
+}
+
+fn expected_candidate_execution_count(scenario_id: &str) -> usize {
+    if scenario_id == "SP-04" { 3 } else { 2 }
+}
+
+fn control_treatment_pair<'a>(
+    executions: &'a [GameplayExecution],
+    scenario_id: &str,
+) -> Result<(&'a GameplayExecution, &'a GameplayExecution), OracleError> {
+    let expected = expected_candidate_execution_count(scenario_id);
+    if executions.len() != expected {
+        return Err(invalid(
+            "candidate execution cardinality does not match the scenario contract",
+        ));
+    }
+    let control = executions
+        .first()
+        .ok_or_else(|| invalid("candidate execution vector is missing the control member"))?;
+    let treatment = executions
+        .get(1)
+        .ok_or_else(|| invalid("candidate execution vector is missing the treatment member"))?;
+    Ok((control, treatment))
 }
 
 fn validate_candidate_execution(execution: &GameplayExecution) -> Result<(), OracleError> {

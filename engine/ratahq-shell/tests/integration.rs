@@ -1,8 +1,8 @@
-//! End-to-end shell behavior against a mock upstream.
+//! End-to-end shell behavior against a controlled upstream.
 //!
-//! The mock answers the token, typed-claim, and dispute-state contribution routes
-//! and counts (then refuses) any `/api/v1/management/*` hit so the demo
-//! role's isolation is observable.
+//! The upstream answers readiness, token, contribution lifecycle, typed-claim,
+//! dispute-state, and Passport routes. A separate management origin counts
+//! every hit so demo-role isolation is observable.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -35,6 +35,7 @@ struct MockState {
     mgmt_hits: Arc<AtomicUsize>,
     token_hits: Arc<AtomicUsize>,
     problem_mode: bool,
+    readiness_hits: Arc<AtomicUsize>,
 }
 
 async fn token() -> impl axum::response::IntoResponse {
@@ -82,6 +83,97 @@ async fn poll(axum::extract::Path(id): axum::extract::Path<String>) -> axum::res
         .into_response()
 }
 
+async fn lifecycle(
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let event_id = parsed["event"]["event_id"]
+        .as_str()
+        .unwrap_or("event-missing")
+        .to_owned();
+    let claim_id = parsed["event"]["target_claim_id"]
+        .as_str()
+        .unwrap_or("claim-missing")
+        .to_owned();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "result": {
+                "operation_id": OP_ID,
+                "event_id": event_id,
+                "claim_id": claim_id,
+                "participation_epoch": 1,
+                "state": "disputed"
+            },
+            "received": parsed,
+            "received_expected_epoch": headers
+                .get("expected-participation-epoch")
+                .and_then(|value| value.to_str().ok()),
+            "received_idempotency": headers
+                .get("idempotency-key")
+                .and_then(|value| value.to_str().ok())
+        })),
+    )
+        .into_response()
+}
+
+async fn passport(
+    axum::extract::Path(subject): axum::extract::Path<String>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "subject": subject,
+            "owner_presentation_grant_id": "owner-grant-local-demo",
+            "purpose": "living_record",
+            "recipient": "context-local-demo",
+            "period": {
+                "starts_at_unix_seconds": 0,
+                "ends_at_unix_seconds": 4102444800_u64
+            },
+            "signals": [{
+                "claim": {
+                    "claim_id": "claim-passport-one",
+                    "signal_type": "community:appreciation/v1",
+                    "category": "reaction",
+                    "evidence_kind": "human-testimony",
+                    "origin": "human",
+                    "envelope": {
+                        "actor": "subject-demo-morgan",
+                        "witness_source": "human testimony",
+                        "activity_context": "demo community",
+                        "known_gaps": "one person's direct experience",
+                        "evidence_uris": ["demo://community/decision-notes/42"]
+                    },
+                },
+                "state": "disputed",
+                "finalized": false
+            }],
+            "counts_by_type": {
+                "community:appreciation/v1": {"active": 0, "disputed": 1}
+            },
+            "coverage_states": ["observed-activity"],
+            "next_cursor": "claim-passport-one",
+            "received_query": raw_query
+        })),
+    )
+        .into_response()
+}
+
+async fn upstream_ready(State(state): State<MockState>) -> axum::response::Response {
+    state.readiness_hits.fetch_add(1, Ordering::SeqCst);
+    if state.problem_mode {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "not-ready"})),
+        )
+            .into_response();
+    }
+    (StatusCode::OK, Json(serde_json::json!({"status": "ready"}))).into_response()
+}
+
 async fn onboard() -> impl axum::response::IntoResponse {
     (
         StatusCode::OK,
@@ -113,6 +205,12 @@ fn mock_router(state: MockState) -> Router {
             }),
         )
         .route("/api/v1/contribution/typed-claims", post(submit))
+        .route("/readyz", get(upstream_ready))
+        .route("/api/v1/contribution/lifecycle-events", post(lifecycle))
+        .route(
+            "/api/v1/passport/subjects/{subject}/projection",
+            get(passport),
+        )
         .route("/api/v1/contribution/claims/{id}/dispute-state", get(poll))
         .route("/api/v1/management/applications", post(onboard))
         .fallback({
@@ -130,12 +228,13 @@ struct Fixture {
     mgmt_hits: Arc<AtomicUsize>,
     mgmt_op_hits: Arc<AtomicUsize>,
     token_hits: Arc<AtomicUsize>,
+    readiness_hits: Arc<AtomicUsize>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-/// Both mocks always run: the public mock serves token+trust, the management
-/// mock serves token+management and counts every request it receives. Shells
-/// wired with management point at the second origin, so the demo role's
+/// Both mocks always run: the public mock serves readiness, token, and consumer
+/// APIs; the management mock serves token+management and counts every request.
+/// Shells wired with management point at the second origin, so the demo role's
 /// isolation reads as "management mock saw zero requests" with the counter
 /// proven live by the operator test below.
 async fn fixture(problem_mode: bool, with_management: bool) -> Fixture {
@@ -148,10 +247,12 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
     let mgmt_hits = Arc::new(AtomicUsize::new(0));
     let mgmt_op_hits = Arc::new(AtomicUsize::new(0));
     let token_hits = Arc::new(AtomicUsize::new(0));
+    let readiness_hits = Arc::new(AtomicUsize::new(0));
     let mock_state = MockState {
         mgmt_hits: Arc::clone(&mgmt_hits),
         token_hits: Arc::clone(&token_hits),
         problem_mode,
+        readiness_hits: Arc::clone(&readiness_hits),
     };
     let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_addr = mock_listener.local_addr().unwrap();
@@ -286,6 +387,7 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
         mgmt_hits,
         mgmt_op_hits,
         token_hits,
+        readiness_hits,
         _tasks: vec![mock_task, mgmt_task, shell_task],
     }
 }
@@ -310,7 +412,7 @@ async fn demo_submit_and_dispute_read_round_trip() {
     let response = http
         .post(format!("{}/demo/contribution/typed-claims", fx.shell_base))
         .json(&serde_json::json!({
-            "claim": {"raya_act": "mandate_accounted"},
+            "claim": {"signal_type": "community:appreciation/v1"},
             "expected_participation_epoch": 1,
             "owner_presentation_grant_id": "owner-grant-shell-00001"
         }))
@@ -354,7 +456,7 @@ async fn upstream_problem_passes_through_with_canonical_status_and_code() {
     let response = http
         .post(format!("{}/demo/contribution/typed-claims", fx.shell_base))
         .json(&serde_json::json!({
-            "claim": {"raya_act": "mandate_accounted"},
+            "claim": {"signal_type": "community:appreciation/v1"},
             "expected_participation_epoch": 1,
             "owner_presentation_grant_id": "owner-grant-shell-00001"
         }))
@@ -520,7 +622,7 @@ async fn two_demo_submits_exchange_one_token() {
         let response = http
             .post(format!("{}/demo/contribution/typed-claims", fx.shell_base))
             .json(&serde_json::json!({
-                "claim": {"raya_act": "cached"},
+                "claim": {"signal_type": "collaboration:task-completed/v1"},
                 "expected_participation_epoch": 1,
                 "owner_presentation_grant_id": "owner-grant-shell-00001"
             }))
@@ -531,4 +633,149 @@ async fn two_demo_submits_exchange_one_token() {
     }
     assert_eq!(fx.token_hits.load(Ordering::SeqCst), 1);
     assert_eq!(fx.mgmt_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn lifecycle_and_passport_demo_routes_preserve_the_public_contract() {
+    let fx = fixture(false, true).await;
+    let http = client();
+    let upstream_request = serde_json::json!({
+        "event": {
+            "event_id": "event-demo-dispute-0001",
+            "target_claim_id": "claim-demo-0001",
+            "kind": "Dispute",
+            "actor": "subject-demo-alex",
+            "reason": "subject requested review",
+            "occurred_at_unix_seconds": 1788609600_u64,
+            "replacement_claim_id": null
+        }
+    });
+    let response = http
+        .post(format!(
+            "{}/demo/contribution/lifecycle-events",
+            fx.shell_base
+        ))
+        .json(&serde_json::json!({
+            "event": upstream_request,
+            "expected_participation_epoch": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response_key = response.headers()["idempotency-key"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(response_key.len(), 32);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["received"], upstream_request);
+    assert_eq!(body["received_expected_epoch"], "1");
+    assert_eq!(body["received_idempotency"], response_key);
+    assert_eq!(body["result"]["state"], "disputed");
+
+    let response = http
+        .get(format!(
+            "{}/demo/passport/subjects/subject-demo-alex/projection?owner_presentation_grant_id=owner-grant-local-demo&purpose=living_record&recipient=context-local-demo&period_starts_at_unix_seconds=0&period_ends_at_unix_seconds=4102444800&after_claim_id=claim-before-page&limit=1",
+            fx.shell_base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["subject"], "subject-demo-alex");
+    assert_eq!(body["signals"][0]["state"], "disputed");
+    assert_eq!(body["signals"][0]["claim"]["category"], "reaction");
+    assert_eq!(
+        body["signals"][0]["claim"]["envelope"]["actor"],
+        "subject-demo-morgan"
+    );
+    assert_eq!(
+        body["counts_by_type"]["community:appreciation/v1"]["disputed"],
+        1
+    );
+    let query = body["received_query"].as_str().unwrap();
+    assert!(query.contains("owner_presentation_grant_id=owner-grant-local-demo"));
+    assert!(query.contains("purpose=living_record"));
+    assert!(query.contains("recipient=context-local-demo"));
+    assert!(query.contains("period_starts_at_unix_seconds=0"));
+    assert!(query.contains("period_ends_at_unix_seconds=4102444800"));
+    assert!(query.contains("after_claim_id=claim-before-page"));
+    assert!(query.contains("limit=1"));
+    assert_eq!(
+        fx.mgmt_hits.load(Ordering::SeqCst),
+        0,
+        "both workbench routes stay on the public client"
+    );
+}
+
+#[tokio::test]
+async fn passport_query_is_strict_and_bounded_before_upstream_access() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    let response = http
+        .get(format!(
+            "{}/demo/passport/subjects/subject-demo-alex/projection?owner_presentation_grant_id=owner-grant-local-demo&purpose=living_record&recipient=context-local-demo&period_starts_at_unix_seconds=0&period_ends_at_unix_seconds=1&unexpected=true",
+            fx.shell_base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "malformed-request");
+
+    let response = http
+        .get(format!(
+            "{}/demo/passport/subjects/subject-demo-alex/projection?owner_presentation_grant_id=owner-grant-local-demo&purpose=living_record&recipient=context-local-demo&period_starts_at_unix_seconds=0&period_ends_at_unix_seconds=1&limit=0",
+            fx.shell_base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 422);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "owner-presentation-refused");
+
+    let response = http
+        .get(format!(
+            "{}/demo/passport/subjects/subject-demo-alex/projection?{}",
+            fx.shell_base,
+            "padding=x".repeat(1024)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "malformed-request");
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn readiness_probes_upstream_without_minting_a_workload_token() {
+    let ready = fixture(false, false).await;
+    let response = client()
+        .get(format!("{}/readyz", ready.shell_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["upstream"], "ready");
+    assert_eq!(ready.readiness_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(ready.token_hits.load(Ordering::SeqCst), 0);
+
+    let unavailable = fixture(true, false).await;
+    let response = client()
+        .get(format!("{}/readyz", unavailable.shell_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "dependency-unavailable");
+    assert_eq!(unavailable.readiness_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(unavailable.token_hits.load(Ordering::SeqCst), 0);
 }

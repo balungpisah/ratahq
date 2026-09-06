@@ -96,13 +96,19 @@
 //!
 //! - **Complete authoritative state survives a restart.** [`persistence::PersistedService`]
 //!   writes one revision-bound composite containing registry, identity, session, directory,
-//!   policy and confidential-workload authority. Startup verifies every component and the
-//!   six-way binding before installation; legacy registry-only rows remain an explicit migration
-//!   input until the first complete command publishes the complete format.
+//!   policy and confidential-workload authority. Contribution claims and lifecycle events are
+//!   append-only rows published in the same transaction; the client authority seals their chain
+//!   length and head digest instead of copying the ledger. Startup verifies every component and
+//!   the six-way binding, replays all contribution rows against that witness, and refuses any
+//!   missing, extra, or altered row. Typed genesis publishes the complete state at revision 1;
+//!   this snapshot is the sole durable revision authority.
+//!   Idempotency receipts live only in the store's operation table, atomically published with
+//!   the snapshot. Public persisted command methods return exact stored receipts on retry without
+//!   resealing or changing revision; the sealed client authority contains no per-operation map.
 //!
 //! - **The restore freshness anchor depends on the store.** The whole-state binding signs the
 //!   store revision the state was sealed at, and
-//!   [`service::RataHqService::restore_sealed`] refuses any sealed state whose revision is not
+//!   [`service::RataHqService::restore_sealed_with_records`] refuses any sealed state whose revision is not
 //!   the store's current one. That claim is exactly: restores are fresh when the store is
 //!   reachable and the revision is current. It is not more: with the store unreachable a
 //!   restore refuses rather than skipping the check, and a writer that bypasses the store's
@@ -131,6 +137,7 @@ pub mod evidence_persistence;
 pub mod persistence;
 pub mod reliability_derivation;
 pub mod room_moderation_projection;
+mod sealed_bytes;
 pub mod service;
 
 pub use client_auth::{
@@ -202,26 +209,25 @@ pub use consumer::{
     ContextualOrientationCoverage, ContextualOrientationLimitation, ContextualOrientationLineage,
     ContextualOrientationMode, ContextualOrientationOutcome, ContextualOrientationPurpose,
     ContributionClaimEnvelope, ContributionClaimState, ContributionClaimType,
-    ContributionCoverageState, ContributionEvidenceKind, ContributionLifecycleEvent,
-    ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
-    ContributionSensitivity, DisputeState, DomainContributionCounts, GraphEvidenceSufficiency,
-    InitialManagementAuthority, LifecycleEventResult, ManagementOnboardingCommand,
-    OccupationalDomain, OnboardingResult, OperationView, OrientationBand,
-    OwnerPresentedProjectionRequest, PassportProjection, SnapshotInput,
+    ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
+    ContributionIncentiveContext, ContributionLifecycleEvent, ContributionLifecycleKind,
+    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+    DEFAULT_PASSPORT_LIMIT, DisputeState, GraphEvidenceSufficiency, InitialManagementAuthority,
+    LifecycleEventResult, MANAGEMENT_SCOPE, MAX_PASSPORT_LIMIT, ManagementOnboardingCommand,
+    OnboardingResult, OperationView, OrientationBand, OwnerPresentedProjectionRequest,
+    PassportProjection, PassportSignal, SUBMISSION_SCOPE, SignalTypeCounts, SnapshotInput,
     SubjectContextualOrientation, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
     TestimonyVantage, TrustResult, TypedClaimResult, TypedContributionClaim,
-    derive_contribution_counts,
 };
 pub use error::ServiceError;
 pub use persistence::{DurableGenesisReceipt, PersistedService};
 pub use reliability_derivation::{
-    AdverseMaterialSummary, BaselineMode, CalibrationRule, DerivationCaps, DerivedReliability,
-    DisabledSuccessor, ExactContextFallback, MappingLineage, PASSPORT_DERIVATION_PARAMETER_SCHEMA,
-    PassportDerivationParameterSet, PassportDerivationParameterSetContent, PublishedReliability,
-    RELIABILITY_METHOD_ID, RELIABILITY_SNAPSHOT_SCHEMA, ReliabilityAbstentionReason,
-    ReliabilityComparators, ReliabilityCounts, ReliabilityDerivationError,
-    ReliabilityDerivationInput, ReliabilityKey, ReliabilitySnapshot, ReliabilitySnapshotContent,
-    SnapshotRecordLineage, StewardshipDeclaration, StewardshipKind, StewardshipSummary,
+    AdverseMaterialSummary, BaselineMode, DerivationCaps, DerivedReliability, MappingLineage,
+    PASSPORT_DERIVATION_PARAMETER_SCHEMA, PassportDerivationParameterSet,
+    PassportDerivationParameterSetContent, PublishedReliability, RELIABILITY_METHOD_ID,
+    RELIABILITY_SNAPSHOT_SCHEMA, ReliabilityAbstentionReason, ReliabilityComparators,
+    ReliabilityCounts, ReliabilityDerivationError, ReliabilityDerivationInput, ReliabilityKey,
+    ReliabilitySnapshot, ReliabilitySnapshotContent, SnapshotRecordLineage, StewardshipSummary,
     TRIAL_ELIGIBILITY_DECLARATION_SCHEMA, TrialEligibilityDeclaration,
     TrialEligibilityDeclarationContent, derive_reliability_snapshot, verify_snapshot,
 };

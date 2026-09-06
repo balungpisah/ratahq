@@ -1,13 +1,14 @@
 //! The decision cache, and the freshness axes that make it safe.
 //!
 //! Caching an authorization decision is only correct if a served entry would have been
-//! recomputed identically. This cache does not try to guess that; it records the three
-//! positions the decision was taken at and refuses to serve an entry unless all three still
+//! recomputed identically. This cache does not try to guess that; it records the four
+//! positions the decision was taken at and refuses to serve an entry unless all four still
 //! hold:
 //!
 //! 1. **policy version** — advanced by activation and cleared by retirement;
 //! 2. **revocation epoch** — advanced by every delegation revocation;
-//! 3. **context epoch** — advanced by identity-certainty changes and by the policy
+//! 3. **delegation-authority generation** — advanced by every grant and every revocation;
+//! 4. **context epoch** — advanced by identity-certainty changes and by the policy
 //!    information point when session, root, or lifecycle facts move.
 //!
 //! A stale entry is evicted, not served. There is no "serve stale on error" path and no
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     decision::{Decision, DecisionRequest},
-    domain::{ContextEpoch, PolicyVersion, RevocationEpoch},
+    domain::{ContextEpoch, DelegationAuthorityGeneration, PolicyVersion, RevocationEpoch},
 };
 
 /// The declared maximum number of entries the decision cache retains. An insertion at capacity
@@ -62,6 +63,7 @@ pub struct CacheEntry {
     pub(crate) decision: Decision,
     pub(crate) policy_version: PolicyVersion,
     pub(crate) revocation_epoch: RevocationEpoch,
+    pub(crate) authority_generation: DelegationAuthorityGeneration,
     pub(crate) context_epoch: ContextEpoch,
 }
 
@@ -76,6 +78,8 @@ pub enum CacheMiss {
     StalePolicyVersion,
     /// An entry existed but was taken before a revocation.
     StaleRevocationEpoch,
+    /// An entry existed but was taken before a later grant or restore of delegation authority.
+    StaleDelegationAuthorityGeneration,
     /// An entry existed but was taken under a different context epoch.
     StaleContextEpoch,
     /// An entry existed, but one of the freshness axes has reached its last representable
@@ -159,7 +163,7 @@ impl DecisionCache {
         .join("\u{1f}")
     }
 
-    /// Look up a decision, serving it only if all three freshness axes still hold. A stale
+    /// Look up a decision, serving it only if all four freshness axes still hold. A stale
     /// entry is evicted here, so a later lookup cannot find it either.
     pub(crate) fn get(
         &mut self,
@@ -167,6 +171,7 @@ impl DecisionCache {
         policy_version: Option<PolicyVersion>,
         revocation_epoch: RevocationEpoch,
         context_epoch: ContextEpoch,
+        authority_generation: DelegationAuthorityGeneration,
     ) -> Result<Decision, CacheMiss> {
         let key = Self::key(request);
         let Some(entry) = self.entries.get(&key) else {
@@ -175,18 +180,22 @@ impl DecisionCache {
         };
         // Fail-closed on a saturated freshness axis. A counter at its last position can no
         // longer advance, so a mutation that should invalidate this entry (a revocation, a
-        // certainty change, an activation) cannot move the axis it is keyed on, and equality
-        // would keep serving a decision that is no longer safe. A saturated axis can therefore
-        // never be proven fresh: the entry is evicted and the decision recomputed every time.
+        // grant, a certainty change, an activation) cannot move the axis it is keyed on, and
+        // equality would keep serving a decision that is no longer safe. A saturated axis can
+        // therefore never be proven fresh: the entry is evicted and the decision recomputed
+        // every time.
         let saturated = policy_version.is_some_and(PolicyVersion::is_saturated)
             || revocation_epoch.is_saturated()
-            || context_epoch.is_saturated();
+            || context_epoch.is_saturated()
+            || authority_generation.is_saturated();
         let stale = if saturated {
             Some(CacheMiss::AxisSaturated)
         } else if Some(entry.policy_version) != policy_version {
             Some(CacheMiss::StalePolicyVersion)
         } else if entry.revocation_epoch != revocation_epoch {
             Some(CacheMiss::StaleRevocationEpoch)
+        } else if entry.authority_generation != authority_generation {
+            Some(CacheMiss::StaleDelegationAuthorityGeneration)
         } else if entry.context_epoch != context_epoch {
             Some(CacheMiss::StaleContextEpoch)
         } else {
@@ -216,6 +225,7 @@ impl DecisionCache {
         decision: &Decision,
         revocation_epoch: RevocationEpoch,
         context_epoch: ContextEpoch,
+        authority_generation: DelegationAuthorityGeneration,
     ) {
         let Some(policy_version) = decision.policy_version() else {
             return;
@@ -240,6 +250,7 @@ impl DecisionCache {
                 decision: decision.clone(),
                 policy_version,
                 revocation_epoch,
+                authority_generation,
                 context_epoch,
             },
         );

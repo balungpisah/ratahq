@@ -1,9 +1,13 @@
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "consumer_boundary_http.rs"]
 mod support;
 
-use axum::{Router, body::Body, http::StatusCode};
+use axum::{
+    Router,
+    body::Body,
+    http::{StatusCode, header},
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -11,8 +15,8 @@ use support::{app, command_request, now, onboard, request, send, token};
 
 fn role_claim() -> Value {
     json!({
-        "raya_act": "mandate_accounted",
-        "rung": "role",
+        "signal_type": "community:accounted-role/v1",
+        "category": "role",
         "intended_use": "living_record",
         "authority": "app",
         "subject": "deliverer",
@@ -34,8 +38,8 @@ fn role_claim() -> Value {
 
 fn reviewed_outcome_claim() -> Value {
     json!({
-        "raya_act": "accept_lpj",
-        "rung": "reviewed_outcome",
+        "signal_type": "community:accountability-review/v1",
+        "category": "reviewed_outcome",
         "intended_use": "living_record",
         "authority": "human",
         "subject": "deliverer",
@@ -45,6 +49,7 @@ fn reviewed_outcome_claim() -> Value {
         "context_ref": "kegiatan-one",
         "claim": "LPJ examined under the room rule",
         "outcome": "accepted",
+        "criteria": "room-declared acceptance rule",
         "evidence": ["raya://laporan/one", "raya://pengesahan/one"],
         "entitlement": "berhak menerima LPJ kegiatan",
         "vantage": "direct",
@@ -57,8 +62,8 @@ fn reviewed_outcome_claim() -> Value {
 
 fn flow_outcome_claim() -> Value {
     json!({
-        "raya_act": "flow_outcome",
-        "rung": "reviewed_outcome",
+        "signal_type": "collaboration:flow-outcome/v1",
+        "category": "reviewed_outcome",
         "intended_use": "living_record",
         "authority": "app",
         "subject": "holder",
@@ -68,6 +73,7 @@ fn flow_outcome_claim() -> Value {
         "context_ref": "kegiatan-one",
         "claim": "procurement node completed",
         "outcome": "completed",
+        "criteria": "node completion rule",
         "evidence": ["raya://flow/node/one"],
         "entitlement": "memegang amanah alur pengadaan",
         "vantage": "witnessed",
@@ -426,12 +432,19 @@ async fn raya_fixtures_end_to_end() {
     for forbidden in ["score", "rating", "rank", "standing", "headline", "total"] {
         assert!(projection.get(forbidden).is_none());
     }
-    for counts in projection["counts_by_domain"].as_object().unwrap().values() {
-        assert_eq!(counts.as_object().unwrap().len(), 4);
-        for field in ["affirmation", "attestation", "endorsement", "participation"] {
-            assert!(counts.get(field).is_some());
-        }
+    let signals = projection["signals"].as_array().unwrap();
+    assert!(!signals.is_empty());
+    assert!(
+        signals
+            .iter()
+            .all(|signal| signal["claim"]["signal_type"].is_string())
+    );
+    for counts in projection["counts_by_type"].as_object().unwrap().values() {
+        assert_eq!(counts.as_object().unwrap().len(), 2);
+        assert!(counts.get("active").is_some());
+        assert!(counts.get("disputed").is_some());
     }
+    assert!(projection.get("next_cursor").is_some());
 
     // F6 is an independent branch from the active F4 vouch. F4's verified Finality is terminal,
     // so replaying file_case after that terminal event would weaken the lifecycle contract.
@@ -470,8 +483,10 @@ async fn raya_fixtures_end_to_end() {
     )
     .await;
 
-    // F7 has no submission body and no submission step. A fresh authenticated authority context
-    // proves that the upstream-refused receipt was never visible to RataHQ.
+    // F7 has no submission body and no submission step. This is an absence-contract fixture: a
+    // fresh authenticated authority context answers the absence probe with `claim-not-found`.
+    // It does not drive Raya's upstream refusal and cannot prove that refusal happened; that
+    // property belongs to Raya's own integration seam, which must assert zero sink calls.
     let (f7_app, f7_consumer) = authenticated_raya_fixture_app().await;
     let f7 = fixture_metadata(F7_TEST);
     assert_eq!(f7["expected_claim_submissions"], 0);
@@ -642,6 +657,29 @@ async fn wire_ceremony() {
     assert_eq!(status, StatusCode::OK, "{state}");
     assert_eq!(state["state"], "disputed");
 
+    let disputed_projection = "/api/v1/passport/subjects/deliverer/projection?owner_presentation_grant_id=owner-grant-raya-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1788480000";
+    let (status, _, disputed_page) = send(
+        &app,
+        request("GET", disputed_projection, Body::empty(), Some(&consumer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disputed_page}");
+    let disputed_signal = disputed_page["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|signal| signal["claim"]["claim_id"] == "receipt-role-one")
+        .expect("the disputed accounted-role signal remains visible");
+    assert_eq!(disputed_signal["state"], "disputed");
+    assert_eq!(
+        disputed_page["counts_by_type"]["community:accounted-role/v1"]["active"],
+        0
+    );
+    assert_eq!(
+        disputed_page["counts_by_type"]["community:accounted-role/v1"]["disputed"],
+        1
+    );
+
     let mut revocation = event.clone();
     revocation["event"]["event_id"] = json!("event-raya-revocation");
     revocation["event"]["kind"] = json!("Revocation");
@@ -689,6 +727,20 @@ async fn wire_ceremony() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(isolated["code"], "claim-not-found");
 
+    let isolated_projection = "/api/v1/passport/subjects/deliverer/projection?owner_presentation_grant_id=owner-grant-raya-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1788480000&limit=1";
+    let (status, _, isolated_page) = send(
+        &app,
+        request(
+            "GET",
+            isolated_projection,
+            Body::empty(),
+            Some(&second_consumer),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{isolated_page}");
+    assert_eq!(isolated_page["code"], "owner-presentation-refused");
+
     let entitlement_as_grant = "/api/v1/passport/subjects/deliverer/projection?owner_presentation_grant_id=memegang%20amanah%20bendahara&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1788480000";
     let (status, _, entitlement_problem) = send(
         &app,
@@ -705,7 +757,29 @@ async fn wire_ceremony() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{projection_body}");
-    assert!(projection_body.get("score").is_none());
+    let remaining = projection_body["signals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        remaining
+            .iter()
+            .all(|signal| signal["claim"]["claim_id"] != "receipt-role-one"),
+        "revoked accounted-role must not keep presentation credit: {projection_body}"
+    );
+    let outcome = remaining
+        .iter()
+        .find(|signal| signal["claim"]["claim_id"] == "receipt-outcome-one")
+        .expect("the overlapping reviewed-outcome signal remains visible");
+    assert_eq!(outcome["state"], "active");
+    assert_eq!(remaining.len(), 1, "{projection_body}");
+    assert_eq!(
+        projection_body["counts_by_type"],
+        json!({
+            "community:accountability-review/v1": {"active": 1, "disputed": 0}
+        })
+    );
+    assert!(projection_body["next_cursor"].is_null());
 
     let missing_epoch = request(
         "POST",
@@ -785,4 +859,237 @@ async fn wire_ceremony() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(revoked["code"], "workload_authority_revoked");
+}
+
+/// CLOSE-01 gap 2: header multiplicity is refused on its own. One valid bearer is authorized
+/// and reaches the claim lookup; the same valid bearer presented twice is a token problem.
+#[tokio::test]
+async fn remediation_close_01_gap2_duplicate_valid_bearers_are_refused_while_one_is_authorized() {
+    let (app, consumer) = authenticated_raya_fixture_app().await;
+    let path = "/api/v1/contribution/claims/receipt-gap2-absent/dispute-state";
+
+    let (status, _, body) = send(&app, request("GET", path, Body::empty(), Some(&consumer))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "claim-not-found");
+
+    let mut duplicated = request("GET", path, Body::empty(), Some(&consumer));
+    duplicated.headers_mut().append(
+        header::AUTHORIZATION,
+        format!("Bearer {consumer}").parse().unwrap(),
+    );
+    let (status, _, body) = send(&app, duplicated).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "invalid-token");
+    assert!(!body.to_string().contains(&consumer));
+}
+
+/// CLOSE-01 gap 3: a complete, otherwise valid typed-claim request that lacks only the
+/// `expected-participation-epoch` header is refused by the epoch guard, and that refusal has no
+/// durable effect: the claim stays absent and the same idempotency key still admits the
+/// complete request afterwards.
+#[tokio::test]
+async fn remediation_close_01_gap3_typed_claim_missing_only_the_epoch_has_no_effect() {
+    let (app, consumer) = authenticated_raya_fixture_app().await;
+    let key = "gap3-epoch-only";
+    let dispute_state = "/api/v1/contribution/claims/receipt-outcome-one/dispute-state";
+
+    let mut epoch_only_missing = claim_request(reviewed_outcome_claim(), &consumer, key, 1);
+    assert!(
+        epoch_only_missing
+            .headers_mut()
+            .remove("expected-participation-epoch")
+            .is_some()
+    );
+    let (status, _, problem) = send(&app, epoch_only_missing).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["code"], "malformed-request");
+
+    let (status, _, absent) = send(
+        &app,
+        request("GET", dispute_state, Body::empty(), Some(&consumer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{absent}");
+    assert_eq!(absent["code"], "claim-not-found");
+
+    let (status, _, admitted) = send(
+        &app,
+        claim_request(reviewed_outcome_claim(), &consumer, key, 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{admitted}");
+    assert_eq!(admitted["result"]["claim_id"], "receipt-outcome-one");
+    assert_eq!(admitted["result"]["state"], "active");
+}
+
+#[tokio::test]
+async fn platform_signals_are_lossless_and_paginate_by_stable_claim_id() {
+    let (app, consumer) = authenticated_raya_fixture_app().await;
+
+    let (status, _, retired) = send(
+        &app,
+        claim_request(
+            json!({"raya_act": "appreciate", "rung": "affirmation"}),
+            &consumer,
+            "retired-wire-fields",
+            1,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{retired}");
+    assert_eq!(retired["code"], "malformed-request");
+
+    let projection_query = "/api/v1/passport/subjects/deliverer/projection?owner_presentation_grant_id=owner-grant-raya-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1788480000";
+    for limit in [0, 201] {
+        let uri = format!("{projection_query}&limit={limit}");
+        let (status, _, refused) =
+            send(&app, request("GET", &uri, Body::empty(), Some(&consumer))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["code"], "owner-presentation-refused");
+    }
+
+    let mut arbitrary_outcome = reviewed_outcome_claim();
+    arbitrary_outcome["signal_type"] = json!("community:accountability-review/v9");
+    arbitrary_outcome["receipt"] = json!("unprojected-arbitrary-outcome");
+    arbitrary_outcome["subject"] = json!("another-subject");
+    arbitrary_outcome["outcome"] = json!("needs-revision");
+    arbitrary_outcome["criteria"] = json!("reviewer-stated evidence sufficiency rule");
+    let (status, _, admitted) = send(
+        &app,
+        claim_request(arbitrary_outcome, &consumer, "arbitrary-outcome", 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{admitted}");
+
+    let mut unstaked_vouch = reviewed_outcome_claim();
+    unstaked_vouch["signal_type"] = json!("volunteering:domain-vouch/v1");
+    unstaked_vouch["category"] = json!("expert_voucher");
+    unstaked_vouch["receipt"] = json!("unprojected-unstaked-vouch");
+    unstaked_vouch["subject"] = json!("another-subject");
+    unstaked_vouch["domain"] = json!({"id": "community-mediation", "version": "2026-09"});
+    unstaked_vouch["basis"] = json!("Direct review of the linked mediation record");
+    let (status, _, admitted) = send(
+        &app,
+        claim_request(unstaked_vouch, &consumer, "unstaked-vouch", 1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{admitted}");
+
+    let mut observation = role_claim();
+    observation["signal_type"] = json!("community:moderation-observation/v7");
+    observation["category"] = json!("observation");
+    observation["receipt"] = json!("signal-01-observation");
+    observation["value"] = json!({
+        "valence": -3,
+        "stated_meaning": "participant reported that the exchange felt exclusionary"
+    });
+    observation["incentive_context"] = json!({
+        "mechanisms": ["community-recognition", "moderator-review"],
+        "description": "The platform disclosed both participation mechanisms."
+    });
+    observation.as_object_mut().unwrap().remove("role");
+
+    let mut reaction = reviewed_outcome_claim();
+    reaction["signal_type"] = json!("community:subjective-reaction/v2");
+    reaction["category"] = json!("reaction");
+    reaction["receipt"] = json!("signal-02-reaction");
+    reaction["modifier"] = json!("negative");
+
+    let mut self_declaration = reviewed_outcome_claim();
+    self_declaration["signal_type"] = json!("learning:self-declared-skill/v1");
+    self_declaration["category"] = json!("self_declaration");
+    self_declaration["receipt"] = json!("signal-03-self");
+    self_declaration["actor"] = self_declaration["subject"].clone();
+    self_declaration["claim"] = json!("I can facilitate a retrospective in Bahasa Indonesia");
+
+    let mut credential = role_claim();
+    credential["signal_type"] = json!("learning:platform-course-credential/v4");
+    credential["category"] = json!("credential");
+    credential["receipt"] = json!("signal-04-credential");
+    credential["claim"] = json!("Completed the platform's peer-mediation course");
+    credential.as_object_mut().unwrap().remove("role");
+
+    let mut interpretation = reviewed_outcome_claim();
+    interpretation["signal_type"] = json!("collaboration:review-pattern-interpretation/v3");
+    interpretation["category"] = json!("interpretation");
+    interpretation["receipt"] = json!("signal-05-interpretation");
+    interpretation["vantage"] = json!("inferred");
+    interpretation["basis"] = json!("Declared comparison of three linked review records");
+    interpretation["criteria"] =
+        json!("Platform method revision 3; limited to this activity context");
+
+    for (index, claim) in [
+        observation,
+        reaction,
+        self_declaration,
+        credential,
+        interpretation,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("platform-signal-{index:02}");
+        let (status, _, admitted) = send(&app, claim_request(claim, &consumer, &key, 1)).await;
+        assert_eq!(status, StatusCode::OK, "{admitted}");
+    }
+
+    let base = "/api/v1/passport/subjects/deliverer/projection?owner_presentation_grant_id=owner-grant-raya-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1788480000&limit=2";
+    let (status, _, first) = send(&app, request("GET", base, Body::empty(), Some(&consumer))).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["signals"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        first["signals"][0]["claim"]["claim_id"],
+        "signal-01-observation"
+    );
+    assert_eq!(
+        first["signals"][1]["claim"]["claim_id"],
+        "signal-02-reaction"
+    );
+    assert_eq!(first["next_cursor"], "signal-02-reaction");
+    assert_eq!(first["signals"][0]["claim"]["value"]["valence"], -3);
+    assert_eq!(
+        first["signals"][0]["claim"]["incentive_context"]["mechanisms"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(first["counts_by_type"].as_object().unwrap().len(), 5);
+    assert!(
+        first["counts_by_type"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|counts| counts["active"] == 1 && counts["disputed"] == 0)
+    );
+
+    let second_uri = format!("{base}&after_claim_id=signal-02-reaction");
+    let (status, _, second) = send(
+        &app,
+        request("GET", &second_uri, Body::empty(), Some(&consumer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["signals"].as_array().unwrap().len(), 2);
+    assert_eq!(second["signals"][0]["claim"]["claim_id"], "signal-03-self");
+    assert_eq!(
+        second["signals"][1]["claim"]["claim_id"],
+        "signal-04-credential"
+    );
+    assert_eq!(second["next_cursor"], "signal-04-credential");
+
+    let final_uri = format!("{base}&after_claim_id=signal-04-credential");
+    let (status, _, final_page) = send(
+        &app,
+        request("GET", &final_uri, Body::empty(), Some(&consumer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{final_page}");
+    assert_eq!(final_page["signals"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        final_page["signals"][0]["claim"]["claim_id"],
+        "signal-05-interpretation"
+    );
+    assert!(final_page["next_cursor"].is_null());
+    assert_eq!(final_page["counts_by_type"], first["counts_by_type"]);
 }

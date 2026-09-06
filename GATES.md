@@ -1,5 +1,9 @@
 # Gates: RataHQ OKF 0.2 conceptual foundation
 
+## 2026-09-05 independent code audit
+
+This audit has its own evidence ledger at `audit/2026-09-05/GATES.md` and work contract at `audit/2026-09-05/PLAN.md`. Historical readiness checkboxes below are not evidence of this audit. Remediation remains a separate, unchecked handoff.
+
 Scope: A complete, navigable, conformant knowledge foundation for a global typed trust substrate with contextual outputs, person control, semantic containment, attack resistance, edge applications, and prior-art lineage without prematurely choosing production architecture.
 
 ## Gate interpretation

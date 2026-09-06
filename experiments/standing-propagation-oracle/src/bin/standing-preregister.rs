@@ -1,6 +1,9 @@
-use std::{env, fs, process::ExitCode};
+use std::{env, process::ExitCode};
 
-use ratahq_standing_propagation_oracle::preregistration::Preregistration;
+use ratahq_standing_propagation_oracle::{
+    bounded_artifact::{ArtifactClass, load_bounded_json},
+    preregistration::Preregistration,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -20,7 +23,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if arguments.next().is_some() {
         return Err("usage: standing-preregister <preregistration.json>".into());
     }
-    let preregistration: Preregistration = serde_json::from_slice(&fs::read(path)?)?;
+    let preregistration: Preregistration =
+        load_bounded_json(&path, ArtifactClass::Preregistration)?;
     println!("{}", preregistration.canonical_sha256()?);
     Ok(())
 }

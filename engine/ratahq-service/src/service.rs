@@ -194,6 +194,79 @@ pub struct RequestedPermission {
     pub expected_policy_version: Option<PolicyVersion>,
 }
 
+/// Authenticated actor plus the decision request the service will ask about.
+///
+/// Built only after session verification and directory lookup. The actor and certainty come
+/// from enrolment; every other decision dimension is copied from the caller-supplied permission
+/// shape, which has no actor field. Domain-specific competence checks, registry-role
+/// translation, capability minting, and control-scope targeting stay at the command that uses
+/// this context — this type does not become a command-framework abstraction.
+struct AuthorizationContext {
+    principal: EnrolledPrincipal,
+    request: DecisionRequest,
+}
+
+impl AuthorizationContext {
+    fn bind(principal: EnrolledPrincipal, permission: &RequestedPermission) -> Self {
+        Self {
+            request: DecisionRequest {
+                actor: principal.authz_actor.clone(),
+                actor_certainty: principal.certainty,
+                tenant: permission.tenant.clone(),
+                application: permission.application.clone(),
+                resource_class: permission.resource_class.clone(),
+                resource_instance: permission.resource_instance.clone(),
+                action: permission.action.clone(),
+                purpose: permission.purpose.clone(),
+                context_epoch: permission.context_epoch,
+                expected_policy_version: permission.expected_policy_version,
+            },
+            principal,
+        }
+    }
+
+    fn require_competent(
+        &self,
+        action: &'static str,
+        competent: &'static [IdentityActorRole],
+    ) -> Result<(), ServiceError> {
+        if competent.contains(&self.principal.role) {
+            return Ok(());
+        }
+        Err(ServiceError::RoleNotCompetent {
+            action,
+            presented: self.principal.role.as_token(),
+        })
+    }
+
+    fn registry_role(&self, action: &'static str) -> Result<RegistryRole, ServiceError> {
+        registry_role_for(self.principal.role).ok_or(ServiceError::RoleNotCompetent {
+            action,
+            presented: self.principal.role.as_token(),
+        })
+    }
+
+    /// Authorize and admit the bound request. Role minting and the command effect stay with
+    /// the caller so identity, directory, and registry paths cannot share a capability type.
+    fn admit_decision<'a>(
+        &self,
+        pdp: &'a mut PolicyDecisionPoint,
+        action: &'static str,
+    ) -> Result<PermitToAct<'a>, ServiceError> {
+        let permit = match pdp.authorize(&self.request) {
+            Authorization::Permit(permit) => permit,
+            Authorization::Denied(decision) => {
+                return Err(ServiceError::AuthorizationDenied {
+                    action,
+                    reason: format!("{decision:?}"),
+                });
+            }
+        };
+        pdp.admit(permit)
+            .map_err(|staleness| ServiceError::PermitStale { action, staleness })
+    }
+}
+
 /// Proof that the holder is the party that started this service.
 ///
 /// The three `*_administration` accessors bypass the authorization pipeline entirely. That is
@@ -252,6 +325,8 @@ pub struct RataHqService {
 pub(crate) struct PendingOperation {
     pub record: ratahq_store::OperationRecord,
     pub prune_before_unix_seconds: u64,
+    pub records: Vec<ratahq_store::ContributionRecordWrite>,
+    pub expected_record_count: u64,
 }
 
 impl std::fmt::Debug for RataHqService {
@@ -320,6 +395,19 @@ impl RataHqService {
 
     pub(crate) fn client_authority_mut(&mut self) -> &mut ClientAuthAuthority {
         &mut self.client_auth
+    }
+
+    pub(crate) fn install_contribution_records(
+        &mut self,
+        records: Vec<ratahq_store::StoredContributionRecord>,
+    ) -> Result<(), ServiceError> {
+        self.client_auth
+            .install_contribution_records(records)
+            .map_err(|error| ServiceError::StartRefused {
+                detail: format!(
+                    "the contribution ledger does not match its sealed authority: {error}"
+                ),
+            })
     }
 
     pub(crate) fn stage_pending_operation(
@@ -480,12 +568,28 @@ impl RataHqService {
         Ok((verified, principal))
     }
 
+    /// Verify the session, resolve the enrolled principal, and bind the decision request.
+    ///
+    /// This is the shared prefix of every privileged command: who the actor is comes from the
+    /// service's own directory, never from the permission. What the actor may mint, and which
+    /// state the effect mutates, stay at the domain-specific admit path that follows.
+    fn authorization_context(
+        &mut self,
+        presented: &SessionId,
+        now: UnixSeconds,
+        permission: &RequestedPermission,
+    ) -> Result<AuthorizationContext, ServiceError> {
+        let (_, principal) = self.authenticate(presented, now)?;
+        Ok(AuthorizationContext::bind(principal, permission))
+    }
+
     /// Run one privileged action through the whole pipeline.
     ///
     /// `competent` is the set of roles the command models as able to perform it, supplied by
     /// the command wrapper — never by the caller. `effect` receives the minted capability, a
     /// mutable register, and the admitted permit, and cannot run before all six preceding steps
-    /// have passed.
+    /// have passed. Capability minting stays here: directory and registry commands do not share
+    /// this identity-domain grant.
     pub(crate) fn admit<Outcome>(
         &mut self,
         presented: &SessionId,
@@ -499,29 +603,10 @@ impl RataHqService {
             &PermitToAct<'_>,
         ) -> Result<Outcome, ServiceError>,
     ) -> Result<Discharged<Outcome>, ServiceError> {
-        let (_, principal) = self.authenticate(presented, now)?;
+        let context = self.authorization_context(presented, now, permission)?;
 
         require_action(permission, action)?;
-
-        if !competent.contains(&principal.role) {
-            return Err(ServiceError::RoleNotCompetent {
-                action,
-                presented: principal.role.as_token(),
-            });
-        }
-
-        let request = DecisionRequest {
-            actor: principal.authz_actor.clone(),
-            actor_certainty: principal.certainty,
-            tenant: permission.tenant.clone(),
-            application: permission.application.clone(),
-            resource_class: permission.resource_class.clone(),
-            resource_instance: permission.resource_instance.clone(),
-            action: permission.action.clone(),
-            purpose: permission.purpose.clone(),
-            context_epoch: permission.context_epoch,
-            expected_policy_version: permission.expected_policy_version,
-        };
+        context.require_competent(action, competent)?;
 
         let Self {
             identity,
@@ -530,21 +615,11 @@ impl RataHqService {
             ..
         } = self;
 
-        let permit = match pdp.authorize(&request) {
-            Authorization::Permit(permit) => permit,
-            Authorization::Denied(decision) => {
-                return Err(ServiceError::AuthorizationDenied {
-                    action,
-                    reason: format!("{decision:?}"),
-                });
-            }
-        };
-
-        let admitted = pdp
-            .admit(permit)
-            .map_err(|staleness| ServiceError::PermitStale { action, staleness })?;
-
-        let capability = bootstrap.grant(principal.role, principal.identity_actor.clone());
+        let admitted = context.admit_decision(pdp, action)?;
+        let capability = bootstrap.grant(
+            context.principal.role,
+            context.principal.identity_actor.clone(),
+        );
         let obligations = admitted.obligations().clone();
 
         Ok(Discharged {
@@ -602,7 +677,7 @@ impl RataHqService {
         permission: &RequestedPermission,
         effect: impl FnOnce(&mut PrincipalDirectory, &PermitToAct<'_>) -> Result<Outcome, ServiceError>,
     ) -> Result<Discharged<Outcome>, ServiceError> {
-        let (_, principal) = self.authenticate(presented, now)?;
+        let context = self.authorization_context(presented, now, permission)?;
 
         require_action(permission, action)?;
         // The directory is service-wide, so the target is the configured control scope rather
@@ -614,41 +689,10 @@ impl RataHqService {
             self.control_scope.0.as_str(),
             self.control_scope.1.as_str(),
         )?;
-
-        if !competent.contains(&principal.role) {
-            return Err(ServiceError::RoleNotCompetent {
-                action,
-                presented: principal.role.as_token(),
-            });
-        }
-
-        let request = DecisionRequest {
-            actor: principal.authz_actor.clone(),
-            actor_certainty: principal.certainty,
-            tenant: permission.tenant.clone(),
-            application: permission.application.clone(),
-            resource_class: permission.resource_class.clone(),
-            resource_instance: permission.resource_instance.clone(),
-            action: permission.action.clone(),
-            purpose: permission.purpose.clone(),
-            context_epoch: permission.context_epoch,
-            expected_policy_version: permission.expected_policy_version,
-        };
+        context.require_competent(action, competent)?;
 
         let Self { directory, pdp, .. } = self;
-
-        let permit = match pdp.authorize(&request) {
-            Authorization::Permit(permit) => permit,
-            Authorization::Denied(decision) => {
-                return Err(ServiceError::AuthorizationDenied {
-                    action,
-                    reason: format!("{decision:?}"),
-                });
-            }
-        };
-        let admitted = pdp
-            .admit(permit)
-            .map_err(|staleness| ServiceError::PermitStale { action, staleness })?;
+        let admitted = context.admit_decision(pdp, action)?;
         let obligations = admitted.obligations().clone();
 
         Ok(Discharged {
@@ -726,41 +770,9 @@ impl RataHqService {
         self.directory.enrol(binding, principal)
     }
 
-    /// A pre-command copy of the registry, for undoing a partially applied command.
-    ///
-    /// Crate-private: the only caller is [`crate::persistence::PersistedService::commit`].
+    /// A detached registry copy for staging typed genesis without exposing pending state.
     pub(crate) fn registry_checkpoint(&self) -> ApplicationRegistry {
         self.registry.clone()
-    }
-
-    /// Install a detached registry candidate after its exact sealed bytes are known durable.
-    ///
-    /// Keeping this operation synchronous is important: the genesis candidate never becomes
-    /// resolvable through [`Self::registry`] while a store future is pending or cancellable.
-    pub(crate) fn install_registry_candidate(&mut self, candidate: ApplicationRegistry) {
-        self.registry = candidate;
-    }
-
-    /// Seal a detached candidate without first exposing it as live service state.
-    pub(crate) fn seal_registry_candidate(
-        &self,
-        candidate: &ApplicationRegistry,
-    ) -> Result<ratahq_tenancy::snapshot::SealedRegistrySnapshot, ServiceError> {
-        Ok(candidate.seal(self.custody.registry_snapshot())?)
-    }
-
-    /// Install a registry restored from durable state, verifying it under configured custody.
-    ///
-    /// Crate-private: the only caller is [`crate::persistence::PersistedService::start`]. A public
-    /// version would let a caller replace the registry at any moment, which is the swap the
-    /// signature check exists to prevent.
-    pub(crate) fn install_restored_registry(
-        &mut self,
-        sealed: &ratahq_tenancy::snapshot::SealedRegistrySnapshot,
-    ) -> Result<(), ServiceError> {
-        self.registry =
-            ApplicationRegistry::restore_sealed(sealed, &self.custody.registry_verifying()?)?;
-        Ok(())
     }
 
     /// Seal all authoritative state under the service's own keys.
@@ -780,7 +792,8 @@ impl RataHqService {
         self.seal_with_registry(&self.registry, revision)
     }
 
-    fn seal_with_registry(
+    /// Seal a detached registry candidate together with every other authoritative component.
+    pub(crate) fn seal_with_registry(
         &self,
         registry: &ApplicationRegistry,
         revision: ratahq_store::SnapshotRevision,
@@ -811,19 +824,18 @@ impl RataHqService {
                 }
             })?;
 
-        let binding_signature_hex = custody.directory_snapshot().sign_message(
-            &crate::directory_snapshot::state_binding_message(
-                [
+        let binding_signature_hex =
+            custody
+                .directory_snapshot()
+                .sign_message(&composite_binding_message(
                     &identity_sealed.snapshot,
                     &sessions_sealed.snapshot,
                     &decisions_sealed.snapshot,
                     &directory_bytes,
                     &registry_sealed.snapshot,
                     &client_authority,
-                ],
-                revision,
-            ),
-        );
+                    revision,
+                ));
 
         Ok(SealedServiceState {
             identity: identity_sealed,
@@ -842,9 +854,13 @@ impl RataHqService {
 
     /// Stage one arbitrary service command as a sealed candidate and restore the live checkpoint.
     ///
-    /// The returned candidate is not installed. Persistence may await safely after this returns:
-    /// cancellation leaves the live service at `current_revision`, while the wrapper remains
-    /// poisoned until the durable outcome is reconciled.
+    /// The command runs against live state, then this method reseals the candidate and
+    /// reinstalls the checkpoint taken before the command. Live memory is therefore back at
+    /// `current_revision` before this returns — it is not left ahead of the store. Persistence
+    /// may await the durable write after this returns: cancellation leaves the live service at
+    /// that checkpoint, while the wrapper remains poisoned until the durable outcome is
+    /// reconciled. The candidate is installed only after the store acknowledges the matching
+    /// revision.
     pub(crate) fn stage_command<Outcome>(
         &mut self,
         current_revision: ratahq_store::SnapshotRevision,
@@ -853,6 +869,7 @@ impl RataHqService {
     ) -> Result<(Outcome, SealedServiceState, Option<PendingOperation>), ServiceError> {
         let checkpoint = self.seal(current_revision)?;
         self.pending_operation = None;
+        let expected_record_count = self.client_auth.contribution_record_count();
         let genesis_before = self.registry.genesis_disposition().cloned();
 
         let outcome = match command(self) {
@@ -875,12 +892,31 @@ impl RataHqService {
                 return Err(error);
             }
         };
-        let pending_operation = self.pending_operation.take();
+        let records = self.client_auth.take_pending();
+        let pending_operation = match self.pending_operation.take() {
+            Some(mut pending) => {
+                pending.records = records;
+                pending.expected_record_count = expected_record_count;
+                Some(pending)
+            }
+            None if records.is_empty() => None,
+            None => {
+                self.install_sealed_candidate(&checkpoint, current_revision)?;
+                return Err(ServiceError::PersistenceFailed {
+                    detail: "contribution records require an atomic operation publication"
+                        .to_owned(),
+                });
+            }
+        };
         self.install_sealed_candidate(&checkpoint, current_revision)?;
         Ok((outcome, candidate, pending_operation))
     }
 
     /// Verify and atomically install every component of a staged service state.
+    ///
+    /// Expected-revision binding stays here, not in the decoder: a candidate is installed only
+    /// at the revision persistence asked for. Cryptographic verification of the six components
+    /// is the private verified-composite decoder.
     pub(crate) fn install_sealed_candidate(
         &mut self,
         sealed: &SealedServiceState,
@@ -895,58 +931,14 @@ impl RataHqService {
             });
         }
 
-        self.custody.directory_verifying()?.verify_message(
-            &crate::directory_snapshot::state_binding_message(
-                [
-                    &sealed.identity.snapshot,
-                    &sealed.sessions.snapshot,
-                    &sealed.decisions.snapshot,
-                    &sealed.directory.snapshot,
-                    &sealed.registry.snapshot,
-                    &sealed.client_authority,
-                ],
-                sealed.revision,
-            ),
-            &sealed.binding_signature_hex,
-        )?;
-        self.custody
-            .directory_verifying()?
-            .verify_snapshot(&sealed.directory.snapshot, &sealed.directory.signature_hex)?;
-
-        let directory: PrincipalDirectory = serde_json::from_slice(&sealed.directory.snapshot)
-            .map_err(|error| ServiceError::DirectorySignatureInvalid {
-                detail: format!("the verified directory snapshot did not parse: {error}"),
-            })?;
-        let identity = IdentityRegister::restore_sealed(
-            &sealed.identity,
-            &ratahq_identity::snapshot::SnapshotVerifyingKey::from_configured_hex(
-                &self.custody.identity_snapshot().verification_key_hex(),
-            )?,
-        )?;
-        let sessions = SessionAuthority::restore_sealed(
-            &sealed.sessions,
-            &ratahq_authn::authority_snapshot::AuthoritySnapshotVerifyingKey::from_configured_hex(
-                &self.custody.authn_snapshot().verification_key_hex(),
-            )?,
-        )?;
-        let pdp = PolicyDecisionPoint::restore_sealed(
-            &sealed.decisions,
-            &ratahq_authz::snapshot::SnapshotVerifyingKey::from_configured_hex(
-                &self.custody.authz_snapshot().verification_key_hex(),
-            )?,
-        )?;
-        let registry = ApplicationRegistry::restore_sealed(
-            &sealed.registry,
-            &self.custody.registry_verifying()?,
-        )?;
-        let client_auth = restore_client_authority(&sealed.client_authority)?;
-
-        self.identity = identity;
-        self.sessions = sessions;
-        self.pdp = pdp;
-        self.directory = directory;
-        self.registry = registry;
-        self.client_auth = client_auth;
+        let verified = VerifiedComposite::decode(&self.custody, sealed)?;
+        self.identity = verified.identity;
+        self.sessions = verified.sessions;
+        self.pdp = verified.pdp;
+        self.directory = verified.directory;
+        self.registry = verified.registry;
+        self.client_auth =
+            ClientAuthAuthority::restore_with_index(verified.client_auth, &mut self.client_auth);
         // Pending operation bytes are transaction-local and are never sealed into authority.
         self.pending_operation = None;
         Ok(())
@@ -968,7 +960,8 @@ impl RataHqService {
     /// revision the store has never reached claims a lineage the store does not know. Either
     /// difference refuses with [`ServiceError::StaleSealedState`]. A caller that cannot reach
     /// the store cannot supply a current revision, and must refuse rather than call this with a
-    /// guess — there is no argument shape that skips the comparison.
+    /// guess — there is no argument shape that skips the comparison. The decoder below does not
+    /// perform this check: freshness is this equality, not a property of signature verification.
     ///
     /// # Instance binding
     ///
@@ -976,8 +969,25 @@ impl RataHqService {
     /// administration check binds to THAT configured id, not to any instance that sealed the
     /// state: a maintenance token minted by the sealing instance is foreign to a restore under
     /// a different instance id, and only a token derived from the restoring instance's own
-    /// custody and configured id can open its administration doors.
-    pub fn restore_sealed(
+    /// custody and configured id can open its administration doors. Custody is established
+    /// here, before decode, so instance binding cannot be folded into cryptographic restore.
+    ///
+    /// All contribution rows must be supplied in sequence order. Their bytes, contiguity, chain
+    /// head, and lifecycle consistency are verified before the restored service is returned.
+    pub fn restore_sealed_with_records(
+        config: ServiceConfig,
+        sealed: &SealedServiceState,
+        current_revision: ratahq_store::SnapshotRevision,
+        records: Vec<ratahq_store::StoredContributionRecord>,
+    ) -> Result<Self, ServiceError> {
+        let mut service = Self::restore_sealed(config, sealed, current_revision)?;
+        service.install_contribution_records(records)?;
+        Ok(service)
+    }
+
+    /// Composite-only restore for the persistence boundary, which loads and verifies rows before
+    /// returning any service to callers.
+    pub(crate) fn restore_sealed(
         config: ServiceConfig,
         sealed: &SealedServiceState,
         current_revision: ratahq_store::SnapshotRevision,
@@ -987,7 +997,7 @@ impl RataHqService {
         // The freshness anchor: the sealed state names the store revision it was sealed at,
         // and it must BE the store's current revision — equality, not "not newer". Equality
         // is what an unreachable store cannot fake, because the caller cannot supply a value
-        // it did not read.
+        // it did not read. This comparison runs first, before decode installs anything.
         if sealed.revision != current_revision {
             return Err(ServiceError::StaleSealedState {
                 detail: format!(
@@ -997,34 +1007,103 @@ impl RataHqService {
             });
         }
 
-        // The binding next — the freshness comparison above ran first, and both refuse before
-        // anything is installed. The binding is the only check that can tell a spliced
-        // composite from a state that was actually sealed as one. It is recomputed over the
-        // sealed state's OWN revision, which the signature therefore covers: rewriting the
-        // revision to match the store's invalidates the binding.
-        custody.directory_verifying()?.verify_message(
-            &crate::directory_snapshot::state_binding_message(
-                [
-                    &sealed.identity.snapshot,
-                    &sealed.sessions.snapshot,
-                    &sealed.decisions.snapshot,
-                    &sealed.directory.snapshot,
-                    &sealed.registry.snapshot,
-                    &sealed.client_authority,
-                ],
+        let verified = VerifiedComposite::decode(&custody, sealed)?;
+
+        // This is sound ONLY because `ConstitutionalBootstrap` is a stateless unit type, so a
+        // bootstrap taken from a throwaway register mints the same capabilities as one taken
+        // from the restored register. If a bootstrap ever gains register-bound state, this line
+        // becomes a real defect: it would mint against the wrong register.
+        //
+        // The bootstrap from this construction is dropped: the restored register carries the
+        // state, and the service keeps the bootstrap it needs for minting from the fresh
+        // register below.
+        let (_, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
+
+        Ok(Self {
+            control_scope: config.control_scope.clone(),
+            identity: verified.identity,
+            bootstrap,
+            sessions: verified.sessions,
+            pdp: verified.pdp,
+            directory: verified.directory,
+            registry: verified.registry,
+            client_auth: verified.client_auth,
+            pending_operation: None,
+            custody,
+        })
+    }
+}
+
+/// Canonical binding over the six sealed component byte vectors and the revision they claim.
+///
+/// Signing and verification use the same helper so a seal cannot cover a different tuple than
+/// restore checks. Each component is still restored under its own configured key; this message
+/// is the composite binding, not a merged cryptographic domain.
+fn composite_binding_message(
+    identity: &[u8],
+    sessions: &[u8],
+    decisions: &[u8],
+    directory: &[u8],
+    registry: &[u8],
+    client_authority: &[u8],
+    revision: ratahq_store::SnapshotRevision,
+) -> Vec<u8> {
+    crate::directory_snapshot::state_binding_message(
+        [
+            identity,
+            sessions,
+            decisions,
+            directory,
+            registry,
+            client_authority,
+        ],
+        revision,
+    )
+}
+
+/// Six components restored under configured keys after the composite binding verifies.
+///
+/// This is authentication and parsing of a sealed composite, not freshness or instance
+/// identity. Callers compare `sealed.revision` with the store's current revision (restore) or
+/// the expected installation revision (candidate install) before decoding, and they establish
+/// custody from the operator's configured instance id independently. Identity, session,
+/// authorization, registry, directory, and client-authority keys remain distinct.
+struct VerifiedComposite {
+    identity: IdentityRegister,
+    sessions: SessionAuthority,
+    pdp: PolicyDecisionPoint,
+    directory: PrincipalDirectory,
+    registry: ApplicationRegistry,
+    client_auth: ClientAuthAuthority,
+}
+
+impl VerifiedComposite {
+    fn decode(custody: &ServiceCustody, sealed: &SealedServiceState) -> Result<Self, ServiceError> {
+        // The binding is the only check that can tell a spliced composite from a state that
+        // was actually sealed as one. It is recomputed over the sealed state's OWN revision,
+        // which the signature therefore covers: rewriting the revision to match the store
+        // invalidates the binding. Equality with the store's current revision is a separate
+        // freshness check at restore, not this decoder.
+        let directory_key = custody.directory_verifying()?;
+        directory_key.verify_message(
+            &composite_binding_message(
+                &sealed.identity.snapshot,
+                &sealed.sessions.snapshot,
+                &sealed.decisions.snapshot,
+                &sealed.directory.snapshot,
+                &sealed.registry.snapshot,
+                &sealed.client_authority,
                 sealed.revision,
             ),
             &sealed.binding_signature_hex,
         )?;
-
-        custody
-            .directory_verifying()?
+        directory_key
             .verify_snapshot(&sealed.directory.snapshot, &sealed.directory.signature_hex)?;
+
         let directory: PrincipalDirectory = serde_json::from_slice(&sealed.directory.snapshot)
             .map_err(|error| ServiceError::DirectorySignatureInvalid {
                 detail: format!("the verified directory snapshot did not parse: {error}"),
             })?;
-
         let identity = IdentityRegister::restore_sealed(
             &sealed.identity,
             &ratahq_identity::snapshot::SnapshotVerifyingKey::from_configured_hex(
@@ -1043,32 +1122,17 @@ impl RataHqService {
                 &custody.authz_snapshot().verification_key_hex(),
             )?,
         )?;
+        let registry =
+            ApplicationRegistry::restore_sealed(&sealed.registry, &custody.registry_verifying()?)?;
         let client_auth = restore_client_authority(&sealed.client_authority)?;
 
-        // This is sound ONLY because `ConstitutionalBootstrap` is a stateless unit type, so a
-        // bootstrap taken from a throwaway register mints the same capabilities as one taken
-        // from the restored register. If a bootstrap ever gains register-bound state, this line
-        // becomes a real defect: it would mint against the wrong register.
-        //
-        // The bootstrap from this construction is dropped: the restored register carries the
-        // state, and the service keeps the bootstrap it needs for minting from the fresh
-        // register below.
-        let (_, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
-
         Ok(Self {
-            control_scope: config.control_scope.clone(),
             identity,
-            bootstrap,
             sessions,
             pdp,
             directory,
-            registry: ApplicationRegistry::restore_sealed(
-                &sealed.registry,
-                &custody.registry_verifying()?,
-            )?,
+            registry,
             client_auth,
-            pending_operation: None,
-            custody,
         })
     }
 }
@@ -1108,7 +1172,7 @@ pub struct SealedServiceState {
     pub revision: ratahq_store::SnapshotRevision,
 }
 
-const SEALED_SERVICE_STATE_FORMAT_VERSION: u32 = 4;
+const SEALED_SERVICE_STATE_FORMAT_VERSION: u32 = 7;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1119,6 +1183,7 @@ struct SealedServiceStateWire {
     decisions: ratahq_authz::snapshot::SealedPdpSnapshot,
     directory: SealedDirectorySnapshot,
     registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot,
+    #[serde(with = "crate::sealed_bytes::bytes")]
     client_authority: Vec<u8>,
     binding_signature_hex: String,
     revision: u64,
@@ -1145,7 +1210,7 @@ impl SealedServiceState {
     }
 
     /// Decode the complete opaque store payload. Cryptographic and semantic revalidation still
-    /// happens in [`RataHqService::restore_sealed`] or `install_sealed_candidate`.
+    /// happens in [`RataHqService::restore_sealed_with_records`] or `install_sealed_candidate`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ServiceError> {
         let wire: SealedServiceStateWire =
             serde_json::from_slice(bytes).map_err(|error| ServiceError::StartRefused {
@@ -1285,7 +1350,9 @@ impl RataHqService {
     /// genesis does not receive or expose that token. What this method guarantees is narrower
     /// and worth stating exactly — a caller *without* the token has no mutable maintenance path
     /// to the registry, and every command that goes through here has its action authorized and
-    /// its role derived rather than supplied.
+    /// its role derived rather than supplied. The shared authorization context does not mint a
+    /// registry role on its own: translation stays here so identity capability minting cannot
+    /// be confused with tenancy competence.
     pub(crate) fn admit_registry<Outcome>(
         &mut self,
         presented: &SessionId,
@@ -1298,44 +1365,13 @@ impl RataHqService {
             &PermitToAct<'_>,
         ) -> Result<Outcome, ServiceError>,
     ) -> Result<Discharged<Outcome>, ServiceError> {
-        let (_, principal) = self.authenticate(presented, now)?;
+        let context = self.authorization_context(presented, now, permission)?;
 
         require_action(permission, action)?;
-
-        let registry_role =
-            registry_role_for(principal.role).ok_or(ServiceError::RoleNotCompetent {
-                action,
-                presented: principal.role.as_token(),
-            })?;
-
-        let request = DecisionRequest {
-            actor: principal.authz_actor.clone(),
-            actor_certainty: principal.certainty,
-            tenant: permission.tenant.clone(),
-            application: permission.application.clone(),
-            resource_class: permission.resource_class.clone(),
-            resource_instance: permission.resource_instance.clone(),
-            action: permission.action.clone(),
-            purpose: permission.purpose.clone(),
-            context_epoch: permission.context_epoch,
-            expected_policy_version: permission.expected_policy_version,
-        };
+        let registry_role = context.registry_role(action)?;
 
         let Self { registry, pdp, .. } = self;
-
-        let permit = match pdp.authorize(&request) {
-            Authorization::Permit(permit) => permit,
-            Authorization::Denied(decision) => {
-                return Err(ServiceError::AuthorizationDenied {
-                    action,
-                    reason: format!("{decision:?}"),
-                });
-            }
-        };
-
-        let admitted = pdp
-            .admit(permit)
-            .map_err(|staleness| ServiceError::PermitStale { action, staleness })?;
+        let admitted = context.admit_decision(pdp, action)?;
 
         let obligations = admitted.obligations().clone();
         Ok(Discharged {
@@ -1493,5 +1529,441 @@ impl RataHqService {
         Ok(self
             .registry
             .resolve_application(credential, environment, now)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use ratahq_authn::domain::SubjectBindingHandle;
+    use ratahq_authn::{
+        AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
+        ProviderRouteRegistry,
+    };
+    use ratahq_authz::policy::PolicyRule;
+    use ratahq_authz::{
+        ActionId, ActorId, ApplicationId, ContextEpoch, IdentityCertainty, ObligationId, PolicySet,
+        PolicySetId, PolicyVersion, PurposeId, ResourceClass, ResourceInstance, ResourceScope,
+        RuleEffect, RuleId, TenantId,
+    };
+    use ratahq_engine::OperatorPrincipal;
+    use ratahq_identity::{HandleDerivationKey, domain::ActorRef, event::IdentityActorRole};
+    use ratahq_store::SnapshotRevision;
+
+    use super::*;
+    use crate::custody::CustodyMaterial;
+
+    const ACTION: &str = "enrol-principal";
+    const ACTOR: &str = "actor-genesis-administrator";
+    const CONTROLLER_ACTOR: &str = "actor-subject-controller";
+    const EARLIER: SnapshotRevision = SnapshotRevision(1);
+    const LATER: SnapshotRevision = SnapshotRevision(2);
+
+    fn enrolled(actor: &str, role: IdentityActorRole) -> EnrolledPrincipal {
+        EnrolledPrincipal {
+            authz_actor: ActorId::new(actor).unwrap(),
+            identity_actor: ActorRef::new(actor).unwrap(),
+            role,
+            certainty: IdentityCertainty::Canonical,
+        }
+    }
+
+    fn permission(action: &str) -> RequestedPermission {
+        RequestedPermission {
+            tenant: TenantId::new("tenant-north").unwrap(),
+            application: ApplicationId::new("app-ledger").unwrap(),
+            resource_class: ResourceClass::new("service-command").unwrap(),
+            resource_instance: ResourceInstance::new("enrolment").unwrap(),
+            action: ActionId::new(action).unwrap(),
+            purpose: PurposeId::new("service-administration").unwrap(),
+            context_epoch: ContextEpoch(1),
+            expected_policy_version: None,
+        }
+    }
+
+    fn catalog() -> AssuranceCatalog {
+        let profile = AssuranceProfileId::new("assurance.passkey-verified.v1").unwrap();
+        let namespace = ProviderNamespaceId::new("namespace.first-party").unwrap();
+        let passkey = AssuranceProfile {
+            profile: profile.clone(),
+            factor_class: FactorClass::Passkey,
+            permitted_provider_namespaces: BTreeSet::from([namespace]),
+            requires_user_verification: true,
+            absolute_session_lifetime_seconds: 3_600,
+            idle_session_lifetime_seconds: 900,
+            rank: 30,
+            step_up_boundaries: BTreeSet::new(),
+        };
+        AssuranceCatalog::new(BTreeMap::from([(profile.clone(), passkey)]), profile).unwrap()
+    }
+
+    fn config_with(directory_snapshot: [u8; 32]) -> ServiceConfig {
+        ServiceConfig {
+            operator: OperatorPrincipal::new("operator-principal").unwrap(),
+            instance_id: InstanceId::new("instance-maintain-v1").unwrap(),
+            control_scope: (
+                TenantId::new("tenant-north").unwrap(),
+                ApplicationId::new("app-ledger").unwrap(),
+            ),
+            local_genesis_approval: None,
+            handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
+            custody: CustodyMaterial {
+                identity_snapshot: [1u8; 32],
+                authn_snapshot: [2u8; 32],
+                authz_snapshot: [3u8; 32],
+                session_signing: [4u8; 32],
+                directory_snapshot,
+                registry_snapshot: [6u8; 32],
+                session_signing_key_id: "service-session-key.v1".to_owned(),
+            },
+            assurance_catalog: catalog(),
+            max_authentication_fact_age_seconds: 300,
+            provider_routes: ProviderRouteRegistry::from_iter([]),
+        }
+    }
+
+    fn config() -> ServiceConfig {
+        config_with([5u8; 32])
+    }
+
+    fn binding(seed: u8) -> SubjectBindingHandle {
+        SubjectBindingHandle::parse(format!("sha256:{}", format!("{seed:02x}").repeat(32))).unwrap()
+    }
+
+    fn started() -> RataHqService {
+        RataHqService::start(config()).unwrap().0
+    }
+
+    #[test]
+    fn refused_staged_contribution_restores_checkpoint_and_discards_overlay() {
+        let mut service = started();
+        let checkpoint = service.seal(EARLIER).unwrap().to_bytes().unwrap();
+        let key = "tenant\u{1f}application\u{1f}claim";
+        let outcome = service.stage_command(EARLIER, LATER, |owner| {
+            owner.client_authority_mut().put_contribution_claim(
+                key.to_owned(),
+                br#"{"claim":"transaction-local"}"#.to_vec(),
+            )?;
+            Err::<(), _>(ServiceError::ConsumerRefused {
+                code: "injected-refusal",
+                detail: "refuse after staging a contribution".to_owned(),
+            })
+        });
+        assert!(matches!(
+            outcome,
+            Err(ServiceError::ConsumerRefused {
+                code: "injected-refusal",
+                ..
+            })
+        ));
+        assert_eq!(
+            service.seal(EARLIER).unwrap().to_bytes().unwrap(),
+            checkpoint
+        );
+        assert!(service.client_authority().contribution_claim(key).is_none());
+    }
+
+    #[test]
+    fn contribution_without_atomic_operation_refuses_and_restores_checkpoint() {
+        let mut service = started();
+        let checkpoint = service.seal(EARLIER).unwrap().to_bytes().unwrap();
+        let key = "tenant\u{1f}application\u{1f}claim";
+        let outcome = service.stage_command(EARLIER, LATER, |owner| {
+            owner.client_authority_mut().put_contribution_claim(
+                key.to_owned(),
+                br#"{"claim":"transaction-local"}"#.to_vec(),
+            )?;
+            Ok(())
+        });
+        assert!(matches!(
+            outcome,
+            Err(ServiceError::PersistenceFailed { .. })
+        ));
+        assert_eq!(
+            service.seal(EARLIER).unwrap().to_bytes().unwrap(),
+            checkpoint
+        );
+        assert!(service.client_authority().contribution_claim(key).is_none());
+    }
+
+    fn prepared_pdp(actor: &str, action: &str, prohibit: bool) -> PolicyDecisionPoint {
+        let mut pdp = PolicyDecisionPoint::new();
+        {
+            let registry = pdp.registry_mut();
+            registry
+                .register_actor(ActorId::new(actor).unwrap(), IdentityCertainty::Canonical)
+                .unwrap();
+            registry
+                .register_application(
+                    ApplicationId::new("app-ledger").unwrap(),
+                    TenantId::new("tenant-north").unwrap(),
+                )
+                .unwrap();
+            registry
+                .register_resource(
+                    ResourceClass::new("service-command").unwrap(),
+                    ResourceInstance::new("enrolment").unwrap(),
+                )
+                .unwrap();
+            registry.register_action(ActionId::new(action).unwrap());
+            registry.register_action(ActionId::new("administer").unwrap());
+            registry.register_purpose(PurposeId::new("service-administration").unwrap());
+        }
+        let application = ApplicationId::new("app-ledger").unwrap();
+        let mut rules = vec![PolicyRule {
+            rule: RuleId::new("rule-permit").unwrap(),
+            effect: RuleEffect::Permit,
+            actor: ActorId::new(actor).unwrap(),
+            application: application.clone(),
+            resource_class: ResourceClass::new("service-command").unwrap(),
+            resource_scope: ResourceScope::AnyInstance,
+            action: ActionId::new(action).unwrap(),
+            purpose: PurposeId::new("service-administration").unwrap(),
+            obligations: BTreeSet::from([ObligationId::new("log-access").unwrap()]),
+        }];
+        if prohibit {
+            rules.push(PolicyRule {
+                rule: RuleId::new("rule-prohibit").unwrap(),
+                effect: RuleEffect::Prohibit,
+                actor: ActorId::new(actor).unwrap(),
+                application: application.clone(),
+                resource_class: ResourceClass::new("service-command").unwrap(),
+                resource_scope: ResourceScope::Instance {
+                    instance: ResourceInstance::new("enrolment").unwrap(),
+                },
+                action: ActionId::new(action).unwrap(),
+                purpose: PurposeId::new("service-administration").unwrap(),
+                obligations: BTreeSet::new(),
+            });
+        }
+        pdp.activate_policy(
+            PolicySet::new(
+                PolicySetId::new("service-policy").unwrap(),
+                application,
+                PolicyVersion(1),
+                rules,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        pdp
+    }
+
+    #[test]
+    fn remediation_persist_10_authorization_context_fills_actor_from_principal() {
+        let principal = enrolled(ACTOR, IdentityActorRole::TenantAdministrator);
+        let asked = permission(ACTION);
+        let context = AuthorizationContext::bind(principal.clone(), &asked);
+        assert_eq!(context.request.actor, principal.authz_actor);
+        assert_eq!(context.request.actor_certainty, principal.certainty);
+        assert_eq!(context.request.tenant, asked.tenant);
+        assert_eq!(context.request.application, asked.application);
+        assert_eq!(context.request.action, asked.action);
+        assert_eq!(context.request.purpose, asked.purpose);
+    }
+
+    #[test]
+    fn remediation_persist_10_action_mismatch_is_independent_of_role() {
+        let asked = permission("administer");
+        let error = require_action(&asked, ACTION).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ServiceError::ActionMismatch {
+                    action: ACTION,
+                    ref presented
+                } if presented == "administer"
+            ),
+            "{error:?}"
+        );
+        AuthorizationContext::bind(
+            enrolled(ACTOR, IdentityActorRole::TenantAdministrator),
+            &asked,
+        )
+        .require_competent(ACTION, &[IdentityActorRole::TenantAdministrator])
+        .unwrap();
+    }
+
+    #[test]
+    fn remediation_persist_10_role_competence_is_independent_of_authorization() {
+        let asked = permission(ACTION);
+        let context = AuthorizationContext::bind(
+            enrolled(CONTROLLER_ACTOR, IdentityActorRole::SubjectController),
+            &asked,
+        );
+        let error = context
+            .require_competent(ACTION, &[IdentityActorRole::TenantAdministrator])
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ServiceError::RoleNotCompetent {
+                    action: ACTION,
+                    presented: "subject-controller",
+                }
+            ),
+            "{error:?}"
+        );
+        let mut pdp = prepared_pdp(CONTROLLER_ACTOR, ACTION, false);
+        let permitted = AuthorizationContext::bind(
+            enrolled(CONTROLLER_ACTOR, IdentityActorRole::SubjectController),
+            &asked,
+        )
+        .admit_decision(&mut pdp, ACTION);
+        assert!(
+            permitted.is_ok(),
+            "authorization must not be what refuses an incompetent role: {permitted:?}"
+        );
+    }
+
+    #[test]
+    fn remediation_persist_10_registry_role_mapping_refuses_unmapped_roles() {
+        let context = AuthorizationContext::bind(
+            enrolled(CONTROLLER_ACTOR, IdentityActorRole::SubjectController),
+            &permission("register-tenant"),
+        );
+        let error = context.registry_role("register-tenant").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ServiceError::RoleNotCompetent {
+                    action: "register-tenant",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        let admin = AuthorizationContext::bind(
+            enrolled(ACTOR, IdentityActorRole::TenantAdministrator),
+            &permission("register-tenant"),
+        );
+        assert_eq!(
+            admin.registry_role("register-tenant").unwrap(),
+            RegistryRole::TenantApplicationAdministrator
+        );
+    }
+
+    #[test]
+    fn remediation_persist_10_explicit_prohibition_denies_independently_of_role() {
+        let asked = permission(ACTION);
+        let context = AuthorizationContext::bind(
+            enrolled(ACTOR, IdentityActorRole::TenantAdministrator),
+            &asked,
+        );
+        context
+            .require_competent(ACTION, &[IdentityActorRole::TenantAdministrator])
+            .unwrap();
+        let mut permitted_pdp = prepared_pdp(ACTOR, ACTION, false);
+        context.admit_decision(&mut permitted_pdp, ACTION).unwrap();
+        let mut prohibited_pdp = prepared_pdp(ACTOR, ACTION, true);
+        let error = context
+            .admit_decision(&mut prohibited_pdp, ACTION)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ServiceError::AuthorizationDenied { action: ACTION, ref reason }
+                    if reason.contains("ExplicitProhibition")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn remediation_persist_10_target_mismatch_is_independent_of_action() {
+        let asked = permission(ACTION);
+        require_action(&asked, ACTION).unwrap();
+        let error = require_target(&asked, ACTION, "tenant-south", "app-ledger").unwrap_err();
+        assert!(
+            matches!(error, ServiceError::TargetMismatch { action: ACTION, .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn remediation_persist_10_verified_composite_rejects_spliced_components() {
+        let empty = started();
+        let first = empty.seal(EARLIER).unwrap();
+        let mut enrolled_service = started();
+        enrolled_service
+            .enrol_genesis_principal(
+                binding(1),
+                enrolled(ACTOR, IdentityActorRole::TenantAdministrator),
+            )
+            .unwrap();
+        let second = enrolled_service.seal(EARLIER).unwrap();
+        let spliced = SealedServiceState {
+            identity: second.identity.clone(),
+            sessions: second.sessions.clone(),
+            decisions: second.decisions.clone(),
+            registry: second.registry.clone(),
+            client_authority: second.client_authority.clone(),
+            directory: first.directory.clone(),
+            binding_signature_hex: second.binding_signature_hex.clone(),
+            revision: second.revision,
+        };
+        let error = match VerifiedComposite::decode(&enrolled_service.custody, &spliced) {
+            Ok(_) => panic!("a spliced composite must not decode"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
+            "a spliced composite must not decode: {error:?}"
+        );
+        VerifiedComposite::decode(&empty.custody, &first).unwrap();
+        VerifiedComposite::decode(&enrolled_service.custody, &second).unwrap();
+    }
+
+    #[test]
+    fn remediation_persist_10_foreign_directory_key_refuses_decode() {
+        let mut service = started();
+        service
+            .enrol_genesis_principal(
+                binding(1),
+                enrolled(ACTOR, IdentityActorRole::TenantAdministrator),
+            )
+            .unwrap();
+        let sealed = service.seal(EARLIER).unwrap();
+        let (foreign, _) = RataHqService::start(config_with([8u8; 32])).unwrap();
+        let error = match VerifiedComposite::decode(&foreign.custody, &sealed) {
+            Ok(_) => panic!("a foreign directory key must not decode"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
+            "{error:?}"
+        );
+        VerifiedComposite::decode(&service.custody, &sealed).unwrap();
+    }
+
+    #[test]
+    fn remediation_persist_10_decoder_does_not_absorb_restore_freshness() {
+        let service = started();
+        let sealed = service.seal(EARLIER).unwrap();
+        VerifiedComposite::decode(&service.custody, &sealed).unwrap();
+        let error = RataHqService::restore_sealed(config(), &sealed, LATER).unwrap_err();
+        assert!(
+            matches!(error, ServiceError::StaleSealedState { .. }),
+            "freshness must remain the restore equality check: {error:?}"
+        );
+        RataHqService::restore_sealed(config(), &sealed, EARLIER).unwrap();
+    }
+
+    #[test]
+    fn remediation_persist_10_install_still_binds_expected_revision() {
+        let mut service = started();
+        let sealed = service.seal(EARLIER).unwrap();
+        VerifiedComposite::decode(&service.custody, &sealed).unwrap();
+        let error = service
+            .install_sealed_candidate(&sealed, LATER)
+            .unwrap_err();
+        assert!(
+            matches!(error, ServiceError::StaleSealedState { .. }),
+            "{error:?}"
+        );
+        service.install_sealed_candidate(&sealed, EARLIER).unwrap();
     }
 }

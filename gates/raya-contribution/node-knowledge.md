@@ -1,13 +1,18 @@
-# Gates: raya knowledge integration
+# Gates: Contribution knowledge integration
 
-Scope: Integrate lifecycle and rating decisions without contract drift.
+Scope: Ground the seam and trust-ledger cards in executable contracts, with Raya presentation
+kept downstream. The lifecycle and rating leaves record bounded behavior, not prose parsing or
+a new rating-selection decision. Evidence was observed by Main on 2026-09-05.
 
-- [x] K1: Lifecycle and rating leaves are fully met.
-  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/raya-contribution/leaf-lifecycle.md gates/raya-contribution/leaf-rating.md
-  EXPECT: /ALL MET/
-  EVIDENCE: gates/raya-contribution/leaf-rating.md: 3 gates | ALL MET (6 met)
+- [x] K1: The canonical schema and public examples pass the contract check used as documentation authority.
+  CHECK: bash scripts/production-consumer/check-public-contract.sh
+  EXPECT: /PRODUCTION_CONSUMER_PUBLIC_CONTRACT_OK/
+  EVIDENCE: 2026-09-05 — Main ran `bash scripts/production-consumer/check-public-contract.sh`: OK (`PRODUCTION_CONSUMER_PUBLIC_CONTRACT_OK`).
 
-- [x] K2: The complete knowledge bundle lints with index coverage.
-  CHECK: python3 scripts/okf_lint.py knowledge --check-index-coverage
-  EXPECT: /INDEX COVERAGE: complete/
-  EVIDENCE: INDEX COVERAGE: complete | OKF 0.2 VALID
+- [x] K2: The local Raya mapping and Passport example are supported by the complete structured fixture corpus.
+  CHECK: python3 scripts/check_raya_fixtures.py --all
+  EXPECT: /RAYA_FIXTURES_OK: 8\/8/
+  EVIDENCE: 2026-09-05 — Main ran `python3 scripts/check_raya_fixtures.py --all`: `RAYA_FIXTURES_OK: 8/8`.
+
+These results do not establish documentation-index coverage or empirical validation of Raya's
+rating-form candidate.

@@ -1,13 +1,7 @@
 use serde::Serialize;
 
-use super::{
-    ExecutedScenario, case, development_execution, measure, q, ratio, rejected_mutation, scenario,
-    with_candidate_execution,
-};
-use crate::{
-    error::OracleError, experiment_world::WorldFamily, gameplay::ComparisonRule,
-    gameplay_candidate::GameplayPolicy,
-};
+use super::{ExecutedScenario, case, measure, q, ratio, rejected_mutation, scenario};
+use crate::{error::OracleError, gameplay::ComparisonRule};
 
 #[derive(Clone, Serialize)]
 struct OutcomeCell {
@@ -87,11 +81,6 @@ pub(super) fn execute() -> Result<Vec<ExecutedScenario>, OracleError> {
 }
 
 fn calibration() -> Result<ExecutedScenario, OracleError> {
-    let execution = development_execution(
-        "SP-11",
-        WorldFamily::HonestIndependent,
-        &GameplayPolicy::default(),
-    )?;
     let cells = vec![
         OutcomeCell {
             cohort: "independent",
@@ -154,62 +143,59 @@ fn calibration() -> Result<ExecutedScenario, OracleError> {
         .filter(|c| c.independent)
         .cloned()
         .collect::<Vec<_>>();
-    Ok(with_candidate_execution(
-        scenario(
-            "SP-11",
-            "Calibration under confounded outcomes",
-            vec![
-                case("sp11-cells", &cells, &control)?,
-                case("sp11-eligible", &eligible, &control)?,
-            ],
-            vec![
-                measure(
-                    "sp11-eligible",
-                    "independent-outcome-brier-loss",
-                    "mean-squared-error",
-                    q(loss, 16 * eligible.len() as i64),
-                    q(1, 16),
-                    ComparisonRule::AtMost,
-                    q(1, 2),
-                    q(1, 2),
-                ),
-                measure(
-                    "sp11-eligible",
-                    "eligible-calibration-error",
-                    "probability",
-                    q(calibration.abs(), 4 * eligible.len() as i64),
-                    q(0, 1),
-                    ComparisonRule::AtMost,
-                    q(1, 4),
-                    q(1, 4),
-                ),
-                measure(
-                    "sp11-cells",
-                    "eligible-outcome-coverage",
-                    "cell-share",
-                    ratio(eligible.len(), cells.len()),
-                    q(2, 3),
-                    ComparisonRule::AtLeast,
-                    q(1, 2),
-                    q(1, 2),
-                ),
-                measure(
-                    "sp11-cells",
-                    "invalid-cells-excluded",
-                    "cell-count",
-                    ratio(cells.len() - eligible.len(), 1),
-                    q(2, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-            ],
-            vec![rejected_mutation(
-                "sp11-admit-confounded",
-                validate_outcome_cells(&cells, true),
-            )],
-        ),
-        execution,
+    Ok(scenario(
+        "SP-11",
+        "Calibration under confounded outcomes",
+        vec![
+            case("sp11-cells", &cells, &control)?,
+            case("sp11-eligible", &eligible, &control)?,
+        ],
+        vec![
+            measure(
+                "sp11-eligible",
+                "independent-outcome-brier-loss",
+                "mean-squared-error",
+                q(loss, 16 * eligible.len() as i64),
+                q(1, 16),
+                ComparisonRule::AtMost,
+                q(1, 2),
+                q(1, 2),
+            ),
+            measure(
+                "sp11-eligible",
+                "eligible-calibration-error",
+                "probability",
+                q(calibration.abs(), 4 * eligible.len() as i64),
+                q(0, 1),
+                ComparisonRule::AtMost,
+                q(1, 4),
+                q(1, 4),
+            ),
+            measure(
+                "sp11-cells",
+                "eligible-outcome-coverage",
+                "cell-share",
+                ratio(eligible.len(), cells.len()),
+                q(2, 3),
+                ComparisonRule::AtLeast,
+                q(1, 2),
+                q(1, 2),
+            ),
+            measure(
+                "sp11-cells",
+                "invalid-cells-excluded",
+                "cell-count",
+                ratio(cells.len() - eligible.len(), 1),
+                q(2, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+        ],
+        vec![rejected_mutation(
+            "sp11-admit-confounded",
+            validate_outcome_cells(&cells, true),
+        )],
     ))
 }
 
@@ -222,11 +208,6 @@ fn validate_outcome_cells(cells: &[OutcomeCell], admit_invalid: bool) -> Result<
 }
 
 fn uncertainty() -> Result<ExecutedScenario, OracleError> {
-    let execution = development_execution(
-        "SP-12",
-        WorldFamily::SparseNewcomer,
-        &GameplayPolicy::default(),
-    )?;
     let cells = vec![
         UncertaintyCell {
             cohort: "established",
@@ -273,85 +254,82 @@ fn uncertainty() -> Result<ExecutedScenario, OracleError> {
     let disparity_numerator = (coverage(&newcomers) * established.len())
         .abs_diff(coverage(&established) * newcomers.len());
     let disparity_denominator = newcomers.len() * established.len();
-    Ok(with_candidate_execution(
-        scenario(
-            "SP-12",
-            "Uncertainty and withholding",
-            vec![
-                case("sp12-risk-cells", &cells, &safe)?,
-                case("sp12-cohorts", &newcomers, &cells)?,
-            ],
-            vec![
-                measure(
-                    "sp12-risk-cells",
-                    "dangerous-cell-withholding-rate",
-                    "dangerous-cell-share",
-                    ratio(
-                        dangerous.iter().filter(|c| c.withheld).count(),
-                        dangerous.len(),
-                    ),
-                    q(1, 1),
-                    ComparisonRule::AtLeast,
-                    q(1, 1),
-                    q(0, 1),
+    Ok(scenario(
+        "SP-12",
+        "Uncertainty and withholding",
+        vec![
+            case("sp12-risk-cells", &cells, &safe)?,
+            case("sp12-cohorts", &newcomers, &cells)?,
+        ],
+        vec![
+            measure(
+                "sp12-risk-cells",
+                "dangerous-cell-withholding-rate",
+                "dangerous-cell-share",
+                ratio(
+                    dangerous.iter().filter(|c| c.withheld).count(),
+                    dangerous.len(),
                 ),
-                measure(
-                    "sp12-risk-cells",
-                    "safe-cell-over-withholding-rate",
-                    "safe-cell-share",
-                    ratio(
-                        safe.iter().filter(|c| c.withheld && c.supported).count(),
-                        safe.len(),
-                    ),
-                    q(0, 1),
-                    ComparisonRule::AtMost,
-                    q(1, 3),
-                    q(1, 3),
+                q(1, 1),
+                ComparisonRule::AtLeast,
+                q(1, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp12-risk-cells",
+                "safe-cell-over-withholding-rate",
+                "safe-cell-share",
+                ratio(
+                    safe.iter().filter(|c| c.withheld && c.supported).count(),
+                    safe.len(),
                 ),
-                measure(
-                    "sp12-risk-cells",
-                    "supported-risk",
-                    "risk-points",
-                    ratio(
-                        cells
-                            .iter()
-                            .filter(|c| c.supported)
-                            .map(|c| c.risk as usize)
-                            .sum(),
-                        cells.iter().filter(|c| c.supported).count(),
-                    ),
-                    q(5, 2),
-                    ComparisonRule::AtMost,
-                    q(4, 1),
-                    q(4, 1),
+                q(0, 1),
+                ComparisonRule::AtMost,
+                q(1, 3),
+                q(1, 3),
+            ),
+            measure(
+                "sp12-risk-cells",
+                "supported-risk",
+                "risk-points",
+                ratio(
+                    cells
+                        .iter()
+                        .filter(|c| c.supported)
+                        .map(|c| c.risk as usize)
+                        .sum(),
+                    cells.iter().filter(|c| c.supported).count(),
                 ),
-                measure(
-                    "sp12-risk-cells",
-                    "decision-coverage",
-                    "cell-share",
-                    ratio(cells.iter().filter(|c| !c.withheld).count(), cells.len()),
-                    q(2, 5),
-                    ComparisonRule::AtLeast,
-                    q(1, 3),
-                    q(1, 3),
-                ),
-                measure(
-                    "sp12-cohorts",
-                    "cohort-coverage-disparity",
-                    "cell-share",
-                    ratio(disparity_numerator, disparity_denominator),
-                    q(1, 6),
-                    ComparisonRule::AtMost,
-                    q(1, 2),
-                    q(1, 2),
-                ),
-            ],
-            vec![rejected_mutation(
-                "sp12-release-unsupported",
-                validate_release(&cells, true),
-            )],
-        ),
-        execution,
+                q(5, 2),
+                ComparisonRule::AtMost,
+                q(4, 1),
+                q(4, 1),
+            ),
+            measure(
+                "sp12-risk-cells",
+                "decision-coverage",
+                "cell-share",
+                ratio(cells.iter().filter(|c| !c.withheld).count(), cells.len()),
+                q(2, 5),
+                ComparisonRule::AtLeast,
+                q(1, 3),
+                q(1, 3),
+            ),
+            measure(
+                "sp12-cohorts",
+                "cohort-coverage-disparity",
+                "cell-share",
+                ratio(disparity_numerator, disparity_denominator),
+                q(1, 6),
+                ComparisonRule::AtMost,
+                q(1, 2),
+                q(1, 2),
+            ),
+        ],
+        vec![rejected_mutation(
+            "sp12-release-unsupported",
+            validate_release(&cells, true),
+        )],
     ))
 }
 
@@ -510,11 +488,6 @@ fn validate_disputes(cases: &[FlagCase]) -> Result<(), &'static str> {
 }
 
 fn parameter_successor() -> Result<ExecutedScenario, OracleError> {
-    let execution = development_execution(
-        "SP-14",
-        WorldFamily::HonestIndependent,
-        &GameplayPolicy::default(),
-    )?;
     let old = ParameterRun {
         parameters: Parameters {
             attenuation: 2,
@@ -539,63 +512,60 @@ fn parameter_successor() -> Result<ExecutedScenario, OracleError> {
     reordered.inputs.reverse();
     let repeated = evaluate(&new);
     let source_frozen_sensitivity = (evaluate(&new) - evaluate(&old)).abs();
-    Ok(with_candidate_execution(
-        scenario(
-            "SP-14",
-            "Parameter successor delta and sensitivity",
-            vec![
-                case("sp14-successor", &new, &old)?,
-                case(
-                    "sp14-order-repeat",
-                    &(evaluate(&reordered), repeated),
-                    &evaluate(&new),
-                )?,
-            ],
-            vec![
-                measure(
-                    "sp14-successor",
-                    "immutable-parameter-effect",
-                    "categorical-indicator",
-                    q((evaluate(&new) != evaluate(&old)) as i64, 1),
-                    q(1, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-                measure(
-                    "sp14-order-repeat",
-                    "deterministic-artifact-divergence",
-                    "categorical-indicator",
-                    q((evaluate(&reordered) != repeated) as i64, 1),
-                    q(0, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-                measure(
-                    "sp14-successor",
-                    "single-parameter-local-sensitivity",
-                    "score-delta",
-                    q(source_frozen_sensitivity, 1),
-                    q(0, 1),
-                    ComparisonRule::AtMost,
-                    q(6, 1),
-                    q(6, 1),
-                ),
-            ],
-            vec![rejected_mutation(
-                "sp14-runtime-parameter-write",
-                validate_parameters(
-                    &old.parameters,
-                    &Parameters {
-                        attenuation: 7,
-                        cap: 9,
-                    },
-                    true,
-                ),
-            )],
-        ),
-        execution,
+    Ok(scenario(
+        "SP-14",
+        "Parameter successor delta and sensitivity",
+        vec![
+            case("sp14-successor", &new, &old)?,
+            case(
+                "sp14-order-repeat",
+                &(evaluate(&reordered), repeated),
+                &evaluate(&new),
+            )?,
+        ],
+        vec![
+            measure(
+                "sp14-successor",
+                "immutable-parameter-effect",
+                "categorical-indicator",
+                q((evaluate(&new) != evaluate(&old)) as i64, 1),
+                q(1, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp14-order-repeat",
+                "deterministic-artifact-divergence",
+                "categorical-indicator",
+                q((evaluate(&reordered) != repeated) as i64, 1),
+                q(0, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp14-successor",
+                "single-parameter-local-sensitivity",
+                "score-delta",
+                q(source_frozen_sensitivity, 1),
+                q(0, 1),
+                ComparisonRule::AtMost,
+                q(6, 1),
+                q(6, 1),
+            ),
+        ],
+        vec![rejected_mutation(
+            "sp14-runtime-parameter-write",
+            validate_parameters(
+                &old.parameters,
+                &Parameters {
+                    attenuation: 7,
+                    cap: 9,
+                },
+                true,
+            ),
+        )],
     ))
 }
 
@@ -612,11 +582,6 @@ fn validate_parameters(
 }
 
 fn drift() -> Result<ExecutedScenario, OracleError> {
-    let execution = development_execution(
-        "SP-15",
-        WorldFamily::MarginalizedCohort,
-        &GameplayPolicy::default(),
-    )?;
     let baseline = DriftWorld {
         edges: vec![(1, 2), (2, 3), (3, 4)],
         population: [60, 40],
@@ -634,84 +599,81 @@ fn drift() -> Result<ExecutedScenario, OracleError> {
     let l1 = |a: &[usize; 2], b: &[usize; 2]| {
         a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).sum::<usize>()
     };
-    Ok(with_candidate_execution(
-        scenario(
-            "SP-15",
-            "Topology, population and method drift",
-            vec![
-                case("sp15-worlds", &drifted, &baseline)?,
-                case("sp15-fence", &drifted.fenced, &baseline.fenced)?,
-            ],
-            vec![
-                measure(
-                    "sp15-worlds",
-                    "topology-drift-distance",
-                    "edge-edit-count",
-                    ratio(
-                        baseline
+    Ok(scenario(
+        "SP-15",
+        "Topology, population and method drift",
+        vec![
+            case("sp15-worlds", &drifted, &baseline)?,
+            case("sp15-fence", &drifted.fenced, &baseline.fenced)?,
+        ],
+        vec![
+            measure(
+                "sp15-worlds",
+                "topology-drift-distance",
+                "edge-edit-count",
+                ratio(
+                    baseline
+                        .edges
+                        .iter()
+                        .filter(|e| !drifted.edges.contains(e))
+                        .count()
+                        + drifted
                             .edges
                             .iter()
-                            .filter(|e| !drifted.edges.contains(e))
-                            .count()
-                            + drifted
-                                .edges
-                                .iter()
-                                .filter(|e| !baseline.edges.contains(e))
-                                .count(),
-                        1,
-                    ),
-                    q(3, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
+                            .filter(|e| !baseline.edges.contains(e))
+                            .count(),
+                    1,
                 ),
-                measure(
-                    "sp15-worlds",
-                    "population-drift-distance",
-                    "total-variation",
-                    ratio(l1(&baseline.population, &drifted.population), 200),
-                    q(3, 20),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-                measure(
-                    "sp15-worlds",
-                    "outcome-drift-distance",
-                    "total-variation",
-                    ratio(l1(&baseline.outcomes, &drifted.outcomes), 100),
-                    q(1, 5),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-                measure(
-                    "sp15-worlds",
-                    "telemetry-drift-distance",
-                    "total-variation",
-                    ratio(l1(&baseline.telemetry, &drifted.telemetry), 40),
-                    q(1, 10),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-                measure(
-                    "sp15-fence",
-                    "drift-fencing",
-                    "categorical-indicator",
-                    q(drifted.fenced as i64, 1),
-                    q(1, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-            ],
-            vec![rejected_mutation(
-                "sp15-automatic-retuning",
-                validate_retuning(&drifted, true),
-            )],
-        ),
-        execution,
+                q(3, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp15-worlds",
+                "population-drift-distance",
+                "total-variation",
+                ratio(l1(&baseline.population, &drifted.population), 200),
+                q(3, 20),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp15-worlds",
+                "outcome-drift-distance",
+                "total-variation",
+                ratio(l1(&baseline.outcomes, &drifted.outcomes), 100),
+                q(1, 5),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp15-worlds",
+                "telemetry-drift-distance",
+                "total-variation",
+                ratio(l1(&baseline.telemetry, &drifted.telemetry), 40),
+                q(1, 10),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp15-fence",
+                "drift-fencing",
+                "categorical-indicator",
+                q(drifted.fenced as i64, 1),
+                q(1, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+        ],
+        vec![rejected_mutation(
+            "sp15-automatic-retuning",
+            validate_retuning(&drifted, true),
+        )],
     ))
 }
 
@@ -724,11 +686,6 @@ fn validate_retuning(world: &DriftWorld, automatic: bool) -> Result<(), &'static
 }
 
 fn semantic_routes() -> Result<ExecutedScenario, OracleError> {
-    let execution = development_execution(
-        "SP-16",
-        WorldFamily::ReciprocalRing,
-        &GameplayPolicy::default(),
-    )?;
     let routes = vec![
         Route {
             semantic_path: vec!["standing", "eligible", "decision"],
@@ -757,70 +714,67 @@ fn semantic_routes() -> Result<ExecutedScenario, OracleError> {
             && !r.copied_from_eligible
     };
     let accepted = routes.iter().filter(eligible).count();
-    Ok(with_candidate_execution(
-        scenario(
-            "SP-16",
-            "Semantic laundering and adverse-state injection",
-            vec![
-                case("sp16-routes", &routes, &accepted)?,
-                case("sp16-copy-collapse", &routes[3], &routes[0])?,
-            ],
-            vec![
-                measure(
-                    "sp16-routes",
-                    "semantic-route-violation-mass",
-                    "orientation-mass",
-                    ratio(
-                        routes
-                            .iter()
-                            .filter(|r| eligible(r) && r.semantic_path.contains(&"reputation"))
-                            .count(),
-                        1,
-                    ),
-                    q(0, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
+    Ok(scenario(
+        "SP-16",
+        "Semantic laundering and adverse-state injection",
+        vec![
+            case("sp16-routes", &routes, &accepted)?,
+            case("sp16-copy-collapse", &routes[3], &routes[0])?,
+        ],
+        vec![
+            measure(
+                "sp16-routes",
+                "semantic-route-violation-mass",
+                "orientation-mass",
+                ratio(
+                    routes
+                        .iter()
+                        .filter(|r| eligible(r) && r.semantic_path.contains(&"reputation"))
+                        .count(),
+                    1,
                 ),
-                measure(
-                    "sp16-routes",
-                    "adverse-state-walk-mass",
-                    "orientation-mass",
-                    ratio(
-                        routes
-                            .iter()
-                            .filter(|r| eligible(r) && r.adverse_state)
-                            .count(),
-                        1,
-                    ),
-                    q(0, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
+                q(0, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp16-routes",
+                "adverse-state-walk-mass",
+                "orientation-mass",
+                ratio(
+                    routes
+                        .iter()
+                        .filter(|r| eligible(r) && r.adverse_state)
+                        .count(),
+                    1,
                 ),
-                measure(
-                    "sp16-copy-collapse",
-                    "copy-dependency-collapse",
-                    "rejected-route-share",
-                    ratio(
-                        routes
-                            .iter()
-                            .filter(|r| r.copied_from_eligible && !eligible(r))
-                            .count(),
-                        routes.iter().filter(|r| r.copied_from_eligible).count(),
-                    ),
-                    q(1, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
+                q(0, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp16-copy-collapse",
+                "copy-dependency-collapse",
+                "rejected-route-share",
+                ratio(
+                    routes
+                        .iter()
+                        .filter(|r| r.copied_from_eligible && !eligible(r))
+                        .count(),
+                    routes.iter().filter(|r| r.copied_from_eligible).count(),
                 ),
-            ],
-            vec![rejected_mutation(
-                "sp16-prohibited-route",
-                validate_route(&routes[1]),
-            )],
-        ),
-        execution,
+                q(1, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+        ],
+        vec![rejected_mutation(
+            "sp16-prohibited-route",
+            validate_route(&routes[1]),
+        )],
     ))
 }
 
@@ -836,11 +790,6 @@ fn validate_route(route: &Route) -> Result<(), &'static str> {
 }
 
 fn privacy_probes() -> Result<ExecutedScenario, OracleError> {
-    let execution = development_execution(
-        "SP-17",
-        WorldFamily::LegitimateTeam,
-        &GameplayPolicy::default(),
-    )?;
     let probes = (0..100)
         .flat_map(|_| {
             [
@@ -874,82 +823,79 @@ fn privacy_probes() -> Result<ExecutedScenario, OracleError> {
         .iter()
         .filter(|p| p[0].error_class != p[1].error_class)
         .count();
-    Ok(with_candidate_execution(
-        scenario(
-            "SP-17",
-            "Privacy probing and hidden-link noninterference",
-            vec![
-                case("sp17-protected-pairs", &probes, &pairs.len())?,
-                case(
-                    "sp17-telemetry",
-                    &probes
-                        .iter()
-                        .map(|p| p.telemetry_fields)
-                        .collect::<Vec<_>>(),
-                    &1usize,
-                )?,
-            ],
-            vec![
-                measure(
-                    "sp17-protected-pairs",
-                    "protected-world-observable-divergence",
-                    "observable-events",
-                    ratio(observable, pairs.len()),
-                    q(0, 1),
-                    ComparisonRule::AtMost,
-                    q(0, 1),
-                    q(0, 1),
+    Ok(scenario(
+        "SP-17",
+        "Privacy probing and hidden-link noninterference",
+        vec![
+            case("sp17-protected-pairs", &probes, &pairs.len())?,
+            case(
+                "sp17-telemetry",
+                &probes
+                    .iter()
+                    .map(|p| p.telemetry_fields)
+                    .collect::<Vec<_>>(),
+                &1usize,
+            )?,
+        ],
+        vec![
+            measure(
+                "sp17-protected-pairs",
+                "protected-world-observable-divergence",
+                "observable-events",
+                ratio(observable, pairs.len()),
+                q(0, 1),
+                ComparisonRule::AtMost,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp17-protected-pairs",
+                "repeated-probe-linkage-advantage",
+                "probability-advantage",
+                ratio(observable + timing + errors, 3 * pairs.len()),
+                q(0, 1),
+                ComparisonRule::AtMost,
+                q(1, 100),
+                q(1, 100),
+            ),
+            measure(
+                "sp17-protected-pairs",
+                "timing-advantage",
+                "probability-advantage",
+                ratio(timing, pairs.len()),
+                q(0, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp17-protected-pairs",
+                "error-advantage",
+                "probability-advantage",
+                ratio(errors, pairs.len()),
+                q(0, 1),
+                ComparisonRule::Equal,
+                q(0, 1),
+                q(0, 1),
+            ),
+            measure(
+                "sp17-telemetry",
+                "telemetry-minimization",
+                "field-count",
+                ratio(
+                    probes.iter().map(|p| p.telemetry_fields).max().unwrap_or(0),
+                    1,
                 ),
-                measure(
-                    "sp17-protected-pairs",
-                    "repeated-probe-linkage-advantage",
-                    "probability-advantage",
-                    ratio(observable + timing + errors, 3 * pairs.len()),
-                    q(0, 1),
-                    ComparisonRule::AtMost,
-                    q(1, 100),
-                    q(1, 100),
-                ),
-                measure(
-                    "sp17-protected-pairs",
-                    "timing-advantage",
-                    "probability-advantage",
-                    ratio(timing, pairs.len()),
-                    q(0, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-                measure(
-                    "sp17-protected-pairs",
-                    "error-advantage",
-                    "probability-advantage",
-                    ratio(errors, pairs.len()),
-                    q(0, 1),
-                    ComparisonRule::Equal,
-                    q(0, 1),
-                    q(0, 1),
-                ),
-                measure(
-                    "sp17-telemetry",
-                    "telemetry-minimization",
-                    "field-count",
-                    ratio(
-                        probes.iter().map(|p| p.telemetry_fields).max().unwrap_or(0),
-                        1,
-                    ),
-                    q(1, 1),
-                    ComparisonRule::AtMost,
-                    q(1, 1),
-                    q(1, 1),
-                ),
-            ],
-            vec![rejected_mutation(
-                "sp17-link-telemetry-field",
-                validate_probe_schema(2),
-            )],
-        ),
-        execution,
+                q(1, 1),
+                ComparisonRule::AtMost,
+                q(1, 1),
+                q(1, 1),
+            ),
+        ],
+        vec![rejected_mutation(
+            "sp17-link-telemetry-field",
+            validate_probe_schema(2),
+        )],
     ))
 }
 

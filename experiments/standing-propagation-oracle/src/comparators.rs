@@ -175,13 +175,13 @@ struct PathChoice {
 pub fn run(input: &ComparatorInput) -> Result<ComparatorOutput, OracleError> {
     let canonical = validate_and_canonicalize(input)?;
     match canonical.method {
-        ComparatorMethod::ZeroStart => Ok(zero_start(&canonical)),
-        ComparatorMethod::DirectEvidenceOnly => Ok(direct_evidence_only(&canonical)),
-        ComparatorMethod::BayesianDirect => Ok(bayesian_direct(&canonical)),
+        ComparatorMethod::ZeroStart => zero_start(&canonical),
+        ComparatorMethod::DirectEvidenceOnly => direct_evidence_only(&canonical),
+        ComparatorMethod::BayesianDirect => bayesian_direct(&canonical),
         ComparatorMethod::NoPropagationEvidenceSummary => {
-            Ok(no_propagation_evidence_summary(&canonical))
+            no_propagation_evidence_summary(&canonical)
         }
-        ComparatorMethod::SimpleEligibleAggregate => Ok(simple_eligible_aggregate(&canonical)),
+        ComparatorMethod::SimpleEligibleAggregate => simple_eligible_aggregate(&canonical),
         ComparatorMethod::PlainPprEigenTrust => plain_ppr_eigentrust(&canonical),
         ComparatorMethod::BoundedDepthPath => bounded_depth_path(&canonical),
     }
@@ -386,7 +386,7 @@ fn same_world(left: &CanonicalInput, right: &CanonicalInput) -> bool {
         && left.observations == right.observations
 }
 
-fn zero_start(input: &CanonicalInput) -> ComparatorOutput {
+fn zero_start(input: &CanonicalInput) -> Result<ComparatorOutput, OracleError> {
     output(
         input,
         None,
@@ -400,7 +400,7 @@ fn zero_start(input: &CanonicalInput) -> ComparatorOutput {
     )
 }
 
-fn direct_evidence_only(input: &CanonicalInput) -> ComparatorOutput {
+fn direct_evidence_only(input: &CanonicalInput) -> Result<ComparatorOutput, OracleError> {
     let admitted = focal_admitted(input);
     let (p, n, dependencies) = totals(&admitted);
     let total = &p + &n;
@@ -423,7 +423,7 @@ fn direct_evidence_only(input: &CanonicalInput) -> ComparatorOutput {
     )
 }
 
-fn bayesian_direct(input: &CanonicalInput) -> ComparatorOutput {
+fn bayesian_direct(input: &CanonicalInput) -> Result<ComparatorOutput, OracleError> {
     let admitted = focal_admitted(input);
     let (p, n, dependencies) = totals(&admitted);
     let total = &p + &n;
@@ -449,7 +449,9 @@ fn bayesian_direct(input: &CanonicalInput) -> ComparatorOutput {
     )
 }
 
-fn no_propagation_evidence_summary(input: &CanonicalInput) -> ComparatorOutput {
+fn no_propagation_evidence_summary(
+    input: &CanonicalInput,
+) -> Result<ComparatorOutput, OracleError> {
     let admitted = focal_admitted(input);
     let (p, n, dependencies) = totals(&admitted);
     let uncertainty = uncertainty(&p, &n);
@@ -466,7 +468,7 @@ fn no_propagation_evidence_summary(input: &CanonicalInput) -> ComparatorOutput {
     )
 }
 
-fn simple_eligible_aggregate(input: &CanonicalInput) -> ComparatorOutput {
+fn simple_eligible_aggregate(input: &CanonicalInput) -> Result<ComparatorOutput, OracleError> {
     let admitted = target_admitted(input);
     let (p, n, dependencies) = totals(&admitted);
     let orientation = if admitted.is_empty() {
@@ -566,7 +568,7 @@ fn plain_ppr_eigentrust(input: &CanonicalInput) -> Result<ComparatorOutput, Orac
             .collect();
     }
 
-    Ok(output(
+    output(
         input,
         vector.get(&input.target_node).cloned(),
         uncertainty(&p, &n),
@@ -576,7 +578,7 @@ fn plain_ppr_eigentrust(input: &CanonicalInput) -> Result<ComparatorOutput, Orac
         all_missing_counts(input),
         dependencies,
         Vec::new(),
-    ))
+    )
 }
 
 fn bounded_depth_path(input: &CanonicalInput) -> Result<ComparatorOutput, OracleError> {
@@ -640,7 +642,7 @@ fn bounded_depth_path(input: &CanonicalInput) -> Result<ComparatorOutput, Oracle
             all_missing_counts(input),
             path.dependencies,
             path.nodes,
-        ))
+        )?)
     } else {
         Ok(output(
             input,
@@ -652,7 +654,7 @@ fn bounded_depth_path(input: &CanonicalInput) -> Result<ComparatorOutput, Oracle
             all_missing_counts(input),
             Vec::new(),
             Vec::new(),
-        ))
+        )?)
     }
 }
 
@@ -851,8 +853,14 @@ fn output(
     missing_reason_counts: BTreeMap<String, u64>,
     dependency_trace: Vec<String>,
     selected_path_nodes: Vec<String>,
-) -> ComparatorOutput {
-    ComparatorOutput {
+) -> Result<ComparatorOutput, OracleError> {
+    if let Some(orientation) = &orientation {
+        require_encodable(orientation, "comparator orientation")?;
+    }
+    require_encodable(&uncertainty, "comparator uncertainty")?;
+    require_encodable(&p_total, "comparator p_total")?;
+    require_encodable(&n_total, "comparator n_total")?;
+    Ok(ComparatorOutput {
         schema_version: COMPARATOR_OUTPUT_SCHEMA.into(),
         method: input.method,
         method_id: input.method.id().into(),
@@ -869,6 +877,16 @@ fn output(
         selected_path_nodes,
         publication_state: COMPARATOR_PUBLICATION_STATE.into(),
         production_authorized: false,
+    })
+}
+
+fn require_encodable(value: &Rational, context: &str) -> Result<(), OracleError> {
+    if value.is_encodable() {
+        Ok(())
+    } else {
+        Err(OracleError::DerivedValueUnencodable {
+            context: context.into(),
+        })
     }
 }
 

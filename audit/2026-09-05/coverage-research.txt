@@ -1,0 +1,105 @@
+Research computation audit coverage — 2026-09-05
+Scope revision authorized by parent: computation source owned here; successor/replacement/two_channel source and corresponding tests transferred to separate custody/replay leaf.
+FULL means complete manual read, including comments, declarations and implementation, in contiguous tool-output chunks. Truncated preregistration and short test excerpts were re-read.
+TARGETED means only stated ranges plus all top-level fn/async fn declaration lines inspected by rg; no claim of complete body review.
+TRANSFERRED means inventory only; incidental broad-search hits are not counted as review.
+No experiment, test suite, held-out state, protected execution, release ceremony, or production action was executed by this leaf.
+
+OWNED SOURCE: 29 files / 13539 lines fully read.
+SUPPORTING EXTRA SOURCE: bounded_artifact.rs and bin/standing-two-channel-heldout.rs fully read before partition; findings about custody are owned by the custody leaf.
+TESTS: 13 files fully read; 8 files targeted; 14 files transferred. This is review coverage, not a count of executed tests.
+
+FULL-OWNED experiments/standing-propagation-oracle/src/bin/standing-oracle.rs 1-28
+FULL-OWNED experiments/standing-propagation-oracle/src/bin/standing-pilot.rs 1-40
+FULL-OWNED experiments/standing-propagation-oracle/src/bin/standing-population-campaign.rs 1-17
+FULL-OWNED experiments/standing-propagation-oracle/src/bin/standing-preregister.rs 1-26
+FULL-OWNED experiments/standing-propagation-oracle/src/bin/standing-scenario-population-treatments.rs 1-17
+FULL-OWNED experiments/standing-propagation-oracle/src/bin/standing-simulate.rs 1-19
+FULL-OWNED experiments/standing-propagation-oracle/src/bin/standing-social-parameter-selection.rs 1-17
+TRANSFERRED experiments/standing-propagation-oracle/src/bin/standing-successor-preregister.rs 24 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/bin/standing-successor-v5-preregister.rs 32 lines; custody/replay leaf
+FULL-SUPPORTING experiments/standing-propagation-oracle/src/bin/standing-two-channel-heldout.rs 1-146
+TRANSFERRED experiments/standing-propagation-oracle/src/bin/standing-two-channel-passport.rs 7 lines; custody/replay leaf
+FULL-SUPPORTING experiments/standing-propagation-oracle/src/bounded_artifact.rs 1-147
+FULL-OWNED experiments/standing-propagation-oracle/src/candidate_world_adapter.rs 1-427
+FULL-OWNED experiments/standing-propagation-oracle/src/comparators.rs 1-894
+FULL-OWNED experiments/standing-propagation-oracle/src/error.rs 1-17
+FULL-OWNED experiments/standing-propagation-oracle/src/experiment_world.rs 1-1006
+FULL-OWNED experiments/standing-propagation-oracle/src/gameplay.rs 1-660
+FULL-OWNED experiments/standing-propagation-oracle/src/gameplay_candidate.rs 1-332
+FULL-OWNED experiments/standing-propagation-oracle/src/gameplay_control.rs 1-222
+FULL-OWNED experiments/standing-propagation-oracle/src/gameplay_scenarios/attacks.rs 1-702
+FULL-OWNED experiments/standing-propagation-oracle/src/gameplay_scenarios/lifecycle.rs 1-860
+FULL-OWNED experiments/standing-propagation-oracle/src/gameplay_scenarios/mod.rs 1-798
+FULL-OWNED experiments/standing-propagation-oracle/src/gameplay_scenarios/outcomes.rs 1-962
+FULL-OWNED experiments/standing-propagation-oracle/src/gameplay_scenarios/release.rs 1-1472
+FULL-OWNED experiments/standing-propagation-oracle/src/lib.rs 1-42
+FULL-OWNED experiments/standing-propagation-oracle/src/model.rs 1-273
+FULL-OWNED experiments/standing-propagation-oracle/src/oracle.rs 1-1075
+FULL-OWNED experiments/standing-propagation-oracle/src/pilot.rs 1-473
+FULL-OWNED experiments/standing-propagation-oracle/src/population_campaign.rs 1-603
+FULL-OWNED experiments/standing-propagation-oracle/src/preregistration.rs 1-241
+FULL-OWNED experiments/standing-propagation-oracle/src/rational.rs 1-228
+TRANSFERRED experiments/standing-propagation-oracle/src/replacement_preregistration.rs 550 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/replacement_preregistration_v4.rs 349 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/replacement_preregistration_v5.rs 416 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/replacement_preregistration_v6.rs 413 lines; custody/replay leaf
+FULL-OWNED experiments/standing-propagation-oracle/src/scenario_population_treatments.rs 1-618
+FULL-OWNED experiments/standing-propagation-oracle/src/simulator.rs 1-506
+FULL-OWNED experiments/standing-propagation-oracle/src/social_parameter_selection.rs 1-964
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_analysis.rs 1100 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_authority.rs 630 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_preregistration.rs 345 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_runner.rs 2418 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_v5_run.rs 576 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_v6_audit.rs 868 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_v6_custody.rs 1940 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_v6_execution.rs 353 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_v6_interpretation.rs 311 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_v6_publication.rs 660 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_v6_run.rs 611 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_v6_trust_anchor.rs 587 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/successor_world.rs 1657 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/two_channel_passport.rs 780 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/two_channel_preregistration.rs 208 lines; custody/replay leaf
+TRANSFERRED experiments/standing-propagation-oracle/src/two_channel_synthetic_execution.rs 368 lines; custody/replay leaf
+
+TARGETED-TEST experiments/standing-propagation-oracle/tests/anchor_contemporaneous_corroboration_contract.rs 1-120; all top-level function declaration lines; remaining bodies not read
+TARGETED-TEST experiments/standing-propagation-oracle/tests/anchor_control_aware_adapter_contract.rs 1-100; all top-level function declaration lines; remaining bodies not read
+TARGETED-TEST experiments/standing-propagation-oracle/tests/anchor_history_assurance_contract.rs 1-110; all top-level function declaration lines; remaining bodies not read
+FULL-TEST experiments/standing-propagation-oracle/tests/bounded_artifact_contract.rs 1-117
+FULL-TEST experiments/standing-propagation-oracle/tests/candidate_world_adapter_contract.rs 1-438
+FULL-TEST experiments/standing-propagation-oracle/tests/comparator_contract.rs 1-464
+TARGETED-TEST experiments/standing-propagation-oracle/tests/consumer_pipeline_contract.rs 1-150; all top-level function declaration lines; remaining bodies not read
+TARGETED-TEST experiments/standing-propagation-oracle/tests/control_evidence_admission_contract.rs 1-155; all top-level function declaration lines; remaining bodies not read
+FULL-TEST experiments/standing-propagation-oracle/tests/experiment_world_contract.rs 1-348
+TARGETED-TEST experiments/standing-propagation-oracle/tests/first_party_control_roster_contract.rs 1-135; all top-level function declaration lines; remaining bodies not read
+FULL-TEST experiments/standing-propagation-oracle/tests/gameplay_candidate_contract.rs 1-176
+FULL-TEST experiments/standing-propagation-oracle/tests/gameplay_contract.rs 1-94
+FULL-TEST experiments/standing-propagation-oracle/tests/oracle_contract.rs 1-506
+FULL-TEST experiments/standing-propagation-oracle/tests/pilot_report_contract.rs 1-56
+FULL-TEST experiments/standing-propagation-oracle/tests/population_campaign_contract.rs 1-75
+FULL-TEST experiments/standing-propagation-oracle/tests/preregistration_contract.rs 1-47
+TARGETED-TEST experiments/standing-propagation-oracle/tests/quorum_credit_contract.rs 1-55;210-231; all top-level function declaration lines; remaining bodies not read
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/replacement_preregistration_contract.rs 228 lines; custody/replay leaf
+FULL-TEST experiments/standing-propagation-oracle/tests/scenario_population_treatments_contract.rs 1-53
+FULL-TEST experiments/standing-propagation-oracle/tests/simulator_contract.rs 1-53
+FULL-TEST experiments/standing-propagation-oracle/tests/social_parameter_selection_contract.rs 1-54
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_analysis_contract.rs 690 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_authority_contract.rs 384 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_preregistration_contract.rs 540 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_runner_contract.rs 567 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_v4_preregistration_contract.rs 121 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_v5_preregistration_contract.rs 147 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_v6_custody_contract.rs 484 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_v6_execution_contract.rs 281 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_v6_interpretation_contract.rs 173 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_v6_preregistration_contract.rs 195 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_v6_trust_anchor_contract.rs 399 lines; custody/replay leaf
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/successor_world_contract.rs 466 lines; custody/replay leaf
+TARGETED-TEST experiments/standing-propagation-oracle/tests/trimmed_tail_credit_contract.rs 1-70;273-313; all top-level function declaration lines; remaining bodies not read
+TRANSFERRED-TEST experiments/standing-propagation-oracle/tests/two_channel_passport_contract.rs 51 lines; custody/replay leaf
+
+SUPPORTING CONFIG: experiments/standing-propagation-oracle/Cargo.toml fully read; manifests/toolchain/fixtures/operational docs otherwise parent-owned.
+Evidence policy: source findings use deterministic control/data-flow reasoning; no newly executed reproduction is claimed. Prior parent checks are recorded only as parent-reported context.
+

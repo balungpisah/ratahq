@@ -17,11 +17,9 @@
 //!   is in the journal, not in overwritten rows.
 //! - **The journal is append-only with a gapless sequence.** Events are assigned
 //!   consecutive sequence numbers starting at 1; readers page by `after_sequence`.
-//! - **Sealed control-plane state is opaque.** A tenant-registry snapshot is stored as
-//!   signed bytes plus its detached signature. The store never parses, interprets, or
-//!   verifies those bytes: verification belongs to whoever holds the verifying key. The
-//!   store's only judgement is that neither half is empty, because a snapshot that cannot
-//!   be verified is not a snapshot.
+//! - **Sealed service state is opaque and is the sole revision authority.** Complete sealed
+//!   bytes are stored verbatim. The store never parses or verifies them: verification belongs
+//!   to whoever holds the verifying keys. The store refuses empty or oversized snapshots.
 //! - **Nothing is validated away.** The store refuses invalid input rather than storing
 //!   it: a snapshot that fails structural validation, a manifest whose digest does not
 //!   verify, an artifact that fails its own `validate`, an artifact whose manifest is not
@@ -31,25 +29,39 @@
 //! - **v2 evidence bytes are opaque, evidence identities are not.** Contextual Passport v2
 //!   evidence records and lifecycle transitions are stored as exact canonical bytes the
 //!   store never parses, under identities and delivery keys it does judge: a record
-//!   identity is immutable, a delivery identity is idempotent, a transition whose target
-//!   record is not stored refuses, and erasure replaces the content payload with a
-//!   non-reconstructing tombstone only when the authoritative erasure transition is
-//!   already stored. Erasure preserves identity, delivery binding, and the original
-//!   content digest — a tombstone is a disposition record, not a deletion of history.
+//!   identity is immutable, a delivery identity is idempotent, and every novel transition
+//!   compares and advances the target record's store-global lifecycle revision atomically with
+//!   its transition row, delivery binding, and journal event. A transition whose target record
+//!   is not stored refuses, and erasure replaces the content payload with a non-reconstructing
+//!   tombstone only when the authoritative erasure transition is already stored. Erasure
+//!   preserves identity, delivery binding, the lifecycle revision, and the original content
+//!   digest — a tombstone is a disposition record, not a deletion of history.
 
+pub mod capacity;
 pub mod memory;
 
+use std::collections::BTreeMap;
+
 use ratahq_engine::{
-    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-    OperatorPrincipal,
+    AnchorDesignation, ConsumerId, ControlDisposition, ControllerId, DependencyId,
+    EXECUTION_ARTIFACT_SCHEMA_VERSION, ExecutionArtifact, FirstPartyControlRoster,
+    MechanismManifest, NodeTerminal, Observation, ObservationSnapshot, OperatorPrincipal,
+    PrincipalBudgetSink, Rational, SinkTerminal, SnapshotEpoch, SourceHopReceipt, SubjectId,
+    TraceAtom,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub use capacity::{
+    CAPACITY_MEASUREMENT_RESIDUAL, CapacityModel, POSTGRES_BYTEA_MAX_BYTES, ProducerBounds,
+    check_encoded_len_against_budget, complete_composite_encoded_len,
+    encoded_complete_composite_is_persistable, json_u8_array_exact_encoded_len,
+    json_u8_array_worst_encoded_len,
+};
 pub use memory::InMemoryStore;
 
-/// The revision of one operator's registry snapshot row.
+/// The revision of one operator's complete service snapshot or one continuity roster.
 ///
 /// Monotonic per operator, and the fence a writer compares against. It is the row's version,
 /// not the snapshot's content: two writes of identical bytes still advance it, because what is
@@ -63,18 +75,11 @@ impl std::fmt::Display for SnapshotRevision {
     }
 }
 
-/// A stored registry snapshot together with the revision it was read at.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoredRegistrySnapshot {
-    pub snapshot: SealedRegistrySnapshot,
-    pub revision: SnapshotRevision,
-}
-
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum StoreError {
     /// Another writer changed the row since the revision this write expected. Nothing was
     /// written. Retrying blindly would be the clobber this refusal exists to prevent.
-    #[error("registry snapshot revision conflict: expected {expected:?}, found {found:?}")]
+    #[error("snapshot revision conflict: expected {expected:?}, found {found:?}")]
     RevisionConflict {
         expected: Option<u64>,
         found: Option<u64>,
@@ -99,6 +104,82 @@ pub enum StoreError {
     Backend { reason: String },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContributionRecordKind {
+    Claim,
+    Event,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContributionRecordWrite {
+    pub kind: ContributionRecordKind,
+    pub record_key: String,
+    pub record_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredContributionRecord {
+    pub sequence: u64,
+    pub kind: ContributionRecordKind,
+    pub record_key: String,
+    pub record_bytes: Vec<u8>,
+    pub record_sha256: String,
+}
+
+pub const MAX_CONTRIBUTION_RECORD_KEY_BYTES: usize = 1024;
+pub const MAX_CONTRIBUTION_RECORD_BYTES: usize = 1024 * 1024;
+pub const CONTRIBUTION_CHAIN_DOMAIN: &str = "ratahq-contribution-chain/1";
+
+pub fn check_contribution_record(record: &ContributionRecordWrite) -> Result<(), StoreError> {
+    if record.record_key.is_empty()
+        || record.record_key.len() > MAX_CONTRIBUTION_RECORD_KEY_BYTES
+        || record
+            .record_key
+            .chars()
+            .any(|character| character.is_control() && character != '\u{1f}')
+    {
+        return Err(StoreError::RecordRefused {
+            reason: "contribution record key must contain 1..=1024 bytes and no control characters except U+001F"
+                .to_owned(),
+        });
+    }
+    if record.record_bytes.is_empty() || record.record_bytes.len() > MAX_CONTRIBUTION_RECORD_BYTES {
+        return Err(StoreError::RecordRefused {
+            reason: "contribution record must contain 1..=1048576 bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub fn contribution_record_sha256(bytes: &[u8]) -> String {
+    bytes_sha256(bytes)
+}
+
+pub fn contribution_chain_genesis_sha256() -> String {
+    bytes_sha256(CONTRIBUTION_CHAIN_DOMAIN.as_bytes())
+}
+
+pub fn contribution_chain_step_sha256(
+    previous_head: &str,
+    kind: ContributionRecordKind,
+    record_key: &str,
+    record_sha256: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(CONTRIBUTION_CHAIN_DOMAIN.as_bytes());
+    digest.update(previous_head.as_bytes());
+    digest.update(match kind {
+        ContributionRecordKind::Claim => b"claim".as_slice(),
+        ContributionRecordKind::Event => b"event".as_slice(),
+    });
+    digest.update([0x1f]);
+    digest.update(record_key.as_bytes());
+    digest.update([0x1f]);
+    digest.update(record_sha256.as_bytes());
+    format!("sha256:{:x}", digest.finalize())
+}
+
 /// One append-only journal event. The store assigns `sequence` (gapless, from 1) and
 /// `recorded_at_unix_seconds`; the caller supplies what happened.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -117,12 +198,6 @@ pub enum StoreEvent {
     RosterReplaced {
         operator_principal: String,
         roster_sha256: String,
-    },
-    /// The operator's sealed tenant-registry snapshot was replaced whole. The digest is
-    /// taken over the sealed bytes exactly as supplied; the store still does not read them.
-    RegistrySnapshotReplaced {
-        operator_principal: String,
-        registry_snapshot_sha256: String,
     },
     ServiceSnapshotReplaced {
         operator_principal: String,
@@ -163,34 +238,40 @@ pub enum StoreEvent {
         tombstone_sha256: String,
     },
     /// One tenant's sealed canonical-continuity roster was replaced whole. The bytes are
-    /// opaque to the store exactly like a sealed registry snapshot's.
+    /// opaque to the store exactly like a sealed service snapshot's.
     ContinuityRosterReplaced {
         tenant_id: String,
         roster_sha256: String,
     },
 }
 
-/// The largest sealed snapshot this store will hold.
-///
-/// The bytes are opaque, so the store cannot judge their content — but it can refuse to be a
-/// place where something unbounded is put.
-///
-/// The number is derived, not chosen. `ratahq-tenancy` permits 50,000 applications, each
-/// declaring up to 256 capability identifiers of up to 128 bytes, plus endpoints, contacts,
-/// display text, quotas, lifecycle history and credential epochs — and the snapshot is JSON,
-/// which roughly doubles binary sizes. An earlier value of 64 MiB was below what those limits
-/// allow: a registry that every tenancy bound accepted could become unstorable, and the service
-/// would poison itself holding state it could not persist. 4 GiB is above the producer's
-/// worst case and still refuses something genuinely unbounded.
-pub const MAX_REGISTRY_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024 * 1024;
-
-/// The largest signature string this store will hold. A detached ed25519 signature is 128 hex
-/// characters; anything materially larger is not a signature.
-pub const MAX_SIGNATURE_BYTES: usize = 512;
-
-/// PostgreSQL `bytea` is limited to 1 GiB. This lower bound leaves headroom for the row,
-/// transaction and driver while still accommodating the complete bounded service composite.
+/// PostgreSQL `bytea` is limited to 1 GiB. The complete-service publication budget sits below
+/// that so a row, transaction and driver still have headroom. See [`capacity`].
 pub const MAX_SERVICE_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
+
+/// The largest sealed registry component the complete service snapshot may contain.
+///
+/// Derived from the complete-service publication budget and the real nested encoding: the
+/// public composite JSON-encodes each component `Vec<u8>` as an integer array (worst case
+/// `4n+1` bytes). A registry that nested at this cap into an otherwise-empty composite still
+/// fits in [`MAX_SERVICE_SNAPSHOT_BYTES`], which itself fits in PostgreSQL `bytea`.
+///
+/// Declared tenancy maxima (50,000 applications × 256 capabilities × 128-byte identifiers,
+/// plus endpoints, contacts, display text, lifecycle history and credential epochs) generate
+/// identifier characters alone that already exceed both this cap and `bytea`. Those producer
+/// bounds are not a persistability proof — [`CapacityModel::declared`] reports only that its
+/// partial estimate exceeds the budgets; the model omits PDP policy/delegation payloads and
+/// makes no complete-state fit assertion. Publication refuses oversized snapshots before a
+/// write; an accepted snapshot remains restorable. Peak RSS and p95 write time on named hardware are unmeasured
+/// ([`CAPACITY_MEASUREMENT_RESIDUAL`]).
+pub const MAX_REGISTRY_SNAPSHOT_BYTES: usize = capacity::max_payload_for_json_u8_array_budget(
+    MAX_SERVICE_SNAPSHOT_BYTES as u64 - capacity::COMPLETE_COMPOSITE_ENVELOPE_RESERVE_BYTES,
+) as usize;
+
+/// Exact lowercase-hex length of a detached ed25519 signature (64 bytes). Continuity-roster
+/// writes refuse any other shape; the store never verifies the signature cryptographically.
+pub const CONTINUITY_SIGNATURE_HEX_LEN: usize = 128;
+
 pub const MAX_OPERATION_RESULT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_STORE_KEY_BYTES: usize = 512;
 
@@ -202,6 +283,10 @@ pub const MAX_STORE_KEY_BYTES: usize = 512;
 /// small enum. 1 MiB is far above any wire the contracts can produce and still refuses
 /// something genuinely unbounded.
 pub const MAX_EVIDENCE_RECORD_BYTES: usize = 1024 * 1024;
+/// Greatest per-record lifecycle revision representable by both Store adapters. PostgreSQL
+/// uses a native `BIGINT` on the hot row-lock path; the in-memory reference deliberately
+/// shares that ceiling so adapter substitution cannot change exhaustion behavior.
+pub const MAX_EVIDENCE_LIFECYCLE_REVISION: u64 = i64::MAX as u64;
 
 /// The largest v2 evidence tombstone this store will hold. A tombstone carries record
 /// coordinates and lifecycle disposition — never content — so its bound is far below the
@@ -210,10 +295,10 @@ pub const MAX_EVIDENCE_TOMBSTONE_BYTES: usize = 16 * 1024;
 
 /// The largest sealed canonical-continuity roster this store will hold.
 ///
-/// Derived like [`MAX_REGISTRY_SNAPSHOT_BYTES`]: `ratahq-tenancy` permits 50,000
-/// applications, each continuity entry binds bounded identifiers (≤128 bytes) plus JSON
-/// overhead, so the producer's worst case is tens of megabytes. 128 MiB is above it and
-/// still refuses something unbounded.
+/// Continuity rosters are a separate `bytea` object, not nested inside the complete-service
+/// JSON composite. 128 MiB is below PostgreSQL `bytea` ([`POSTGRES_BYTEA_MAX_BYTES`]) with
+/// the same class of headroom as [`MAX_SERVICE_SNAPSHOT_BYTES`]. Declared continuity-entry
+/// maxima are modelled in [`CapacityModel`]; they are not a persistability proof by themselves.
 pub const MAX_CONTINUITY_ROSTER_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -262,21 +347,6 @@ pub enum AtomicServiceOperationOutcome {
     },
 }
 
-/// One operator's sealed tenant-registry snapshot: the signed bytes and the detached
-/// signature that authenticates them, which are only ever stored and returned together.
-///
-/// The bytes are **opaque** to the store. Registry identifiers, tombstones, and versions
-/// live inside them, and the store neither parses nor validates any of it — a snapshot is
-/// meaningful only to a holder of the verifying key, and the store holds no key.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SealedRegistrySnapshot {
-    /// The sealed snapshot exactly as it was signed. Binary, not text and not JSON.
-    pub snapshot_bytes: Vec<u8>,
-    /// The detached signature over `snapshot_bytes`, hex-encoded. Stored alongside the
-    /// bytes and returned with them: a snapshot whose signature was dropped is worthless.
-    pub signature_hex: String,
-}
-
 /// The delivery identity of one v2 evidence submission: `(tenant_id, key_epoch,
 /// idempotency_key)`. The same idempotency key under a different tenant or key epoch names
 /// a distinct delivery, exactly as the evidence contracts decide it.
@@ -308,7 +378,7 @@ pub struct EvidenceRecordEnvelope {
 /// The outcome of presenting one v2 evidence record or transition for storage.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EvidencePutOutcome {
-    /// Stored (or already stored byte-identically under this exact delivery identity).
+    /// Newly stored under this delivery identity.
     Stored { record_sha256: String },
     /// This delivery identity is already bound to this exact content: an idempotent no-op.
     DuplicateDelivery,
@@ -328,8 +398,9 @@ pub enum EvidencePayload {
     },
 }
 
-/// One stored v2 evidence record. Identity, delivery binding, and the original content
-/// digest survive erasure — invalidation safety needs them — but the content bytes do not.
+/// One stored v2 evidence record. Identity, delivery binding, the original content digest,
+/// and the per-record lifecycle revision survive erasure. The revision starts at zero when
+/// the record is admitted and advances exactly once with each newly stored transition.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredEvidenceRecord {
     pub record_kind: String,
@@ -340,6 +411,9 @@ pub struct StoredEvidenceRecord {
     pub record_sha256: String,
     pub delivery: EvidenceDeliveryKey,
     pub payload: EvidencePayload,
+    /// Monotonic compare-and-swap fence local to `(record_kind, record_id)`. This is not
+    /// an operator snapshot revision and the record identity remains store-global.
+    pub lifecycle_revision: u64,
     /// `sha256:<hex>` over the tombstone bytes, present exactly when the payload is
     /// [`EvidencePayload::Erased`] and `None` while the record bytes are held. The tombstone
     /// is opaque and non-reconstructing, but it is still digest-witnessed: a read whose
@@ -349,14 +423,17 @@ pub struct StoredEvidenceRecord {
 }
 
 /// One v2 evidence lifecycle transition presented for storage. The target record must
-/// already be stored: a transition about a record the store has never seen is refused,
-/// not archived — the same rule an artifact's manifest binding follows.
+/// already be stored. `expected_lifecycle_revision` is required: exact duplicate delivery
+/// replays are judged first without consulting it; every novel transition atomically compares
+/// it with the target record and increments the row together with transition, delivery, and
+/// journal persistence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvidenceTransitionEnvelope {
     pub transition_id: String,
     pub target_kind: String,
     pub target_id: String,
     pub delivery: EvidenceDeliveryKey,
+    pub expected_lifecycle_revision: u64,
     pub transition_bytes: Vec<u8>,
 }
 
@@ -388,25 +465,74 @@ pub struct EvidenceErasureRequest {
 /// like a first-party control roster, with history in the journal. The bytes are opaque to
 /// the store; continuity semantics belong to the owning service and its roster version.
 ///
-/// Like a sealed registry snapshot, the detached governor signature is stored alongside the
-/// bytes and returned with them: a roster whose signature was dropped cannot be re-verified
-/// on open, so it is not a roster.
+/// The detached governor signature is stored alongside the bytes and returned with them:
+/// a roster whose signature was dropped, or is not exactly 128 lowercase hex, cannot be
+/// re-verified on open, so it is not a roster.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SealedContinuityRoster {
     pub roster_bytes: Vec<u8>,
-    /// The detached governor signature over `roster_bytes`, hex-encoded. Stored with the
-    /// bytes and returned with them so an opener holding the verifying key can re-authenticate
-    /// the roster rather than trusting the row.
+    /// The detached governor signature over `roster_bytes`, exactly 128 lowercase hex
+    /// characters. Stored with the bytes and returned with them so an opener holding the
+    /// verifying key can re-authenticate the roster rather than trusting the row. The store
+    /// judges shape only; it does not verify the signature.
     pub signature_hex: String,
 }
 
 /// A stored continuity roster together with the revision it was read at. The revision is the
 /// compare-and-set fence [`Store::put_continuity_roster`] writes against, exactly like
-/// [`StoredRegistrySnapshot`].
+/// [`StoredServiceSnapshot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredContinuityRoster {
     pub roster: SealedContinuityRoster,
     pub revision: SnapshotRevision,
+}
+
+/// One continuity-signature shape case every adapter must accept or refuse identically.
+///
+/// Cryptographic verification is deliberately absent: this is representation, not
+/// authenticity. The owning service verifies; the store only refuses a signature that
+/// cannot be a detached ed25519 hex encoding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContinuitySignatureShapeCase {
+    pub name: &'static str,
+    pub signature_hex: String,
+    pub accepted: bool,
+}
+
+/// Shared PERSIST-06 conformance table: empty, short, long, nonhex, uppercase, valid.
+pub fn continuity_signature_shape_cases() -> [ContinuitySignatureShapeCase; 6] {
+    [
+        ContinuitySignatureShapeCase {
+            name: "empty",
+            signature_hex: String::new(),
+            accepted: false,
+        },
+        ContinuitySignatureShapeCase {
+            name: "short",
+            signature_hex: "a".repeat(CONTINUITY_SIGNATURE_HEX_LEN - 1),
+            accepted: false,
+        },
+        ContinuitySignatureShapeCase {
+            name: "long",
+            signature_hex: "a".repeat(CONTINUITY_SIGNATURE_HEX_LEN + 1),
+            accepted: false,
+        },
+        ContinuitySignatureShapeCase {
+            name: "nonhex",
+            signature_hex: format!("x{}", "a".repeat(CONTINUITY_SIGNATURE_HEX_LEN - 1)),
+            accepted: false,
+        },
+        ContinuitySignatureShapeCase {
+            name: "uppercase",
+            signature_hex: "A".repeat(CONTINUITY_SIGNATURE_HEX_LEN),
+            accepted: false,
+        },
+        ContinuitySignatureShapeCase {
+            name: "valid",
+            signature_hex: "a".repeat(CONTINUITY_SIGNATURE_HEX_LEN),
+            accepted: true,
+        },
+    ]
 }
 
 /// The persistence contract. Async so network-backed adapters fit; the in-memory reference
@@ -423,13 +549,9 @@ pub trait Store: Send + Sync {
         operator: &OperatorPrincipal,
     ) -> impl Future<Output = Result<Option<FirstPartyControlRoster>, StoreError>> + Send;
 
-    /// Replace the operator's sealed tenant-registry snapshot whole, journalling the
-    /// replacement. Current state, exactly like a roster: the newest snapshot wins and the
-    /// history is in the journal, not in an overwritten row.
+    /// Publish the complete opaque service state under the operator's sole revision authority,
+    /// replacing it whole and journalling the replacement. Empty or oversized bytes refuse.
     ///
-    /// The bytes are stored verbatim and never interpreted. Empty bytes or an empty
-    /// signature refuse with [`StoreError::RecordRefused`]: an unverifiable snapshot is
-    /// worse than no snapshot, so it is not stored.
     /// `expected` fences the write: `None` means "no row yet", `Some(r)` means "the row is at
     /// revision `r`". A mismatch refuses with [`StoreError::RevisionConflict`] and writes
     /// nothing, so a second writer cannot silently discard the first one's state. A successful
@@ -437,21 +559,6 @@ pub trait Store: Send + Sync {
     /// `expected` is `Some(r)`; revision exhaustion refuses without writing. The returned value
     /// is that exact newly assigned revision. Callers may therefore bind a staged snapshot to its
     /// publication revision before issuing the compare-and-set.
-    fn put_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedRegistrySnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send;
-
-    fn get_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<Option<StoredRegistrySnapshot>, StoreError>> + Send;
-
-    /// Publish the complete opaque service state under the operator's one revision authority.
-    /// Before cutover, `expected` compares to the legacy registry row. After the first complete
-    /// snapshot, it compares only to the complete snapshot and legacy writes are fenced out.
     fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -467,6 +574,11 @@ pub trait Store: Send + Sync {
     /// Atomically publish one complete service candidate and its immutable operation result.
     /// An exact existing operation returns its original bytes and leaves the service revision
     /// unchanged. `prune_before` is a service-proven horizon, not a store clock decision.
+    /// Contribution rows append in the same transaction, fenced by `expected_record_count`.
+    /// Existing operation replay writes nothing, including no contribution rows.
+    /// An operation identifier may name only one retained operation key per operator;
+    /// attempting to bind it to another key refuses atomically with `RecordRefused`.
+    #[allow(clippy::too_many_arguments)]
     fn put_service_snapshot_and_operation(
         &self,
         operator: &OperatorPrincipal,
@@ -474,13 +586,30 @@ pub trait Store: Send + Sync {
         expected: SnapshotRevision,
         operation: &OperationRecord,
         prune_before_unix_seconds: u64,
+        records: &[ContributionRecordWrite],
+        expected_record_count: u64,
     ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
+
+    /// Read the operator's complete append-only contribution ledger in sequence order,
+    /// refusing any row whose digest does not match its exact bytes.
+    fn list_contribution_records(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
 
     /// Read a supported operation result in the authenticated service operator's partition.
     fn get_operation(
         &self,
         operator: &OperatorPrincipal,
         key: &OperationKey,
+    ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send;
+
+    /// Read a retained operation by its operator-scoped public identifier, verifying exact
+    /// result bytes. Unknown or pruned identifiers return `None`; invalid identifiers refuse.
+    fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
     ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send;
 
     /// Store one structurally valid snapshot immutably, keyed by (consumer, epoch).
@@ -578,9 +707,11 @@ pub trait Store: Send + Sync {
     }
 
     /// Store one v2 evidence lifecycle transition immutably under its `transition_id`,
-    /// binding its delivery identity. The target record must already be stored; the
-    /// delivery and immutability judgements mirror [`Store::put_evidence_record`].
-    /// Transitions are never erased.
+    /// binding its delivery identity. Exact duplicate delivery replays are no-ops even when
+    /// their expected revision is stale. Otherwise the target record must exist and its
+    /// per-record lifecycle revision must equal `expected_lifecycle_revision`; mismatch is
+    /// [`StoreError::RevisionConflict`]. A new transition, delivery binding, journal event,
+    /// and revision increment are one atomic effect. Transitions are never erased.
     fn put_evidence_transition(
         &self,
         envelope: &EvidenceTransitionEnvelope,
@@ -643,9 +774,13 @@ pub trait Store: Send + Sync {
     /// Replace one tenant's sealed canonical-continuity roster whole, journalling the
     /// replacement. Current state exactly like a first-party control roster: the newest
     /// roster wins and history is in the journal. Bytes are stored verbatim and never
-    /// interpreted; empty bytes, an empty signature, or oversized bytes refuse.
+    /// interpreted; empty or oversized bytes refuse, and the detached governor signature
+    /// must be exactly 128 lowercase hex characters. Shape is judged before the write
+    /// (and before the compare-and-set fence) so a malformed signature is
+    /// [`StoreError::RecordRefused`], never an incidental backend constraint failure.
+    /// Cryptographic verification stays with the owning service.
     ///
-    /// `expected` fences the write exactly like [`Store::put_registry_snapshot`]: `None`
+    /// `expected` fences the write exactly like [`Store::put_service_snapshot`]: `None`
     /// means "no row yet", `Some(r)` means "the row is at revision `r`". A mismatch refuses
     /// with [`StoreError::RevisionConflict`] and writes nothing, and the comparison happens
     /// inside the same store transaction as the write, so a second publisher cannot silently
@@ -696,50 +831,15 @@ pub fn content_sha256<T: Serialize>(value: &T) -> Result<String, StoreError> {
 ///
 /// Unlike [`content_sha256`] this does not serialize anything and imposes no U+0000
 /// restriction. That restriction exists only because PostgreSQL `jsonb` cannot represent
-/// U+0000; sealed registry snapshots are stored in `bytea`, which is byte-transparent, so
+/// U+0000; sealed service snapshots are stored in `bytea`, which is byte-transparent, so
 /// a NUL inside a signed payload is ordinary data and must survive a round trip untouched.
 pub fn bytes_sha256(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
-/// The gate every implementation applies before storing a sealed registry snapshot. It
-/// checks only that both halves are present — nothing here reads, parses, or verifies the
-/// snapshot, which the store is deliberately unable to do.
-pub fn check_sealed_registry_snapshot(snapshot: &SealedRegistrySnapshot) -> Result<(), StoreError> {
-    if snapshot.snapshot_bytes.is_empty() {
-        return Err(StoreError::RecordRefused {
-            reason: "sealed registry snapshot has no bytes".to_owned(),
-        });
-    }
-    if snapshot.signature_hex.is_empty() {
-        return Err(StoreError::RecordRefused {
-            reason: "sealed registry snapshot has no signature".to_owned(),
-        });
-    }
-    if snapshot.snapshot_bytes.len() > MAX_REGISTRY_SNAPSHOT_BYTES {
-        return Err(StoreError::RecordRefused {
-            reason: format!(
-                "sealed registry snapshot is {} bytes, above the {MAX_REGISTRY_SNAPSHOT_BYTES} \
-                 byte limit",
-                snapshot.snapshot_bytes.len()
-            ),
-        });
-    }
-    if snapshot.signature_hex.len() > MAX_SIGNATURE_BYTES {
-        return Err(StoreError::RecordRefused {
-            reason: format!(
-                "sealed registry snapshot signature is {} bytes, above the {MAX_SIGNATURE_BYTES} \
-                 byte limit",
-                snapshot.signature_hex.len()
-            ),
-        });
-    }
-    Ok(())
-}
-
 pub fn check_sealed_service_snapshot(snapshot: &SealedServiceSnapshot) -> Result<(), StoreError> {
-    check_opaque_bytes(
-        &snapshot.snapshot_bytes,
+    capacity::check_encoded_len_against_budget(
+        snapshot.snapshot_bytes.len(),
         MAX_SERVICE_SNAPSHOT_BYTES,
         "sealed service snapshot",
     )
@@ -811,6 +911,11 @@ pub fn check_evidence_transition_envelope(
     check_key(&envelope.target_kind, "evidence transition target kind")?;
     check_key(&envelope.target_id, "evidence transition target id")?;
     check_evidence_delivery_key(&envelope.delivery)?;
+    if envelope.expected_lifecycle_revision > MAX_EVIDENCE_LIFECYCLE_REVISION {
+        return refused(format!(
+            "evidence lifecycle revision must be at most {MAX_EVIDENCE_LIFECYCLE_REVISION}"
+        ));
+    }
     check_opaque_bytes(
         &envelope.transition_bytes,
         MAX_EVIDENCE_RECORD_BYTES,
@@ -834,9 +939,13 @@ pub fn check_evidence_erasure_request(request: &EvidenceErasureRequest) -> Resul
 }
 
 /// The gate every implementation applies before storing a sealed canonical-continuity
-/// roster. Like the sealed registry snapshot gate, it checks presence and bounds only:
-/// the bytes are never read, but both the roster bytes and the detached governor signature
-/// must be present, because a roster that cannot be re-verified on open is not a roster.
+/// roster. The bytes are never read and the signature is never verified cryptographically.
+/// Presence and bounds of the roster bytes still refuse, and the detached governor signature
+/// must be exactly
+/// [`CONTINUITY_SIGNATURE_HEX_LEN`] lowercase hex characters — the same representation
+/// PostgreSQL enforces — because a roster that cannot be re-verified on open is not a
+/// roster, and a nonempty-but-malformed signature must not be an adapter-specific SQL
+/// failure.
 pub fn check_continuity_roster(
     tenant_id: &str,
     roster: &SealedContinuityRoster,
@@ -847,23 +956,622 @@ pub fn check_continuity_roster(
         MAX_CONTINUITY_ROSTER_BYTES,
         "sealed continuity roster",
     )?;
-    if roster.signature_hex.is_empty() {
-        return Err(StoreError::RecordRefused {
-            reason: "sealed continuity roster has no signature".to_owned(),
-        });
+    check_continuity_signature_hex(&roster.signature_hex)
+}
+
+fn check_continuity_signature_hex(signature_hex: &str) -> Result<(), StoreError> {
+    if is_lowercase_hex(signature_hex, CONTINUITY_SIGNATURE_HEX_LEN) {
+        return Ok(());
     }
-    if roster.signature_hex.len() > MAX_SIGNATURE_BYTES {
-        return Err(StoreError::RecordRefused {
-            reason: format!(
-                "sealed continuity roster signature is {} bytes, above the {MAX_SIGNATURE_BYTES} \
-                 byte limit",
-                roster.signature_hex.len()
-            ),
-        });
+    Err(StoreError::RecordRefused {
+        reason: "sealed continuity roster signature must be exactly 128 lowercase hex characters"
+            .to_owned(),
+    })
+}
+
+/// Drive [`continuity_signature_shape_cases`] through [`check_continuity_roster`].
+/// Adapter crates reuse this so a validator-only suite cannot drift from the table.
+pub fn check_continuity_signature_shape_cases() -> Result<(), String> {
+    const TENANT: &str = "persist-06-validator";
+    const BYTES: &[u8] = b"persist-06-roster-v1";
+    let cases = continuity_signature_shape_cases();
+    let names: [&str; 6] = std::array::from_fn(|index| cases[index].name);
+    if names != ["empty", "short", "long", "nonhex", "uppercase", "valid"] {
+        return Err(format!("PERSIST-06 table names drifted: {names:?}"));
+    }
+    for case in cases {
+        let roster = SealedContinuityRoster {
+            roster_bytes: BYTES.to_vec(),
+            signature_hex: case.signature_hex.clone(),
+        };
+        match check_continuity_roster(TENANT, &roster) {
+            Ok(()) if case.accepted => {}
+            Err(StoreError::RecordRefused { reason }) if !case.accepted => {
+                if !reason.contains("128 lowercase hex") {
+                    return Err(format!(
+                        "{}: refusal {reason:?} is not the shared continuity-signature shape",
+                        case.name
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "{}: accepted={} but gate returned {other:?}",
+                    case.name, case.accepted
+                ));
+            }
+        }
+    }
+    // The confirmed memory-adapter trigger: a nonempty malformed signature such as `x`.
+    let smoking_gun = check_continuity_roster(
+        TENANT,
+        &SealedContinuityRoster {
+            roster_bytes: BYTES.to_vec(),
+            signature_hex: "x".to_owned(),
+        },
+    );
+    match smoking_gun {
+        Err(StoreError::RecordRefused { .. }) => Ok(()),
+        other => Err(format!(
+            "audit trigger `x` must be RecordRefused, got {other:?}"
+        )),
+    }
+}
+
+/// Drive [`continuity_signature_shape_cases`] plus CAS/conflict through any [`Store`].
+///
+/// Invalid signatures must be [`StoreError::RecordRefused`] (not [`StoreError::Backend`])
+/// and must leave the row, revision, and journal unchanged. Shape is judged before the
+/// fence: a malformed signature on an occupied tenant is still a record refusal, not a
+/// revision conflict.
+pub async fn check_continuity_signature_store_conformance<S: Store>(
+    store: &S,
+) -> Result<(), String> {
+    const BYTES_V1: &[u8] = b"persist-06-roster-v1";
+    const BYTES_V2: &[u8] = b"persist-06-roster-v2";
+    const TENANT_SEEDED: &str = "persist-06-seeded";
+    const TENANT_CAS: &str = "persist-06-cas";
+
+    fn roster(bytes: &[u8], signature_hex: &str) -> SealedContinuityRoster {
+        SealedContinuityRoster {
+            roster_bytes: bytes.to_vec(),
+            signature_hex: signature_hex.to_owned(),
+        }
+    }
+
+    async fn journal_len<S: Store>(store: &S) -> Result<usize, String> {
+        store
+            .journal(0, 10_000)
+            .await
+            .map(|records| records.len())
+            .map_err(|error| error.to_string())
+    }
+
+    for case in continuity_signature_shape_cases() {
+        let tenant = format!("persist-06-shape-{}", case.name);
+        let candidate = roster(BYTES_V1, &case.signature_hex);
+        let before = journal_len(store).await?;
+        match store.put_continuity_roster(&tenant, &candidate, None).await {
+            Ok(revision) if case.accepted => {
+                if revision != SnapshotRevision(1) {
+                    return Err(format!(
+                        "{}: expected revision 1, got {revision:?}",
+                        case.name
+                    ));
+                }
+                let stored = store
+                    .get_continuity_roster(&tenant)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("{}: accepted put stored no row", case.name))?;
+                if stored.revision != SnapshotRevision(1) || stored.roster != candidate {
+                    return Err(format!(
+                        "{}: stored row does not match the accepted put",
+                        case.name
+                    ));
+                }
+                if journal_len(store).await? != before + 1 {
+                    return Err(format!("{}: accepted put did not journal once", case.name));
+                }
+            }
+            Err(StoreError::RecordRefused { .. }) if !case.accepted => {
+                if store
+                    .get_continuity_roster(&tenant)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+                {
+                    return Err(format!("{}: refused put stored a row", case.name));
+                }
+                if journal_len(store).await? != before {
+                    return Err(format!("{}: refused put journalled", case.name));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "{}: accepted={} but put returned {other:?}",
+                    case.name, case.accepted
+                ));
+            }
+        }
+    }
+
+    let valid = continuity_signature_shape_cases()
+        .into_iter()
+        .find(|case| case.accepted)
+        .ok_or_else(|| "conformance table has no valid case".to_owned())?
+        .signature_hex;
+    let seed = roster(BYTES_V1, &valid);
+    let seed_revision = store
+        .put_continuity_roster(TENANT_SEEDED, &seed, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    if seed_revision != SnapshotRevision(1) {
+        return Err(format!(
+            "seed write expected revision 1, got {seed_revision:?}"
+        ));
+    }
+    let after_seed = journal_len(store).await?;
+
+    for case in continuity_signature_shape_cases() {
+        if case.accepted {
+            continue;
+        }
+        let candidate = roster(BYTES_V2, &case.signature_hex);
+        // Correct fence: if shape were not judged first, this write would be attempted.
+        match store
+            .put_continuity_roster(TENANT_SEEDED, &candidate, Some(SnapshotRevision(1)))
+            .await
+        {
+            Err(StoreError::RecordRefused { .. }) => {}
+            other => {
+                return Err(format!(
+                    "seeded {}: expected RecordRefused, got {other:?}",
+                    case.name
+                ));
+            }
+        }
+        // Occupied tenant + None: still RecordRefused, proving shape precedes the fence.
+        match store
+            .put_continuity_roster(TENANT_SEEDED, &candidate, None)
+            .await
+        {
+            Err(StoreError::RecordRefused { .. }) => {}
+            other => {
+                return Err(format!(
+                    "seeded {} with expected None: shape must precede the fence, got {other:?}",
+                    case.name
+                ));
+            }
+        }
+        let stored = store
+            .get_continuity_roster(TENANT_SEEDED)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("seeded {}: stored row disappeared", case.name))?;
+        if stored.revision != SnapshotRevision(1) || stored.roster != seed {
+            return Err(format!(
+                "seeded {}: row, revision, or signature changed after a refused put",
+                case.name
+            ));
+        }
+        if journal_len(store).await? != after_seed {
+            return Err(format!("seeded {}: journal changed", case.name));
+        }
+    }
+
+    let first = roster(BYTES_V1, &valid);
+    let second = roster(BYTES_V2, &"b".repeat(CONTINUITY_SIGNATURE_HEX_LEN));
+    let first_revision = store
+        .put_continuity_roster(TENANT_CAS, &first, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    if first_revision != SnapshotRevision(1) {
+        return Err(format!(
+            "CAS first write expected revision 1, got {first_revision:?}"
+        ));
+    }
+    let after_first = journal_len(store).await?;
+
+    match store.put_continuity_roster(TENANT_CAS, &second, None).await {
+        Err(StoreError::RevisionConflict {
+            expected: None,
+            found: Some(1),
+        }) => {}
+        other => {
+            return Err(format!(
+                "CAS fresh writer must conflict against revision 1, got {other:?}"
+            ));
+        }
+    }
+    match store
+        .put_continuity_roster(TENANT_CAS, &second, Some(SnapshotRevision(99)))
+        .await
+    {
+        Err(StoreError::RevisionConflict {
+            expected: Some(99),
+            found: Some(1),
+        }) => {}
+        other => {
+            return Err(format!(
+                "CAS stale expected revision must conflict, got {other:?}"
+            ));
+        }
+    }
+    let held = store
+        .get_continuity_roster(TENANT_CAS)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "CAS tenant lost its row after conflicts".to_owned())?;
+    if held.revision != SnapshotRevision(1) || held.roster != first {
+        return Err("CAS conflicts must leave the first row and revision unchanged".to_owned());
+    }
+    if journal_len(store).await? != after_first {
+        return Err("CAS conflicts must not journal".to_owned());
+    }
+
+    let second_revision = store
+        .put_continuity_roster(TENANT_CAS, &second, Some(SnapshotRevision(1)))
+        .await
+        .map_err(|error| error.to_string())?;
+    if second_revision != SnapshotRevision(2) {
+        return Err(format!(
+            "CAS matching fence expected revision 2, got {second_revision:?}"
+        ));
+    }
+    match store
+        .put_continuity_roster(TENANT_CAS, &first, Some(SnapshotRevision(1)))
+        .await
+    {
+        Err(StoreError::RevisionConflict {
+            expected: Some(1),
+            found: Some(2),
+        }) => {}
+        other => {
+            return Err(format!(
+                "CAS stale writer after advance must conflict, got {other:?}"
+            ));
+        }
+    }
+    let held = store
+        .get_continuity_roster(TENANT_CAS)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "CAS tenant lost its row after the successful second write".to_owned())?;
+    if held.revision != SnapshotRevision(2) || held.roster != second {
+        return Err("CAS success must store the second roster at revision 2".to_owned());
+    }
+    if journal_len(store).await? != after_first + 1 {
+        return Err("CAS success must journal exactly once".to_owned());
     }
     Ok(())
 }
 
+/// Drive the complete MATH-01 artifact/manifest binding matrix through any [`Store`].
+///
+/// The fixture is deliberately partial and includes node, sink, multi-hop, origin, clipping,
+/// and shared-control receipts. Every malformed variant must be refused by `put_artifact`
+/// without a row or journal append; this catches adapters that run only the artifact's
+/// standalone structural validation and omit its authenticated manifest binding.
+#[doc(hidden)]
+pub async fn check_artifact_binding_store_conformance<S: Store>(store: &S) -> Result<(), String> {
+    fn person(index: usize) -> Result<SubjectId, String> {
+        SubjectId::new(format!("person-{index:02}")).map_err(|error| error.to_string())
+    }
+
+    fn group(index: usize) -> Result<String, String> {
+        Ok(format!("anchor-group:{}", person(index)?))
+    }
+
+    fn observation(
+        source: usize,
+        target: usize,
+        affirmative: u32,
+        adverse: u32,
+    ) -> Result<Observation, String> {
+        Ok(Observation {
+            source: person(source)?,
+            target: person(target)?,
+            dependency: DependencyId::new(format!("review.{source:02}.{target:02}"))
+                .map_err(|error| error.to_string())?,
+            affirmative,
+            adverse,
+        })
+    }
+
+    fn binding_roster() -> Result<FirstPartyControlRoster, String> {
+        let mut entries = BTreeMap::new();
+        for index in 0..5 {
+            entries.insert(
+                person(index)?,
+                ControllerId::new(format!("employee.{index:02}"))
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        for index in [3, 4] {
+            entries.insert(
+                person(index)?,
+                ControllerId::new("employee.manager").map_err(|error| error.to_string())?,
+            );
+        }
+        Ok(FirstPartyControlRoster {
+            operator_principal: OperatorPrincipal::new("operator-principal")
+                .map_err(|error| error.to_string())?,
+            entries,
+        })
+    }
+
+    fn binding_manifest() -> Result<MechanismManifest, String> {
+        ObservationSnapshot {
+            consumer_id: ConsumerId::new("consumer.binding").map_err(|error| error.to_string())?,
+            snapshot_epoch: SnapshotEpoch::new("epoch.1").map_err(|error| error.to_string())?,
+            subjects: (0..5).map(person).collect::<Result<_, _>>()?,
+            anchors: vec![
+                AnchorDesignation {
+                    subject: person(0)?,
+                    raw_weight: Rational::one(),
+                },
+                AnchorDesignation {
+                    subject: person(1)?,
+                    raw_weight: Rational::one(),
+                },
+            ],
+            observations: vec![
+                observation(0, 2, 3, 1)?,
+                observation(1, 2, 4, 0)?,
+                observation(2, 3, 2, 0)?,
+                observation(3, 2, 3, 0)?,
+            ],
+            display: Default::default(),
+        }
+        .to_mechanism_manifest(&binding_roster()?)
+        .map_err(|error| error.to_string())
+    }
+
+    fn hop_on(
+        manifest: &MechanismManifest,
+        source: usize,
+        target: usize,
+    ) -> Result<SourceHopReceipt, String> {
+        let source_id = person(source)?;
+        let target_id = person(target)?;
+        let dependency = format!("review.{source:02}.{target:02}");
+        let edge = manifest
+            .mechanism
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.source == source_id
+                    && edge.target == target_id
+                    && edge.dependency.as_str() == dependency
+            })
+            .ok_or_else(|| format!("missing fixture edge {source}->{target}"))?;
+        let control = manifest
+            .mechanism
+            .subjects
+            .iter()
+            .find(|control| control.subject == source_id)
+            .ok_or_else(|| format!("missing fixture control {source}"))?;
+        Ok(SourceHopReceipt {
+            source: edge.source.clone(),
+            target: edge.target.clone(),
+            influence_principal: edge.influence_principal.clone(),
+            control_disposition: control.disposition.clone(),
+            budget_key: edge.budget_key.clone(),
+            source_participation_epoch: format!("participation.{source_id}"),
+            source_person_provenance_epoch: format!("provenance.{source_id}"),
+            dependency: edge.dependency.clone(),
+        })
+    }
+
+    fn atom(
+        anchor: usize,
+        mass: Rational,
+        hops: Vec<SourceHopReceipt>,
+    ) -> Result<TraceAtom, String> {
+        Ok(TraceAtom {
+            mass,
+            anchor_group: group(anchor)?,
+            hops,
+        })
+    }
+
+    fn node(subject: usize, atoms: Vec<TraceAtom>) -> Result<NodeTerminal, String> {
+        Ok(NodeTerminal {
+            subject: person(subject)?,
+            value: Rational::sum(atoms.iter().map(|atom| &atom.mass)),
+            atoms,
+        })
+    }
+
+    fn valid_fixture(manifest: &MechanismManifest) -> Result<ExecutionArtifact, String> {
+        let origin_atom = atom(0, Rational::new(1, 4), Vec::new())?;
+        let origin_node = node(0, vec![origin_atom])?;
+        let path_hops = vec![hop_on(manifest, 0, 2)?, hop_on(manifest, 2, 3)?];
+        let path_atom = atom(0, Rational::new(1, 8), path_hops)?;
+        let path_node = node(3, vec![path_atom])?;
+        let sink_hops = vec![hop_on(manifest, 1, 2)?];
+        let sink_atom = atom(1, Rational::new(1, 16), sink_hops)?;
+        Ok(ExecutionArtifact {
+            schema_version: EXECUTION_ARTIFACT_SCHEMA_VERSION.to_owned(),
+            manifest_sha256: manifest.mechanism_sha256.clone(),
+            publication_state: "quarantined-internal-experiment".to_owned(),
+            production_authorized: false,
+            anchor_vector: [
+                (group(0)?, Rational::new(1, 2)),
+                (group(1)?, Rational::new(1, 2)),
+            ]
+            .into_iter()
+            .collect(),
+            nodes: vec![origin_node, path_node],
+            sinks: vec![SinkTerminal {
+                sink: "sink:clip".to_owned(),
+                value: Rational::new(3, 32),
+                atoms: vec![sink_atom, atom(1, Rational::new(1, 32), Vec::new())?],
+            }],
+            principal_budget_sinks: vec![PrincipalBudgetSink {
+                budget_key: "principal:person-00".to_owned(),
+                budget_class: "human".to_owned(),
+                input_mass: Rational::new(3, 1),
+                allocated_mass: Rational::new(1, 2),
+                clipped_mass: Rational::new(5, 2),
+                unused_budget: Rational::zero(),
+            }],
+        })
+    }
+
+    async fn journal_len<S: Store>(store: &S) -> Result<usize, String> {
+        store
+            .journal(0, 10_000)
+            .await
+            .map(|records| records.len())
+            .map_err(|error| error.to_string())
+    }
+
+    let manifest = binding_manifest()?;
+    store
+        .put_manifest(&manifest)
+        .await
+        .map_err(|error| error.to_string())?;
+    let valid = valid_fixture(&manifest)?;
+    valid.validate().map_err(|error| error.to_string())?;
+    valid
+        .verify_binding(&manifest)
+        .map_err(|error| error.to_string())?;
+    let before_valid = journal_len(store).await?;
+    let valid_digest = store
+        .put_artifact(&valid)
+        .await
+        .map_err(|error| format!("valid partial artifact refused: {error}"))?;
+    if store
+        .get_artifact(&valid_digest)
+        .await
+        .map_err(|error| error.to_string())?
+        .as_ref()
+        != Some(&valid)
+    {
+        return Err("valid partial artifact did not round-trip exactly".to_owned());
+    }
+    if journal_len(store).await? != before_valid + 1 {
+        return Err("valid partial artifact did not journal exactly once".to_owned());
+    }
+    if store
+        .put_artifact(&valid)
+        .await
+        .map_err(|error| format!("valid artifact duplicate refused: {error}"))?
+        != valid_digest
+        || journal_len(store).await? != before_valid + 1
+    {
+        return Err("valid artifact duplicate was not an idempotent no-op".to_owned());
+    }
+
+    let mut malformed: Vec<(&str, bool, ExecutionArtifact)> = Vec::new();
+    let mut candidate = valid.clone();
+    candidate
+        .anchor_vector
+        .insert(group(0)?, Rational::new(9, 10));
+    candidate
+        .anchor_vector
+        .insert(group(1)?, Rational::new(1, 10));
+    malformed.push(("normalized-anchor-weights", true, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.sinks[0].atoms[0].hops[0].dependency =
+        DependencyId::new("review.ghost.edge").map_err(|error| error.to_string())?;
+    malformed.push(("nonexistent-sink-edge", true, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.sinks[0].atoms[0].hops[0].influence_principal = "principal:forged".to_owned();
+    malformed.push(("forged-sink-principal", true, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.nodes[1].atoms[0].hops = vec![hop_on(&manifest, 0, 2)?, hop_on(&manifest, 3, 2)?];
+    malformed.push(("disconnected-hop-chain", true, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.nodes[1].atoms[0].hops = vec![hop_on(&manifest, 1, 2)?, hop_on(&manifest, 2, 3)?];
+    malformed.push(("wrong-hop-origin", true, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.nodes[1].subject = person(2)?;
+    malformed.push(("wrong-node-terminal", true, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.nodes[0].atoms[0].anchor_group = group(1)?;
+    malformed.push(("wrong-empty-hop-origin", true, candidate));
+
+    let mut candidate = valid.clone();
+    let mut forged_control_hop = hop_on(&manifest, 3, 2)?;
+    forged_control_hop.control_disposition = ControlDisposition::KnownIndependent;
+    let forged_hops = vec![
+        hop_on(&manifest, 0, 2)?,
+        hop_on(&manifest, 2, 3)?,
+        forged_control_hop,
+    ];
+    let forged_atom = atom(0, Rational::new(1, 8), forged_hops)?;
+    candidate.nodes[1] = node(2, vec![forged_atom])?;
+    malformed.push(("false-control-disposition", true, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.principal_budget_sinks[0].input_mass = Rational::new(-1, 2);
+    candidate.principal_budget_sinks[0].allocated_mass = Rational::zero();
+    candidate.principal_budget_sinks[0].clipped_mass = Rational::zero();
+    malformed.push(("negative-input", false, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.principal_budget_sinks[0].allocated_mass = Rational::new(-1, 2);
+    candidate.principal_budget_sinks[0].clipped_mass = Rational::new(7, 2);
+    malformed.push(("negative-allocated", false, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.principal_budget_sinks[0].allocated_mass = Rational::new(7, 2);
+    candidate.principal_budget_sinks[0].clipped_mass = Rational::new(-1, 2);
+    malformed.push(("negative-clipped", false, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.principal_budget_sinks[0].unused_budget = Rational::new(-1, 4);
+    malformed.push(("negative-unused", false, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.principal_budget_sinks[0].input_mass = Rational::one();
+    candidate.principal_budget_sinks[0].allocated_mass = Rational::new(1, 2);
+    candidate.principal_budget_sinks[0].clipped_mass = Rational::new(1, 4);
+    malformed.push(("budget-conservation", false, candidate));
+
+    let mut candidate = valid.clone();
+    candidate.principal_budget_sinks[0].input_mass = Rational::one();
+    candidate.principal_budget_sinks[0].allocated_mass = Rational::new(1, 2);
+    candidate.principal_budget_sinks[0].clipped_mass = Rational::new(1, 2);
+    candidate.principal_budget_sinks[0].unused_budget = Rational::new(1, 2);
+    malformed.push(("clip-unused-exclusivity", false, candidate));
+
+    for (name, must_pass_structural_validation, candidate) in malformed {
+        if must_pass_structural_validation {
+            candidate.validate().map_err(|error| {
+                format!("{name}: fixture failed structural validation: {error}")
+            })?;
+        }
+        let digest = content_sha256(&candidate).map_err(|error| error.to_string())?;
+        let before = journal_len(store).await?;
+        match store.put_artifact(&candidate).await {
+            Err(StoreError::RecordRefused { .. }) => {}
+            other => return Err(format!("{name}: expected RecordRefused, got {other:?}")),
+        }
+        if store
+            .get_artifact(&digest)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err(format!("{name}: refused artifact was stored"));
+        }
+        if journal_len(store).await? != before {
+            return Err(format!("{name}: refused artifact was journalled"));
+        }
+    }
+
+    Ok(())
+}
 fn refused<T>(reason: impl Into<String>) -> Result<T, StoreError> {
     Err(StoreError::RecordRefused {
         reason: reason.into(),
@@ -889,14 +1597,17 @@ fn check_sha256(value: &str, label: &str) -> Result<(), StoreError> {
     let Some(hex) = value.strip_prefix("sha256:") else {
         return refused(format!("{label} is not a sha256 digest"));
     };
-    if hex.len() != 64
-        || !hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !is_lowercase_hex(hex, 64) {
         return refused(format!("{label} is not a canonical sha256 digest"));
     }
     Ok(())
+}
+
+fn is_lowercase_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn check_opaque_bytes(bytes: &[u8], maximum: usize, label: &str) -> Result<(), StoreError> {
@@ -922,4 +1633,68 @@ pub fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
         });
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod persist_06_tests {
+    #![allow(clippy::unwrap_used)]
+
+    #[test]
+    fn remediation_persist_06_validator_shape_table() {
+        super::check_continuity_signature_shape_cases().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod persist_07_store_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::Store;
+    use super::*;
+
+    fn operator() -> OperatorPrincipal {
+        OperatorPrincipal::new("operator-principal").unwrap()
+    }
+
+    #[tokio::test]
+    async fn remediation_persist_07_accepted_put_round_trips_and_over_budget_predicate_refuses() {
+        let store = InMemoryStore::new();
+        let principal = operator();
+        let first = SealedServiceSnapshot {
+            snapshot_bytes: b"persistable-v1".to_vec(),
+        };
+        let revision = store
+            .put_service_snapshot(&principal, &first, None)
+            .await
+            .unwrap();
+        assert!(
+            check_encoded_len_against_budget(
+                MAX_SERVICE_SNAPSHOT_BYTES.saturating_add(1),
+                MAX_SERVICE_SNAPSHOT_BYTES,
+                "sealed service snapshot",
+            )
+            .is_err()
+        );
+        let held = store
+            .get_service_snapshot(&principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.revision, revision);
+        assert_eq!(held.snapshot.snapshot_bytes, first.snapshot_bytes);
+
+        let second = SealedServiceSnapshot {
+            snapshot_bytes: b"persistable-v2".to_vec(),
+        };
+        store
+            .put_service_snapshot(&principal, &second, Some(held.revision))
+            .await
+            .unwrap();
+        let after = store
+            .get_service_snapshot(&principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.snapshot.snapshot_bytes, second.snapshot_bytes);
+    }
 }

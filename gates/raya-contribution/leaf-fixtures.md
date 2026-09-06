@@ -1,23 +1,22 @@
-# Gates: raya handshake fixtures
+# Gates: Raya handshake fixtures
 
-Scope: Materialize and execute contribution-seam F1–F8 on the RataHQ side.
+Scope: The local RataHQ F1–F8 corpus against the platform-neutral public contract. Evidence below
+was observed by Main on 2026-09-05; it is not a rerun or proof of a separate Raya deployment.
 
-- [x] F1: The raya fixture directory accounts for F1 through F8 with request, response, and test metadata; F7 contains no RataHQ request and documents the upstream refusal.
-  CHECK: python3 scripts/check_raya_fixtures.py --structure
-  EXPECT: /RAYA_FIXTURE_STRUCTURE_OK: 8\/8/
-  EVIDENCE: RAYA_FIXTURE_STRUCTURE_OK: 8/8; measured 8 directories, 12 JSON request bodies, 15 JSON response bodies, 8 test metadata files, and 0 F7 request/response bodies.
-
-- [x] F2: F1–F6 and F8 pass end to end through the authenticated RataHQ consumer surface, including F4/F6 lifecycle chaining and F8 projection constraints.
-  CHECK: cargo test --locked --manifest-path engine/Cargo.toml -p ratahq-api --test raya_contribution_seam raya_fixtures_end_to_end -- --exact --nocapture
-  EXPECT: /test result: ok/
-  EVIDENCE: test raya_fixtures_end_to_end ... ok; test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out.
-
-- [x] F3: Every fixture request and response validates against the served OpenAPI examples/schemas and F7 is verified absent from RataHQ traffic.
+- [x] F1: The F1–F8 corpus validates against canonical schemas and OpenAPI, including lifecycle linkage, F7's no-submission case, and F8's lossless Passport and consent-overlap semantics.
   CHECK: python3 scripts/check_raya_fixtures.py --all
   EXPECT: /RAYA_FIXTURES_OK: 8\/8/
-  EVIDENCE: RAYA_FIXTURES_OK: 8/8; RAYA_OPENAPI_EXAMPLES_OK: 12/12; RAYA_RESPONSE_FIELDS_OK: 4/4; F7 zero-submission absence probe returned claim-not-found.
+  EVIDENCE: 2026-09-05 — Main ran `python3 scripts/check_raya_fixtures.py --all`: `RAYA_FIXTURES_OK: 8/8`.
 
-- [x] F4: Every success-response field in the fixture inventory is named in seam §4.1, and response schemas, examples, and fixtures expose no headline or whole-person numeric field.
-  CHECK: python3 scripts/check_raya_fixtures.py --contract
-  EXPECT: /RAYA_CONTRACT_RESPONSE_OK/
-  EVIDENCE: RAYA_CONTRACT_RESPONSE_OK; 24/24 paths across 4/4 success surfaces are bound to seam §4.1; 8 response schemas, 8 OpenAPI response examples, and 19 response fixtures passed the headline/whole-person field sweep.
+- [x] F2: The executable Raya contribution seam suite passes on the current signal wire and Passport response.
+  CHECK: cargo test --manifest-path engine/Cargo.toml -p ratahq-api --test raya_contribution_seam
+  EXPECT: /test result: ok\. 20 passed/
+  EVIDENCE: 2026-09-05 — Main ran `cargo test -p ratahq-api --test raya_contribution_seam` from the engine workspace: 20 passed.
+
+- [x] F3: The published contract checks pass, including refusal of retired request fields rather than compatibility aliases.
+  CHECK: bash scripts/production-consumer/check-public-contract.sh
+  EXPECT: /PRODUCTION_CONSUMER_PUBLIC_CONTRACT_OK/
+  EVIDENCE: 2026-09-05 — Main ran `bash scripts/production-consumer/check-public-contract.sh`: OK (`PRODUCTION_CONSUMER_PUBLIC_CONTRACT_OK`).
+
+These gates check structured artifacts and executable behavior, not whether documentation repeats
+a response-field inventory. They do not certify arbitrary nested signal content as a person score.

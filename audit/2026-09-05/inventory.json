@@ -1,0 +1,5108 @@
+[
+  {
+    "path": ".dockerignore",
+    "bytes": 757,
+    "lines": 36,
+    "sha256": "0d62bde896690e7cc3d01e4e191f82690f7e3c74cdc64197905c3143cf6b2c77"
+  },
+  {
+    "path": ".github/workflows/release-image.yml",
+    "bytes": 6255,
+    "lines": 164,
+    "sha256": "d17b420757e755473071333c2fa91e698b1553e6330897f7eade09444ee93292"
+  },
+  {
+    "path": ".github/workflows/verification.yml",
+    "bytes": 2488,
+    "lines": 83,
+    "sha256": "0d781a54f51998e9ae731f82c85f3f6165bce11713662f0740b962014b351772"
+  },
+  {
+    "path": ".gitignore",
+    "bytes": 406,
+    "lines": 20,
+    "sha256": "7695b3aa8c04904df6efe78c8dcfe6867869657321937a1be8a4f4af9eab3e25"
+  },
+  {
+    "path": "CONSUMER-BOUNDARY-FINDINGS.md",
+    "bytes": 7673,
+    "lines": 65,
+    "sha256": "295ec5b57da0e739f17f6273563374c788aa08690a595b1ac97da9fd2374d59d"
+  },
+  {
+    "path": "CONTEXTUAL-PASSPORT-V2-IMPLEMENTATION-PLAN.md",
+    "bytes": 57636,
+    "lines": 900,
+    "sha256": "a84615e843d38f26e5ef8068ced1f3c24b3ee3ca65beb13c4f842444f26cf03a"
+  },
+  {
+    "path": "CONTEXTUAL-PASSPORT-V2-PHASE-0-RESEARCH.md",
+    "bytes": 28733,
+    "lines": 548,
+    "sha256": "29fed0339b22e9c25fd3c21668d8309e941ea1fd4689640386df4cc922a91966"
+  },
+  {
+    "path": "CONTEXTUAL-PASSPORT-V2-PHASE-4-DESIGN.md",
+    "bytes": 5734,
+    "lines": 80,
+    "sha256": "a1f4fd75008ffd982f15e5a076404554baee25320c6b70637cbc60e815abafa2"
+  },
+  {
+    "path": "CONTEXTUAL-PASSPORT-V2-PHASE-4-HANDOFF.md",
+    "bytes": 10152,
+    "lines": 140,
+    "sha256": "d740b5779adf26231312a26247ae8e2331faf99813414fef25def7a771a44545"
+  },
+  {
+    "path": "CONTEXTUAL-PASSPORT-V2-PHASE-5-DESIGN.md",
+    "bytes": 3180,
+    "lines": 53,
+    "sha256": "3921887dd73b74d35987c7d14c2b3deecb1b22521b23400a0760f3c2dafe7d79"
+  },
+  {
+    "path": "Dockerfile",
+    "bytes": 2724,
+    "lines": 59,
+    "sha256": "de73178f192157e3ebfdb204dd1c88c5a1d2a33b2d3ea62ea83eb2b49ced2c3d"
+  },
+  {
+    "path": "GATES.md",
+    "bytes": 91409,
+    "lines": 720,
+    "sha256": "e3463b051c3ed05b55735faa2ac495a15e9fb469fc034477ac19e0ff31b164e0"
+  },
+  {
+    "path": "INTERNAL-SOCIAL-RELEASE-PLAN.md",
+    "bytes": 5498,
+    "lines": 64,
+    "sha256": "f3022389ffbfafa6fde83e682900b775008505ebfddb3365e29e683a22da243e"
+  },
+  {
+    "path": "PLAN.md",
+    "bytes": 203954,
+    "lines": 1482,
+    "sha256": "fce3277cbd8e363ffba96d074feb4013fc677b823a4e2e73bc96c17d2903e5c0"
+  },
+  {
+    "path": "README.md",
+    "bytes": 4751,
+    "lines": 81,
+    "sha256": "5b81eafb2d357ec5cf1ab2a7ee36698119badf6a0065953228a2a88d786ed06d"
+  },
+  {
+    "path": "api/production-consumer-v1/README.md",
+    "bytes": 3513,
+    "lines": 50,
+    "sha256": "beaa108266574f9f7ee0596dfb8af6b4d0f0d9b1b0b42a8ae33e286c8c4c94eb"
+  },
+  {
+    "path": "api/production-consumer-v1/SHA256SUMS",
+    "bytes": 3924,
+    "lines": 29,
+    "sha256": "a0a459511bf065a483ede19934e1b5c5b699bfc67fba6b027da175534dccce2d"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/boundary/client-lifecycle-request-disable.json",
+    "bytes": 204,
+    "lines": 1,
+    "sha256": "b04e1808ba085fc51488da2a2e6cf14620d8f5bc1ea3652c62a083b40dca8fc5"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/negative/client-lifecycle-request-padded-key.json",
+    "bytes": 219,
+    "lines": 1,
+    "sha256": "497920ddce657ac3ceeeddd5dbe4e6311c22500a0739a432ce0a1fd13cd1063f"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/negative/management-onboarding-request-unknown-field.json",
+    "bytes": 93,
+    "lines": 1,
+    "sha256": "b2040ecb66c576b4d9d57deb26b26b70b889be469bb17ea67c2c8a8060e1eebb"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/negative/token-request-unknown-field.json",
+    "bytes": 174,
+    "lines": 1,
+    "sha256": "0251c458fde5239f3d5489dcfe6eed437163c07de40258cc06fa284a25196813"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/positive/client-lifecycle-request.json",
+    "bytes": 218,
+    "lines": 1,
+    "sha256": "ee5713068751d12710ba00213018df2a467ed71e26d80c616eae1260c6411f69"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/positive/lifecycle-operation-response.json",
+    "bytes": 207,
+    "lines": 1,
+    "sha256": "62a6518c8af60f0eca519876e67a0b3ada1d7c13f3f516d1b5fb0934f236c0cf"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/positive/management-onboarding-request.json",
+    "bytes": 65,
+    "lines": 1,
+    "sha256": "4592f9af6b91e2a1f3b5af21a3b6e3747ba1db65e2e7531d56b794495645c744"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/positive/onboarding-operation-response.json",
+    "bytes": 209,
+    "lines": 1,
+    "sha256": "c6f0b1a9ecab39f350de96c0143b3ce422971a0fcaa5865002155c267ec9bb4c"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/positive/problem.json",
+    "bytes": 190,
+    "lines": 1,
+    "sha256": "e9c3cb4fcd979d22ea60647a3feaffa79bfdc53d9d092282cd836459cc5b1acc"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/positive/token-request.json",
+    "bytes": 153,
+    "lines": 1,
+    "sha256": "f328c163cee79a4843e61119703490ee9ac6ceb20d5a8953d741f56cde078136"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/positive/token-response.json",
+    "bytes": 150,
+    "lines": 1,
+    "sha256": "9696e074de6991ca32822818a565ef3eacee59058556d4d9b6ef1e85d5f10824"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F1/request-ayu.json",
+    "bytes": 679,
+    "lines": 21,
+    "sha256": "1d57a26a101561d9b7b90ae59d8ef0a8f913422bb758cd6c1b2b1c8fe90863c1"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F1/request-bima.json",
+    "bytes": 684,
+    "lines": 21,
+    "sha256": "711e0f0282ef35869ada5ddeb22a883c0d9ac4e2a399f216e1560f7d6af6dffc"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F1/response-ayu.json",
+    "bytes": 172,
+    "lines": 1,
+    "sha256": "cf78f5484eda032b52027a65fbdfedaa8cac831b7ab54691e15d1ca424d36c33"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F1/response-bima.json",
+    "bytes": 173,
+    "lines": 1,
+    "sha256": "c57ebd2183beb127d9868bc09ff3b781e90991b5356ffcca42b2d932185f29c3"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F1/test.json",
+    "bytes": 1240,
+    "lines": 34,
+    "sha256": "0c0dc213ff4f2324b6aa32910929ad22faaa821731f658bc0468705d86033d38"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F2/request.json",
+    "bytes": 691,
+    "lines": 20,
+    "sha256": "fce62f9158de02b6d95132f05e3cdc647aa0b83bc2e758d720b0ce941b476c32"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F2/response.json",
+    "bytes": 171,
+    "lines": 1,
+    "sha256": "d025726fb4504460c8ad5ea6640c13519e75ce722019a7bf8cde56f12364da19"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F2/test.json",
+    "bytes": 666,
+    "lines": 20,
+    "sha256": "f14569d8f4a8b2b5089a5b822dde634412d4f3961df7b5f77df449b664bd5cfe"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F3/request.json",
+    "bytes": 752,
+    "lines": 21,
+    "sha256": "fcebc737e13d2376e600a14ae60152a4bb7f51bd9be317ed54d66dac39f62eb0"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F3/response.json",
+    "bytes": 167,
+    "lines": 1,
+    "sha256": "2b293ba3566049ed9fbf4b50416b8b3a3281133e920ff9819cd59dc97f4686cc"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F3/test.json",
+    "bytes": 682,
+    "lines": 20,
+    "sha256": "4f0077a86b7147443caf96aacf18d9eb6bea845af08172c9246523b504a8e37e"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F4/request-finality.json",
+    "bytes": 281,
+    "lines": 11,
+    "sha256": "49cb3b84aa659a91942f662c997117f4424f1722933074498d9657afecb54d1c"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F4/request-verify.json",
+    "bytes": 734,
+    "lines": 20,
+    "sha256": "fb0676644abba12dd17386a4c396de211fdc667835c483b416ebf2a9044ff42b"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F4/request-vouch.json",
+    "bytes": 807,
+    "lines": 22,
+    "sha256": "76c6670822df5611179e6ca93ee328fcaa6ccb0906cf82d118dacd12498c68a8"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F4/response-finality.json",
+    "bytes": 203,
+    "lines": 1,
+    "sha256": "b56888fe70b39ca4614fe7c822c7199170a6d0742fe69f6e6f7cebd814382f6e"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F4/response-state.json",
+    "bytes": 123,
+    "lines": 1,
+    "sha256": "47bcff7d58f98f11d96521b8d8283fd0592314d2b4464739bfcbc240474ef8a2"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F4/response-verify.json",
+    "bytes": 167,
+    "lines": 1,
+    "sha256": "173c174c88c4d13544b4ccb356ac58085c2f27c9d0b972db4f841a16a26bfcc0"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F4/response-vouch.json",
+    "bytes": 166,
+    "lines": 1,
+    "sha256": "c931b0f032e8183fc122632688521d45d6c51404a2c030457a24e4ea8e6e7a45"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F4/test.json",
+    "bytes": 2082,
+    "lines": 56,
+    "sha256": "44fe154eb420375ffa88197271d4ecbef66e8d7455703a9e8450c14db26b4a92"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F5/request-accept-lpj.json",
+    "bytes": 844,
+    "lines": 24,
+    "sha256": "2302411d8e2afb65fb744dab4f1c5f12dd2e2e906953f6e9ce4be7fc30161691"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F5/request-flow-outcome.json",
+    "bytes": 815,
+    "lines": 21,
+    "sha256": "e35daf1527ab93ab4bf82ce8513b6c02f90de17bdba4f8a99095e9065a23e51a"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F5/request-role.json",
+    "bytes": 766,
+    "lines": 23,
+    "sha256": "ff10294af85036d35bee913d1dbaf64ed0afc31c94d02a78fdddb51c0c971b34"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F5/response-accept-lpj.json",
+    "bytes": 171,
+    "lines": 1,
+    "sha256": "1eb3fd012f7d3f41504102be879927377922ac352cc8d3d05141e1b20fb9ca76"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F5/response-flow-outcome.json",
+    "bytes": 173,
+    "lines": 1,
+    "sha256": "72cbb1097fe62c7ecb3ab88b9352fda18a162d3673a827b521de0fdd17c68e87"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F5/response-role.json",
+    "bytes": 165,
+    "lines": 1,
+    "sha256": "77b890893a447e9e73e96c2a5a5051c651cd3932849f4eb0e7fb55dcea6b9b4e"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F5/test.json",
+    "bytes": 2042,
+    "lines": 50,
+    "sha256": "17996bb279df70b85addd5c39eb92d5955ecfc0925a81c2b3d0c68f3d6a1ee58"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F6/request-dispute.json",
+    "bytes": 283,
+    "lines": 11,
+    "sha256": "5aa3c2c08c62e58cacb762808aa35201cb06e29ad7db933e727ea29b456f0a44"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F6/request-revocation.json",
+    "bytes": 295,
+    "lines": 11,
+    "sha256": "4058ce514cd1222d8e6136f83589b7514ba2942e34fa1ccb52f2af1a848ff2bd"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F6/response-dispute.json",
+    "bytes": 200,
+    "lines": 1,
+    "sha256": "e0bf8d20e59dbf777215451a8728533e82b85c8abeb0e3be07e6764dd6b24c4f"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F6/response-revocation.json",
+    "bytes": 201,
+    "lines": 1,
+    "sha256": "ee89bfee3282c8d7ddb2a5053b459e4fbce856f378f98f706316c6f25f1c421d"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F6/response-state.json",
+    "bytes": 142,
+    "lines": 1,
+    "sha256": "f778a35bbd552b431e702788a9e3422821f78ce11a1d771a11b722a2bd4f4f61"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F6/test.json",
+    "bytes": 2292,
+    "lines": 56,
+    "sha256": "75053c4d4d8161c7a83606174ac686a4f77cada1e855ab0af3c5f7cd3c472252"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F7/refusal.md",
+    "bytes": 727,
+    "lines": 7,
+    "sha256": "857c91c6023219eb4e9f537be26c96e6b33e07b34a670dfbee6efe4470488a93"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F7/test.json",
+    "bytes": 492,
+    "lines": 14,
+    "sha256": "01f36fe685f2a008004732ead7727d954a7c73d4b69d5d6abbdce22281cc0eb5"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F8/request.http",
+    "bytes": 360,
+    "lines": 3,
+    "sha256": "ce13a86d9891b36b2ca879572cf3d1d3c890f580a9e64b15bb1f3b0bc53f3ffa"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F8/response.json",
+    "bytes": 598,
+    "lines": 25,
+    "sha256": "74e23afccef3518f0edbf1bf12d7c4ba266180c64b05b4c497700d47f3ed5379"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/F8/test.json",
+    "bytes": 1090,
+    "lines": 21,
+    "sha256": "5ccbfe3cf80b12a3008bcb7ce27a9b4abd7bc599028edba751d4ca872e0c4072"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/passes.md",
+    "bytes": 1382,
+    "lines": 8,
+    "sha256": "af2d66d441fb6b958ef66f10f404f83ca9808b466e1f3af339be42416e6452f0"
+  },
+  {
+    "path": "api/production-consumer-v1/fixtures/raya/response-fields.md",
+    "bytes": 1163,
+    "lines": 12,
+    "sha256": "ec0a990f921ed25c590dbd2bb003c166ad6940c01d5a51d9059c19ced49b7f9d"
+  },
+  {
+    "path": "api/production-consumer-v1/openapi.json",
+    "bytes": 13745,
+    "lines": 100,
+    "sha256": "c4c217b73b21ceaf30f566e560ae7a85b7dd859bc183eb8c695b985cff02a353"
+  },
+  {
+    "path": "api/production-consumer-v1/problem-types.json",
+    "bytes": 1962,
+    "lines": 62,
+    "sha256": "75186033f1e620b44a0dee06e80fedcb6e0d3584567c5b23f63469547dee8827"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/client-lifecycle-request.schema.json",
+    "bytes": 1108,
+    "lines": 1,
+    "sha256": "de6d30f01c830141d41e6c73e3b4a315c06258e5ab30e9f4bb800f8a0cdf4986"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/common.schema.json",
+    "bytes": 7751,
+    "lines": 24,
+    "sha256": "05f281fe8dd9872a14a1c130d5db23e358c2fe865e122ece5e162a508bd94327"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/contribution-common.schema.json",
+    "bytes": 2353,
+    "lines": 113,
+    "sha256": "0ef4fab78da0a02663395567fbbf2eac81e72e0271301f79f08914828fa6565f"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/dispute-state-response.schema.json",
+    "bytes": 540,
+    "lines": 1,
+    "sha256": "1cd8f6dfc7ec115a3474fdc2c862e99ec379cfcb3eb80864a9d9eebc645b6cc0"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/lifecycle-event-operation-response.schema.json",
+    "bytes": 654,
+    "lines": 1,
+    "sha256": "002df0eb3ec7ad27b55987078f9a13d0348671f1541110763db814327053f351"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/lifecycle-event-request.schema.json",
+    "bytes": 301,
+    "lines": 1,
+    "sha256": "78a9f93069e661eeabd1ec3c53687d24a8dfac3877ffaaf1e67659199a2a567c"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/lifecycle-operation-response.schema.json",
+    "bytes": 901,
+    "lines": 1,
+    "sha256": "c114a5d3858dc876f7493a6bb4d74aeae1a07ab0053e1d349568332316c081b5"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/management-onboarding-request.schema.json",
+    "bytes": 474,
+    "lines": 11,
+    "sha256": "9fe0fab8bdc37dbc60531c0ef8898f0ee9845e3aa38c60c3a7626e35cb0d9562"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/onboarding-operation-response.schema.json",
+    "bytes": 788,
+    "lines": 1,
+    "sha256": "bf0b8346f4ce311111e0acdca8824bce61a21353ca83f464a235cef0ffaf1234"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/passport-projection-response.schema.json",
+    "bytes": 1341,
+    "lines": 1,
+    "sha256": "5a386e4d6442e72d5cdaeb24893a7158402f5c868a2e30391656399fc2f1a02a"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/problem.schema.json",
+    "bytes": 728,
+    "lines": 15,
+    "sha256": "4d0eae15992697177a3f1369cb40d50b0d7157720c9f218d72d32e8f39b17d8e"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/token-request.schema.json",
+    "bytes": 539,
+    "lines": 12,
+    "sha256": "10267c02391d0d8632726797cd56f382ef7a3f409a163ee2ff082daeabf4bc87"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/token-response.schema.json",
+    "bytes": 632,
+    "lines": 13,
+    "sha256": "7d6a282bfb16139c2d28fbc3839f8c137e6b137ec33af66519956d844a1e2ce2"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/typed-claim-operation-response.schema.json",
+    "bytes": 596,
+    "lines": 1,
+    "sha256": "688a13b9b3a3580759bd016fea5fbafd27ff06fef17bc85232cf569750dde9c2"
+  },
+  {
+    "path": "api/production-consumer-v1/schemas/typed-claim-request.schema.json",
+    "bytes": 4328,
+    "lines": 73,
+    "sha256": "c28718a340c379b30ebadb63a027487193836aeb315de54fe930f0fe22d95e3a"
+  },
+  {
+    "path": "deploy/config/production-consumer-v1.json.example",
+    "bytes": 1444,
+    "lines": 40,
+    "sha256": "ca48edbe8abc4b9d1da2ab0206e038dcdd469e5df7c707b43ac19f052aaed8b9"
+  },
+  {
+    "path": "deploy/development/Caddyfile",
+    "bytes": 2787,
+    "lines": 116,
+    "sha256": "c4612ad3e0ea3e11ba4f8bd9afc678ef2c5d9205c53c2efb20bce5b1a80ed190"
+  },
+  {
+    "path": "deploy/development/README.md",
+    "bytes": 13698,
+    "lines": 233,
+    "sha256": "e0a60f3bfddb82cf1c5e4a0c8c6f14ef224fe85ef861a6efe75468a2cc0267df"
+  },
+  {
+    "path": "deploy/development/alertmanager.telegram.yaml.example",
+    "bytes": 1475,
+    "lines": 41,
+    "sha256": "eef3b54a7347581c55491c030c67c57d494490d3c6f20dd3ccfaeaeb3b24585e"
+  },
+  {
+    "path": "deploy/development/compose.yaml",
+    "bytes": 5933,
+    "lines": 198,
+    "sha256": "28e5c6578d560f399d42b38bff0195d1855488efa4a7f74398564ffb44625b50"
+  },
+  {
+    "path": "deploy/development/consumer-host-setup.md",
+    "bytes": 1242,
+    "lines": 24,
+    "sha256": "d1dd06b1ef10fb1b6a4e8dcdef48cfa3c2a0291b1812149f0bfe6ce7a2338400"
+  },
+  {
+    "path": "deploy/development/create-runtime-role.sh",
+    "bytes": 323,
+    "lines": 17,
+    "sha256": "3378b89f3cf66fcb4217db9fd527149c9fc17da0934bfc2562930d62d7fce004"
+  },
+  {
+    "path": "deploy/hetzner/.terraform.lock.hcl",
+    "bytes": 1918,
+    "lines": 35,
+    "sha256": "878fab002bfa101f9d753600a6b16614c867be0dae9d96880543ee46670d0448"
+  },
+  {
+    "path": "deploy/hetzner/README.md",
+    "bytes": 1696,
+    "lines": 36,
+    "sha256": "6c652eb5553466fad6823be3a45163e28e2d09dcabfc0057e4799be154d11ea5"
+  },
+  {
+    "path": "deploy/hetzner/cloud-init-ci.yaml.tftpl",
+    "bytes": 914,
+    "lines": 46,
+    "sha256": "84fc2c0fa06535a4c758974349e88a145ea40ec4b60d306159f0f567930b1361"
+  },
+  {
+    "path": "deploy/hetzner/cloud-init-development.yaml.tftpl",
+    "bytes": 573,
+    "lines": 28,
+    "sha256": "101fd1275a4de8496bd143d35478f0976657cfd87a19fc08ea04387c5c525b4b"
+  },
+  {
+    "path": "deploy/hetzner/main.tf",
+    "bytes": 2596,
+    "lines": 115,
+    "sha256": "e9a211a19c1050dc1b3056be5ff4fa94a93f75817fc4e7f6bc4134fa5f8ddad0"
+  },
+  {
+    "path": "deploy/hetzner/outputs.tf",
+    "bytes": 504,
+    "lines": 14,
+    "sha256": "bbf8fbce69de84321177d519807228d355ac8f08769552282b208e8afcb5e7af"
+  },
+  {
+    "path": "deploy/hetzner/variables.tf",
+    "bytes": 854,
+    "lines": 32,
+    "sha256": "9c0c13b917967fb8fdcd721021b0f31a146c9e79c659861ec27f42c534bb0c33"
+  },
+  {
+    "path": "deploy/hetzner/versions.tf",
+    "bytes": 181,
+    "lines": 12,
+    "sha256": "056ac631093a2ad1bc0a2da24e8d5a2a03c514d4cccfaf6d935aff4d9a4fdf22"
+  },
+  {
+    "path": "deploy/kubernetes/ratahq.yaml",
+    "bytes": 4397,
+    "lines": 155,
+    "sha256": "3f80ca54d3f8a509f50ea66afe4a1f01212ce7107b25e3406c70810ccdbc008b"
+  },
+  {
+    "path": "deploy/observability/alertmanager.yaml",
+    "bytes": 580,
+    "lines": 17,
+    "sha256": "ca2c6ccd6daad89fd046a5805615e7ba9c4768638c6b3b4483e99df4b987aa54"
+  },
+  {
+    "path": "deploy/observability/alerts.yaml",
+    "bytes": 7725,
+    "lines": 171,
+    "sha256": "b0d0477920a2309b3bbd2f50b9fa31964440bf0209dbadb77b2772da634885c9"
+  },
+  {
+    "path": "deploy/observability/prometheus.yaml",
+    "bytes": 318,
+    "lines": 17,
+    "sha256": "f6742cbb981833ebc5d2262ff860e56d00eb97a7b56f7fce086f30010992b2cb"
+  },
+  {
+    "path": "deploy/observability/prometheus.yaml.example",
+    "bytes": 555,
+    "lines": 16,
+    "sha256": "f1a7e9ec2355efb8278f89155ae9ac1001aa507af2b7b35d5bbb64707ff0a562"
+  },
+  {
+    "path": "deploy/sql/least-privilege.sql.example",
+    "bytes": 1963,
+    "lines": 34,
+    "sha256": "052196fe2240a7506b328e69e0d294ad812cb9e793c79158de539c2e2cb1d38c"
+  },
+  {
+    "path": "engine/Cargo.lock",
+    "bytes": 57112,
+    "lines": 2382,
+    "sha256": "2a6b598ff7d62db7eda59685c1b22102425197a017aa9454d0507c765b8c9f99"
+  },
+  {
+    "path": "engine/Cargo.toml",
+    "bytes": 1262,
+    "lines": 45,
+    "sha256": "1b77b0d851495778cda15c11b40a6ce31139ce861aeb8173a1920595f296a95a"
+  },
+  {
+    "path": "engine/ratahq-api/Cargo.toml",
+    "bytes": 1086,
+    "lines": 46,
+    "sha256": "fbe225088b1aa1d7957970a038736f70d2f6ad1caf1e0ab3f4476a460dda2394"
+  },
+  {
+    "path": "engine/ratahq-api/src/auth.rs",
+    "bytes": 1963,
+    "lines": 60,
+    "sha256": "c9606c92378256171c2106331a770a18e429de668fda0db5799cce31c09c9345"
+  },
+  {
+    "path": "engine/ratahq-api/src/consumer.rs",
+    "bytes": 35068,
+    "lines": 923,
+    "sha256": "3f966b0d3dc3c615058e8c17841f5a02dfe2ad9f261e78b152f3b974075c17ba"
+  },
+  {
+    "path": "engine/ratahq-api/src/dto.rs",
+    "bytes": 23412,
+    "lines": 633,
+    "sha256": "e362e8c15a81302b3f883bbd4f1d9a43ee0ac8ceb0b1331a9a2fa1ff844ce6f0"
+  },
+  {
+    "path": "engine/ratahq-api/src/error.rs",
+    "bytes": 7745,
+    "lines": 169,
+    "sha256": "926914efafa18b6207c13ff7a550ab220d55fad1e70566fb051480cb2d4d66d8"
+  },
+  {
+    "path": "engine/ratahq-api/src/extract.rs",
+    "bytes": 9702,
+    "lines": 275,
+    "sha256": "2b5906d89d8f47229688f9bc85774f09e49b8f9e1aae5c508d8294cc3cb63fb6"
+  },
+  {
+    "path": "engine/ratahq-api/src/lib.rs",
+    "bytes": 13011,
+    "lines": 349,
+    "sha256": "cb727ad7a6bf63aff7dff8b9ead93f31c38b0a6e041006953ad37df9680f4998"
+  },
+  {
+    "path": "engine/ratahq-api/src/main.rs",
+    "bytes": 21684,
+    "lines": 610,
+    "sha256": "be3ed781dd6e98a1a5813290e1945d628cc91d2b14593d693bbaa4590f19a589"
+  },
+  {
+    "path": "engine/ratahq-api/src/runtime_config.rs",
+    "bytes": 18707,
+    "lines": 501,
+    "sha256": "6d727454be29fe06607daa63bad1604e1f959263249177ce283a12b93b3eb5ca"
+  },
+  {
+    "path": "engine/ratahq-api/src/security.rs",
+    "bytes": 12837,
+    "lines": 351,
+    "sha256": "689239d1c71b5e4d3a3d4b713f44c2c2fe85e690ee98a2d2d24fa7155f56efba"
+  },
+  {
+    "path": "engine/ratahq-api/src/telemetry.rs",
+    "bytes": 18591,
+    "lines": 536,
+    "sha256": "c0fccf0544e1350fe849a67226a1967533060f031c6998400708a1523dd79679"
+  },
+  {
+    "path": "engine/ratahq-api/tests/consumer_api.rs",
+    "bytes": 34958,
+    "lines": 935,
+    "sha256": "d7037b151954eb4cbcd5f7b536e6556dc7e9976d63f4e19e11995563414fc027"
+  },
+  {
+    "path": "engine/ratahq-api/tests/consumer_boundary_http.rs",
+    "bytes": 52214,
+    "lines": 1452,
+    "sha256": "3e4d832eea46ba535c36d16fece633ee94bed701f09ef0a7c72e4dff8d71b85b"
+  },
+  {
+    "path": "engine/ratahq-api/tests/consumer_boundary_process.rs",
+    "bytes": 57696,
+    "lines": 1757,
+    "sha256": "f855d248ad61d69b423374b9e51127e0cf55af9690ce53f9b262f2c43048f3a4"
+  },
+  {
+    "path": "engine/ratahq-api/tests/operator_shell.rs",
+    "bytes": 23580,
+    "lines": 641,
+    "sha256": "736b08d37e2f26fa40b4b1978090dbdeb66b972f8d39c72abb9c9d2250ca85f3"
+  },
+  {
+    "path": "engine/ratahq-api/tests/production_consumer_process.rs",
+    "bytes": 63175,
+    "lines": 1810,
+    "sha256": "6efd5152841e87651c799d4cc481f601843dd7d2edae61283e069e380c01262c"
+  },
+  {
+    "path": "engine/ratahq-api/tests/raya_contribution_seam.rs",
+    "bytes": 27023,
+    "lines": 788,
+    "sha256": "d084dca328d215de08244140aa00d4879d996ae81e2f7d8db964b008e869943d"
+  },
+  {
+    "path": "engine/ratahq-authn/Cargo.toml",
+    "bytes": 896,
+    "lines": 30,
+    "sha256": "48a5312be732c7c971d4e1d75c0e35cd518f9aa2d03a9a4895b4c169535dd3c1"
+  },
+  {
+    "path": "engine/ratahq-authn/doc/mint_fixture.rs",
+    "bytes": 3072,
+    "lines": 70,
+    "sha256": "4a550c942d04589f9bb573e051df4a0abd57ee8f61a0aa23aa329c3b35cb8d0a"
+  },
+  {
+    "path": "engine/ratahq-authn/src/assurance.rs",
+    "bytes": 21337,
+    "lines": 535,
+    "sha256": "c76d9ad5093ccb2ba5cf83f776c8d4645fdd36372b8b1c2857dacc273827df25"
+  },
+  {
+    "path": "engine/ratahq-authn/src/authority_snapshot.rs",
+    "bytes": 4602,
+    "lines": 129,
+    "sha256": "7af1a22e4ee1fe7ac9f1157ea774a7573b03c374855c61bfdfbd44053b3c400d"
+  },
+  {
+    "path": "engine/ratahq-authn/src/domain.rs",
+    "bytes": 15527,
+    "lines": 439,
+    "sha256": "ea7a0179a6e6cfaf2f5deedcb6fdadb91abf2e637922da9b26645c18d85146a1"
+  },
+  {
+    "path": "engine/ratahq-authn/src/error.rs",
+    "bytes": 11861,
+    "lines": 193,
+    "sha256": "ed82a497b8aab78d113a69b062b673069e49fef40106a4f9031f323f2003551c"
+  },
+  {
+    "path": "engine/ratahq-authn/src/fact.rs",
+    "bytes": 38270,
+    "lines": 909,
+    "sha256": "7aedfaf14bc0cf1141f2ad8f5243d8c8afac91657823f528d57a36b47486482b"
+  },
+  {
+    "path": "engine/ratahq-authn/src/journal.rs",
+    "bytes": 10085,
+    "lines": 266,
+    "sha256": "9d0803762816275c114e9759d470cf417835684ff9cb15354c9f70ab6f13d886"
+  },
+  {
+    "path": "engine/ratahq-authn/src/lib.rs",
+    "bytes": 9946,
+    "lines": 163,
+    "sha256": "68c57360bec1ff5580a2b3bc6cf41c2c8d9ea95c04675052b587e883a50147e9"
+  },
+  {
+    "path": "engine/ratahq-authn/src/provider.rs",
+    "bytes": 38711,
+    "lines": 940,
+    "sha256": "44898e0b50bdd5dcd8c710d93a4654d1b3c0597221c8dd89209e6adbc16e9361"
+  },
+  {
+    "path": "engine/ratahq-authn/src/recovery.rs",
+    "bytes": 60833,
+    "lines": 1552,
+    "sha256": "adaf441d4b1e2f76b81b13ad2eb696661830f270f6f280f692ea0f7748ac2b65"
+  },
+  {
+    "path": "engine/ratahq-authn/src/session.rs",
+    "bytes": 115508,
+    "lines": 2849,
+    "sha256": "a468c0150c9c0622aae198a04846ddd5e09c23ca291a16eb56ee67d4fc2678ad"
+  },
+  {
+    "path": "engine/ratahq-authn/tests/authentication_session_journey.rs",
+    "bytes": 26397,
+    "lines": 726,
+    "sha256": "d38efaae8438fd1b4baa6b0f923e558988ef60bf988dade70b84134fcf0f6a5c"
+  },
+  {
+    "path": "engine/ratahq-authz/Cargo.toml",
+    "bytes": 733,
+    "lines": 26,
+    "sha256": "d02d7b5033a8d9e2be3f6b1a3a855851e986068ae1c99d94361cec221b6d8cd7"
+  },
+  {
+    "path": "engine/ratahq-authz/src/cache.rs",
+    "bytes": 11066,
+    "lines": 259,
+    "sha256": "23da72908e4e89700d9db53ea5205faf0ad0fdc7841ea13214ef3625970e4191"
+  },
+  {
+    "path": "engine/ratahq-authz/src/decision.rs",
+    "bytes": 23080,
+    "lines": 481,
+    "sha256": "afbf3c6e07fb437c64a3d611e838056d91a6ecbc5707e821c731f40b1bdbdc97"
+  },
+  {
+    "path": "engine/ratahq-authz/src/delegation.rs",
+    "bytes": 18737,
+    "lines": 426,
+    "sha256": "8d40bb028d0f557d9606b0f65d630e075cffa9012678cd7f0bf0ade84869236d"
+  },
+  {
+    "path": "engine/ratahq-authz/src/digest.rs",
+    "bytes": 851,
+    "lines": 25,
+    "sha256": "27b9f0d75bf2051cdac96fa4f2fd7d45fb6bd3de68653ba06957237ed6afb412"
+  },
+  {
+    "path": "engine/ratahq-authz/src/domain.rs",
+    "bytes": 9556,
+    "lines": 265,
+    "sha256": "e91ea34eb854e664b91b09c3b7455bebb85911f0e5c0bc5949c3424d064ed43a"
+  },
+  {
+    "path": "engine/ratahq-authz/src/error.rs",
+    "bytes": 11514,
+    "lines": 230,
+    "sha256": "ede8da8dccaa23fba83f3354cf1c9dbdb479e3f2ae9d0135c8a06effff9a6c91"
+  },
+  {
+    "path": "engine/ratahq-authz/src/event_log.rs",
+    "bytes": 7371,
+    "lines": 194,
+    "sha256": "f6a29a10570b94d642c91ba7c27861afbce9f52502ec7c4a4567c1242a31ab53"
+  },
+  {
+    "path": "engine/ratahq-authz/src/lib.rs",
+    "bytes": 11170,
+    "lines": 178,
+    "sha256": "014318cf129723c37234a13f277192c0e8f382f93340eccf9bfe9a3b5183038b"
+  },
+  {
+    "path": "engine/ratahq-authz/src/pdp.rs",
+    "bytes": 51626,
+    "lines": 1192,
+    "sha256": "9fcc74a65ddbbaf9898cef2fb0b25903d38ee69267ddde701d00dbb2b29097a1"
+  },
+  {
+    "path": "engine/ratahq-authz/src/policy.rs",
+    "bytes": 25280,
+    "lines": 585,
+    "sha256": "9b85e3ae159f85e0e64f0bfef3ce7a469f054600c6febb17d213865d8afdf340"
+  },
+  {
+    "path": "engine/ratahq-authz/src/registry.rs",
+    "bytes": 11685,
+    "lines": 309,
+    "sha256": "50c55d5b8e4e165ee05bbf1b8d7b3085eaf0af2f706554e89a9c56bbdaa7db21"
+  },
+  {
+    "path": "engine/ratahq-authz/src/snapshot.rs",
+    "bytes": 6679,
+    "lines": 190,
+    "sha256": "39db69db113a807d644b0c3f28c63c0a20caa0ff6673306bacda475bdc6d5377"
+  },
+  {
+    "path": "engine/ratahq-authz/src/wire.rs",
+    "bytes": 4283,
+    "lines": 90,
+    "sha256": "f13a4b1d21c67b9470e00253173964e612b7658ef281d5be68a94c4f2e6bd946"
+  },
+  {
+    "path": "engine/ratahq-authz/tests/authorization_contract.rs",
+    "bytes": 87280,
+    "lines": 2210,
+    "sha256": "872a50808b25783eeff04cae44caea13d6f5ebae890ec911b951a7873a692a5a"
+  },
+  {
+    "path": "engine/ratahq-cli/Cargo.toml",
+    "bytes": 449,
+    "lines": 21,
+    "sha256": "605607e24ba36674e7e82d80e29ce90022ca44603415a5f0b168865080879dc8"
+  },
+  {
+    "path": "engine/ratahq-cli/src/lib.rs",
+    "bytes": 17920,
+    "lines": 464,
+    "sha256": "8fc3a585f2b86970d4494d702f32370dcf55c2b676dfab4219c816213c503dc4"
+  },
+  {
+    "path": "engine/ratahq-cli/src/main.rs",
+    "bytes": 909,
+    "lines": 30,
+    "sha256": "3238275dd1e561be0184fd4356617a28631be8e5adbff14a0a45d9da363bd357"
+  },
+  {
+    "path": "engine/ratahq-cli/tests/commands.rs",
+    "bytes": 24830,
+    "lines": 745,
+    "sha256": "87d452bb3a34fabcc816fbd3edac5a9f92fe0cc4ab4dc20a016f5e410ca13562"
+  },
+  {
+    "path": "engine/ratahq-consumer-client/Cargo.toml",
+    "bytes": 605,
+    "lines": 28,
+    "sha256": "1952ef8d17bb718fc3de8b0dec979846046de261f0b650e807701159074a55f5"
+  },
+  {
+    "path": "engine/ratahq-consumer-client/src/lib.rs",
+    "bytes": 47148,
+    "lines": 1282,
+    "sha256": "7b750aca840327b4f887bf9e964f18a3a0870cf79d01b6b2039b0d1258813aae"
+  },
+  {
+    "path": "engine/ratahq-consumer-client/src/main.rs",
+    "bytes": 9383,
+    "lines": 226,
+    "sha256": "46296034215e22ac64bd73e2f93bd0c96ea0c7ec80442934adc4b24bc4cf3b79"
+  },
+  {
+    "path": "engine/ratahq-engine/Cargo.toml",
+    "bytes": 579,
+    "lines": 26,
+    "sha256": "4b41bc6b75fa1756133b804ffec9d1b77f6aeceab405f1fa617f6964b7ad5fa4"
+  },
+  {
+    "path": "engine/ratahq-engine/src/admission.rs",
+    "bytes": 103962,
+    "lines": 2656,
+    "sha256": "376ca88e2199c58401ee1f0f502cc187bb9d8f302e41f63667c2ebe8f012dc04"
+  },
+  {
+    "path": "engine/ratahq-engine/src/attribution.rs",
+    "bytes": 22812,
+    "lines": 540,
+    "sha256": "4e4e6abc4103db2e6c72b9a07afd67ac583f5670de09f61d12a85ece6429ffd3"
+  },
+  {
+    "path": "engine/ratahq-engine/src/domain.rs",
+    "bytes": 5688,
+    "lines": 168,
+    "sha256": "2fd6e8482bfa6f9c8762d68d1ba884330beb45f6526473c11ea3bffca406830e"
+  },
+  {
+    "path": "engine/ratahq-engine/src/error.rs",
+    "bytes": 9569,
+    "lines": 172,
+    "sha256": "bbd754b931fd01a043541e16e9a2214bfef8a7307d79ec23ab4327ba509491c3"
+  },
+  {
+    "path": "engine/ratahq-engine/src/execution.rs",
+    "bytes": 18495,
+    "lines": 438,
+    "sha256": "381ee2534b1ee480f0d9bb230a37364c6f1f3250f8e920cd0c5b7bae6a9c5ade"
+  },
+  {
+    "path": "engine/ratahq-engine/src/lib.rs",
+    "bytes": 4381,
+    "lines": 77,
+    "sha256": "cd6ae7fa384e65e925665f3cb62c51cb0065f8983f34cc3a4e0f6afef671afb0"
+  },
+  {
+    "path": "engine/ratahq-engine/src/pipeline.rs",
+    "bytes": 41873,
+    "lines": 1061,
+    "sha256": "1d55ceb44b5b6131b5096f47a7269375c3ab53a686912d86401325b9ad696d1e"
+  },
+  {
+    "path": "engine/ratahq-engine/src/rational.rs",
+    "bytes": 8450,
+    "lines": 255,
+    "sha256": "689839d49af40b650a9dc944f7e417cfc14eaf9dc8bcaa8af35ccddb97053d44"
+  },
+  {
+    "path": "engine/ratahq-engine/src/revocation.rs",
+    "bytes": 41724,
+    "lines": 994,
+    "sha256": "39afd835952d90e7f82d223812557222da27d9160d3300b940606b3daf2ad699"
+  },
+  {
+    "path": "engine/ratahq-engine/src/roster.rs",
+    "bytes": 24763,
+    "lines": 643,
+    "sha256": "7695526694372843ed2b3e3b069a305a94ad7bcedb1db5218acd80df161d9980"
+  },
+  {
+    "path": "engine/ratahq-identity/Cargo.toml",
+    "bytes": 536,
+    "lines": 24,
+    "sha256": "67b8ff7f42882c4dac1ec7c64c53a8d31179cd413031e5e472e9552f35e76134"
+  },
+  {
+    "path": "engine/ratahq-identity/src/capability.rs",
+    "bytes": 4314,
+    "lines": 125,
+    "sha256": "e30b98e5357ac234f424f3fcb1187c55f7c1f6df80f7ecc66291e7da0dae29ee"
+  },
+  {
+    "path": "engine/ratahq-identity/src/domain.rs",
+    "bytes": 42808,
+    "lines": 1055,
+    "sha256": "aaf0ce21766a712e6bd8fe7c5fe5520b81f09a11073964e2908d97952ad47cde"
+  },
+  {
+    "path": "engine/ratahq-identity/src/error.rs",
+    "bytes": 13677,
+    "lines": 249,
+    "sha256": "af54ab6b81d5883705560ae168d2472649c66515512918e16393313f38458d76"
+  },
+  {
+    "path": "engine/ratahq-identity/src/event.rs",
+    "bytes": 12149,
+    "lines": 306,
+    "sha256": "66b83bee50a9b6db4743eac28fcf1c440aee94b762b1d4b1ed2c6cfb0118326f"
+  },
+  {
+    "path": "engine/ratahq-identity/src/lib.rs",
+    "bytes": 14479,
+    "lines": 219,
+    "sha256": "72d34640ae09080e483df8b671dbe150c0b2d5c125ac93c45cf9d8d74ae34957"
+  },
+  {
+    "path": "engine/ratahq-identity/src/membership.rs",
+    "bytes": 23696,
+    "lines": 627,
+    "sha256": "031dcdff175551f6bf9f5257d3bde4a432876cca2392010366da33ec77faeaea"
+  },
+  {
+    "path": "engine/ratahq-identity/src/person.rs",
+    "bytes": 24503,
+    "lines": 594,
+    "sha256": "bb2bb4520300e81db3f5dc83fad1e8921f114d5fd10434ca524bddb40ecdb3c6"
+  },
+  {
+    "path": "engine/ratahq-identity/src/register.rs",
+    "bytes": 274395,
+    "lines": 6608,
+    "sha256": "f543d505fe798da731bda13c2eda1f4a651c0cba270e6fce914dcebc65288b4c"
+  },
+  {
+    "path": "engine/ratahq-identity/src/snapshot.rs",
+    "bytes": 4604,
+    "lines": 138,
+    "sha256": "d68b24e74c5a74acd446d1d0370127ae91d2ce92e9f417e48f1f84315280f11e"
+  },
+  {
+    "path": "engine/ratahq-service/Cargo.toml",
+    "bytes": 719,
+    "lines": 30,
+    "sha256": "a6d7b92c4c71e4162769e86e96ea6bfa88a92dfde3b47d66a62cc423741b480d"
+  },
+  {
+    "path": "engine/ratahq-service/src/client_auth.rs",
+    "bytes": 77706,
+    "lines": 2113,
+    "sha256": "a245e51a963af2ef936bf2c84d623794a8f070937a3f7c500e77861718b5c3b3"
+  },
+  {
+    "path": "engine/ratahq-service/src/consumer.rs",
+    "bytes": 87685,
+    "lines": 2230,
+    "sha256": "65dc2e152630063f03f7375ace3056524c75e40d7feb6e9dc44c07668ba20984"
+  },
+  {
+    "path": "engine/ratahq-service/src/context_contracts.rs",
+    "bytes": 64639,
+    "lines": 1731,
+    "sha256": "113c40aa67c8106f36eec5218cd90f6f8e0640edf89529331838b1dd6e6f9d59"
+  },
+  {
+    "path": "engine/ratahq-service/src/contextual_release.rs",
+    "bytes": 10272,
+    "lines": 294,
+    "sha256": "f7d5a07ada19638ac882693ff59bf5eb4d57aa1dcc1aaa29aa09cb868336da74"
+  },
+  {
+    "path": "engine/ratahq-service/src/custody.rs",
+    "bytes": 19923,
+    "lines": 468,
+    "sha256": "9b0c1aa395ce995f1ed3a003ca2d182290d0ed6fc31c06f8b18b7abe664c5499"
+  },
+  {
+    "path": "engine/ratahq-service/src/directory.rs",
+    "bytes": 10590,
+    "lines": 275,
+    "sha256": "98ea1d6460b9d7655694fb61af0bb892d191cce94908d166f978fec300a06226"
+  },
+  {
+    "path": "engine/ratahq-service/src/directory_snapshot.rs",
+    "bytes": 13001,
+    "lines": 326,
+    "sha256": "022ef3c418f70a64cf9e8553b22a46ec4246aef5c3d16fe7898519e217fccc03"
+  },
+  {
+    "path": "engine/ratahq-service/src/error.rs",
+    "bytes": 9454,
+    "lines": 202,
+    "sha256": "98c3515794e1b85b654ce40e0accee7e20235efc5a60d366b7a43b5d7d750692"
+  },
+  {
+    "path": "engine/ratahq-service/src/evidence_contracts.rs",
+    "bytes": 101746,
+    "lines": 2812,
+    "sha256": "3e4ec40a576d7155714ae39731bf8f95e300453d31b8fee383768d62d2ff092e"
+  },
+  {
+    "path": "engine/ratahq-service/src/evidence_persistence.rs",
+    "bytes": 217274,
+    "lines": 5150,
+    "sha256": "07795958199d4f01ce274263daa334b17c4257ef1799142dacac9cdb353ca901"
+  },
+  {
+    "path": "engine/ratahq-service/src/lib.rs",
+    "bytes": 15486,
+    "lines": 240,
+    "sha256": "16c4fc0e7310e3e018ebe38ca91cf742cb9566960efdb532dbe534cc95d0c29f"
+  },
+  {
+    "path": "engine/ratahq-service/src/persistence.rs",
+    "bytes": 40947,
+    "lines": 934,
+    "sha256": "811f1deb8c706f20a0a62dabe6e1c3e3dd35dc46349dacf26572de41d6e477ff"
+  },
+  {
+    "path": "engine/ratahq-service/src/reliability_derivation.rs",
+    "bytes": 89876,
+    "lines": 2225,
+    "sha256": "81834536f943923447131032925ccc2350801fba208b2df316c9e0d90db1106e"
+  },
+  {
+    "path": "engine/ratahq-service/src/room_moderation_projection.rs",
+    "bytes": 46532,
+    "lines": 1174,
+    "sha256": "1b487979087472d823487cc47ddbcdecea7c73ad06605c9a275128f6ef9cf3c2"
+  },
+  {
+    "path": "engine/ratahq-service/src/service.rs",
+    "bytes": 64287,
+    "lines": 1497,
+    "sha256": "28fa0f202c35ae74772aa3633bae53006e36c9910167c7d02d377ddf7a8d42d3"
+  },
+  {
+    "path": "engine/ratahq-service/tests/client_authentication.rs",
+    "bytes": 16577,
+    "lines": 455,
+    "sha256": "2247ddefcd1c34638e9e7c7a1b4d2b72c1b9c0186f99548514815de5e28f9370"
+  },
+  {
+    "path": "engine/ratahq-service/tests/consumer_boundary_contextual_passport.rs",
+    "bytes": 38675,
+    "lines": 1033,
+    "sha256": "52fa6d16fdae931436d8d98157ad189c711ad44cd4e75c09ed27b17992fe8765"
+  },
+  {
+    "path": "engine/ratahq-service/tests/consumer_restart_replay.rs",
+    "bytes": 28749,
+    "lines": 733,
+    "sha256": "9c34730bcc28e310a4c0f5fa42e358fe2fe834031e6178abc5cfe93c0f978c3b"
+  },
+  {
+    "path": "engine/ratahq-service/tests/consumer_service_journey.rs",
+    "bytes": 64497,
+    "lines": 1884,
+    "sha256": "c14d917a42e96ada05c0c5575f234dcd6e3291d747b10f1b2f12ecacbb4a64e1"
+  },
+  {
+    "path": "engine/ratahq-service/tests/genesis_bootstrap.rs",
+    "bytes": 37180,
+    "lines": 1075,
+    "sha256": "4d7f79657dad7659136991f9b7e1c5503e98c546de1b7879853b736165ca0ce1"
+  },
+  {
+    "path": "engine/ratahq-service/tests/owning_service_journey.rs",
+    "bytes": 95399,
+    "lines": 2515,
+    "sha256": "e19f3ee5e0e93c2dda0a54434c8f99d5091b36e3e7437e7398f531356bd20d45"
+  },
+  {
+    "path": "engine/ratahq-service/tests/raya_contribution_authority.rs",
+    "bytes": 834,
+    "lines": 25,
+    "sha256": "00765e33de1c5f04d0ac2cbc5f386e06ecb8d0a733cb1e21f4ea158facff861c"
+  },
+  {
+    "path": "engine/ratahq-service/tests/registry_persistence.rs",
+    "bytes": 55553,
+    "lines": 1530,
+    "sha256": "54f811d8db4aebde261e44f9dda3ea263e2a9c497b7d68efc60a9a33afb936c7"
+  },
+  {
+    "path": "engine/ratahq-shell/Cargo.toml",
+    "bytes": 807,
+    "lines": 35,
+    "sha256": "ef2e2ef75390783e4c92b08c0dc266080a1b3d0a0d9d8b1881232df35ae0f34f"
+  },
+  {
+    "path": "engine/ratahq-shell/README.md",
+    "bytes": 3846,
+    "lines": 75,
+    "sha256": "f02b4dde58af49feaaecf86770b139ad61f0438056b08019e407d2c2b0307c0e"
+  },
+  {
+    "path": "engine/ratahq-shell/src/app.rs",
+    "bytes": 10021,
+    "lines": 307,
+    "sha256": "c9b1b427a204d83e629836a3ac4029ef9952ede2347ce3c61270568462458ea7"
+  },
+  {
+    "path": "engine/ratahq-shell/src/config.rs",
+    "bytes": 14436,
+    "lines": 415,
+    "sha256": "a2eea2de4d141060bf107949df4bf1dd7994c73a666cd11f2fdcb2504f3581a3"
+  },
+  {
+    "path": "engine/ratahq-shell/src/demo.rs",
+    "bytes": 4598,
+    "lines": 138,
+    "sha256": "d56d0d7eecf872b10a67a85d4fe665602d76cbe1a489570160a5a678f50f5191"
+  },
+  {
+    "path": "engine/ratahq-shell/src/error.rs",
+    "bytes": 10352,
+    "lines": 286,
+    "sha256": "57f623f62fca492ce772886afcceaf71c3f7247276c387377849af5419296bf3"
+  },
+  {
+    "path": "engine/ratahq-shell/src/lib.rs",
+    "bytes": 497,
+    "lines": 15,
+    "sha256": "bf6b1337a1508000933c9cc9f998e2cdf6546006bdd22cfe80e18516f438dc03"
+  },
+  {
+    "path": "engine/ratahq-shell/src/main.rs",
+    "bytes": 2710,
+    "lines": 90,
+    "sha256": "eb5e0e48b37c0513a7adebc1d4a428835af80badeb3bf088141165c9cb508a63"
+  },
+  {
+    "path": "engine/ratahq-shell/src/operator.rs",
+    "bytes": 7220,
+    "lines": 227,
+    "sha256": "b12d4236ef12af119e17ef1f6c23812c13df4b05d60c812bde3c023de2047847"
+  },
+  {
+    "path": "engine/ratahq-shell/src/rate_limit.rs",
+    "bytes": 2741,
+    "lines": 93,
+    "sha256": "a96635f94ee5dccdded110eb390d1ade0151c5dbcfca2e459389365a70972b8c"
+  },
+  {
+    "path": "engine/ratahq-shell/src/telemetry.rs",
+    "bytes": 1720,
+    "lines": 58,
+    "sha256": "4f919322cd953ec93d4b32d41fc092d10f8cd3a5db08d185203025151f4df1bd"
+  },
+  {
+    "path": "engine/ratahq-shell/static/app.css",
+    "bytes": 406,
+    "lines": 6,
+    "sha256": "affd62b2e5f2eef2dd9269695ae60c507c5ff0956b0549e7fa971ffd041aedcc"
+  },
+  {
+    "path": "engine/ratahq-shell/static/app.js",
+    "bytes": 2649,
+    "lines": 96,
+    "sha256": "78a0f3ffd6d5c94e4db10c7e3685a63618a3c25658a3263595faa0068f88fead"
+  },
+  {
+    "path": "engine/ratahq-shell/static/index.html",
+    "bytes": 1741,
+    "lines": 30,
+    "sha256": "aed431db977f7475792a4d8b72fbb58637d182dc0ca817bc2e97b0660065776d"
+  },
+  {
+    "path": "engine/ratahq-shell/tests/integration.rs",
+    "bytes": 17736,
+    "lines": 534,
+    "sha256": "9d837f91aee2cd7e87bdf9837bba5c9a3b85f6adbfa6eb40c643afe363bf03e8"
+  },
+  {
+    "path": "engine/ratahq-shell/tests/problem_codes_drift.rs",
+    "bytes": 267,
+    "lines": 9,
+    "sha256": "268decfa38f248dc1e9c19d38206bfa44408f6139fca8e91488de12ac8c6ce01"
+  },
+  {
+    "path": "engine/ratahq-store-postgres/Cargo.toml",
+    "bytes": 546,
+    "lines": 24,
+    "sha256": "d2aefb94129a771a6b1d944fdff387bfca205c58986c51298d2f4a6f232592fa"
+  },
+  {
+    "path": "engine/ratahq-store-postgres/migrations/0001_store_schema.sql",
+    "bytes": 3559,
+    "lines": 68,
+    "sha256": "20f65392fc2a64b1841d1a260de028ca431b38eb46978b2116fc01365aa3e10b"
+  },
+  {
+    "path": "engine/ratahq-store-postgres/migrations/0002_registry_snapshots.sql",
+    "bytes": 1750,
+    "lines": 28,
+    "sha256": "717eb35daa3500e8d24fea4591a99aef97255f087423a11118b598c2c95bebec"
+  },
+  {
+    "path": "engine/ratahq-store-postgres/migrations/0003_registry_snapshot_revisions.sql",
+    "bytes": 2689,
+    "lines": 36,
+    "sha256": "1758c15fb50cda3193f3edd96753e5664aa315aee6647d52a9d540d72266fef8"
+  },
+  {
+    "path": "engine/ratahq-store-postgres/migrations/0004_production_consumer_state.sql",
+    "bytes": 1885,
+    "lines": 32,
+    "sha256": "f420f8e08beeff9faee634d01bdc851957381d37fef0dd6ca6720abd36ff4acf"
+  },
+  {
+    "path": "engine/ratahq-store-postgres/migrations/0005_contextual_passport_v2_evidence.sql",
+    "bytes": 4053,
+    "lines": 64,
+    "sha256": "3fb72962763182f307fafe3e3ab396598b18a6c1cfe29ddd70ae13107f2e1264"
+  },
+  {
+    "path": "engine/ratahq-store-postgres/src/lib.rs",
+    "bytes": 102553,
+    "lines": 2308,
+    "sha256": "74285669b498ea0344615fc48e0bc355230c8d09f4b8b070870539bb16c4a518"
+  },
+  {
+    "path": "engine/ratahq-store-postgres/tests/postgres_semantics.rs",
+    "bytes": 71373,
+    "lines": 2138,
+    "sha256": "37f4d9f4a9aed830ad7c7d0d0f56561adcc7ff8fa74bf53c61c040d003732b80"
+  },
+  {
+    "path": "engine/ratahq-store/Cargo.toml",
+    "bytes": 485,
+    "lines": 23,
+    "sha256": "450622ca1ae1667ddb0e0a88fb25b41caa8496ca6b97cab3f1a62d3a8586278f"
+  },
+  {
+    "path": "engine/ratahq-store/src/lib.rs",
+    "bytes": 40044,
+    "lines": 925,
+    "sha256": "1718cefea636d7a511e74bcb42a6dda80632c3ec5b798f323fa4d335a763e184"
+  },
+  {
+    "path": "engine/ratahq-store/src/memory.rs",
+    "bytes": 82162,
+    "lines": 2177,
+    "sha256": "adec954f2bbaa00686ce3e919dcf9aff41b08033eedc0f89dcc329beaa6b5841"
+  },
+  {
+    "path": "engine/ratahq-tenancy/Cargo.toml",
+    "bytes": 564,
+    "lines": 24,
+    "sha256": "2726ccf748c208aff9e74342e95fc2d6633354fd01bd03bf962597a4da9cfb7a"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/credential.rs",
+    "bytes": 49190,
+    "lines": 1325,
+    "sha256": "e4314875fdbaef1e4b2137f2c38331075715ebfd219dceff971c835d12dd729b"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/domain.rs",
+    "bytes": 19859,
+    "lines": 579,
+    "sha256": "5f59eb383ad2d6c5b279247fafdcf4465b4f5d044777c64496dcdebb01c08043"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/error.rs",
+    "bytes": 13310,
+    "lines": 306,
+    "sha256": "1ed42d511dcbd909d77b2c4a454a99055adb5c08828b0fd3d12c7a78a5a4b934"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/genesis.rs",
+    "bytes": 16957,
+    "lines": 502,
+    "sha256": "f810e85975585cbef3dd597b1dc1145f508e0e7dac827011df34cf3395a16875"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/lib.rs",
+    "bytes": 5268,
+    "lines": 87,
+    "sha256": "3a9d43f464f6ebe3e1247e83acfef80c453c26efe9c2fc982e5f23659ff40fbd"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/lifecycle.rs",
+    "bytes": 37570,
+    "lines": 972,
+    "sha256": "c5912dcb979beddbd5959e9afa90db9c25783f0f3b98bcfd500102add64609ac"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/record.rs",
+    "bytes": 39232,
+    "lines": 1028,
+    "sha256": "62413009b40d4ca9f1134759fdd0bff6399c9af1066fab11bc0b8e44be62cbdf"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/registry.rs",
+    "bytes": 151100,
+    "lines": 3827,
+    "sha256": "b2e3c9b544d2b0c9813536838b466a3da74c4d3839116f6031b75aae9296a35a"
+  },
+  {
+    "path": "engine/ratahq-tenancy/src/snapshot.rs",
+    "bytes": 15222,
+    "lines": 348,
+    "sha256": "a48a7f48a3678d27d55114a3caed03ea36885df50d3b3c4aea6d6646b6ac5d72"
+  },
+  {
+    "path": "engine/ratahq-tenancy/tests/genesis_transition.rs",
+    "bytes": 33169,
+    "lines": 908,
+    "sha256": "a587b62808b436aff4eeb1195432769713988c06a406f37bfad50bed430aec21"
+  },
+  {
+    "path": "engine/rust-toolchain.toml",
+    "bytes": 559,
+    "lines": 14,
+    "sha256": "339077865f392487d47c5c05c73b3e66cfec4b56eab706bd4692aa9a6e0af1af"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/Cargo.lock",
+    "bytes": 12869,
+    "lines": 506,
+    "sha256": "b181adf60df38d0f0dbcf64a5f449c6b93f1bca0d39313f28767fce5f22e6702"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/Cargo.toml",
+    "bytes": 483,
+    "lines": 23,
+    "sha256": "fc52930d49c42a5a4b1cbe8a19db9aa46652c9a256c840ea6a623d26065cdf3d"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/README.md",
+    "bytes": 10213,
+    "lines": 78,
+    "sha256": "d12a63d81fa9765f10f54b88b6a83886a24e404ec88f6a5b688befdf5f5fce46"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/falsification-pilot-v1.preregistration.json",
+    "bytes": 3424,
+    "lines": 124,
+    "sha256": "24277cb75c3b2aa92957e896f82fa0c7a2a0ed8d321f4dcdb914fa0af99ae276"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/falsification-pilot-v1.report.json",
+    "bytes": 6447,
+    "lines": 133,
+    "sha256": "5d78d00f964392d03adb1b2b1fc7103a82f8af86fb9fbf2a7941bb8efaf00515"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/falsification-pilot-v2.preregistration.json",
+    "bytes": 17671,
+    "lines": 305,
+    "sha256": "c17fb8b096b85900123d710525da441b8ab359bfb6188bc3d441e2650f8c9f67"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/falsification-pilot-v3.preregistration.json",
+    "bytes": 8688,
+    "lines": 209,
+    "sha256": "09f8a194853f2589099346afc0a771b6f691262056df292c64ae2455941695b1"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/falsification-pilot-v4.preregistration.json",
+    "bytes": 4498,
+    "lines": 95,
+    "sha256": "2a13c7c636de938fe55f6d8739267f379cdf271bdca60d5ff6a05475f32d4d4a"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/falsification-pilot-v5.preregistration.json",
+    "bytes": 6281,
+    "lines": 128,
+    "sha256": "e04a58b8a471f589bf7e1a7892aa0a85770c96831fc1385de875d2d74508fb5e"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/falsification-pilot-v6.preregistration.json",
+    "bytes": 5757,
+    "lines": 114,
+    "sha256": "a17cebfaf05a65e14f620472953c770e76b45129688fb7d1a926d5da7db94d35"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/gameplay-suite.expected.sha256",
+    "bytes": 65,
+    "lines": 1,
+    "sha256": "f83fd1ea07fefbec94cdd4b95f6b2f25381f3400f27668f99dc7095b61ad5fac"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/one-hop.expected.sha256",
+    "bytes": 65,
+    "lines": 1,
+    "sha256": "84cb06b2f75e7b36720ced835f3c66b7329f30d0aee4a994416428ebe273c350"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/one-hop.synthetic.json",
+    "bytes": 2403,
+    "lines": 87,
+    "sha256": "f056014f84525552b804542b1d45a4b445d07f4936e1bca79771b2f8798a3799"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/population-campaign.expected.sha256",
+    "bytes": 65,
+    "lines": 1,
+    "sha256": "6a1c8f33683590267f0db7b39cb606045a2987fe2e1c0813d1d29ab8a65be1f6"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/scenario-population-treatments.expected.sha256",
+    "bytes": 65,
+    "lines": 1,
+    "sha256": "69230a0ef8b6093d0570fa055fb47a6aeb890a45e30dc0c76377c99141eb4238"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/social-parameter-selection.expected.sha256",
+    "bytes": 65,
+    "lines": 1,
+    "sha256": "763203f8def98a2471186bcd5ac79f9c86cbea472fe465ddfbc1894d0e928526"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/standing-successor-v6-conformance-vectors.json",
+    "bytes": 13265,
+    "lines": 92,
+    "sha256": "16479af862d6ca5805b6590b61d1f712bf2fa09071078a4a8fa76ba3de58cb6d"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/structural-suite.expected.sha256",
+    "bytes": 65,
+    "lines": 1,
+    "sha256": "37895663ae51ad893ee2b4899809bcffc984dd641fb00cc1493ac8497806feb1"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/two-channel-passport.expected.sha256",
+    "bytes": 65,
+    "lines": 1,
+    "sha256": "c65d033ae37e10b9384575bdbd6d4905ec6b598379602eab22805c17a1525dec"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/fixtures/two-channel-synthetic-heldout-interpretation.v1.json",
+    "bytes": 581,
+    "lines": 1,
+    "sha256": "0628b65f69b5be9f894d905f6be612db54b0c61536a8fd9d4035707406fd0bbb"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/rust-toolchain.toml",
+    "bytes": 557,
+    "lines": 13,
+    "sha256": "f716d8f37054577e8c1b6dbd5097959c408d500a12debe291b9e333dc430b17b"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-oracle.rs",
+    "bytes": 846,
+    "lines": 28,
+    "sha256": "5cc01f8b5a7ef567ddd2827421ca74e1766188afbd118eda059b42c4d11f295c"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-pilot.rs",
+    "bytes": 1418,
+    "lines": 40,
+    "sha256": "e7320f2ec0c24681532354c3cce12254f219efa93378f0f80cad176215db1caa"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-population-campaign.rs",
+    "bytes": 488,
+    "lines": 17,
+    "sha256": "a50af5743df8cafb3bef6c082658426aaf5a134de6a3550fb45d0dc97534f2db"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-preregister.rs",
+    "bytes": 812,
+    "lines": 26,
+    "sha256": "bc43e59d662b9cb72cb17794abd5293fcc1bb4fb5f1e336aa8f93b5caa022bdb"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-scenario-population-treatments.rs",
+    "bytes": 532,
+    "lines": 17,
+    "sha256": "a734b0192dc189c8fcf8aa65ebacd55106739c4838572fa649bc3b4f27b91613"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-simulate.rs",
+    "bytes": 471,
+    "lines": 19,
+    "sha256": "e91ffea96d00edf959b033f255233249c51c378b25d73a43e945a0cab7444c7e"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-social-parameter-selection.rs",
+    "bytes": 516,
+    "lines": 17,
+    "sha256": "65a375ebd37d4f161a3ddb02a95a7a832fc0b8a5607ff5ee8ac220486dce2d6e"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-successor-preregister.rs",
+    "bytes": 793,
+    "lines": 24,
+    "sha256": "1ce9b13cdb4c68a852e88f761579b3f149e47ac4a6b92d93f6f08cafbd022b68"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-successor-v5-preregister.rs",
+    "bytes": 986,
+    "lines": 32,
+    "sha256": "d1b800a47ac2082261066a59f28a6a0327e767432e1a7b5e9828752af2a97737"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-two-channel-heldout.rs",
+    "bytes": 6125,
+    "lines": 146,
+    "sha256": "dc667039e43143c478b5f7dd519b91e10e8cfa3ca3cec95534cfa52931620dac"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bin/standing-two-channel-passport.rs",
+    "bytes": 266,
+    "lines": 7,
+    "sha256": "9634e783fed0efdae1747b449e2462cdda987e12b2fdc7b36ab363ace9bfa6eb"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/bounded_artifact.rs",
+    "bytes": 5131,
+    "lines": 147,
+    "sha256": "49e5c8734356a4b02aceec21ca8528204d1cfc56eb387de7d363c48531d11957"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/candidate_world_adapter.rs",
+    "bytes": 15861,
+    "lines": 427,
+    "sha256": "ea9be4f87d529d5b84ba89d5f4810984f4ece2457c6b0e3677f73eb04f747918"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/comparators.rs",
+    "bytes": 29028,
+    "lines": 894,
+    "sha256": "5d1ad0ed8b83bd89f9108f69b1f4c6e0064301c1f584aa17893bee417101075a"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/error.rs",
+    "bytes": 467,
+    "lines": 17,
+    "sha256": "dd186b4c99a9599ad639486a4fb4face3fcc8f1da280151c7bdab95b35f251c2"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/experiment_world.rs",
+    "bytes": 36877,
+    "lines": 1006,
+    "sha256": "8b55ffc820685774c2a85e9319d371072fcdb4a03cc0d2e87f536ad9e20ae8df"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/gameplay.rs",
+    "bytes": 25571,
+    "lines": 660,
+    "sha256": "b26a85768eae7884a0b42fc01402a62ca34a33f6b734c83676b8f0d679eeac34"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/gameplay_candidate.rs",
+    "bytes": 11846,
+    "lines": 332,
+    "sha256": "5a6a828db34a3efa3f556373c19139edcd7219fcb471824f72c5df66e74e185a"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/gameplay_control.rs",
+    "bytes": 8364,
+    "lines": 222,
+    "sha256": "4e2a96197e43f915744d521448fba1fa17ad7ed1736115bbd00c6313f71ec46c"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/gameplay_scenarios/attacks.rs",
+    "bytes": 20824,
+    "lines": 702,
+    "sha256": "02e03986887cab685b2eeb4545e5e6b90f6f168a0afbf906c155f59e05dbd735"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/gameplay_scenarios/lifecycle.rs",
+    "bytes": 26549,
+    "lines": 860,
+    "sha256": "0004fd05f15e69a0b70decfe890387a9e22344f8a5609c60ba9504549fe21561"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/gameplay_scenarios/mod.rs",
+    "bytes": 25924,
+    "lines": 798,
+    "sha256": "0492a7c0e2fc48ca5d9850a3f780ed53f7c86cf373211b05a6161019e1b8753f"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/gameplay_scenarios/outcomes.rs",
+    "bytes": 29209,
+    "lines": 962,
+    "sha256": "58901cc69796d8d4ef30c2d19e1f852ee0c4b886b7b4f2a74ea5ed6d364b2139"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/gameplay_scenarios/release.rs",
+    "bytes": 45930,
+    "lines": 1472,
+    "sha256": "01e2a30d1365c221cb449aef9dad3c868300f6df8f10ba64d170f0f4f7019bc3"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/lib.rs",
+    "bytes": 1181,
+    "lines": 42,
+    "sha256": "f919182366877648e9d16f719479bba4e25db7af71553bd6b5e61b10a44c8aa1"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/model.rs",
+    "bytes": 7961,
+    "lines": 273,
+    "sha256": "f56cdecf24290813b8f156906d2f3d9f46e67c11474136c040e1acde2baedc65"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/oracle.rs",
+    "bytes": 39733,
+    "lines": 1075,
+    "sha256": "074a5f30851772d784a81de77fb3646d676f5a522866f56b56d34266c538227b"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/pilot.rs",
+    "bytes": 17701,
+    "lines": 473,
+    "sha256": "b283cb37a88db9a2d79f555c6ac12773d51b7ffe2c71ea3ce2c8f27bda12708f"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/population_campaign.rs",
+    "bytes": 23758,
+    "lines": 603,
+    "sha256": "a2b80059f5356aabc120b0dda4a7d789a18661ebca6307b8b96840950de1e71b"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/preregistration.rs",
+    "bytes": 8375,
+    "lines": 241,
+    "sha256": "6324d7716ee7ba1dee5ba5333e73cffb03d9da8df4567fbd5ce2fab51ba80dba"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/rational.rs",
+    "bytes": 7006,
+    "lines": 228,
+    "sha256": "30dae1ce5c7b8f50883a13878fc6001369fdf9342cbc6cd011c9b8a31092f7a7"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/replacement_preregistration.rs",
+    "bytes": 21829,
+    "lines": 550,
+    "sha256": "4dc53b3f25d307a96f423bec0501500f4e03fa25b0c86c6862fe74904bc7c10f"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/replacement_preregistration_v4.rs",
+    "bytes": 14181,
+    "lines": 349,
+    "sha256": "01a6ab89d413efdd38bedb8610f146af5db3204bf98e3308e37efc1a835cdcbd"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/replacement_preregistration_v5.rs",
+    "bytes": 18312,
+    "lines": 416,
+    "sha256": "3942bd81df40c68586d57548588ee0813db13ae218842cb1f4023b0296d2ff1d"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/replacement_preregistration_v6.rs",
+    "bytes": 18175,
+    "lines": 413,
+    "sha256": "9accfc33200535f518428b47399019e632d13878ef7c6d80d6fb489dde784cdc"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/scenario_population_treatments.rs",
+    "bytes": 22451,
+    "lines": 618,
+    "sha256": "0f8e088ee9e6eacc6191aa35f28b06d7ef9c353c2ff349e6c2dd64b90a858aa5"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/simulator.rs",
+    "bytes": 19043,
+    "lines": 506,
+    "sha256": "127766ee8f5d9f0690981b54898ca11ddf7b0017046105744885fb6fa5b00e63"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/social_parameter_selection.rs",
+    "bytes": 37174,
+    "lines": 964,
+    "sha256": "b8dac9ea9526f915d92aac8aa7039ff0a5b34c959045229d17021e618e1c216f"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_analysis.rs",
+    "bytes": 38092,
+    "lines": 1100,
+    "sha256": "edaf915d56c24eb475545add3f07078d80e7e6bd7b578fb9043fb75d63bc7df5"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_authority.rs",
+    "bytes": 24295,
+    "lines": 630,
+    "sha256": "c7d267615de9a31db72fb578230e4cf0f7baafe180212790953516b36a716d61"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_preregistration.rs",
+    "bytes": 12210,
+    "lines": 345,
+    "sha256": "ec9d5fbadd58a2b2306fb1f3394969a9306885b13a06de5789a1bc8d4f88f171"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_runner.rs",
+    "bytes": 95834,
+    "lines": 2418,
+    "sha256": "774b3277cef340a8bf4a75f86608f540be04c861ba19e8a1db1f54f7af2833be"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_v5_run.rs",
+    "bytes": 22551,
+    "lines": 576,
+    "sha256": "9df273a2485806348c6c188e3139378ea98fd516d88d2749ca05ac7c932a6a41"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_v6_audit.rs",
+    "bytes": 34203,
+    "lines": 868,
+    "sha256": "2842caa83c9b69c8afb75c5f3c4fb1576d6e1200250992177506aef84a809706"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_v6_custody.rs",
+    "bytes": 74045,
+    "lines": 1940,
+    "sha256": "f21f20acbcfc2561f3e37c7929680d0245a30d8149b2ff625896035e146aaf79"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_v6_execution.rs",
+    "bytes": 11883,
+    "lines": 353,
+    "sha256": "e0ec0b89dfdd02145b94d7b5725e3c24f658b5b41daa8942de04b1906665f86e"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_v6_interpretation.rs",
+    "bytes": 18167,
+    "lines": 311,
+    "sha256": "711b525d376ab2caab7969c2b42566d702b93c4568ee015657fa76806aa3a4d4"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_v6_publication.rs",
+    "bytes": 21765,
+    "lines": 660,
+    "sha256": "0149ef99f70e521f3867ef447be2d1df989cb257a511eabad0bad183f3f1e732"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_v6_run.rs",
+    "bytes": 22603,
+    "lines": 611,
+    "sha256": "4c16f61b805493c965a0776993425dea21d8dbdddec75408a97700b9f469456d"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_v6_trust_anchor.rs",
+    "bytes": 19653,
+    "lines": 587,
+    "sha256": "83d901d4bd70c2b36b64f98a0616f60d6dea585fda0fb366442b8795bbc582db"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/successor_world.rs",
+    "bytes": 61403,
+    "lines": 1657,
+    "sha256": "c0a05d45f4721e2aafd601eb16da1f3c51d3a840f9f7323f343674378214f09b"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/two_channel_passport.rs",
+    "bytes": 32146,
+    "lines": 780,
+    "sha256": "8beb267318ece2358584c0422a636a75b02e19d01924df5f5d67ad78d797ace5"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/two_channel_preregistration.rs",
+    "bytes": 8356,
+    "lines": 208,
+    "sha256": "6fbdc95472834b393b6631409e02fb03dfe348ca09aa25f69e9bf15bf391da4c"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/src/two_channel_synthetic_execution.rs",
+    "bytes": 14918,
+    "lines": 368,
+    "sha256": "e9a2ab351ab5addc110742a2495b7474defaa84be5786b9cce76728a89f86b23"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/anchor_contemporaneous_corroboration_contract.rs",
+    "bytes": 28482,
+    "lines": 749,
+    "sha256": "f8b581abd79ee48a510a9678edd58431533d074e3b2c57f66d0bb6af32961d08"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/anchor_control_aware_adapter_contract.rs",
+    "bytes": 41510,
+    "lines": 1046,
+    "sha256": "276998733e69f08fc09a71f9bf41e7f2b67c401bd0463cb8dcd1e5c2df5df1b8"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/anchor_history_assurance_contract.rs",
+    "bytes": 14858,
+    "lines": 392,
+    "sha256": "5c39aa4de8e5139d3b54cb0d9fa893dfb9dda80025b61dc7160cc95cff61e395"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/bounded_artifact_contract.rs",
+    "bytes": 3698,
+    "lines": 117,
+    "sha256": "0637f569b30e0f017af5f1ebf0ca0b9db8a3f682fe4f53c6ecca0a1e29ca1a7e"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/candidate_world_adapter_contract.rs",
+    "bytes": 16475,
+    "lines": 438,
+    "sha256": "dafd7d876090588d05c6a6dc02b18a979541b54b0279188dd96418fd97eddedf"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/comparator_contract.rs",
+    "bytes": 16523,
+    "lines": 464,
+    "sha256": "b0a7dcaffe68bab8d1cf086bed79af27532b3ccff412b2a9b2a0143373fe12b9"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/consumer_pipeline_contract.rs",
+    "bytes": 39553,
+    "lines": 1026,
+    "sha256": "9f7d339ba5459db5f4cd7664d8aa664da2d8e421be59b9a8cf23f50ffc926445"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/control_evidence_admission_contract.rs",
+    "bytes": 69948,
+    "lines": 1778,
+    "sha256": "e39b1b955b0d47337e62b5a8a54b5c2132d47fe9a272a261e8f6c93dc098a3dd"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/experiment_world_contract.rs",
+    "bytes": 12638,
+    "lines": 348,
+    "sha256": "b1313e4033c439bd982ccb4a6b5cfb0ab013dca329851ddfe421f2d2839a0b1e"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/first_party_control_roster_contract.rs",
+    "bytes": 23934,
+    "lines": 596,
+    "sha256": "d3bf32001b9c058cfde5032ae25ae0dbeb859bb7fae1f3251d2abaceb4de98e2"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/gameplay_candidate_contract.rs",
+    "bytes": 6324,
+    "lines": 176,
+    "sha256": "9b809227dfab09ce9a2994ebcc1000817c2151e9b2e40b7d34cc2efbc790cbb6"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/gameplay_contract.rs",
+    "bytes": 3719,
+    "lines": 94,
+    "sha256": "c605e728b0cf88089e681688aacf7dd590b6e205faf4617c45ad6ca300bed242"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/oracle_contract.rs",
+    "bytes": 17418,
+    "lines": 506,
+    "sha256": "99c4f749425212781f65be6e37e0fc9d8b01742d8d04481aa14a937437bda629"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/pilot_report_contract.rs",
+    "bytes": 1769,
+    "lines": 56,
+    "sha256": "24b287b423aa8082b3eb71beec42cb9225e92f925756b36cc71298dd2130fad3"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/population_campaign_contract.rs",
+    "bytes": 2791,
+    "lines": 75,
+    "sha256": "221665e2751dad6aeb3a0e34433b00944abf3d06aaba4f65a03a942720ce5c33"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/preregistration_contract.rs",
+    "bytes": 1580,
+    "lines": 47,
+    "sha256": "28b587c1cd25a9c72d79964c900bb7f1ee120d8fa30f26f268dc4832ceb49269"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/quorum_credit_contract.rs",
+    "bytes": 20078,
+    "lines": 476,
+    "sha256": "ca7bc768e2829c51f4ad79f568e859daa17c7ae3f09fe2695cb16353b3f85fd9"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/replacement_preregistration_contract.rs",
+    "bytes": 7917,
+    "lines": 228,
+    "sha256": "8eb85a6288f22bc1ccb8414c4e01cdb41051543b372965baf036719f8065f88f"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/scenario_population_treatments_contract.rs",
+    "bytes": 2163,
+    "lines": 53,
+    "sha256": "822f2b7d1906520025ca856b76e7274bf5e0ce409828876e36fa630b382479e3"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/simulator_contract.rs",
+    "bytes": 1645,
+    "lines": 53,
+    "sha256": "ca03d9cbf53eb14cb6ca127f96bcaf7c886bd6b2c5e3685913cea02c78667687"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/social_parameter_selection_contract.rs",
+    "bytes": 2374,
+    "lines": 54,
+    "sha256": "ecc82066128e9c922d0da1a9e5333f73aecb677b0920b5221f69bf41e1b04e5e"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_analysis_contract.rs",
+    "bytes": 18248,
+    "lines": 690,
+    "sha256": "b9ab24f68eb7453d9b75fe831fb9ae40c9c57e7f1dc791d445a1481bb7f770f2"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_authority_contract.rs",
+    "bytes": 13118,
+    "lines": 384,
+    "sha256": "e04e83ccf402248ba6c66c1cb1de714715805adde471b05b88301b87a2c0b7da"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_preregistration_contract.rs",
+    "bytes": 16864,
+    "lines": 540,
+    "sha256": "eea18fa6e24de5189b81ec3b4786392728d70cb19ef81d1f644bc01e2aa89ede"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_runner_contract.rs",
+    "bytes": 21073,
+    "lines": 567,
+    "sha256": "cd5398e25e2888ecedc2cbc7f80998c621ac4cade787eb7bb91d7779fb8d38c9"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_v4_preregistration_contract.rs",
+    "bytes": 4372,
+    "lines": 121,
+    "sha256": "ed17d56d77b5f1306470a3f61d07dc73e25e623df14caa438c8b67dc33318fb0"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_v5_preregistration_contract.rs",
+    "bytes": 4890,
+    "lines": 147,
+    "sha256": "0a2a3f7da0188d59883749ecdbd89755436a701bbe07a062b2bd2bd6bbca3143"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_v6_custody_contract.rs",
+    "bytes": 16417,
+    "lines": 484,
+    "sha256": "caf9cc4f59e59f12ce1a87ef9a3d718942828fdf448fa421c047862a0e978136"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_v6_execution_contract.rs",
+    "bytes": 10321,
+    "lines": 281,
+    "sha256": "ee3847919f8ebf360f152d2c3612448b72097fb0ac0eba66c614781c6b6e6032"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_v6_interpretation_contract.rs",
+    "bytes": 6053,
+    "lines": 173,
+    "sha256": "873c04dbe3e93d5f64530b5919c040be11a3ef193a367de96f60fce0a0201856"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_v6_preregistration_contract.rs",
+    "bytes": 6333,
+    "lines": 195,
+    "sha256": "0d1e29b529058ad3d535bdb09e304bc0bc957633dd903e94881736002bad4d8f"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_v6_trust_anchor_contract.rs",
+    "bytes": 14352,
+    "lines": 399,
+    "sha256": "b4688b9f92951dc55e67f8ed8c3994509399fb24dd234270d5ec2a9c2b4f363a"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/successor_world_contract.rs",
+    "bytes": 16836,
+    "lines": 466,
+    "sha256": "94218c75cf0dd9fd9e8eef708edacb5629e21f9732108b30c2269a67f956a1b1"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/trimmed_tail_credit_contract.rs",
+    "bytes": 39368,
+    "lines": 973,
+    "sha256": "bea587ec2ffb22f14ccd0ca981df99f82d592c9f7adef16c154d516414c3403c"
+  },
+  {
+    "path": "experiments/standing-propagation-oracle/tests/two_channel_passport_contract.rs",
+    "bytes": 2122,
+    "lines": 51,
+    "sha256": "7ae348fd00899da135f9e46ec31b1edc3a1522d6b65a47bedfbda4b5364fd8e3"
+  },
+  {
+    "path": "gates/contextual-passport-v2-phase3/leaf-persistence.md",
+    "bytes": 4224,
+    "lines": 28,
+    "sha256": "37d9dfe45c797d76409f895cd1b4af83997f34c1d7d60a362dbebb79fae26e29"
+  },
+  {
+    "path": "gates/contextual-passport-v2-phase4/leaf-derivation.md",
+    "bytes": 3123,
+    "lines": 37,
+    "sha256": "9414858b4fa054d2c3f77b64f799e3c7f41b202c5c8c853054bea1c2af3c18ab"
+  },
+  {
+    "path": "gates/contextual-passport-v2-phase5/leaf-room-moderation.md",
+    "bytes": 2689,
+    "lines": 37,
+    "sha256": "61b54fdfb498cb1fca8877bc50c2285e0e47d8fcbb66753740b29a560beedcaf"
+  },
+  {
+    "path": "gates/genesis-bootstrap/branch-integration.md",
+    "bytes": 5989,
+    "lines": 37,
+    "sha256": "a8c8eb2edf2d41b0e9f210da6c5bfb1fd2af9489eddd61b0d9dd269e80855261"
+  },
+  {
+    "path": "gates/genesis-bootstrap/leaf-service.md",
+    "bytes": 7681,
+    "lines": 54,
+    "sha256": "ccabc9198f31aa7409a4edddf00fec5d88cffd1fd3adb9d3632228deeae4be14"
+  },
+  {
+    "path": "gates/genesis-bootstrap/leaf-tenancy.md",
+    "bytes": 5171,
+    "lines": 49,
+    "sha256": "4bed2a8fa965d4b0650dd6a572f0279ae9b94724114e7db7eded34e7cf042ae3"
+  },
+  {
+    "path": "gates/integration-protocol-repair/leaf-event-evolution.md",
+    "bytes": 4020,
+    "lines": 28,
+    "sha256": "1fb73775c791392f3df17a4a840e4e37144c1e9ef176153b073fd4993768a5d3"
+  },
+  {
+    "path": "gates/integration-protocol-repair/leaf-human-identity.md",
+    "bytes": 3965,
+    "lines": 28,
+    "sha256": "b1d4e26cc21a920ab34db5577e0f0194def03524f03f8afd186d302b49e8d6a1"
+  },
+  {
+    "path": "gates/integration-protocol-repair/leaf-operation-oauth.md",
+    "bytes": 4429,
+    "lines": 28,
+    "sha256": "d9abd5b532faac7560edb99f3e96336e83bec12690f1ec8b90627cc87ba46cc1"
+  },
+  {
+    "path": "gates/integration-protocol-repair/leaf-review-evidence.md",
+    "bytes": 3456,
+    "lines": 28,
+    "sha256": "b3220f73ab3b4d97deecbcc4adfc3d610057f24e90483e829e20a5a362d353ae"
+  },
+  {
+    "path": "gates/integration-protocol-repair/node-integration.md",
+    "bytes": 4473,
+    "lines": 33,
+    "sha256": "a587890eecc5727cf38e79c426f633c77901edf261a0148f4818633bd4ee57d2"
+  },
+  {
+    "path": "gates/internal-social-release/leaf-control-lifecycle.md",
+    "bytes": 2230,
+    "lines": 10,
+    "sha256": "d25da8a144a6dfd9d18df441e64a7e0aabdf9575472f0e0bd11245a9a0b6dfaf"
+  },
+  {
+    "path": "gates/internal-social-release/leaf-gameplay-dynamics.md",
+    "bytes": 1707,
+    "lines": 10,
+    "sha256": "8eab70940f998e9130db9f478d45d32ef8c526da22d4aebb6ef2792fa2fb688c"
+  },
+  {
+    "path": "gates/internal-social-release/leaf-preregistration-heldout.md",
+    "bytes": 2575,
+    "lines": 12,
+    "sha256": "f8972a1ee3aa57e97e69be5a8d6d6ada982c504b037908d6fec4a04e2b1583a0"
+  },
+  {
+    "path": "gates/internal-social-release/leaf-production-preparation.md",
+    "bytes": 1556,
+    "lines": 10,
+    "sha256": "255b90f03a1a935cf9135d7a5ab4d60fe2d3355025d0bcd7f55b5feab292535b"
+  },
+  {
+    "path": "gates/internal-social-release/node-behavior-control.md",
+    "bytes": 1249,
+    "lines": 8,
+    "sha256": "25e671e6f84d7d80a032d64f508d9eab47f69c57bdf0997588a04dc751f57ebb"
+  },
+  {
+    "path": "gates/internal-social-release/node-internal-social-release.md",
+    "bytes": 2672,
+    "lines": 16,
+    "sha256": "4d7cf26ea3d0736670de20c03a645093947f95eef5a46c2266ae775cf693fe78"
+  },
+  {
+    "path": "gates/internal-social-release/node-release-preparation.md",
+    "bytes": 1205,
+    "lines": 8,
+    "sha256": "77306d868fc5e275b2645e0c22564164e0059ac6141999965a350247dfb22f09"
+  },
+  {
+    "path": "gates/leaf-evidence.md",
+    "bytes": 3232,
+    "lines": 36,
+    "sha256": "e59bf0b029651c0f41a6b27041a1e4a11e981e205ec38f502fdc2ae5944903b3"
+  },
+  {
+    "path": "gates/leaf-lineage.md",
+    "bytes": 2804,
+    "lines": 29,
+    "sha256": "354c5a60fe1ce1c5c1f4cac0460bb3f954db07ee724e12a70ce229ddd464474c"
+  },
+  {
+    "path": "gates/leaf-passport.md",
+    "bytes": 2497,
+    "lines": 24,
+    "sha256": "235751ddf0d7d139f8d482cc5e4b4b45f26f9cf7b78881a880cb602d8408f8b0"
+  },
+  {
+    "path": "gates/leaf-rating.md",
+    "bytes": 2884,
+    "lines": 34,
+    "sha256": "2198f44b3e043a5f9307b094ec8b9e83a9a4d7450f67a6855c1768eb50889a2b"
+  },
+  {
+    "path": "gates/leaf-tooling.md",
+    "bytes": 1761,
+    "lines": 24,
+    "sha256": "3cda3c0b3e54efa25c862ce7367290f0a0f1b60194615d7cf1d944de4c9709b7"
+  },
+  {
+    "path": "gates/leaf-vision.md",
+    "bytes": 2271,
+    "lines": 24,
+    "sha256": "ad957b4c75ca3d5457c4d296ace16003fd0e5ca9e74dbe9f370931f8c03bac8f"
+  },
+  {
+    "path": "gates/node-evidence-rating.md",
+    "bytes": 1110,
+    "lines": 14,
+    "sha256": "876520214926e3d58f2d6723f42f7aab7a91b618282118bb039c549536108f9f"
+  },
+  {
+    "path": "gates/node-foundation.md",
+    "bytes": 1008,
+    "lines": 14,
+    "sha256": "0bb36b6c2f27a4bc2768935d74eff697fa71f9a42ab4e421ff3c54c4c39c2a4c"
+  },
+  {
+    "path": "gates/node-lineage-tooling.md",
+    "bytes": 1157,
+    "lines": 14,
+    "sha256": "53d9a1c7bd1a4284633ffd5b83d012d1e5e53389d125e489a7ad7458833ecefb"
+  },
+  {
+    "path": "gates/production-admission/leaf-engineering.md",
+    "bytes": 2058,
+    "lines": 18,
+    "sha256": "bd58ee46e4193a515d9a0169f9ba880d6f190e73a4784468c539b04176bcae75"
+  },
+  {
+    "path": "gates/production-admission/leaf-governance.md",
+    "bytes": 1977,
+    "lines": 18,
+    "sha256": "4a1d2eb270daf5e0ea142c62c64bef68d8c785e515915c0affebc32c739fcdd0"
+  },
+  {
+    "path": "gates/production-admission/leaf-operations.md",
+    "bytes": 1907,
+    "lines": 18,
+    "sha256": "4ef6589a709383c8a9400056d10d0f48ab07f8b93d143bdcbe083182764ba9d5"
+  },
+  {
+    "path": "gates/production-admission/root.md",
+    "bytes": 2070,
+    "lines": 23,
+    "sha256": "61efb9c5ad32e239b5a2ac7c5a05bfaddea2308f68052b83724d9f440ac9fb0b"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-api.md",
+    "bytes": 2641,
+    "lines": 28,
+    "sha256": "bff2b03f2e1f56363fe9a39a0a1d1535a3895746789e95fdb1ae22a7b0270e4b"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-atomic-operation.md",
+    "bytes": 3330,
+    "lines": 28,
+    "sha256": "8f6ef8d5c3c9dad0c69ba05777b8439488cd674c8a2297f36277d7d295645c27"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-client-auth.md",
+    "bytes": 2877,
+    "lines": 23,
+    "sha256": "18d991a46aa3abd16e9780d89b23716188218133ab2e868ca5c430b207db5b86"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-client-lifecycle.md",
+    "bytes": 1929,
+    "lines": 23,
+    "sha256": "a1fa29f22d2a7da4f92830692fd9a93c46660ddf06edc6e9cf22663bc9a94ea2"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-consumer-service.md",
+    "bytes": 3078,
+    "lines": 28,
+    "sha256": "def714c560f037911a292fd7210b009ea09dcac815bdb857053c423afe5e0c85"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-multitenant.md",
+    "bytes": 2378,
+    "lines": 28,
+    "sha256": "81db262bbdd67b892b13118da91d9f92d7d10d64cc08f14f390882a452a2ff83"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-operations.md",
+    "bytes": 3242,
+    "lines": 28,
+    "sha256": "b3e04a38407f0423af4a9eca7145e96db254793fdc93a8ee256d43bb1d1e5c70"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-postgres.md",
+    "bytes": 3228,
+    "lines": 28,
+    "sha256": "0e2a4f9efbfa389cc26461024ef9cf5ef500a8c5d5eb7621e596d38fdbae024d"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-process.md",
+    "bytes": 6223,
+    "lines": 51,
+    "sha256": "a39428fded348f0aa600aa2f86af43eb3cfdbd4cb53d87cf662a365670b70382"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-provenance.md",
+    "bytes": 2161,
+    "lines": 23,
+    "sha256": "a60de9264aa75fd9e5c46a13d39a862657dff3c988c5c158e5bed6889880a90d"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-public-contract.md",
+    "bytes": 2567,
+    "lines": 33,
+    "sha256": "1130f6f90ec9f1840ab68e69192be9613d24ec52139f945ca8f626db5e0b94a1"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-review.md",
+    "bytes": 1376,
+    "lines": 17,
+    "sha256": "d7e0642ae612e0f9418d81008bf8d0d9a609285143287fce65c3e6dc6a7519eb"
+  },
+  {
+    "path": "gates/production-consumer-v1/leaf-service-state.md",
+    "bytes": 2671,
+    "lines": 23,
+    "sha256": "ce2809875001b271b19a59d91af21f339f5a928378266f945275e021af95c1d6"
+  },
+  {
+    "path": "gates/production-consumer-v1/node-authority.md",
+    "bytes": 2055,
+    "lines": 33,
+    "sha256": "41da2dc84159315a3affd1448eee7b84fdec736efb1ae1376bf2ffa09e136628"
+  },
+  {
+    "path": "gates/production-consumer-v1/node-consumer.md",
+    "bytes": 2301,
+    "lines": 38,
+    "sha256": "c9e7b4e89d1940fe22597be097e5579557b6a99112c5e2a54d3055053b0490d5"
+  },
+  {
+    "path": "gates/production-consumer-v1/node-release.md",
+    "bytes": 2343,
+    "lines": 33,
+    "sha256": "5cb41e463d8c6ad8b4dc671cef755f52c01f6d1e08e4f4724179a944891042ca"
+  },
+  {
+    "path": "gates/production-consumer-v1/root.md",
+    "bytes": 1661,
+    "lines": 28,
+    "sha256": "2e62d686667bcb0ff770a4ae5a23a58a395cc71ffee2cd4e882e32414f4128e3"
+  },
+  {
+    "path": "gates/production-readiness/leaf-delivery-operations.md",
+    "bytes": 4815,
+    "lines": 38,
+    "sha256": "cf9fdfdf4923c92c3344b8043eed018f37a653a59f7b63944a97090b330c8611"
+  },
+  {
+    "path": "gates/production-readiness/leaf-integration.md",
+    "bytes": 3259,
+    "lines": 28,
+    "sha256": "8079e5a598a84c1297db9ef85cc2db2d8f2e5b8d4a399bfe52c4dd1316ce2c04"
+  },
+  {
+    "path": "gates/production-readiness/leaf-platform-identity.md",
+    "bytes": 5342,
+    "lines": 38,
+    "sha256": "476284d9b96675dd0a1058ff51d2234be650c240db7c1054943e37b26380a469"
+  },
+  {
+    "path": "gates/production-readiness/leaf-security-data-governance.md",
+    "bytes": 4121,
+    "lines": 33,
+    "sha256": "88c169f7f741bae85d81a0fa916274104341c953bab86866b143cef643dcc409"
+  },
+  {
+    "path": "gates/raya-contribution/leaf-fixtures.md",
+    "bytes": 1930,
+    "lines": 23,
+    "sha256": "9b4014a6745b99629e10d85697bcb579246d761c6ed9a4907aeda39d9da6e68f"
+  },
+  {
+    "path": "gates/raya-contribution/leaf-lifecycle.md",
+    "bytes": 1419,
+    "lines": 18,
+    "sha256": "c85911388d11b61ceea5355d6d69476b0267f0feda34ab2bff139af2dbbbc8a8"
+  },
+  {
+    "path": "gates/raya-contribution/leaf-rating.md",
+    "bytes": 1899,
+    "lines": 18,
+    "sha256": "eb14c7e614e95c3589617ec4c11356d1666c02433d3d50ae62a751c47ad47222"
+  },
+  {
+    "path": "gates/raya-contribution/leaf-wire-counts.md",
+    "bytes": 3929,
+    "lines": 38,
+    "sha256": "141304646d867c9e83c73e7312e193ec28acff578b43a42cdfc02bf62eab226b"
+  },
+  {
+    "path": "gates/raya-contribution/node-knowledge.md",
+    "bytes": 654,
+    "lines": 13,
+    "sha256": "a4adcc40e400744c145945090bca59b81e12e2f439cc1f7d0a832ed01156e425"
+  },
+  {
+    "path": "gates/raya-contribution/node-wire.md",
+    "bytes": 993,
+    "lines": 13,
+    "sha256": "058e479a716ade5f88b451d27a50e1fa2016c9b515df71ceb943b7859a59c782"
+  },
+  {
+    "path": "gates/raya-contribution/root.md",
+    "bytes": 2269,
+    "lines": 33,
+    "sha256": "00c2fce84010d31fff9ad9390316bc5d9d21f32f6d06f7965076629982ff8ee5"
+  },
+  {
+    "path": "gates/reference-architecture/leaf-foundations-modules.md",
+    "bytes": 6102,
+    "lines": 38,
+    "sha256": "c675b9bc7fd0b670ba85257fe2faa43b32cf4c15c2ea53913fd353e8b9dff241"
+  },
+  {
+    "path": "gates/reference-architecture/leaf-integration-review.md",
+    "bytes": 4035,
+    "lines": 28,
+    "sha256": "bfc8382aa0d661c0a10c3da811baab96d4e01bfbd9748d4ea170524e4eeb41c1"
+  },
+  {
+    "path": "gates/reference-architecture/leaf-privacy-projection.md",
+    "bytes": 4655,
+    "lines": 33,
+    "sha256": "11450801febe379085f696ded4952d64038b44a1fbfccc50d3d9d36bc35b8b4a"
+  },
+  {
+    "path": "gates/reference-architecture/leaf-research-validation.md",
+    "bytes": 4973,
+    "lines": 33,
+    "sha256": "7f257205b94847812bb93ec515948e61716ff4cb5a2e876a857918ca0c02b6e7"
+  },
+  {
+    "path": "gates/reference-architecture/leaf-state-derivation.md",
+    "bytes": 6278,
+    "lines": 38,
+    "sha256": "6c60d47c5a1315074c64f51396619b77006f4c6140cd5ecbbf832913eecf2402"
+  },
+  {
+    "path": "gates/review-rectification/leaf-governance-reliance.md",
+    "bytes": 4978,
+    "lines": 31,
+    "sha256": "877b9ac987837e99fe2e53bc4c7dcd12461ddeb22aeb643c73a93421602dd323"
+  },
+  {
+    "path": "gates/review-rectification/leaf-integration.md",
+    "bytes": 5117,
+    "lines": 36,
+    "sha256": "4bbb52f94031ccf94fcbd7c7faa94fbcd98b8f91d8f4ec6026e10b1d8eb1f86a"
+  },
+  {
+    "path": "gates/review-rectification/leaf-semantics-propagation.md",
+    "bytes": 6536,
+    "lines": 41,
+    "sha256": "09aa446e485279b913cbd0e2d5d9e63b5b0a4b65450bdb4471cf7140ee57c250"
+  },
+  {
+    "path": "gates/review-rectification/leaf-standing-disclosure.md",
+    "bytes": 5939,
+    "lines": 36,
+    "sha256": "5d80a4cd24db2d29649a8276bbdae4c91ed6d2be3a0c52ea714d99f88e2a8553"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-consumer-pipeline-attribution.md",
+    "bytes": 12090,
+    "lines": 69,
+    "sha256": "615d9d14c029cbdb229097092b91b516fc901b9ed0a005c799d9446aa9e52551"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-contemporaneous-corroboration.md",
+    "bytes": 7336,
+    "lines": 31,
+    "sha256": "fc97afe951d88f1764b019bcd5742e4bae3b60c76fd26731ef5ad4aee39ad011"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-control-aware-adapter.md",
+    "bytes": 12910,
+    "lines": 46,
+    "sha256": "68824e98b49bea1cb96c1aa1a8a34c2c57a5bb1b76d3c8174f0b5facdf8705ff"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-control-evidence-admission.md",
+    "bytes": 17461,
+    "lines": 95,
+    "sha256": "70bf786822a7013ea95412e31fef1be8a8c134e3cd1399d252180da275feacf5"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-first-party-control-roster.md",
+    "bytes": 11805,
+    "lines": 75,
+    "sha256": "d09cc5053c3537e1882aa0f1ef85d53e12152adb84511103ea8023d41eb29e1f"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-history-assurance.md",
+    "bytes": 3912,
+    "lines": 21,
+    "sha256": "984b3a65d3eff6f5a2590d4cbf5bd12dcec68f7ee4e48314b72b28edcb07cd82"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-oracle-anchor-uniqueness.md",
+    "bytes": 8239,
+    "lines": 58,
+    "sha256": "c8e88ffa4bef988182396d7a357a65772b9baa91e55d89394dc3a4435712f2da"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-quorum-credit.md",
+    "bytes": 7575,
+    "lines": 50,
+    "sha256": "0d7a46d59e226652553a6b422456bbf36233d6b1a5d0ce18bb32719dbafacac7"
+  },
+  {
+    "path": "gates/standing-anchor-assurance/leaf-trimmed-tail-credit.md",
+    "bytes": 16007,
+    "lines": 110,
+    "sha256": "1fa52fbebfcb77c67b22d8b35f054f0f9e3776ca9dff590e403a5e1bca47ec5f"
+  },
+  {
+    "path": "gates/standing-comparator-readiness/leaf-candidate-adapter.md",
+    "bytes": 3490,
+    "lines": 29,
+    "sha256": "a94a433d67da6f822b8751ca0dd2e09e2b67bc6b5615a4236412b7be36e4984c"
+  },
+  {
+    "path": "gates/standing-comparator-readiness/leaf-comparators.md",
+    "bytes": 3944,
+    "lines": 29,
+    "sha256": "9ca3764e94eb2ba77ef6393ef467c3f604a9e48fb41e0ba686c6ff3e73905d97"
+  },
+  {
+    "path": "gates/standing-comparator-readiness/leaf-research-contract.md",
+    "bytes": 2895,
+    "lines": 16,
+    "sha256": "5e453d4972831dc355c99cb445b332691492be0ee34b085444a8aa19d918a1da"
+  },
+  {
+    "path": "gates/standing-comparator-readiness/leaf-successor-preregistration.md",
+    "bytes": 7682,
+    "lines": 31,
+    "sha256": "aaebe4a408f60b657729c79df651b027be1359a470e96e417ca950d82a1fe9db"
+  },
+  {
+    "path": "gates/standing-comparator-readiness/leaf-worlds-outcomes.md",
+    "bytes": 4827,
+    "lines": 29,
+    "sha256": "1155de49b718c211d3bb8a47af2605c769fc70f4b07f4cc552e64ab6ba08baef"
+  },
+  {
+    "path": "gates/standing-comparator-readiness/node-integration.md",
+    "bytes": 2036,
+    "lines": 19,
+    "sha256": "ad0d88bb00f8ee3c9e4aa39a80406c6f5ca608b63c26fa97592ab8c76dc52c3e"
+  },
+  {
+    "path": "gates/standing-falsification-pilot/leaf-execution.md",
+    "bytes": 1528,
+    "lines": 19,
+    "sha256": "25e56b0ee37b2f468346b6be1e2c92ffd524d7d75cc6369bc5dca150cd2fd281"
+  },
+  {
+    "path": "gates/standing-falsification-pilot/leaf-preregistration.md",
+    "bytes": 1383,
+    "lines": 16,
+    "sha256": "9ef1de95f2aef832249997fc307fd39fabbae98aaa43006a99ff2a6c226f2f35"
+  },
+  {
+    "path": "gates/standing-falsification-pilot/node-evidence.md",
+    "bytes": 1525,
+    "lines": 19,
+    "sha256": "191c7e897f6858361ce2605d04a90d9113347b4b5a7b2506a01a11ee793f3082"
+  },
+  {
+    "path": "gates/standing-gameplay-repair/leaf-execution-adapter.md",
+    "bytes": 1117,
+    "lines": 10,
+    "sha256": "abc6e7824cbe80740a66aa4384170e752e557d9b04389d05e989cecce58e0358"
+  },
+  {
+    "path": "gates/standing-gameplay-repair/leaf-requirement-semantics.md",
+    "bytes": 1051,
+    "lines": 10,
+    "sha256": "6c9c67f8e748989ec351a1d630e7e9a0bce9322814f4aa155b057139f9a4043b"
+  },
+  {
+    "path": "gates/standing-gameplay-repair/node-integration.md",
+    "bytes": 3792,
+    "lines": 38,
+    "sha256": "0605e4e391e88779e857ec130593a678229f7ff4ddbd24dcd6b31abb4fed7dac"
+  },
+  {
+    "path": "gates/standing-gameplay/leaf-behavioral-suite.md",
+    "bytes": 3208,
+    "lines": 36,
+    "sha256": "7299492fcb858a2abfaf210bac3d1ac452637bf1b8e345708b33842facd3b2e2"
+  },
+  {
+    "path": "gates/standing-local-development/leaf-external-boundary.md",
+    "bytes": 3181,
+    "lines": 21,
+    "sha256": "74d8de6fd21c3fed03a13113c5079a2e1d201656a287a0b376deb4278bd97c93"
+  },
+  {
+    "path": "gates/standing-oracle/leaf-exact-computation.md",
+    "bytes": 1708,
+    "lines": 22,
+    "sha256": "696f01c5b3be81b7f5a73ed859c2415a8866fcc6aa68953c98cbfeeb301b1cf8"
+  },
+  {
+    "path": "gates/standing-oracle/leaf-executable-boundary.md",
+    "bytes": 1846,
+    "lines": 21,
+    "sha256": "943bfb16da2b7eb938519646d14e66b21028c521ec79f8cecd90572cee49c3bf"
+  },
+  {
+    "path": "gates/standing-oracle/leaf-structural-simulator.md",
+    "bytes": 1152,
+    "lines": 16,
+    "sha256": "62c0e73958819115db8797c5a90dea3e4c49be80cc790d67891054c7f1893015"
+  },
+  {
+    "path": "gates/standing-oracle/node-integration.md",
+    "bytes": 1552,
+    "lines": 18,
+    "sha256": "ed2a3793ae07d6f833c8a46e6cbcb08e56e19b7f7b5e56371e2f6d8a93143113"
+  },
+  {
+    "path": "gates/standing-population-campaign/node-integration.md",
+    "bytes": 1518,
+    "lines": 14,
+    "sha256": "7584c3909fdee3f9405705ef5518ac364560ff3d9b487c7b00f630592d541c79"
+  },
+  {
+    "path": "gates/standing-propagation/leaf-computation-parameters.md",
+    "bytes": 6777,
+    "lines": 31,
+    "sha256": "c7ef7390740b13de6f73900d7e8d65f81c9f39b303c231a0810db681be3ec704"
+  },
+  {
+    "path": "gates/standing-propagation/leaf-monitoring-simulation.md",
+    "bytes": 4847,
+    "lines": 31,
+    "sha256": "76f351693077c352c678e9fddd59ce843cee9feae75226eddb9e4246ba9d9347"
+  },
+  {
+    "path": "gates/standing-propagation/leaf-release-governance.md",
+    "bytes": 3054,
+    "lines": 24,
+    "sha256": "32c29f4334775d18a69c79c2830e7fb50b38fe27f422679416ac7fe1650bf9ac"
+  },
+  {
+    "path": "gates/standing-propagation/leaf-research-selection.md",
+    "bytes": 5426,
+    "lines": 28,
+    "sha256": "cbb500ded267b1de887b6f3a22a8780ac85c71e43a03d017cef63836aa7ceae3"
+  },
+  {
+    "path": "gates/standing-propagation/node-integration-review.md",
+    "bytes": 6495,
+    "lines": 39,
+    "sha256": "7a002189faf131cd101c0d75bc628cda6ccb701f5497ae182eb4b76d92e264ec"
+  },
+  {
+    "path": "gates/standing-scenario-population-treatments/node-integration.md",
+    "bytes": 1634,
+    "lines": 14,
+    "sha256": "241a511ead8ca0713702f1f2733ff70883b25b786e0ca36bdbcfa9dccb096ccd"
+  },
+  {
+    "path": "gates/standing-social-parameter-selection/node-integration.md",
+    "bytes": 1764,
+    "lines": 14,
+    "sha256": "db1eb532398f30a2585f773027f24d2d469ca36863db24aecacf685010c936ff"
+  },
+  {
+    "path": "gates/standing-successor-cold-review/leaf-code-audit.md",
+    "bytes": 2005,
+    "lines": 16,
+    "sha256": "b92fefd077e1b4820ae74a074afc54e53e801b722c59355623d31918a67b429c"
+  },
+  {
+    "path": "gates/standing-successor-cold-review/leaf-prior-art-audit.md",
+    "bytes": 1478,
+    "lines": 13,
+    "sha256": "87a1f471173660c6c8b0bb8c484cfdeaeaae4129592e02e8f4c4f874a25c5548"
+  },
+  {
+    "path": "gates/standing-successor-cold-review/leaf-protocol-audit.md",
+    "bytes": 1881,
+    "lines": 16,
+    "sha256": "38de4a4447c8f928f40a4fe5dfffa19c712daf8ccec5855fba7f12238e00fb21"
+  },
+  {
+    "path": "gates/standing-successor-cold-review/node-integration.md",
+    "bytes": 2473,
+    "lines": 19,
+    "sha256": "7e79b47358de04a2b7e8e72f1b75dc0e44466401bfe9f34e421b07d061cbee1c"
+  },
+  {
+    "path": "gates/standing-successor-replacement/leaf-analysis-metrics.md",
+    "bytes": 3222,
+    "lines": 16,
+    "sha256": "ea2754f283c7ad82342af098fdf713e2f37496bae6b747922030922d6ebc47c6"
+  },
+  {
+    "path": "gates/standing-successor-replacement/leaf-research-semantics.md",
+    "bytes": 1489,
+    "lines": 13,
+    "sha256": "19894a433853675ab916d8dbe6f222b7d90f02a862356d35586d38a808d22e2e"
+  },
+  {
+    "path": "gates/standing-successor-replacement/leaf-resource-hardening.md",
+    "bytes": 2034,
+    "lines": 13,
+    "sha256": "4a3d5076747d2ab8ac07ea2f2a9980227cd29f595d675d4a8eb7b17b90b40b7f"
+  },
+  {
+    "path": "gates/standing-successor-replacement/leaf-runner-report.md",
+    "bytes": 4133,
+    "lines": 19,
+    "sha256": "222d40127f5fed8683642ac416dc4f84d1092989348d901fccbe55712414d802"
+  },
+  {
+    "path": "gates/standing-successor-replacement/leaf-world-lineage.md",
+    "bytes": 3121,
+    "lines": 19,
+    "sha256": "8adc3c1b9e8ccbfacf7a152be49eac7df16a274b29785e795984140627bb6fda"
+  },
+  {
+    "path": "gates/standing-successor-replacement/node-integration.md",
+    "bytes": 2879,
+    "lines": 19,
+    "sha256": "7c61cf7be4173f7dea0c5990504e1dbb077bdf4f6253fd3c4de2a485783fce8b"
+  },
+  {
+    "path": "gates/standing-successor-v4/leaf-authority-boundary.md",
+    "bytes": 2480,
+    "lines": 13,
+    "sha256": "ec6a34036a0249abdb50f25358c1c52d4a22364f10b803f2135a03ce77415e16"
+  },
+  {
+    "path": "gates/standing-successor-v4/leaf-bounded-artifacts.md",
+    "bytes": 1845,
+    "lines": 13,
+    "sha256": "d7b3476171999a7d9643d826e1721c78fab01f4ec82d9b8d73655d976f531f80"
+  },
+  {
+    "path": "gates/standing-successor-v4/leaf-protocol-controls.md",
+    "bytes": 1958,
+    "lines": 13,
+    "sha256": "51102ed37e0fb4a70961961a8084008842350e20c686f301f09d24509268a9f5"
+  },
+  {
+    "path": "gates/standing-successor-v4/leaf-provenance-recompute.md",
+    "bytes": 1998,
+    "lines": 13,
+    "sha256": "9754c9a57b943cced1c37e4996e19ccef5b870d41d0ba14107e2b6056418527f"
+  },
+  {
+    "path": "gates/standing-successor-v4/node-integration.md",
+    "bytes": 3031,
+    "lines": 19,
+    "sha256": "d9ae48bd5cd07373fe38c7c34d3061fd8fcd1e13d0599207973ee7e660cbcd93"
+  },
+  {
+    "path": "gates/standing-successor-v5/leaf-report-control.md",
+    "bytes": 1593,
+    "lines": 13,
+    "sha256": "d83d4cb736902bd753f4a6fffe8f7610b8e21a74a417706c63d55459f78fe293"
+  },
+  {
+    "path": "gates/standing-successor-v5/leaf-sealed-authority.md",
+    "bytes": 1422,
+    "lines": 13,
+    "sha256": "6d315d21d5d2dea5fc9824a46403524e0eaac08979a6d1b2f4bd20ffa4c75805"
+  },
+  {
+    "path": "gates/standing-successor-v5/leaf-seed-computation.md",
+    "bytes": 1640,
+    "lines": 13,
+    "sha256": "ccab644a12384f83ec27463c90b8fc2bae29c2ea8442332a4ec38ebd35773cc2"
+  },
+  {
+    "path": "gates/standing-successor-v5/node-integration.md",
+    "bytes": 1941,
+    "lines": 16,
+    "sha256": "bacbc57cf92019b698c01040cafab8a80870cf72633166f4f2a556421b4e2490"
+  },
+  {
+    "path": "gates/standing-successor-v6/leaf-approval-custody.md",
+    "bytes": 2740,
+    "lines": 13,
+    "sha256": "edf33c265bae73122a5d5465129a22216f0590227f122f3cb4d19e672a80d3a4"
+  },
+  {
+    "path": "gates/standing-successor-v6/leaf-capability-containment.md",
+    "bytes": 2125,
+    "lines": 21,
+    "sha256": "51a1ab53764b4097915c82c00a10c1e55e4dd40741b1e754cba49f487ab8417c"
+  },
+  {
+    "path": "gates/standing-successor-v6/leaf-execution-boundary.md",
+    "bytes": 2354,
+    "lines": 21,
+    "sha256": "4bc999ce342385d4b1561f9e1b0569dcfeee6e7c950d71c6104bf1b7d35a056b"
+  },
+  {
+    "path": "gates/standing-successor-v6/leaf-interpretation.md",
+    "bytes": 1151,
+    "lines": 10,
+    "sha256": "47085007dbd0e1d1609246ccbfed3d1a786db67c597f5d5fdf9e04f01a06a89c"
+  },
+  {
+    "path": "gates/standing-successor-v6/leaf-publication-audit.md",
+    "bytes": 3709,
+    "lines": 16,
+    "sha256": "0489804efe7f8605991777f7ffd5382916aeebdc0183b37726f85079b72fa535"
+  },
+  {
+    "path": "gates/standing-successor-v6/leaf-trust-anchor-candidate.md",
+    "bytes": 2744,
+    "lines": 21,
+    "sha256": "1cfb384971cfcba386b307d79e05839115f925d69f446c16470a7a74e62166a5"
+  },
+  {
+    "path": "gates/standing-successor-v6/node-integration.md",
+    "bytes": 5079,
+    "lines": 13,
+    "sha256": "3b58836ef8ab0729d6053b44d414ef4ffa4dff7d88c8ebdf3028bb1b75b18f9d"
+  },
+  {
+    "path": "gates/standing-two-channel-passport/node-integration.md",
+    "bytes": 3150,
+    "lines": 16,
+    "sha256": "cb95dfda095e5392c2833f6abb870372c300061251614ad1f51e910693582018"
+  },
+  {
+    "path": "gates/technology-selection/leaf-authentication-crypto.md",
+    "bytes": 3145,
+    "lines": 28,
+    "sha256": "ad0d80f3ecd0fa10a7eeb2d8bce9291ad681efd7efd57f07df5d5fad6ec0f483"
+  },
+  {
+    "path": "gates/technology-selection/leaf-authoritative-persistence.md",
+    "bytes": 3764,
+    "lines": 28,
+    "sha256": "890cb90047cf84c71c557d78b752f4d6c50e693b04f1fb36c3f20a41b0f0ffaa"
+  },
+  {
+    "path": "gates/technology-selection/leaf-integration-protocol.md",
+    "bytes": 3624,
+    "lines": 28,
+    "sha256": "4640917d10fa26d5c097bba97e15d0548545918fc12e42ba3117e5d9e0157405"
+  },
+  {
+    "path": "gates/technology-selection/leaf-primary-language.md",
+    "bytes": 2715,
+    "lines": 23,
+    "sha256": "98d4dba3b4caa09fe155cf9e5939d347ab3d85c9f3971c90ede7c85a3f702f26"
+  },
+  {
+    "path": "gates/technology-selection/leaf-runtime-execution.md",
+    "bytes": 3702,
+    "lines": 28,
+    "sha256": "af3e96575062d302b15febba9183ede52a456015f48be390724e334a122552be"
+  },
+  {
+    "path": "gates/wave1-boundary-hardening/GATES.md",
+    "bytes": 2661,
+    "lines": 31,
+    "sha256": "f641a7d14b347f1ccbe55c08d2f28ea2a438fb7f53cfb2e86e15a1201c5c6689"
+  },
+  {
+    "path": "integration-protocol-repair-review-evidence.json",
+    "bytes": 799,
+    "lines": 25,
+    "sha256": "96ef4ba7fd516c2a5e2315caea180cc34e9f98bbbf9bf474712464d1d7266cdf"
+  },
+  {
+    "path": "knowledge/applications/job-market.md",
+    "bytes": 4348,
+    "lines": 43,
+    "sha256": "6b0b9f9ef64cab11c432df6cbee2717c53e92f616ac8b3a51efc8157177c7a9d"
+  },
+  {
+    "path": "knowledge/applications/raya-contribution-seam.md",
+    "bytes": 25667,
+    "lines": 208,
+    "sha256": "49f2be97a2f18e1ffa9520a3a6185a1f7224c7a8334dce813174dda4689ae109"
+  },
+  {
+    "path": "knowledge/architecture/api-schema-evolution-and-retention.md",
+    "bytes": 18281,
+    "lines": 113,
+    "sha256": "144395d56a70445fdbf46f40e9e82ce1a6600e2dbda4cc811fd72bb76f71b6f7"
+  },
+  {
+    "path": "knowledge/architecture/application-api-and-event-contract.md",
+    "bytes": 24080,
+    "lines": 112,
+    "sha256": "10086bcf6169544c22d091a1f3ceab427ea93c9aeee7b8354a7d68fd7fb295ef"
+  },
+  {
+    "path": "knowledge/architecture/architecture-decision-and-validation-program.md",
+    "bytes": 18130,
+    "lines": 151,
+    "sha256": "f6b057c69bce2ea78a3f635ddb608b3853bc477433c5947a78bd0844e4b73a24"
+  },
+  {
+    "path": "knowledge/architecture/architecture-principles.md",
+    "bytes": 15870,
+    "lines": 69,
+    "sha256": "d7504a1b2697098928902fe5db61eafda0ed5f95e043c27967fb5b271f2b9973"
+  },
+  {
+    "path": "knowledge/architecture/authentication-and-cryptographic-stack-decision.md",
+    "bytes": 27624,
+    "lines": 158,
+    "sha256": "05c367764b06097b6201deb7247a34966492a28719cce98264acacc2e534620e"
+  },
+  {
+    "path": "knowledge/architecture/authentication-session-and-recovery.md",
+    "bytes": 23380,
+    "lines": 118,
+    "sha256": "352b3556b7036f4b7bcd2d4dfe25e3f4253f4d95b506ec3056090c4e563326ba"
+  },
+  {
+    "path": "knowledge/architecture/authoritative-persistence-and-transaction-decision.md",
+    "bytes": 23019,
+    "lines": 161,
+    "sha256": "d94b2a26db38519626c1005e71454e002663c0e66f119b53a4eaf71bfd072647"
+  },
+  {
+    "path": "knowledge/architecture/authoritative-state-and-lifecycle.md",
+    "bytes": 42147,
+    "lines": 180,
+    "sha256": "fb0eb5cf097bbd8a10f95cd20e559a791188b7ebebf44c2dbce40285895d4ab4"
+  },
+  {
+    "path": "knowledge/architecture/authority-state-and-computation-planes.md",
+    "bytes": 25956,
+    "lines": 120,
+    "sha256": "93e33be063332c8fd971969faa19bf7370b629c81cddff079329f7d28fdcf89a"
+  },
+  {
+    "path": "knowledge/architecture/authorization-and-policy-enforcement.md",
+    "bytes": 20085,
+    "lines": 127,
+    "sha256": "7d04f5b2a5bf6367a8280faa66b88004f7a290d8911081a23d4ab4abb9501a72"
+  },
+  {
+    "path": "knowledge/architecture/canonical-person-continuity-control-and-data-disposition.md",
+    "bytes": 15776,
+    "lines": 158,
+    "sha256": "a682f12fbf292d3e180086c17ca6aea7612ffac5f25c8cf01fa69d6a6f9fcd92"
+  },
+  {
+    "path": "knowledge/architecture/consistency-and-failure-model.md",
+    "bytes": 33594,
+    "lines": 203,
+    "sha256": "1ffb9f1be0bf2727078e1f4721508857bb18e6903eb64aa6a9a597498e395a6c"
+  },
+  {
+    "path": "knowledge/architecture/contextual-explanation-contract.md",
+    "bytes": 16778,
+    "lines": 114,
+    "sha256": "35c53f080cd66c70f6344ec9d4d36212c8e7f97c20a9652984d3fd9661ba903d"
+  },
+  {
+    "path": "knowledge/architecture/control-metadata-bootstrap-and-recovery.md",
+    "bytes": 40740,
+    "lines": 187,
+    "sha256": "df58f83a8b50489ad94d5e4fb5a6a0f2b5becd2282fb9eb2ccfd22b746a3a979"
+  },
+  {
+    "path": "knowledge/architecture/derivation-view-and-rebuild.md",
+    "bytes": 37989,
+    "lines": 195,
+    "sha256": "845eccb8f93d512e6fe1801e91fbc61151e9fc74bd50ddfa8656b30037b0c2fd"
+  },
+  {
+    "path": "knowledge/architecture/event-delivery-security-and-control-notices.md",
+    "bytes": 39807,
+    "lines": 198,
+    "sha256": "f0c09ee89c2e62635ad9062082d37280661b3741b5bcd7da7d5eb472fe97ebca"
+  },
+  {
+    "path": "knowledge/architecture/identity-context-and-external-account-binding.md",
+    "bytes": 38858,
+    "lines": 226,
+    "sha256": "52d9349129b001318b6f62ad4d8160dca0ef970469ea10b2dcba6f9346569974"
+  },
+  {
+    "path": "knowledge/architecture/information-flow-and-disclosure-enforcement.md",
+    "bytes": 21099,
+    "lines": 119,
+    "sha256": "63e70f5df1b9cef9755bc083df237c554193f7d34d1eaa8de0c127cab1cfeb11"
+  },
+  {
+    "path": "knowledge/architecture/ledger-graph-and-projection-runtime.md",
+    "bytes": 14959,
+    "lines": 97,
+    "sha256": "757ead9331b068bb14ddf297a241e5cf2df1809adcd2c30c2e624634bd5b6a37"
+  },
+  {
+    "path": "knowledge/architecture/module-interface-catalog.md",
+    "bytes": 47751,
+    "lines": 198,
+    "sha256": "e6ee8a6f484133b8bed4154107bd5c7b4442c8ca800f325f3eb74d3208d37e10"
+  },
+  {
+    "path": "knowledge/architecture/multi-application-integration-protocol-decision.md",
+    "bytes": 45714,
+    "lines": 244,
+    "sha256": "4c8d5fe7494c3a34ab26455d81a9d6482f0c655db4f4873d8597e2f8ef965f8b"
+  },
+  {
+    "path": "knowledge/architecture/oauth-delegation-and-grant-lifecycle.md",
+    "bytes": 33809,
+    "lines": 141,
+    "sha256": "29476a071fb0b8c6bfb05e485241b8751fd351a07a2c9ed1436e3c1d36db6e92"
+  },
+  {
+    "path": "knowledge/architecture/operation-receipt-and-effect-lifecycle.md",
+    "bytes": 16952,
+    "lines": 162,
+    "sha256": "515dc7ed45da942716ca14aa7bcb4a651ff234a2fa0cf9b96d90e7aef2c10dc0"
+  },
+  {
+    "path": "knowledge/architecture/participation-epoch-lifecycle.md",
+    "bytes": 13533,
+    "lines": 107,
+    "sha256": "da46bd6b6f25e4730e5e35ba953a7b54e3c567015161a52cefb502ccc9ada541"
+  },
+  {
+    "path": "knowledge/architecture/primary-language-decision.md",
+    "bytes": 13226,
+    "lines": 92,
+    "sha256": "ebf739b4f5d5ffa43ed6de15b95a9486003ced21d339f24e3a883c7798f3f2e0"
+  },
+  {
+    "path": "knowledge/architecture/projection-and-selective-disclosure.md",
+    "bytes": 22240,
+    "lines": 121,
+    "sha256": "d3b5f2ea81c1ce31464af823b4c0021be969284dc39cee05ed57dac0bd0553d6"
+  },
+  {
+    "path": "knowledge/architecture/recipient-assurance-evidence-and-lifecycle.md",
+    "bytes": 13465,
+    "lines": 93,
+    "sha256": "129132da5ec6146823cb84415aa7d1973c2aa55473ed634b879a73355471e8e6"
+  },
+  {
+    "path": "knowledge/architecture/runtime-http-and-worker-execution-decision.md",
+    "bytes": 21415,
+    "lines": 191,
+    "sha256": "b789e23ebc025c30dabed4281086662aafb4ac8afaeb45e2bd59c559c4375299"
+  },
+  {
+    "path": "knowledge/architecture/system-context-and-module-map.md",
+    "bytes": 24446,
+    "lines": 116,
+    "sha256": "88016e70e5f943683f09bebc420e0418e948af0701c0cd1573407d46b357b263"
+  },
+  {
+    "path": "knowledge/architecture/technology-selection-and-polyglot-policy.md",
+    "bytes": 11896,
+    "lines": 96,
+    "sha256": "69fe0d7e29899941b95169b469a311476edbd30b8e0a74658953bb30d1a77f6a"
+  },
+  {
+    "path": "knowledge/architecture/tenant-and-application-registry.md",
+    "bytes": 15704,
+    "lines": 110,
+    "sha256": "7bcf86e7836289d3beff64bf6211115a18fde7047168bc874cc1eb9c0d89767b"
+  },
+  {
+    "path": "knowledge/evidence/activity-spectrum.md",
+    "bytes": 5041,
+    "lines": 47,
+    "sha256": "d0e225011b7abb27e23fec8abdc389a20a2caf4f5014cb9d893c22e9183b8ade"
+  },
+  {
+    "path": "knowledge/evidence/attribution-and-assistance.md",
+    "bytes": 1790,
+    "lines": 24,
+    "sha256": "4866b224303f14f56dd79acfb6bb729695d60c4da9702363081379a697e08042"
+  },
+  {
+    "path": "knowledge/evidence/authority-and-claims.md",
+    "bytes": 7250,
+    "lines": 72,
+    "sha256": "4f56292606da8ed08de4256b4e7bc007dd09aac7df49c75ed2025d31e98e91fa"
+  },
+  {
+    "path": "knowledge/evidence/claim-lifecycle.md",
+    "bytes": 14115,
+    "lines": 68,
+    "sha256": "d6ea7895651ed637808d7ac5f2dd53fc987b790d3819d42046606bd0675d6e98"
+  },
+  {
+    "path": "knowledge/evidence/collective-contribution.md",
+    "bytes": 1796,
+    "lines": 23,
+    "sha256": "c5ff5aa52a18120eead185ab46a0e299eae47568b5cf9dbfdcbb10f1a0d6de42"
+  },
+  {
+    "path": "knowledge/evidence/community-authority.md",
+    "bytes": 4970,
+    "lines": 53,
+    "sha256": "49ac16758746f4da9842993f63ae5ad3d44ce5fd5a32975a18698a0c23786ccb"
+  },
+  {
+    "path": "knowledge/evidence/dispute-due-process.md",
+    "bytes": 5182,
+    "lines": 41,
+    "sha256": "dc0061c0869201b323dcedb29d9c15af13c940382ebff0359217ac968d95e89a"
+  },
+  {
+    "path": "knowledge/evidence/evidence-kinds.md",
+    "bytes": 5154,
+    "lines": 57,
+    "sha256": "76e043b5a4103661829a1ff0483f7070ebed9fd569c7429fae0753b3111c987f"
+  },
+  {
+    "path": "knowledge/evidence/semantic-portability.md",
+    "bytes": 2311,
+    "lines": 35,
+    "sha256": "87680c89b1a9f2e80b523bc0998fc267a9f094ae4f81cbc67fb03a8c2de8364b"
+  },
+  {
+    "path": "knowledge/evidence/standing-successor-v6-publication-platforms.md",
+    "bytes": 1628,
+    "lines": 40,
+    "sha256": "33a5ae5045044f50aac3bf2502f7b1e2a769575dfb4eebe200d31bf86a012c28"
+  },
+  {
+    "path": "knowledge/governance/constitutional-governance.md",
+    "bytes": 12905,
+    "lines": 82,
+    "sha256": "0de82cc4d4a9fcbba05f1090f44d7e2fe85107df0703cccdef18ea22d8f653a8"
+  },
+  {
+    "path": "knowledge/governance/decision-rights.md",
+    "bytes": 18365,
+    "lines": 80,
+    "sha256": "b93fcac68cfc24c3c93301f0c78d28f9a1fa49a7e2bf58fe7a5f217132b823ad"
+  },
+  {
+    "path": "knowledge/governance/standing-method-governance.md",
+    "bytes": 17293,
+    "lines": 114,
+    "sha256": "396fb878ac2631554b80c0638064334f92a0c4fd5ae834b5ec9ea763a51e1080"
+  },
+  {
+    "path": "knowledge/index.md",
+    "bytes": 47813,
+    "lines": 247,
+    "sha256": "11293800209eb3d59748ce831cba801bcf3890982c2724ed570f7b50b3a9fcee"
+  },
+  {
+    "path": "knowledge/log.md",
+    "bytes": 73335,
+    "lines": 172,
+    "sha256": "5ebba91a0837edd270c7c2ae6b6e37b7b71a951fcf48a4769ba3cc886ca95bc3"
+  },
+  {
+    "path": "knowledge/okf.json",
+    "bytes": 347,
+    "lines": 10,
+    "sha256": "f6fa6d46c2bde1bdd9b06741e212d3ff5cdab0cd37372c8108c14521059ca10d"
+  },
+  {
+    "path": "knowledge/ontology/cross-vocabulary-mappings.md",
+    "bytes": 2734,
+    "lines": 33,
+    "sha256": "b8b225462dfa87260f587530ae8057cc24e294d2db3ff5759d61539c1b9bdaa8"
+  },
+  {
+    "path": "knowledge/ontology/esco-vocabulary-pack.md",
+    "bytes": 2856,
+    "lines": 38,
+    "sha256": "5a656081d964bd886f19a01c115dcaa04ef5aa6d9cf4b374bb6b482c0a780404"
+  },
+  {
+    "path": "knowledge/ontology/semantic-path-composition.md",
+    "bytes": 7097,
+    "lines": 59,
+    "sha256": "e54536d5e47bd57f5b22e2dc5b4024871082dcbadeb3cbb2ba52ddd76493854c"
+  },
+  {
+    "path": "knowledge/ontology/semantic-routing.md",
+    "bytes": 3233,
+    "lines": 45,
+    "sha256": "f35699bbb93e3386a2b0e2515f46f5ae519c2cdb7bccd84b796781d59e4e09bb"
+  },
+  {
+    "path": "knowledge/operations/abuse-safety-and-incident-response.md",
+    "bytes": 18041,
+    "lines": 107,
+    "sha256": "196df9b478c38cd25543dbed290463f6ca498062a554345f89926d7994bb2fb4"
+  },
+  {
+    "path": "knowledge/operations/audit-evidence-and-accountability.md",
+    "bytes": 12130,
+    "lines": 87,
+    "sha256": "5556f7b73a076fd10eec877f8d676e08afbe461a9fa211398364ea9c9d0154e1"
+  },
+  {
+    "path": "knowledge/operations/compliance-accessibility-and-assurance.md",
+    "bytes": 15368,
+    "lines": 100,
+    "sha256": "4e9e669c5b71b155d14b7c4c045e647f01b6ac01852500876732b50e3351a037"
+  },
+  {
+    "path": "knowledge/operations/cryptographic-key-and-secret-custody.md",
+    "bytes": 13956,
+    "lines": 89,
+    "sha256": "625ffa4b2b2a55cd8811d584d7f268fff0e17750ee6398fe8344b78f6f21fb68"
+  },
+  {
+    "path": "knowledge/operations/data-governance-residency-and-lifecycle.md",
+    "bytes": 18764,
+    "lines": 102,
+    "sha256": "f6989ddcbb39460ee3eb5cb5d94bda49127f6e5c8e9e5f554bf90567fe2940cd"
+  },
+  {
+    "path": "knowledge/operations/deployment-configuration-and-change.md",
+    "bytes": 9865,
+    "lines": 86,
+    "sha256": "b8d78f5f682ae051d5590b5fd2d2e4bf50a0964c3b4543241bc89f5755fc9fbd"
+  },
+  {
+    "path": "knowledge/operations/disaster-recovery-and-continuity.md",
+    "bytes": 9540,
+    "lines": 86,
+    "sha256": "b4bf36aaa18d0ad071eb6ee5cd742f0c9654cefa4328571cde98dda1aff800f1"
+  },
+  {
+    "path": "knowledge/operations/method-release-and-live-tuning.md",
+    "bytes": 19610,
+    "lines": 110,
+    "sha256": "1b1dd72b04c6637a71eb626be72b7379eacef1c5fd13b15b2b874d76c00224f7"
+  },
+  {
+    "path": "knowledge/operations/operational-ownership-and-support.md",
+    "bytes": 8968,
+    "lines": 87,
+    "sha256": "43b5ccc0a09679f26360981cb4862711e44f218c13050537fdd680e9602a2416"
+  },
+  {
+    "path": "knowledge/operations/production-readiness-checklist.md",
+    "bytes": 29951,
+    "lines": 110,
+    "sha256": "b3724eba921bed776e5b73d5ef3b5edc5a29b5deb7313709e4ae352e6fbced31"
+  },
+  {
+    "path": "knowledge/operations/propagation-observability-and-attack-monitoring.md",
+    "bytes": 30032,
+    "lines": 122,
+    "sha256": "f2cb8293eb37c81ed1fdb82dc11010eefd222c05630bfa7d5d54cfee40363ff2"
+  },
+  {
+    "path": "knowledge/operations/reliability-observability-and-capacity.md",
+    "bytes": 11757,
+    "lines": 90,
+    "sha256": "88e51da858aec12c506fc81beb784e1335f94b222a4945e0b7f35d8294b80438"
+  },
+  {
+    "path": "knowledge/operations/security-and-privacy-engineering.md",
+    "bytes": 19529,
+    "lines": 121,
+    "sha256": "1d79b5a941f1aea7667bbba1c8a7735bbb69dc4fe121c426b4fb0d8ff5d028fa"
+  },
+  {
+    "path": "knowledge/operations/software-supply-chain-and-delivery.md",
+    "bytes": 9269,
+    "lines": 75,
+    "sha256": "460cad932b97198dd0e2c0e6b8f52d20bfd5d12aa9dbfbee8f65def35b0edfb8"
+  },
+  {
+    "path": "knowledge/operations/standing-successor-v6-external-operator-handbook.md",
+    "bytes": 23866,
+    "lines": 193,
+    "sha256": "93983bff4bdf01e2a8fcccf49894b42aa6b12e9b7f6250bb690ad2e9d185853e"
+  },
+  {
+    "path": "knowledge/operations/verification-and-test-evidence.md",
+    "bytes": 9720,
+    "lines": 91,
+    "sha256": "e5cafb25e658d249e619c820c667c3585d5ef18f97f9756c4633de866a15fec0"
+  },
+  {
+    "path": "knowledge/passport/coverage-and-unobserved-contribution.md",
+    "bytes": 3399,
+    "lines": 41,
+    "sha256": "37ed2ff7398c142388301e98535b2b7ebf013200b685d9be6313c4554bc9f335"
+  },
+  {
+    "path": "knowledge/passport/identity-plurality.md",
+    "bytes": 3348,
+    "lines": 26,
+    "sha256": "74276fc042362358218891be5f00f49ebea32a932b87ceccd343a1fa2161f157"
+  },
+  {
+    "path": "knowledge/passport/living-passport.md",
+    "bytes": 4532,
+    "lines": 45,
+    "sha256": "664473c156e95ebd9b3a61301092b713b3c89867cb4669751fb1fa33e09f8536"
+  },
+  {
+    "path": "knowledge/passport/passport-admission.md",
+    "bytes": 2075,
+    "lines": 25,
+    "sha256": "a81cc23f6894636933b65864e8eb2b92581eb816368f82e157b91652d0fc7beb"
+  },
+  {
+    "path": "knowledge/passport/person-controlled-disclosure.md",
+    "bytes": 5960,
+    "lines": 56,
+    "sha256": "7b5fab61e9abdf08fd3e85795708d9a58c66bd0f612630aa35528aad1b13f06b"
+  },
+  {
+    "path": "knowledge/passport/purpose-profile-and-materiality.md",
+    "bytes": 5384,
+    "lines": 44,
+    "sha256": "55fa22b3c8267e9bee0f1a5fa5a52331f9de8efb7dca4d2f2adf21812da65f94"
+  },
+  {
+    "path": "knowledge/passport/recipient-duties.md",
+    "bytes": 5469,
+    "lines": 48,
+    "sha256": "1278d812f1011cf2c270f0425c0a0ca5295210400cc21964760b39a1c16fff65"
+  },
+  {
+    "path": "knowledge/passport/retention-erasure-and-exit.md",
+    "bytes": 4378,
+    "lines": 41,
+    "sha256": "be59edfaabf3a772b3082f6ae1c72f31f611162fdee92c3c1b4b77d7fc3ae4e5"
+  },
+  {
+    "path": "knowledge/passport/three-clocks.md",
+    "bytes": 3486,
+    "lines": 42,
+    "sha256": "ae9a51f9e9c3307ad7f550ee5e360806908db8620547e3883995133eb36917cd"
+  },
+  {
+    "path": "knowledge/prior-art/api-event-and-versioning-research.md",
+    "bytes": 16346,
+    "lines": 131,
+    "sha256": "2590ea2836fe8c407b88d0deafb41aa45abcd39110a121d6bef6042d82656569"
+  },
+  {
+    "path": "knowledge/prior-art/authentication-and-cryptography-research.md",
+    "bytes": 15136,
+    "lines": 117,
+    "sha256": "652b4ba56c2432bcc1d5870ab08929beb907225b0b56fd359043990307011a2a"
+  },
+  {
+    "path": "knowledge/prior-art/cold-adversarial-review-reconciliation.md",
+    "bytes": 13070,
+    "lines": 61,
+    "sha256": "724ba366a319d953404a4fa41703e1904dc3e01d3340fc4dbfc16b8e5b6a210f"
+  },
+  {
+    "path": "knowledge/prior-art/cold-review-37b8017-reconciliation.md",
+    "bytes": 7271,
+    "lines": 47,
+    "sha256": "fad1e162bfb597f803069a631a4d114d2dea899d2e1a167a8509a1aca30b0c76"
+  },
+  {
+    "path": "knowledge/prior-art/cold-review-635630f-reconciliation.md",
+    "bytes": 6317,
+    "lines": 45,
+    "sha256": "1e7fef27628a144146ebc174101985b80a15c196e3cb033bb15d2a5de4809908"
+  },
+  {
+    "path": "knowledge/prior-art/cold-review-d97594f-reconciliation.md",
+    "bytes": 5675,
+    "lines": 44,
+    "sha256": "e734c493c88adc9d78ff852549a1ce0b1c5877981cb1145d45253d7c6c801cb7"
+  },
+  {
+    "path": "knowledge/prior-art/cold-review-e79bd4d-reconciliation.md",
+    "bytes": 4518,
+    "lines": 43,
+    "sha256": "5cb96cdec91f879ed004a0aa5801fd1f181973a6ce4c824c2b65b692948d6ba4"
+  },
+  {
+    "path": "knowledge/prior-art/cold-review-reconciliation.md",
+    "bytes": 6673,
+    "lines": 53,
+    "sha256": "28418a0252c47ba197aed0ab3a7c814773edb1ad385be59fcd0967737578bac1"
+  },
+  {
+    "path": "knowledge/prior-art/esco-grid-lineage.md",
+    "bytes": 2142,
+    "lines": 38,
+    "sha256": "794adf7006b057f455d2bf4f5a8f0843cd0a378b0d6d35f2e43121dd51c58881"
+  },
+  {
+    "path": "knowledge/prior-art/final-cold-review-a9919e5-reconciliation.md",
+    "bytes": 6051,
+    "lines": 35,
+    "sha256": "27d3ed9c5da75de78ffe17e0b4b7709a19645f1478417dbdbdb6359fa443f2c9"
+  },
+  {
+    "path": "knowledge/prior-art/final-identity-integration-review-7f2351b-reconciliation.md",
+    "bytes": 6606,
+    "lines": 48,
+    "sha256": "dccc28db1f01f4236701d39004befc18376001fae02e59349b67a20809f13da0"
+  },
+  {
+    "path": "knowledge/prior-art/final-review-afed716-entry-decision.md",
+    "bytes": 3493,
+    "lines": 45,
+    "sha256": "a1efc6ba608d37047cd6a155559d1b7bbad84caad8d30ce4ecc1bbea3c36fde8"
+  },
+  {
+    "path": "knowledge/prior-art/first-consumer-lessons.md",
+    "bytes": 6204,
+    "lines": 49,
+    "sha256": "487ecdaac9d5895e78901bcfec96315cc9bc48e594a4c2ba6fce7e2667de56e9"
+  },
+  {
+    "path": "knowledge/prior-art/fresh-cold-review-reconciliation.md",
+    "bytes": 7542,
+    "lines": 43,
+    "sha256": "ac600a568620f63ea338f2af437ece0e0e140fcb0b501eba984b3ba49ad57c65"
+  },
+  {
+    "path": "knowledge/prior-art/grid-lineage.md",
+    "bytes": 5011,
+    "lines": 54,
+    "sha256": "0146502dd9689b32d9ddb52b6c5bff0d71bd48160d9542903454a5a075ed4c3c"
+  },
+  {
+    "path": "knowledge/prior-art/identity-integration-review-3a7db4e-reconciliation.md",
+    "bytes": 7040,
+    "lines": 49,
+    "sha256": "2f4426e8884b5d89a25243602f481b1d9a09908d3b89255d956782f9364fde81"
+  },
+  {
+    "path": "knowledge/prior-art/immutable-cold-review-reconciliation.md",
+    "bytes": 4315,
+    "lines": 34,
+    "sha256": "a5fcb5849a62c045926efa78f6dcfc0683c63164696e490667ceb829a3f44acf"
+  },
+  {
+    "path": "knowledge/prior-art/inheritance-register.md",
+    "bytes": 8829,
+    "lines": 52,
+    "sha256": "7305497d4b846e86fabf6d1aa67a29c7589cf7fe5d9955a623d0c909c1e2f03c"
+  },
+  {
+    "path": "knowledge/prior-art/integration-protocol-review-b9a542c-reconciliation.md",
+    "bytes": 6232,
+    "lines": 48,
+    "sha256": "13f5a6b066886c47d87862a81c3cf98fdbe560df3cbb5f07331b345ded9044d8"
+  },
+  {
+    "path": "knowledge/prior-art/persistence-and-transaction-research.md",
+    "bytes": 18992,
+    "lines": 162,
+    "sha256": "e993c1b2fa915e5fda23b103770e42f9521aa401596a058a24302f24e6b660c1"
+  },
+  {
+    "path": "knowledge/prior-art/primary-language-research.md",
+    "bytes": 15576,
+    "lines": 138,
+    "sha256": "2f77e8c1bd9528493d86fb5737bf85761460f77892aeaf5248ca6cd57c5bcda0"
+  },
+  {
+    "path": "knowledge/prior-art/production-review-419b97e-entry-decision.md",
+    "bytes": 3963,
+    "lines": 40,
+    "sha256": "6c39b41585b1a2b8fc20550b78d31a4232fbce72ad9d966c7542ca6082503468"
+  },
+  {
+    "path": "knowledge/prior-art/raya-lineage.md",
+    "bytes": 3344,
+    "lines": 40,
+    "sha256": "d88d004ed20cc61d03bdf571faec8418c965e56368c908e40289f9f137eeb4cc"
+  },
+  {
+    "path": "knowledge/prior-art/reference-architecture-research.md",
+    "bytes": 24115,
+    "lines": 200,
+    "sha256": "39630affb5c3d3918d98d0642ff98bbaf751debc37697b5dc5ab692939787db8"
+  },
+  {
+    "path": "knowledge/prior-art/reference-architecture-review-4f25c22-reconciliation.md",
+    "bytes": 7660,
+    "lines": 49,
+    "sha256": "673d5aa822bb084988f6609c59b8caee9d3af132d9199b4448ed6974f4dd726d"
+  },
+  {
+    "path": "knowledge/prior-art/reference-architecture-review-de06248-entry-decision.md",
+    "bytes": 6294,
+    "lines": 49,
+    "sha256": "f4c6a903148c95ff34a649e695a7f7538eedd9b2caff898511a79986d9f1ffa3"
+  },
+  {
+    "path": "knowledge/prior-art/reference-architecture-review-ec2d3a7-reconciliation.md",
+    "bytes": 8800,
+    "lines": 56,
+    "sha256": "ea3bf7766c792f904d13aa56cacf0b40796d74c4dfa0efa4df7a58102c3b56dd"
+  },
+  {
+    "path": "knowledge/prior-art/runtime-and-service-execution-research.md",
+    "bytes": 17875,
+    "lines": 172,
+    "sha256": "0e89cea6d757a5d2e3f92546c2a3daa90d50452bcc7d0531683531f05f528bd9"
+  },
+  {
+    "path": "knowledge/prior-art/standing-comparator-execution-research.md",
+    "bytes": 12392,
+    "lines": 93,
+    "sha256": "463eb169d202a81a8e18e6a8f24a0ff356738840be0f24d145d77869f60d4780"
+  },
+  {
+    "path": "knowledge/prior-art/standing-propagation-cold-review-reconciliation.md",
+    "bytes": 8242,
+    "lines": 45,
+    "sha256": "a006eafa3a893acd674ce949b1e45b5e0dd049859156c50338f77406a095ceb5"
+  },
+  {
+    "path": "knowledge/prior-art/standing-propagation-final-cold-review-reconciliation.md",
+    "bytes": 4490,
+    "lines": 41,
+    "sha256": "2e49b6267fd8c2d0ef54ec8504f4e95327222241427cc66a2a0b260ba81c52b7"
+  },
+  {
+    "path": "knowledge/prior-art/standing-propagation-renewed-cold-review-reconciliation.md",
+    "bytes": 6504,
+    "lines": 40,
+    "sha256": "54d61fc0a1bd611a82f7ed4f9483963a96b6de8e48d7b141682c565dc092aae6"
+  },
+  {
+    "path": "knowledge/prior-art/standing-propagation-selection-research.md",
+    "bytes": 36501,
+    "lines": 217,
+    "sha256": "3e737660933def510675fd63fcb4574f77985ba49cbae6e8ea9b98a601218549"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-cold-review-ea527fc-reconciliation.md",
+    "bytes": 5758,
+    "lines": 54,
+    "sha256": "5dd5ffe5a19910807dfa122a2f25ac3f30343e64c8652abc9bfc6ca0e04a11f6"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-cold-review-prior-art-audit.md",
+    "bytes": 7023,
+    "lines": 68,
+    "sha256": "11fa4885ea26481556c60cf784f70711b824449558b05e895410a7634dbed3bb"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-replacement-freeze.md",
+    "bytes": 5526,
+    "lines": 47,
+    "sha256": "ff81646cbffba2bd1537537101dc544fd072ba0dd9bf9e78472afde82bede80e"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-replacement-semantics-research.md",
+    "bytes": 6141,
+    "lines": 67,
+    "sha256": "693b0c802325e48b9e0dfa7dd2a497a9c77937a6fe5c0e6595bd15381d411f1e"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-v3-review-reconciliation.md",
+    "bytes": 5666,
+    "lines": 50,
+    "sha256": "03b70c5be1637e3735efddded944bcf6178bbb47d7e3c325b2ebbf2330a849fc"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-v4-authority-provenance-research.md",
+    "bytes": 5266,
+    "lines": 56,
+    "sha256": "9b5abb4ccbb8095bda841d96d44b3a0dc331d2cb9f1b775d3c2dd19259fd8094"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-v4-repair-register.md",
+    "bytes": 4659,
+    "lines": 43,
+    "sha256": "c3c91e9ed696aeb2a156c753068bd66fc4d104147332a34c5f0b9354d06c78f4"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-v4-review-reconciliation.md",
+    "bytes": 4485,
+    "lines": 44,
+    "sha256": "8c0e54e0b1d524009b564f9e6b1a95bed2b01df6c9525a026a7113479c66241e"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-v5-review-reconciliation.md",
+    "bytes": 5005,
+    "lines": 39,
+    "sha256": "dffee73b31e5afd1370e76824f7532a6b5963863a048b0e18cf426789abe45fd"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-v6-custody-audit-research.md",
+    "bytes": 7042,
+    "lines": 61,
+    "sha256": "fdd298640427d2e8d9a69a944401e83dc330a4fee376214e4d3c485d381f639a"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-v6-independent-custody-design.md",
+    "bytes": 19444,
+    "lines": 296,
+    "sha256": "6e377268f489ecc1abb1a1dec72b08df679a988311f76f9b32ad333163f30d29"
+  },
+  {
+    "path": "knowledge/prior-art/standing-successor-v6-review-reconciliation.md",
+    "bytes": 5108,
+    "lines": 59,
+    "sha256": "c95940ffb728cb82dea7d817f795fee7dd5740adc904427f6d2ff0ee03858f90"
+  },
+  {
+    "path": "knowledge/prior-art/trust-propagation-research.md",
+    "bytes": 7269,
+    "lines": 67,
+    "sha256": "f8361be2afb4b29d1b5d884977a3264bfaea94b4137af598f7e71986cb16c1ef"
+  },
+  {
+    "path": "knowledge/prior-art/trust-rebase-register.md",
+    "bytes": 7972,
+    "lines": 58,
+    "sha256": "49e4b5ddda69e2e4b3447cac79f1553962d3a7f541e1c5e693e977bb19ad9957"
+  },
+  {
+    "path": "knowledge/rating/admissible-rating-questions.md",
+    "bytes": 3038,
+    "lines": 32,
+    "sha256": "3a4948e900ffeb9901252e8c62ba65389727a7918fd975ee77057fdb2ce7435c"
+  },
+  {
+    "path": "knowledge/rating/attack-model.md",
+    "bytes": 14807,
+    "lines": 68,
+    "sha256": "c622f734e45f0f60ccb6c568d5bdf7c8b3b611ea8e29775b97137e5040d6481f"
+  },
+  {
+    "path": "knowledge/rating/progressive-disclosure.md",
+    "bytes": 6890,
+    "lines": 85,
+    "sha256": "9b2e9efb400d335a9d35132176b3cd039603af51b5597947ac6b899acc9a6af6"
+  },
+  {
+    "path": "knowledge/rating/rating-form-open-question.md",
+    "bytes": 8544,
+    "lines": 60,
+    "sha256": "0df91f223ba2d9014323319c67592f76c4bc691e0c2944d5561931c3e2255d76"
+  },
+  {
+    "path": "knowledge/rating/rating-principles.md",
+    "bytes": 8364,
+    "lines": 69,
+    "sha256": "9d38d261ee9bd8a0779da4724da5798a6b107fb2028b0610f70b6c2715a52b5d"
+  },
+  {
+    "path": "knowledge/rating/rating-vocabulary.md",
+    "bytes": 3245,
+    "lines": 32,
+    "sha256": "0679ba9c22b8319b2d31191e3b19328070c9844de5666a7e89106e3771772dbc"
+  },
+  {
+    "path": "knowledge/rating/raya-rating-form-evaluation.md",
+    "bytes": 16722,
+    "lines": 91,
+    "sha256": "b599534a5d8a5c1bedf4724dc43fb22f354f528a93194519616c250b34f3801e"
+  },
+  {
+    "path": "knowledge/references/authentication-arxiv-search-ledger-2026-08-28.md",
+    "bytes": 7850,
+    "lines": 71,
+    "sha256": "745c9a211158035376b07d4061f9d4c2dce95069634cd5917c9c17ee9ae56f72"
+  },
+  {
+    "path": "knowledge/references/grid-first-consumer.txt",
+    "bytes": 6225,
+    "lines": 106,
+    "sha256": "0a2d0979d0ae2b07ec1da04850d43bc5309c13109bf352f8e03ec60094ca1075"
+  },
+  {
+    "path": "knowledge/references/integration-protocol-arxiv-search-ledger-2026-08-28.md",
+    "bytes": 8396,
+    "lines": 92,
+    "sha256": "068844ec4587774d442fb4a466b3068e4e2b5a85dc1ecea8ae80a9d1a7f98325"
+  },
+  {
+    "path": "knowledge/references/persistence-arxiv-search-ledger-2026-08-27.md",
+    "bytes": 13873,
+    "lines": 82,
+    "sha256": "54e0edaa471414214781421eb036817a77858241f2c53c42ac21b45bcf3cd5f9"
+  },
+  {
+    "path": "knowledge/references/persistence-rust-ecosystem-snapshot-2026-08-27.md",
+    "bytes": 8833,
+    "lines": 48,
+    "sha256": "d283b58ef5f7e4e74c3e6724d649497801d1454c5b64baa717312e9066c82d1b"
+  },
+  {
+    "path": "knowledge/references/primary-language-arxiv-search-ledger-2026-08-27.md",
+    "bytes": 8557,
+    "lines": 64,
+    "sha256": "e54337c89d2917e2d447a1ceeb29391cde9c6a4c137dc8c019e28be810659a65"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-cold-adversarial-review-37b8017.md",
+    "bytes": 46540,
+    "lines": 395,
+    "sha256": "99c3ac2d66843efc1753ddf5891d522621b5438254ecb03012562bbe8a9fa81e"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-cold-adversarial-review-635630f.md",
+    "bytes": 33939,
+    "lines": 306,
+    "sha256": "ab6f4cb5e699f02862d3d670dfca108525f77087429f0f55dfb569078c0c6904"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-cold-adversarial-review-e79bd4d.md",
+    "bytes": 40451,
+    "lines": 448,
+    "sha256": "384c616d696e0ae74e5529089d6fbb79285b996e39ead9c89d6febff904e7762"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-cold-adversarial-review.md",
+    "bytes": 126551,
+    "lines": 1098,
+    "sha256": "f994eb98cee487a778266fc0df5b64c677f934200315e6812c5da44a28b98d19"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-cold-review-afed716.md",
+    "bytes": 48911,
+    "lines": 456,
+    "sha256": "482da8c230273595c7373407002f754239bca020f84bdb972564f5138fa30eca"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-cold-review-d97594f.md",
+    "bytes": 57333,
+    "lines": 444,
+    "sha256": "c7c972700863deda070f63332544d8803274b502c7294c6a5c183165e1f4b1b3"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-final-cold-adversarial-review.md",
+    "bytes": 44957,
+    "lines": 432,
+    "sha256": "454fa34d75afc7d1b070c38a023d25d6b206710b37ea2d5dd189f8e1c8dda504"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-final-cold-review-a9919e5.md",
+    "bytes": 55487,
+    "lines": 385,
+    "sha256": "78d5a6b9b95cb0ac35556e9328124eb23329915cfe6f98d33aad33675ed0aaf8"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-final-identity-integration-cold-review-7f2351b.md",
+    "bytes": 43860,
+    "lines": 708,
+    "sha256": "3d3fdb40d9b62db6357a92632f7f6507d0815c202d5faad663ea724b0b3c4a04"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-identity-integration-cold-review-3a7db4e.md",
+    "bytes": 38371,
+    "lines": 682,
+    "sha256": "102dfae0ba246db0523005905c6831d00a94f5fdf7cf10ea9f06a9ed3279525f"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-immutable-cold-review.md",
+    "bytes": 49029,
+    "lines": 465,
+    "sha256": "480deb4609592917af738dc2704d1f3c97f37d9ac789952ffc9723b5354fa4d4"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-integration-protocol-cold-review-b9a542c.md",
+    "bytes": 45043,
+    "lines": 329,
+    "sha256": "55d2493b7366f82fbd4548efd4ecf3b3f3438e481a96d2bb3edd2b4ffd947103"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-production-cold-review-419b97e.md",
+    "bytes": 35639,
+    "lines": 385,
+    "sha256": "2e533ec2ddde2192fce06a2bf7928697e667dc4174feb8590c412979c1ccbae0"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-reference-architecture-cold-review-ec2d3a7.md",
+    "bytes": 35676,
+    "lines": 280,
+    "sha256": "a017619c66c86e7a6661de97c8147dc712ed40e9ab15a17cbcd2b353a6629ed5"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-reference-architecture-re-review-4f25c22.md",
+    "bytes": 40904,
+    "lines": 282,
+    "sha256": "410646b96eb984f3be5bf3e8c45e70e29fa0edff99a4e2f7cb289dc95b09aa3a"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-reference-architecture-third-cold-review-de06248.md",
+    "bytes": 33260,
+    "lines": 231,
+    "sha256": "a0099c8e38792d7f70c3f1148fc4bb0319d946d797bb5bd95eb9f3938bb72eb7"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-standing-propagation-cold-review-7b7c1bc.md",
+    "bytes": 28232,
+    "lines": 240,
+    "sha256": "2b96bdadab75f20be4a545e03fdd2035846eb74571cd1f4086f86fcef4cd4097"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-standing-propagation-final-cold-review-33adfd9.md",
+    "bytes": 43355,
+    "lines": 362,
+    "sha256": "2ca52faa7d72aabfbcbbb4c410947154ebc25b8b98f5edff242ceb1a51004ad1"
+  },
+  {
+    "path": "knowledge/references/ratahq-okf-0.2-standing-propagation-renewed-cold-review-46eaabb.md",
+    "bytes": 30247,
+    "lines": 245,
+    "sha256": "a95aa5dcc666fefea0175711b9511ad0a8d14a1ee6ee3e2c07c45d2010f7302c"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-cold-review-ea527fc.md",
+    "bytes": 19044,
+    "lines": 195,
+    "sha256": "eec08c1089037060b8b140e3aecdea6085271a9c95ce771e9bc88f6cf5545bf7"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v3-code-review-ae3bf0c.md",
+    "bytes": 9804,
+    "lines": 39,
+    "sha256": "7b878813c0df9ea872453a596b5c5790e97b17a3bea7ee52be3624db16cf196d"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v3-protocol-review-ae3bf0c.md",
+    "bytes": 6453,
+    "lines": 35,
+    "sha256": "6dee4ded474594bfc64edd2e48fb1e3d32c0b81d87b7f0c9c7554aff5b5a9175"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v3-red-team-ae3bf0c.md",
+    "bytes": 6863,
+    "lines": 31,
+    "sha256": "01bba70234e569a1e88ca483457f720c4ddcaa7e38f4f16182c526e9d9c0eae5"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v4-code-review-41e1694.md",
+    "bytes": 1725,
+    "lines": 14,
+    "sha256": "2fc4c7eb9e9eaeae6bbc056ce539b1552091ba6757ce48060c5ff8a1440f54c0"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v4-integrity-review-41e1694.md",
+    "bytes": 2097,
+    "lines": 20,
+    "sha256": "c3b047c6fca85565f03867a6d97dad97ae530dc651390684d8336147b5337eab"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v4-protocol-review-41e1694.md",
+    "bytes": 1718,
+    "lines": 14,
+    "sha256": "5f5538ee61902ba79277ae05e22e42d80e34082064a105d7d24c0e093e147ff8"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v6-audit-review-5a00ba1.md",
+    "bytes": 2581,
+    "lines": 15,
+    "sha256": "517d0ad1f2e4b3a5fdf581196fec3f067526d36a8844cba962922d32a13bc055"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v6-publication-review-5a00ba1.md",
+    "bytes": 2359,
+    "lines": 16,
+    "sha256": "e3b4dfe3b2e6d12b95037eaac8c208d67e9c662872f44bbccec9463f8fa667b9"
+  },
+  {
+    "path": "knowledge/references/ratahq-standing-successor-v6-security-review-5a00ba1.md",
+    "bytes": 2664,
+    "lines": 13,
+    "sha256": "6494216065aec0a79a3fbd90ec59998de657b198ed21e269e563ddcec53a9c86"
+  },
+  {
+    "path": "knowledge/references/runtime-arxiv-search-ledger-2026-08-28.md",
+    "bytes": 9051,
+    "lines": 58,
+    "sha256": "f092c705f75bde5d52811b2a7abc85e5cdc91e31abf9ae49acb40160c8e75f2f"
+  },
+  {
+    "path": "knowledge/references/rust-api-event-ecosystem-snapshot-2026-08-28.md",
+    "bytes": 7144,
+    "lines": 58,
+    "sha256": "ae06d87193c626f9ec64d39b9914656b6387d65b91d06813ecef6749636d53cc"
+  },
+  {
+    "path": "knowledge/references/rust-authentication-crypto-ecosystem-snapshot-2026-08-28.md",
+    "bytes": 6497,
+    "lines": 46,
+    "sha256": "bc5590df5e2de49098792c92930ca8dd7a46c864fc516a8901b31191bb684444"
+  },
+  {
+    "path": "knowledge/references/rust-runtime-ecosystem-snapshot-2026-08-28.md",
+    "bytes": 7211,
+    "lines": 50,
+    "sha256": "53c12d65a5f9b84281478d55aaa47f8b1f052bbc373e937d4e398592582be81f"
+  },
+  {
+    "path": "knowledge/references/standing-comparator-arxiv-search-ledger-2026-08-28.md",
+    "bytes": 8508,
+    "lines": 61,
+    "sha256": "bfaaa528ff557274aec3eea284f22e2ff51b5dcb57131abb9ace07876709dfa8"
+  },
+  {
+    "path": "knowledge/references/standing-propagation-arxiv-search-ledger-2026-08-28.md",
+    "bytes": 70704,
+    "lines": 539,
+    "sha256": "be40ae0759948e6bc3bb2b189399335d78923d5a16cdce2d12c30102cdcc403f"
+  },
+  {
+    "path": "knowledge/trust/architecture-stress-scenarios.md",
+    "bytes": 59582,
+    "lines": 554,
+    "sha256": "3fe1ee8fc8bf3c7fc34939d1079f61eb61e71dadb6c21af1fd2d8a40f189dd60"
+  },
+  {
+    "path": "knowledge/trust/bounded-substantive-assessment.md",
+    "bytes": 4853,
+    "lines": 47,
+    "sha256": "cf9171e31ea0f7fa9c8dc60df1e8b4c4e02c11986f6a214bebc17f2185b6257d"
+  },
+  {
+    "path": "knowledge/trust/common-independence-and-design-lineage.md",
+    "bytes": 9949,
+    "lines": 67,
+    "sha256": "076d350b351f149175cd03b7615e22c8d6f311909a061b48146644f9c00d1ae2"
+  },
+  {
+    "path": "knowledge/trust/direct-experience-transition.md",
+    "bytes": 7497,
+    "lines": 67,
+    "sha256": "d2b054e81baba61da41980d13720885672f7d50a31bc8be60a1963ecca18f1a5"
+  },
+  {
+    "path": "knowledge/trust/disclosure-selection.md",
+    "bytes": 7374,
+    "lines": 53,
+    "sha256": "1375853db27a8720953bd23652e1dd1a29d64601dec7c1b6e16c67467802a0e5"
+  },
+  {
+    "path": "knowledge/trust/edge-application-contract.md",
+    "bytes": 6350,
+    "lines": 54,
+    "sha256": "c018cc8c70ead5aeea4941d4060adab1fd87b9db59797970f4496237d5b6a671"
+  },
+  {
+    "path": "knowledge/trust/evidence-sufficiency.md",
+    "bytes": 4782,
+    "lines": 59,
+    "sha256": "90d62f17a1500fd07f7656817bf75ef36ed13b9e12866704e7b74972f1e85e29"
+  },
+  {
+    "path": "knowledge/trust/first-party-engine-algorithm-register.md",
+    "bytes": 5295,
+    "lines": 100,
+    "sha256": "34e4094e6a130f716ca355861f1ae08ba98419812e107fa8fd2facbb4e70c7cb"
+  },
+  {
+    "path": "knowledge/trust/identity-and-influence-plurality.md",
+    "bytes": 8885,
+    "lines": 65,
+    "sha256": "b323e089c81386ffa2e5d85e0d584aaeab8add58914241e48de0653d8503399f"
+  },
+  {
+    "path": "knowledge/trust/markov-propagation-hypothesis.md",
+    "bytes": 8579,
+    "lines": 62,
+    "sha256": "0c040276e9f36deb47264cc17f280bec1bd2c222d6560db377a4c3e1555f8158"
+  },
+  {
+    "path": "knowledge/trust/negative-and-conflicting-signals.md",
+    "bytes": 8385,
+    "lines": 60,
+    "sha256": "06a78bde8e64915f248a0ab96a6104bc55f365ab35421b8a91c4ef7c52b8a437"
+  },
+  {
+    "path": "knowledge/trust/network-standing.md",
+    "bytes": 14899,
+    "lines": 86,
+    "sha256": "f0da8d55b5da80d4229e25bdd8720f19ce6b9970c9fa64ef7a1de9072776b6d5"
+  },
+  {
+    "path": "knowledge/trust/nonparticipant-and-post-exit.md",
+    "bytes": 6355,
+    "lines": 48,
+    "sha256": "fa35abed0acd9800c2e9d7b75f61190baa4ba0d0d7362bf95ec4bcee86372211"
+  },
+  {
+    "path": "knowledge/trust/projection-lifecycle-delivery.md",
+    "bytes": 4170,
+    "lines": 56,
+    "sha256": "256e27577ca6586c834b30a723099a14a134624213262413a0f94a784064817a"
+  },
+  {
+    "path": "knowledge/trust/propagation-falsification-protocol.md",
+    "bytes": 9136,
+    "lines": 53,
+    "sha256": "dbd9a57fd5c63bb58a969e3a6325b16e9dc7f7b4d9ebb25586c92d2e10133857"
+  },
+  {
+    "path": "knowledge/trust/re-entry-after-exit.md",
+    "bytes": 11372,
+    "lines": 79,
+    "sha256": "f2a953a91ef976115e0c810d0d4a17056fc62e15b767f9b1e031539afc0933e7"
+  },
+  {
+    "path": "knowledge/trust/recipient-assurance-and-remedy.md",
+    "bytes": 11007,
+    "lines": 80,
+    "sha256": "96d4e0fd2f364b5026b9522d7ce9990d1465b56da12165c072bff1e57098d1ed"
+  },
+  {
+    "path": "knowledge/trust/recipient-relative-trust.md",
+    "bytes": 4894,
+    "lines": 48,
+    "sha256": "7e732a66006de20d4326cb32ee4659739cf7250bafe09c833653c652e6ef0c39"
+  },
+  {
+    "path": "knowledge/trust/reliance-proposition.md",
+    "bytes": 18242,
+    "lines": 89,
+    "sha256": "35a31f2f06f259b06287e8501bfb458161365ba2f147b41f41ed63df7adb1aa9"
+  },
+  {
+    "path": "knowledge/trust/residual-influence-contract.md",
+    "bytes": 7660,
+    "lines": 63,
+    "sha256": "181faf2e14342028c7417186f60dace568573222ab3e6d914f66b54b17169cfd"
+  },
+  {
+    "path": "knowledge/trust/semantic-object-and-dependency-model.md",
+    "bytes": 11505,
+    "lines": 69,
+    "sha256": "ccdbdd1503672280929f9507302818b9a36f44d9bb7ee59a69622c2de8917fbb"
+  },
+  {
+    "path": "knowledge/trust/standing-anchor-observability-limit.md",
+    "bytes": 21966,
+    "lines": 123,
+    "sha256": "c70685a996983983c1d28c64a3d74fdf09028ccecaaaca30c55ccd96cabde497"
+  },
+  {
+    "path": "knowledge/trust/standing-comparator-readiness.md",
+    "bytes": 3860,
+    "lines": 37,
+    "sha256": "1bf5fde5ec6857927b2d77ca448de1d8bc3b511d80d99d6c247d9abf07324398"
+  },
+  {
+    "path": "knowledge/trust/standing-falsification-pilot-1.md",
+    "bytes": 4674,
+    "lines": 61,
+    "sha256": "460dcbaed91128c1a3818b97b73a767f5046a5b18061a29c5925463a4ed09408"
+  },
+  {
+    "path": "knowledge/trust/standing-parameter-registry.md",
+    "bytes": 35034,
+    "lines": 150,
+    "sha256": "6a713686b8847e0f757cd95e1d32f790f9ba35591838143d2888df4715869355"
+  },
+  {
+    "path": "knowledge/trust/standing-propagation-computation-contract.md",
+    "bytes": 48419,
+    "lines": 291,
+    "sha256": "39d378f86048a057b4c6a1b4b3beff5930e846006a0f9f3374276c80e80d0fc6"
+  },
+  {
+    "path": "knowledge/trust/standing-propagation-method-selection.md",
+    "bytes": 12414,
+    "lines": 112,
+    "sha256": "b2fb52df1d84fb31d55a5b4912a7b2e01da3dd5e2ba911226b02a2bd53dd1459"
+  },
+  {
+    "path": "knowledge/trust/standing-propagation-offline-oracle.md",
+    "bytes": 5816,
+    "lines": 55,
+    "sha256": "590a436c0df62112980987f18c91ed39d7d2dd148657c2c1863327b7dc8b48d5"
+  },
+  {
+    "path": "knowledge/trust/standing-propagation-stress-scenarios.md",
+    "bytes": 24956,
+    "lines": 204,
+    "sha256": "2f6acbb99be487ee3d8b7bbe057638d4ee9079dd2d31910f26fddbba0ac8b0bc"
+  },
+  {
+    "path": "knowledge/trust/standing-simulator-and-falsification.md",
+    "bytes": 22894,
+    "lines": 124,
+    "sha256": "23ebaf4e543e7938b98c9dcad7227ef27db533d45be8445f42cc6e573fc36bf5"
+  },
+  {
+    "path": "knowledge/trust/stress-scenarios.md",
+    "bytes": 56858,
+    "lines": 685,
+    "sha256": "c6159a47512677a78479999bd20b06d231fbdb75a916daed2b0c13ee19935ca7"
+  },
+  {
+    "path": "knowledge/trust/technology-affordances-and-limits.md",
+    "bytes": 5649,
+    "lines": 59,
+    "sha256": "b5355c170bbe348adc83f595b5fbeb8a64e63ba2f34a718898ead5a015766f86"
+  },
+  {
+    "path": "knowledge/trust/trust-anchors-and-governance.md",
+    "bytes": 5854,
+    "lines": 55,
+    "sha256": "208bfd837909764013207a9bde13a24d82381a1a6181c989f3fac2f907b6ecd5"
+  },
+  {
+    "path": "knowledge/trust/trust-ledger.md",
+    "bytes": 6399,
+    "lines": 67,
+    "sha256": "d382e6a1c2fc6a8ee24b262b109ffe91ffcc75c05e604bef95daffdc7926e42e"
+  },
+  {
+    "path": "knowledge/trust/trust-model.md",
+    "bytes": 6545,
+    "lines": 50,
+    "sha256": "aa2abe2a2acf0676a097aec55ec0a946b02ea7dfc2b86fbdb93964d10705c8e5"
+  },
+  {
+    "path": "knowledge/trust/trust-outputs.md",
+    "bytes": 9282,
+    "lines": 64,
+    "sha256": "2828eec4c8d146091f5fcb2372224b9292f5f1cd986c9ac96a081e3affb93048"
+  },
+  {
+    "path": "knowledge/trust/typed-trust-graph.md",
+    "bytes": 7313,
+    "lines": 56,
+    "sha256": "38e007136a48010b7d480cbaa5bb9c43acd1b212afbd9f785679b9a72a23149a"
+  },
+  {
+    "path": "knowledge/trust/visibility-and-derivation-authority.md",
+    "bytes": 10092,
+    "lines": 86,
+    "sha256": "6b99c73f0e8a9f742092162ade942a8bb1790de694b7bbddeb8d31fa12480b40"
+  },
+  {
+    "path": "knowledge/vision/economic-alignment.md",
+    "bytes": 1961,
+    "lines": 34,
+    "sha256": "8ba6755f1844c33aec5d7f7bbc30414980d6facc52bc1f7dde3b4604a2ee6fb6"
+  },
+  {
+    "path": "knowledge/vision/founding-laws.md",
+    "bytes": 7588,
+    "lines": 101,
+    "sha256": "17c7a45aeb3ab77db6b0b6519e955f41d0d964885f925b6cbd582506a60920c9"
+  },
+  {
+    "path": "knowledge/vision/north-star.md",
+    "bytes": 4091,
+    "lines": 38,
+    "sha256": "27309202a13d96cfadbd6491e37a4aea21f64001ce07c2c5213c3867d6c8647e"
+  },
+  {
+    "path": "knowledge/vision/problem.md",
+    "bytes": 3195,
+    "lines": 39,
+    "sha256": "b1b4e4fe02b5324242702d9aadbcd0ee5a9410b1c38dfa9081a625f114214e13"
+  },
+  {
+    "path": "knowledge/vision/product-boundary.md",
+    "bytes": 3497,
+    "lines": 48,
+    "sha256": "52472bbab4da361ef9b5270b7b32c098a8e0fa4e82e75342fd368936a87d3e42"
+  },
+  {
+    "path": "knowledge/vision/status-and-readiness.md",
+    "bytes": 3662,
+    "lines": 52,
+    "sha256": "1b50df43f915b7d2407640e8b4cbc049f7d17e540d9d972ff5071fccb102bc03"
+  },
+  {
+    "path": "knowledge/vision/vocabulary.md",
+    "bytes": 19724,
+    "lines": 84,
+    "sha256": "01ceccffd672787256bb0d3dc5d0ba0f0d5960c02a05b7d73b10103755884ec9"
+  },
+  {
+    "path": "operations/production-admission/admission-decision.json.example",
+    "bytes": 12037,
+    "lines": 278,
+    "sha256": "fd91430a62476a322ecdee6261ab472631c3f88585320e1bd3fe00f4bd3b0009"
+  },
+  {
+    "path": "operations/production-admission/engineering.md",
+    "bytes": 5040,
+    "lines": 74,
+    "sha256": "efa78f2bc144641bf491a08dd6d99ae8f8e3d323f67134f86fdd65533d453722"
+  },
+  {
+    "path": "operations/production-admission/evidence.json",
+    "bytes": 4341,
+    "lines": 32,
+    "sha256": "abd08485b492793e1460bb7973b2dad29232b0455eb271f931dae73e97a58a65"
+  },
+  {
+    "path": "operations/production-admission/governance.md",
+    "bytes": 12199,
+    "lines": 180,
+    "sha256": "a84112e19462ccc4d07774c733cabe130535453ace67c78cc41dbec447397ef8"
+  },
+  {
+    "path": "operations/production-admission/operations.md",
+    "bytes": 17881,
+    "lines": 235,
+    "sha256": "3cd4701fa1d611a7b7a654fbe0015ca61cc17fd2a24ec3d8f4d0a62d4edf0112"
+  },
+  {
+    "path": "operations/production-admission/role-roster.json.example",
+    "bytes": 4445,
+    "lines": 75,
+    "sha256": "b07ecbaa43d5234ecdcc733584730ee496167273420808b2fc69510c95bfb563"
+  },
+  {
+    "path": "operations/production-consumer-v1.md",
+    "bytes": 26825,
+    "lines": 383,
+    "sha256": "b07ce8fbc07ce0e462fe91bc8c2d679f81b0d61db11d28e459e693b9c08ffab1"
+  },
+  {
+    "path": "operations/two-channel-passport-external-handoff.md",
+    "bytes": 4209,
+    "lines": 59,
+    "sha256": "dd51734d2e829e66901500d93c25f99c1b37e0256eb5e990e5e0731fbb53814b"
+  },
+  {
+    "path": "production-review-evidence.json",
+    "bytes": 571,
+    "lines": 14,
+    "sha256": "4d54d501159fb07fd467dbf2a0b8c7ce1f2cd6be63bbe04708aa7eaeec865407"
+  },
+  {
+    "path": "readiness-evidence/authentication-sessions/evidence.json",
+    "bytes": 30760,
+    "lines": 140,
+    "sha256": "4b34c23e344962080e9e7cff1d2a1fb7cf74524a56c050125ae18edd1541cc19"
+  },
+  {
+    "path": "readiness-evidence/authorization-policy/evidence.json",
+    "bytes": 33715,
+    "lines": 152,
+    "sha256": "238a4a1a5d126e884c805494cdffd7fa24763d231f9493ce439490e9fabc8506"
+  },
+  {
+    "path": "readiness-evidence/clean-environment-developer-setup/evidence.json",
+    "bytes": 10414,
+    "lines": 96,
+    "sha256": "57134c268f99a80a839f952ac9abeb85f1868e50a6e67e892d6a49ab911eec16"
+  },
+  {
+    "path": "readiness-evidence/identity-lifecycle/evidence.json",
+    "bytes": 42701,
+    "lines": 181,
+    "sha256": "0b84bf9f5c84ddb19564f2c85928bac4d6cbc499063a4b977823c39a4493b16c"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/synthetic-heldout-authority.v1.json",
+    "bytes": 759,
+    "lines": 1,
+    "sha256": "7a82183b26cf54c5e354fdb80a14168eb493ecc3b66217aca1b8a784da0acb09"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/synthetic-heldout-replacement-authority.v1.json",
+    "bytes": 909,
+    "lines": 1,
+    "sha256": "4b5e37057de566be79554fac219f586f588c77b33e53470e4f11f26ba7474424"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-consumption.v1.json",
+    "bytes": 288,
+    "lines": 1,
+    "sha256": "32b410f3fc7160d919b3e877ede8ef37ea6b3d6ab79a4581e1a040dfe81d7e6b"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-execution-failure.v1.json",
+    "bytes": 1170,
+    "lines": 1,
+    "sha256": "709edd86c57794ff7e1209c4b73c0e063e62a6f1f2ae31c8aee10d70531eeb71"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-preflight.v1.json",
+    "bytes": 280,
+    "lines": 1,
+    "sha256": "b64580d4914b8146530292c6b8430aa25fc1d4c049ca3b0d07bc1c8259563844"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-preregistration.v1.json",
+    "bytes": 1635,
+    "lines": 1,
+    "sha256": "8e8a8f429785760eca996955edfa4e892169ca67e06baf51f0827715f2b96cd5"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-replacement-consumption.v1.json",
+    "bytes": 288,
+    "lines": 1,
+    "sha256": "8e28767a442d37da2f4285d330aad4b248f6e5e5c561100c72f49693a09a0d4d"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-replacement-interpretation.v1.json",
+    "bytes": 271,
+    "lines": 1,
+    "sha256": "cea72a5ee313f0963ce1555b9eb1ae1ceb0da0d2d9e8e60e8a71bbee84fa860e"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-replacement-preflight.v1.json",
+    "bytes": 280,
+    "lines": 1,
+    "sha256": "6688b139a9fb0d606f4a211aa3ed778ad6ba0d04b64c44316b26cc8fdc3e647d"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-replacement-preregistration.v1.json",
+    "bytes": 1635,
+    "lines": 1,
+    "sha256": "5eb1a369e8ebf2be42c57d34b3561fb3802f39ca8a0a4650d58989edc8570799"
+  },
+  {
+    "path": "readiness-evidence/internal-social-release/two-channel-synthetic-heldout-replacement-result.v1.json",
+    "bytes": 861,
+    "lines": 1,
+    "sha256": "bde46eff276758aa931bf13cefcc74a01b5cf82ecd337d574de25c519c762d46"
+  },
+  {
+    "path": "readiness-evidence/local-readiness-closure-report.md",
+    "bytes": 6897,
+    "lines": 105,
+    "sha256": "4b961f5b6961cce0c74dfc555b8c99d20824bce5a39b2be605aa18c98f18ba51"
+  },
+  {
+    "path": "readiness-evidence/production-consumer-path/reviews/durability.md",
+    "bytes": 1434,
+    "lines": 14,
+    "sha256": "f85f0e76da6c6772a8a335c506e4c821f0328ea585936a6cbc7051b2c2c0fa87"
+  },
+  {
+    "path": "readiness-evidence/production-consumer-path/reviews/finding-dispositions.md",
+    "bytes": 2094,
+    "lines": 14,
+    "sha256": "941c258943a3c0c32fa5e1c6d92bd3b45449f71450895cd75f4a93cf3c87f500"
+  },
+  {
+    "path": "readiness-evidence/production-consumer-path/reviews/manifest.json",
+    "bytes": 803,
+    "lines": 23,
+    "sha256": "57b114113ee865345fc35cb76a33344740370636664a423930e45f4b2ade42cb"
+  },
+  {
+    "path": "readiness-evidence/production-consumer-path/reviews/security.md",
+    "bytes": 1198,
+    "lines": 14,
+    "sha256": "44f23aeb7ec662c9d74b8e1cd04356e880e55c2689036860a344a013b5e9ef3e"
+  },
+  {
+    "path": "readiness-evidence/row-dispositions-draft.md",
+    "bytes": 67811,
+    "lines": 902,
+    "sha256": "4789be4f29c21a9fc217e270618a73315b9290e9bdd404775c5dc24160f6aac0"
+  },
+  {
+    "path": "readiness-evidence/verification-layered-test-evidence/evidence.json",
+    "bytes": 10488,
+    "lines": 127,
+    "sha256": "3406cc415e457ce9b9b15c5d29300b8ee12662b6e42ef9b180af3deb9596763e"
+  },
+  {
+    "path": "readiness-evidence/verification-layered-test-evidence/requirement-test-map.md",
+    "bytes": 55122,
+    "lines": 405,
+    "sha256": "8431958f60c51800fd0c77bb60593e693dfb7b950590d01050a14cfe0587a8ab"
+  },
+  {
+    "path": "reference-architecture-review-evidence.json",
+    "bytes": 1497,
+    "lines": 41,
+    "sha256": "40d125fd9846952151c62be70c381f9a56defbd6be1c1d5cf9b0fe0d958ac667"
+  },
+  {
+    "path": "review-evidence.json",
+    "bytes": 453,
+    "lines": 10,
+    "sha256": "258e1694089b650a9233c686909641134e178e39a1fc7a1ef4d78ed7edd59708"
+  },
+  {
+    "path": "scripts/bootstrap-dev.sh",
+    "bytes": 5320,
+    "lines": 133,
+    "sha256": "8b07c08e6397915fcc0a48526af5b5390a952d426f8d2fc49cf33c779f5e936b"
+  },
+  {
+    "path": "scripts/check_authentication_crypto_decision.py",
+    "bytes": 12236,
+    "lines": 240,
+    "sha256": "7d3255d6dcd2cc18534801344d0cc01e721a7caf9453ccf357f9f77744e0c2de"
+  },
+  {
+    "path": "scripts/check_contextual_passport_v2_phase3.py",
+    "bytes": 12798,
+    "lines": 286,
+    "sha256": "448b4083a246a2e5e00ff44f2aecb1ac0a9d16beedb8e72d363c614860c00026"
+  },
+  {
+    "path": "scripts/check_contextual_passport_v2_phase4.py",
+    "bytes": 9259,
+    "lines": 219,
+    "sha256": "183fbb5495f35c52c75c98b6e366f0c908e3600051350365922a8493881dd40a"
+  },
+  {
+    "path": "scripts/check_contextual_passport_v2_phase5.py",
+    "bytes": 5766,
+    "lines": 144,
+    "sha256": "92308903e887985b245c7758100bcc114b248d94f1824394efb9faf8c80a45bb"
+  },
+  {
+    "path": "scripts/check_final_review.py",
+    "bytes": 5108,
+    "lines": 127,
+    "sha256": "5f1bad588bda4372ae059c4a50bd630a25d8d1ead330a98dad9e127be47fc592"
+  },
+  {
+    "path": "scripts/check_gate_status.py",
+    "bytes": 2974,
+    "lines": 88,
+    "sha256": "a283708bd57d1e47ec8a310b6571f9b7d6884a96280bde54b3fe78a778882666"
+  },
+  {
+    "path": "scripts/check_gate_wiring.py",
+    "bytes": 3047,
+    "lines": 75,
+    "sha256": "b1432d7b862ab0fa30777b94586c65edd46994e4706aec966aed011050854516"
+  },
+  {
+    "path": "scripts/check_integration_protocol_decision.py",
+    "bytes": 11416,
+    "lines": 228,
+    "sha256": "f9a13358ef9ae25a7d147b8eeb133ac54eb01dd73e6269e28aa163efabfdeb12"
+  },
+  {
+    "path": "scripts/check_integration_protocol_repair.py",
+    "bytes": 86463,
+    "lines": 1367,
+    "sha256": "c5d15b5116761f4bd3f24797b0514fe0243d7bc158462d39320e63bbbf6d5bdb"
+  },
+  {
+    "path": "scripts/check_integration_protocol_repair_review.py",
+    "bytes": 6856,
+    "lines": 159,
+    "sha256": "bdfffb4edaf2cfb30b184382af147b457bd1d0d1c9bea29892b449dce7be08a7"
+  },
+  {
+    "path": "scripts/check_persistence_decision.py",
+    "bytes": 10546,
+    "lines": 222,
+    "sha256": "e2a37220346fc805559848255ffe5c46306e261cf4c7dbff07a15152138606b4"
+  },
+  {
+    "path": "scripts/check_primary_language_decision.py",
+    "bytes": 7624,
+    "lines": 181,
+    "sha256": "b74c40d3f1945813b84111baadd1e96df5f3ed0c531e0c5167df633efeb82f52"
+  },
+  {
+    "path": "scripts/check_production_readiness.py",
+    "bytes": 13344,
+    "lines": 315,
+    "sha256": "53026c8d689595609daa4326217472a684856c93b98586aba0885aa9c78a01d2"
+  },
+  {
+    "path": "scripts/check_production_review.py",
+    "bytes": 5696,
+    "lines": 128,
+    "sha256": "ef4ac1c11ce1338afa02914bc53ce5e502435d58d5731230551a2bd0242382f0"
+  },
+  {
+    "path": "scripts/check_raya_fixtures.py",
+    "bytes": 29514,
+    "lines": 665,
+    "sha256": "35611e9e9873c687b8667244b7d13474eddd355e0149f58bbbc50e3dfa393699"
+  },
+  {
+    "path": "scripts/check_raya_rating_form.py",
+    "bytes": 5711,
+    "lines": 181,
+    "sha256": "526e8e1f5bb2d767cba80d934673192e31dce390406e8715c6fb4922264a8076"
+  },
+  {
+    "path": "scripts/check_rebase.py",
+    "bytes": 4701,
+    "lines": 103,
+    "sha256": "ec1e5feea9ca711ae3e30a921241571a636f5ce991e88cc9d5c8707fa8208064"
+  },
+  {
+    "path": "scripts/check_reference_architecture.py",
+    "bytes": 17627,
+    "lines": 406,
+    "sha256": "4d30350e3f6183e168a7c58d719726e999a80398ef474b4ae201711b661c4deb"
+  },
+  {
+    "path": "scripts/check_reference_architecture_review.py",
+    "bytes": 12631,
+    "lines": 295,
+    "sha256": "474dba8c17a0caf05f60e9a6b550ea56e49438bb0231dc0addc3d61b5d8d01a7"
+  },
+  {
+    "path": "scripts/check_review_rectification.py",
+    "bytes": 17229,
+    "lines": 329,
+    "sha256": "4c1d07496a56e065f74787eaa633147fabf494e23a8460cae98e12ec911c0e8a"
+  },
+  {
+    "path": "scripts/check_runtime_execution_decision.py",
+    "bytes": 10239,
+    "lines": 221,
+    "sha256": "044f83ea40855c0500c2de81f6fe0fba6f58e705e9cd4e86408c54cfa0243f9c"
+  },
+  {
+    "path": "scripts/check_scenarios.py",
+    "bytes": 14668,
+    "lines": 300,
+    "sha256": "8f1a65b265117fd7c2d89b0a7dc7e1bd8af729a6095d4bb59a084dfd782c5737"
+  },
+  {
+    "path": "scripts/check_standing_gameplay_report.py",
+    "bytes": 16126,
+    "lines": 296,
+    "sha256": "37b4a0d73f1bbffe2458ed8cb2db62a3c8b030a4fe4b0ab5ed944bd27a0eeeeb"
+  },
+  {
+    "path": "scripts/check_standing_propagation_decision.py",
+    "bytes": 60766,
+    "lines": 902,
+    "sha256": "228dddd34dcda8933b9dd8bb0c98c5d5cb5019afac5a7d23db93f1670d37ad29"
+  },
+  {
+    "path": "scripts/check_standing_propagation_review.py",
+    "bytes": 13489,
+    "lines": 301,
+    "sha256": "a854d4c74cc3e029f41c67b69e5f88e9f0a449014ff687423de85681e5eb5f3e"
+  },
+  {
+    "path": "scripts/check_standing_successor_review.py",
+    "bytes": 8388,
+    "lines": 162,
+    "sha256": "5fdd304a317682d187f0e5f96ae21256cfbd0cdcd1e0811644b3280a2b22b488"
+  },
+  {
+    "path": "scripts/check_standing_successor_v3_review.py",
+    "bytes": 12801,
+    "lines": 283,
+    "sha256": "658e7738bdff60613d16fec240a17e5d9c2f2092f602410e0efa2fb1505392a1"
+  },
+  {
+    "path": "scripts/check_v6_capability_containment.py",
+    "bytes": 5527,
+    "lines": 163,
+    "sha256": "beb0aa70713cb83fdc0d3d11aa792df518993c335cb79ef8855e179c97cac9e9"
+  },
+  {
+    "path": "scripts/check_v6_capability_regressions.sh",
+    "bytes": 2034,
+    "lines": 49,
+    "sha256": "639c7d4d5e18526b31e9f534c304cdacd3b9a2fb74a40c4fda720b1114cc061c"
+  },
+  {
+    "path": "scripts/check_v6_execution_boundary.py",
+    "bytes": 3680,
+    "lines": 97,
+    "sha256": "feb6eaba69062c0dcb77affcd17ed80221baa8143e55ce3cdcba66542ffce869"
+  },
+  {
+    "path": "scripts/check_v6_execution_regressions.sh",
+    "bytes": 814,
+    "lines": 21,
+    "sha256": "e522a52d2cc0c88953206a595c34451e7a7e78c7f4a247150e9246170910d5c0"
+  },
+  {
+    "path": "scripts/check_v6_trust_anchor_boundary.py",
+    "bytes": 5837,
+    "lines": 157,
+    "sha256": "9b573f62320fe5653da2a8d933d514ccd7c6489ee2eff9e5984b7fbb5ff7aa2f"
+  },
+  {
+    "path": "scripts/check_v6_trust_anchor_regressions.sh",
+    "bytes": 715,
+    "lines": 20,
+    "sha256": "d81b87ee1804ebb6a8fe3542d581e5891dfa1aed505525fbb86055c2837795fb"
+  },
+  {
+    "path": "scripts/development/backup-postgres.sh",
+    "bytes": 5802,
+    "lines": 111,
+    "sha256": "e2be3798a50770e672e5e939fce5aebd2948717edd89463ae1a4c27414bb36c3"
+  },
+  {
+    "path": "scripts/development/check-edge-policy.sh",
+    "bytes": 4197,
+    "lines": 97,
+    "sha256": "0469f977cce631a6af424742b47e4bfae07e353d394bfc547a23d041a7ef7e2d"
+  },
+  {
+    "path": "scripts/development/check-paging.sh",
+    "bytes": 4812,
+    "lines": 79,
+    "sha256": "3e8b16c16fb2fb2231644a1704635ce12712e3f7fbdc9d465eb436d2487229e7"
+  },
+  {
+    "path": "scripts/development/check-shell-edge-policy.sh",
+    "bytes": 4144,
+    "lines": 109,
+    "sha256": "9f52bb15e035a97d97d6b3c1764796f1088dfd70d0b0534ced84a27566e15e6e"
+  },
+  {
+    "path": "scripts/development/offsite-sync.sh",
+    "bytes": 2862,
+    "lines": 56,
+    "sha256": "751e405936ce46fad724af50fb1ed32d49695b1f7a2f2e6f95c14b359f5f280b"
+  },
+  {
+    "path": "scripts/development/open-management-tunnel.sh",
+    "bytes": 1193,
+    "lines": 32,
+    "sha256": "98b760af89fd64653ab6b33fc57bfcd7c61be8d8433d3cedf7625bb9f2dc317b"
+  },
+  {
+    "path": "scripts/development/rehearse-restore.sh",
+    "bytes": 11451,
+    "lines": 212,
+    "sha256": "0b4eeae8fb2c5f82e6bce87f27941b53b8589d5b9538be0f29f7ff5767c5feed"
+  },
+  {
+    "path": "scripts/falsify_guards.py",
+    "bytes": 48990,
+    "lines": 1125,
+    "sha256": "6161cca42d76c488cffbdf193ef56ffaab405848dd6a8d59cdec979113dc1610"
+  },
+  {
+    "path": "scripts/okf_lint.py",
+    "bytes": 22032,
+    "lines": 558,
+    "sha256": "b93b182859bfdcf32a91ab29064a7714a198f33e71d99a4f1792738d768e0a85"
+  },
+  {
+    "path": "scripts/production-admission/check-all.sh",
+    "bytes": 561,
+    "lines": 10,
+    "sha256": "df2ce7e5714ffb0363b6c748f811284eebb303494eba1f68629c54aa383d946a"
+  },
+  {
+    "path": "scripts/production-admission/check-engineering.sh",
+    "bytes": 2439,
+    "lines": 50,
+    "sha256": "dec3b5753561556feec05b10b80883d43c171b62818a302c07233fe70b74c0fa"
+  },
+  {
+    "path": "scripts/production-admission/check_documents.py",
+    "bytes": 5217,
+    "lines": 84,
+    "sha256": "6c45a4571f9b885316bb5e1e823f7d518b03ecbdf684df3ad56a834cd94f5717"
+  },
+  {
+    "path": "scripts/production-admission/check_evidence_packet.py",
+    "bytes": 6913,
+    "lines": 138,
+    "sha256": "c31a2af5073a03e33c073a7428adc2f03562d899663e602644fb0dcc00fe1c32"
+  },
+  {
+    "path": "scripts/production-consumer/audit-contract.sh",
+    "bytes": 5815,
+    "lines": 130,
+    "sha256": "7bc75a8556f605bc1223fec7378acc3513b1edb77e29451a735cc2856afcd3ff"
+  },
+  {
+    "path": "scripts/production-consumer/check-config.sh",
+    "bytes": 6566,
+    "lines": 117,
+    "sha256": "a05aba786b925f9473c0d61e1992bc0e2136453511e4a2bb2ce2abde425b9b99"
+  },
+  {
+    "path": "scripts/production-consumer/check-contract.sh",
+    "bytes": 1057,
+    "lines": 25,
+    "sha256": "dd49716e5b2ce5a8b516c7a847053897a204af05898da33037c6d4828f9844e3"
+  },
+  {
+    "path": "scripts/production-consumer/check-contribution-authority.sh",
+    "bytes": 4841,
+    "lines": 81,
+    "sha256": "1505431f279d5a9a48d77675ffd17aefa8f9341ed84b16785dedb4ea23bb0004"
+  },
+  {
+    "path": "scripts/production-consumer/check-contribution-lifecycle-wire.sh",
+    "bytes": 2367,
+    "lines": 45,
+    "sha256": "e62f7c85d8185bb156913643f88adef8b90818d1aba7f4e94e50d15c388138b4"
+  },
+  {
+    "path": "scripts/production-consumer/check-contribution-process.sh",
+    "bytes": 1291,
+    "lines": 34,
+    "sha256": "2b09381a24781810353ee83bb735a08b0634fd407274a84a7255010983f206e6"
+  },
+  {
+    "path": "scripts/production-consumer/check-diff-hygiene.sh",
+    "bytes": 1700,
+    "lines": 44,
+    "sha256": "004bb7e88154a30b8a88dbf4fa28845c74f022a2cad2590ed81b45e9ee0528c7"
+  },
+  {
+    "path": "scripts/production-consumer/check-observability.sh",
+    "bytes": 6956,
+    "lines": 123,
+    "sha256": "5a66aff05dcda2e3143ecef8f82d358531fedf8ef302fcb937532d49f5fd6d11"
+  },
+  {
+    "path": "scripts/production-consumer/check-packaging.sh",
+    "bytes": 6043,
+    "lines": 116,
+    "sha256": "24b8c92f5002ad176464af378545cb74f1dfe39d273c9ff6704404538526a19e"
+  },
+  {
+    "path": "scripts/production-consumer/check-public-contract.sh",
+    "bytes": 6317,
+    "lines": 112,
+    "sha256": "737088602ef821805924051f3661b7207018afb9358558d57f1f5975fff190c0"
+  },
+  {
+    "path": "scripts/production-consumer/check-readiness.sh",
+    "bytes": 1908,
+    "lines": 57,
+    "sha256": "2c82cf843f69b11c5941ee57764c712b959182cf52e992d2a1a46484882f0c8c"
+  },
+  {
+    "path": "scripts/production-consumer/check-reviews.sh",
+    "bytes": 3482,
+    "lines": 82,
+    "sha256": "357a84c9196d22214f8ea20d1e0606e9d1c1393cc2e1d2d041b06c3706889dcf"
+  },
+  {
+    "path": "scripts/production-consumer/check-runbook.sh",
+    "bytes": 1781,
+    "lines": 52,
+    "sha256": "ddb5ce494192b0a1c34ba404399cff83981ce03aced9df4af0a47468b0c5730d"
+  },
+  {
+    "path": "scripts/production-consumer/check-surface.sh",
+    "bytes": 2527,
+    "lines": 80,
+    "sha256": "4da9f6fad5579dcaf8b91b675b6e012f2066e1eef53b1b5cc1c800345ef6e3f1"
+  },
+  {
+    "path": "scripts/production-consumer/postgres-gate.sh",
+    "bytes": 5528,
+    "lines": 134,
+    "sha256": "3018f8613479cc8ff01db61a5d2df13914d701867a8267663c4babc8adbc5210"
+  },
+  {
+    "path": "scripts/production-consumer/process-journey.sh",
+    "bytes": 15021,
+    "lines": 306,
+    "sha256": "245055b8cf28982efd3173e99c45988e19ec7ffc4b181aa2e116c639a9010367"
+  },
+  {
+    "path": "scripts/production-consumer/run-named-test.sh",
+    "bytes": 1636,
+    "lines": 62,
+    "sha256": "3cf66e19e14a3f95b4f0da5e86643057cae79a3858cacf283a8e2f5a2710da8e"
+  },
+  {
+    "path": "scripts/production-consumer/run-scoped-gates.sh",
+    "bytes": 2656,
+    "lines": 78,
+    "sha256": "3aa9fd121b3cf29b5f369f6206ea7313f2802258e261a242d66258cf2d9ad726"
+  },
+  {
+    "path": "scripts/production-consumer/workspace-gate.sh",
+    "bytes": 248,
+    "lines": 6,
+    "sha256": "1a1f9a25b4fdd6b4d41827a183d7c861ea384fb52e32aca837e3622a43491d08"
+  },
+  {
+    "path": "scripts/readiness/authentication_sessions.sh",
+    "bytes": 5279,
+    "lines": 113,
+    "sha256": "c8cbf7bfa747464fa9b6f5bfc032a72f45756d37fdd74ee5140825ba1ac0223d"
+  },
+  {
+    "path": "scripts/readiness/authorization_policy.sh",
+    "bytes": 7350,
+    "lines": 155,
+    "sha256": "c2e219c8065690f7ce9c492afcc7a37168ec645e82401b4aad965271b18b9f2b"
+  },
+  {
+    "path": "scripts/readiness/clean_environment_setup.sh",
+    "bytes": 5942,
+    "lines": 136,
+    "sha256": "03ff26b2daa1efefeaeb07f6435060f165de28f6397b3ff9f35a162efdeabcc2"
+  },
+  {
+    "path": "scripts/readiness/identity_lifecycle.sh",
+    "bytes": 7191,
+    "lines": 156,
+    "sha256": "44f0d2fbf72c2dce2e81e948a26b135474885c22c37123c2cb7632c8df6ba181"
+  },
+  {
+    "path": "scripts/readiness/verification_layered.sh",
+    "bytes": 6172,
+    "lines": 127,
+    "sha256": "6b700a111c113f24498e066a59028d6cd9d6aa55dd3ef603e40b18b228de3987"
+  },
+  {
+    "path": "scripts/test_all_gates.sh",
+    "bytes": 2798,
+    "lines": 65,
+    "sha256": "88a5a05e6c36d0be02f46c204546928e380236fe78d93264e17158fbb8b40e3b"
+  },
+  {
+    "path": "scripts/test_authentication_crypto_decision_checks.sh",
+    "bytes": 3204,
+    "lines": 76,
+    "sha256": "3abfe16ac0cb5993b4701b46e4e5a16a5074c35ccefe494bd9e0dffe287180ef"
+  },
+  {
+    "path": "scripts/test_integration_protocol_decision_checks.sh",
+    "bytes": 4111,
+    "lines": 92,
+    "sha256": "a6d4b80d41e148fa3446c0dad8a7971c40cef2ad5b5e6a2d2dfbbd4c77336ab9"
+  },
+  {
+    "path": "scripts/test_integration_protocol_repair.sh",
+    "bytes": 1267,
+    "lines": 28,
+    "sha256": "e87983f71d9bb3a25af76b38eeadf3ab09fc1c9afa324e42d2763d46a6ff4d7b"
+  },
+  {
+    "path": "scripts/test_integration_protocol_repair_checks.sh",
+    "bytes": 35795,
+    "lines": 561,
+    "sha256": "d3679c2d330f9164758e25c1c246d4469f3cc2a6e4ace640fc318b344ba1721d"
+  },
+  {
+    "path": "scripts/test_okf_lint.sh",
+    "bytes": 3398,
+    "lines": 129,
+    "sha256": "837d9ed5b795e20f13bb5139c874e02c502dcb124616fb9c0090fb114db8c575"
+  },
+  {
+    "path": "scripts/test_persistence_decision_checks.sh",
+    "bytes": 2753,
+    "lines": 68,
+    "sha256": "cc0ca4094f6d915a7dfbf86a123d16b70d5700fa65027d3ec0f0fa7be215a3dc"
+  },
+  {
+    "path": "scripts/test_primary_language_decision_checks.sh",
+    "bytes": 1892,
+    "lines": 56,
+    "sha256": "d030edd2752ee5280b7dccdb5c4975c909156a938ea05f9aad43a970752cfa46"
+  },
+  {
+    "path": "scripts/test_production_docs.sh",
+    "bytes": 1867,
+    "lines": 43,
+    "sha256": "4233d3be8b57a3f369269fa7c9a854243adc7dc3c2d96c9c4eff298f32e64992"
+  },
+  {
+    "path": "scripts/test_production_readiness_checks.sh",
+    "bytes": 9653,
+    "lines": 133,
+    "sha256": "c529a8cb85342154a990a670584a3e2834c257b2ef682c3c6dcb5839f17dc227"
+  },
+  {
+    "path": "scripts/test_readiness_gates.sh",
+    "bytes": 692,
+    "lines": 25,
+    "sha256": "8e787244daaf577bd5f988d8175da713a59f05db5ea16b59b37fce9afab4c9d9"
+  },
+  {
+    "path": "scripts/test_rebase_checks.sh",
+    "bytes": 18466,
+    "lines": 241,
+    "sha256": "13c6f7cec7fdb2433d6f54a3fd840e273e99fe62136354c87177f7135c5bfa9e"
+  },
+  {
+    "path": "scripts/test_reference_architecture.sh",
+    "bytes": 1929,
+    "lines": 42,
+    "sha256": "02f48c8a3cf704df1aab373d329bb6f6c89b52b6f4a6badb6f49aebd73e80b7c"
+  },
+  {
+    "path": "scripts/test_reference_architecture_checks.sh",
+    "bytes": 8212,
+    "lines": 124,
+    "sha256": "6a8af277a3aee7104b485fee4f401bfd5ac72d433e7befd41551af5c7c9bc0e5"
+  },
+  {
+    "path": "scripts/test_reference_architecture_review_checks.py",
+    "bytes": 8801,
+    "lines": 213,
+    "sha256": "fa6b976d84b36f7ad59f14275719fb8f6d2d5160c0217726b2e019731bac1507"
+  },
+  {
+    "path": "scripts/test_runtime_execution_decision_checks.sh",
+    "bytes": 2928,
+    "lines": 72,
+    "sha256": "3aa151a9e8928ec8f90b9db02cbd7d58bb75f0bb05f980e5c9452384627f315f"
+  },
+  {
+    "path": "scripts/test_standing_comparator_readiness.sh",
+    "bytes": 2302,
+    "lines": 42,
+    "sha256": "89761d06ca78b54e4cf517adb4639a6bf80d7ceca51ef3fd05f91d843470edde"
+  },
+  {
+    "path": "scripts/test_standing_falsification_pilot.sh",
+    "bytes": 2626,
+    "lines": 58,
+    "sha256": "50c8429946b9d202d790b4d511b519fc9db543afb48a27a1987aedcca893403c"
+  },
+  {
+    "path": "scripts/test_standing_gameplay.sh",
+    "bytes": 5305,
+    "lines": 103,
+    "sha256": "bba48870dd7d108868b9d4a75882ff64390111927365bec6032fc8f00d9702d0"
+  },
+  {
+    "path": "scripts/test_standing_population_campaign.sh",
+    "bytes": 2213,
+    "lines": 42,
+    "sha256": "743cde1dac1c811aeba9cecd849dc5b3c408ac733edf3b0fe4af35a7ebb03f46"
+  },
+  {
+    "path": "scripts/test_standing_propagation_decision.sh",
+    "bytes": 3996,
+    "lines": 72,
+    "sha256": "e6da1de5e10e811e376e9be55a5d2619b62fb391dd65720ee3a22ead5d100e24"
+  },
+  {
+    "path": "scripts/test_standing_propagation_decision_checks.sh",
+    "bytes": 33096,
+    "lines": 581,
+    "sha256": "30ab0c1a40b3015d0f6db4d6314ef535b16491f9b755c29cc9bf5f10fa25df04"
+  },
+  {
+    "path": "scripts/test_standing_propagation_oracle.sh",
+    "bytes": 2886,
+    "lines": 73,
+    "sha256": "bb6e2c181259337e246eb9de03f7b555649b6102e148dbbaaa47ad40cffe03e2"
+  },
+  {
+    "path": "scripts/test_standing_propagation_review_checks.py",
+    "bytes": 4917,
+    "lines": 138,
+    "sha256": "e40c5cad0ef69828f277b46f9d20d8a4008f5fda2b7f2c94818d41b94725e02e"
+  },
+  {
+    "path": "scripts/test_standing_scenario_population_treatments.sh",
+    "bytes": 2323,
+    "lines": 51,
+    "sha256": "165944ebe63c2347666524c64dbbf66dd056a2d445cfcfc942d6078b8398b7fc"
+  },
+  {
+    "path": "scripts/test_standing_social_parameter_selection.sh",
+    "bytes": 2490,
+    "lines": 52,
+    "sha256": "94467c1948c2f78de3307644552ced2ba999802241b1216bdbe265f6c3d741f6"
+  },
+  {
+    "path": "scripts/test_standing_successor_cold_review.sh",
+    "bytes": 1769,
+    "lines": 37,
+    "sha256": "abe5e8c864ea0bf2c398176079f098d08850804f188f818658cf9b627fa13ddf"
+  },
+  {
+    "path": "scripts/test_standing_successor_review_checks.py",
+    "bytes": 1832,
+    "lines": 51,
+    "sha256": "f7c47d68d9a195eec7846121a09c40d2321fc5cd0564e1a4380d646e75c0c397"
+  },
+  {
+    "path": "scripts/test_standing_successor_v3_review.sh",
+    "bytes": 153,
+    "lines": 5,
+    "sha256": "294d725b8a84ea31396b375025234ee68b099d878d4d2d6fd3822f9e0a3bcfb1"
+  },
+  {
+    "path": "scripts/test_standing_successor_v3_review_checks.py",
+    "bytes": 3286,
+    "lines": 99,
+    "sha256": "855157aee27bd2c9bb86082c65cd8e6e91122eb96ec4e90b149e6cdb81d88e52"
+  },
+  {
+    "path": "scripts/test_standing_successor_v5_core.sh",
+    "bytes": 1945,
+    "lines": 39,
+    "sha256": "e0a05b3aa138d520d7565df948871d89736987443677b37b50e86a22c2bad763"
+  },
+  {
+    "path": "scripts/test_standing_successor_v6_publication_linux.sh",
+    "bytes": 790,
+    "lines": 19,
+    "sha256": "4f370cd4ef3f9f80fd57ae62491701763f417384b8ddf057557e4aed88dc8224"
+  },
+  {
+    "path": "scripts/test_standing_two_channel_passport.sh",
+    "bytes": 3705,
+    "lines": 70,
+    "sha256": "52abba763c5f33a72af849b945a44345087edbfe925b595c340ec6835a1e3ebd"
+  },
+  {
+    "path": "scripts/test_technology_selection.sh",
+    "bytes": 1801,
+    "lines": 35,
+    "sha256": "784cd24fa92659be742514a8ce4c2422dcedfa7f84f8925dcfce2e572576c82b"
+  },
+  {
+    "path": "standing-propagation-review-evidence.json",
+    "bytes": 1009,
+    "lines": 24,
+    "sha256": "8c54886162486cd0bcc55ac85aa3da728f250b71e05657f26f3b3d42b0640ba1"
+  },
+  {
+    "path": "standing-propagation-review-evidence.schema.json",
+    "bytes": 1782,
+    "lines": 52,
+    "sha256": "d432902baa98114ee9a1f967a16cd77ef1b665ec804ebc19f718fcbba40492a0"
+  },
+  {
+    "path": "standing-successor-review-evidence.json",
+    "bytes": 1383,
+    "lines": 22,
+    "sha256": "347bb0168faeef45b7185199b80ec5af36d05376c8a0a2923ad5b041fcd9b89a"
+  },
+  {
+    "path": "standing-successor-v3-review-evidence.json",
+    "bytes": 2018,
+    "lines": 56,
+    "sha256": "31aa6db06f35d89a7caa88ccd0225bcaeaeff1655c3187755e1604f6942954e1"
+  }
+]

@@ -1,0 +1,30 @@
+# Identity/tenancy supplementary coverage — 2026-09-05
+# 21 inventoried files; 19851 physical lines (wc -l).
+# INHERITED = security.md/coverage-security.txt establishes prior continuous production read.
+# PROD = production implementation read continuously here; TARGETED test ranges are explicitly listed.
+# Test remainders are not discharged by method-name searches. No tests or ceremonies executed by this leaf.
+# Combined inherited + supplementary production coverage is complete; full test-line coverage is NOT claimed.
+path | lines | disposition | inspected | remaining
+engine/ratahq-identity/Cargo.toml | 24 | FULL | 1-24 | none
+engine/ratahq-identity/src/capability.rs | 125 | INHERITED+FULL_TEST_TAIL | inherited 1-86; here 70-125 | none
+engine/ratahq-identity/src/domain.rs | 1055 | INHERITED+TARGETED | inherited 1-801; here 191-218,275-304,802-895 | tests 896-1055 not continuously reviewed
+engine/ratahq-identity/src/error.rs | 249 | INHERITED | 1-249 | none
+engine/ratahq-identity/src/event.rs | 306 | INHERITED_PROD | 1-235 | tests 236-306 not continuously reviewed
+engine/ratahq-identity/src/lib.rs | 219 | INHERITED | 1-219 | none
+engine/ratahq-identity/src/membership.rs | 627 | INHERITED_PROD+TARGETED | inherited 1-424; here 1-210 | tests 425-627 not continuously reviewed
+engine/ratahq-identity/src/person.rs | 594 | INHERITED_PROD | 1-388 | tests 389-594 not continuously reviewed
+engine/ratahq-identity/src/register.rs | 6608 | PROD_COMPLETION+TARGETED | inherited 1-1120; here 1121-3347 continuously; rechecked 45-76,350-820,895-1120; tests 3849-3881,4263-4490,5670-5782,6153-6274,6420-6525 continuously | tests outside listed ranges not continuously reviewed
+engine/ratahq-identity/src/snapshot.rs | 138 | INHERITED | 1-138 | none
+engine/ratahq-tenancy/Cargo.toml | 24 | FULL | 1-24 | none
+engine/ratahq-tenancy/src/credential.rs | 1325 | PROD+TARGETED | 1-755 continuously; tests 992-1015,1250-1273 | tests outside listed ranges not continuously reviewed
+engine/ratahq-tenancy/src/domain.rs | 579 | PROD | 1-436 | tests 437-579 not continuously reviewed
+engine/ratahq-tenancy/src/error.rs | 306 | FULL | 1-306 | none
+engine/ratahq-tenancy/src/genesis.rs | 502 | FULL | 1-502 source only | none; protected ceremonies not executed
+engine/ratahq-tenancy/src/lib.rs | 87 | FULL | 1-87 | none
+engine/ratahq-tenancy/src/lifecycle.rs | 972 | PROD+TARGETED | 1-518 continuously; tests 796-885 | tests outside listed range not continuously reviewed
+engine/ratahq-tenancy/src/record.rs | 1028 | PROD | 1-622 | tests 623-1028 not continuously reviewed
+engine/ratahq-tenancy/src/registry.rs | 3827 | PROD+TARGETED | 1-1489 continuously; tests 2012-2064,2412-2495,2650-2750,3026-3172,3226-3284 | tests outside listed ranges not continuously reviewed
+engine/ratahq-tenancy/src/snapshot.rs | 348 | PROD | 1-249 | tests 250-348 not continuously reviewed
+engine/ratahq-tenancy/tests/genesis_transition.rs | 908 | TARGETED | 1-180,364-605 source only | 181-363,606-908 not continuously reviewed; no ceremony executed
+# Supplemental dependency traces: service.rs 450-590,1490-1505; searches for identity lifecycle callers across service/src.
+# All source reads are static evidence, not proof that all defects are found. Parent owns compilation, workspace tests and advisory scans.

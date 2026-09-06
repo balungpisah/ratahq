@@ -5,10 +5,15 @@ use std::{
 
 use pretty_assertions::assert_eq;
 use ratahq_standing_propagation_oracle::{
-    OracleError, execute,
+    OracleError,
+    comparators::{
+        COMPARATOR_INPUT_SCHEMA, ComparatorAnchor, ComparatorInput, ComparatorMethod,
+        ComparatorParameters, DirectObservation, run,
+    },
+    execute,
     model::{
         Anchor, ControlDisposition, Edge, InputKind, METHOD_FAMILY, Manifest, ModeScope, Node,
-        Parameters, ResourceBudget, SCHEMA_VERSION, StopReason,
+        OracleArtifact, Parameters, ResourceBudget, SCHEMA_VERSION, StopReason,
     },
     rational::Rational,
 };
@@ -503,4 +508,445 @@ fn distinct_anchor_nodes_remain_accepted_and_conserved() {
     assert_eq!(canonical.artifact.anchor_vector["a"], q("1"));
     assert_eq!(node_value(&canonical.artifact, 0, "a"), q("1/2"));
     assert_eq!(node_value(&canonical.artifact, 1, "t"), q("1/8"));
+}
+
+fn unit_with_denominator_digits(digits: usize) -> Rational {
+    format!("1/1{}", "0".repeat(digits.saturating_sub(1)))
+        .parse()
+        .unwrap()
+}
+
+fn pow_int(base: i64, exponent: u32) -> Rational {
+    let factor = Rational::new(base, 1);
+    let mut value = Rational::one();
+    for _ in 0..exponent {
+        value = &value * &factor;
+    }
+    value
+}
+
+#[test]
+fn remediation_research_01_composed_edge_factors_and_comparator_output() {
+    let below = unit_with_denominator_digits(63);
+    let at = unit_with_denominator_digits(64);
+    assert!(below.is_encodable());
+    assert!(at.is_encodable());
+
+    let mut encodable = base_manifest();
+    encodable.edges[0].affirmative_strength = below;
+    let produced = execute(&encodable).unwrap();
+    let json = serde_json::to_string(&produced.artifact).unwrap();
+    let decoded: OracleArtifact = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, produced.artifact);
+    assert!(
+        decoded
+            .routes
+            .iter()
+            .all(|route| route.retained_weight.is_encodable())
+    );
+
+    let mut at_manifest = base_manifest();
+    at_manifest.edges[0].affirmative_strength = at.clone();
+    match execute(&at_manifest) {
+        Ok(produced) => {
+            let json = serde_json::to_string(&produced.artifact).unwrap();
+            let decoded: OracleArtifact = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, produced.artifact);
+        }
+        Err(OracleError::DerivedValueUnencodable { context }) => {
+            assert!(!context.is_empty());
+        }
+        other => panic!("at-boundary execute must round-trip or refuse, got {other:?}"),
+    }
+
+    let mut immediate_65_digits = base_manifest();
+    immediate_65_digits.edges[0].affirmative_strength = at.clone();
+    immediate_65_digits.edges[0].attenuation = Rational::new(1, 10);
+    match execute(&immediate_65_digits) {
+        Err(OracleError::DerivedValueUnencodable { context }) => {
+            assert!(!context.is_empty());
+        }
+        other => panic!("65-digit derived output must not claim replayable success: {other:?}"),
+    }
+
+    let mut composed = base_manifest();
+    composed.edges[0].affirmative_strength = at.clone();
+    composed.edges[0].attenuation = at;
+    match execute(&composed) {
+        Err(OracleError::DerivedValueUnencodable { context }) => {
+            assert!(!context.is_empty());
+        }
+        other => panic!("expected typed encoding refusal, got {other:?}"),
+    }
+
+    let mut comparator = ComparatorInput {
+        schema_version: COMPARATOR_INPUT_SCHEMA.into(),
+        method: ComparatorMethod::DirectEvidenceOnly,
+        nodes: vec!["observer".into(), "anchor".into(), "target".into()],
+        anchors: vec![ComparatorAnchor {
+            node: "anchor".into(),
+            weight: Rational::one(),
+        }],
+        focal_observer: "observer".into(),
+        target_node: "target".into(),
+        observations: vec![
+            DirectObservation {
+                source: "observer".into(),
+                target: "target".into(),
+                dependency_id: "dep-ten".into(),
+                positive: &Rational::one() / &pow_int(10, 63),
+                negative: Rational::zero(),
+                eligible_affirmative: true,
+                missing_reason: None,
+            },
+            DirectObservation {
+                source: "observer".into(),
+                target: "target".into(),
+                dependency_id: "dep-seven".into(),
+                positive: &Rational::one() / &pow_int(7, 63),
+                negative: Rational::zero(),
+                eligible_affirmative: true,
+                missing_reason: None,
+            },
+        ],
+        parameters: ComparatorParameters::none(),
+    };
+    match run(&comparator) {
+        Err(OracleError::DerivedValueUnencodable { context }) => {
+            assert!(context.contains("comparator"));
+        }
+        other => panic!("expected comparator encoding refusal, got {other:?}"),
+    }
+
+    comparator.observations.truncate(1);
+    let output = run(&comparator).unwrap();
+    assert!(output.p_total.is_encodable());
+    assert_eq!(
+        serde_json::from_str::<ratahq_standing_propagation_oracle::comparators::ComparatorOutput>(
+            &serde_json::to_string(&output).unwrap()
+        )
+        .unwrap(),
+        output
+    );
+}
+
+fn grouped_node(
+    coordinate: &str,
+    principal: &str,
+    budget_key: &str,
+    budget_class: &str,
+    disposition: ControlDisposition,
+) -> Node {
+    Node {
+        coordinate: coordinate.into(),
+        semantic_class: "synthetic-claim".into(),
+        influence_principal: principal.into(),
+        source_class: "human".into(),
+        budget_key: budget_key.into(),
+        budget_class: budget_class.into(),
+        control_disposition: disposition,
+        participation_epoch: format!("participation:{coordinate}"),
+        source_person_provenance_epoch: format!("provenance:{coordinate}"),
+        clip_cap: q("1"),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GroupKind {
+    Common,
+    Provisional,
+    Opaque,
+}
+
+fn group_class(kind: GroupKind) -> &'static str {
+    match kind {
+        GroupKind::Common => "common-control",
+        GroupKind::Provisional => "provisional-or-contested",
+        GroupKind::Opaque => "authorized-opaque-control",
+    }
+}
+
+fn group_disposition(kind: GroupKind, group: &str, epoch: &str) -> ControlDisposition {
+    match kind {
+        GroupKind::Common => ControlDisposition::KnownCommonControl {
+            control_group_key: group.into(),
+            control_epoch: epoch.into(),
+        },
+        GroupKind::Provisional => ControlDisposition::ProvisionalOrContested {
+            identity_resolution_case: group.into(),
+            case_epoch: epoch.into(),
+        },
+        GroupKind::Opaque => ControlDisposition::AuthorizedOpaqueGroup {
+            opaque_control_key: group.into(),
+            control_epoch: epoch.into(),
+        },
+    }
+}
+
+fn two_principal_group_manifest(
+    kind: GroupKind,
+    budget_a: &str,
+    budget_b: &str,
+    epoch_a: &str,
+    epoch_b: &str,
+) -> Manifest {
+    let class = group_class(kind);
+    let mut manifest = base_manifest();
+    manifest
+        .parameters
+        .canonical_principal_budgets
+        .insert(class.into(), q("1/2"));
+    manifest.nodes.extend([
+        grouped_node(
+            "g1",
+            "principal:g1",
+            budget_a,
+            class,
+            group_disposition(kind, "shared-group", epoch_a),
+        ),
+        grouped_node(
+            "g2",
+            "principal:g2",
+            budget_b,
+            class,
+            group_disposition(kind, "shared-group", epoch_b),
+        ),
+    ]);
+    manifest
+}
+
+fn assert_group_split_refused(manifest: Manifest) {
+    let error = execute(&manifest).unwrap_err().to_string();
+    assert!(
+        error.contains("split across budget keys"),
+        "unexpected refusal: {error}"
+    );
+}
+
+fn assert_group_accepted(manifest: Manifest) {
+    execute(&manifest).unwrap();
+}
+
+#[test]
+fn remediation_research_02_group_cannot_split_budget_across_keys() {
+    const EPOCH: &str = "synthetic-control-epoch:1";
+    for kind in [GroupKind::Common, GroupKind::Provisional, GroupKind::Opaque] {
+        let split = two_principal_group_manifest(kind, "budget:alpha", "budget:beta", EPOCH, EPOCH);
+        assert_group_split_refused(split.clone());
+
+        let mut permuted = split;
+        let last = permuted.nodes.len();
+        permuted.nodes.swap(last - 2, last - 1);
+        assert_group_split_refused(permuted);
+
+        assert_group_accepted(two_principal_group_manifest(
+            kind,
+            "control-group:shared-group",
+            "control-group:shared-group",
+            EPOCH,
+            EPOCH,
+        ));
+        assert_group_accepted(two_principal_group_manifest(
+            kind,
+            "shared-group",
+            "shared-group",
+            EPOCH,
+            EPOCH,
+        ));
+        assert_group_accepted(two_principal_group_manifest(
+            kind,
+            "budget:alpha",
+            "budget:beta",
+            EPOCH,
+            "synthetic-control-epoch:2",
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RESEARCH-05: legacy resource bounds cannot be raised by their own input and are charged
+// before expensive expansion.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn remediation_research_05_declared_budget_intersects_implementation_ceilings() {
+    use ratahq_standing_propagation_oracle::oracle::{
+        MAX_EDGES_CEILING, MAX_ITERATIONS_CEILING, MAX_NODES_CEILING, MAX_TRACE_ATOMS_CEILING,
+        effective_resource_budget,
+    };
+
+    let mut inflated = base_manifest();
+    inflated.resource_budget = ResourceBudget {
+        max_nodes: MAX_NODES_CEILING + 1,
+        max_edges: MAX_EDGES_CEILING + 1,
+        max_trace_atoms: MAX_TRACE_ATOMS_CEILING + 1,
+        max_iterations: MAX_ITERATIONS_CEILING + 1,
+    };
+    assert_eq!(
+        effective_resource_budget(&inflated),
+        ResourceBudget {
+            max_nodes: MAX_NODES_CEILING,
+            max_edges: MAX_EDGES_CEILING,
+            max_trace_atoms: MAX_TRACE_ATOMS_CEILING,
+            max_iterations: MAX_ITERATIONS_CEILING,
+        }
+    );
+    let modest = base_manifest();
+    assert_eq!(
+        effective_resource_budget(&modest),
+        modest.resource_budget.clone()
+    );
+
+    // An input that declares one more iteration than the ceiling and asks for that depth is
+    // refused against the ceiling, not against its own declaration.
+    let mut deep = inflated.clone();
+    deep.parameters.max_contributing_depth = MAX_ITERATIONS_CEILING + 1;
+    let error = execute(&deep).unwrap_err().to_string();
+    assert!(
+        error.contains("max_iterations") && error.contains("ceiling"),
+        "{error}"
+    );
+
+    // Node count is refused before any per-node validation or route construction runs.
+    let mut crowded = inflated;
+    crowded.nodes = (0..=MAX_NODES_CEILING)
+        .map(|index| {
+            let coordinate = format!("n{index}");
+            node(&coordinate, "principal:a", "principal:a", "1")
+        })
+        .collect();
+    let error = execute(&crowded).unwrap_err().to_string();
+    assert!(
+        error.contains("max_nodes") && error.contains("ceiling"),
+        "{error}"
+    );
+}
+
+#[test]
+fn remediation_research_05_identifier_bytes_boundary() {
+    use ratahq_standing_propagation_oracle::oracle::MAX_IDENTIFIER_BYTES;
+
+    let at_cap = "t".repeat(MAX_IDENTIFIER_BYTES);
+    let mut accepted = base_manifest();
+    accepted.nodes[1].coordinate = at_cap.clone();
+    accepted.edges[0].target = at_cap;
+    assert!(execute(&accepted).is_ok());
+
+    let over_cap = "t".repeat(MAX_IDENTIFIER_BYTES + 1);
+    let mut node_refused = base_manifest();
+    node_refused.nodes[1].coordinate = over_cap.clone();
+    node_refused.edges[0].target = over_cap.clone();
+    let error = execute(&node_refused).unwrap_err();
+    assert!(matches!(error, OracleError::Resource(_)), "{error}");
+    assert!(error.to_string().contains("identifier ceiling"), "{error}");
+
+    let mut edge_refused = base_manifest();
+    edge_refused.edges[0].edge_id = over_cap.clone();
+    let error = edge_refused_error(&edge_refused);
+    assert!(
+        error.contains("edge edge_id") && error.contains("identifier ceiling"),
+        "{error}"
+    );
+
+    let mut predecessor_refused = base_manifest();
+    predecessor_refused.edges[0]
+        .allowed_predecessor_path_ids
+        .insert(over_cap.clone());
+    let error = edge_refused_error(&predecessor_refused);
+    assert!(error.contains("allowed_predecessor_path_id"), "{error}");
+
+    let mut pinned_refused = base_manifest();
+    pinned_refused.scenario_id = over_cap;
+    let error = execute(&pinned_refused).unwrap_err().to_string();
+    assert!(
+        error.contains("scenario_id") && error.contains("identifier ceiling"),
+        "{error}"
+    );
+}
+
+fn edge_refused_error(manifest: &Manifest) -> String {
+    let error = execute(manifest).unwrap_err();
+    assert!(matches!(error, OracleError::Resource(_)), "{error}");
+    error.to_string()
+}
+
+#[test]
+fn remediation_research_05_bounded_manifest_reader_boundary() {
+    use ratahq_standing_propagation_oracle::bounded_artifact::{
+        ArtifactClass, BoundedArtifactError, MANIFEST_JSON_MAX_BYTES, load_bounded_json,
+        parse_bounded_json,
+    };
+
+    let encoded = serde_json::to_vec(&base_manifest()).unwrap();
+    assert!(encoded.len() < MANIFEST_JSON_MAX_BYTES);
+
+    // Exactly at the cap: trailing whitespace keeps the document valid and strict.
+    let mut at_cap = encoded.clone();
+    at_cap.resize(MANIFEST_JSON_MAX_BYTES, b' ');
+    let decoded: Manifest = parse_bounded_json(&at_cap, ArtifactClass::Manifest).unwrap();
+    assert_eq!(decoded, base_manifest());
+
+    // One byte over the cap is refused before any decoding.
+    let mut over_cap = at_cap;
+    over_cap.push(b' ');
+    let error = parse_bounded_json::<Manifest>(&over_cap, ArtifactClass::Manifest).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            BoundedArtifactError::TooLarge {
+                class: ArtifactClass::Manifest,
+                cap: MANIFEST_JSON_MAX_BYTES
+            }
+        ),
+        "{error}"
+    );
+    drop(over_cap);
+
+    // The file path the CLI takes: a regular file loads, a symbolic link is refused.
+    let directory = std::env::temp_dir().join(format!(
+        "ratahq-research-05-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("manifest.json");
+    std::fs::write(&path, &encoded).unwrap();
+    let loaded: Manifest = load_bounded_json(&path, ArtifactClass::Manifest).unwrap();
+    assert_eq!(loaded, base_manifest());
+    let link = directory.join("manifest-link.json");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let error = load_bounded_json::<Manifest>(&link, ArtifactClass::Manifest).unwrap_err();
+    assert!(matches!(error, BoundedArtifactError::Symlink), "{error}");
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn remediation_research_05_expansion_work_is_charged_before_insertion() {
+    // The one-hop fixture at depth 2 performs exactly 19 charged expansion steps: depth 0
+    // restart (1); depth 1 restart (1), anchor atom distance/row/route (3), clip pass over two
+    // node atoms (4); depth 2 restart (1), two source atoms (3 + 2), clip pass (4).
+    let mut sufficient = base_manifest();
+    sufficient.resource_budget.max_trace_atoms = 19;
+    assert!(execute(&sufficient).is_ok());
+
+    let mut short_by_one = base_manifest();
+    short_by_one.resource_budget.max_trace_atoms = 18;
+    let error = execute(&short_by_one).unwrap_err();
+    assert!(matches!(error, OracleError::Resource(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("charged before expansion exceed max_trace_atoms 18"),
+        "{error}"
+    );
+
+    // A budget that only fits depth 0 refuses inside the first expansion, before the
+    // depth-1 maps exist to be counted.
+    let mut depth_zero_only = base_manifest();
+    depth_zero_only.resource_budget.max_trace_atoms = 3;
+    let error = execute(&depth_zero_only).unwrap_err().to_string();
+    assert!(error.contains("charged before expansion"), "{error}");
 }

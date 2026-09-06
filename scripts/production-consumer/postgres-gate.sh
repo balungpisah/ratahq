@@ -124,9 +124,9 @@ grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured;
     "$TEST_OUTPUT" || refuse 'PostgreSQL adapter suite emitted no complete nonzero test summary'
 
 for required_test in \
-    migration_preserves_registry_and_adds_complete_consumer_state \
+    service_snapshot_is_the_only_revision_authority \
     atomic_service_operation_is_concurrent_partitioned_and_restart_durable \
-    concurrent_registry_snapshot_writers_leave_exactly_one_winner; do
+    concurrent_service_snapshot_writers_leave_exactly_one_winner; do
     grep -Eq "test ${required_test}( \.\.\.|\.\.\.) ok" "$TEST_OUTPUT" || \
         refuse "required PostgreSQL test did not execute successfully: $required_test"
 done

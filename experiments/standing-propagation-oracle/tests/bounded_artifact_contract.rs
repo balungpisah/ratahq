@@ -31,6 +31,7 @@ fn temp_path(label: &str) -> PathBuf {
 #[test]
 fn frozen_artifact_caps_are_exact_and_class_specific() {
     assert_eq!(ArtifactClass::Authorization.byte_cap(), 65_536);
+    assert_eq!(ArtifactClass::Seed.byte_cap(), 65);
     assert_eq!(ArtifactClass::Preregistration.byte_cap(), 524_288);
     assert_eq!(ArtifactClass::World.byte_cap(), 2_097_152);
     assert_eq!(ArtifactClass::Execution.byte_cap(), 134_217_728);
@@ -54,6 +55,44 @@ fn byte_loader_accepts_exact_cap_and_refuses_cap_plus_one_before_json_decode() {
         parse_bounded_json::<StrictArtifact>(&oversized, ArtifactClass::Authorization),
         Err(BoundedArtifactError::TooLarge { .. })
     ));
+}
+
+#[test]
+fn remediation_research_05_raw_authority_and_seed_loaders_refuse_oversize() {
+    let directory = temp_path("raw-bounds");
+    fs::create_dir(&directory).unwrap();
+
+    let exact_seed = directory.join("seed-exact");
+    fs::write(&exact_seed, vec![b's'; SEED_FILE_MAX_BYTES]).unwrap();
+    assert_eq!(
+        load_bounded_bytes(&exact_seed, ArtifactClass::Seed).unwrap(),
+        vec![b's'; SEED_FILE_MAX_BYTES]
+    );
+    let oversized_seed = directory.join("seed-oversized");
+    fs::write(&oversized_seed, vec![b's'; SEED_FILE_MAX_BYTES + 1]).unwrap();
+    assert!(matches!(
+        load_bounded_bytes(&oversized_seed, ArtifactClass::Seed),
+        Err(BoundedArtifactError::TooLarge {
+            class: ArtifactClass::Seed,
+            cap: SEED_FILE_MAX_BYTES
+        })
+    ));
+
+    let oversized_authority = directory.join("authority-oversized");
+    fs::write(
+        &oversized_authority,
+        vec![b'!'; AUTHORIZATION_JSON_MAX_BYTES + 1],
+    )
+    .unwrap();
+    assert!(matches!(
+        load_bounded_bytes(&oversized_authority, ArtifactClass::Authorization),
+        Err(BoundedArtifactError::TooLarge {
+            class: ArtifactClass::Authorization,
+            cap: AUTHORIZATION_JSON_MAX_BYTES
+        })
+    ));
+
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

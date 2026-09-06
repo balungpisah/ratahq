@@ -1,74 +1,230 @@
 # ratahq-shell
 
-Browser-facing backend-for-frontend for RataHQ. One binary, two roles:
+`ratahq-shell` is the browser-facing backend-for-frontend and the only RataHQ integration
+workbench. It serves one framework-free HTML, CSS, and JavaScript document and forwards supported
+same-origin actions through `ratahq-consumer-client`.
 
-- **demo** (no auth, rate-limited): submit typed claims and read their dispute state.
-- **operator** (bearer secret, only with the SSH tunnel): config status and
-  application onboarding.
+The binary entrypoint is `ratahq-shell`. `ratahq-shell --help`, `-h`, `--version`, and `-V` return
+without reading runtime configuration, loading credentials, or contacting an upstream. Any other
+argument is refused before startup.
 
-Browser → ratahq-shell → ratahq-api. The browser never talks to ratahq-api.
+## Boundaries
 
-## What the browser may and may not see
+The process has two roles:
 
-May see: the demo page, submitted claim JSON, contribution results,
-problem+json errors, the shell-generated idempotency key (response header).
+- **demo workbench** (no browser authentication, rate-limited): submit typed claims, submit
+  lifecycle events, read dispute state, and page through owner-presented Passport signals;
+- **operator** (bearer secret, only with the SSH tunnel): inspect shell configuration, onboard an
+  application, and read management operations. There are no operator controls in the web page.
 
-Never sees: workload private keys, client assertions, RataHQ bearer tokens.
-Those live only in this process and in files it reads at boot. The operator
-bearer secret travels only in the `Authorization` header to the shell and is
-compared in constant time. Nothing secret is logged or served.
+Browser → `ratahq-shell` → `ratahq-api`. The browser never talks directly to `ratahq-api`.
 
-## Env
+The browser may see the JSON it supplied, upstream result or problem JSON, HTTP status,
+`x-request-id`, and a shell-generated `Idempotency-Key`. It never sees a workload private key,
+client assertion, RataHQ bearer token, management credential, or operator token. Those stay in the
+process and in owner-only files read at boot. Nothing secret is logged or stored by the page.
 
-| Var | Required | Notes |
+This workbench submits as one configured demo workload. It is not a user login, a complete human
+dossier, a cross-platform identity merge, or a person-scoring product. Passport counts are
+selection summaries by signal type, not rankings.
+
+## Configuration
+
+| Variable | Required | Meaning |
 |---|---|---|
-| `RATAHQ_SHELL_LISTEN` | yes | e.g. `127.0.0.1:8890` |
-| `RATAHQ_SHELL_BASE_URL` | yes | public edge origin, HTTPS (e.g. `https://ratahq.internal`) |
-| `RATAHQ_SHELL_TOKEN_AUDIENCE` | yes | exact registered audience (e.g. `https://ratahq.internal/api/v1/token`) |
-| `RATAHQ_SHELL_CREDENTIAL` | yes | workload credential JSON from `ratahq-consumer key generate` |
-| `RATAHQ_EDGE_ROOT` | no | PEM of the private edge CA (honored by the client crate) |
-| `RATAHQ_SHELL_MANAGEMENT_BASE_URL` | no | tunnel origin `http://127.0.0.1:18791`; enables operator role |
-| `RATAHQ_SHELL_OPERATOR_TOKEN_FILE` | with mgmt | file holding one random secret (≥16 bytes) |
-| `RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS` | no | default 10, range 1–120 |
+| `RATAHQ_SHELL_LISTEN` | yes | Listener, for example `127.0.0.1:8890` |
+| `RATAHQ_SHELL_BASE_URL` | yes | Public API edge origin; HTTPS except for loopback |
+| `RATAHQ_SHELL_TOKEN_AUDIENCE` | yes | Exact registered token URL, for example `https://ratahq.internal/api/v1/token` |
+| `RATAHQ_SHELL_CREDENTIAL` | yes | Demo workload credential JSON |
+| `RATAHQ_EDGE_ROOT` | no | PEM for the exact private edge CA |
+| `RATAHQ_SHELL_MANAGEMENT_BASE_URL` | no | Tunnel origin such as `http://127.0.0.1:18791`; enables operator role |
+| `RATAHQ_SHELL_OPERATOR_TOKEN_FILE` | with management URL | File containing one random secret of at least 16 bytes |
+| `RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS` | no | Upstream timeout; default 10, range 1 through 120 |
 
-Management URL and token file must be set together or not at all. Config is
-frozen at boot; bad values refuse startup. No CORS: same-origin only.
+Management URL and operator token file must be set together or not at all. Configuration is frozen
+at boot; malformed values refuse startup. The same private CA policy is used for ordinary API calls
+and the unauthenticated upstream readiness probe.
 
-## Run against the dev stack
+The new local initialization bootstrap emits demo-only, non-secret coordinates; they are generated fixture identities, not real person data:
+
+- application `application-local-demo`;
+- client `client-local-demo`;
+- key `key-local-demo`;
+- tenant `tenant-local-demo`;
+- owner grant `owner-grant-local-demo`;
+- example subject `subject-demo-alex`;
+- purpose `living_record`;
+- context and Passport recipient `context-local-demo`;
+- expected participation epoch `1`.
+
+The page uses those defaults. Each loaded claim example receives the current UTC day as its
+declared period, and the Passport start/end controls update to the same interval. This keeps the
+claim consent and projection selection internally consistent without pinning initialization-time
+seconds. Claim, lifecycle, and idempotency identifiers are generated per page use rather than
+reusing fixture identifiers.
+
+## Run
 
 ```sh
-RATAHQ_SSH_IDENTITY=~/.ssh/<key> \
-  ../../scripts/development/open-management-tunnel.sh sabrang@<development-host>
 RATAHQ_SHELL_LISTEN=127.0.0.1:8890 \
-RATAHQ_SHELL_BASE_URL=https://<development-domain> \
-RATAHQ_SHELL_TOKEN_AUDIENCE=https://<development-domain>/api/v1/token \
-RATAHQ_SHELL_CREDENTIAL=/secure/path/workload.json \
-RATAHQ_EDGE_ROOT=edge-root.crt \
-RATAHQ_SHELL_MANAGEMENT_BASE_URL=http://127.0.0.1:18791 \
-RATAHQ_SHELL_OPERATOR_TOKEN_FILE=/secure/path/operator.token \
+RATAHQ_SHELL_BASE_URL=https://<api-domain> \
+RATAHQ_SHELL_TOKEN_AUDIENCE=https://<api-domain>/api/v1/token \
+RATAHQ_SHELL_CREDENTIAL=/secure/bootstrap/demo-credential.json \
+RATAHQ_EDGE_ROOT=/secure/edge-root.crt \
   cargo run --manifest-path engine/Cargo.toml -p ratahq-shell
 ```
 
-Then open `http://127.0.0.1:8890/`. Bind loopback or a private address only:
-the demo role submits under the shell's credential with rate limiting as its
-only friction. Never expose the shell publicly.
+Open `http://127.0.0.1:8890/`. Bind loopback or a private address only. The unauthenticated demo
+role writes under the configured workload and its IP token bucket is the public friction. The
+operator role remains on the SSH-tunnel or loopback boundary.
 
-## Routes
+Up to 32 business upstream blocking calls may run at once; readiness has its own single-call
+permit so public probes cannot consume the business pool. Additional calls fail closed with
+`503 dependency-unavailable`; they do not create an unbounded blocking queue. Demo bodies are
+limited to 1 MiB and Passport queries to 8 KiB.
 
-- `GET /`, `/static/*` — demo page (plain HTML+JS, no CDN).
-- `POST /demo/contribution/typed-claims` `{ "claim": <Raya-native json>, "expected_participation_epoch": <uint64>, "owner_presentation_grant_id": <opaque-id>, "idempotency_key"? }` —
-  generates a UUID-v4 hex key when absent, returns it in the `Idempotency-Key`
-  response header; the distinct owner grant becomes upstream transport metadata and the response
-  body is the RataHQ JSON unchanged.
-- `GET /demo/contribution/claims/{claim_id}/dispute-state` — RataHQ JSON unchanged.
-- `GET /operator/status`, `POST /operator/applications` — bearer secret;
-  404 unless the management URL is set.
-- `GET /operator/operations/{operation_id}` — bearer secret; reads one
-  management operation through the tunnel, JSON unchanged.
-- `GET /healthz`, `/readyz`.
+## HTTP routes
 
-The shell caches the RataHQ bearer token in memory and refreshes it 30 s
-before expiry; a 401 drops the cache and retries the request once. The token
-never leaves the process: no accessor, no log line, no disk.
-Upstream problems pass through with their closed-vocabulary code
-and the table's canonical status; anything else is `502 upstream-unavailable`.
+### Workbench and process
+
+- `GET /`, `/static/app.js`, `/static/app.css`: same-origin workbench with no framework or CDN.
+- `GET /healthz`: process liveness only.
+- `GET /readyz`: performs `GET <RATAHQ_SHELL_BASE_URL>/readyz` with a separate unauthenticated
+  client. A successful upstream status returns `200`; transport or non-success status returns
+  `503 dependency-unavailable`. The probe never mints a bearer token.
+
+### Demo BFF
+
+- `POST /demo/contribution/typed-claims`
+
+  ```json
+  {
+    "claim": "<complete canonical typed-claim request object>",
+    "expected_participation_epoch": 1,
+    "owner_presentation_grant_id": "owner-grant-local-demo",
+    "idempotency_key": "optional 22..128 character URL-safe value"
+  }
+  ```
+
+  The shell sends `claim` as the complete upstream request body. It generates a UUID-v4-shaped
+  32-hex idempotency key when omitted and returns the key in the response header.
+
+- `POST /demo/contribution/lifecycle-events`
+
+  ```json
+  {
+    "event": {
+      "event": {
+        "event_id": "event-demo-dispute-unique",
+        "target_claim_id": "claim-id-from-admission",
+        "kind": "Dispute",
+        "actor": "subject-demo-alex",
+        "reason": "subject requested review",
+        "occurred_at_unix_seconds": 1788609600,
+        "replacement_claim_id": null
+      }
+    },
+    "expected_participation_epoch": 1,
+    "idempotency_key": "optional 22..128 character URL-safe value"
+  }
+  ```
+
+  The outer BFF `event` contains the full upstream lifecycle request, including its own `event`
+  member. The shell forwards that inner object unchanged and transports epoch and idempotency as
+  upstream headers.
+
+- `GET /demo/contribution/claims/{claim_id}/dispute-state`: reads the real lifecycle state. Claim
+  IDs are opaque UTF-8 and must be encoded as one path segment.
+
+- `GET /demo/passport/subjects/{subject}/projection`: forwards the required
+  `owner_presentation_grant_id`, `purpose`, `recipient`,
+  `period_starts_at_unix_seconds`, and `period_ends_at_unix_seconds` query bindings plus optional
+  `after_claim_id` and `limit`. Limit defaults upstream to 50 and, when supplied, must be 1 through
+  200. Returned signals retain provenance, finalized status, and disputed state. `next_cursor`
+  drives stable forward paging.
+
+Every successful demo response body is upstream JSON unchanged. Known upstream problems retain
+their canonical code and status. Unknown or untrusted failures collapse to
+`502 upstream-unavailable`. Every shell response gets a newly minted `x-request-id`; caller values
+are ignored. There is no `/demo/token`, demo management route, browser credential input, CORS
+allowance, or forwarded-IP trust.
+
+### Operator
+
+- `GET /operator/status`
+- `POST /operator/applications`
+- `GET /operator/operations/{operation_id}`
+
+All require the operator bearer and return `404 not-found` when management is disabled. The public
+edge never forwards them: `/operator`, `/operator/*`, `/metrics`, `/api/v1/token`, and retired
+`/demo/trust` paths receive edge-owned 404s. The edge forwards the workbench GETs and all four Demo
+BFF routes above, with method restrictions and encoded subject/claim matching.
+
+## Browser verification journeys
+
+Run these against a real initialized local stack. Selectors are stable and intended for Playwright
+or manual browser verification.
+
+1. **Boundary and navigation**
+   - Open `/`; expect `#main`, `#capture`, `#lifecycle`, `#passport`, and `#exchange`.
+   - Inspect the document response CSP; `script-src`, `style-src`, and `connect-src` allow only
+     `'self'`.
+   - Confirm there is no password input, token input, `Authorization` request header, local storage
+     credential, or operator control.
+
+2. **Capture an observation**
+   - Select `collaboration` in `#capture-example`.
+   - Keep `#capture-epoch` at `1` and `#capture-grant` at `owner-grant-local-demo`.
+   - Submit `#capture-form`; expect `#exchange-state.is-success`, HTTP `200` in
+     `#response-status`, and non-empty `#response-request-id` and `#response-idempotency`.
+   - Confirm `#response-output` contains the real `result.claim_id`. The claim ID must be copied
+     into `#dispute-claim-id` and the lifecycle editor target.
+
+3. **Capture distinct meanings**
+   - Repeat with `community`, `marketplace`, `learning`, `credential`, and `inference` in
+     `#capture-example`.
+   - Confirm the editor uses `signal_type` and `category`, community and marketplace examples use
+     human `claimed_at`, collaboration uses app `observed_at`, self-declaration has actor equal to
+     subject, and interpretation uses `vantage: inferred` with basis and criteria.
+   - Re-select an example before replaying it so `receipt` is fresh. A negative marketplace
+     reaction must remain a real admitted signal, not a filtered UI result.
+
+4. **Lifecycle and dispute**
+   - With an admitted claim ID present, choose `Dispute` in `#lifecycle-kind` and submit
+     `#lifecycle-form`.
+   - Expect HTTP `200`, a real upstream lifecycle result in `#response-output`, and an admitted
+     state in `#dispute-summary`.
+   - Submit `#dispute-form`; expect the real state and participation epoch. Select `Revocation` or
+     `Finality` only when valid for the current state. For `Correction` or `Supersession`, replace
+     `replacement_claim_id` in `#lifecycle-body` with a real admitted claim ID.
+
+5. **Passport and pagination**
+   - Use the same subject, grant, recipient, and a period covering the captured claims in
+     `#passport-form`; set `#passport-limit` to `1`.
+   - Submit the form; expect signal articles under `#passport-results .signal`, raw entries under
+     `#passport-results details`, type counts with separate active and disputed values, and no
+     headline total or person score.
+   - When `next_cursor` is present, `#passport-next` must enable and fetch the next real page.
+     `#passport-previous` must return to the prior cursor. The editable cursor is
+     `#passport-cursor`.
+
+6. **Refusals stay visible**
+   - Enter epoch `0`, malformed JSON, a mismatched grant, or an out-of-range Passport limit.
+   - Local shape errors must produce `#exchange-state.is-error` without claiming a request was
+     sent. Upstream refusals must show their real non-2xx status, problem JSON, and request ID.
+   - `#passport-results` must not retain or render a result page after a failed Passport request.
+
+## Local smoke
+
+From the repository root, run `scripts/development/local-stack.sh`, or
+`LOCAL_STACK_KEEP=1 scripts/development/local-stack.sh` to keep it available for browser journeys.
+Requires Docker, Compose 2.24.4+, Python 3, and curl. No existing runtime material is needed: the
+script generates bootstrap credentials, migrates/grants PostgreSQL, onboards the demo client using
+the manager only through the API's private loopback listener, and runs both live edge-policy checks.
+
+The summary JSON gives the loopback HTTP browser URL, HTTPS edge URLs, generated demo coordinates,
+the pinned root path, and an exact teardown command. Browser → shell uses loopback HTTP;
+shell → Caddy uses pinned-root TLS, and Caddy → API stays on the private container network.
+Only this disposable project's resources are removed on exit unless explicitly kept. See
+[`deploy/development/README.md`](../../deploy/development/README.md#local-smoke) for port overrides,
+credential permissions, and cleanup details.

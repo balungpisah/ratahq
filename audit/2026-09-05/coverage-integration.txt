@@ -1,0 +1,37 @@
+Parent integration coverage — 2026-09-05
+
+Inventory: every git-tracked path plus the pre-existing untracked
+scripts/development/check-shell-edge-policy.sh, with bytes/lines/SHA-256 in
+inventory.json. Audit output itself is not part of that source baseline.
+Structural syntax checks: all 38 tracked Python files, 68 shell files and
+100 JSON files. These counts are NOT semantic coverage or runtime test counts.
+
+Semantic review was targeted across scripts/configuration/documentation, not a
+claim that every historical document, fixture and shell/Python body was read
+line-for-line. Parent directly read and traced the production consumer process
+and workspace harnesses, named-test runner, public contract checks, production
+admission verifier/engineering configuration, Phase 4/5 failure allowlist,
+clean-environment/bootstrap/readiness policy, backup/restore/offsite/management
+and edge tooling, mutation harness, Docker/Compose/Caddy/Kubernetes configuration,
+GitHub workflows, Hetzner runner provisioning, observability rules, root
+manifests and selected current architecture/deployment/readiness documents.
+Exact source evidence and residual assumptions are in tooling.md.
+
+Parent cross-checked security provider-signing/revocation/recovery/delegation,
+API clock/lock/readiness and persisted operation-read source; consumer lifecycle,
+evidence lifecycle/tombstone/manifest source; all final leaf reports and their
+specific contradictory assertions. Independently reran the isolated persistence
+witness runner and numerical/admission/failure-waiver probes. This is targeted
+cross-validation, not a second full read of all Rust source.
+
+Executed: workspace PostgreSQL/process/all-targets/all-features tests, strict
+clippy and fmt; selected safe research contract suites; documentation, public
+schema/fixtures, admission engineering, clean-environment and Rust advisory
+checks. Exact commands/status/elapsed times in evidence/*.json, output in *.log.
+The failing checks remain failures. Historical checked boxes are not execution.
+
+Not performed: exhaustive semantic review of every test/fixture/doc/script;
+protected/held-out research; external production config/credential inspection;
+penetration tests; load/soak/profiling; live CI trust probing; production backup,
+restore, deletion or failover drills; full ISO rule-set measurement/certification.
+No operational output beyond disposable local test resources was authorized.

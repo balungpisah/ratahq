@@ -51,7 +51,7 @@ Syntactic validity and authenticated origin are insufficient for admission. The 
 
 The [typed trust graph](typed-trust-graph.md) is derived from eligible ledger material. This separation makes re-derivation possible when evidence, dependencies, mappings, anchors, identity policy, or other policy changes, without requiring any particular ledger technology.
 
-## Typed contribution claims and derived pair views
+## Typed contribution claims and lossless Passport views
 
 Edge applications submit typed claims with their complete claim envelope and lifecycle, not an
 `affirmative` or `adverse` `uint32` attached to a subject pair. A pair count collapses who spoke,
@@ -60,8 +60,18 @@ the consent and contest path, time, dependency, and current lifecycle state. Tha
 count incapable of serving as authoritative ledger material and makes silence especially easy to
 misstate as adverse evidence.
 
-For compatibility, a purpose-bound projection may compute a **derived view** from eligible typed
-claims. The view keeps affirmation, attestation, endorsement, and participation as separate counts
-per domain; it is rebuildable, carries no reverse admission path, and never becomes a whole-person
-number. Reviewed safety reports remain typed, reviewed claims in the safety channel rather than an
-“adverse” edge. The authoritative record is always the typed claim and its lifecycle events.
+The supported purpose-bound Passport projection preserves a lossless page of `signals`, each
+containing its typed `claim`, lifecycle `state`, and `finalized` flag. Its `counts_by_type` maps
+each platform-declared `signal_type` to `{active, disputed}` over the full authorized selection,
+not merely the current page. Finalized-active claims count as active; disputed signals stay
+visible without active credit. Withdrawn, revoked, corrected, superseded, and expired payloads
+are excluded. Stable claim-ID ordering and `next_cursor` support pagination without reducing
+the record to a fixed set of domain counts.
+
+This is an owner-presented view bound to the authenticated tenant/application, subject, grant,
+purpose, recipient, and period. The query window must overlap each claim's consent period, and
+the activity timestamp must lie within that consent period. Missing records do not imply
+inactivity or non-disclosure. Reviewed safety reports remain typed claims restricted to their
+authorized safety purpose, not “adverse” edges. The authoritative record remains the typed claim
+and its lifecycle events; neither type counts nor downstream selections become a universal
+person score or a reverse admission path for pair integers.

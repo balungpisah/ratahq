@@ -24,28 +24,27 @@
 //!
 //! # One authority owns all of its authoritative state
 //!
-//! The session store, the revocation state, the registered provider routes, the
-//! [`FactConsumptionLedger`], and the journal are **private fields of
-//! [`SessionAuthority`]**, not arguments. That is a correctness property and not tidiness:
-//! when they were parameters, "current state" was whatever the caller passed at that call, so
-//! two consumption ledgers (or one cloned before a spend) minted two sessions from one fact
-//! inside a single process, and a hand-built revocation state could stamp a fact with an epoch
-//! no revocation would ever displace. `SessionAuthority` is correspondingly **not `Clone`**:
-//! cloning it would fork exactly that state.
+//! The session store, revocation state, registered provider routes, fact consumption ledger,
+//! recovery-passkey enrollments, consumed recovery ceremonies, and journal are **private
+//! fields of [`SessionAuthority`]**, not arguments. That is a correctness property and not
+//! tidiness: when live state was supplied by callers, two ledgers (or one cloned before a
+//! spend) could fund duplicate effects and caller-selected epochs could outlive revocation.
+//! `SessionAuthority` is correspondingly **not `Clone`**: cloning it would fork exactly that
+//! authority state.
 //!
 //! # IN-PROCESS TRUST BOUNDARY
 //!
 //! What the paragraph above buys is bounded, and the bound must be stated: single use holds
 //! **per authority, and therefore per process unless the owning service seals and restores**.
-//! Two processes, or two empty [`SessionAuthority::new`] calls, hold two ledgers and two
-//! revocation states, so one authentication fact can mint **one session per process** and a
-//! restart that constructs a fresh empty authority forgets every spend. [`SessionAuthority::restore_sealed`]
-//! closes the restart gap when the service persists a signed snapshot and keeps snapshot-key
-//! custody outside the store; it does not make two separate processes or two empty authorities
-//! share one ledger. Closing cross-process single use requires an owning service with shared
-//! authoritative state, which does not exist yet. See also [`crate::provider`]: a caller that
-//! constructs the provider assertion is asserting the ceremony happened, and no cryptographic
-//! proof of it is verified here.
+//! Two processes, or two empty [`SessionAuthority::new`] calls, hold separate ledgers and
+//! revocation state, so one authentication fact or provider ceremony can be spent once in each.
+//! A restart that constructs a fresh empty authority forgets every spend.
+//! [`SessionAuthority::restore_sealed`] closes the restart gap when the service persists a
+//! signed snapshot and keeps snapshot-key custody outside the store; it does not coordinate
+//! separate live authorities. Closing cross-process single use requires an owning service with
+//! shared authoritative state. See also [`crate::provider`]: a caller constructing a provider
+//! assertion is asserting the ceremony happened; this crate validates adapter custody and
+//! declared bindings, not WebAuthn or OIDC itself.
 //!
 //! # Revocation propagates two ways
 //!
@@ -71,11 +70,12 @@
 //!
 //! # Recorded limitations — preserved, not solved
 //!
-//! - **In-memory store.** [`SessionStore`] is a deterministic `BTreeMap`. The selected
-//!   stack puts authoritative session state in PostgreSQL with a keyed HMAC verifier under
-//!   a rotating purpose-specific key; this wave uses an unkeyed domain-separated digest and
-//!   no database. Persistence, the keyed verifier, cookie transport (`__Host-`, `Secure`,
-//!   `HttpOnly`, `SameSite`), and the measured revocation-propagation bound are a later wave.
+//! - **In-memory store with sealed restart transfer.** [`SessionStore`] is a deterministic
+//!   `BTreeMap`. The owning service can persist a signed authority snapshot and restore it,
+//!   but the selected stack puts authoritative session state in PostgreSQL with a keyed HMAC
+//!   verifier under a rotating purpose-specific key; this wave still has no database, keyed
+//!   verifier, cookie transport (`__Host-`, `Secure`, `HttpOnly`, `SameSite`), or measured
+//!   revocation-propagation bound.
 //! - **No randomness is generated here.** The 256 bits come from the caller's operating-system
 //!   CSPRNG. The selected stack forbids a custom random generator, so this crate takes the
 //!   bytes rather than producing them, and cannot attest to their quality.
@@ -97,17 +97,20 @@ use crate::{
     assurance::AssuranceCatalog,
     authority_snapshot::{
         AuthoritySnapshotSigner, AuthoritySnapshotVerifyingKey, AuthoritySnapshotWire,
-        SealedAuthoritySnapshot,
+        SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION, SealedAuthoritySnapshot,
     },
     domain::{
-        ApplicationId, AssuranceProfileId, FactorClass, SessionEpoch, SigningKeyId,
-        SubjectBindingHandle, TenantId, UnixSeconds, canonical_message, decode_hex, digest_of,
-        encode_hex,
+        ApplicationId, AssuranceProfileId, CredentialHandle, FactorClass, ProviderIssuerId,
+        ProviderNamespaceId, SessionEpoch, SigningKeyId, SubjectBinding, SubjectBindingHandle,
+        TenantId, UnixSeconds, canonical_message, decode_hex, digest_of, encode_hex,
     },
     error::{
         AuthnError, REASON_ASSURANCE_PROFILE_UNKNOWN, REASON_PROFILE_FACTOR_CLASS_MISMATCH,
         REASON_PROFILE_NAMESPACE_NOT_PERMITTED, REASON_PROFILE_USER_VERIFICATION_MISSING,
-        REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH, REASON_SESSION_FACT_EPOCH_STALE,
+        REASON_RECOVERY_PASSKEY_CEREMONY_REPLAYED, REASON_RECOVERY_PASSKEY_ENROLLMENT_CONFLICT,
+        REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE, REASON_RECOVERY_PASSKEY_NOT_ENROLLED,
+        REASON_RECOVERY_PASSKEY_OWNER_MISMATCH, REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+        REASON_SESSION_EPOCH_EXHAUSTED, REASON_SESSION_FACT_EPOCH_STALE,
         REASON_SESSION_FACT_REPLAYED, REASON_SESSION_FACT_ROUTE_UNREGISTERED,
         REASON_SESSION_FACT_STALE, REASON_SESSION_IDENTIFIER_REUSE,
         REASON_SESSION_ISSUE_EPOCH_STALE, REASON_SESSION_LIFETIME_OVERFLOW,
@@ -115,7 +118,7 @@ use crate::{
     },
     fact::{AuthenticationFact, FactConsumptionLedger, FactOrigin},
     journal::{AuthnEventKind, AuthnJournal},
-    provider::{ProviderRoute, ProviderRouteRegistry},
+    provider::{ProviderRoute, ProviderRouteRegistry, VerifiedProviderAssertion},
 };
 
 /// Domain separator for the session-claim signing message. It is inside the signed bytes,
@@ -125,7 +128,11 @@ pub const SESSION_CLAIM_SIGNING_DOMAIN: &str = "ratahq:authn:session-claim:v1";
 /// Domain separator for the stored session-id verifier.
 pub const SESSION_ID_VERIFIER_DOMAIN: &str = "ratahq:authn:session-id-verifier:v1";
 /// The only claim schema this module issues and accepts.
-pub const SESSION_CLAIM_SCHEMA_VERSION: &str = "ratahq-session-claim/1";
+pub const SESSION_CLAIM_SCHEMA_VERSION: &str = "ratahq-session-claim/2";
+const RECOVERY_PASSKEY_ENROLLMENT_KEY_DOMAIN: &str =
+    "ratahq:authn:recovery-passkey-enrollment-key:v1";
+const RECOVERY_PASSKEY_CEREMONY_CONSUMPTION_DOMAIN: &str =
+    "ratahq:authn:recovery-passkey-ceremony-consumption:v1";
 
 const VERIFICATION_KEY_BYTES: usize = 32;
 const SIGNATURE_BYTES: usize = 64;
@@ -263,7 +270,12 @@ pub struct SessionClaim {
     /// Idle bound in seconds. The *last use* it is measured against is server-side state,
     /// deliberately outside the signed claim, so the token cannot carry its own freshness.
     pub idle_lifetime_seconds: u64,
-    pub session_epoch: SessionEpoch,
+    /// Application-family epoch in force at mint. Verification requires this to be at least
+    /// the live application epoch.
+    pub application_epoch: SessionEpoch,
+    /// Subject-binding family epoch in force at mint. Verification requires this to be at
+    /// least the live binding epoch.
+    pub binding_epoch: SessionEpoch,
     pub signing_key_id: SigningKeyId,
 }
 
@@ -281,7 +293,8 @@ impl SessionClaim {
             self.issued_at.to_string(),
             self.absolute_expiry.to_string(),
             self.idle_lifetime_seconds.to_string(),
-            self.session_epoch.to_string(),
+            self.application_epoch.to_string(),
+            self.binding_epoch.to_string(),
             self.signing_key_id.to_string(),
         ]
     }
@@ -443,8 +456,9 @@ pub enum RevocationCause {
 /// Two independent primitives, both checked on every verification:
 ///
 /// - a per-session revocation list, keyed by verifier;
-/// - monotonic epochs per application and per subject binding. A claim recorded below the
-///   effective epoch of its family is displaced without any record being touched.
+/// - monotonic epochs per application and per subject binding. A claim is displaced when
+///   either recorded family epoch is below the live epoch of that family. Both axes are
+///   checked; the maximum of the two is not a cut.
 ///
 /// Owned by exactly one [`SessionAuthority`] and readable through
 /// [`SessionAuthority::revocations`]. There is no public constructor and no API that accepts
@@ -467,25 +481,37 @@ impl RevocationState {
         }
     }
 
-    /// The epoch a session for this application and binding must have been issued at or
-    /// above. It is the maximum of the two families, so advancing either displaces the
-    /// session.
-    pub fn effective_epoch(
+    /// The epoch of one application family, or genesis if that family has never been cut.
+    pub fn application_family_epoch(&self, application: &ApplicationId) -> SessionEpoch {
+        self.application_epochs
+            .get(application)
+            .copied()
+            .unwrap_or(SessionEpoch::GENESIS)
+    }
+
+    /// The epoch of one subject-binding family, or genesis if that family has never been cut.
+    pub fn binding_family_epoch(&self, binding: &SubjectBindingHandle) -> SessionEpoch {
+        self.binding_epochs
+            .get(binding)
+            .copied()
+            .unwrap_or(SessionEpoch::GENESIS)
+    }
+
+    /// Whether a recorded pair is below either live family. Both axes are required; the
+    /// maximum of the two is not a cut.
+    pub fn pair_displaces(
         &self,
         application: &ApplicationId,
         binding: &SubjectBindingHandle,
-    ) -> SessionEpoch {
-        let application_epoch = self
-            .application_epochs
-            .get(application)
-            .copied()
-            .unwrap_or(SessionEpoch::GENESIS);
-        let binding_epoch = self
-            .binding_epochs
-            .get(binding)
-            .copied()
-            .unwrap_or(SessionEpoch::GENESIS);
-        application_epoch.max(binding_epoch)
+        recorded_application_epoch: SessionEpoch,
+        recorded_binding_epoch: SessionEpoch,
+    ) -> bool {
+        // A recorded epoch at saturation can never be shown current: the family cannot cut
+        // again, so the pair comparison would admit that session forever. Fail closed.
+        recorded_application_epoch.is_saturated()
+            || recorded_binding_epoch.is_saturated()
+            || recorded_application_epoch < self.application_family_epoch(application)
+            || recorded_binding_epoch < self.binding_family_epoch(binding)
     }
 
     pub fn revocation_cause(&self, verifier: &SessionIdVerifier) -> Option<RevocationCause> {
@@ -498,26 +524,58 @@ impl RevocationState {
         self.revoked_sessions.entry(verifier).or_insert(cause);
     }
 
-    fn advance_application_epoch(&mut self, application: &ApplicationId) -> SessionEpoch {
-        let next = self
-            .application_epochs
-            .get(application)
-            .copied()
-            .unwrap_or(SessionEpoch::GENESIS)
-            .next();
+    fn advance_application_epoch(
+        &mut self,
+        application: &ApplicationId,
+    ) -> Result<SessionEpoch, AuthnError> {
+        let current = self.application_family_epoch(application);
+        let Some(next) = current.checked_next() else {
+            return Err(AuthnError::SessionAuthorityRefused {
+                reason_class: REASON_SESSION_EPOCH_EXHAUSTED,
+                detail: format!(
+                    "application family {application} is at epoch {current}; advancing would \
+                     saturate rather than cut"
+                ),
+            });
+        };
         self.application_epochs.insert(application.clone(), next);
-        next
+        Ok(next)
     }
 
-    fn advance_binding_epoch(&mut self, binding: &SubjectBindingHandle) -> SessionEpoch {
-        let next = self
-            .binding_epochs
-            .get(binding)
-            .copied()
-            .unwrap_or(SessionEpoch::GENESIS)
-            .next();
+    fn advance_binding_epoch(
+        &mut self,
+        binding: &SubjectBindingHandle,
+    ) -> Result<SessionEpoch, AuthnError> {
+        let current = self.binding_family_epoch(binding);
+        let Some(next) = current.checked_next() else {
+            return Err(AuthnError::SessionAuthorityRefused {
+                reason_class: REASON_SESSION_EPOCH_EXHAUSTED,
+                detail: format!(
+                    "binding family {binding} is at epoch {current}; advancing would saturate \
+                     rather than cut"
+                ),
+            });
+        };
         self.binding_epochs.insert(binding.clone(), next);
-        next
+        Ok(next)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_application_epoch(
+        &mut self,
+        application: ApplicationId,
+        epoch: SessionEpoch,
+    ) {
+        self.application_epochs.insert(application, epoch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_binding_epoch(
+        &mut self,
+        binding: SubjectBindingHandle,
+        epoch: SessionEpoch,
+    ) {
+        self.binding_epochs.insert(binding, epoch);
     }
 }
 
@@ -634,17 +692,65 @@ impl VerifiedSession {
 // The authority.
 // ---------------------------------------------------------------------------
 
+/// Trusted-owner evidence that one provider-scoped credential belongs to one subject binding.
+///
+/// The record is private authority state. Recovery callers can present an assertion, but they
+/// cannot stamp that assertion with an owner: only [`SessionAuthority::enroll_recovery_passkey`]
+/// creates or refreshes this record, at the live application/binding epoch pair.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveryPasskeyEnrollment {
+    provider_namespace: ProviderNamespaceId,
+    provider_issuer: ProviderIssuerId,
+    credential_handle: CredentialHandle,
+    application: ApplicationId,
+    subject_binding: SubjectBindingHandle,
+    application_epoch: SessionEpoch,
+    binding_epoch: SessionEpoch,
+    enrolled_at: UnixSeconds,
+}
+
+fn recovery_passkey_enrollment_key(
+    application: &ApplicationId,
+    provider_namespace: &ProviderNamespaceId,
+    provider_issuer: &ProviderIssuerId,
+    credential_handle: &CredentialHandle,
+) -> String {
+    digest_of(
+        RECOVERY_PASSKEY_ENROLLMENT_KEY_DOMAIN,
+        [
+            application.as_str(),
+            provider_namespace.as_str(),
+            provider_issuer.as_str(),
+            credential_handle.as_str(),
+        ],
+    )
+}
+
+fn recovery_passkey_ceremony_key(verified: &VerifiedProviderAssertion) -> String {
+    let assertion = verified.assertion();
+    digest_of(
+        RECOVERY_PASSKEY_CEREMONY_CONSUMPTION_DOMAIN,
+        [
+            assertion.application.as_str(),
+            assertion.provider_namespace.as_str(),
+            assertion.issuer.as_str(),
+            assertion.ceremony.as_str(),
+        ],
+    )
+}
+
 /// The session authority: the configured verification key, the declared assurance catalog,
 /// the declared maximum age of an authentication fact it will mint a session from — and all
 /// of the live state those decisions are taken against.
 ///
 /// # It owns its state, and is therefore not `Clone`
 ///
-/// The registered provider routes, the session store, the revocation state, the fact
-/// consumption ledger, and the journal are private fields. Nothing accepts them as arguments,
-/// so there is no call at which a caller chooses which "current state" a decision is taken
-/// against, and no way to hold two ledgers for one fact. Cloning an authority would recreate
-/// exactly that, so `SessionAuthority` is not `Clone`.
+/// The registered provider routes, session store, revocation state, fact consumption ledger,
+/// recovery-passkey ownership records, recovery-ceremony consumption ledger, and journal are
+/// private fields. Nothing accepts them as arguments, so callers cannot select the "current"
+/// state a decision uses. Cloning an authority would recreate exactly that fork, so
+/// `SessionAuthority` is not `Clone`.
 ///
 /// **The bound on that guarantee:** it is per authority, and an authority lives in one
 /// process. See the module's *IN-PROCESS TRUST BOUNDARY* section.
@@ -657,6 +763,8 @@ pub struct SessionAuthority {
     store: SessionStore,
     revocations: RevocationState,
     consumed: FactConsumptionLedger,
+    recovery_passkey_enrollments: BTreeMap<String, RecoveryPasskeyEnrollment>,
+    consumed_recovery_passkey_ceremonies: BTreeMap<String, UnixSeconds>,
     journal: AuthnJournal,
 }
 
@@ -668,8 +776,8 @@ impl SessionAuthority {
     /// for a session. Zero is refused, because a zero window would refuse every issue for a
     /// reason no configuration named.
     ///
-    /// The store, revocation state, consumption ledger and journal start empty and belong to
-    /// this authority for its lifetime.
+    /// The store, revocation state, consumption ledgers, recovery-passkey enrollments, and
+    /// journal start empty and belong to this authority for its lifetime.
     pub fn new(
         verification_key: SessionVerificationKey,
         catalog: AssuranceCatalog,
@@ -690,6 +798,8 @@ impl SessionAuthority {
             store: SessionStore::new(),
             revocations: RevocationState::new(),
             consumed: FactConsumptionLedger::new(),
+            recovery_passkey_enrollments: BTreeMap::new(),
+            consumed_recovery_passkey_ceremonies: BTreeMap::new(),
             journal: AuthnJournal::new(),
         })
     }
@@ -727,6 +837,188 @@ impl SessionAuthority {
     /// The chained event log of every transition this authority has taken.
     pub fn journal(&self) -> &AuthnJournal {
         &self.journal
+    }
+
+    /// Enroll a provider-scoped recovery passkey for a subject under this authority's trusted
+    /// owner-administration boundary.
+    ///
+    /// Enrollment is deliberately separate from challenge input: a recovery caller may present
+    /// an admitted assertion, but cannot declare who owns its credential. The authority records
+    /// the live application/binding epoch pair. Any later family cut makes this enrollment stale
+    /// until trusted administration explicitly refreshes it.
+    pub fn enroll_recovery_passkey(
+        &mut self,
+        binding: &SubjectBinding,
+        provider_namespace: ProviderNamespaceId,
+        provider_issuer: ProviderIssuerId,
+        credential_handle: CredentialHandle,
+        now: UnixSeconds,
+    ) -> Result<(), AuthnError> {
+        let application_epoch = self
+            .revocations
+            .application_family_epoch(binding.application());
+        let binding_epoch = self.revocations.binding_family_epoch(binding.handle());
+        if application_epoch.is_saturated() || binding_epoch.is_saturated() {
+            self.journal.append(
+                AuthnEventKind::RecoveryRefused,
+                now,
+                binding.application(),
+                Some(binding.handle()),
+                REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE,
+                BTreeMap::from([
+                    (
+                        "application_epoch".to_owned(),
+                        application_epoch.to_string(),
+                    ),
+                    ("binding_epoch".to_owned(), binding_epoch.to_string()),
+                ]),
+            );
+            return Err(AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE,
+                detail: "recovery passkeys cannot be enrolled against a saturated family epoch"
+                    .to_owned(),
+            });
+        }
+        let key = recovery_passkey_enrollment_key(
+            binding.application(),
+            &provider_namespace,
+            &provider_issuer,
+            &credential_handle,
+        );
+        if let Some(existing) = self.recovery_passkey_enrollments.get(&key)
+            && (existing.application != *binding.application()
+                || existing.subject_binding != *binding.handle()
+                || existing.provider_namespace != provider_namespace
+                || existing.provider_issuer != provider_issuer
+                || existing.credential_handle != credential_handle)
+        {
+            self.journal.append(
+                AuthnEventKind::RecoveryRefused,
+                now,
+                binding.application(),
+                Some(binding.handle()),
+                REASON_RECOVERY_PASSKEY_ENROLLMENT_CONFLICT,
+                BTreeMap::from([("enrollment_key".to_owned(), key.clone())]),
+            );
+            return Err(AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ENROLLMENT_CONFLICT,
+                detail: format!(
+                    "credential {credential_handle} is already enrolled to another subject binding"
+                ),
+            });
+        }
+        self.recovery_passkey_enrollments.insert(
+            key.clone(),
+            RecoveryPasskeyEnrollment {
+                provider_namespace,
+                provider_issuer,
+                credential_handle,
+                application: binding.application().clone(),
+                subject_binding: binding.handle().clone(),
+                application_epoch,
+                binding_epoch,
+                enrolled_at: now,
+            },
+        );
+        self.journal.append(
+            AuthnEventKind::RecoveryPasskeyEnrolled,
+            now,
+            binding.application(),
+            Some(binding.handle()),
+            "accepted",
+            BTreeMap::from([
+                ("enrollment_key".to_owned(), key),
+                (
+                    "application_epoch".to_owned(),
+                    application_epoch.to_string(),
+                ),
+                ("binding_epoch".to_owned(), binding_epoch.to_string()),
+            ]),
+        );
+        Ok(())
+    }
+
+    /// Validate trusted-owner enrollment for a recovery assertion and durably consume its
+    /// provider ceremony. Crate-private so only the recovery state machine can spend this
+    /// namespace.
+    pub(crate) fn consume_recovery_passkey_challenge(
+        &mut self,
+        verified: &VerifiedProviderAssertion,
+        application: &ApplicationId,
+        subject_binding: &SubjectBindingHandle,
+        now: UnixSeconds,
+    ) -> Result<(SessionEpoch, SessionEpoch), AuthnError> {
+        let assertion = verified.assertion();
+        let enrollment_key = recovery_passkey_enrollment_key(
+            &assertion.application,
+            &assertion.provider_namespace,
+            &assertion.issuer,
+            &assertion.credential_handle,
+        );
+        let Some(enrollment) = self.recovery_passkey_enrollments.get(&enrollment_key) else {
+            return Err(AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_NOT_ENROLLED,
+                detail: format!(
+                    "credential {} has no trusted-owner recovery enrollment for application {}",
+                    assertion.credential_handle, assertion.application
+                ),
+            });
+        };
+        if enrollment.application != *application
+            || enrollment.subject_binding != *subject_binding
+            || enrollment.provider_namespace != assertion.provider_namespace
+            || enrollment.provider_issuer != assertion.issuer
+            || enrollment.credential_handle != assertion.credential_handle
+        {
+            return Err(AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_OWNER_MISMATCH,
+                detail: format!(
+                    "credential {} is not enrolled to recovery subject binding {} in application {}",
+                    assertion.credential_handle, subject_binding, application
+                ),
+            });
+        }
+        let live_application_epoch = self.revocations.application_family_epoch(application);
+        let live_binding_epoch = self.revocations.binding_family_epoch(subject_binding);
+        if enrollment.application_epoch != live_application_epoch
+            || enrollment.binding_epoch != live_binding_epoch
+            || self.revocations.pair_displaces(
+                application,
+                subject_binding,
+                enrollment.application_epoch,
+                enrollment.binding_epoch,
+            )
+        {
+            return Err(AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE,
+                detail: format!(
+                    "credential {} enrolled at {} had epoch pair ({}, {}) but the live pair is ({}, {})",
+                    assertion.credential_handle,
+                    enrollment.enrolled_at,
+                    enrollment.application_epoch,
+                    enrollment.binding_epoch,
+                    live_application_epoch,
+                    live_binding_epoch
+                ),
+            });
+        }
+        let ceremony_key = recovery_passkey_ceremony_key(verified);
+        if let Some(consumed_at) = self
+            .consumed_recovery_passkey_ceremonies
+            .get(&ceremony_key)
+            .copied()
+        {
+            return Err(AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_CEREMONY_REPLAYED,
+                detail: format!(
+                    "provider ceremony {} was already consumed for recovery at {consumed_at}",
+                    assertion.ceremony
+                ),
+            });
+        }
+        self.consumed_recovery_passkey_ceremonies
+            .insert(ceremony_key, now);
+        Ok((live_application_epoch, live_binding_epoch))
     }
 
     /// Seal this authority for persistence under a custody-held signing key.
@@ -773,6 +1065,14 @@ impl SessionAuthority {
                 detail: format!("snapshot bytes are not a valid authority snapshot: {error}"),
             }
         })?;
+        if wire.schema_version != SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION {
+            return Err(AuthnError::SnapshotAuthorityRefused {
+                detail: format!(
+                    "session authority snapshot schema {} is not accepted",
+                    wire.schema_version
+                ),
+            });
+        }
         if wire.max_authentication_fact_age_seconds == 0 {
             return Err(AuthnError::SessionAuthorityRefused {
                 reason_class: REASON_SESSION_ZERO_MAX_FACT_AGE,
@@ -788,6 +1088,44 @@ impl SessionAuthority {
         for route_wire in wire.routes {
             routes.register(ProviderRoute::new(route_wire)?);
         }
+        for record in wire.store.records.values() {
+            if record.claim.schema_version != SESSION_CLAIM_SCHEMA_VERSION {
+                return Err(AuthnError::SnapshotAuthorityRefused {
+                    detail: format!(
+                        "session claim schema {} is not accepted; v1 claims refuse restore",
+                        record.claim.schema_version
+                    ),
+                });
+            }
+        }
+        for (key, enrollment) in &wire.recovery_passkey_enrollments {
+            let expected = recovery_passkey_enrollment_key(
+                &enrollment.application,
+                &enrollment.provider_namespace,
+                &enrollment.provider_issuer,
+                &enrollment.credential_handle,
+            );
+            if key != &expected {
+                return Err(AuthnError::SnapshotAuthorityRefused {
+                    detail: format!(
+                        "recovery passkey enrollment key {key} does not bind its record"
+                    ),
+                });
+            }
+        }
+        for key in wire.recovery_passkey_ceremony_consumption.keys() {
+            let canonical = key
+                .strip_prefix("sha256:")
+                .and_then(decode_hex::<32>)
+                .is_some();
+            if !canonical {
+                return Err(AuthnError::SnapshotAuthorityRefused {
+                    detail: format!(
+                        "recovery passkey ceremony consumption key {key} is not canonical"
+                    ),
+                });
+            }
+        }
         Ok(Self {
             verification_key,
             catalog,
@@ -796,12 +1134,15 @@ impl SessionAuthority {
             store: wire.store,
             revocations: wire.revocations,
             consumed: FactConsumptionLedger::from_consumed_map(wire.fact_consumption_ledger),
+            recovery_passkey_enrollments: wire.recovery_passkey_enrollments,
+            consumed_recovery_passkey_ceremonies: wire.recovery_passkey_ceremony_consumption,
             journal: wire.journal,
         })
     }
 
     fn snapshot_wire(&self) -> AuthoritySnapshotWire {
         AuthoritySnapshotWire {
+            schema_version: SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION.to_owned(),
             session_verification_key_id: self.verification_key.key_id().clone(),
             session_verification_key_hex: self.verification_key.verification_key_hex(),
             catalog: self.catalog.clone().into(),
@@ -810,6 +1151,10 @@ impl SessionAuthority {
             store: self.store.clone(),
             revocations: self.revocations.clone(),
             fact_consumption_ledger: self.consumed.consumed_map().clone(),
+            recovery_passkey_enrollments: self.recovery_passkey_enrollments.clone(),
+            recovery_passkey_ceremony_consumption: self
+                .consumed_recovery_passkey_ceremonies
+                .clone(),
             journal: self.journal.clone(),
         }
     }
@@ -826,11 +1171,23 @@ impl SessionAuthority {
         &mut self.store
     }
 
-    /// Register a provider route. Registering an edited route adds a new fingerprint rather
-    /// than updating an old one, so the previous configuration stops being registered.
+    #[cfg(test)]
+    pub(crate) fn revocations_mut(&mut self) -> &mut RevocationState {
+        &mut self.revocations
+    }
+
+    /// Register a provider route additively. An edited configuration inserts a new
+    /// fingerprint and leaves the previous one registered. Use [`Self::replace_route`]
+    /// when rotation must make the old fingerprint unusable for issuance.
     pub fn register_route(&mut self, route: ProviderRoute) -> &mut Self {
         self.routes.register(route);
         self
+    }
+
+    /// Atomically replace the route for this configuration's stable identity. The previous
+    /// fingerprint for that identity is removed and is unusable for issuance.
+    pub fn replace_route(&mut self, route: ProviderRoute) -> Option<ProviderRoute> {
+        self.routes.replace(route)
     }
 
     /// Withdraw a route by fingerprint. A fact admitted under it stops issuing.
@@ -841,8 +1198,8 @@ impl SessionAuthority {
     /// Issue a session from an authentication fact.
     ///
     /// The lifetimes come from the fact's declared assurance profile — the caller cannot
-    /// name a duration — and the epoch is read from the live revocation state, so a session
-    /// is never minted below the epoch that would immediately displace it.
+    /// name a duration — and both family epochs are read from the live revocation state, so a
+    /// session is never minted below an epoch that would immediately displace it.
     ///
     /// # The fact is re-validated here, not trusted here
     ///
@@ -859,9 +1216,9 @@ impl SessionAuthority {
     ///   exact configuration it was admitted under, so a withdrawn or tightened route stops
     ///   issuing rather than merely stopping new admissions;
     /// - the fact must be **fresh** relative to the authority's declared maximum fact age;
-    /// - the fact's recorded **epoch** must not be below the live effective epoch of its
-    ///   family, so a compromise, logout-all, quarantine, or suspension invalidates the
-    ///   minting evidence and not only the sessions already minted from it;
+    /// - the fact's recorded **application and binding epochs** must each be at least the
+    ///   live epoch of that family, so a compromise, logout-all, quarantine, or suspension
+    ///   invalidates the minting evidence and not only the sessions already minted from it;
     /// - the fact must be **unspent**, and it is spent here, so one ceremony mints at most
     ///   one session ever. The spend is recorded only after every other check has passed, so
     ///   a refusal never burns a fact a caller could still legitimately use.
@@ -887,6 +1244,8 @@ impl SessionAuthority {
             store,
             revocations,
             consumed,
+            recovery_passkey_enrollments: _,
+            consumed_recovery_passkey_ceremonies: _,
             journal,
         } = self;
         // Every refused issue transition appends exactly one journal entry before returning,
@@ -1053,14 +1412,20 @@ impl SessionAuthority {
                 authenticated_at.to_string(),
             ));
         }
-        // The epoch in force when the fact was minted, against the epoch in force now.
-        let live_epoch = revocations.effective_epoch(fact.application(), fact.subject_binding());
-        if fact.binding_epoch() < live_epoch {
+        // Both family epochs in force when the fact was minted, against both live families.
+        if revocations.pair_displaces(
+            fact.application(),
+            fact.subject_binding(),
+            fact.application_epoch(),
+            fact.binding_epoch(),
+        ) {
             return Err(refuse_issue(
                 journal,
                 REASON_SESSION_FACT_EPOCH_STALE,
                 format!(
-                    "fact was minted at epoch {} but the live effective epoch is {live_epoch}",
+                    "fact was minted at application epoch {} / binding epoch {} but live \
+                     families have advanced",
+                    fact.application_epoch(),
                     fact.binding_epoch()
                 ),
                 "fact_binding_epoch",
@@ -1105,7 +1470,6 @@ impl SessionAuthority {
                 detail: "a record already exists for this session identifier".to_owned(),
             });
         }
-        let session_epoch = live_epoch;
         if revocations.revocation_cause(&verifier).is_some() {
             journal_refusal(
                 journal,
@@ -1116,6 +1480,21 @@ impl SessionAuthority {
                 reason_class: REASON_SESSION_ISSUE_EPOCH_STALE,
                 detail: "this session identifier is already on the revocation list".to_owned(),
             });
+        }
+        let application_epoch = revocations.application_family_epoch(fact.application());
+        let binding_epoch = revocations.binding_family_epoch(fact.subject_binding());
+        if application_epoch.is_saturated() || binding_epoch.is_saturated() {
+            // An exhausted family has lost its ability to cut. Minting here would create a
+            // session no logout-all or compromise cut could ever displace.
+            return Err(refuse_issue(
+                journal,
+                REASON_SESSION_EPOCH_EXHAUSTED,
+                "the session family is exhausted; no session can be issued until the family is \
+                 re-established under a new authority"
+                    .to_owned(),
+                "subject_binding",
+                fact.subject_binding().to_string(),
+            ));
         }
         let claim = SessionClaim {
             schema_version: SESSION_CLAIM_SCHEMA_VERSION.to_owned(),
@@ -1129,7 +1508,8 @@ impl SessionAuthority {
             issued_at: now,
             absolute_expiry,
             idle_lifetime_seconds: profile.idle_session_lifetime_seconds,
-            session_epoch,
+            application_epoch,
+            binding_epoch,
             signing_key_id: signer.key_id().clone(),
         };
         let signature_hex = signer.sign(&claim);
@@ -1157,7 +1537,11 @@ impl SessionAuthority {
                     fact.assurance_profile().to_string(),
                 ),
                 ("factor_class".to_owned(), fact.factor_class().to_string()),
-                ("session_epoch".to_owned(), session_epoch.to_string()),
+                (
+                    "application_epoch".to_owned(),
+                    application_epoch.to_string(),
+                ),
+                ("binding_epoch".to_owned(), binding_epoch.to_string()),
                 (
                     "authentication_fact_digest".to_owned(),
                     claim.authentication_fact_digest.clone(),
@@ -1182,9 +1566,12 @@ impl SessionAuthority {
         if let Some(cause) = revocations.revocation_cause(&record.claim.session_id_verifier) {
             return SessionLifecycle::Revoked(cause);
         }
-        if record.claim.session_epoch
-            < revocations.effective_epoch(&record.claim.application, &record.claim.subject_binding)
-        {
+        if revocations.pair_displaces(
+            &record.claim.application,
+            &record.claim.subject_binding,
+            record.claim.application_epoch,
+            record.claim.binding_epoch,
+        ) {
             return SessionLifecycle::EpochDisplaced;
         }
         if now >= record.claim.absolute_expiry
@@ -1273,7 +1660,11 @@ impl SessionAuthority {
                             "assurance_profile".to_owned(),
                             claim.assurance_profile.to_string(),
                         ),
-                        ("session_epoch".to_owned(), claim.session_epoch.to_string()),
+                        (
+                            "application_epoch".to_owned(),
+                            claim.application_epoch.to_string(),
+                        ),
+                        ("binding_epoch".to_owned(), claim.binding_epoch.to_string()),
                     ]),
                 );
                 Ok(VerifiedSession {
@@ -1342,9 +1733,12 @@ impl SessionAuthority {
         if let Some(cause) = revocations.revocation_cause(&claim.session_id_verifier) {
             return Err(SessionRejection::Revoked(cause));
         }
-        if claim.session_epoch
-            < revocations.effective_epoch(&claim.application, &claim.subject_binding)
-        {
+        if revocations.pair_displaces(
+            &claim.application,
+            &claim.subject_binding,
+            claim.application_epoch,
+            claim.binding_epoch,
+        ) {
             return Err(SessionRejection::EpochDisplaced);
         }
 
@@ -1415,7 +1809,10 @@ impl SessionAuthority {
             journal,
             ..
         } = self;
-        let epoch = revocations.advance_binding_epoch(binding);
+        let epoch = match revocations.advance_binding_epoch(binding) {
+            Ok(epoch) => epoch,
+            Err(_) => return revocations.binding_family_epoch(binding),
+        };
         journal.append(
             AuthnEventKind::SessionFamilyRevoked,
             now,
@@ -1443,7 +1840,10 @@ impl SessionAuthority {
             journal,
             ..
         } = self;
-        let epoch = revocations.advance_application_epoch(application);
+        let epoch = match revocations.advance_application_epoch(application) {
+            Ok(epoch) => epoch,
+            Err(_) => return revocations.application_family_epoch(application),
+        };
         journal.append(
             AuthnEventKind::SessionFamilyRevoked,
             now,
@@ -1477,7 +1877,23 @@ impl SessionAuthority {
             revocations
                 .record_session_revocation(verifier.clone(), RevocationCause::CredentialCompromise);
         }
-        let epoch = revocations.advance_binding_epoch(binding);
+        let epoch = match revocations.advance_binding_epoch(binding) {
+            Ok(epoch) => epoch,
+            Err(_) => {
+                journal.append(
+                    AuthnEventKind::CompromiseRecorded,
+                    now,
+                    application,
+                    Some(binding),
+                    REASON_SESSION_EPOCH_EXHAUSTED,
+                    BTreeMap::from([(
+                        "implicated_session".to_owned(),
+                        implicated.map_or_else(String::new, ToString::to_string),
+                    )]),
+                );
+                return revocations.binding_family_epoch(binding);
+            }
+        };
         journal.append(
             AuthnEventKind::CompromiseRecorded,
             now,
@@ -1669,6 +2085,7 @@ mod tests {
             established_at,
             user_verification,
             crate::assurance::fixture::catalog().fingerprint(),
+            SessionEpoch::GENESIS,
             binding_epoch,
         )
     }
@@ -1692,7 +2109,8 @@ mod tests {
             UnixSeconds::new(1_010 + 3_600)
         );
         assert_eq!(issued.claim.idle_lifetime_seconds, 900);
-        assert_eq!(issued.claim.session_epoch, SessionEpoch::GENESIS);
+        assert_eq!(issued.claim.application_epoch, SessionEpoch::GENESIS);
+        assert_eq!(issued.claim.binding_epoch, SessionEpoch::GENESIS);
         assert_eq!(
             issued.claim.authentication_fact_digest,
             fact.digest(),
@@ -1771,7 +2189,8 @@ mod tests {
 
         // A session issued after the bump carries the new epoch and verifies.
         let fresh = issue(&mut world, 0x33);
-        assert_eq!(fresh.claim.session_epoch, SessionEpoch::new(1));
+        assert_eq!(fresh.claim.binding_epoch, SessionEpoch::new(1));
+        assert_eq!(fresh.claim.application_epoch, SessionEpoch::GENESIS);
         assert!(
             world
                 .authority
@@ -1803,7 +2222,7 @@ mod tests {
             world
                 .authority
                 .revocations()
-                .effective_epoch(&other, fact.subject_binding()),
+                .application_family_epoch(&other),
             SessionEpoch::GENESIS
         );
     }
@@ -1956,12 +2375,12 @@ mod tests {
             .unwrap()
             .clone();
 
-        // One mutated claim per signed field. The signing message covers all thirteen
+        // One mutated claim per signed field. The signing message covers all fourteen
         // fields, so mutating any one must make the record refuse — either directly as an
         // invalid signature, or earlier via the binding / schema / key-identity checks that
         // guard the same fields.
         let mut schema_version = original.claim.clone();
-        schema_version.schema_version = "ratahq-session-claim/2".to_owned();
+        schema_version.schema_version = "ratahq-session-claim/1".to_owned();
         let mut session_id_verifier = original.claim.clone();
         session_id_verifier.session_id_verifier = session_id(0x00).verifier();
         let mut subject_binding = original.claim.clone();
@@ -1989,8 +2408,10 @@ mod tests {
         absolute_expiry.absolute_expiry = UnixSeconds::new(9_999_999);
         let mut idle_lifetime_seconds = original.claim.clone();
         idle_lifetime_seconds.idle_lifetime_seconds = 999_999;
-        let mut session_epoch = original.claim.clone();
-        session_epoch.session_epoch = SessionEpoch::new(9);
+        let mut application_epoch = original.claim.clone();
+        application_epoch.application_epoch = SessionEpoch::new(9);
+        let mut binding_epoch = original.claim.clone();
+        binding_epoch.binding_epoch = SessionEpoch::new(9);
         let mut signing_key_id = original.claim.clone();
         signing_key_id.signing_key_id = key_id("session-signing-key.v2");
 
@@ -2006,7 +2427,8 @@ mod tests {
             ("issued_at", issued_at),
             ("absolute_expiry", absolute_expiry),
             ("idle_lifetime_seconds", idle_lifetime_seconds),
-            ("session_epoch", session_epoch),
+            ("application_epoch", application_epoch),
+            ("binding_epoch", binding_epoch),
             ("signing_key_id", signing_key_id),
         ] {
             if let Some(stored) = world
@@ -2213,6 +2635,7 @@ mod tests {
             ISSUE_AT,
             true,
             world.authority.catalog().fingerprint(),
+            SessionEpoch::GENESIS,
             SessionEpoch::GENESIS,
         );
         assert!(matches!(
@@ -2555,6 +2978,52 @@ mod tests {
     }
 
     #[test]
+    fn sealed_authority_snapshot_requires_versioned_recovery_security_state() {
+        let world = world();
+        let signer = snapshot_signer();
+        let verifying = snapshot_verifying(&signer);
+        let sealed = world.authority.seal(&signer).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        assert_eq!(
+            document["schema_version"].as_str(),
+            Some(SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION)
+        );
+
+        for required in [
+            "schema_version",
+            "recovery_passkey_enrollments",
+            "recovery_passkey_ceremony_consumption",
+        ] {
+            let mut missing = document.clone();
+            missing.as_object_mut().unwrap().remove(required);
+            let snapshot = serde_json::to_vec(&missing).unwrap();
+            let missing = SealedAuthoritySnapshot {
+                signature_hex: signer.sign_snapshot(&snapshot),
+                snapshot,
+            };
+            assert!(
+                matches!(
+                    SessionAuthority::restore_sealed(&missing, &verifying).unwrap_err(),
+                    AuthnError::SnapshotAuthorityRefused { .. }
+                ),
+                "absent security state {required} must refuse rather than default empty"
+            );
+        }
+
+        let mut unknown = document;
+        unknown["schema_version"] = serde_json::json!("ratahq-session-authority-snapshot/1");
+        let snapshot = serde_json::to_vec(&unknown).unwrap();
+        let unknown = SealedAuthoritySnapshot {
+            signature_hex: signer.sign_snapshot(&snapshot),
+            snapshot,
+        };
+        assert!(matches!(
+            SessionAuthority::restore_sealed(&unknown, &verifying).unwrap_err(),
+            AuthnError::SnapshotAuthorityRefused { .. }
+        ));
+    }
+
+    #[test]
     fn sealed_authority_bad_signature_refused() {
         let world = world();
         let signer = snapshot_signer();
@@ -2845,5 +3314,362 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    fn issue_for_subject(
+        world: &mut World,
+        subject: &str,
+        ceremony: &str,
+        byte: u8,
+    ) -> IssuedSession {
+        let route = crate::provider::fixture::route();
+        let mut assertion = crate::provider::fixture::assertion();
+        assertion.ceremony = crate::domain::CeremonyId::new(ceremony).unwrap();
+        let verified =
+            crate::provider::fixture::accept_assertion(&route, &assertion, UnixSeconds::new(1_010));
+        let binding = crate::domain::SubjectBinding::new(
+            ratahq_engine::SubjectId::new(subject).unwrap(),
+            crate::provider::fixture::application(),
+        );
+        let fact = AuthenticationFact::from_verified_assertion(
+            verified,
+            &binding,
+            &world.authority,
+            &crate::assurance::fixture::profile_id(crate::assurance::fixture::PROFILE_PASSKEY),
+        )
+        .unwrap();
+        world
+            .authority
+            .issue(&world.signer, &fact, session_id(byte), ISSUE_AT)
+            .unwrap()
+    }
+
+    #[test]
+    fn remediation_sec_01_spent_ceremony_remains_spent_across_restore() {
+        let mut world = world();
+        let fact = fact_from(&world.authority, "ceremony.spent-restore");
+        issue_fact(&mut world, &fact, 0x51, ISSUE_AT).unwrap();
+        let snapshot_key = snapshot_signer();
+        let verifying = snapshot_verifying(&snapshot_key);
+        let sealed = world.authority.seal(&snapshot_key).unwrap();
+        let mut restored = World {
+            authority: SessionAuthority::restore_sealed(&sealed, &verifying).unwrap(),
+            signer: signer("primary", KEY_ID),
+        };
+        assert!(matches!(
+            issue_fact(&mut restored, &fact, 0x52, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_FACT_REPLAYED,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn remediation_sec_02_alternating_families_displace_the_lagging_cut() {
+        let mut world = world();
+        let first = issue(&mut world, 0x01);
+        world.authority.revoke_application_family(
+            fact().application(),
+            RevocationCause::ApplicationSuspension,
+            UnixSeconds::new(1_050),
+        );
+        let after_app = issue(&mut world, 0x02);
+        assert_eq!(after_app.claim.application_epoch, SessionEpoch::new(1));
+        assert_eq!(after_app.claim.binding_epoch, SessionEpoch::GENESIS);
+        assert_eq!(
+            world
+                .authority
+                .verify(&first.session_id, UnixSeconds::new(1_060))
+                .unwrap_err(),
+            SessionRejection::EpochDisplaced
+        );
+        assert!(
+            world
+                .authority
+                .verify(&after_app.session_id, UnixSeconds::new(1_060))
+                .is_ok()
+        );
+
+        world.authority.revoke_binding_family(
+            fact().application(),
+            fact().subject_binding(),
+            RevocationCause::LogoutAll,
+            UnixSeconds::new(1_070),
+        );
+        assert_eq!(
+            world
+                .authority
+                .verify(&after_app.session_id, UnixSeconds::new(1_080))
+                .unwrap_err(),
+            SessionRejection::EpochDisplaced,
+            "advancing the lagging family must displace the session minted after the other cut"
+        );
+        let after_both = issue(&mut world, 0x03);
+        assert_eq!(after_both.claim.application_epoch, SessionEpoch::new(1));
+        assert_eq!(after_both.claim.binding_epoch, SessionEpoch::new(1));
+        assert!(
+            world
+                .authority
+                .verify(&after_both.session_id, UnixSeconds::new(1_080))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn remediation_sec_02_repeated_one_family_then_the_other() {
+        let mut world = world();
+        let original = issue(&mut world, 0x11);
+        for _ in 0..3 {
+            world.authority.revoke_application_family(
+                fact().application(),
+                RevocationCause::ApplicationSuspension,
+                UnixSeconds::new(1_050),
+            );
+        }
+        let after_apps = issue(&mut world, 0x12);
+        assert_eq!(after_apps.claim.application_epoch, SessionEpoch::new(3));
+        assert_eq!(after_apps.claim.binding_epoch, SessionEpoch::GENESIS);
+        world.authority.revoke_binding_family(
+            fact().application(),
+            fact().subject_binding(),
+            RevocationCause::LogoutAll,
+            UnixSeconds::new(1_060),
+        );
+        assert_eq!(
+            world
+                .authority
+                .verify(&after_apps.session_id, UnixSeconds::new(1_070))
+                .unwrap_err(),
+            SessionRejection::EpochDisplaced
+        );
+        assert_eq!(
+            world
+                .authority
+                .verify(&original.session_id, UnixSeconds::new(1_070))
+                .unwrap_err(),
+            SessionRejection::EpochDisplaced
+        );
+        world.authority.revoke_application_family(
+            fact().application(),
+            RevocationCause::ApplicationSuspension,
+            UnixSeconds::new(1_080),
+        );
+        let fresh = issue(&mut world, 0x13);
+        assert_eq!(fresh.claim.application_epoch, SessionEpoch::new(4));
+        assert_eq!(fresh.claim.binding_epoch, SessionEpoch::new(1));
+        assert!(
+            world
+                .authority
+                .verify(&fresh.session_id, UnixSeconds::new(1_090))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn remediation_sec_02_multiple_bindings_recovery_restart_and_near_max() {
+        let mut world = world();
+        let alice = issue_for_subject(&mut world, "canonical-subject-0001", "ceremony.alice", 0x21);
+        let bob = issue_for_subject(&mut world, "canonical-subject-0002", "ceremony.bob", 0x22);
+        world.authority.revoke_binding_family(
+            &alice.claim.application,
+            &alice.claim.subject_binding,
+            RevocationCause::LogoutAll,
+            UnixSeconds::new(1_050),
+        );
+        assert_eq!(
+            world
+                .authority
+                .verify(&alice.session_id, UnixSeconds::new(1_060))
+                .unwrap_err(),
+            SessionRejection::EpochDisplaced
+        );
+        assert!(
+            world
+                .authority
+                .verify(&bob.session_id, UnixSeconds::new(1_060))
+                .is_ok(),
+            "a second binding is not displaced by the first binding's cut"
+        );
+
+        world.authority.record_compromise(
+            &bob.claim.application,
+            &bob.claim.subject_binding,
+            Some(&bob.verifier),
+            UnixSeconds::new(1_070),
+        );
+        assert_eq!(
+            world
+                .authority
+                .verify(&bob.session_id, UnixSeconds::new(1_080))
+                .unwrap_err(),
+            SessionRejection::Revoked(RevocationCause::CredentialCompromise)
+        );
+
+        let signer = snapshot_signer();
+        let verifying = snapshot_verifying(&signer);
+        let sealed = world.authority.seal(&signer).unwrap();
+        let mut restored = SessionAuthority::restore_sealed(&sealed, &verifying).unwrap();
+        assert_eq!(
+            restored
+                .verify(&alice.session_id, UnixSeconds::new(1_090))
+                .unwrap_err(),
+            SessionRejection::EpochDisplaced
+        );
+
+        let mut near = self::world();
+        let issued = issue(&mut near, 0x31);
+        near.authority.revocations_mut().force_binding_epoch(
+            issued.claim.subject_binding.clone(),
+            SessionEpoch::new(u64::MAX - 1),
+        );
+        let cut = near.authority.revoke_binding_family(
+            &issued.claim.application,
+            &issued.claim.subject_binding,
+            RevocationCause::LogoutAll,
+            UnixSeconds::new(1_050),
+        );
+        assert_eq!(cut, SessionEpoch::new(u64::MAX));
+        assert_eq!(
+            near.authority
+                .verify(&issued.session_id, UnixSeconds::new(1_060))
+                .unwrap_err(),
+            SessionRejection::EpochDisplaced
+        );
+        let kinds_before = near.authority.journal().kinds().len();
+        let exhausted = near.authority.revoke_binding_family(
+            &issued.claim.application,
+            &issued.claim.subject_binding,
+            RevocationCause::LogoutAll,
+            UnixSeconds::new(1_070),
+        );
+        assert_eq!(exhausted, SessionEpoch::new(u64::MAX));
+        assert_eq!(
+            near.authority.journal().kinds().len(),
+            kinds_before,
+            "exhaustion must not journal a successful cut"
+        );
+        // Fail closed: an exhausted family can mint nothing, so there is no session that a
+        // failed later cut could leave usable. (Pre-fix, a session minted at MAX verified.)
+        let fact = fact_from(&near.authority, "ceremony.0032");
+        let refused = issue_fact(&mut near, &fact, 0x32, ISSUE_AT).unwrap_err();
+        // The fact was minted at the saturated epoch, so the pair check refuses it as stale
+        // before the family-exhaustion refusal is reached; either way nothing is minted.
+        assert!(
+            matches!(
+                refused,
+                AuthnError::SessionIssueRefused { reason_class, .. }
+                    if reason_class == REASON_SESSION_EPOCH_EXHAUSTED
+                        || reason_class == REASON_SESSION_FACT_EPOCH_STALE
+            ),
+            "{refused:?}"
+        );
+        // A claim that somehow carries a saturated epoch is displaced on verification too.
+        near.authority.revocations_mut().force_application_epoch(
+            issued.claim.application.clone(),
+            SessionEpoch::new(u64::MAX - 1),
+        );
+        let app_cut = near.authority.revoke_application_family(
+            &issued.claim.application,
+            RevocationCause::ApplicationSuspension,
+            UnixSeconds::new(1_090),
+        );
+        assert_eq!(app_cut, SessionEpoch::new(u64::MAX));
+        assert!(
+            near.authority.revocations_mut().pair_displaces(
+                &issued.claim.application,
+                &issued.claim.subject_binding,
+                SessionEpoch::new(u64::MAX),
+                SessionEpoch::new(u64::MAX),
+            ),
+            "a saturated recorded epoch never proves currency"
+        );
+        let app_exhausted = near.authority.revoke_application_family(
+            &issued.claim.application,
+            RevocationCause::ApplicationSuspension,
+            UnixSeconds::new(1_110),
+        );
+        assert_eq!(app_exhausted, SessionEpoch::new(u64::MAX));
+    }
+
+    #[test]
+    fn remediation_sec_02_v1_claims_refuse_verify_and_restore() {
+        let mut world = world();
+        let issued = issue(&mut world, 0x41);
+        if let Some(stored) = world
+            .authority
+            .store_mut()
+            .records
+            .get_mut(&issued.verifier)
+        {
+            stored.claim.schema_version = "ratahq-session-claim/1".to_owned();
+        }
+        assert_eq!(
+            world
+                .authority
+                .verify(&issued.session_id, UnixSeconds::new(1_020))
+                .unwrap_err(),
+            SessionRejection::SchemaVersionUnknown
+        );
+
+        let mut second = self::world();
+        let issued = issue(&mut second, 0x42);
+        let mut wire = second.authority.snapshot_wire();
+        let verifier = issued.verifier.clone();
+        wire.store
+            .records
+            .get_mut(&verifier)
+            .unwrap()
+            .claim
+            .schema_version = "ratahq-session-claim/1".to_owned();
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        assert!(
+            SessionAuthority::restore(&bytes).is_err(),
+            "v1 claims refuse restore"
+        );
+        let v1_shape = serde_json::json!({
+            "schema_version": "ratahq-session-claim/1",
+            "session_id_verifier": issued.claim.session_id_verifier.as_str(),
+            "subject_binding": issued.claim.subject_binding.as_str(),
+            "application": issued.claim.application.as_str(),
+            "tenant": issued.claim.tenant.as_str(),
+            "assurance_profile": issued.claim.assurance_profile.as_str(),
+            "factor_class": "passkey",
+            "authentication_fact_digest": issued.claim.authentication_fact_digest,
+            "issued_at": 1010,
+            "absolute_expiry": 4610,
+            "idle_lifetime_seconds": 900,
+            "session_epoch": 0,
+            "signing_key_id": KEY_ID,
+        });
+        assert!(
+            serde_json::from_value::<SessionClaim>(v1_shape).is_err(),
+            "the v1 field set with session_epoch cannot restore as a v2 claim"
+        );
+    }
+
+    #[test]
+    fn remediation_sec_11_replace_route_stops_issuance_under_the_old_fingerprint() {
+        let mut world = world();
+        let fact = fact_from(&world.authority, "ceremony.replace");
+        let old = crate::provider::fixture::route();
+        let old_fingerprint = old.fingerprint();
+        let mut tightened: crate::provider::ProviderRouteWire = old.clone().into();
+        tightened.max_assertion_age_seconds = 30;
+        let tightened = crate::provider::ProviderRoute::new(tightened).unwrap();
+        world.authority.replace_route(tightened);
+        assert!(
+            !world
+                .authority
+                .routes()
+                .contains_fingerprint(&old_fingerprint)
+        );
+        assert!(matches!(
+            issue_fact(&mut world, &fact, 0xc8, ISSUE_AT).unwrap_err(),
+            AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_FACT_ROUTE_UNREGISTERED,
+                ..
+            }
+        ));
     }
 }

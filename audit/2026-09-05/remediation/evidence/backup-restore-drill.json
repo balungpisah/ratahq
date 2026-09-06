@@ -1,0 +1,61 @@
+{
+  "drill": "backup-restore",
+  "at": "2026-09-05T01:39:32Z",
+  "base_revision": "294c4724462ac0d54a7b25e5b5a1e112a37dc86b",
+  "host": "Darwin 25.5.0 arm64",
+  "docker_server": "29.7.2",
+  "results": {
+    "t03": {
+      "backup_id": "ratahq-20260905T013111Z-6795a36b816bfc20",
+      "drill_writes_before_backup": 17,
+      "drill_writes_in_manifest": 35,
+      "drill_writes_after_backup": 248
+    },
+    "t05_normal": {
+      "outcome": "RESTORE_REHEARSAL_OK",
+      "target_destroyed": true,
+      "residue": [],
+      "recovery_time_seconds": 13
+    },
+    "t03_corrupt_archive": "refused at ciphertext-checksum, exit 1, no containers created",
+    "t04_kill_encryptor": [
+      {
+        "delay": "0",
+        "killed_age_pids": "2370",
+        "outcome": "refused; no plaintext, no partial, no new files"
+      },
+      {
+        "delay": "0.4",
+        "killed_age_pids": "7885",
+        "outcome": "refused; no plaintext, no partial, no new files"
+      },
+      {
+        "delay": "1.2",
+        "killed_age_pids": "13910",
+        "outcome": "refused; no plaintext, no partial, no new files"
+      }
+    ],
+    "t04_kill_script": {
+      "partial_files_left": [
+        "ratahq-20260905T013806Z-4ee498f21f562759.dump.age.partial"
+      ],
+      "completed_manifests_added": 0,
+      "plaintext_dumps": 0,
+      "snapshot_holder_sessions_left_until_terminated": 2
+    },
+    "t04_same_second": "one completed, one refused by the exclusive lock (exit 0 / 1)",
+    "t05_injected": {
+      "outcome": "RESTORE_REHEARSAL_CLEANUP_FAILED",
+      "target_destroyed": false,
+      "residue": [
+        "injected:ratahq-rehearsal-app-fa24115d"
+      ],
+      "exit": 1
+    },
+    "t05_changed_config": "runtime.json refused at runtime-compatibility (exit 1); genesis-plan.json refused at genesis-compatibility (exit 1); no containers created"
+  },
+  "residual": [
+    "a SIGKILLed backup client leaves its REPEATABLE READ snapshot session alive inside PostgreSQL until pg_sleep(1800) ends unless terminated",
+    "this drill runs on a developer host; the production host, its storage snapshots, and real credentials were not exercised"
+  ]
+}

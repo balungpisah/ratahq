@@ -1,6 +1,6 @@
 {
-  "raya_act": "mandate_accounted",
-  "rung": "role",
+  "signal_type": "community:accounted-role/v1",
+  "category": "role",
   "intended_use": "living_record",
   "authority": "app",
   "subject": "raya://orang/ayu",

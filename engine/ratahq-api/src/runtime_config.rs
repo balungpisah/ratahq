@@ -29,7 +29,7 @@ use ratahq_tenancy::{
     domain::AttemptId,
     record::{ApplicationRecordWire, TenantRecordWire},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const CONFIG_MAX_BYTES: u64 = 32 * 1024;
@@ -41,6 +41,7 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_PROVIDER_ROUTES: usize = 128;
 const MAX_APPROVED_ONBOARDING_PACKAGES: usize = 256;
 const MAX_SHUTDOWN_SECONDS: u64 = 120;
+pub(crate) const PUBLIC_AUDIENCE: &str = "ratahq-consumer-api";
 
 #[derive(Debug)]
 pub(crate) struct RuntimeConfigError {
@@ -73,75 +74,159 @@ pub(crate) struct LoadedRuntime {
     pub management_bootstrap: InitialManagementAuthority,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeConfigFile {
-    config_version: u8,
-    listen_address: String,
-    public_issuer: String,
-    public_audience: String,
-    operator_id: String,
-    instance_id: String,
-    custody_bundle: FileReference,
-    genesis_plan: GenesisReference,
-    management_bootstrap: FileReference,
-    max_request_bytes: usize,
-    shutdown_grace_seconds: u64,
-    assurance_catalog: AssuranceCatalog,
-    max_authentication_fact_age_seconds: u64,
-    provider_routes: Vec<ProviderRoute>,
+pub(crate) struct RuntimeConfigFile {
+    pub(crate) config_version: u8,
+    pub(crate) listen_address: String,
+    pub(crate) public_issuer: String,
+    pub(crate) public_audience: String,
+    pub(crate) operator_id: String,
+    pub(crate) instance_id: String,
+    pub(crate) custody_bundle: FileReference,
+    pub(crate) genesis_plan: GenesisReference,
+    pub(crate) management_bootstrap: FileReference,
+    pub(crate) max_request_bytes: usize,
+    pub(crate) shutdown_grace_seconds: u64,
+    pub(crate) assurance_catalog: AssuranceCatalog,
+    pub(crate) max_authentication_fact_age_seconds: u64,
+    pub(crate) provider_routes: Vec<ProviderRoute>,
+}
+pub(crate) struct BootstrapReferences {
+    pub(crate) custody_bundle: FileReference,
+    pub(crate) genesis_plan: GenesisReference,
+    pub(crate) management_bootstrap: FileReference,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileReference {
-    path: PathBuf,
-    sha256: String,
+impl RuntimeConfigFile {
+    pub(crate) fn for_local_bootstrap(
+        listen_address: SocketAddr,
+        public_issuer: String,
+        operator_id: String,
+        instance_id: String,
+        references: BootstrapReferences,
+        assurance_catalog: AssuranceCatalog,
+    ) -> Self {
+        Self {
+            config_version: 1,
+            listen_address: listen_address.to_string(),
+            public_issuer,
+            public_audience: PUBLIC_AUDIENCE.to_owned(),
+            operator_id,
+            instance_id,
+            custody_bundle: references.custody_bundle,
+            genesis_plan: references.genesis_plan,
+            management_bootstrap: references.management_bootstrap,
+            max_request_bytes: MAX_REQUEST_BYTES,
+            shutdown_grace_seconds: 10,
+            assurance_catalog,
+            max_authentication_fact_age_seconds: 300,
+            provider_routes: Vec::new(),
+        }
+    }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct GenesisReference {
-    path: PathBuf,
-    sha256: String,
-    attempt: AttemptId,
+pub(crate) struct FileReference {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CustodyBundle {
-    identity_snapshot: String,
-    authn_snapshot: String,
-    authz_snapshot: String,
-    session_signing: String,
-    directory_snapshot: String,
-    registry_snapshot: String,
-    session_signing_key_id: String,
-    handle_derivation_key: String,
+impl FileReference {
+    pub(crate) fn pinned(path: PathBuf, bytes: &[u8]) -> Self {
+        Self {
+            path,
+            sha256: sha256_hex(bytes),
+        }
+    }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ManagementBootstrap {
-    registration: RegisteredWorkloadClient,
-    grant: WorkloadGrant,
-    approved_packages: Vec<ApprovedConsumerPackageWire>,
-    management_activation: ApplicationActivationDecision,
-    retention_policy: RetentionPolicy,
+pub(crate) struct GenesisReference {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) attempt: AttemptId,
 }
 
-#[derive(Deserialize)]
+impl GenesisReference {
+    pub(crate) fn pinned(path: PathBuf, bytes: &[u8], attempt: AttemptId) -> Self {
+        Self {
+            path,
+            sha256: sha256_hex(bytes),
+            attempt,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ApprovedConsumerPackageWire {
-    tenant_template: TenantRecordWire,
-    application_template: ApplicationRecordWire,
-    registration: RegisteredWorkloadClient,
-    grant: WorkloadGrant,
-    roster: FirstPartyControlRoster,
-    admission_policies: AdmissionPolicySet,
-    activation: ApplicationActivationDecision,
-    application_registration_at: u64,
-    application_credential_expires_at: u64,
+pub(crate) struct CustodyBundle {
+    pub(crate) identity_snapshot: String,
+    pub(crate) authn_snapshot: String,
+    pub(crate) authz_snapshot: String,
+    pub(crate) session_signing: String,
+    pub(crate) directory_snapshot: String,
+    pub(crate) registry_snapshot: String,
+    pub(crate) session_signing_key_id: String,
+    pub(crate) handle_derivation_key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagementBootstrap {
+    pub(crate) registration: RegisteredWorkloadClient,
+    pub(crate) grant: WorkloadGrant,
+    pub(crate) approved_packages: Vec<ApprovedConsumerPackageWire>,
+    pub(crate) management_activation: ApplicationActivationDecision,
+    pub(crate) retention_policy: RetentionPolicy,
+}
+
+impl From<&InitialManagementAuthority> for ManagementBootstrap {
+    fn from(value: &InitialManagementAuthority) -> Self {
+        Self {
+            registration: value.registration.clone(),
+            grant: value.grant.clone(),
+            approved_packages: value
+                .approved_packages
+                .iter()
+                .map(ApprovedConsumerPackageWire::from)
+                .collect(),
+            management_activation: value.management_activation.clone(),
+            retention_policy: value.retention_policy.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApprovedConsumerPackageWire {
+    pub(crate) tenant_template: TenantRecordWire,
+    pub(crate) application_template: ApplicationRecordWire,
+    pub(crate) registration: RegisteredWorkloadClient,
+    pub(crate) grant: WorkloadGrant,
+    pub(crate) roster: FirstPartyControlRoster,
+    pub(crate) admission_policies: AdmissionPolicySet,
+    pub(crate) activation: ApplicationActivationDecision,
+    pub(crate) application_registration_at: u64,
+    pub(crate) application_credential_expires_at: u64,
+}
+
+impl From<&ApprovedConsumerPackage> for ApprovedConsumerPackageWire {
+    fn from(value: &ApprovedConsumerPackage) -> Self {
+        Self {
+            tenant_template: value.tenant_template.clone(),
+            application_template: value.application_template.clone(),
+            registration: value.registration.clone(),
+            grant: value.grant.clone(),
+            roster: value.roster.clone(),
+            admission_policies: value.admission_policies.clone(),
+            activation: value.activation.clone(),
+            application_registration_at: value.application_registration_at,
+            application_credential_expires_at: value.application_credential_expires_at,
+        }
+    }
 }
 
 impl From<ApprovedConsumerPackageWire> for ApprovedConsumerPackage {
@@ -174,6 +259,15 @@ impl From<ManagementBootstrap> for InitialManagementAuthority {
             retention_policy: value.retention_policy,
         }
     }
+}
+pub(crate) fn canonical_public_origin(value: &str) -> Result<String, RuntimeConfigError> {
+    let canonical = value.strip_suffix('/').unwrap_or(value);
+    if canonical.ends_with('/') {
+        return Err(RuntimeConfigError::new("public origin is invalid"));
+    }
+    ProblemTypeBase::from_public_issuer(canonical)
+        .map_err(|_| RuntimeConfigError::new("public origin is invalid"))?;
+    Ok(canonical.to_owned())
 }
 
 pub(crate) fn load_from_environment() -> Result<LoadedRuntime, RuntimeConfigError> {

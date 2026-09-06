@@ -15,8 +15,9 @@
 //!   `is_unique_human`, no `permissions`, no `roles`, no `trust_score`, and no provider
 //!   attribute (email, name, phone, groups) anywhere in it;
 //! - the only subject identity it carries is the per-application
-//!   [`SubjectBindingHandle`](crate::domain::SubjectBindingHandle), which is a digest and
-//!   cannot be reversed to the canonical subject or correlated across applications;
+//!   [`SubjectBindingHandle`](crate::domain::SubjectBindingHandle), which is a per-application
+//!   digest and does not retain the canonical subject (unkeyed handles are not
+//!   dictionary-resistant; see [`SubjectBinding`](crate::domain::SubjectBinding));
 //! - there is no public constructor. A fact exists only via
 //!   [`AuthenticationFact::from_verified_assertion`], which requires a
 //!   [`VerifiedProviderAssertion`] that a registered route already admitted, or via the
@@ -45,7 +46,9 @@ use crate::{
 };
 
 /// Domain separator for the authentication-fact digest.
-pub const AUTHENTICATION_FACT_DIGEST_DOMAIN: &str = "ratahq:authn:authentication-fact:v1";
+pub const AUTHENTICATION_FACT_DIGEST_DOMAIN: &str = "ratahq:authn:authentication-fact:v2";
+/// Recorded schema of an authentication fact. Version 2 binds both family epochs at mint.
+pub const AUTHENTICATION_FACT_SCHEMA_VERSION: &str = "ratahq-authentication-fact/2";
 
 /// One bounded, declared control fact.
 ///
@@ -118,15 +121,15 @@ pub enum FactOrigin {
 /// identifier rather than by a weaker one:
 ///
 /// - it is **not `Clone`**, so a holder cannot keep a copy while spending one;
-/// - it records the [`SessionEpoch`] of its application/subject-binding family **in force at
-///   the instant it was minted**, and [`issue`](crate::session::SessionAuthority::issue)
-///   compares that against the live epoch, so a compromise, logout-all, quarantine, or
+/// - it records both family [`SessionEpoch`]s **in force at the instant it was minted**, and
+///   [`issue`](crate::session::SessionAuthority::issue) requires each recorded epoch to be at
+///   least the live epoch of that family, so a compromise, logout-all, quarantine, or
 ///   application suspension displaces the fact itself and not merely the sessions it already
 ///   produced;
 /// - it is consumed at issue against the [`FactConsumptionLedger`] **owned by the issuing
 ///   [`SessionAuthority`]**, so the ceremony (and, for a recovery-origin fact, the recovery
-///   attempt) can mint at most one session per authority. See that ledger's own limitation:
-///   single use holds within one process, not across processes or restarts;
+///   attempt) can mint at most one session per authority. Sealing and restoring that authority
+///   preserves spends across restart; separate live authorities remain separate ledgers;
 /// - it carries its authentication instant, and issuance refuses a fact older than the
 ///   authority's declared maximum accepted age.
 ///
@@ -149,9 +152,9 @@ pub struct AuthenticationFact {
     /// factor-class/namespace/user-verification agreement checked at construction cannot be
     /// laundered into a different catalog that merely reuses the profile name.
     catalog_fingerprint: String,
-    /// The effective session epoch of this fact's application and subject-binding family at
-    /// the instant the fact was minted. Session issuance refuses when the live effective
-    /// epoch has advanced past it, so revoking a family kills the minting evidence too.
+    /// The application-family epoch in force when this fact was minted.
+    application_epoch: SessionEpoch,
+    /// The subject-binding family epoch in force when this fact was minted.
     binding_epoch: SessionEpoch,
 }
 
@@ -278,7 +281,8 @@ impl AuthenticationFact {
             control_facts.insert(AccountControlFact::UserVerificationObserved);
         }
 
-        let binding_epoch = revocations.effective_epoch(&assertion.application, binding.handle());
+        let application_epoch = revocations.application_family_epoch(&assertion.application);
+        let binding_epoch = revocations.binding_family_epoch(binding.handle());
         Ok(Self {
             subject_binding: binding.handle().clone(),
             application: assertion.application.clone(),
@@ -294,6 +298,7 @@ impl AuthenticationFact {
                 assertion_digest: assertion.assertion_digest(),
             },
             catalog_fingerprint: catalog.fingerprint(),
+            application_epoch,
             binding_epoch,
         })
     }
@@ -317,6 +322,7 @@ impl AuthenticationFact {
         established_at: UnixSeconds,
         user_verification_established: bool,
         catalog_fingerprint: String,
+        application_epoch: SessionEpoch,
         binding_epoch: SessionEpoch,
     ) -> Self {
         let mut control_facts =
@@ -338,6 +344,7 @@ impl AuthenticationFact {
             control_facts,
             origin: FactOrigin::BoundedRecovery { recovery_attempt },
             catalog_fingerprint,
+            application_epoch,
             binding_epoch,
         }
     }
@@ -388,7 +395,12 @@ impl AuthenticationFact {
         &self.catalog_fingerprint
     }
 
-    /// The session epoch of this fact's family at the instant the fact was minted.
+    /// The application-family epoch in force when this fact was minted.
+    pub fn application_epoch(&self) -> SessionEpoch {
+        self.application_epoch
+    }
+
+    /// The subject-binding family epoch in force when this fact was minted.
     pub fn binding_epoch(&self) -> SessionEpoch {
         self.binding_epoch
     }
@@ -453,7 +465,9 @@ impl AuthenticationFact {
             authenticated_at,
             origin_kind.to_owned(),
             origin_detail,
+            AUTHENTICATION_FACT_SCHEMA_VERSION.to_owned(),
             self.catalog_fingerprint.clone(),
+            self.application_epoch.to_string(),
             self.binding_epoch.to_string(),
         ];
         for fact in &self.control_facts {
@@ -488,14 +502,12 @@ impl AuthenticationFact {
 ///
 /// # Limitation — preserved, not solved
 ///
-/// Like the session store and the revocation state, this is an in-memory `BTreeMap` with no
-/// pruning and no persistence, and it is **per authority, and therefore per process**. Two
-/// processes each holding their own `SessionAuthority` hold two ledgers, so one fact can mint
-/// one session *per process*; a restart forgets every spend. Closing that requires shared
-/// authoritative state (the selected stack's PostgreSQL record) owned by a service, which
-/// does not exist yet. A durable, bounded, replicated consumption record — and the question
-/// of how long a spent ceremony must be remembered — belongs to that wave. Nothing here
-/// evidences it.
+/// Like the session store and revocation state, this is an in-memory `BTreeMap` while the
+/// authority is live. [`SessionAuthority::seal`](crate::session::SessionAuthority::seal) includes
+/// it in the signed authority snapshot, so restoring that snapshot preserves spends across a
+/// restart. It does not coordinate two concurrently live authorities or make an empty new
+/// authority inherit another authority's spends. Shared cross-process single use requires an
+/// owning service with one durable authoritative record and serialized mutation.
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FactConsumptionLedger {
     /// Key → the instant the fact was spent.
@@ -629,6 +641,7 @@ mod tests {
             keys,
             vec![
                 "application",
+                "application_epoch",
                 "assurance_profile",
                 "authenticated_at",
                 "binding_epoch",
@@ -850,6 +863,7 @@ mod tests {
             false,
             catalog().fingerprint(),
             SessionEpoch::GENESIS,
+            SessionEpoch::GENESIS,
         );
         assert!(recovery.is_recovery_established());
         assert_ne!(established.digest(), recovery.digest());
@@ -877,6 +891,7 @@ mod tests {
             false,
             catalog().fingerprint(),
             SessionEpoch::GENESIS,
+            SessionEpoch::GENESIS,
         );
         assert!(
             !without_uv
@@ -897,6 +912,7 @@ mod tests {
             UnixSeconds::new(2_000),
             true,
             catalog().fingerprint(),
+            SessionEpoch::GENESIS,
             SessionEpoch::GENESIS,
         );
         assert!(

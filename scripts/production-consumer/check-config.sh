@@ -97,7 +97,7 @@ done
 rg -q 'max_request_bytes' "$API_SRC" || fail 'binary does not wire request bound'
 rg -q 'shutdown_grace_seconds' "$API_SRC" || fail 'binary does not wire shutdown bound'
 for retention_field in idempotency_max_age_seconds idempotency_max_future_skew_seconds \
-    replay_horizon_seconds max_operations max_assertion_replays max_tokens; do
+    replay_horizon_seconds max_assertion_replays max_tokens; do
     rg -q "$retention_field" "$SERVICE_AUTH" || \
         fail "typed retention policy omits $retention_field"
 done

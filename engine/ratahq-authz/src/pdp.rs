@@ -344,9 +344,11 @@ impl PolicyDecisionPoint {
             }
         }
 
-        restored
-            .delegations
-            .restore_revocations(delegations.revoked, delegations.revocation_epoch)?;
+        restored.delegations.restore_revocations(
+            delegations.revoked,
+            delegations.revocation_epoch,
+            delegations.authority_generation,
+        )?;
         Ok(restored)
     }
 
@@ -458,7 +460,8 @@ impl PolicyDecisionPoint {
     ///
     /// Two checks beyond the ledger's structural ones: both parties must be registered, and
     /// the delegator must *currently* hold exactly the permission it is passing on, under the
-    /// application's active policy. Delegation moves authority; it never creates it.
+    /// application's active policy. Delegation moves authority; it never creates it. The
+    /// ledger's authority generation advances, so a cached denial of this actor cannot survive.
     pub fn grant_delegation(
         &mut self,
         request: DelegationRequest,
@@ -535,11 +538,31 @@ impl PolicyDecisionPoint {
                 delegator: request.delegator.to_string(),
             });
         }
+        // A named parent is the path this grant will walk. If that lineage is dead, refuse
+        // rather than letting a sibling grant to the same delegator stand in for it.
+        if let Some(parent_id) = &request.parent {
+            let Some(parent) = self.delegations.get(parent_id) else {
+                return Err(AuthzError::UnknownParentDelegation {
+                    delegation: request.delegation.to_string(),
+                    parent: parent_id.to_string(),
+                });
+            };
+            if !matches!(
+                self.walk_declared_parent_lineage(set, parent, &target),
+                Resolution::Delegated { .. }
+            ) {
+                return Err(AuthzError::DelegatorLacksPermission {
+                    delegation: request.delegation.to_string(),
+                    delegator: request.delegator.to_string(),
+                });
+            }
+        }
         self.delegations.grant(request)
     }
 
-    /// Revoke a grant and its subtree. The revocation epoch advances, which makes every
-    /// cached decision taken before this point unservable.
+    /// Revoke a grant and its subtree. The revocation epoch and the delegation-authority
+    /// generation both advance, which makes every cached decision taken before this point
+    /// unservable.
     pub fn revoke_delegation(
         &mut self,
         delegation: &DelegationId,
@@ -583,6 +606,7 @@ impl PolicyDecisionPoint {
         };
         let revocation_epoch = self.delegations.revocation_epoch();
         let context_epoch = self.registry.context_epoch();
+        let authority_generation = self.delegations.authority_generation();
         match self.policies.active_digest(&request.application) {
             Some(content_digest) => Authorization::Permit(AuthoritativePermit::seal(
                 request.application.clone(),
@@ -590,6 +614,7 @@ impl PolicyDecisionPoint {
                 content_digest.to_owned(),
                 revocation_epoch,
                 context_epoch,
+                authority_generation,
                 obligations,
                 trace,
             )),
@@ -654,6 +679,18 @@ impl PolicyDecisionPoint {
         if self.registry.context_epoch() != permit.context_epoch() {
             return Err(PermitStaleness::ContextEpochMoved);
         }
+        if self.delegations.authority_generation() != permit.authority_generation() {
+            return Err(PermitStaleness::DelegationAuthorityMoved);
+        }
+        // A saturated axis cannot advance, so equality no longer proves that nothing moved: a
+        // revocation at a saturated revocation epoch leaves the epoch where it was. The cache
+        // already treats such an axis as never fresh; a held permit gets the same disposition.
+        if permit.revocation_epoch().is_saturated()
+            || permit.context_epoch().is_saturated()
+            || permit.authority_generation().is_saturated()
+        {
+            return Err(PermitStaleness::FreshnessAxisSaturated);
+        }
         Ok(())
     }
 
@@ -667,24 +704,32 @@ impl PolicyDecisionPoint {
         let revocation_epoch = self.delegations.revocation_epoch();
         let context_epoch = self.registry.context_epoch();
         let active_version = self.policies.active_version(&request.application);
+        let authority_generation = self.delegations.authority_generation();
 
         if self.log.is_full() {
             return self.unrecordable(request, revocation_epoch, context_epoch);
         }
 
-        let (decision, from_cache) =
-            match self
-                .cache
-                .get(request, active_version, revocation_epoch, context_epoch)
-            {
-                Ok(cached) => (cached, true),
-                Err(_) => {
-                    let fresh = self.evaluate(request, revocation_epoch, context_epoch);
-                    self.cache
-                        .insert(request, &fresh, revocation_epoch, context_epoch);
-                    (fresh, false)
-                }
-            };
+        let (decision, from_cache) = match self.cache.get(
+            request,
+            active_version,
+            revocation_epoch,
+            context_epoch,
+            authority_generation,
+        ) {
+            Ok(cached) => (cached, true),
+            Err(_) => {
+                let fresh = self.evaluate(request, revocation_epoch, context_epoch);
+                self.cache.insert(
+                    request,
+                    &fresh,
+                    revocation_epoch,
+                    context_epoch,
+                    authority_generation,
+                );
+                (fresh, false)
+            }
+        };
 
         let trace = decision.trace();
         let recorded = self.log.append(AuthzEvent::DecisionRendered {
@@ -898,10 +943,11 @@ impl PolicyDecisionPoint {
 
     /// Resolve whether `actor` holds `target` under `set`.
     ///
-    /// Prohibitions are checked first and are not overridable. Then a direct rule. Then the
-    /// delegation chain, walked delegate-to-delegator under a hard depth bound, requiring
-    /// every intermediate delegator to be a live canonical actor with no prohibition against
-    /// it, and terminating only at an actor holding the target directly.
+    /// Prohibitions are checked first and are not overridable. Then a direct rule. Then each
+    /// live covering grant to the actor is tried as a candidate: that candidate's **declared
+    /// `parent` lineage** is walked, accumulating that path's obligations, without substituting
+    /// a sibling grant to the same actor. An invalid first candidate does not mask a later
+    /// valid complete path. Prohibitions on the actor and [`MAX_DELEGATION_DEPTH`] still win.
     fn resolve(
         &self,
         set: &ActivatedPolicySet,
@@ -918,55 +964,112 @@ impl PolicyDecisionPoint {
             };
         }
 
+        let covering: Vec<DelegationId> = self
+            .delegations
+            .grants_to(actor)
+            .filter(|grant| grant_covers(grant, target))
+            .map(|grant| grant.delegation.clone())
+            .collect();
+        let live: Vec<DelegationId> = covering
+            .iter()
+            .filter(|id| !self.delegations.is_revoked(id))
+            .cloned()
+            .collect();
+        if live.is_empty() {
+            return if covering.is_empty() {
+                Resolution::Nothing
+            } else {
+                Resolution::Revoked
+            };
+        }
+
+        let mut saw_depth = false;
+        let mut saw_revoked = false;
+        for candidate_id in live {
+            let Some(grant) = self.delegations.get(&candidate_id) else {
+                continue;
+            };
+            match self.walk_declared_parent_lineage(set, grant, target) {
+                Resolution::Delegated {
+                    chain,
+                    rule,
+                    obligations,
+                } => {
+                    return Resolution::Delegated {
+                        chain,
+                        rule,
+                        obligations,
+                    };
+                }
+                Resolution::DepthExceeded => saw_depth = true,
+                Resolution::Revoked => saw_revoked = true,
+                Resolution::DelegatorLacksPermission
+                | Resolution::Nothing
+                | Resolution::DirectPermit { .. }
+                | Resolution::Prohibited { .. } => {}
+            }
+        }
+
+        if saw_depth {
+            Resolution::DepthExceeded
+        } else if saw_revoked {
+            Resolution::Revoked
+        } else {
+            Resolution::DelegatorLacksPermission
+        }
+    }
+
+    /// Walk `start` through each declared `parent`, accumulating that path's obligations.
+    ///
+    /// This does not look up "the first live grant to the current actor". A root (no parent)
+    /// terminates only if its delegator holds a direct permit.
+    fn walk_declared_parent_lineage(
+        &self,
+        set: &ActivatedPolicySet,
+        start: &DelegationGrant,
+        target: &PermissionTarget,
+    ) -> Resolution {
         let mut chain: Vec<DelegationId> = Vec::new();
         let mut obligations: BTreeSet<ObligationId> = BTreeSet::new();
-        let mut current = actor.clone();
+        let mut current_id = start.delegation.clone();
         loop {
-            // Redundant with the grant-time bound, and deliberately kept: it is the only
-            // thing standing between a ledger that somehow disagrees with its own depth
-            // fields and an unbounded walk.
             if chain.len() >= MAX_DELEGATION_DEPTH {
                 return Resolution::DepthExceeded;
             }
-            let candidates: Vec<&DelegationGrant> = self
-                .delegations
-                .grants_to(&current)
-                .filter(|grant| grant_covers(grant, target))
-                .collect();
-            let live = candidates
-                .iter()
-                .copied()
-                .find(|grant| !self.delegations.is_revoked(&grant.delegation));
-            let Some(grant) = live else {
-                if !candidates.is_empty() {
-                    return Resolution::Revoked;
-                }
-                return if chain.is_empty() {
-                    Resolution::Nothing
-                } else {
-                    Resolution::DelegatorLacksPermission
-                };
+            let Some(grant) = self.delegations.get(&current_id) else {
+                return Resolution::DelegatorLacksPermission;
             };
+            if self.delegations.is_revoked(&grant.delegation) {
+                return Resolution::Revoked;
+            }
+            if !grant_covers(grant, target) {
+                return Resolution::DelegatorLacksPermission;
+            }
 
             chain.push(grant.delegation.clone());
             obligations.extend(grant.obligations.iter().cloned());
-            current = grant.delegator.clone();
 
-            // A delegator whose own identity has become uncertain cannot keep carrying a
-            // chain: the authority was granted to a specific canonical person.
-            if self.registry.actor_certainty(&current) != Some(IdentityCertainty::Canonical) {
+            let delegator = grant.delegator.clone();
+            let parent = grant.parent.clone();
+            if self.registry.actor_certainty(&delegator) != Some(IdentityCertainty::Canonical) {
                 return Resolution::DelegatorLacksPermission;
             }
-            if self.prohibition_for(set, &current, target).is_some() {
+            if self.prohibition_for(set, &delegator, target).is_some() {
                 return Resolution::DelegatorLacksPermission;
             }
-            if let Some(rule) = self.permit_for(set, &current, target) {
-                obligations.extend(rule.obligations.iter().cloned());
-                return Resolution::Delegated {
-                    chain,
-                    rule: rule.rule.clone(),
-                    obligations,
-                };
+            match parent {
+                Some(parent_id) => current_id = parent_id,
+                None => {
+                    if let Some(rule) = self.permit_for(set, &delegator, target) {
+                        obligations.extend(rule.obligations.iter().cloned());
+                        return Resolution::Delegated {
+                            chain,
+                            rule: rule.rule.clone(),
+                            obligations,
+                        };
+                    }
+                    return Resolution::DelegatorLacksPermission;
+                }
             }
         }
     }

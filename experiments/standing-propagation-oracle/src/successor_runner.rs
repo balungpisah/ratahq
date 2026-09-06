@@ -312,6 +312,9 @@ impl ExecutedCellBundle {
         if world.spec.cell.pair.split != SplitIdentity::HeldOut {
             return Err(invalid("claimed-campaign bundle requires a held-out world"));
         }
+        claim.ensure_currently_live().map_err(|error| {
+            OracleError::Refused(format!("v6 custody evidence refused: {error}"))
+        })?;
         let view = CanonicalMechanismView::from_validated_world(&world.spec.cell, &world)
             .map_err(invalid)?;
         let execution = execute_successor_cell_inner(
@@ -554,6 +557,9 @@ fn validate_heldout_authority(
             Ok(())
         }
         HeldOutExecutionAuthority::ClaimedCampaign { claim, approval } => {
+            claim.ensure_currently_live().map_err(|error| {
+                OracleError::Refused(format!("v6 custody evidence refused: {error}"))
+            })?;
             let lineage = approval.lineage();
             let implementation = match &binding.implementation {
                 ImplementationIdentity::Frozen(commit) => commit.as_str(),

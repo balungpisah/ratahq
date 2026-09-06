@@ -1,8 +1,6 @@
 {
   "fixture": "F8",
-  "description": "The owner-presented GET is bound to purpose, recipient, period, and grant; it returns all four named counts per domain plus contract coverage names and no headline scalar.",
-  "required_count_fields": ["affirmation", "attestation", "endorsement", "participation"],
-  "forbidden_headline_fields": ["score", "rating", "rank", "standing", "headline", "total"],
+  "description": "The owner-presented GET is bound to workload, purpose, recipient, period, and grant; it returns lossless signal records, full-selection counts by signal type, a stable cursor, and no top-level derived person score.",
   "steps": [
     {
       "order": 1,

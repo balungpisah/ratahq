@@ -1,10 +1,12 @@
-//! Production Consumer Path v1 process boundary.
+//! Production Consumer Path v1 process boundary and offline runtime initializer.
 //!
-//! `--migrate-only` applies PostgreSQL migrations without opening a listener. Normal startup
-//! uses a migration-free connection, restores the owning service, completes the exact approved
-//! genesis, durably installs the configured management authority, and only then becomes ready.
-//! No operator token or maintenance capability enters HTTP state.
+//! `init` creates new local runtime material without reading a database or opening a listener.
+//! `--migrate-only` applies PostgreSQL migrations without reading runtime or custody files.
+//! Normal startup uses a migration-free connection, restores the owning service, completes the
+//! exact approved genesis, durably installs the configured management authority, and only then
+//! becomes ready. No operator token or maintenance capability enters HTTP state.
 
+mod bootstrap;
 mod runtime_config;
 
 use std::{
@@ -25,7 +27,6 @@ use ratahq_service::PersistedService;
 use ratahq_store_postgres::PostgresStore;
 use ratahq_tenancy::domain::UnixSeconds;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 use tokio::sync::oneshot;
 
 use runtime_config::{LoadedRuntime, database_url_from_environment, load_from_environment};
@@ -37,10 +38,14 @@ use runtime_config::{LoadedRuntime, database_url_from_environment, load_from_env
 /// `RATAHQ_CLOCK_STEP_TOLERANCE_MILLIS`; the value is bounded and never lowered below 100 ms.
 const DEFAULT_CLOCK_STEP_TOLERANCE_MILLIS: i64 = 2_000;
 const CLOCK_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>]\n";
 
+#[derive(Debug, Eq, PartialEq)]
 enum Mode {
     Serve,
     MigrateOnly,
+    Init(bootstrap::InitOptions),
+    Help,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -69,7 +74,10 @@ struct Readiness {
     accepting: Arc<AtomicBool>,
     database_healthy: Arc<AtomicBool>,
     clock_healthy: Arc<AtomicBool>,
-    service: Arc<Mutex<PersistedService<PostgresStore>>>,
+    poisoned: Arc<AtomicBool>,
+    /// Set while a durable write awaits the store; poison observed together with it is healthy
+    /// work, not a terminal fault.
+    commit_in_flight: Arc<AtomicBool>,
 }
 
 #[tokio::main]
@@ -105,17 +113,72 @@ async fn run() -> Result<(), &'static str> {
             })?;
             serve(runtime).await
         }
+        Mode::Init(options) => {
+            let summary = bootstrap::initialize(options).map_err(|error| {
+                eprintln!("ratahq-api initialization refused: {error}");
+                "initialization failed"
+            })?;
+            let output = serde_json::to_string_pretty(&summary)
+                .map_err(|_| "initialization output encoding failed")?;
+            println!("{output}");
+            Ok(())
+        }
+        Mode::Help => {
+            print!("{USAGE}");
+            Ok(())
+        }
     }
 }
 
 fn mode() -> Result<Mode, &'static str> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    match arguments.as_slice() {
+    parse_mode(&arguments)
+}
+
+fn parse_mode(arguments: &[String]) -> Result<Mode, &'static str> {
+    match arguments {
         [] => Ok(Mode::Serve),
         [value] if value == "serve" => Ok(Mode::Serve),
         [value] if value == "--migrate-only" || value == "migrate-only" => Ok(Mode::MigrateOnly),
-        _ => Err("usage: ratahq-api [serve|--migrate-only]"),
+        [value] if value == "--help" || value == "-h" || value == "help" => Ok(Mode::Help),
+        [command, flag] if command == "init" && (flag == "--help" || flag == "-h") => {
+            Ok(Mode::Help)
+        }
+        [command, rest @ ..] if command == "init" => parse_init_mode(rest),
+        _ => Err(USAGE),
     }
+}
+
+fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
+    let mut directory = None;
+    let mut public_origin = None;
+    let mut listen_address = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        let flag = arguments[index].as_str();
+        let value = arguments
+            .get(index + 1)
+            .filter(|value| !value.starts_with("--"))
+            .ok_or(USAGE)?;
+        match flag {
+            "--directory" if directory.is_none() => {
+                directory = Some(std::path::PathBuf::from(value));
+            }
+            "--public-origin" if public_origin.is_none() => {
+                public_origin = Some(value.clone());
+            }
+            "--listen" if listen_address.is_none() => {
+                listen_address = Some(value.clone());
+            }
+            _ => return Err(USAGE),
+        }
+        index += 2;
+    }
+    Ok(Mode::Init(bootstrap::InitOptions {
+        directory: directory.ok_or(USAGE)?,
+        public_origin: public_origin.ok_or(USAGE)?,
+        listen_address,
+    }))
 }
 
 async fn migrate(database_url: &str) -> Result<(), &'static str> {
@@ -180,6 +243,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         .map_err(|_| "management bootstrap failed")?;
     telemetry::log(Level::Info, "startup-management-bootstrap-settled", &[]);
 
+    let poison_flag = service.poison_flag();
+    let commit_in_flight = service.commit_in_flight_flag();
     let state = ConsumerAppState::new(service, &runtime.public_issuer)
         .map_err(|_| "configured public issuer is invalid")?;
     let accepting = Arc::new(AtomicBool::new(false));
@@ -190,7 +255,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         accepting: Arc::clone(&accepting),
         database_healthy: Arc::clone(&database_healthy),
         clock_healthy: Arc::clone(&clock_healthy),
-        service: Arc::clone(state.shared_service()),
+        poisoned: Arc::clone(&poison_flag),
+        commit_in_flight,
     };
     telemetry::metrics().set_readiness(Component::Clock, true);
     let app = consumer_router_with_limit(state, runtime.max_request_bytes)
@@ -260,6 +326,10 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
 
     let (poison_sender, poison_receiver) = oneshot::channel::<()>();
     let poison_monitor = tokio::spawn(async move {
+        // Commit briefly sets the poison flag around persistence. Observing that flag alone
+        // would stop a healthy process on every write. The monitor therefore waits for a
+        // free work lock, then checks the durable poison state. Readiness probes read
+        // `poison_flag()` together with `commit_in_flight_flag()` and never take this mutex.
         loop {
             match poison_service.try_lock() {
                 Ok(service) if service.is_poisoned() => {
@@ -438,17 +508,7 @@ async fn health() -> Json<Value> {
 }
 
 async fn readiness_response(readiness: Readiness) -> (StatusCode, Json<Value>) {
-    let healthy = if readiness.accepting.load(Ordering::Acquire) {
-        let service_healthy = readiness
-            .service
-            .try_lock()
-            .is_ok_and(|service| !service.is_poisoned());
-        service_healthy
-            && readiness.database_healthy.load(Ordering::Acquire)
-            && readiness.clock_healthy.load(Ordering::Acquire)
-    } else {
-        false
-    };
+    let healthy = probe_ready(&readiness);
     if healthy {
         (StatusCode::OK, Json(json!({"status": "ready"})))
     } else {
@@ -457,6 +517,18 @@ async fn readiness_response(readiness: Readiness) -> (StatusCode, Json<Value>) {
             Json(json!({"status": "not-ready"})),
         )
     }
+}
+
+fn probe_ready(readiness: &Readiness) -> bool {
+    // Poison is terminal only when no commit is awaiting the store: every healthy write sets
+    // poison around its await and clears it on install, and a probe must not read that window
+    // as a fault.
+    let terminal_poison = readiness.poisoned.load(Ordering::Acquire)
+        && !readiness.commit_in_flight.load(Ordering::Acquire);
+    readiness.accepting.load(Ordering::Acquire)
+        && !terminal_poison
+        && readiness.database_healthy.load(Ordering::Acquire)
+        && readiness.clock_healthy.load(Ordering::Acquire)
 }
 
 async fn wait_for_stop(
@@ -509,6 +581,120 @@ async fn wait_for_shutdown() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::Mutex;
+
+    fn flag(value: bool) -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(value))
+    }
+
+    fn healthy_readiness() -> Readiness {
+        Readiness {
+            accepting: flag(true),
+            database_healthy: flag(true),
+            clock_healthy: flag(true),
+            poisoned: flag(false),
+            commit_in_flight: flag(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn remediation_sec_05_holding_work_lock_does_not_fail_readiness() {
+        let work = Arc::new(Mutex::new(()));
+        let held = Arc::clone(&work);
+        let guard = held.lock().await;
+        let started = Instant::now();
+        let (status, Json(body)) = readiness_response(healthy_readiness()).await;
+        let elapsed = started.elapsed();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ready");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "readiness blocked for {elapsed:?} behind the work lock"
+        );
+        drop(guard);
+        drop(work);
+    }
+
+    #[tokio::test]
+    async fn remediation_sec_05_poison_clock_database_and_shutdown_fail_readiness() {
+        let cases = [
+            ("shutdown", false, true, true, false),
+            ("database", true, false, true, false),
+            ("clock", true, true, false, false),
+            ("poison", true, true, true, true),
+        ];
+        for (label, accepting, database, clock, poisoned) in cases {
+            let readiness = Readiness {
+                accepting: flag(accepting),
+                database_healthy: flag(database),
+                clock_healthy: flag(clock),
+                poisoned: flag(poisoned),
+                commit_in_flight: flag(false),
+            };
+            let started = Instant::now();
+            let (status, Json(body)) = readiness_response(readiness).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}: {body}");
+            assert_eq!(body["status"], "not-ready", "{label}");
+            assert!(
+                started.elapsed() < Duration::from_millis(50),
+                "{label} probe blocked for {:?}",
+                started.elapsed()
+            );
+        }
+        let (status, Json(body)) = readiness_response(healthy_readiness()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ready");
+    }
+
+    /// Every healthy commit sets poison around its store await. That window, marked by the
+    /// in-flight flag, must read as ready; the same poison without the marker (cancelled or
+    /// failed write) must not.
+    #[tokio::test]
+    async fn remediation_sec_05_in_flight_commit_is_not_terminal_poison() {
+        let in_flight = Readiness {
+            accepting: flag(true),
+            database_healthy: flag(true),
+            clock_healthy: flag(true),
+            poisoned: flag(true),
+            commit_in_flight: flag(true),
+        };
+        let (status, Json(body)) = readiness_response(in_flight.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "ready");
+
+        // The write completes without clearing poison: a failed or cancelled commit.
+        in_flight.commit_in_flight.store(false, Ordering::Release);
+        let (status, Json(body)) = readiness_response(in_flight.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["status"], "not-ready");
+
+        // A successful install clears poison first, then the marker.
+        in_flight.poisoned.store(false, Ordering::Release);
+        let (status, _) = readiness_response(in_flight).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn remediation_sec_05_probe_does_not_block_behind_slow_work() {
+        let work = Arc::new(Mutex::new(()));
+        let held = Arc::clone(&work);
+        let slow = tokio::spawn(async move {
+            let _guard = held.lock().await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        tokio::task::yield_now().await;
+        let started = Instant::now();
+        let (status, _) = readiness_response(healthy_readiness()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "probe waited {:?}",
+            started.elapsed()
+        );
+        slow.abort();
+        let _ = slow.await;
+        drop(work);
+    }
 
     #[tokio::test]
     async fn completed_server_task_wins_the_stop_arbiter() {

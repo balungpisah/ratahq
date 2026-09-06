@@ -1,0 +1,13 @@
+{
+  "command": [
+    "cargo",
+    "deny",
+    "--manifest-path",
+    "engine/Cargo.toml",
+    "check",
+    "advisories",
+    "--hide-inclusion-graph"
+  ],
+  "exit_code": 0,
+  "elapsed_seconds": 2.94
+}

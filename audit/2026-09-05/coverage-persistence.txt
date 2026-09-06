@@ -1,0 +1,42 @@
+# Persistence leaf source coverage — 2026-09-05
+# 29 assigned files fully read. FULL means source inspection, not runtime execution.
+# Includes all source ranges of large files and all integration tests; no assigned source sampling.
+# Evidence: persistence.md; runnable selected probes and log under probes/persistence-*.
+# Source-only / execution limits: parent owns full workspace and PostgreSQL executions; this leaf executed 3 defect witnesses in an isolated copy.
+# Sibling source references are caller/contract cross-checks, not additional full-file coverage claims.
+engine/ratahq-service/Cargo.toml	FULL — manifest and dependencies inspected
+engine/ratahq-service/src/consumer.rs	FULL — implementation and inline tests read
+engine/ratahq-service/src/contextual_release.rs	FULL — implementation and inline tests read
+engine/ratahq-service/src/directory.rs	FULL — implementation and inline tests read
+engine/ratahq-service/src/directory_snapshot.rs	FULL — implementation and inline tests read
+engine/ratahq-service/src/error.rs	FULL — implementation and inline tests read
+engine/ratahq-service/src/evidence_persistence.rs	FULL — implementation and inline tests read
+engine/ratahq-service/src/lib.rs	FULL — implementation and inline tests read
+engine/ratahq-service/src/persistence.rs	FULL — implementation and inline tests read
+engine/ratahq-service/src/service.rs	FULL — implementation and inline tests read
+engine/ratahq-service/tests/client_authentication.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-service/tests/consumer_boundary_contextual_passport.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-service/tests/consumer_restart_replay.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-service/tests/consumer_service_journey.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-service/tests/genesis_bootstrap.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-service/tests/owning_service_journey.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-service/tests/raya_contribution_authority.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-service/tests/registry_persistence.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-store-postgres/Cargo.toml	FULL — manifest and dependencies inspected
+engine/ratahq-store-postgres/migrations/0001_store_schema.sql	FULL — schema, constraints, key scopes and migration ordering inspected
+engine/ratahq-store-postgres/migrations/0002_registry_snapshots.sql	FULL — schema, constraints, key scopes and migration ordering inspected
+engine/ratahq-store-postgres/migrations/0003_registry_snapshot_revisions.sql	FULL — schema, constraints, key scopes and migration ordering inspected
+engine/ratahq-store-postgres/migrations/0004_production_consumer_state.sql	FULL — schema, constraints, key scopes and migration ordering inspected
+engine/ratahq-store-postgres/migrations/0005_contextual_passport_v2_evidence.sql	FULL — schema, constraints, key scopes and migration ordering inspected
+engine/ratahq-store-postgres/src/lib.rs	FULL — implementation and inline tests read
+engine/ratahq-store-postgres/tests/postgres_semantics.rs	FULL — all integration-test source read; runtime counts separate in persistence.md
+engine/ratahq-store/Cargo.toml	FULL — manifest and dependencies inspected
+engine/ratahq-store/src/lib.rs	FULL — implementation and inline tests read
+engine/ratahq-store/src/memory.rs	FULL — implementation and inline tests read
+# Delegated per PLAN.md, not assigned to this leaf:
+engine/ratahq-service/src/client_auth.rs	DELEGATED — security or math leaf per PLAN.md
+engine/ratahq-service/src/context_contracts.rs	DELEGATED — security or math leaf per PLAN.md
+engine/ratahq-service/src/custody.rs	DELEGATED — security or math leaf per PLAN.md
+engine/ratahq-service/src/evidence_contracts.rs	DELEGATED — security or math leaf per PLAN.md
+engine/ratahq-service/src/reliability_derivation.rs	DELEGATED — security or math leaf per PLAN.md
+engine/ratahq-service/src/room_moderation_projection.rs	DELEGATED — security or math leaf per PLAN.md

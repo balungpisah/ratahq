@@ -63,7 +63,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     domain::{
         ApplicationId, CeremonyId, CredentialHandle, FactorClass, ProviderIssuerId,
-        ProviderNamespaceId, TenantId, UnixSeconds, canonical_message, decode_hex, encode_hex,
+        ProviderNamespaceId, TenantId, UnixSeconds, canonical_message, decode_hex, digest_of,
+        encode_hex,
     },
     error::{
         AuthnError, REASON_ROUTE_FACTOR_CLASS_SET_EMPTY, REASON_ROUTE_MALFORMED_ADAPTER_KEY,
@@ -72,8 +73,9 @@ use crate::{
 };
 
 /// The only assertion schema this boundary accepts. A different version refuses; it is
-/// never coerced.
-pub const PROVIDER_ASSERTION_SCHEMA_VERSION: &str = "ratahq-provider-assertion/1";
+/// never coerced. Version 2 integrity-binds the validity window, presence, verification,
+/// and outcome fields that admission interprets.
+pub const PROVIDER_ASSERTION_SCHEMA_VERSION: &str = "ratahq-provider-assertion/2";
 
 /// Domain separator for adapter signatures over a provider assertion's content digest.
 pub const PROVIDER_ASSERTION_SIGNING_DOMAIN: &str = "ratahq:authn:provider-assertion-sig:v1";
@@ -96,6 +98,19 @@ pub enum ProviderVerificationOutcome {
     VerificationFailed,
     /// The adapter could not reach a verdict within its freshness bound.
     VerifierUnavailable,
+}
+
+impl ProviderVerificationOutcome {
+    /// Stable tag used in canonical signing bytes. Independent of serde so a rename
+    /// cannot silently change what adapters sign.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::VerifiedByExternalVerifier => "verified-by-external-verifier",
+            Self::ReceivedUnverified => "received-unverified",
+            Self::VerificationFailed => "verification-failed",
+            Self::VerifierUnavailable => "verifier-unavailable",
+        }
+    }
 }
 
 /// A provider assertion exactly as it arrives from an adapter. Nothing about this type is
@@ -133,30 +148,42 @@ pub struct ProviderAssertion {
 }
 
 impl ProviderAssertion {
-    /// The canonical identity fields, in a fixed order.
-    fn identity_fields(&self) -> [&str; 11] {
-        [
-            self.schema_version.as_str(),
-            self.provider_namespace.as_str(),
-            self.issuer.as_str(),
-            self.application.as_str(),
-            self.tenant.as_str(),
-            self.audience.as_str(),
-            self.factor_class.tag(),
-            self.ceremony.as_str(),
-            self.credential_handle.as_str(),
-            self.verifier_evidence_digest.as_str(),
+    /// Every field admission interprets, in a fixed order. Schema v2 integrity-binds the
+    /// validity window, presence, verification, and outcome in addition to identity.
+    fn integrity_fields(&self) -> Vec<String> {
+        vec![
+            self.schema_version.clone(),
+            self.provider_namespace.to_string(),
+            self.issuer.to_string(),
+            self.application.to_string(),
+            self.tenant.to_string(),
+            self.audience.to_string(),
+            self.factor_class.tag().to_owned(),
+            self.ceremony.to_string(),
+            self.credential_handle.to_string(),
+            self.verifier_evidence_digest.clone(),
+            self.authenticated_at.to_string(),
+            self.assertion_expiry.to_string(),
+            if self.user_presence {
+                "user-present"
+            } else {
+                "user-absent"
+            }
+            .to_owned(),
             if self.user_verification {
                 "user-verified"
             } else {
                 "user-presence-only"
-            },
+            }
+            .to_owned(),
+            self.verification_outcome.tag().to_owned(),
         ]
     }
 
     /// The assertion's content-derived identity, `sha256:<hex>`.
     pub fn assertion_digest(&self) -> String {
-        crate::domain::digest_of(ASSERTION_DIGEST_DOMAIN, self.identity_fields())
+        let fields = self.integrity_fields();
+        crate::domain::digest_of(ASSERTION_DIGEST_DOMAIN, fields.iter().map(String::as_str))
     }
 
     /// The exact bytes the adapter signs under [`PROVIDER_ASSERTION_SIGNING_DOMAIN`].
@@ -171,6 +198,8 @@ impl ProviderAssertion {
 /// Exported so the workspace-wide domain-distinctness check in `ratahq-service` compares the
 /// real constant instead of a duplicated literal that could silently drift or collide.
 pub const ASSERTION_DIGEST_DOMAIN: &str = "ratahq:authn:provider-assertion:v1";
+/// Domain separator for the stable route identity (issuer/application/audience binding).
+pub const PROVIDER_ROUTE_IDENTITY_DOMAIN: &str = "ratahq:authn:provider-route-identity:v1";
 
 /// Why one assertion was not admitted by a route.
 ///
@@ -314,6 +343,22 @@ impl ProviderRoute {
         format!("sha256:{:x}", Sha256::digest(bytes))
     }
 
+    /// Stable identity of this route independent of key material, freshness, and
+    /// factor-class policy. Replacement is keyed by this identity; additive registration
+    /// is keyed by [`Self::fingerprint`].
+    pub fn identity(&self) -> String {
+        digest_of(
+            PROVIDER_ROUTE_IDENTITY_DOMAIN,
+            [
+                self.wire.provider_namespace.as_str(),
+                self.wire.issuer.as_str(),
+                self.wire.application.as_str(),
+                self.wire.tenant.as_str(),
+                self.wire.audience.as_str(),
+            ],
+        )
+    }
+
     /// The only path from an adapter-supplied [`ProviderAssertion`] to a
     /// [`VerifiedProviderAssertion`]. Every check is fail-closed and every failure is
     /// named. Admission requires a valid adapter signature under the route's configured
@@ -413,8 +458,8 @@ impl ProviderRoute {
 /// ceremony key of the consumption ledger stood between that and a stream of sessions.
 ///
 /// Re-admitting the *same* [`ProviderAssertion`] through [`ProviderRoute::accept`] produces a
-/// fresh value, which is intended: it is the same single-use ceremony, and issuance spends
-/// the ceremony, not only the fact digest.
+/// fresh value, which is intended: downstream authority state, rather than this admission
+/// wrapper, durably consumes the ceremony when it funds a session or recovery challenge.
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct VerifiedProviderAssertion {
     assertion: ProviderAssertion,
@@ -430,6 +475,17 @@ impl VerifiedProviderAssertion {
 
     pub fn route_fingerprint(&self) -> &str {
         &self.route_fingerprint
+    }
+
+    /// Dedicated outcome check. Admission records the enum as shape and still admits a
+    /// correctly signed `NotVerified` report; this check is the trust gate for callers that
+    /// require completed external verification. Tampering with the enum on a signed
+    /// assertion is a signature failure, not a way around this check.
+    pub fn require_verified_by_external_verifier(&self) -> Result<(), AssertionRejection> {
+        match self.assertion.verification_outcome {
+            ProviderVerificationOutcome::VerifiedByExternalVerifier => Ok(()),
+            _ => Err(AssertionRejection::NotVerifiedByExternalVerifier),
+        }
     }
 }
 
@@ -488,12 +544,32 @@ impl ProviderRouteRegistry {
         Self::default()
     }
 
-    /// Register one route under its own content fingerprint. Registering an edited route
-    /// adds a new fingerprint rather than updating an old one, so the previous configuration
-    /// stops being registered unless it is registered again explicitly.
+    /// Register one route under its own content fingerprint. Registration is **additive**:
+    /// an edited configuration inserts a new fingerprint and leaves any previous
+    /// fingerprint for the same identity registered. Use [`Self::replace`] when the
+    /// documented rotation procedure must make the old fingerprint unusable.
     pub fn register(&mut self, route: ProviderRoute) -> &mut Self {
         self.routes.insert(route.fingerprint(), route);
         self
+    }
+
+    /// Atomically replace the route for this configuration's stable identity. Every
+    /// previously registered fingerprint with the same identity is removed, then the new
+    /// fingerprint is inserted. The removed fingerprint is unusable for issuance.
+    pub fn replace(&mut self, route: ProviderRoute) -> Option<ProviderRoute> {
+        let identity = route.identity();
+        let stale: Vec<String> = self
+            .routes
+            .iter()
+            .filter(|(_, existing)| existing.identity() == identity)
+            .map(|(fingerprint, _)| fingerprint.clone())
+            .collect();
+        let mut last = None;
+        for fingerprint in stale {
+            last = self.routes.remove(&fingerprint);
+        }
+        self.routes.insert(route.fingerprint(), route);
+        last
     }
 
     /// Withdraw a route by its fingerprint. A fact admitted under it stops issuing.
@@ -576,6 +652,14 @@ pub(crate) mod fixture {
             adapter_verifying_key_hex: signer.verifying_key_hex(),
         })
         .unwrap()
+    }
+
+    /// A route that admits presence-only passkey ceremonies. Used to prove UV is a fact of
+    /// the assertion, not of the AdditionalPasskey label.
+    pub(crate) fn presence_route() -> ProviderRoute {
+        let mut wire: ProviderRouteWire = route().into();
+        wire.require_user_verification = false;
+        ProviderRoute::new(wire).unwrap()
     }
 
     pub(crate) fn sign_assertion(assertion: &ProviderAssertion) -> String {
@@ -670,7 +754,24 @@ mod tests {
         let mut received = assertion();
         received.verification_outcome = ProviderVerificationOutcome::ReceivedUnverified;
         let signature = sign_assertion(&received);
-        assert!(route.accept(&received, &signature, NOW).is_ok());
+        let admitted = route.accept(&received, &signature, NOW).unwrap();
+        assert_eq!(
+            admitted.require_verified_by_external_verifier(),
+            Err(AssertionRejection::NotVerifiedByExternalVerifier),
+            "outcome remains informational for admission but the dedicated check fails"
+        );
+        let mut tampered = received.clone();
+        tampered.verification_outcome = ProviderVerificationOutcome::VerifiedByExternalVerifier;
+        assert_eq!(
+            route.accept(&tampered, &signature, NOW),
+            Err(AssertionRejection::SignatureInvalid),
+            "tampering with a signed outcome invalidates the signature"
+        );
+        let verified_shape = assertion();
+        let verified = route
+            .accept(&verified_shape, &sign_assertion(&verified_shape), NOW)
+            .unwrap();
+        assert!(verified.require_verified_by_external_verifier().is_ok());
     }
 
     #[test]
@@ -734,7 +835,7 @@ mod tests {
         let route = route();
 
         let mut wrong_schema = assertion();
-        wrong_schema.schema_version = "ratahq-provider-assertion/2".to_owned();
+        wrong_schema.schema_version = "ratahq-provider-assertion/1".to_owned();
         assert_eq!(
             route.accept(&wrong_schema, &sign_assertion(&wrong_schema), NOW),
             Err(AssertionRejection::SchemaVersionUnknown)
@@ -936,5 +1037,149 @@ mod tests {
             assertion.assertion_digest(),
             presence_only.assertion_digest()
         );
+        let mut later = assertion.clone();
+        later.authenticated_at = UnixSeconds::new(1_001);
+        assert_ne!(assertion.assertion_digest(), later.assertion_digest());
+        let mut other_outcome = assertion.clone();
+        other_outcome.verification_outcome = ProviderVerificationOutcome::ReceivedUnverified;
+        assert_ne!(
+            assertion.assertion_digest(),
+            other_outcome.assertion_digest()
+        );
+    }
+
+    #[test]
+    fn remediation_sec_01_each_security_field_independently_invalidates_the_signature() {
+        let permissive = presence_route();
+        let original = assertion();
+        let signature = sign_assertion(&original);
+
+        let mut authenticated_at = original.clone();
+        authenticated_at.authenticated_at = UnixSeconds::new(1_001);
+        let mut assertion_expiry = original.clone();
+        assertion_expiry.assertion_expiry = UnixSeconds::new(1_301);
+        let mut user_presence = original.clone();
+        user_presence.user_presence = false;
+        let mut user_verification = original.clone();
+        user_verification.user_verification = false;
+        let mut verification_outcome = original.clone();
+        verification_outcome.verification_outcome = ProviderVerificationOutcome::ReceivedUnverified;
+
+        for (field, mutated) in [
+            ("authenticated_at", authenticated_at),
+            ("assertion_expiry", assertion_expiry),
+            ("user_presence", user_presence),
+            ("user_verification", user_verification),
+            ("verification_outcome", verification_outcome),
+        ] {
+            assert_eq!(
+                permissive.accept(&mutated, &signature, NOW),
+                Err(AssertionRejection::SignatureInvalid),
+                "{field} must be integrity-bound"
+            );
+            assert!(
+                permissive
+                    .accept(&mutated, &sign_assertion(&mutated), NOW)
+                    .is_ok(),
+                "a correctly signed {field} mutation must still admit under a permissive route"
+            );
+        }
+
+        let mut v1 = original.clone();
+        v1.schema_version = "ratahq-provider-assertion/1".to_owned();
+        assert_eq!(
+            permissive.accept(&v1, &sign_assertion(&v1), NOW),
+            Err(AssertionRejection::SchemaVersionUnknown)
+        );
+    }
+
+    #[test]
+    fn remediation_sec_01_exclusive_expiry_and_skew_are_signed() {
+        let mut wire: ProviderRouteWire = route().into();
+        wire.accepted_clock_skew_seconds = 0;
+        wire.max_assertion_age_seconds = 10_000;
+        let exclusive = ProviderRoute::new(wire).unwrap();
+        let assertion = assertion();
+        let signature = sign_assertion(&assertion);
+        assert!(
+            exclusive
+                .accept(&assertion, &signature, UnixSeconds::new(1_299))
+                .is_ok()
+        );
+        assert_eq!(
+            exclusive.accept(&assertion, &signature, UnixSeconds::new(1_300)),
+            Err(AssertionRejection::OutsideValidityWindow),
+            "expiry is exclusive"
+        );
+
+        let mut skewed: ProviderRouteWire = route().into();
+        skewed.accepted_clock_skew_seconds = 5;
+        skewed.max_assertion_age_seconds = 10_000;
+        let skewed = ProviderRoute::new(skewed).unwrap();
+        assert!(
+            skewed
+                .accept(&assertion, &signature, UnixSeconds::new(1_304))
+                .is_ok(),
+            "within skew the signed expiry still admits"
+        );
+        assert_eq!(
+            skewed.accept(&assertion, &signature, UnixSeconds::new(1_305)),
+            Err(AssertionRejection::OutsideValidityWindow),
+            "beyond skew the signed expiry refuses"
+        );
+    }
+
+    #[test]
+    fn remediation_sec_01_overflow_windows_fail_closed() {
+        let route = route();
+        let mut overflowing = assertion();
+        overflowing.authenticated_at = UnixSeconds::new(1_000);
+        overflowing.assertion_expiry = UnixSeconds::new(u64::MAX);
+        assert_eq!(
+            route.accept(
+                &overflowing,
+                &sign_assertion(&overflowing),
+                UnixSeconds::new(2_000)
+            ),
+            Err(AssertionRejection::OutsideValidityWindow)
+        );
+        let mut inverted = assertion();
+        inverted.authenticated_at = UnixSeconds::new(1_300);
+        inverted.assertion_expiry = UnixSeconds::new(1_000);
+        assert_eq!(
+            route.accept(
+                &inverted,
+                &sign_assertion(&inverted),
+                UnixSeconds::new(1_010)
+            ),
+            Err(AssertionRejection::OutsideValidityWindow)
+        );
+    }
+
+    #[test]
+    fn remediation_sec_11_replace_removes_the_old_fingerprint() {
+        let route = route();
+        let old_fingerprint = route.fingerprint();
+        let mut registry = ProviderRouteRegistry::from_iter([route.clone()]);
+        let mut tightened: ProviderRouteWire = route.clone().into();
+        tightened.max_assertion_age_seconds = 30;
+        let tightened = ProviderRoute::new(tightened).unwrap();
+        assert_eq!(route.identity(), tightened.identity());
+        assert_ne!(old_fingerprint, tightened.fingerprint());
+
+        registry.register(tightened.clone());
+        assert!(
+            registry.contains_fingerprint(&old_fingerprint),
+            "additive register keeps the old fingerprint"
+        );
+
+        let mut replacing = ProviderRouteRegistry::from_iter([route.clone()]);
+        replacing.replace(tightened.clone());
+        assert!(
+            !replacing.contains_fingerprint(&old_fingerprint),
+            "replace must make the old fingerprint unusable"
+        );
+        assert!(replacing.contains_fingerprint(&tightened.fingerprint()));
+        assert_eq!(replacing.len(), 1);
     }
 }

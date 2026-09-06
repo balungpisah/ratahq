@@ -16,12 +16,15 @@
 //!   fail-closed: if a terminal's per-group contributions do not sum to exactly that
 //!   terminal's own recorded `value`, the whole attribution refuses with
 //!   [`EngineError::AttributionUnconserved`]. There is no partial [`AttributionSet`];
-//! - it never validates the artifact's semantics itself. [`ExecutionArtifact::validate`] is
-//!   called first, so an artifact that claims production authority, binds no manifest
-//!   digest, or names an undesignated anchor group produces nothing at all. Every
-//!   contribution therefore names a designated anchor group only, and every hop receipt in
-//!   the exposed atoms is complete, because an artifact carrying an incomplete receipt does
-//!   not exist to this crate.
+//! - it never validates the artifact's provenance against a stored manifest.
+//!   [`ExecutionArtifact::validate`] is called first, so an artifact that claims production
+//!   authority, carries no canonical digest shape, or names an undesignated anchor group
+//!   produces nothing at all. Every contribution therefore names a designated anchor group
+//!   only, and every hop receipt in the exposed atoms is complete, because an artifact
+//!   carrying an incomplete receipt does not exist to this crate.
+//!   [`crate::execution::ExecutionArtifact::verify_binding`] is a separate authenticated
+//!   check used at ingestion; this function does not call it, and
+//!   [`AttributionSet::manifest_sha256`] is therefore the artifact's declared digest.
 //!
 //! Sinks are attributed exactly like nodes. Sinks absorb mass that reached no node, so a
 //! revocation-residue check (gate P6) that scanned nodes only would miss residue parked in
@@ -85,11 +88,11 @@ impl TerminalAttribution {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttributionSet {
-    /// The `sha256:<hex>` digest of the exact mechanism manifest this attribution describes.
-    /// The artifact→manifest binding itself is enforced at ingestion by
-    /// [`crate::execution::ExecutionArtifact::verify_binding`]; this field carries that
-    /// verified identity forward so a reader can tell which mechanism the numbers are
-    /// about.
+    /// The `sha256:<hex>` digest the artifact *declared*. Standalone bookkeeping
+    /// ([`crate::attribution::attribute`], [`crate::anchor_relative_scores`],
+    /// [`crate::execution::ExecutionArtifact::validate`]) copies this field without proving
+    /// it against a stored manifest. Authenticated binding is
+    /// [`crate::execution::ExecutionArtifact::verify_binding`], which ingestion stores call.
     pub manifest_sha256: String,
     pub subjects: BTreeMap<SubjectId, TerminalAttribution>,
     pub sinks: BTreeMap<String, TerminalAttribution>,

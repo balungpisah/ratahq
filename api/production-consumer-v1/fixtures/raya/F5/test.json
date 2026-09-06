@@ -1,6 +1,6 @@
 {
   "fixture": "F5",
-  "description": "The closed amanah loop is exactly the role and human accept_lpj reviewed-outcome claims; the app flow_outcome is a separate operator-requested variant, not a third closed-loop claim.",
+  "description": "The closed amanah loop contains the role and human accountability-review signals; the app flow-outcome signal is a separate operator-requested reviewed-outcome variant.",
   "closed_loop_claims": ["request-role.json", "request-accept-lpj.json"],
   "separate_reviewed_outcome_variant": "request-flow-outcome.json",
   "steps": [

@@ -1,0 +1,354 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{HeaderMap, Request, StatusCode, header},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::{
+    consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
+    test_support::{
+        HEX_OPERATION_ID, MANAGEMENT_CLIENT, PUBLIC_ISSUER, VALID_PASSPORT_QUERY, assertion,
+        command_request, exchange_token, initialized_service_at, request, send,
+    },
+};
+
+const ORIGIN: u64 = 1_700_000_000;
+
+fn clock(at: u64) -> Arc<AtomicU64> {
+    Arc::new(AtomicU64::new(at))
+}
+
+async fn app_with_clock(
+    unix_now: Arc<AtomicU64>,
+    lock_wait: Duration,
+) -> (Router, ConsumerAppState<ratahq_store::InMemoryStore>) {
+    let service = initialized_service_at(ORIGIN).await;
+    let state = ConsumerAppState::for_test(service, PUBLIC_ISSUER, unix_now, lock_wait).unwrap();
+    (consumer_router(state.clone()), state)
+}
+
+async fn dispatch_after_queued_clock_advance(
+    state: &ConsumerAppState<ratahq_store::InMemoryStore>,
+    app: Router,
+    request: Request<Body>,
+    clock: &AtomicU64,
+    next_now: u64,
+) -> (StatusCode, HeaderMap, Value) {
+    let held = Arc::clone(state.shared_service());
+    let guard = held.lock().await;
+    let task = tokio::spawn(async move { app.oneshot(request).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    clock.store(next_now, Ordering::SeqCst);
+    drop(guard);
+    let response = tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .expect("queued handler did not finish")
+        .expect("handler task panicked")
+        .expect("router");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, headers, body)
+}
+
+#[tokio::test]
+async fn remediation_sec_04_queued_expired_assertion_is_refused_on_token_exchange() {
+    let unix_now = clock(ORIGIN);
+    let (app, state) = app_with_clock(Arc::clone(&unix_now), SERVICE_LOCK_WAIT).await;
+    let body = json!({
+        "client_id": MANAGEMENT_CLIENT,
+        "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        "client_assertion": assertion(MANAGEMENT_CLIENT, "management-http-key", 11, ORIGIN, 120),
+    });
+    let (status, _, response) = dispatch_after_queued_clock_advance(
+        &state,
+        app,
+        request("POST", "/api/v1/token", body.to_string(), None),
+        unix_now.as_ref(),
+        ORIGIN + 121,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
+    assert_eq!(response["code"], "invalid-client");
+    assert!(response.get("access_token").is_none());
+}
+
+#[tokio::test]
+async fn remediation_sec_04_queued_expired_token_is_refused_on_write() {
+    let unix_now = clock(ORIGIN);
+    let (app, state) = app_with_clock(Arc::clone(&unix_now), SERVICE_LOCK_WAIT).await;
+    let token = exchange_token(&app, ORIGIN).await;
+    let body = json!({
+        "created_at_unix_seconds": ORIGIN,
+        "application_id": "application-http-consumer"
+    });
+    let (status, _, response) = dispatch_after_queued_clock_advance(
+        &state,
+        app,
+        command_request(
+            "/api/v1/management/applications",
+            body,
+            &token,
+            "test_queued_write_key_____",
+        ),
+        unix_now.as_ref(),
+        ORIGIN + 601,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
+    assert_eq!(response["code"], "invalid-token");
+    assert!(response.get("result").is_none());
+}
+
+#[tokio::test]
+async fn remediation_sec_04_queued_expired_token_is_refused_on_read() {
+    let unix_now = clock(ORIGIN);
+    let (app, state) = app_with_clock(Arc::clone(&unix_now), SERVICE_LOCK_WAIT).await;
+    let token = exchange_token(&app, ORIGIN).await;
+    let (status, _, response) = dispatch_after_queued_clock_advance(
+        &state,
+        app,
+        request(
+            "GET",
+            "/api/v1/contribution/claims/claim-queued-expiry/dispute-state",
+            Body::empty(),
+            Some(&token),
+        ),
+        unix_now.as_ref(),
+        ORIGIN + 601,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
+    assert_eq!(response["code"], "invalid-token");
+}
+
+#[tokio::test]
+async fn remediation_sec_04_queued_expired_token_is_refused_on_operation_result() {
+    let unix_now = clock(ORIGIN);
+    let (app, state) = app_with_clock(Arc::clone(&unix_now), SERVICE_LOCK_WAIT).await;
+    let token = exchange_token(&app, ORIGIN).await;
+    let (status, _, response) = dispatch_after_queued_clock_advance(
+        &state,
+        app,
+        request(
+            "GET",
+            &format!("/api/v1/management/operations/{HEX_OPERATION_ID}"),
+            Body::empty(),
+            Some(&token),
+        ),
+        unix_now.as_ref(),
+        ORIGIN + 601,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{response}");
+    assert_eq!(response["code"], "invalid-token");
+}
+
+#[tokio::test]
+async fn remediation_sec_04_queued_forward_clock_does_not_false_alarm_rollback() {
+    let unix_now = clock(ORIGIN);
+    let (app, state) = app_with_clock(Arc::clone(&unix_now), SERVICE_LOCK_WAIT).await;
+    let token = exchange_token(&app, ORIGIN).await;
+    let body = json!({
+        "created_at_unix_seconds": ORIGIN,
+        "application_id": "application-http-consumer"
+    });
+    let (status, _, response) = dispatch_after_queued_clock_advance(
+        &state,
+        app.clone(),
+        command_request(
+            "/api/v1/management/applications",
+            body,
+            &token,
+            "test_queued_forward_clock__",
+        ),
+        unix_now.as_ref(),
+        ORIGIN + 5,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let operation_id = response["result"]["operation_id"]
+        .as_str()
+        .expect("onboarding must return an operation id");
+    let (status, _, second) = send(
+        &app,
+        request(
+            "GET",
+            &format!("/api/v1/management/operations/{operation_id}"),
+            Body::empty(),
+            Some(&token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+}
+
+#[tokio::test]
+async fn remediation_sec_04_lock_wait_deadline_refuses_without_effect() {
+    let unix_now = clock(ORIGIN);
+    let (app, state) = app_with_clock(Arc::clone(&unix_now), Duration::from_millis(80)).await;
+    let token = exchange_token(&app, ORIGIN).await;
+    let held = Arc::clone(state.shared_service());
+    let guard = held.lock().await;
+    let body = json!({
+        "created_at_unix_seconds": ORIGIN,
+        "application_id": "application-http-consumer"
+    });
+    let request = command_request(
+        "/api/v1/management/applications",
+        body,
+        &token,
+        "test_lock_wait_deadline_____",
+    );
+    let task = tokio::spawn(async move { app.clone().oneshot(request).await });
+    let response = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("deadline did not fire")
+        .expect("handler task panicked")
+        .expect("router");
+    drop(guard);
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "dependency-unavailable");
+}
+
+fn problem_envelope(status: StatusCode, headers: &HeaderMap, body: &Value, code: &str) {
+    assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+    assert_eq!(status.as_u16(), body["status"]);
+    assert_eq!(body["code"], code);
+    let request_id = body["request_id"].as_str().unwrap();
+    assert!(request_id.starts_with("rqh-"), "{request_id}");
+    assert_eq!(headers["x-request-id"], request_id);
+}
+
+#[tokio::test]
+async fn remediation_sec_12_missing_malformed_duplicate_and_invalid_query_are_problem_json() {
+    let service = initialized_service_at(ORIGIN).await;
+    let app = consumer_router(ConsumerAppState::new(service, PUBLIC_ISSUER).unwrap());
+    let bearer = "dummy-token-for-extractor-only";
+    let path = "/api/v1/passport/subjects/alice/projection";
+    let cases = [
+        (
+            "missing",
+            format!("{path}?purpose=living_record"),
+            "malformed-request",
+        ),
+        (
+            "malformed",
+            format!(
+                "{path}?owner_presentation_grant_id=owner-grant-test-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=not-a-number&period_ends_at_unix_seconds=1788480000"
+            ),
+            "malformed-request",
+        ),
+        (
+            "duplicate",
+            format!("{path}?{VALID_PASSPORT_QUERY}&purpose=safety"),
+            "malformed-request",
+        ),
+        (
+            "duplicate-same-value",
+            format!("{path}?{VALID_PASSPORT_QUERY}&purpose=living_record"),
+            "malformed-request",
+        ),
+        (
+            "duplicate-encoded-key",
+            format!("{path}?{VALID_PASSPORT_QUERY}&pur%70ose=safety"),
+            "malformed-request",
+        ),
+        (
+            "invalid-encoding",
+            format!(
+                "{path}?owner_presentation_grant_id=owner-grant-test-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=%zz&period_ends_at_unix_seconds=1"
+            ),
+            "malformed-request",
+        ),
+        (
+            "truncated-percent",
+            format!(
+                "{path}?owner_presentation_grant_id=owner-grant-test-00001&purpose=%&recipient=kegiatan-one&period_starts_at_unix_seconds=1&period_ends_at_unix_seconds=2"
+            ),
+            "malformed-request",
+        ),
+        (
+            "unknown-field",
+            format!("{path}?{VALID_PASSPORT_QUERY}&not_a_field=1"),
+            "malformed-request",
+        ),
+        (
+            "overflow-limit",
+            format!("{path}?{VALID_PASSPORT_QUERY}&limit=65536"),
+            "malformed-request",
+        ),
+        (
+            "invalid-purpose",
+            format!(
+                "{path}?owner_presentation_grant_id=owner-grant-test-00001&purpose=not_a_purpose&recipient=kegiatan-one&period_starts_at_unix_seconds=1&period_ends_at_unix_seconds=2"
+            ),
+            "malformed-request",
+        ),
+    ];
+    for (label, uri, code) in cases {
+        let (status, headers, body) =
+            send(&app, request("GET", &uri, Body::empty(), Some(bearer))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+        problem_envelope(status, &headers, &body, code);
+        assert_ne!(
+            body["code"], "invalid-token",
+            "{label} invoked the service: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn remediation_sec_12_duplicate_query_fields_are_refused_not_last_wins() {
+    let service = initialized_service_at(ORIGIN).await;
+    let app = consumer_router(ConsumerAppState::new(service, PUBLIC_ISSUER).unwrap());
+    let bearer = "dummy-token-for-extractor-only";
+    let uri =
+        format!("/api/v1/passport/subjects/alice/projection?{VALID_PASSPORT_QUERY}&purpose=safety");
+    let (status, headers, body) =
+        send(&app, request("GET", &uri, Body::empty(), Some(bearer))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    problem_envelope(status, &headers, &body, "malformed-request");
+    assert!(
+        body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("purpose") && detail.contains("exactly once")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn remediation_sec_12_valid_query_still_reaches_the_service() {
+    let unix_now = clock(ORIGIN);
+    let (app, _) = app_with_clock(Arc::clone(&unix_now), SERVICE_LOCK_WAIT).await;
+    let token = exchange_token(&app, ORIGIN).await;
+    let uri = format!("/api/v1/passport/subjects/alice/projection?{VALID_PASSPORT_QUERY}");
+    let (status, headers, body) =
+        send(&app, request("GET", &uri, Body::empty(), Some(&token))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    problem_envelope(status, &headers, &body, "access_token_scope_insufficient");
+}

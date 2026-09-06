@@ -1,0 +1,4 @@
+workspace formatting, lint, check and three required crate suites passed
+workspace aggregate: only 17 documented environment-gated failures
+CPV2_PHASE4_WORKSPACE_OK
+COUNTEREXAMPLE ACCEPTED: 18 real failures are waived by name

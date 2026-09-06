@@ -1,6 +1,7 @@
-use std::{env, fs, fs::OpenOptions, io::Write, path::Path};
+use std::{env, fs::OpenOptions, io::Write, path::Path};
 
 use ratahq_standing_propagation_oracle::{
+    bounded_artifact::{ArtifactClass, load_bounded_bytes, load_bounded_json},
     two_channel_passport::selected_synthetic_heldout_commitments,
     two_channel_preregistration::TwoChannelPreregistration,
     two_channel_synthetic_execution::SyntheticHeldoutCustody,
@@ -26,8 +27,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         }
         Some("preregister") if args.len() == 7 => {
-            let report = canonical_file(Path::new(&args[3]))?;
-            let gameplay = canonical_file(Path::new(&args[4]))?;
+            let report = canonical_file(Path::new(&args[3]), ArtifactClass::Report)?;
+            let gameplay = canonical_file(Path::new(&args[4]), ArtifactClass::Report)?;
             let gameplay_envelope: serde_json::Value = serde_json::from_slice(&gameplay)?;
             let gameplay_digest = gameplay_envelope
                 .get("report_sha256")
@@ -47,10 +48,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("preflight") if args.len() == 8 => {
             let preregistration = read_preregistration(Path::new(&args[2]))?;
-            let authority = fs::read(&args[3])?;
+            let authority = load_bounded_bytes(&args[3], ArtifactClass::Authorization)?;
             let seed = read_seed(Path::new(&args[4]))?;
-            let report = canonical_file(Path::new(&args[5]))?;
-            let gameplay = canonical_file(Path::new(&args[6]))?;
+            let report = canonical_file(Path::new(&args[5]), ArtifactClass::Report)?;
+            let gameplay = canonical_file(Path::new(&args[6]), ArtifactClass::Report)?;
             let gameplay_envelope: serde_json::Value = serde_json::from_slice(&gameplay)?;
             let gameplay_digest = gameplay_envelope
                 .get("report_sha256")
@@ -85,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("held-out execution output already exists".into());
             }
             let preregistration = read_preregistration(Path::new(&args[2]))?;
-            let authority = fs::read(&args[3])?;
+            let authority = load_bounded_bytes(&args[3], ArtifactClass::Authorization)?;
             let seed = read_seed(Path::new(&args[4]))?;
             let custody = SyntheticHeldoutCustody::seal(&preregistration, &authority, seed)?;
             let result = custody.execute_selected_campaign_once_durable(
@@ -107,24 +108,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn read_seed(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let value = fs::read_to_string(path)?;
+    let value = String::from_utf8(load_bounded_bytes(path, ArtifactClass::Seed)?)?;
     let seed = value.trim_end_matches(['\r', '\n']);
-    if seed.is_empty() || seed.len() > 4096 {
+    if seed.is_empty() {
         return Err("synthetic seed has invalid length".into());
     }
     Ok(seed.to_owned())
 }
 
-fn canonical_file(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+fn canonical_file(
+    path: &Path,
+    class: ArtifactClass,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let value: serde_json::Value = load_bounded_json(path, class)?;
     Ok(serde_json::to_vec(&value)?)
 }
 
 fn read_preregistration(
     path: &Path,
 ) -> Result<TwoChannelPreregistration, Box<dyn std::error::Error>> {
-    let bytes = canonical_file(path)?;
-    let value: TwoChannelPreregistration = serde_json::from_slice(&bytes)?;
+    let value: TwoChannelPreregistration = load_bounded_json(path, ArtifactClass::Preregistration)?;
     value.validate()?;
     Ok(value)
 }

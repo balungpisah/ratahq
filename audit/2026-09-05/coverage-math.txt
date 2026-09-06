@@ -1,0 +1,32 @@
+Math leaf coverage, 2026-09-05
+Snapshot HEAD: 294c4724462ac0d54a7b25e5b5a1e112a37dc86b (working-tree snapshot, not a claim that all files are clean)
+Disposition FULL means implementation, documentation comments and inline tests read through EOF in bounded chunks. An initially truncated attribution introduction was reread in full.
+
+FULL 26 engine/ratahq-engine/Cargo.toml
+FULL 2656 engine/ratahq-engine/src/admission.rs
+FULL 540 engine/ratahq-engine/src/attribution.rs
+FULL 168 engine/ratahq-engine/src/domain.rs
+FULL 172 engine/ratahq-engine/src/error.rs
+FULL 438 engine/ratahq-engine/src/execution.rs
+FULL 77 engine/ratahq-engine/src/lib.rs
+FULL 1061 engine/ratahq-engine/src/pipeline.rs
+FULL 255 engine/ratahq-engine/src/rational.rs
+FULL 994 engine/ratahq-engine/src/revocation.rs
+FULL 643 engine/ratahq-engine/src/roster.rs
+FULL 2225 engine/ratahq-service/src/reliability_derivation.rs
+FULL 1174 engine/ratahq-service/src/room_moderation_projection.rs
+FULL 1731 engine/ratahq-service/src/context_contracts.rs
+FULL 2812 engine/ratahq-service/src/evidence_contracts.rs
+
+Measured totals: 15 assigned files, 14972 lines; 14 Rust files, 14946 Rust lines. No assigned file excluded or sampled. Engine tests are inline; no separate engine test directory was present in rg --files inventory.
+
+PARTIAL call-path cross-check engine/ratahq-service/src/evidence_persistence.rs: provenance/authority types, gate_field_classes, derivation_records, continuity lookup and governor verification.
+PARTIAL call-path cross-check engine/ratahq-service/src/lib.rs: candidate public exports.
+PARTIAL call-path cross-check engine/ratahq-api/src/lib.rs: operator artifact ingestion and attribution/scores handlers.
+PARTIAL call-path cross-check engine/ratahq-cli/src/lib.rs: artifact/score/residue commands.
+PARTIAL call-path cross-check engine/ratahq-store/src/memory.rs: put_artifact validation/binding.
+PARTIAL search cross-check engine/ratahq-store-postgres/src/lib.rs: verify_binding ingestion caller located; persistence leaf owns full review.
+FULL historical claim comparison gates/contextual-passport-v2-phase4/leaf-derivation.md.
+
+Execution: no Cargo suite separately claimed by this leaf; parent owns fresh workspace run. Exact Fraction calculation executed for MATH-06. Rust std-only probe compiled copied current log_gamma/regularized_beta/beta_continued_fraction bodies and the current bisection/rounding algorithm; independent Decimal closed-form comparison executed for MATH-05. Probe was local temporary diagnostic, not a production change.
+Excluded from this leaf by contract: experiments, API/service integration suites outside assigned modules, remaining service implementation, other crates, infrastructure, and ISO source review. Parent/sibling leaves cover them; this file makes no full-read claim for cross-check files.

@@ -78,6 +78,14 @@ impl MembershipState {
         )
     }
 
+    /// Whether a membership may acquire a new binding or restore one to a login-capable
+    /// state. Departure has committed at `leaving`: the pair is still reserved so a second
+    /// create cannot sneak in, but attach and restore must refuse so closure cannot leave a
+    /// live key behind.
+    pub fn admits_attach_or_restore_binding(&self) -> bool {
+        self.is_pair_reserving() && *self != Self::Leaving
+    }
+
     /// Terminal states can never become current again and their IDs and handles are never
     /// reused.
     pub fn is_terminal(&self) -> bool {
@@ -564,6 +572,23 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(authorizing, vec![MembershipState::Active]);
+        // Attach/restore share one predicate: pair-reserving and not yet departed.
+        let attachable: Vec<_> = ALL_MEMBERSHIP_STATES
+            .iter()
+            .filter(|state| state.admits_attach_or_restore_binding())
+            .copied()
+            .collect();
+        assert_eq!(
+            attachable,
+            vec![
+                MembershipState::Provisional,
+                MembershipState::Active,
+                MembershipState::Restricted,
+                MembershipState::Suspended,
+            ]
+        );
+        assert!(!MembershipState::Leaving.admits_attach_or_restore_binding());
+        assert!(MembershipState::Leaving.is_pair_reserving());
     }
 
     #[test]

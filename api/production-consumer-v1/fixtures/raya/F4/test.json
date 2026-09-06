@@ -1,6 +1,6 @@
 {
   "fixture": "F4",
-  "description": "A stake-2 expert vouch is admitted, its separate verify claim is admitted, and verify applies terminal Finality to the vouch.",
+  "description": "An expert-vouch signal carrying optional stake metadata is admitted, its separately bound verification signal is admitted, and Finality is then applied to the vouch.",
   "steps": [
     {
       "order": 1,

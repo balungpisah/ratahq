@@ -8,7 +8,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -18,6 +18,8 @@ use crate::{
     app::ShellState,
     config::constant_time_eq,
     error::{map_client_error, problem_response},
+    extract::{ShellBody, ShellPath},
+    request_id::RequestId,
 };
 
 #[derive(Deserialize)]
@@ -38,13 +40,17 @@ pub fn check_bearer(headers: &HeaderMap, expected: &[u8]) -> bool {
     presented.is_some_and(|token| constant_time_eq(token.as_bytes(), expected))
 }
 
-pub async fn status(State(state): State<ShellState>, headers: HeaderMap) -> Response {
+pub async fn status(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+) -> Response {
     let Some(expected) = state.operator_token() else {
         return problem_response(
             StatusCode::NOT_FOUND,
             "not-found",
             "operator role is not enabled".to_owned(),
-            &state.request_id(),
+            request_id.as_str(),
         );
     };
     if !check_bearer(&headers, expected) {
@@ -52,7 +58,7 @@ pub async fn status(State(state): State<ShellState>, headers: HeaderMap) -> Resp
             StatusCode::UNAUTHORIZED,
             "invalid-token",
             "operator token missing or invalid".to_owned(),
-            &state.request_id(),
+            request_id.as_str(),
         );
     }
     let body = serde_json::json!({
@@ -68,16 +74,16 @@ pub async fn status(State(state): State<ShellState>, headers: HeaderMap) -> Resp
 
 pub async fn onboard(
     State(state): State<ShellState>,
+    request_id: RequestId,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    ShellBody(body): ShellBody,
 ) -> Response {
-    let request_id = state.request_id();
     let Some(expected) = state.operator_token() else {
         return problem_response(
             StatusCode::NOT_FOUND,
             "not-found",
             "operator role is not enabled".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     };
     if !check_bearer(&headers, expected) {
@@ -85,7 +91,7 @@ pub async fn onboard(
             StatusCode::UNAUTHORIZED,
             "invalid-token",
             "operator token missing or invalid".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     }
     let Some(mgmt) = state.management_client() else {
@@ -93,7 +99,7 @@ pub async fn onboard(
             StatusCode::NOT_FOUND,
             "not-found",
             "operator role is not enabled".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     };
     let parsed: Result<OnboardBody, _> = serde_json::from_slice(&body);
@@ -102,7 +108,7 @@ pub async fn onboard(
             StatusCode::BAD_REQUEST,
             "malformed-request",
             "request body is not the declared shape".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     };
     if !crate::config::valid_idempotency_key(&parsed.idempotency_key) {
@@ -110,10 +116,19 @@ pub async fn onboard(
             StatusCode::UNPROCESSABLE_ENTITY,
             "idempotency-key-invalid",
             "idempotency key is invalid".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     }
+    let Ok(permit) = state.try_upstream_permit() else {
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "upstream request capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        );
+    };
     let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         mgmt.onboard(&parsed.application_id, Some(&parsed.idempotency_key))
     })
     .await;
@@ -121,29 +136,29 @@ pub async fn onboard(
         Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
         Ok(Err(error)) => {
             let (status, code, detail) = map_client_error(error);
-            problem_response(status, &code, detail, &request_id)
+            problem_response(status, &code, detail, request_id.as_str())
         }
         Err(_) => problem_response(
             StatusCode::BAD_GATEWAY,
             "upstream-unavailable",
             "upstream is unavailable".to_owned(),
-            &request_id,
+            request_id.as_str(),
         ),
     }
 }
 
 pub async fn operation(
     State(state): State<ShellState>,
+    request_id: RequestId,
     headers: HeaderMap,
-    Path(operation_id): Path<String>,
+    ShellPath(operation_id): ShellPath<String>,
 ) -> Response {
-    let request_id = state.request_id();
     let Some(expected) = state.operator_token() else {
         return problem_response(
             StatusCode::NOT_FOUND,
             "not-found",
             "operator role is not enabled".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     };
     if !check_bearer(&headers, expected) {
@@ -151,7 +166,7 @@ pub async fn operation(
             StatusCode::UNAUTHORIZED,
             "invalid-token",
             "operator token missing or invalid".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     }
     let Some(mgmt) = state.management_client() else {
@@ -159,7 +174,7 @@ pub async fn operation(
             StatusCode::NOT_FOUND,
             "not-found",
             "operator role is not enabled".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     };
     if !crate::config::valid_operation_id(&operation_id) {
@@ -167,22 +182,33 @@ pub async fn operation(
             StatusCode::BAD_REQUEST,
             "malformed-request",
             "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
-            &request_id,
+            request_id.as_str(),
         );
     }
-    let result =
-        tokio::task::spawn_blocking(move || mgmt.get_management_operation(&operation_id)).await;
+    let Ok(permit) = state.try_upstream_permit() else {
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "upstream request capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mgmt.get_management_operation(&operation_id)
+    })
+    .await;
     match result {
         Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
         Ok(Err(error)) => {
             let (status, code, detail) = map_client_error(error);
-            problem_response(status, &code, detail, &request_id)
+            problem_response(status, &code, detail, request_id.as_str())
         }
         Err(_) => problem_response(
             StatusCode::BAD_GATEWAY,
             "upstream-unavailable",
             "upstream is unavailable".to_owned(),
-            &request_id,
+            request_id.as_str(),
         ),
     }
 }

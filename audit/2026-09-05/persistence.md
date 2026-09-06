@@ -1,0 +1,122 @@
+# Persistence and owning-service audit
+
+Date: 2026-09-05. Audit only; no application fixes. Source locations refer to the inspected working tree, not a certified release. `coverage-persistence.txt` records every assigned path. Priorities are remediation order, not an ISO certification verdict. P1 = fix before affected production use; P2 = resolve before capacity/promotion claims; P3 = bounded maintainability or adapter-contract repair.
+
+## Result
+
+Six confirmed actionable defects, three explicitly bounded design/assurance risks, and one focused maintainability item. Two confirmed defects affect the current public consumer path. The v2 durable-evidence findings are internal/candidate exposure: they must not be described as existing public HTTP exploits. Existing CAS, signatures and restart tests are substantial safeguards; their presence does not establish lifecycle correctness or a coherent multi-writer evidence ledger.
+
+| ID | Priority | Status / exposure | Issue |
+| --- | --- | --- | --- |
+| PERSIST-01 | P1 | Confirmed; public consumer | Finality resurrects invalidated contribution counts |
+| PERSIST-02 | P1 | Confirmed source/caller trace; public consumer | Poisoned service still authorizes operation reads |
+| PERSIST-03 | P1 before v2 promotion | Confirmed witness; candidate evidence | Stale ledger writers commit unreplayable lifecycle history |
+| PERSIST-04 | P1 before v2 promotion | Confirmed witness; candidate evidence | Pending erasure authorizes inspection; retry skips physical completion |
+| PERSIST-05 | P2 | Confirmed witness; candidate evidence | State manifest does not bind payload/tombstone state |
+| PERSIST-06 | P3 | Confirmed validator/schema mismatch; Store API | Continuity signature validation differs by adapter |
+| PERSIST-07 | P2 | Capacity/design risk; public durable service | Producer/store/composite limits are incoherent and unmeasured |
+| PERSIST-08 | P2 before shared-tenant v2 use | Explicit isolation-contract risk; candidate evidence | Tenant-labelled ledger is actually store-global |
+| PERSIST-09 | P2 before v2 integrity claims | Assurance gap; candidate evidence | Unsigned admission metadata and unchecked journal witnesses |
+| PERSIST-10 | P3 | Maintainability; owning service | Duplicated authorization/restore mechanisms and stale claims |
+
+## Confirmed defects and remediation
+
+### PERSIST-01 — Finality re-enables revoked evidence in public counts
+
+- Evidence: `engine/ratahq-service/src/consumer.rs:1908` rejects transitions only when the previous state is already `Final`; `:1935` maps Finality from every other state to `Final`. `:1425`–`:1429` includes both `Active` and `Final` in the owner-presented projection. The command is scoped to an authorized workload; no cross-tenant privilege is required.
+- Trigger/impact: submit a positive claim, revoke it, then finalize it. Its count changes from 1 to 0 to 1. Withdrawn, corrected, superseded, disputed and expired states also have the same syntactically permitted path. Finality has accidentally become a reversal/renewal of substantive eligibility.
+- Verification: executed public-service witness `probes/persistence-finality.rs` (`audit_finality_resurrects_revoked_projection_count`), using the existing onboarding fixture and persisted commits. Revocation produces count 0; Finality produces count 1. Existing lifecycle tests cover individual exclusions and terminal Finality, but not this composition.
+- Minimal remediation: make finality orthogonal to substantive status, or define an explicit transition table that never restores eligibility merely by finalizing. Preserve the invalidation reason and replacement relation. Do not fix only the projector while leaving contradictory state elsewhere.
+- Acceptance: a table-driven test for every inactive state followed by Finality keeps all affected projections excluded; finalizing a valid active claim follows the agreed policy; terminal records cannot reopen; persisted restart and operation replay preserve the same disposition. Include supersession so the original and its replacement cannot both regain credit.
+
+### PERSIST-02 — Poisoned operation reads use potentially stale authorization
+
+- Evidence: `engine/ratahq-service/src/persistence.rs:686`–`:709` resolves token/operation scope from `self.service` and reads the store without checking `self.poisoned`. Adjacent projection and dispute reads check poison at `:719` and `:733`. Security leaf cross-checked the reachable HTTP caller at `engine/ratahq-api/src/consumer.rs:461`–`:472`; it has no independent guard.
+- Trigger/impact: a write is cancelled or its commit status cannot be determined after staging a revocation or authority change. The wrapper is poisoned and retains its earlier checkpoint, but a formerly valid token can still retrieve an immutable operation through that stale authority. The production monitor's periodic `try_lock`/shutdown narrows the window; it does not enforce this read invariant. An embedded consumer router need not run that monitor.
+- Verification: source/caller trace, contrasted with sibling guards and existing cancellation/ambiguous-write tests. No end-to-end HTTP fault-injection witness executed for this item. This is a stale-read authorization bypass, not evidence that all mutations continue after poison.
+- Minimal remediation: reject at the owning public operation-read boundary before resolving credentials or touching the store. Audit every other business read for the same invariant; leave explicitly documented diagnostic access distinct.
+- Acceptance: inject commit-then-unobservable and cancellation during a credential/application revocation; all business reads, including GET operation, return the poison refusal/503 before a store read. Repeat with the router embedded without the shutdown monitor and prove a clean restart re-establishes authoritative access.
+
+### PERSIST-03 — Concurrent cached evidence views can durably contradict one another
+
+- Evidence: `engine/ratahq-service/src/evidence_persistence.rs:1006` rebuilds a per-instance cached view; `:1176` validates a transition against a clone; `:1198` persists without any expected lifecycle revision. `engine/ratahq-store/src/memory.rs:708` and `engine/ratahq-store-postgres/src/lib.rs:1789` atomically store transition/delivery/journal but do not fence the semantic state used to admit it. Unique transition IDs prevent duplicate identity, not stale state transitions.
+- Trigger/impact: open two ledgers on the same store with an Active event. Writer A withdraws; stale writer B disputes. Both return success. Rebuild orders the acknowledged transitions by journal sequence, then cannot apply Dispute to Withdrawn and refuses to reopen. This is durable loss of availability from ordinary cooperating writers, not an attacker rewriting SQL.
+- Verification: executed deterministic two-handle witness `probes/persistence-stale-ledger.rs`, `audit_stale_ledger_commits_unreplayable_history`. It uses no thread timing: two snapshots suffice. The result is `CorruptLedger` after two successful submissions. Both adapters have the missing semantic fence; dynamic witness used InMemoryStore only.
+- Related boundary: an evidence write that commits but returns an error/cancels before `self.view` is swapped can leave the same instance stale; unlike PersistedService this type has no poisoned/unusable disposition. Rebuild and manifest reads are separate store calls, not a coherent transaction (`:1543`–`:1549`, `:2174`–`:2184`).
+- Minimal remediation: atomically compare an expected evidence-ledger/per-record lifecycle revision with the write of the transition, delivery and journal. Use a coherent snapshot at open/read boundaries and make uncertain writes unusable until reconciled. Choose one documented concurrency contract; a mutex inside one process alone does not fence another process. Do not weaken replay by arbitrarily reordering invalid history until it happens to fit.
+- Acceptance: both adapters run stale-two-writer withdrawal/dispute and revocation/finality cases; one refuses or safely retries from fresh authority and every acknowledged history reopens identically. Add commit-then-error and cancellation before/after store commit and snapshot-read interleavings. Assert resulting state and journal, not only error names.
+
+### PERSIST-04 — Erasure failure leaves a live inspection permission and false-success retry
+
+- Evidence: `evidence_persistence.rs:1204`–`:1212` installs Erased in the live view before the separate tombstone write, which can fail. `:1321`–`:1341` authorizes inspection from durable `Available` payload/authority without checking effective lifecycle state. `:1168` returns success for an identical delivered transition before retrying `complete_erasure`.
+- Trigger/impact: physical erasure write fails after its transition commits. The effective record is Erased, but `authorize_inspection` still returns success for an otherwise authorized application consumer. An exact retry returns Erased without completing deletion. Rebuild eventually repairs the tombstone, but no rebuild is forced by this API. This witness proves incorrect authorization disposition, not that an HTTP endpoint currently emits the underlying bytes.
+- Verification: executed `probes/persistence-erasure.rs`, `audit_pending_erasure_still_authorizes_inspection_and_manifest_ignores_completion`, using the existing `FaultInjectedStore` erasure fault. The repository's `tombstone_failure_after_view_swap_leaves_a_pending_erasure_rebuild_completes` test already proves the intermediate state is reachable; the new witness checks the missing read invariant. The duplicate retry consequence follows directly from `:1168` and was not separately executed.
+- Minimal remediation: effective erasure must immediately deny all access paths regardless of payload cleanup completion. Persist an explicit pending cleanup disposition and make identical erasure retries finish/reconcile cleanup. Poison/refuse reads while an authoritative lifecycle cut is uncertain, coordinated with PERSIST-03.
+- Acceptance: fail/cancel before and after the tombstone write; inspection and derivation access never authorize erased content; retry completes deletion or reports pending/failure, never falsely confirms cleanup. Restart is idempotent, and no sensitive content is copied into tombstone/journal/error output.
+
+### PERSIST-05 — Exact-state manifest ignores the payload erasure discriminator
+
+- Evidence: `evidence_persistence.rs:2191`–`:2195` hashes each record's kind, ID and original `record_sha256` only. It omits `EvidencePayload` and tombstone digest. `:1302` allows a later journal high-water; `:1305`–`:1308` compare unchanged counts/digest. The contract at `:2099` and `:2120` calls this exact durable state.
+- Trigger/impact: seal a manifest after an erasure transition committed but before physical tombstoning, then reopen to finish the erasure. The pre-tombstone manifest still verifies against the changed durable payload state. It is not an exact state/erasure anchor. Continuity roster revisions are also absent from this digest; whether they belong must be explicitly decided if the manifest is used to anchor derivation inputs.
+- Verification: the same executed erasure witness seals while Available, reopens to complete Erased payload, and successfully verifies the older manifest. No key forgery or direct store corruption is needed.
+- Minimal remediation: include payload discriminator and authenticated tombstone coordinates/digest in the canonical manifest input. Define which continuity and journal coordinates belong to the asserted state; capture them in a coherent store snapshot. Keep a separate monotonic freshness check if append-only unrelated journal traffic is intentionally permitted.
+- Acceptance: pre-erasure/pre-tombstone manifests become stale when their asserted state changes; changed tombstone coordinates cannot pass; identical state reproduces identical bytes independent of row order; unrelated permitted journal traffic behaves according to the documented contract.
+
+### PERSIST-06 — Store continuity-roster validators disagree
+
+- Evidence: `engine/ratahq-store/src/lib.rs:840`–`:864` accepts any nonempty signature up to 512 bytes; memory's `put_continuity_roster` at `memory.rs:889` uses that gate. PostgreSQL additionally requires exactly 128 lowercase hex characters in `migrations/0005_contextual_passport_v2_evidence.sql:62`.
+- Trigger/impact: a nonempty malformed signature such as `x` is accepted by the reference adapter and refused as a backend constraint failure in production. Valid service-generated signatures are unaffected; this is adapter substitution/validation drift, not a signature forgery in the owning service.
+- Minimal remediation: decide the common representation contract and enforce it in the shared validator before either backend. Keep cryptographic verification at the owning service. Return the same domain validation refusal rather than an incidental SQL failure.
+- Acceptance: one conformance table against both adapters covers empty, short, long, nonhex, uppercase-policy and valid values; invalid inputs leave rows, revision and journal unchanged. Test successful CAS and conflict cases under the same shared contract.
+
+## Risks and focused simplification
+
+### PERSIST-07 — Capacity limits do not establish a storable complete service
+
+- Evidence: `engine/ratahq-store/src/lib.rs:178`–`:193` claims 4 GiB covers the registry producer's worst case, explicitly states PostgreSQL bytea's 1 GiB limit, then sets complete-service maximum to 512 MiB. A registry with 50,000 applications × 256 identifiers × 128 bytes already has 1,638,400,000 bytes of identifier characters before JSON/other fields. The complete composite is JSON over component byte vectors (`service.rs:1115`–`:1141`), adding integer-array expansion and clones. Each command stages and serializes whole state (`persistence.rs:510`–`:515`) before backend validation.
+- Impact/limit: the declared independent producer limits do not prove the aggregate is persistable; repeated whole-state encoding amplifies latency and peak memory. This is a source-supported capacity/design risk, not a measured production outage or benchmark result. No multi-GiB allocation was attempted.
+- Minimal remediation: derive one explicit aggregate capacity budget compatible with the actual adapter and encoded composite; reject capacity-increasing commands before publication without poisoning a healthy instance. Measure state-size, serialization, signature/verification and peak allocation costs. Prefer a compact versioned representation or bounded partitioning only when evidence justifies it, preserving six-component/revision binding.
+- Acceptance: a generated capacity model covers every bounded collection, nested encoding and retained history; boundary tests use parameterized small limits plus a representative production-scale benchmark. No accepted operation can make next restart/store publication impossible. State expected maximum RSS and p95 write time on named hardware; do not label a guessed constant a proved worst case.
+
+### PERSIST-08 — Tenant-labelled evidence object is not tenant storage isolation
+
+- Evidence: `evidence_persistence.rs:997` explicitly scopes the constructor tenant to governor identity; `:1007` rebuilds all store evidence, `:1047`–`:1062` authenticates the submitted envelope tenant without comparing it with `self.tenant_id`; `:1543` lists all rows. SQL keys are global `(record_kind, record_id)` and `transition_id` (`0005...sql:27`, `:33`), while only delivery keys include tenant (`:51`). Manifest labels one tenant but coordinates all store rows.
+- Risk/limit: if a future caller treats `open(... tenant A ...)` as a tenant-scoped ledger, another tenant's keys/records can influence availability, dependency resolution and manifests; ID collisions cross tenant boundaries. The current documentation deliberately limits the constructor's tenant meaning, so this is not reported as a proven public cross-tenant data leak.
+- Minimal remediation: choose and enforce either a store-global ledger with explicit global governor/ID contract, or physically/logically tenant-scoped Store handles and admission checks. For logical partitioning, scope record/transition keys, list/get operations, snapshots and journal accounting consistently; simply filtering one query breaks global journal assumptions.
+- Acceptance: two tenants with identical local IDs operate independently under the selected design; A-only keys can open/read A despite unrelated B state; foreign tenant submissions and roster substitution are refused by an explicitly scoped handle. If global semantics are retained, types/names/API docs and callers must never promise tenant isolation.
+
+### PERSIST-09 — Integrity guarantees stop at signed content, not all admitted metadata
+
+- Evidence: signature verification covers `wire.content` at `evidence_persistence.rs:1056`–`:1062`; persisted authority, provenance, protected references, retention and service ingestion timestamp are outside that signed content. Rebuild re-verifies the content (`:1706`–`:1717`) and re-gates metadata shape (`:1729`), but shape validation does not authenticate its original value. Journal scanning at `:1556`–`:1572` ignores stored event digest/erasure witness fields via `..` and checks identities rather than those exact values.
+- Risk/limit: a storage-corruption/restoration threat model that permits changing metadata and recomputing an unkeyed store digest is not covered by the record signature; allowed-purpose and other admissible metadata can change without altering signed evidence content. This is an assurance gap under that threat model, not a claim that the normal application runtime can arbitrarily UPDATE every PostgreSQL table. Existing content-tamper tests do not establish whole-entry authenticity.
+- Minimal remediation: document the trust boundary and cryptographically bind the entire admitted entry with a service attestation, including the service-stamped metadata; compare journal witness hashes with actual rows/tombstones. Retain an external trusted anchor if rollback/corruption of the whole database is in scope—more unkeyed hashes inside that same database are not an external anchor.
+- Acceptance: tamper a still-valid authority purpose, retention value, provenance identifier and ingestion timestamp individually while leaving source signature unchanged; reopening refuses under the stated integrity model. Tamper each journal witness independently and require refusal. Also prove ordinary valid replay and intentional erasure remain possible without retaining erased content.
+
+### PERSIST-10 — Simplify duplicated mechanisms after correctness fixes
+
+- Evidence: `service.rs:489`, `:596`, `:1289` repeat session/directory resolution and decision-request construction across three admission paths. `:884` and `:980` duplicate composite authentication/parsing for candidate install and restore. These are high-consequence invariant copies, not merely long files. `store/lib.rs:178` calls an unsupported capacity estimate derived; `persistence.rs:472` describes memory ahead of store although staging now rolls back to the checkpoint before the store await.
+- Minimal remediation: factor a private, typed authorization-context/decision builder and a private verified-composite decoder. Keep domain-specific role minting/effects and configured freshness/instance binding explicit; do not create a generic command framework or merge cryptographic domains. Correct historical guarantee commentary beside the mechanism it describes. Share test fixture construction where identical, but preserve independently varied authorization dimensions.
+- Acceptance: existing action/target/role/prohibition tests and foreign-key/spliced-component/stale-revision/cancellation tests still execute meaningfully; tests fail when each relevant guard is removed. Diff demonstrates less duplicated invariant code without new runtime abstraction layers or wider public mutability.
+
+## Reproduction and observed execution
+
+Run `bash audit/2026-09-05/probes/persistence-run.sh` from any working directory. It makes an isolated temporary engine copy, applies `persistence-witnesses.patch`, and executes `cargo test -p ratahq-service audit_ -- --nocapture`. It does not patch the application's original source. It leaves the disposable copy for inspection and requires ordinary Rust build prerequisites/dependency access. Optional `CARGO_TARGET_DIR` may point to a dedicated audit cache, never an actively used workspace target.
+
+The three `.rs` snippets are human-readable witnesses; the patch is their runnable insertion into existing fixtures. These tests intentionally assert the defective behavior and are not remediation acceptance tests. After repairs, add/invert regression assertions in the normal source suite. Successful witness execution proves the failure, not that the app is safe.
+
+Observed in isolated `/tmp/ratahq-persistence-audit.1r5qqB/engine`: `cargo test -p ratahq-service audit_ -- --nocapture` executed 3 selected tests, all passed: 2 evidence unit witnesses and 1 public consumer journey. Zero ignored selected tests. Other tests were filtered by the `audit_` selection, not counted as execution. The suite printed the three `AUDIT CONFIRMED` messages described above. `probes/persistence-run.log` records the independent runner verification. Parent owns full workspace/PostgreSQL/clippy/fmt evidence; this leaf did not duplicate or claim those runs.
+
+## Challenges, rejected hypotheses and limits
+
+- Registry/service snapshot CAS is present in both adapters, advances revisions transactionally with journal, and does not retry stale expected revisions into clobbers. The evidence lifecycle defect is not generalized to those correctly fenced paths.
+- Service command staging restores prior state on command failure; multi-effect partial mutation is covered by regression tests. A store error is not assumed to prove absence: PersistedService has exact read-back reconciliation, distinct absence/unobservable/conflict refusals, and cancellation poison. PERSIST-02 is the exceptional unguarded business read.
+- Six-way composite binding plus configured keys protects signed component splicing; revision-bound restore protects against an older snapshot when the store anchor remains trustworthy. Whole-database rollback outside that anchor is a stated trust limitation, not disproved by signature tests.
+- Raw UnifiedEvidenceLedger can overwrite a same record ID under another delivery identity, but DurableEvidenceLedger's store rejects existing immutable record identity before live installation. Duplicate local delivery short-circuits before raw resolution reinsertion. These raw-module hypotheses are not duplicated here as reachable durable-store defects.
+- PostgreSQL statements bind parameters; dynamic schema selection is validated/quoted in adapter setup. Transactional record/delivery/journal insertion and tombstone-only payload replacement were inspected. No SQL injection or ordinary half-committed transaction was established.
+- Legacy registry-only restart intentionally loses non-registry state until migration into complete snapshots; its tests explicitly name that limitation. It is not silently reported as the current complete consumer service behavior.
+- SDK timestamp/idempotency mismatch was traced to full onboarding command fingerprinting and handed to security leaf for single ownership.
+- No load/soak benchmark, model checking, production failover drill, physical deletion/backups verification, external HSM/governance validation or ISO assessment was performed. The two candidate lifecycle witnesses use InMemoryStore; PostgreSQL mechanism conclusions are source-level unless covered by the parent's separately recorded run.
+
+## Improvement-pass completion
+
+Second pass re-read exact finding sites, both adapter implementations and all assigned integration tests; challenged public vs candidate exposure, current safeguards, duplicate ownership, witness assertion meaning, capacity claims and tenant constructor contract. Replaced broad claims with scoped risks where no public exposure or dynamic evidence was established. Each actionable item has a minimal repair and a state-based acceptance test. Review-completion gates are closed separately from remediation: every remediation remains open.

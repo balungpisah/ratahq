@@ -166,7 +166,7 @@ run_bounded 30 docker exec "$CONTAINER_NAME" psql \
     >/dev/null || refuse 'runtime database login could not be created'
 run_bounded 30 docker exec "$CONTAINER_NAME" psql \
     --username "$DATABASE_USER" --dbname "$DATABASE_NAME" --set ON_ERROR_STOP=1 \
-    --command "GRANT CONNECT ON DATABASE ${DATABASE_NAME} TO ${RUNTIME_DATABASE_USER}; GRANT USAGE ON SCHEMA public TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.journal, public.snapshots, public.manifests, public.artifacts TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, DELETE ON TABLE public.rosters TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.registry_snapshots, public.service_snapshots, public.operations TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE ON TABLE public.evidence_records TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.evidence_transitions, public.evidence_deliveries TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.continuity_rosters TO ${RUNTIME_DATABASE_USER}; GRANT SELECT ON TABLE public._sqlx_migrations TO ${RUNTIME_DATABASE_USER}; REVOKE INSERT, UPDATE, DELETE ON TABLE public._sqlx_migrations FROM ${RUNTIME_DATABASE_USER};" \
+    --command "GRANT CONNECT ON DATABASE ${DATABASE_NAME} TO ${RUNTIME_DATABASE_USER}; GRANT USAGE ON SCHEMA public TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.journal, public.contribution_records, public.snapshots, public.manifests, public.artifacts TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, DELETE ON TABLE public.rosters TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.service_snapshots, public.operations TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE ON TABLE public.evidence_records TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT ON TABLE public.evidence_transitions, public.evidence_deliveries TO ${RUNTIME_DATABASE_USER}; GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.continuity_rosters TO ${RUNTIME_DATABASE_USER}; GRANT SELECT ON TABLE public._sqlx_migrations TO ${RUNTIME_DATABASE_USER}; REVOKE INSERT, UPDATE, DELETE ON TABLE public._sqlx_migrations FROM ${RUNTIME_DATABASE_USER};" \
     >/dev/null || refuse 'least-privilege runtime grants could not be installed'
 
 if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = contribution ]; then
@@ -233,7 +233,7 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         process_proves_result_retry_conflict_restart_and_recovery \
         process_refuses_all_negative_cases_without_bypass \
         process_proves_backup_restore_into_isolated_database \
-        migration_preserves_registry_and_adds_complete_consumer_state \
+        service_snapshot_is_the_only_revision_authority \
         atomic_service_operation_is_concurrent_partitioned_and_restart_durable; do
         # `--nocapture` lets a spawned process write between Cargo's test name and its final
         # `ok`, so same-line matching is not stable. The zero workspace status proves every
@@ -241,10 +241,12 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         grep -Eq "^test ${required_test}( |\.\.\.)" "$workspace_output" || \
             refuse "required workspace test did not execute: $required_test"
     done
+    # `set -e` is suspended inside a `( ... ) || ...` list, so the steps must be chained
+    # explicitly; otherwise a failing clippy run is masked by a passing fmt check.
     (
-        cd "$ENGINE_ROOT"
-        run_bounded 1200 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-        cargo fmt --all -- --check
+        cd "$ENGINE_ROOT" \
+            && run_bounded 1200 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings \
+            && cargo fmt --all -- --check
     ) || refuse 'strict workspace clippy or formatting failed'
     printf 'PRODUCTION_CONSUMER_WORKSPACE_OK\n'
     exit 0

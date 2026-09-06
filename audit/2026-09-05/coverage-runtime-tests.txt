@@ -1,0 +1,16 @@
+Status: complete bounded source review; no tests executed by this leaf.
+FULL engine/ratahq-api/tests/consumer_api.rs 1-935 (chunks 1-480,481-935)
+FULL engine/ratahq-api/tests/consumer_boundary_http.rs 1-1452 (chunks 1-500,501-1000,1001-1452)
+FULL engine/ratahq-api/tests/consumer_boundary_process.rs 1-1757 (chunks 1-520,521-1040,1041-1450,1451-1757)
+FULL engine/ratahq-api/tests/operator_shell.rs 1-641
+FULL engine/ratahq-api/tests/production_consumer_process.rs 1-1810 (chunks 1-510,511-1060,1061-1490,1491-1810)
+FULL engine/ratahq-api/tests/raya_contribution_seam.rs 1-788 (chunks 1-420,421-788)
+FULL engine/ratahq-authn/tests/authentication_session_journey.rs 1-726 (chunks 1-400,401-726)
+FULL engine/ratahq-authz/tests/authorization_contract.rs 1-2210 (chunks 1-520,521-1040,1041-1580,1581-1950,1951-2210)
+TOTAL assigned: 8 files / 10,319 physical lines / 125 source test declarations. No assigned exclusions.
+TARGETED corroboration engine/ratahq-authz/src/policy.rs 40-75,410-478,518-565 (RT-01)
+TARGETED corroboration engine/ratahq-authz/src/pdp.rs 370-408,650-705,900-986 (trust boundary and existing SEC-09/SEC-10 scope)
+FULL context audit/2026-09-05/PLAN.md
+FULL context audit/2026-09-05/security.md (initial truncated combined output completed by separate reads and 100-EOF)
+FULL context audit/2026-09-05/persistence.md (initial truncated combined output completed by separate reads and 1-60)
+Repeated support-module compilation and copied tests are described in runtime-test-challenge.md; physical declarations are not independent execution evidence.

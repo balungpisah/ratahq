@@ -1,5 +1,8 @@
 # Gates: owning-service durable genesis entry point
 
+Historical gate record, superseded by the 2026-09-06 single-complete-snapshot rebaseline.
+The recorded outcomes below describe the previous schema and are not current verification.
+
 Scope: The owning service privately mints and consumes a plan-bound capability and publishes the
 initial management pair only through one durable typed operation.
 

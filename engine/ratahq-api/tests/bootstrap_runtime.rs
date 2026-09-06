@@ -1,0 +1,273 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use ratahq_consumer_client::Credential;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const FILES: [&str; 7] = [
+    "runtime.json",
+    "genesis-plan.json",
+    "management-bootstrap.json",
+    "custody.json",
+    "manager-credential.json",
+    "demo-credential.json",
+    "bootstrap-summary.json",
+];
+
+fn temporary_path(label: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "ratahq-bootstrap-{label}-{}-{nonce}",
+        std::process::id()
+    ))
+}
+
+fn init(directory: &Path, extra: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ratahq-api"));
+    command
+        .arg("init")
+        .arg("--directory")
+        .arg(directory)
+        .arg("--public-origin")
+        .arg("https://api.local.test/");
+    command.args(extra).output().unwrap()
+}
+
+fn json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut output, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(output, "{byte:02x}");
+            output
+        })
+}
+
+#[test]
+fn init_generates_loadable_pinned_private_state_and_never_overwrites_it() {
+    let directory = temporary_path("complete");
+    let first = init(&directory, &[]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let names: BTreeSet<_> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, FILES.into_iter().map(str::to_owned).collect());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for name in FILES {
+            assert_eq!(
+                fs::metadata(directory.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "{name}"
+            );
+        }
+    }
+
+    let summary = json(&directory.join("bootstrap-summary.json"));
+    let stdout_summary: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(stdout_summary, summary);
+    assert_eq!(summary["public_origin"], "https://api.local.test");
+    assert_eq!(
+        summary["token_audience"],
+        "https://api.local.test/api/v1/token"
+    );
+    assert_eq!(
+        summary["management_application_id"],
+        "application-local-management"
+    );
+    assert_eq!(summary["demo_application_id"], "application-local-demo");
+    assert_eq!(summary["demo_client_id"], "client-local-demo");
+    assert_eq!(summary["demo_key_id"], "key-local-demo");
+    assert_eq!(summary["expected_participation_epoch"], 1);
+    assert_eq!(summary["independent_governance_approval"], false);
+
+    let physical_directory = fs::canonicalize(&directory).unwrap();
+    let runtime = json(&directory.join("runtime.json"));
+    assert_eq!(runtime["listen_address"], "127.0.0.1:8791");
+    assert_eq!(runtime["public_issuer"], "https://api.local.test");
+    for (field, name) in [
+        ("custody_bundle", "custody.json"),
+        ("genesis_plan", "genesis-plan.json"),
+        ("management_bootstrap", "management-bootstrap.json"),
+    ] {
+        let bytes = fs::read(directory.join(name)).unwrap();
+        assert_eq!(
+            runtime[field]["path"],
+            Value::String(physical_directory.join(name).to_string_lossy().into_owned())
+        );
+        assert_eq!(runtime[field]["sha256"], Value::String(digest(&bytes)));
+    }
+
+    let management = json(&directory.join("management-bootstrap.json"));
+    let manager = Credential::load(directory.join("manager-credential.json")).unwrap();
+    let demo = Credential::load(directory.join("demo-credential.json")).unwrap();
+    assert_eq!(
+        management["registration"]["verifying_key"],
+        serde_json::to_value(manager.public().unwrap().verifying_key).unwrap()
+    );
+    assert_eq!(
+        management["approved_packages"][0]["registration"]["verifying_key"],
+        serde_json::to_value(demo.public().unwrap().verifying_key).unwrap()
+    );
+    assert_ne!(
+        manager.public().unwrap().verifying_key,
+        demo.public().unwrap().verifying_key
+    );
+
+    let manager_json = json(&directory.join("manager-credential.json"));
+    let demo_json = json(&directory.join("demo-credential.json"));
+    let custody = json(&directory.join("custody.json"));
+    let public_output = String::from_utf8(first.stdout).unwrap();
+    assert!(!public_output.contains(manager_json["seed"].as_str().unwrap()));
+    assert!(!public_output.contains(demo_json["seed"].as_str().unwrap()));
+    for value in custody.as_object().unwrap().values() {
+        if let Some(secret) = value.as_str() {
+            assert!(!public_output.contains(secret));
+        }
+    }
+
+    let before: BTreeMap<_, _> = FILES
+        .into_iter()
+        .map(|name| (name, fs::read(directory.join(name)).unwrap()))
+        .collect();
+    let repeated = init(&directory, &[]);
+    assert!(!repeated.status.success());
+    let after: BTreeMap<_, _> = FILES
+        .into_iter()
+        .map(|name| (name, fs::read(directory.join(name)).unwrap()))
+        .collect();
+    assert_eq!(before, after);
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn invalid_cli_origin_listen_and_path_have_no_state_effects() {
+    let unknown_target = temporary_path("unknown-flag");
+    let unknown = Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+        .args([
+            "init",
+            "--directory",
+            unknown_target.to_str().unwrap(),
+            "--public-origin",
+            "https://api.local.test",
+            "--unknown",
+            "value",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(!unknown_target.exists());
+
+    let origin_target = temporary_path("invalid-origin");
+    let origin = Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+        .arg("init")
+        .arg("--directory")
+        .arg(&origin_target)
+        .arg("--public-origin")
+        .arg("http://api.local.test")
+        .output()
+        .unwrap();
+    assert!(!origin.status.success());
+    assert!(!origin_target.exists());
+
+    let listen_target = temporary_path("invalid-listen");
+    let listen = init(&listen_target, &["--listen", "localhost:8791"]);
+    assert!(!listen.status.success());
+    assert!(!listen_target.exists());
+
+    let missing_parent = temporary_path("missing-parent");
+    let nested_target = missing_parent.join("bootstrap");
+    let path = init(&nested_target, &[]);
+    assert!(!path.status.success());
+    assert!(!missing_parent.exists());
+}
+
+#[test]
+fn explicit_listen_address_is_retained_in_runtime_configuration() {
+    let directory = temporary_path("explicit-listen");
+    let output = init(&directory, &["--listen", "127.0.0.1:9876"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        json(&directory.join("runtime.json"))["listen_address"],
+        "127.0.0.1:9876"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn help_and_invalid_commands_do_not_require_runtime_database_or_keys() {
+    let unavailable_config = temporary_path("unavailable-config");
+    let help = Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+        .arg("--help")
+        .env("RATAHQ_CONFIG_PATH", &unavailable_config)
+        .env("RATAHQ_DATABASE_URL", "postgres://secret.invalid/runtime")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("ratahq-api init"));
+    assert!(!String::from_utf8_lossy(&help.stderr).contains("secret.invalid"));
+
+    let invalid = Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+        .arg("not-a-command")
+        .env("RATAHQ_CONFIG_PATH", &unavailable_config)
+        .env("RATAHQ_DATABASE_URL", "postgres://secret.invalid/runtime")
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(!String::from_utf8_lossy(&invalid.stderr).contains("secret.invalid"));
+}
+
+#[cfg(unix)]
+#[test]
+fn init_refuses_a_symlinked_parent_without_touching_its_destination() {
+    use std::os::unix::fs::symlink;
+
+    let root = temporary_path("symlink");
+    let real_parent = root.join("real");
+    let linked_parent = root.join("linked");
+    fs::create_dir_all(&real_parent).unwrap();
+    symlink(&real_parent, &linked_parent).unwrap();
+
+    let output = init(&linked_parent.join("bootstrap"), &[]);
+    assert!(!output.status.success());
+    assert!(!real_parent.join("bootstrap").exists());
+
+    fs::remove_file(linked_parent).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

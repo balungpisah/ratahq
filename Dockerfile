@@ -1,37 +1,53 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.97.1-bookworm AS builder
+FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
 WORKDIR /build
 
-COPY engine/Cargo.toml engine/Cargo.lock engine/rust-toolchain.toml ./engine/
-COPY engine/ratahq-api ./engine/ratahq-api
-COPY engine/ratahq-authn ./engine/ratahq-authn
-COPY engine/ratahq-authz ./engine/ratahq-authz
-COPY engine/ratahq-cli ./engine/ratahq-cli
-COPY engine/ratahq-consumer-client ./engine/ratahq-consumer-client
-COPY engine/ratahq-engine ./engine/ratahq-engine
-COPY engine/ratahq-identity ./engine/ratahq-identity
-COPY engine/ratahq-service ./engine/ratahq-service
-COPY engine/ratahq-store ./engine/ratahq-store
-COPY engine/ratahq-store-postgres ./engine/ratahq-store-postgres
-COPY engine/ratahq-tenancy ./engine/ratahq-tenancy
+# The filtered context contains the complete Cargo workspace, so adding a workspace member cannot
+# silently leave container builds compiling a different graph from local locked builds.
+COPY engine/ ./engine/
 
+# Build every shipped binary in one locked release graph. The fixed work directory and disabled
+# incremental state keep artifacts independent of the caller's checkout path and target cache.
+ENV CARGO_INCREMENTAL=0
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/build/engine/target,sharing=locked \
-    cargo build --manifest-path engine/Cargo.toml --locked --release --bin ratahq-api && \
-    install -D -m 0555 engine/target/release/ratahq-api /out/ratahq-api
+    cargo build --manifest-path engine/Cargo.toml --locked --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer && \
+    install -D -m 0555 engine/target/release/ratahq-api /out/ratahq-api && \
+    install -D -m 0555 engine/target/release/ratahq-shell /out/ratahq-shell && \
+    install -D -m 0555 engine/target/release/ratahq-consumer /out/ratahq-consumer
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS runtime-base
 RUN apt-get update && \
     apt-get install --no-install-recommends -y ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --system --gid 65532 ratahq && \
     useradd --system --uid 65532 --gid ratahq --no-create-home --home-dir /nonexistent ratahq
-COPY --from=builder --chown=65532:65532 /out/ratahq-api /usr/local/bin/ratahq-api
 
 USER 65532:65532
 WORKDIR /nonexistent
-EXPOSE 8791
 STOPSIGNAL SIGTERM
+
+FROM runtime-base AS shell
+COPY --from=builder --chown=65532:65532 /out/ratahq-shell /usr/local/bin/ratahq-shell
+
+EXPOSE 8890
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=4 \
+    CMD ["curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8890/healthz"]
+ENTRYPOINT ["/usr/local/bin/ratahq-shell"]
+
+# Local wrappers can mount credentials and request files into /work. The image contains only the
+# client executable and public CA roots; it never contains generated workload keys.
+FROM runtime-base AS consumer
+COPY --from=builder --chown=65532:65532 /out/ratahq-consumer /usr/local/bin/ratahq-consumer
+
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/ratahq-consumer"]
+
+# Keep the production API as the default/final target for existing release builds.
+FROM runtime-base AS runtime
+COPY --from=builder --chown=65532:65532 /out/ratahq-api /usr/local/bin/ratahq-api
+
+EXPOSE 8791
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=4 \
     CMD ["curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8791/healthz"]
 ENTRYPOINT ["/usr/local/bin/ratahq-api"]

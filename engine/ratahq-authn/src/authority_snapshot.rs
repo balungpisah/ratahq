@@ -16,12 +16,14 @@ use crate::{
     error::AuthnError,
     journal::AuthnJournal,
     provider::ProviderRouteWire,
-    session::{RevocationState, SessionStore},
+    session::{RecoveryPasskeyEnrollment, RevocationState, SessionStore},
 };
 
+/// The only session-authority snapshot schema this crate emits or accepts.
+pub const SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION: &str = "ratahq-session-authority-snapshot/2";
 /// Domain separator for session-authority snapshot signatures.
 pub const SESSION_AUTHORITY_SNAPSHOT_SIGNING_DOMAIN: &str =
-    "ratahq:authn:session-authority-snapshot:v1";
+    "ratahq:authn:session-authority-snapshot:v2";
 
 const VERIFICATION_KEY_BYTES: usize = 32;
 const SIGNATURE_BYTES: usize = 64;
@@ -109,6 +111,7 @@ pub struct SealedAuthoritySnapshot {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuthoritySnapshotWire {
+    pub schema_version: String,
     pub session_verification_key_id: SigningKeyId,
     pub session_verification_key_hex: String,
     pub catalog: AssuranceCatalogWire,
@@ -117,6 +120,8 @@ pub(crate) struct AuthoritySnapshotWire {
     pub store: SessionStore,
     pub revocations: RevocationState,
     pub fact_consumption_ledger: BTreeMap<String, UnixSeconds>,
+    pub recovery_passkey_enrollments: BTreeMap<String, RecoveryPasskeyEnrollment>,
+    pub recovery_passkey_ceremony_consumption: BTreeMap<String, UnixSeconds>,
     pub journal: AuthnJournal,
 }
 

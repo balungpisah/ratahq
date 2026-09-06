@@ -469,8 +469,8 @@ fn onboard_second(fixture: &Fixture, manager: &str, key: &str) -> HttpResponse {
 
 fn typed_claim(key: &str, variant: u32) -> Value {
     json!({
-        "raya_act": "mandate_accounted",
-        "rung": "role",
+        "signal_type": "community:accounted-role/v1",
+        "category": "role",
         "intended_use": "living_record",
         "authority": "app",
         "subject": "alice",
@@ -842,7 +842,6 @@ fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_operations: 128,
             max_assertion_replays: 128,
             max_tokens: 128,
         },

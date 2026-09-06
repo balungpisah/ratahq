@@ -20,8 +20,8 @@ unexplained. It is a closure of the LOCAL gap only. **RataHQ is not production-r
     negative-controlled (a fabricated test name makes it refuse).
   - *Delivery / clean-environment developer setup* — evidence:
     `readiness-evidence/clean-environment-developer-setup/` (Rust 1.97.1 pinned at both
-    cargo roots, versioned check-and-guide bootstrap, locked dependency graphs, stdlib-only
-    Python verified across 28 scripts, versioned evidence object with ten recorded
+    cargo roots, versioned check-and-guide bootstrap, locked dependency graphs, declared Python
+    packages in scripts/requirements.txt verified across gate scripts, versioned evidence object with ten recorded
     limitations); gate: `scripts/readiness/clean_environment_setup.sh`,
     negative-controlled (a stale lock and a hidden Python dependency each make it
     refuse).

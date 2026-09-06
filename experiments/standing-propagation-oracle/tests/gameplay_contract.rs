@@ -1,6 +1,13 @@
-use ratahq_standing_propagation_oracle::gameplay::{
-    FixtureOutcome, RETAINED_PRODUCTION_TARGET, run_gameplay_suite, validate_envelope,
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use ratahq_standing_propagation_oracle::{
+    OracleError,
+    gameplay::{
+        FixtureOutcome, GameplayEnvelope, RETAINED_PRODUCTION_TARGET, run_gameplay_suite,
+        validate_envelope,
+    },
 };
+use sha2::{Digest, Sha256};
 
 #[test]
 fn report_taxonomy_is_explicit_and_honest() {
@@ -91,4 +98,75 @@ fn fixture_failure_never_authorizes_advancement() {
 #[test]
 fn gameplay_report_is_byte_deterministic() {
     assert_eq!(run_gameplay_suite().unwrap(), run_gameplay_suite().unwrap());
+}
+
+fn refuse_without_panic(envelope: &GameplayEnvelope) {
+    match catch_unwind(AssertUnwindSafe(|| validate_envelope(envelope))) {
+        Ok(Err(_)) => {}
+        Ok(Ok(())) => panic!("malformed envelope was accepted"),
+        Err(_) => panic!("malformed envelope unwound instead of returning a typed error"),
+    }
+}
+
+fn refresh_report_digest(envelope: &mut GameplayEnvelope) {
+    envelope.report_sha256 = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&envelope.report).unwrap())
+    );
+}
+
+fn cardinality_refusal_without_panic(envelope: &GameplayEnvelope) {
+    match catch_unwind(AssertUnwindSafe(|| validate_envelope(envelope))) {
+        Ok(Err(OracleError::Invalid(message))) => {
+            assert!(
+                message.contains("candidate execution cardinality"),
+                "wrong typed refusal: {message}"
+            );
+        }
+        Ok(Err(other)) => panic!("wrong typed cardinality refusal: {other:?}"),
+        Ok(Ok(())) => panic!("malformed cardinality was accepted"),
+        Err(_) => panic!("malformed cardinality unwound instead of returning a typed error"),
+    }
+}
+
+#[test]
+fn remediation_research_03_execution_cardinality_refuses_without_panic() {
+    let canonical = run_gameplay_suite().unwrap();
+    let round_tripped: GameplayEnvelope =
+        serde_json::from_slice(&serde_json::to_vec(&canonical).unwrap()).unwrap();
+    assert_eq!(round_tripped, canonical);
+    validate_envelope(&canonical).unwrap();
+    assert_eq!(canonical.report.scenarios[0].candidate_executions.len(), 2);
+    assert_eq!(canonical.report.scenarios[3].scenario_id, "SP-04");
+    assert_eq!(canonical.report.scenarios[3].candidate_executions.len(), 3);
+    assert_eq!(canonical.report.candidate_execution_count, 45);
+
+    let mut empty = canonical.clone();
+    empty.report.scenarios[0].candidate_executions.clear();
+    refresh_report_digest(&mut empty);
+    cardinality_refusal_without_panic(&empty);
+
+    let mut one = canonical.clone();
+    one.report.scenarios[0].candidate_executions.truncate(1);
+    refresh_report_digest(&mut one);
+    cardinality_refusal_without_panic(&one);
+
+    let mut extra = canonical.clone();
+    let cloned = extra.report.scenarios[0].candidate_executions[0].clone();
+    extra.report.scenarios[0].candidate_executions.push(cloned);
+    refresh_report_digest(&mut extra);
+    cardinality_refusal_without_panic(&extra);
+
+    let mut extra_triple = canonical.clone();
+    let cloned = extra_triple.report.scenarios[3].candidate_executions[0].clone();
+    extra_triple.report.scenarios[3]
+        .candidate_executions
+        .push(cloned);
+    refresh_report_digest(&mut extra_triple);
+    cardinality_refusal_without_panic(&extra_triple);
+
+    let mut census = canonical;
+    census.report.candidate_execution_count = 44;
+    refresh_report_digest(&mut census);
+    refuse_without_panic(&census);
 }

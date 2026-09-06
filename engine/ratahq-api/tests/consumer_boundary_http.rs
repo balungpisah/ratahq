@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -354,7 +357,6 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_operations: 128,
             max_assertion_replays: 128,
             max_tokens: 128,
         },
@@ -924,7 +926,6 @@ fn exact_problem_codes_are_exhaustive_and_non_enumerating() {
         ClientAuthError::OperationConflict,
         ClientAuthError::OnboardingClosed,
         ClientAuthError::OperationStale,
-        ClientAuthError::OperationCapacity,
         ClientAuthError::ReplayCapacity,
         ClientAuthError::TokenCapacity,
         ClientAuthError::LifecycleStale,
@@ -1449,4 +1450,210 @@ async fn configured_request_limit_is_exact_and_structural_bounds_refuse() {
     )
     .await;
     assert_problem(status, &body, StatusCode::BAD_REQUEST, "malformed-request");
+}
+
+/// CLOSE-01 gap 4: "exactly once" is a durable property, not only a response property. The
+/// parallel replay batch advances the durable revision by the same amount as one sequential
+/// onboarding, adds exactly one application, and a later replay advances nothing.
+#[tokio::test]
+async fn remediation_close_01_gap4_parallel_replay_commits_exactly_one_durable_effect() {
+    async fn revision_and_applications(
+        shared: &Arc<tokio::sync::Mutex<PersistedService<InMemoryStore>>>,
+    ) -> (u64, usize) {
+        let service = shared.lock().await;
+        (
+            service.revision().map_or(0, |revision| revision.0),
+            service.service().registry().application_count(),
+        )
+    }
+
+    let body =
+        json!({"created_at_unix_seconds": now(), "application_id":"application-http-consumer"});
+
+    // Control: one sequential onboarding measures the durable cost of exactly one effect.
+    let sequential = Arc::new(tokio::sync::Mutex::new(initialized_service().await));
+    let sequential_app = consumer_router(
+        ConsumerAppState::from_shared(sequential.clone(), "https://api.ratahq.test").unwrap(),
+    );
+    let manager = token(
+        &sequential_app,
+        MANAGEMENT_CLIENT,
+        "management-http-key",
+        11,
+    )
+    .await;
+    let (revision_before, applications_before) = revision_and_applications(&sequential).await;
+    let (status, _, response) = send(
+        &sequential_app,
+        raw_command(
+            "/api/v1/management/applications",
+            body.clone(),
+            &manager,
+            Some("SequentialControlKey01"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (revision_after, applications_after) = revision_and_applications(&sequential).await;
+    let single_revision_delta = revision_after - revision_before;
+    assert!(single_revision_delta >= 1, "one onboarding must be durable");
+    assert_eq!(applications_after, applications_before + 1);
+
+    // Twenty concurrent replays of one key must cost exactly that much, once.
+    let shared = Arc::new(tokio::sync::Mutex::new(initialized_service().await));
+    let app = consumer_router(
+        ConsumerAppState::from_shared(shared.clone(), "https://api.ratahq.test").unwrap(),
+    );
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let (revision_before, applications_before) = revision_and_applications(&shared).await;
+    let key = "ParallelDurableOnceKey1";
+    let tasks = (0..20)
+        .map(|_| {
+            let app = app.clone();
+            let manager = manager.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                send(
+                    &app,
+                    raw_command("/api/v1/management/applications", body, &manager, Some(key)),
+                )
+                .await
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut operation_ids = BTreeSet::new();
+    for task in tasks {
+        let (status, _, response) = task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{response}");
+        operation_ids.insert(
+            response["result"]["operation_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_eq!(operation_ids.len(), 1, "one key publishes one operation id");
+    let (revision_after, applications_after) = revision_and_applications(&shared).await;
+    assert_eq!(
+        revision_after - revision_before,
+        single_revision_delta,
+        "the parallel batch must commit exactly one onboarding's worth of durable revisions"
+    );
+    assert_eq!(applications_after, applications_before + 1);
+
+    // A replay after the batch returns the same id and leaves the durable state unchanged.
+    let (status, _, replay) = send(
+        &app,
+        raw_command("/api/v1/management/applications", body, &manager, Some(key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert!(operation_ids.contains(replay["result"]["operation_id"].as_str().unwrap()));
+    assert_eq!(
+        revision_and_applications(&shared).await,
+        (revision_after, applications_after)
+    );
+}
+
+/// CLOSE-01 gap 6: malformed and unknown path parameters presented with valid credentials
+/// answer with the exact shape the public contract specifies, and never reflect the bearer.
+#[tokio::test]
+async fn remediation_close_01_gap6_malformed_paths_with_valid_credentials_have_exact_shapes() {
+    let app = app().await;
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    onboard(
+        &app,
+        &manager,
+        "application-http-consumer",
+        "client-http-consumer",
+        12,
+    )
+    .await;
+    let consumer = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
+
+    let unknown_hex = "a".repeat(64);
+    let uppercase_hex = "A".repeat(64);
+    let short_hex = "a".repeat(63);
+    for (path, bearer, expected_status, code) in [
+        (
+            "/api/v1/management/operations/not-hex".to_owned(),
+            &manager,
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+        ),
+        (
+            format!("/api/v1/management/operations/{uppercase_hex}"),
+            &manager,
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+        ),
+        (
+            format!("/api/v1/management/client-lifecycle-operations/{short_hex}"),
+            &manager,
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+        ),
+        (
+            format!("/api/v1/management/operations/{unknown_hex}"),
+            &manager,
+            StatusCode::NOT_FOUND,
+            "operation-not-found",
+        ),
+        (
+            "/api/v1/contribution/claims/unknown-claim/dispute-state".to_owned(),
+            &consumer,
+            StatusCode::NOT_FOUND,
+            "claim-not-found",
+        ),
+    ] {
+        let (status, _, body) =
+            send(&app, request("GET", &path, Body::empty(), Some(bearer))).await;
+        assert_problem(status, &body, expected_status, code);
+        assert!(!body.to_string().contains(bearer.as_str()), "{path}");
+    }
+}
+
+/// SEC-12 (independent review): an invalid percent-encoded path segment reaches the typed
+/// problem envelope with the request ID, on every path-parameter route, with valid credentials.
+/// Pre-fix these were axum's plain-text `Path` rejections.
+#[tokio::test]
+async fn remediation_sec_12_invalid_path_encoding_uses_the_problem_envelope() {
+    let app = app().await;
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    onboard(
+        &app,
+        &manager,
+        "application-http-consumer",
+        "client-http-consumer",
+        12,
+    )
+    .await;
+    let consumer = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
+    for (path, bearer) in [
+        ("/api/v1/contribution/claims/%FF/dispute-state", &consumer),
+        (
+            "/api/v1/passport/subjects/%FF/projection?owner_presentation_grant_id=owner-grant-raya-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1&period_ends_at_unix_seconds=2",
+            &consumer,
+        ),
+        ("/api/v1/management/operations/%FF", &manager),
+        (
+            "/api/v1/management/client-lifecycle-operations/%FF",
+            &manager,
+        ),
+    ] {
+        let (status, headers, body) =
+            send(&app, request("GET", path, Body::empty(), Some(bearer))).await;
+        assert_problem(status, &body, StatusCode::BAD_REQUEST, "malformed-request");
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/problem+json",
+            "{path}"
+        );
+        assert_eq!(
+            body["request_id"].as_str().unwrap(),
+            headers["x-request-id"].to_str().unwrap(),
+            "{path}"
+        );
+        assert!(!body.to_string().contains(bearer.as_str()));
+    }
 }

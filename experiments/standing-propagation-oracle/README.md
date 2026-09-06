@@ -37,13 +37,15 @@ The harness executes source-frozen synthetic fixtures and matched candidate trea
 
 “Synthetic fixture complete” establishes only deterministic local fixture execution. Thresholds are `source-frozen-development-diagnostic`: there are zero prospectively set thresholds and zero held-out candidate evidence items. Fixture outcomes are not algorithm acceptance and can never authorize advancement. Representative-population safety, external uncertainty bounds, affected-party/model-risk review, field utility, candidate safety, and production authorization remain unestablished; the disposition is `direct-evidence/no-propagation`.
 
-Run the matched synthetic-population campaign:
+Run the synthetic-population campaign (dense families are unpaired):
 
 ```sh
 cargo run --locked --bin standing-population-campaign
 ```
 
 The campaign executes five population families × four replicates across separate training and development splits. Every non-anchor target runs the candidate plus eight baselines, producing 3,960 method rows per split. Calibration is fitted only on training rows. The candidate-derived development result passes the descriptive safe-baseline conjunction across proposition Brier, utility Brier, coverage, and marginalized/noncohort Brier; against direct-only and Bayesian-direct its exact utility Brier delta is `-3726859/3387510720` (lower is better). Three scenarios (SP-02, SP-10, and SP-19) are directly modeled by these static population families; nineteen dynamic, control-specific, or richer-outcome scenarios remain outside this campaign. This development pass does not authorize advancement: held-out cells and prospective thresholds remain zero, and representative-population safety, advancement, and production authorization remain false.
+
+Legitimate-team and reciprocal-ring populations use family-specific seeds and are labeled `unpaired-dense-family`; they are not a controlled family-to-family pair. Only candidate-versus-baseline comparisons within the same generated cell are matched.
 
 Run the matched common-control population treatments:
 
@@ -59,9 +61,9 @@ Run the socially useful Passport parameter search:
 cargo run --locked --bin standing-social-parameter-selection
 ```
 
-The selector evaluates 64 exact parameter sets over restart probability, distance decay, contributing depth, and four credit architectures: raw propagation, quorum-2, trimmed-tail-2, and direct-evidence-preserving trimmed-tail-2. Training populations fit calibration; development populations select nothing unless every safe baseline, marginalized/noncohort cohort, and each of 20 matched cells has no Brier or coverage harm. Captured-anchor fixture checks and a bounded exact marginal-gain grid are additional hard gates. Graph reachability and positive portable credit are reported separately.
+The selector evaluates 64 exact parameter sets over restart probability, distance decay, contributing depth, and four credit architectures: raw propagation, quorum-2, trimmed-tail-2, and direct-evidence-preserving trimmed-tail-2. Training populations fit calibration; development populations select nothing unless every safe baseline, marginalized/noncohort cohort, and each of 20 method-matched cells has no Brier or coverage harm. Captured-anchor fixture checks and a bounded exact marginal-gain grid are additional hard gates. Graph reachability and positive portable credit are reported separately.
 
-No parameter set passes the complete development conjunction. Raw propagation retains captured-anchor gain; quorum credit has completion amplification; trimmed-tail variants pass those narrow attack checks but positive credit is sparse (`1/88` for pure trimmed-tail, at most `21/440` for the direct-preserving hybrid) and every variant harms at least one matched synthetic cell versus a safe baseline. Consequently there is no recommended parameter set, social usefulness remains unestablished, and no-propagation remains the production disposition. This result is a parameter-search finding, not evidence that socially useful propagation is impossible; representative social outcomes, a prospective usefulness floor, hidden-control evidence, held-out evaluation, and Passport presentation validation remain required.
+No parameter set passes the complete development conjunction. Raw propagation retains captured-anchor gain; quorum credit has completion amplification; trimmed-tail variants pass those narrow attack checks but positive credit is sparse (`1/88` for pure trimmed-tail, at most `21/440` for the direct-preserving hybrid) and every variant harms at least one method-matched synthetic cell versus a safe baseline. Consequently there is no recommended parameter set, social usefulness remains unestablished, and no-propagation remains the production disposition. This result is a parameter-search finding, not evidence that socially useful propagation is impossible; representative social outcomes, a prospective usefulness floor, hidden-control evidence, held-out evaluation, and Passport presentation validation remain required.
 
 Run the corrected two-channel Passport experiment:
 

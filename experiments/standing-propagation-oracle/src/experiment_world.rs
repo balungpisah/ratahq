@@ -14,6 +14,7 @@ use crate::{
         COMPARATOR_INPUT_SCHEMA, ComparatorAnchor, ComparatorInput, ComparatorMethod,
         ComparatorParameters, DirectObservation,
     },
+    error::WorldArtifactError,
     rational::Rational,
 };
 
@@ -333,13 +334,17 @@ pub struct WorldArtifact {
 }
 
 impl WorldArtifact {
-    pub fn validate(&self) -> Result<(), String> {
-        self.spec.validate()?;
+    pub fn validate(&self) -> Result<(), WorldArtifactError> {
+        self.spec.validate().map_err(WorldArtifactError::Invalid)?;
         if self.schema_version != WORLD_ARTIFACT_SCHEMA_VERSION {
-            return Err("unsupported world artifact schema version".into());
+            return Err(WorldArtifactError::Invalid(
+                "unsupported world artifact schema version".into(),
+            ));
         }
         if self.subjects != subject_ids(self.spec.population_size) {
-            return Err("subjects are not the canonical synthetic population".into());
+            return Err(WorldArtifactError::Invalid(
+                "subjects are not the canonical synthetic population".into(),
+            ));
         }
         let known: BTreeSet<_> = self.subjects.iter().cloned().collect();
         let latent_subjects: BTreeSet<_> = self
@@ -348,7 +353,9 @@ impl WorldArtifact {
             .map(|label| label.subject_id.clone())
             .collect();
         if latent_subjects != known || self.latent_labels.len() != known.len() {
-            return Err("latent labels must cover each known subject exactly once".into());
+            return Err(WorldArtifactError::Invalid(
+                "latent labels must cover each known subject exactly once".into(),
+            ));
         }
         let cohort_groups = [
             &self.cohorts.anchors,
@@ -360,10 +367,14 @@ impl WorldArtifact {
         let mut cohort_members = BTreeSet::new();
         for member in cohort_groups.into_iter().flatten() {
             if !known.contains(member) {
-                return Err(format!("cohort contains unknown subject: {member}"));
+                return Err(WorldArtifactError::Invalid(format!(
+                    "cohort contains unknown subject: {member}"
+                )));
             }
             if !cohort_members.insert(member) {
-                return Err(format!("cohort membership is not disjoint: {member}"));
+                return Err(WorldArtifactError::Invalid(format!(
+                    "cohort membership is not disjoint: {member}"
+                )));
             }
         }
         let expected_counts = [
@@ -375,13 +386,17 @@ impl WorldArtifact {
         ];
         for (members, expected) in cohort_groups.into_iter().zip(expected_counts) {
             if members.len() != expected as usize {
-                return Err("cohort cardinality does not match the specification".into());
+                return Err(WorldArtifactError::Invalid(
+                    "cohort cardinality does not match the specification".into(),
+                ));
             }
         }
         if self.topology.len() != self.spec.observation_count as usize
             || self.evidence.len() != self.topology.len()
         {
-            return Err("topology/evidence cardinality does not match the specification".into());
+            return Err(WorldArtifactError::Invalid(
+                "topology/evidence cardinality does not match the specification".into(),
+            ));
         }
         let mut dependencies = BTreeSet::new();
         for edge in &self.topology {
@@ -389,10 +404,14 @@ impl WorldArtifact {
                 || !known.contains(&edge.source_id)
                 || !known.contains(&edge.target_id)
             {
-                return Err("topology edge is looped or refers to an unknown subject".into());
+                return Err(WorldArtifactError::Invalid(
+                    "topology edge is looped or refers to an unknown subject".into(),
+                ));
             }
             if !dependencies.insert(edge.dependency_id.as_str()) {
-                return Err("topology dependency IDs must be unique".into());
+                return Err(WorldArtifactError::Invalid(
+                    "topology dependency IDs must be unique".into(),
+                ));
             }
         }
         let topology_by_dependency: BTreeMap<_, _> = self
@@ -405,23 +424,41 @@ impl WorldArtifact {
         for record in &self.evidence {
             let edge = topology_by_dependency
                 .get(record.dependency_id.as_str())
-                .ok_or_else(|| "evidence refers to an unknown dependency".to_string())?;
+                .ok_or_else(|| {
+                    WorldArtifactError::Invalid("evidence refers to an unknown dependency".into())
+                })?;
             if !evidence_dependencies.insert(record.dependency_id.as_str())
                 || record.source_id != edge.source_id
                 || record.target_id != edge.target_id
             {
-                return Err("evidence is duplicate or disagrees with topology".into());
+                return Err(WorldArtifactError::Invalid(
+                    "evidence is duplicate or disagrees with topology".into(),
+                ));
             }
             match record.status {
-                ObservationStatus::Present if record.p + record.n == 1 => {}
+                ObservationStatus::Present => match record.p.checked_add(record.n) {
+                    None => return Err(WorldArtifactError::OverflowingObservations),
+                    Some(1) if record.p == 1 || record.n == 1 => {}
+                    _ => {
+                        return Err(WorldArtifactError::Invalid(
+                            "evidence mass disagrees with observation status".into(),
+                        ));
+                    }
+                },
                 ObservationStatus::MissingAccess if record.p == 0 && record.n == 0 => {
                     missing_count += 1;
                 }
-                _ => return Err("evidence mass disagrees with observation status".into()),
+                _ => {
+                    return Err(WorldArtifactError::Invalid(
+                        "evidence mass disagrees with observation status".into(),
+                    ));
+                }
             }
         }
         if missing_count != self.spec.missing_observation_count {
-            return Err("missing evidence count does not match the specification".into());
+            return Err(WorldArtifactError::Invalid(
+                "missing evidence count does not match the specification".into(),
+            ));
         }
         let evaluator_subjects: BTreeSet<_> = self
             .evaluator_rows
@@ -429,11 +466,14 @@ impl WorldArtifact {
             .map(|row| row.subject_id.clone())
             .collect();
         if self.evaluator_rows.len() != known.len() || evaluator_subjects != known {
-            return Err("evaluator rows must cover only the synthetic population".into());
+            return Err(WorldArtifactError::Invalid(
+                "evaluator rows must cover only the synthetic population".into(),
+            ));
         }
         let expected_latent = generate_latent_labels(&self.spec, &self.subjects);
         let expected_cohorts = generate_cohorts(&self.spec, &self.subjects);
-        let expected_topology = generate_topology(&self.spec, &self.subjects, &expected_cohorts)?;
+        let expected_topology = generate_topology(&self.spec, &self.subjects, &expected_cohorts)
+            .map_err(WorldArtifactError::Invalid)?;
         let expected_evidence = generate_observations(
             &self.spec,
             &expected_topology,
@@ -448,17 +488,23 @@ impl WorldArtifact {
             || self.evidence != expected_evidence
             || self.evaluator_rows != expected_evaluator
         {
-            return Err("artifact content or canonical ordering was tampered".into());
+            return Err(WorldArtifactError::Invalid(
+                "artifact content or canonical ordering was tampered".into(),
+            ));
         }
         let expected_commitments = DomainCommitments {
-            latent_truth: commitment(&self.spec, "latent-truth/v1")?,
-            topology: commitment(&self.spec, "topology/v1")?,
-            cohorts: commitment(&self.spec, "cohorts/v1")?,
-            observations: commitment(&self.spec, "observations/v1")?,
-            split: commitment(&self.spec, "split/v1")?,
+            latent_truth: commitment(&self.spec, "latent-truth/v1")
+                .map_err(WorldArtifactError::Invalid)?,
+            topology: commitment(&self.spec, "topology/v1").map_err(WorldArtifactError::Invalid)?,
+            cohorts: commitment(&self.spec, "cohorts/v1").map_err(WorldArtifactError::Invalid)?,
+            observations: commitment(&self.spec, "observations/v1")
+                .map_err(WorldArtifactError::Invalid)?,
+            split: commitment(&self.spec, "split/v1").map_err(WorldArtifactError::Invalid)?,
         };
         if self.domain_commitments != expected_commitments {
-            return Err("domain commitments do not bind the canonical world specification".into());
+            return Err(WorldArtifactError::Invalid(
+                "domain commitments do not bind the canonical world specification".into(),
+            ));
         }
         if !self.synthetic
             || !self.population_aggregate_only
@@ -468,7 +514,9 @@ impl WorldArtifact {
             || self.privacy_sufficiency_claimed
             || self.real_person_validity_claimed
         {
-            return Err("artifact violates synthetic quarantine policy".into());
+            return Err(WorldArtifactError::Invalid(
+                "artifact violates synthetic quarantine policy".into(),
+            ));
         }
         Ok(())
     }
@@ -480,17 +528,29 @@ impl WorldArtifact {
         focal_observer: &str,
         target_node: &str,
         parameters: ComparatorParameters,
-    ) -> Result<ComparatorInput, String> {
+    ) -> Result<ComparatorInput, WorldArtifactError> {
         if !self
             .subjects
             .iter()
             .any(|subject| subject == focal_observer)
         {
-            return Err(format!("unknown focal observer: {focal_observer}"));
+            return Err(WorldArtifactError::Invalid(format!(
+                "unknown focal observer: {focal_observer}"
+            )));
         }
         if !self.subjects.iter().any(|subject| subject == target_node) {
-            return Err(format!("unknown target node: {target_node}"));
+            return Err(WorldArtifactError::Invalid(format!(
+                "unknown target node: {target_node}"
+            )));
         }
+        if self.cohorts.anchors.is_empty() {
+            return Err(WorldArtifactError::EmptyAnchors);
+        }
+        let denominator = i64::try_from(self.cohorts.anchors.len()).map_err(|_| {
+            WorldArtifactError::Invalid("anchor count exceeds comparator weight encoding".into())
+        })?;
+        let anchor_weight =
+            Rational::checked_new(1, denominator).ok_or(WorldArtifactError::EmptyAnchors)?;
         let observations = self
             .evidence
             .iter()
@@ -505,7 +565,6 @@ impl WorldArtifact {
                     .then_some("synthetic-access-missing".into()),
             })
             .collect();
-        let anchor_weight = Rational::new(1, self.cohorts.anchors.len() as i64);
         Ok(ComparatorInput {
             schema_version: COMPARATOR_INPUT_SCHEMA.into(),
             method,

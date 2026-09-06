@@ -108,6 +108,12 @@ pub struct PrincipalDirectory {
 /// Enrolment is an authorized command, so this is not a public flood surface. It is bounded
 /// anyway: an unbounded map reachable through any authorized path is still a memory exhaustion
 /// vector, and the wave-one review found exactly this class of defect three times.
+///
+/// This count is not a persistability proof. Sealed directory bytes are nested in the complete
+/// service JSON as a `Vec<u8>` integer array; publication is fenced by
+/// [`ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES`] and the generated model in [`ratahq_store::capacity`].
+/// Declared producer maxima across registry, directory and retained history do not jointly fit
+/// that budget — see PERSIST-07.
 pub const MAX_ENROLLED_PRINCIPALS: usize = 100_000;
 
 impl PrincipalDirectory {

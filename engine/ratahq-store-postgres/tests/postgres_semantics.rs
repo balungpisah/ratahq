@@ -37,10 +37,11 @@ use ratahq_engine::{
     SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, OperationKey,
-    OperationRecord, SealedContinuityRoster, SealedRegistrySnapshot, SealedServiceSnapshot,
-    SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
+    AtomicServiceOperationOutcome, ContributionRecordKind, ContributionRecordWrite,
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, OperationKey, OperationRecord,
+    SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
+    StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -166,13 +167,13 @@ async fn explicit_migration_and_runtime_verification_are_separated() {
 
     sqlx::query(AssertSqlSafe(format!(
         "CREATE TABLE \"{schema}\".migration_backup AS SELECT * FROM \
-         \"{schema}\"._sqlx_migrations WHERE version = 4"
+         \"{schema}\"._sqlx_migrations WHERE version = 1"
     )))
     .execute(&admin)
     .await
     .unwrap();
     sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM \"{schema}\"._sqlx_migrations WHERE version = 4"
+        "DELETE FROM \"{schema}\"._sqlx_migrations WHERE version = 1"
     )))
     .execute(&admin)
     .await
@@ -256,17 +257,15 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         format!("GRANT SELECT, INSERT ON \"{schema}\".manifests TO \"{role}\""),
         format!("GRANT SELECT, INSERT ON \"{schema}\".artifacts TO \"{role}\""),
         format!(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".registry_snapshots TO \"{role}\""
-        ),
-        format!(
             "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots TO \"{role}\""
         ),
         format!("GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".operations TO \"{role}\""),
-        // Contextual Passport v2 evidence tables (migration 0005). Each grant mirrors exactly
-        // the statements the adapter issues: records are inserted and later UPDATEd by
-        // erasure (bytes nulled, tombstone written); transitions and delivery bindings are
-        // append-only; the roster is replaced whole under a `SELECT ... FOR UPDATE` fence,
-        // which PostgreSQL only permits with UPDATE privilege.
+        format!("GRANT SELECT, INSERT ON \"{schema}\".contribution_records TO \"{role}\""),
+        // Contextual Passport v2 evidence tables. Each grant mirrors
+        // exactly the statements the adapter issues: records are inserted and later UPDATEd by
+        // lifecycle advancement and erasure (bytes nulled, tombstone written); transitions and
+        // delivery bindings are append-only; the roster is replaced whole under a
+        // `SELECT ... FOR UPDATE` fence, which PostgreSQL only permits with UPDATE privilege.
         format!("GRANT SELECT, INSERT, UPDATE ON \"{schema}\".evidence_records TO \"{role}\""),
         format!("GRANT SELECT, INSERT ON \"{schema}\".evidence_transitions TO \"{role}\""),
         format!("GRANT SELECT, INSERT ON \"{schema}\".evidence_deliveries TO \"{role}\""),
@@ -289,30 +288,19 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         .unwrap();
     store.check_runtime_readiness().await.unwrap();
     let readiness_operator = OperatorPrincipal::new("operator-readiness-control").unwrap();
-    let registry_revision = store
-        .put_registry_snapshot(
-            &readiness_operator,
-            &sealed(b"readiness-registry-one", "readiness-signature-one"),
-            None,
-        )
-        .await
-        .unwrap();
-    let registry_revision = store
-        .put_registry_snapshot(
-            &readiness_operator,
-            &sealed(b"readiness-registry-two", "readiness-signature-two"),
-            Some(registry_revision),
-        )
-        .await
-        .unwrap();
     let service_revision = store
         .put_service_snapshot(
             &readiness_operator,
             &service_snapshot(b"readiness-service-one"),
-            Some(registry_revision),
+            None,
         )
         .await
         .unwrap();
+    let readiness_records = [ContributionRecordWrite {
+        kind: ContributionRecordKind::Claim,
+        record_key: "tenant\u{1f}application\u{1f}readiness".to_owned(),
+        record_bytes: b"readiness-claim".to_vec(),
+    }];
     store
         .put_service_snapshot_and_operation(
             &readiness_operator,
@@ -320,12 +308,37 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             service_revision,
             &operation(),
             0,
+            &readiness_records,
+            0,
         )
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .list_contribution_records(&readiness_operator)
+            .await
+            .unwrap()[0]
+            .record_bytes,
+        readiness_records[0].record_bytes,
+    );
+    let runtime = PgPool::connect_with(runtime_options.clone()).await.unwrap();
+    for statement in [
+        "UPDATE contribution_records SET record_bytes = record_bytes",
+        "DELETE FROM contribution_records",
+    ] {
+        let error = sqlx::query(AssertSqlSafe(statement))
+            .execute(&runtime)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("42501")
+        );
+    }
+    runtime.close().await;
     // The v2 evidence path under the least-privilege role: every statement the adapter
-    // issues against the 0005 tables must succeed with exactly the granted privileges, so
-    // the grant list above is proven against actual usage rather than asserted.
+    // issues against the evidence tables must succeed with exactly the granted privileges,
+    // so the grant list above is proven against actual usage rather than asserted.
     assert!(matches!(
         store
             .put_evidence_record(&evidence_envelope(
@@ -343,6 +356,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
                 "readiness-erase",
                 "readiness-idem-t",
                 "readiness-event",
+                0,
                 b"readiness-erasure",
             ))
             .await
@@ -410,10 +424,6 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("manifests", "INSERT"),
         ("artifacts", "SELECT"),
         ("artifacts", "INSERT"),
-        ("registry_snapshots", "SELECT"),
-        ("registry_snapshots", "INSERT"),
-        ("registry_snapshots", "UPDATE"),
-        ("registry_snapshots", "DELETE"),
         ("service_snapshots", "SELECT"),
         ("service_snapshots", "INSERT"),
         ("service_snapshots", "UPDATE"),
@@ -422,6 +432,8 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("operations", "INSERT"),
         ("operations", "UPDATE"),
         ("operations", "DELETE"),
+        ("contribution_records", "SELECT"),
+        ("contribution_records", "INSERT"),
         ("evidence_records", "SELECT"),
         ("evidence_records", "INSERT"),
         ("evidence_records", "UPDATE"),
@@ -466,6 +478,8 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("manifests", "DELETE"),
         ("artifacts", "UPDATE"),
         ("artifacts", "DELETE"),
+        ("contribution_records", "UPDATE"),
+        ("contribution_records", "DELETE"),
         // Evidence rows are never deleted (erasure is an UPDATE to a tombstone); transitions
         // and delivery bindings are append-only.
         ("evidence_records", "DELETE"),
@@ -482,9 +496,9 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
             "snapshots",
             "manifests",
             "artifacts",
-            "registry_snapshots",
             "service_snapshots",
             "operations",
+            "contribution_records",
             "evidence_records",
             "evidence_transitions",
             "evidence_deliveries",
@@ -733,13 +747,6 @@ async fn rosters_replace_and_journal() {
     harness.teardown().await;
 }
 
-fn sealed(bytes: &[u8], signature: &str) -> SealedRegistrySnapshot {
-    SealedRegistrySnapshot {
-        snapshot_bytes: bytes.to_vec(),
-        signature_hex: signature.to_owned(),
-    }
-}
-
 fn service_snapshot(bytes: &[u8]) -> SealedServiceSnapshot {
     SealedServiceSnapshot {
         snapshot_bytes: bytes.to_vec(),
@@ -768,92 +775,389 @@ fn operation() -> OperationRecord {
 }
 
 #[tokio::test]
-async fn migration_preserves_registry_and_adds_complete_consumer_state() {
+async fn service_snapshot_is_the_only_revision_authority() {
     let harness = required_harness().await;
     let store = &harness.store;
     let operator = OperatorPrincipal::new("operator-principal").unwrap();
-
-    // The legacy registry lineage remains readable after 0004. Service cutover seeds its
-    // revision from that exact row, so 0004 extends rather than rewrites genesis state.
-    let registry = sealed(b"legacy-registry", "aa11");
+    assert!(
+        store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let first = service_snapshot(b"complete\x00service\xffone");
     assert_eq!(
         store
-            .put_registry_snapshot(&operator, &registry, None)
+            .put_service_snapshot(&operator, &first, None)
             .await
             .unwrap(),
         SnapshotRevision(1)
     );
+    let stored = store
+        .get_service_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.snapshot, first);
+    assert_eq!(stored.revision, SnapshotRevision(1));
+    let second = service_snapshot(b"complete-service-two");
     assert_eq!(
         store
-            .put_service_snapshot(
-                &operator,
-                &service_snapshot(b"complete-service-state"),
-                Some(SnapshotRevision(1)),
-            )
+            .put_service_snapshot(&operator, &second, Some(SnapshotRevision(1)))
             .await
             .unwrap(),
         SnapshotRevision(2)
     );
+    let journal = store.journal(0, 100).await.unwrap();
     assert_eq!(
         store
-            .get_registry_snapshot(&operator)
-            .await
-            .unwrap()
-            .unwrap()
-            .snapshot,
-        registry
+            .put_service_snapshot(&operator, &first, Some(SnapshotRevision(1)))
+            .await,
+        Err(StoreError::RevisionConflict {
+            expected: Some(1),
+            found: Some(2)
+        })
     );
-    assert!(matches!(
+    assert_eq!(
+        store.put_service_snapshot(&operator, &first, None).await,
+        Err(StoreError::RevisionConflict {
+            expected: None,
+            found: Some(2)
+        })
+    );
+    let stored = store
+        .get_service_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.snapshot, second);
+    assert_eq!(stored.revision, SnapshotRevision(2));
+    assert_eq!(store.journal(0, 100).await.unwrap(), journal);
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-contributions").unwrap();
+    let initial = service_snapshot(b"initial");
+    store
+        .put_service_snapshot(&operator, &initial, None)
+        .await
+        .unwrap();
+    let operation = operation();
+    let candidate = service_snapshot(b"with-contributions");
+    let records = [
+        ContributionRecordWrite {
+            kind: ContributionRecordKind::Claim,
+            record_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
+            record_bytes: b"claim-bytes".to_vec(),
+        },
+        ContributionRecordWrite {
+            kind: ContributionRecordKind::Event,
+            record_key: "tenant\u{1f}application\u{1f}event-1".to_owned(),
+            record_bytes: b"event-bytes".to_vec(),
+        },
+    ];
+    assert_eq!(
         store
-            .put_registry_snapshot(
+            .put_service_snapshot_and_operation(
                 &operator,
-                &sealed(b"partial-registry", "bb22"),
-                Some(SnapshotRevision(1))
+                &candidate,
+                SnapshotRevision(1),
+                &operation,
+                0,
+                &records,
+                0,
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(2)
+        },
+    );
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.sequence).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(rows[0].kind, ContributionRecordKind::Claim);
+    assert_eq!(rows[1].kind, ContributionRecordKind::Event);
+    assert_eq!(rows[0].record_key, records[0].record_key);
+    assert_eq!(rows[1].record_key, records[1].record_key);
+    assert_eq!(rows[0].record_bytes, records[0].record_bytes);
+    assert_eq!(rows[1].record_bytes, records[1].record_bytes);
+    let committed = store.get_service_snapshot(&operator).await.unwrap();
+    let journal = store.journal(0, 100).await.unwrap();
+    let mut stale = operation.clone();
+    stale.key.idempotency_key = "stale-count".to_owned();
+    stale.operation_id = "operation.claim-update".to_owned();
+    assert_eq!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &initial,
+                SnapshotRevision(2),
+                &stale,
+                1_000,
+                &records,
+                0,
             )
             .await,
-        Err(StoreError::RevisionConflict { found: Some(2), .. })
-    ));
-    let service_table_present: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
-         WHERE table_schema = $1 AND table_name = 'service_snapshots')",
-    )
-    .bind(&harness.schema)
-    .fetch_one(&harness.admin)
-    .await
-    .unwrap();
-    assert!(
-        service_table_present,
-        "migration 0004 must add service snapshots"
+        Err(StoreError::RevisionConflict {
+            expected: Some(0),
+            found: Some(2)
+        }),
     );
-    let dead_tables: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = $1 AND table_name = ANY($2)",
-    )
-    .bind(&harness.schema)
-    .bind(vec!["client_assertion_replays", "opaque_tokens", "current_authorities"])
-    .fetch_one(&harness.admin)
-    .await
-    .unwrap();
     assert_eq!(
-        dead_tables, 0,
-        "migration must contain only actual-path authority storage"
+        store.get_service_snapshot(&operator).await.unwrap(),
+        committed
     );
-    let operation_columns: Vec<String> = sqlx::query_scalar(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'operations' ORDER BY column_name",
-    )
-    .bind(&harness.schema)
-    .fetch_all(&harness.admin)
+    assert_eq!(
+        store.get_operation(&operator, &stale.key).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .get_operation(&operator, &operation.key)
+            .await
+            .unwrap(),
+        Some(operation.clone())
+    );
+    assert_eq!(
+        store.list_contribution_records(&operator).await.unwrap(),
+        rows
+    );
+    assert_eq!(store.journal(0, 100).await.unwrap(), journal);
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &initial,
+                SnapshotRevision(1),
+                &operation,
+                1_000,
+                &records,
+                0,
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Existing { .. },
+    ));
+    assert_eq!(
+        store.get_service_snapshot(&operator).await.unwrap(),
+        committed
+    );
+    assert_eq!(
+        store
+            .get_operation(&operator, &operation.key)
+            .await
+            .unwrap(),
+        Some(operation.clone())
+    );
+    assert_eq!(
+        store.list_contribution_records(&operator).await.unwrap(),
+        rows
+    );
+    assert_eq!(store.journal(0, 100).await.unwrap(), journal);
+    // Repeated claim keys append rather than replace; the service rebuild chooses the latest.
+    let updated = [ContributionRecordWrite {
+        record_bytes: b"claim-updated".to_vec(),
+        ..records[0].clone()
+    }];
+    store
+        .put_service_snapshot_and_operation(
+            &operator,
+            &candidate,
+            SnapshotRevision(2),
+            &stale,
+            0,
+            &updated,
+            2,
+        )
+        .await
+        .unwrap();
+    let updated_rows = store.list_contribution_records(&operator).await.unwrap();
+    assert_eq!(&updated_rows[..2], rows.as_slice());
+    assert_eq!(updated_rows[2].sequence, 3);
+    assert_eq!(updated_rows[2].record_bytes, updated[0].record_bytes);
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{}\".contribution_records SET record_bytes = $1 WHERE operator_principal = $2 AND sequence = 1",
+        harness.schema,
+    )))
+    .bind(b"tampered".as_slice())
+    .bind(operator.as_str())
+    .execute(&harness.admin)
     .await
     .unwrap();
-    assert!(
-        operation_columns
-            .iter()
-            .any(|column| column == "operator_principal")
+    assert!(matches!(
+        store.list_contribution_records(&operator).await,
+        Err(StoreError::Backend { .. }),
+    ));
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator_a = OperatorPrincipal::new("operation-id-a").unwrap();
+    let operator_b = OperatorPrincipal::new("operation-id-b").unwrap();
+    let initial = service_snapshot(b"initial");
+    for operator in [&operator_a, &operator_b] {
+        store
+            .put_service_snapshot(operator, &initial, None)
+            .await
+            .unwrap();
+    }
+    let operation_a = OperationRecord {
+        result_bytes: b"exact-result\0bytes".to_vec(),
+        ..operation()
+    };
+    let operation_b = OperationRecord {
+        result_bytes: b"other-operator".to_vec(),
+        ..operation_a.clone()
+    };
+    for (operator, record) in [(&operator_a, &operation_a), (&operator_b, &operation_b)] {
+        store
+            .put_service_snapshot_and_operation(
+                operator,
+                &initial,
+                SnapshotRevision(1),
+                record,
+                0,
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_operation_by_id(operator, &record.operation_id)
+                .await
+                .unwrap(),
+            Some(record.clone()),
+        );
+    }
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator_a, "unknown")
+            .await
+            .unwrap(),
+        None
     );
-    assert!(
-        operation_columns
-            .iter()
-            .any(|column| column == "created_at_unix_seconds")
+    for invalid in [
+        "",
+        "bad\0id",
+        &"x".repeat(ratahq_store::MAX_STORE_KEY_BYTES + 1),
+    ] {
+        assert!(matches!(
+            store.get_operation_by_id(&operator_a, invalid).await,
+            Err(StoreError::RecordRefused { .. }),
+        ));
+    }
+    let duplicate = OperationRecord {
+        key: OperationKey {
+            idempotency_key: "different-key-same-id".to_owned(),
+            ..operation_a.key.clone()
+        },
+        ..operation_a.clone()
+    };
+    let snapshot_before = store.get_service_snapshot(&operator_a).await.unwrap();
+    let journal_before = store.journal(0, 100).await.unwrap();
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator_a,
+                &service_snapshot(b"must-not-commit"),
+                SnapshotRevision(2),
+                &duplicate,
+                0,
+                &[],
+                0,
+            )
+            .await,
+        Err(StoreError::RecordRefused { .. }),
+    ));
+    assert_eq!(
+        store.get_service_snapshot(&operator_a).await.unwrap(),
+        snapshot_before
     );
+    assert_eq!(
+        store
+            .get_operation(&operator_a, &duplicate.key)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator_a, &operation_a.operation_id)
+            .await
+            .unwrap(),
+        Some(operation_a.clone()),
+    );
+    assert_eq!(store.journal(0, 100).await.unwrap(), journal_before);
+    let newer = OperationRecord {
+        operation_id: "operation.new".to_owned(),
+        created_at_unix_seconds: operation_a.created_at_unix_seconds + 1,
+        ..duplicate
+    };
+    store
+        .put_service_snapshot_and_operation(
+            &operator_a,
+            &initial,
+            SnapshotRevision(2),
+            &newer,
+            newer.created_at_unix_seconds,
+            &[],
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator_a, &operation_a.operation_id)
+            .await
+            .unwrap(),
+        None,
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator_b, &operation_b.operation_id)
+            .await
+            .unwrap(),
+        Some(operation_b),
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator_a, &newer.operation_id)
+            .await
+            .unwrap(),
+        Some(newer.clone()),
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{}\".operations SET result_bytes = $1 WHERE operator_principal = $2 AND operation_id = $3",
+        harness.schema,
+    )))
+    .bind(b"tampered".as_slice())
+    .bind(operator_a.as_str())
+    .bind(&newer.operation_id)
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store
+            .get_operation_by_id(&operator_a, &newer.operation_id)
+            .await,
+        Err(StoreError::Backend { .. }),
+    ));
+    assert!(matches!(
+        store.get_operation(&operator_a, &newer.key).await,
+        Err(StoreError::Backend { .. }),
+    ));
     harness.teardown().await;
 }
 
@@ -883,12 +1187,16 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
             SnapshotRevision(1),
             &operation_a,
             0,
+            &[],
+            0,
         ),
         store.put_service_snapshot_and_operation(
             &operator_a,
             &candidate_a,
             SnapshotRevision(1),
             &operation_a,
+            0,
+            &[],
             0,
         ),
     );
@@ -924,6 +1232,8 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
                 SnapshotRevision(1),
                 &changed_replay,
                 0,
+                &[],
+                0,
             )
             .await,
         Err(StoreError::IdempotencyConflict { .. })
@@ -944,6 +1254,8 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
                 SnapshotRevision(1),
                 &operation_b,
                 1_000,
+                &[],
+                0,
             )
             .await
             .unwrap(),
@@ -983,6 +1295,8 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
                     SnapshotRevision(2),
                     &invalid_operation,
                     0,
+                    &[],
+                    0,
                 )
                 .await,
             Err(StoreError::RecordRefused { .. })
@@ -1003,6 +1317,8 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
                 &service_snapshot(b"must-not-commit"),
                 SnapshotRevision(2),
                 &uppercase_digest,
+                0,
+                &[],
                 0,
             )
             .await,
@@ -1042,7 +1358,7 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
 }
 
 #[tokio::test]
-async fn registry_snapshots_replace_whole_and_journal() {
+async fn service_snapshots_replace_whole_and_journal() {
     let Some(harness) = harness().await else {
         return;
     };
@@ -1051,7 +1367,7 @@ async fn registry_snapshots_replace_whole_and_journal() {
 
     assert!(
         store
-            .get_registry_snapshot(&operator)
+            .get_service_snapshot(&operator)
             .await
             .unwrap()
             .is_none()
@@ -1059,14 +1375,14 @@ async fn registry_snapshots_replace_whole_and_journal() {
 
     // Sealed bytes are binary and byte-transparent: NUL and high bytes must round trip
     // through `bytea` unchanged, unlike the jsonb-backed records which refuse U+0000.
-    let first = sealed(b"sealed\x00registry\xffv1", "aa11bb22");
+    let first = service_snapshot(b"sealed\x00service\xffv1");
     store
-        .put_registry_snapshot(&operator, &first, None)
+        .put_service_snapshot(&operator, &first, None)
         .await
         .unwrap();
     assert_eq!(
         store
-            .get_registry_snapshot(&operator)
+            .get_service_snapshot(&operator)
             .await
             .unwrap()
             .unwrap()
@@ -1074,20 +1390,19 @@ async fn registry_snapshots_replace_whole_and_journal() {
         first
     );
 
-    // Replaced whole, signature included: the newest sealed snapshot wins.
-    let second = sealed(b"sealed-registry-v2", "cc33dd44");
+    // Replaced whole, the newest sealed snapshot wins.
+    let second = service_snapshot(b"sealed-service-v2");
     store
-        .put_registry_snapshot(&operator, &second, Some(SnapshotRevision(1)))
+        .put_service_snapshot(&operator, &second, Some(SnapshotRevision(1)))
         .await
         .unwrap();
     let read = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap()
         .snapshot;
     assert_eq!(read, second);
-    assert_eq!(read.signature_hex, "cc33dd44");
 
     let journal = store.journal(0, 10).await.unwrap();
     assert_eq!(journal.len(), 2);
@@ -1095,23 +1410,23 @@ async fn registry_snapshots_replace_whole_and_journal() {
     assert_eq!(journal[1].sequence, 2);
     assert!(matches!(
         &journal[1].event,
-        StoreEvent::RegistrySnapshotReplaced {
+        StoreEvent::ServiceSnapshotReplaced {
             operator_principal,
-            registry_snapshot_sha256,
+            service_snapshot_sha256,
         } if operator_principal == "operator-principal"
-            && registry_snapshot_sha256 == &bytes_sha256(b"sealed-registry-v2")
+            && service_snapshot_sha256 == &bytes_sha256(b"sealed-service-v2")
     ));
 
     // Two operators do not see each other's snapshot.
     let other = OperatorPrincipal::new("other-operator").unwrap();
-    assert!(store.get_registry_snapshot(&other).await.unwrap().is_none());
+    assert!(store.get_service_snapshot(&other).await.unwrap().is_none());
     store
-        .put_registry_snapshot(&other, &sealed(b"theirs", "ee55"), None)
+        .put_service_snapshot(&other, &service_snapshot(b"theirs"), None)
         .await
         .unwrap();
     assert_eq!(
         store
-            .get_registry_snapshot(&operator)
+            .get_service_snapshot(&operator)
             .await
             .unwrap()
             .unwrap()
@@ -1120,19 +1435,19 @@ async fn registry_snapshots_replace_whole_and_journal() {
     );
     assert_eq!(
         store
-            .get_registry_snapshot(&other)
+            .get_service_snapshot(&other)
             .await
             .unwrap()
             .unwrap()
             .snapshot,
-        sealed(b"theirs", "ee55")
+        service_snapshot(b"theirs")
     );
 
     harness.teardown().await;
 }
 
 #[tokio::test]
-async fn unverifiable_registry_snapshots_are_refused_before_storage() {
+async fn empty_service_snapshots_are_refused_before_storage() {
     let Some(harness) = harness().await else {
         return;
     };
@@ -1141,20 +1456,14 @@ async fn unverifiable_registry_snapshots_are_refused_before_storage() {
 
     assert!(matches!(
         store
-            .put_registry_snapshot(&operator, &sealed(b"", "aa11"), None)
-            .await,
-        Err(StoreError::RecordRefused { .. })
-    ));
-    assert!(matches!(
-        store
-            .put_registry_snapshot(&operator, &sealed(b"sealed", ""), None)
+            .put_service_snapshot(&operator, &service_snapshot(b""), None)
             .await,
         Err(StoreError::RecordRefused { .. })
     ));
     // No row, and nothing refused into the journal.
     assert!(
         store
-            .get_registry_snapshot(&operator)
+            .get_service_snapshot(&operator)
             .await
             .unwrap()
             .is_none()
@@ -1165,7 +1474,7 @@ async fn unverifiable_registry_snapshots_are_refused_before_storage() {
 }
 
 // --------------------------------------------------------------------------
-// Optimistic-concurrency fencing on registry snapshots.
+// Optimistic-concurrency fencing on service snapshots.
 //
 // The fence is the whole reason the revision exists: a blind replace-whole let a second
 // writer discard a first writer's state with no signal at all. These cases prove both halves
@@ -1173,7 +1482,7 @@ async fn unverifiable_registry_snapshots_are_refused_before_storage() {
 // --------------------------------------------------------------------------
 
 #[tokio::test]
-async fn registry_snapshot_revisions_start_at_one_and_advance() {
+async fn service_snapshot_revisions_start_at_one_and_advance() {
     let Some(harness) = harness().await else {
         return;
     };
@@ -1181,14 +1490,14 @@ async fn registry_snapshot_revisions_start_at_one_and_advance() {
     let operator = OperatorPrincipal::new("operator-principal").unwrap();
 
     // First write believes there is no row, and the row it creates is revision 1.
-    let first = sealed(b"sealed-v1", "aa11");
+    let first = service_snapshot(b"sealed-v1");
     let revision = store
-        .put_registry_snapshot(&operator, &first, None)
+        .put_service_snapshot(&operator, &first, None)
         .await
         .unwrap();
     assert_eq!(revision, SnapshotRevision(1));
     let read = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap();
@@ -1197,32 +1506,32 @@ async fn registry_snapshot_revisions_start_at_one_and_advance() {
 
     // A correct expectation advances by exactly one, 1 -> 2 -> 3, and the read agrees each
     // time. The returned revision is the one a caller must carry into its next write.
-    let second = sealed(b"sealed-v2", "bb22");
+    let second = service_snapshot(b"sealed-v2");
     assert_eq!(
         store
-            .put_registry_snapshot(&operator, &second, Some(SnapshotRevision(1)))
+            .put_service_snapshot(&operator, &second, Some(SnapshotRevision(1)))
             .await
             .unwrap(),
         SnapshotRevision(2)
     );
     let read = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(read.snapshot, second);
     assert_eq!(read.revision, SnapshotRevision(2));
 
-    let third = sealed(b"sealed-v3", "cc33");
+    let third = service_snapshot(b"sealed-v3");
     assert_eq!(
         store
-            .put_registry_snapshot(&operator, &third, Some(SnapshotRevision(2)))
+            .put_service_snapshot(&operator, &third, Some(SnapshotRevision(2)))
             .await
             .unwrap(),
         SnapshotRevision(3)
     );
     let read = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap();
@@ -1244,7 +1553,7 @@ async fn registry_snapshot_revisions_start_at_one_and_advance() {
 }
 
 #[tokio::test]
-async fn identical_registry_snapshot_bytes_still_advance_the_revision() {
+async fn identical_service_snapshot_bytes_still_advance_the_revision() {
     let Some(harness) = harness().await else {
         return;
     };
@@ -1254,23 +1563,23 @@ async fn identical_registry_snapshot_bytes_still_advance_the_revision() {
     // The revision is the row's version, not the content's: what is fenced is "did anyone
     // else write since I read", never "did the content change". Byte-identical writes must
     // therefore advance it, and must journal each time.
-    let same = sealed(b"sealed-identical", "aa11");
+    let same = service_snapshot(b"sealed-identical");
     assert_eq!(
         store
-            .put_registry_snapshot(&operator, &same, None)
+            .put_service_snapshot(&operator, &same, None)
             .await
             .unwrap(),
         SnapshotRevision(1)
     );
     assert_eq!(
         store
-            .put_registry_snapshot(&operator, &same, Some(SnapshotRevision(1)))
+            .put_service_snapshot(&operator, &same, Some(SnapshotRevision(1)))
             .await
             .unwrap(),
         SnapshotRevision(2)
     );
     let read = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap();
@@ -1281,7 +1590,7 @@ async fn identical_registry_snapshot_bytes_still_advance_the_revision() {
     // And the now-stale revision 1 is refused even though the bytes would not have changed.
     assert!(matches!(
         store
-            .put_registry_snapshot(&operator, &same, Some(SnapshotRevision(1)))
+            .put_service_snapshot(&operator, &same, Some(SnapshotRevision(1)))
             .await,
         Err(StoreError::RevisionConflict {
             expected: Some(1),
@@ -1300,24 +1609,24 @@ async fn a_stale_expectation_refuses_and_writes_nothing() {
     let store = &harness.store;
     let operator = OperatorPrincipal::new("operator-principal").unwrap();
 
-    let first = sealed(b"sealed-v1", "aa11");
+    let first = service_snapshot(b"sealed-v1");
     store
-        .put_registry_snapshot(&operator, &first, None)
+        .put_service_snapshot(&operator, &first, None)
         .await
         .unwrap();
-    let second = sealed(b"sealed-v2", "bb22");
+    let second = service_snapshot(b"sealed-v2");
     store
-        .put_registry_snapshot(&operator, &second, Some(SnapshotRevision(1)))
+        .put_service_snapshot(&operator, &second, Some(SnapshotRevision(1)))
         .await
         .unwrap();
     let journal_before = store.journal(0, 100).await.unwrap();
     assert_eq!(journal_before.len(), 2);
 
     // A writer that read at revision 1 and is now two behind. The refusal names both sides.
-    let clobber = sealed(b"sealed-clobber", "dd44");
+    let clobber = service_snapshot(b"sealed-clobber");
     assert!(matches!(
         store
-            .put_registry_snapshot(&operator, &clobber, Some(SnapshotRevision(1)))
+            .put_service_snapshot(&operator, &clobber, Some(SnapshotRevision(1)))
             .await,
         Err(StoreError::RevisionConflict {
             expected: Some(1),
@@ -1325,9 +1634,9 @@ async fn a_stale_expectation_refuses_and_writes_nothing() {
         })
     ));
 
-    // The stored row is exactly what it was: bytes, signature, and revision all unchanged.
+    // The stored row is exactly what it was: bytes and revision all unchanged.
     let read = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap();
@@ -1352,9 +1661,9 @@ async fn expectations_that_disagree_about_the_row_existing_refuse() {
     // `Some(r)` against an absent row: the caller believes in a row that is not there.
     assert!(matches!(
         store
-            .put_registry_snapshot(
+            .put_service_snapshot(
                 &operator,
-                &sealed(b"sealed-v1", "aa11"),
+                &service_snapshot(b"sealed-v1"),
                 Some(SnapshotRevision(1))
             )
             .await,
@@ -1365,7 +1674,7 @@ async fn expectations_that_disagree_about_the_row_existing_refuse() {
     ));
     assert!(
         store
-            .get_registry_snapshot(&operator)
+            .get_service_snapshot(&operator)
             .await
             .unwrap()
             .is_none()
@@ -1373,14 +1682,14 @@ async fn expectations_that_disagree_about_the_row_existing_refuse() {
     assert!(store.journal(0, 100).await.unwrap().is_empty());
 
     // `None` against an existing row: a fresh writer that never read must not clobber.
-    let stored = sealed(b"sealed-v1", "aa11");
+    let stored = service_snapshot(b"sealed-v1");
     store
-        .put_registry_snapshot(&operator, &stored, None)
+        .put_service_snapshot(&operator, &stored, None)
         .await
         .unwrap();
     assert!(matches!(
         store
-            .put_registry_snapshot(&operator, &sealed(b"sealed-clobber", "bb22"), None)
+            .put_service_snapshot(&operator, &service_snapshot(b"sealed-clobber"), None)
             .await,
         Err(StoreError::RevisionConflict {
             expected: None,
@@ -1388,7 +1697,7 @@ async fn expectations_that_disagree_about_the_row_existing_refuse() {
         })
     ));
     let read = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap();
@@ -1401,7 +1710,7 @@ async fn expectations_that_disagree_about_the_row_existing_refuse() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_registry_snapshot_writers_leave_exactly_one_winner() {
+async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
     let Some(harness) = harness().await else {
         return;
     };
@@ -1419,7 +1728,7 @@ async fn concurrent_registry_snapshot_writers_leave_exactly_one_winner() {
 
     harness
         .store
-        .put_registry_snapshot(&operator, &sealed(b"sealed-seed", "aa11"), None)
+        .put_service_snapshot(&operator, &service_snapshot(b"sealed-seed"), None)
         .await
         .unwrap();
 
@@ -1431,14 +1740,12 @@ async fn concurrent_registry_snapshot_writers_leave_exactly_one_winner() {
         for writer in 0..2u8 {
             let store = harness.store.clone();
             let operator = operator.clone();
-            let payload = sealed(
-                format!("sealed-round-{round}-writer-{writer}").as_bytes(),
-                "bb22",
-            );
+            let payload =
+                service_snapshot(format!("sealed-round-{round}-writer-{writer}").as_bytes());
             tasks.push(tokio::spawn(async move {
                 tokio::time::sleep_until(start).await;
                 store
-                    .put_registry_snapshot(&operator, &payload, expected)
+                    .put_service_snapshot(&operator, &payload, expected)
                     .await
             }));
         }
@@ -1466,7 +1773,7 @@ async fn concurrent_registry_snapshot_writers_leave_exactly_one_winner() {
         // nothing at all, which is the property a lost update would violate.
         let read = harness
             .store
-            .get_registry_snapshot(&operator)
+            .get_service_snapshot(&operator)
             .await
             .unwrap()
             .unwrap();
@@ -1600,6 +1907,15 @@ async fn invalid_records_are_refused_before_storage() {
 }
 
 #[tokio::test]
+async fn remediation_math_01_postgres_adapter_put_artifact_matrix() {
+    let harness = required_harness().await;
+    ratahq_store::check_artifact_binding_store_conformance(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
 async fn journal_pages_by_sequence() {
     let Some(harness) = harness().await else {
         return;
@@ -1719,6 +2035,7 @@ fn evidence_transition_envelope(
     id: &str,
     key: &str,
     target_id: &str,
+    expected_lifecycle_revision: u64,
     bytes: &[u8],
 ) -> EvidenceTransitionEnvelope {
     EvidenceTransitionEnvelope {
@@ -1726,6 +2043,7 @@ fn evidence_transition_envelope(
         target_kind: "typed-interaction-event".to_owned(),
         target_id: target_id.to_owned(),
         delivery: evidence_delivery_key(key),
+        expected_lifecycle_revision,
         transition_bytes: bytes.to_vec(),
     }
 }
@@ -1833,6 +2151,7 @@ async fn transitions_require_their_stored_target_and_are_immutable_against_postg
                 "transition-1",
                 "idem-t1",
                 "event-1",
+                0,
                 b"transition-bytes"
             ))
             .await,
@@ -1848,6 +2167,7 @@ async fn transitions_require_their_stored_target_and_are_immutable_against_postg
                 "transition-1",
                 "idem-t1",
                 "event-1",
+                0,
                 b"transition-bytes"
             ))
             .await
@@ -1861,6 +2181,7 @@ async fn transitions_require_their_stored_target_and_are_immutable_against_postg
                 "transition-1",
                 "idem-t1",
                 "event-1",
+                ratahq_store::MAX_EVIDENCE_LIFECYCLE_REVISION,
                 b"transition-bytes"
             ))
             .await
@@ -1873,6 +2194,7 @@ async fn transitions_require_their_stored_target_and_are_immutable_against_postg
                 "transition-1",
                 "idem-t2",
                 "event-1",
+                1,
                 b"other-bytes"
             ))
             .await,
@@ -1884,6 +2206,7 @@ async fn transitions_require_their_stored_target_and_are_immutable_against_postg
                 "transition-1",
                 "idem-t3",
                 "event-1",
+                1,
                 b"transition-bytes"
             ))
             .await,
@@ -1897,6 +2220,163 @@ async fn transitions_require_their_stored_target_and_are_immutable_against_postg
     assert_eq!(read.transition_sha256, bytes_sha256(b"transition-bytes"));
     assert_eq!(read.target_id, "event-1");
     assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .get_evidence_record("typed-interaction-event", "event-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle_revision,
+        1
+    );
+    assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+
+    harness.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
+    let harness = required_harness().await;
+    harness
+        .store
+        .put_evidence_record(&evidence_envelope("event-cas", "idem-record", b"wire"))
+        .await
+        .unwrap();
+    let left =
+        evidence_transition_envelope("transition-left", "idem-left", "event-cas", 0, b"left");
+    let right =
+        evidence_transition_envelope("transition-right", "idem-right", "event-cas", 0, b"right");
+
+    let (left_result, right_result) = tokio::join!(
+        harness.store.put_evidence_transition(&left),
+        harness.store.put_evidence_transition(&right)
+    );
+    let (winner, loser_delivery) = match (&left_result, &right_result) {
+        (
+            Ok(EvidencePutOutcome::Stored { .. }),
+            Err(StoreError::RevisionConflict {
+                expected: Some(0),
+                found: Some(1),
+            }),
+        ) => (&left, &right.delivery),
+        (
+            Err(StoreError::RevisionConflict {
+                expected: Some(0),
+                found: Some(1),
+            }),
+            Ok(EvidencePutOutcome::Stored { .. }),
+        ) => (&right, &left.delivery),
+        unexpected => panic!("expected one CAS winner and one stale loser, got {unexpected:?}"),
+    };
+
+    assert_eq!(
+        harness
+            .store
+            .get_evidence_record("typed-interaction-event", "event-cas")
+            .await
+            .unwrap()
+            .unwrap()
+            .lifecycle_revision,
+        1
+    );
+    assert_eq!(
+        harness
+            .store
+            .list_evidence_transitions()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 2);
+    assert_eq!(
+        harness
+            .store
+            .get_evidence_delivery(loser_delivery)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let duplicate = EvidenceTransitionEnvelope {
+        expected_lifecycle_revision: ratahq_store::MAX_EVIDENCE_LIFECYCLE_REVISION,
+        ..winner.clone()
+    };
+    assert_eq!(
+        harness
+            .store
+            .put_evidence_transition(&duplicate)
+            .await
+            .unwrap(),
+        EvidencePutOutcome::DuplicateDelivery
+    );
+    let stale =
+        evidence_transition_envelope("transition-stale", "idem-stale", "event-cas", 0, b"stale");
+    assert!(matches!(
+        harness.store.put_evidence_transition(&stale).await,
+        Err(StoreError::RevisionConflict {
+            expected: Some(0),
+            found: Some(1),
+        })
+    ));
+    assert_eq!(
+        harness
+            .store
+            .get_evidence_delivery(&stale.delivery)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        harness
+            .store
+            .list_evidence_transitions()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 2);
+
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{}\".evidence_records SET lifecycle_revision = 9223372036854775807 \
+         WHERE record_kind = $1 AND record_id = $2",
+        harness.schema
+    )))
+    .bind("typed-interaction-event")
+    .bind("event-cas")
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    let exhausted = evidence_transition_envelope(
+        "transition-exhausted",
+        "idem-exhausted",
+        "event-cas",
+        ratahq_store::MAX_EVIDENCE_LIFECYCLE_REVISION,
+        b"exhausted",
+    );
+    assert!(matches!(
+        harness.store.put_evidence_transition(&exhausted).await,
+        Err(StoreError::Backend { .. })
+    ));
+    assert_eq!(
+        harness
+            .store
+            .get_evidence_delivery(&exhausted.delivery)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        harness
+            .store
+            .list_evidence_transitions()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 2);
 
     harness.teardown().await;
 }
@@ -1931,6 +2411,7 @@ async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres(
             "transition-erase",
             "idem-t1",
             "event-2",
+            0,
             b"erasure-wire",
         ))
         .await
@@ -1945,6 +2426,7 @@ async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres(
             "transition-erase-1",
             "idem-t2",
             "event-1",
+            0,
             b"erasure-wire-1",
         ))
         .await

@@ -15,7 +15,14 @@ use crate::{
 };
 
 /// Domain separator for policy-decision-point snapshot signatures.
-pub const PDP_SNAPSHOT_SIGNING_DOMAIN: &str = "ratahq:authz:pdp-snapshot:v1";
+///
+/// v2 binds the snapshot schema that carries a delegation-authority generation. v1 snapshots
+/// (missing that field, unsigned against this domain) refuse restore rather than defaulting
+/// the generation to zero.
+pub const PDP_SNAPSHOT_SIGNING_DOMAIN: &str = "ratahq:authz:pdp-snapshot:v2";
+
+/// Persisted snapshot schema version. Restore refuses any other value.
+pub const PDP_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 const VERIFICATION_KEY_BYTES: usize = 32;
 const SIGNATURE_BYTES: usize = 64;
@@ -103,6 +110,7 @@ pub struct SealedPdpSnapshot {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PdpSnapshotWire {
+    pub(crate) schema_version: u32,
     pub(crate) registry: String,
     pub(crate) policies: String,
     pub(crate) delegations: String,
@@ -115,6 +123,7 @@ pub(crate) fn encode_pdp_snapshot(
     delegations: &crate::delegation::DelegationLedger,
 ) -> Result<Vec<u8>, AuthzError> {
     let wire = PdpSnapshotWire {
+        schema_version: PDP_SNAPSHOT_SCHEMA_VERSION,
         registry: serde_json::to_string(registry).map_err(|error| AuthzError::Serialization {
             reason: error.to_string(),
         })?,
@@ -142,6 +151,15 @@ pub(crate) fn decode_pdp_snapshot(
             artifact: "policy decision point snapshot",
             reason: error.to_string(),
         })?;
+    if wire.schema_version != PDP_SNAPSHOT_SCHEMA_VERSION {
+        return Err(AuthzError::RestoreDecode {
+            artifact: "policy decision point snapshot",
+            reason: format!(
+                "unsupported schema version {}, expected {PDP_SNAPSHOT_SCHEMA_VERSION}",
+                wire.schema_version
+            ),
+        });
+    }
     let registry = ContextRegistry::restore(&wire.registry)?;
     let policies = PolicyRegistry::restore(&wire.policies)?;
     let delegations = StoredDelegationLedger::decode(&wire.delegations)?;

@@ -219,9 +219,20 @@ impl Journey {
         let adapter = adapter_signer();
         let mut assertion = assertion(ceremony, "credential.recovery-passkey");
         assertion.authenticated_at = at;
-        assertion.assertion_expiry = UnixSeconds::new(at.as_u64() + 300);
+        assertion.assertion_expiry = UnixSeconds::new(at.as_u64() + 10_000);
         let signature = adapter.sign_assertion(&assertion);
         route.accept(&assertion, &signature, at).unwrap()
+    }
+    fn enroll_recovery_passkey(&mut self, subject: &str, at: UnixSeconds) {
+        self.authority
+            .enroll_recovery_passkey(
+                &binding(subject),
+                namespace(NAMESPACE_PASSKEY),
+                ProviderIssuerId::new(ISSUER).unwrap(),
+                CredentialHandle::new("credential.recovery-passkey").unwrap(),
+                at,
+            )
+            .unwrap();
     }
 
     fn challenge_recovery(
@@ -229,20 +240,15 @@ impl Journey {
         ceremony: &RecoveryCeremony,
         attempt: &mut ratahq_authn::RecoveryAttempt,
         factors: BTreeSet<RecoveryFactor>,
-        subject: &str,
         at: UnixSeconds,
     ) {
-        let binding = binding(subject);
         let passkey = if factors.contains(&RecoveryFactor::AdditionalPasskey) {
             Some(self.recovery_passkey_assertion("recovery.passkey.journey", at))
         } else {
             None
         };
-        let challenged = ceremony
-            .challenge_verified(factors, passkey, &binding)
-            .unwrap();
         ceremony
-            .challenge_factors(attempt, challenged, &mut self.authority, at)
+            .challenge_factors(attempt, factors, passkey, &mut self.authority, at)
             .unwrap();
     }
 
@@ -369,6 +375,7 @@ fn the_recovery_journey_revokes_existing_sessions_and_refuses_an_assurance_upgra
         catalog(),
     )
     .unwrap();
+    journey.enroll_recovery_passkey("canonical-subject-0001", UnixSeconds::new(1_999));
     let binding = binding("canonical-subject-0001");
     let mut attempt = ceremony
         .open(
@@ -387,7 +394,6 @@ fn the_recovery_journey_revokes_existing_sessions_and_refuses_an_assurance_upgra
             RecoveryFactor::AdditionalPasskey,
             RecoveryFactor::PreEnrolledRecoveryCode,
         ]),
-        "canonical-subject-0001",
         UnixSeconds::new(2_010),
     );
     ceremony
@@ -467,7 +473,7 @@ fn the_compromise_journey_revokes_the_named_session_and_the_subjects_whole_famil
     );
     // A fresh login after the compromise works and carries the advanced epoch.
     let fresh = journey.login("canonical-subject-0001", "ceremony.0003", 0x33);
-    assert_eq!(fresh.claim.session_epoch.as_u64(), 1);
+    assert_eq!(fresh.claim.binding_epoch.as_u64(), 1);
     assert!(journey.verify(&fresh, 1_060).is_ok());
 }
 
@@ -508,7 +514,6 @@ fn a_recovered_session_still_faces_every_step_up_boundary_it_did_not_earn() {
             RecoveryFactor::PreEnrolledRecoveryCode,
             RecoveryFactor::DelayedManualReview,
         ]),
-        "canonical-subject-0001",
         UnixSeconds::new(2_010),
     );
     ceremony
@@ -682,7 +687,7 @@ fn a_compromised_subjects_retained_authentication_fact_cannot_mint_a_replacement
     // The subject's own fresh ceremony after the compromise still works, so the refusal is
     // the stale evidence and not a lockout.
     let fresh = second.login("canonical-subject-0001", "ceremony.0003", 0x64);
-    assert_eq!(fresh.claim.session_epoch.as_u64(), 1);
+    assert_eq!(fresh.claim.binding_epoch.as_u64(), 1);
     assert!(second.verify(&fresh, 1_080).is_ok());
 }
 

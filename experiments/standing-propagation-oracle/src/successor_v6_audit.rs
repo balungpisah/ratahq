@@ -197,34 +197,52 @@ impl PreparedV6AuditPayload {
     }
 
     /// Attach detached terminal proof and verify the resulting self-contained envelope.
-    pub fn finalize(
+    ///
+    /// Failure returns this exact prepared payload to the publication owner. That makes it
+    /// impossible for post-dispatch proof processing to destroy the only recoverable payload.
+    pub(crate) fn finalize_recoverable(
         self,
         signed_commit_receipt_json: &[u8],
         commit_checkpoint_json: &[u8],
         policy: &TrustedCustodyPolicy,
-    ) -> Result<V6AuditEnvelope, OracleError> {
-        let committed_payload_sha256 = committed_payload_digest(&self.0)?;
+    ) -> Result<(V6AuditEnvelope, VerifiedAuditAuthority), (Self, OracleError)> {
+        let committed_payload_sha256 = match committed_payload_digest(&self.0) {
+            Ok(digest) => digest,
+            Err(error) => return Err((self, error)),
+        };
+        let signed_commit_receipt_json =
+            match canonical_utf8(signed_commit_receipt_json, "v6 commit receipt is not UTF-8") {
+                Ok(json) => json,
+                Err(error) => return Err((self, error)),
+            };
+        let commit_checkpoint_json =
+            match canonical_utf8(commit_checkpoint_json, "v6 commit checkpoint is not UTF-8") {
+                Ok(json) => json,
+                Err(error) => return Err((self, error)),
+            };
         let mut wire = WireAuditEnvelope {
             schema_version: V6_AUDIT_ENVELOPE_SCHEMA.to_owned(),
             payload: self.0,
             committed_payload_sha256,
             commit_proof: CommitProof {
-                signed_commit_receipt_json: canonical_utf8(
-                    signed_commit_receipt_json,
-                    "v6 commit receipt is not UTF-8",
-                )?,
-                commit_checkpoint_json: canonical_utf8(
-                    commit_checkpoint_json,
-                    "v6 commit checkpoint is not UTF-8",
-                )?,
+                signed_commit_receipt_json,
+                commit_checkpoint_json,
             },
             canonical_envelope_sha256: String::new(),
         };
-        wire.canonical_envelope_sha256 = canonical_envelope_digest(&wire)?;
+        wire.canonical_envelope_sha256 = match canonical_envelope_digest(&wire) {
+            Ok(digest) => digest,
+            Err(error) => return Err((Self(wire.payload), error)),
+        };
         let envelope = V6AuditEnvelope(wire);
-        envelope.validate_structural()?;
-        envelope.verify_custody(policy)?;
-        Ok(envelope)
+        if let Err(error) = envelope.validate_structural() {
+            return Err((Self(envelope.0.payload), error));
+        }
+        let authority = match envelope.verify_custody(policy) {
+            Ok(authority) => authority,
+            Err(error) => return Err((Self(envelope.0.payload), error)),
+        };
+        Ok((envelope, authority))
     }
 }
 

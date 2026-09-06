@@ -1,6 +1,9 @@
-use std::{env, fs};
+use std::env;
 
-use ratahq_standing_propagation_oracle::successor_preregistration::SuccessorPreregistration;
+use ratahq_standing_propagation_oracle::{
+    bounded_artifact::{ArtifactClass, load_bounded_json},
+    successor_preregistration::SuccessorPreregistration,
+};
 
 fn main() {
     if let Err(error) = emit_digest() {
@@ -11,14 +14,14 @@ fn main() {
 
 fn emit_digest() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = env::args().skip(1);
-    let bytes = match arguments.next() {
-        Some(path) => fs::read(path)?,
-        None => SuccessorPreregistration::frozen_fixture_bytes().to_vec(),
+    let preregistration = match arguments.next() {
+        Some(path) => load_bounded_json(&path, ArtifactClass::Preregistration)?,
+        None => SuccessorPreregistration::from_frozen_fixture()?,
     };
     if arguments.next().is_some() {
         return Err("usage: standing-successor-preregister [preregistration.json]".into());
     }
-    let preregistration: SuccessorPreregistration = serde_json::from_slice(&bytes)?;
+    preregistration.validate()?;
     println!("{}", preregistration.canonical_sha256()?);
     Ok(())
 }

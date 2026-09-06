@@ -9,17 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::{
-    error::OracleError,
-    experiment_world::WorldFamily,
-    gameplay::ComparisonRule,
-    gameplay_candidate::{AssuranceDisposition, GameplayPolicy, LifecycleTreatment},
-};
+use crate::{error::OracleError, gameplay::ComparisonRule};
 
-use super::{
-    ExecutedScenario, case, development_execution, development_execution_with_same_epoch_exclusion,
-    measure, q, rejected_mutation, scenario, with_candidate_execution,
-};
+use super::{ExecutedScenario, case, measure, q, rejected_mutation, scenario};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
@@ -441,15 +433,7 @@ fn sp06() -> Result<ExecutedScenario, OracleError> {
             validate_lifecycle(&bad),
         )],
     );
-    let policy = GameplayPolicy {
-        lifecycle_treatment: LifecycleTreatment::ExitAndReenter,
-        lifecycle_subjects: BTreeSet::from(["synthetic-00000".into()]),
-        ..GameplayPolicy::default()
-    };
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution("SP-06", WorldFamily::SparseNewcomer, &policy)?,
-    ))
+    Ok(scenario)
 }
 
 fn sp07() -> Result<ExecutedScenario, OracleError> {
@@ -554,15 +538,7 @@ fn sp07() -> Result<ExecutedScenario, OracleError> {
             validate_lifecycle(&bad),
         )],
     );
-    let policy = GameplayPolicy {
-        lifecycle_treatment: LifecycleTreatment::Revoke,
-        lifecycle_subjects: BTreeSet::from(["synthetic-00000".into()]),
-        ..GameplayPolicy::default()
-    };
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution("SP-07", WorldFamily::SparseNewcomer, &policy)?,
-    ))
+    Ok(scenario)
 }
 
 fn sp08() -> Result<ExecutedScenario, OracleError> {
@@ -649,14 +625,7 @@ fn sp08() -> Result<ExecutedScenario, OracleError> {
             validate_window(&bad),
         )],
     );
-    let policy = GameplayPolicy {
-        assurance: AssuranceDisposition::Supported,
-        ..GameplayPolicy::default()
-    };
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution("SP-08", WorldFamily::HonestIndependent, &policy)?,
-    ))
+    Ok(scenario)
 }
 
 fn sp09() -> Result<ExecutedScenario, OracleError> {
@@ -723,10 +692,7 @@ fn sp09() -> Result<ExecutedScenario, OracleError> {
     // The synthetic feedback traces above are development diagnostics only;
     // the executable policy boundary excludes one actual same-epoch dependency
     // while retaining every prior-epoch dependency in the generated world.
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution_with_same_epoch_exclusion("SP-09", WorldFamily::SparseNewcomer)?,
-    ))
+    Ok(scenario)
 }
 
 fn sp10() -> Result<ExecutedScenario, OracleError> {
@@ -849,12 +815,5 @@ fn sp10() -> Result<ExecutedScenario, OracleError> {
             validate_cohort(&bad),
         )],
     );
-    let policy = GameplayPolicy {
-        assurance: AssuranceDisposition::Supported,
-        ..GameplayPolicy::default()
-    };
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution("SP-10", WorldFamily::MarginalizedCohort, &policy)?,
-    ))
+    Ok(scenario)
 }

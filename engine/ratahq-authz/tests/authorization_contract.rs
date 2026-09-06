@@ -13,9 +13,10 @@ use ratahq_authz::{
     ActionId, ActorId, ApplicationId, Authorization, AuthzError, ContextEpoch, ContextRegistry,
     Decision, DecisionRequest, DecisionTrace, DelegationId, DelegationRequest, DenyReason,
     IdentityCertainty, MAX_CACHED_DECISIONS, MAX_DELEGATION_DEPTH, MAX_EVENT_LOG_RECORDS,
-    ObligationId, POLICY_VERSION_ACTIVATION_CEILING, PermitStaleness, PolicyDecisionPoint,
-    PolicyRegistry, PolicyRule, PolicySet, PolicySetId, PolicyVersion, PurposeId, ResourceClass,
-    ResourceInstance, ResourceScope, RuleEffect, RuleId, StoredDelegationLedger, TenantId,
+    ObligationId, POLICY_VERSION_ACTIVATION_CEILING, POLICY_VERSION_HEADROOM,
+    POLICY_VERSION_LAST_ORDINARY, PermitStaleness, PolicyDecisionPoint, PolicyRegistry, PolicyRule,
+    PolicySet, PolicySetId, PolicyVersion, PurposeId, ResourceClass, ResourceInstance,
+    ResourceScope, RuleEffect, RuleId, StoredDelegationLedger, TenantId,
     event_log::{AuthzEvent, DecisionOutcome},
 };
 
@@ -1656,7 +1657,7 @@ fn a_stored_policy_set_repeating_a_rule_id_is_refused_rather_than_collapsing_to_
 fn a_stored_ledger_granting_authority_its_delegator_does_not_hold_is_refused_at_restore() {
     let base = fixture();
     let forged = format!(
-        r#"{{"grants":{{"grant-forged":{{"delegation":"grant-forged","delegator":"{OUTSIDER}","delegate":"{DELEGATE}","application":"{APPLICATION}","resource_class":"{RESOURCE_CLASS}","resource_scope":{{"scope":"any-instance"}},"action":"{ACTION}","purpose":"{PURPOSE}","parent":null,"obligations":[],"depth":1}}}},"revoked":[],"revocation_epoch":0}}"#
+        r#"{{"grants":{{"grant-forged":{{"delegation":"grant-forged","delegator":"{OUTSIDER}","delegate":"{DELEGATE}","application":"{APPLICATION}","resource_class":"{RESOURCE_CLASS}","resource_scope":{{"scope":"any-instance"}},"action":"{ACTION}","purpose":"{PURPOSE}","parent":null,"obligations":[],"depth":1}}}},"revoked":[],"revocation_epoch":0,"authority_generation":0}}"#
     );
 
     // Decoding is not admission: the bytes are well formed, and are still refused.
@@ -1688,7 +1689,7 @@ fn a_stored_ledger_granting_authority_its_delegator_does_not_hold_is_refused_at_
 /// depth is re-derived from the parent and compared, so a re-delegation forged as a root — which
 /// would escape its parent's revocation subtree — is refused.
 #[test]
-fn a_stored_grant_that_understates_its_chain_depth_is_refused() {
+fn an_orphaned_stored_re_delegation_is_refused_by_the_parent_requirement() {
     let mut base = fixture();
     base.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
         .unwrap();
@@ -1712,7 +1713,8 @@ fn a_stored_grant_that_understates_its_chain_depth_is_refused() {
         PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), stored);
     // Orphaned from its parent, the delegate holds the permission only through a delegation, so
     // the parent requirement refuses it — the same rule that stops a live parentless
-    // re-delegation.
+    // re-delegation. This case changes both `parent` and `depth`; the declared-depth comparison
+    // on its own is established by `remediation_close_01_gap7_declared_depth_alone_is_compared`.
     assert!(
         matches!(
             &restored,
@@ -1915,13 +1917,9 @@ fn a_permit_is_refused_by_revalidation_once_the_state_it_was_minted_under_moves(
 
 /// Second review, major 4, plus third review, major 2. Activating at `u64::MAX` is an
 /// unrecoverable self-inflicted denial of service: the cache treats a saturated axis as
-/// never-fresh so every lookup evicts, and activation is forward-only so nothing could ever
-/// supersede it. It is refused with a typed error rather than accepted.
-///
-/// The third review found the boundary off by one: the ceiling was refused only when *exceeded*,
-/// so the exact ceiling activated and then nothing could ever supersede it — the permanent
-/// rotation lockout the ceiling exists to prevent, arriving through the ceiling itself. The
-/// exact-ceiling case is therefore pinned first below.
+/// never-fresh so every lookup evicts. The exclusive ceiling still refuses a premature jump
+/// into that band. It does **not** mean that installing `ceiling - 1` leaves a later rotation;
+/// that terminal case is [`remediation_rt_01_exhausted_policy_version_refuses_next_activation`].
 #[test]
 fn activating_a_policy_version_at_the_ceiling_is_refused_rather_than_disabling_the_crate() {
     let mut pdp = fixture();
@@ -1942,17 +1940,17 @@ fn activating_a_policy_version_at_the_ceiling_is_refused_rather_than_disabling_t
         );
     }
 
-    // The refusals recorded nothing: version 1 is still active and still deciding, and the
-    // highest version below the ceiling is still activatable — the reserve leaves room to rotate,
-    // which is the whole reason the boundary is exclusive.
+    // The refusals recorded nothing: version 1 is still active and still deciding. The last
+    // ordinary version remains activatable as the terminal value of this u64 domain — not as
+    // reserved room for a further rotation.
     assert_eq!(
         pdp.policies().active_version(&application()),
         Some(PolicyVersion(1))
     );
     assert!(pdp.decide(&request_for(&pdp, OWNER)).is_permit());
-    let highest_activatable = POLICY_VERSION_ACTIVATION_CEILING.value() - 1;
+    let last_ordinary = POLICY_VERSION_LAST_ORDINARY.value();
     pdp.activate_policy(policy_set(
-        highest_activatable,
+        last_ordinary,
         vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])],
     ))
     .unwrap();
@@ -1960,7 +1958,7 @@ fn activating_a_policy_version_at_the_ceiling_is_refused_rather_than_disabling_t
     // A stored registry cannot smuggle one at or past the ceiling either.
     let encoded = serde_json::to_string(pdp.policies()).unwrap();
     for smuggled in [POLICY_VERSION_ACTIVATION_CEILING.value(), u64::MAX] {
-        let over = encoded.replace(&highest_activatable.to_string(), &smuggled.to_string());
+        let over = encoded.replace(&last_ordinary.to_string(), &smuggled.to_string());
         assert_ne!(over, encoded, "the activated version was not found");
         assert!(
             matches!(
@@ -2206,5 +2204,704 @@ fn a_permit_confers_nothing_until_admission_and_admission_refuses_once_the_state
     assert_eq!(
         downgraded.admit(permit),
         Err(PermitStaleness::ContextEpochMoved)
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// 15. 2026-09-05 remediation: SEC-10, SEC-09, RT-01.
+// ---------------------------------------------------------------------------------------
+
+fn grant_with(
+    pdp: &mut PolicyDecisionPoint,
+    id: &str,
+    from: &str,
+    to: &str,
+    parent: Option<&str>,
+    duties: &[&str],
+) {
+    let mut request = delegation(id, from, to, parent);
+    request.obligations = obligations(duties);
+    pdp.grant_delegation(request).unwrap();
+}
+
+fn dual_root_policy(version: u64) -> PolicySet {
+    policy_set(
+        version,
+        vec![
+            permit_rule("rule-owner-read", OWNER, PURPOSE, &["log-access"]),
+            permit_rule("rule-outsider-read", OUTSIDER, PURPOSE, &["log-outsider"]),
+        ],
+    )
+}
+
+fn owner_only_policy(version: u64) -> PolicySet {
+    policy_set(
+        version,
+        vec![permit_rule(
+            "rule-owner-read",
+            OWNER,
+            PURPOSE,
+            &["log-access"],
+        )],
+    )
+}
+
+fn permit_obligations(decision: &Decision) -> BTreeSet<ObligationId> {
+    match decision {
+        Decision::Permit { obligations, .. } => obligations.clone(),
+        Decision::Deny { .. } => panic!("expected a permit, got {decision:?}"),
+    }
+}
+
+/// SEC-10: two live grants to one intermediate carry different obligations. Resolution must
+/// follow the child's named parent, not the lexically first grant to that actor.
+#[test]
+fn remediation_sec_10_branching_obligations_follow_named_parent() {
+    let mut pdp = fixture();
+    grant_with(&mut pdp, "grant-aaa", OWNER, DELEGATE, None, &["duty-aaa"]);
+    grant_with(&mut pdp, "grant-zzz", OWNER, DELEGATE, None, &["duty-zzz"]);
+    grant_with(
+        &mut pdp,
+        "grant-bob",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-zzz"),
+        &["duty-bob"],
+    );
+
+    let duties = permit_obligations(&pdp.decide(&request_for(&pdp, SUBDELEGATE)));
+    assert_eq!(
+        duties,
+        obligations(&["log-access", "duty-zzz", "duty-bob"]),
+        "the child named grant-zzz; sibling grant-aaa obligations must not substitute"
+    );
+    assert_eq!(
+        pdp.decide(&request_for(&pdp, SUBDELEGATE))
+            .trace()
+            .delegation_chain,
+        vec![delegation_id("grant-bob"), delegation_id("grant-zzz"),]
+    );
+}
+
+/// SEC-10: withdrawing the named parent (by collapsing its backing authority, leaving the
+/// sibling grant live) must not let the child ride the unrelated sibling.
+#[test]
+fn remediation_sec_10_revoked_named_parent_is_not_bypassed_via_sibling() {
+    let mut pdp = fixture();
+    pdp.activate_policy(dual_root_policy(2)).unwrap();
+    grant_with(&mut pdp, "grant-aaa", OWNER, DELEGATE, None, &["duty-aaa"]);
+    grant_with(
+        &mut pdp,
+        "grant-zzz",
+        OUTSIDER,
+        DELEGATE,
+        None,
+        &["duty-zzz"],
+    );
+    grant_with(
+        &mut pdp,
+        "grant-bob",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-zzz"),
+        &["duty-bob"],
+    );
+    assert!(pdp.decide(&request_for(&pdp, SUBDELEGATE)).is_permit());
+
+    pdp.revoke_delegation(&delegation_id("grant-zzz")).unwrap();
+    assert_denied(
+        &pdp.decide(&request_for(&pdp, SUBDELEGATE)),
+        DenyReason::DelegationRevoked,
+    );
+    // The sibling grant still authorizes the intermediate; it must not resurrect the child.
+    let alice = permit_obligations(&pdp.decide(&request_for(&pdp, DELEGATE)));
+    assert_eq!(alice, obligations(&["log-access", "duty-aaa"]));
+
+    // Collapse-without-revoke: child grant stays live, named parent path is dead, sibling lives.
+    let mut collapsed = fixture();
+    collapsed.activate_policy(dual_root_policy(2)).unwrap();
+    grant_with(
+        &mut collapsed,
+        "grant-aaa",
+        OWNER,
+        DELEGATE,
+        None,
+        &["duty-aaa"],
+    );
+    grant_with(
+        &mut collapsed,
+        "grant-zzz",
+        OUTSIDER,
+        DELEGATE,
+        None,
+        &["duty-zzz"],
+    );
+    grant_with(
+        &mut collapsed,
+        "grant-bob",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-zzz"),
+        &["duty-bob"],
+    );
+    collapsed.activate_policy(owner_only_policy(3)).unwrap();
+    assert_denied(
+        &collapsed.decide(&request_for(&collapsed, SUBDELEGATE)),
+        DenyReason::DelegationDelegatorLacksPermission,
+    );
+    assert!(
+        collapsed
+            .decide(&request_for(&collapsed, DELEGATE))
+            .is_permit()
+    );
+    let named_dead = collapsed.grant_delegation(delegation(
+        "grant-bob-2",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-zzz"),
+    ));
+    assert!(
+        matches!(named_dead, Err(AuthzError::DelegatorLacksPermission { .. })),
+        "a new child must not name a dead parent while a sibling grant lives, got {named_dead:?}"
+    );
+}
+
+/// SEC-10: an invalid first candidate (dead first grant to the actor) must not mask a later
+/// valid complete path.
+#[test]
+fn remediation_sec_10_invalid_first_candidate_does_not_mask_valid_second() {
+    let mut pdp = fixture();
+    pdp.activate_policy(dual_root_policy(2)).unwrap();
+    grant_with(
+        &mut pdp,
+        "grant-aaa",
+        OUTSIDER,
+        DELEGATE,
+        None,
+        &["duty-aaa"],
+    );
+    grant_with(&mut pdp, "grant-zzz", OWNER, DELEGATE, None, &["duty-zzz"]);
+
+    pdp.activate_policy(owner_only_policy(3)).unwrap();
+    let duties = permit_obligations(&pdp.decide(&request_for(&pdp, DELEGATE)));
+    assert_eq!(duties, obligations(&["log-access", "duty-zzz"]));
+    assert_eq!(
+        pdp.decide(&request_for(&pdp, DELEGATE))
+            .trace()
+            .delegation_chain,
+        vec![delegation_id("grant-zzz")]
+    );
+}
+
+/// SEC-10: named-parent scope is the path that authorizes; depth remains a hard bound.
+#[test]
+fn remediation_sec_10_named_parent_scope_and_depth_still_bind() {
+    let mut pdp = fixture();
+    let mut wide = delegation("grant-aaa", OWNER, DELEGATE, None);
+    wide.resource_scope = ResourceScope::AnyInstance;
+    wide.obligations = obligations(&["duty-wide"]);
+    pdp.grant_delegation(wide).unwrap();
+
+    let mut narrow = delegation("grant-zzz", OWNER, DELEGATE, None);
+    narrow.resource_scope = ResourceScope::Instance {
+        instance: instance(RESOURCE_INSTANCE),
+    };
+    narrow.obligations = obligations(&["duty-narrow"]);
+    pdp.grant_delegation(narrow).unwrap();
+
+    let mut child = delegation("grant-bob", DELEGATE, SUBDELEGATE, Some("grant-zzz"));
+    child.resource_scope = ResourceScope::Instance {
+        instance: instance(RESOURCE_INSTANCE),
+    };
+    child.obligations = obligations(&["duty-child"]);
+    pdp.grant_delegation(child).unwrap();
+
+    let on_named = permit_obligations(&pdp.decide(&request_for(&pdp, SUBDELEGATE)));
+    assert_eq!(
+        on_named,
+        obligations(&["log-access", "duty-narrow", "duty-child"])
+    );
+
+    let mut other_instance = request_for(&pdp, SUBDELEGATE);
+    other_instance.resource_instance = instance(OTHER_INSTANCE);
+    assert_denied(&pdp.decide(&other_instance), DenyReason::NoApplicableRule);
+
+    let mut alice_other = request_for(&pdp, DELEGATE);
+    alice_other.resource_instance = instance(OTHER_INSTANCE);
+    assert_eq!(
+        permit_obligations(&pdp.decide(&alice_other)),
+        obligations(&["log-access", "duty-wide"])
+    );
+
+    pdp.registry_mut()
+        .register_actor(actor("actor-fourth"), IdentityCertainty::Canonical)
+        .unwrap();
+    pdp.grant_delegation(delegation(
+        "grant-deep",
+        SUBDELEGATE,
+        "actor-fourth",
+        Some("grant-bob"),
+    ))
+    .unwrap();
+    let mut fourth = request_for(&pdp, "actor-fourth");
+    fourth.resource_instance = instance(RESOURCE_INSTANCE);
+    assert!(pdp.decide(&fourth).is_permit());
+    assert_eq!(MAX_DELEGATION_DEPTH, 3);
+    pdp.registry_mut()
+        .register_actor(actor("actor-fifth"), IdentityCertainty::Canonical)
+        .unwrap();
+    assert!(matches!(
+        pdp.grant_delegation(delegation(
+            "grant-too-deep",
+            "actor-fourth",
+            "actor-fifth",
+            Some("grant-deep"),
+        )),
+        Err(AuthzError::DelegationDepthExceeded {
+            depth: 4,
+            limit: 3,
+            ..
+        })
+    ));
+}
+
+/// SEC-10: a prohibition on the actor still outranks every complete path; a prohibition on
+/// one intermediate invalidates that path only.
+#[test]
+fn remediation_sec_10_prohibition_outranks_complete_paths() {
+    let mut pdp = fixture();
+    pdp.activate_policy(dual_root_policy(2)).unwrap();
+    grant_with(&mut pdp, "grant-aaa", OUTSIDER, DELEGATE, None, &[]);
+    grant_with(&mut pdp, "grant-zzz", OWNER, DELEGATE, None, &[]);
+    grant_with(
+        &mut pdp,
+        "grant-bob",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-zzz"),
+        &[],
+    );
+
+    pdp.activate_policy(
+        PolicySet::new(
+            PolicySetId::new("ledger-policy").unwrap(),
+            application(),
+            PolicyVersion(3),
+            vec![
+                permit_rule("rule-owner-read", OWNER, PURPOSE, &["log-access"]),
+                permit_rule("rule-outsider-read", OUTSIDER, PURPOSE, &["log-outsider"]),
+                prohibit_rule("rule-ban-sub", SUBDELEGATE, RESOURCE_INSTANCE),
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_denied(
+        &pdp.decide(&request_for(&pdp, SUBDELEGATE)),
+        DenyReason::ExplicitProhibition,
+    );
+    assert!(pdp.decide(&request_for(&pdp, DELEGATE)).is_permit());
+
+    let mut path_ban = fixture();
+    path_ban.activate_policy(dual_root_policy(2)).unwrap();
+    grant_with(
+        &mut path_ban,
+        "grant-aaa",
+        OUTSIDER,
+        DELEGATE,
+        None,
+        &["duty-aaa"],
+    );
+    grant_with(
+        &mut path_ban,
+        "grant-zzz",
+        OWNER,
+        DELEGATE,
+        None,
+        &["duty-zzz"],
+    );
+    path_ban
+        .activate_policy(
+            PolicySet::new(
+                PolicySetId::new("ledger-policy").unwrap(),
+                application(),
+                PolicyVersion(3),
+                vec![
+                    permit_rule("rule-owner-read", OWNER, PURPOSE, &["log-access"]),
+                    permit_rule("rule-outsider-read", OUTSIDER, PURPOSE, &["log-outsider"]),
+                    prohibit_rule("rule-ban-outsider", OUTSIDER, RESOURCE_INSTANCE),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        permit_obligations(&path_ban.decide(&request_for(&path_ban, DELEGATE))),
+        obligations(&["log-access", "duty-zzz"])
+    );
+}
+
+/// SEC-09: a policy-backed cached denial must not survive a later legitimate grant.
+#[test]
+fn remediation_sec_09_deny_then_grant_permits_immediately() {
+    let mut pdp = fixture();
+    let request = request_for(&pdp, DELEGATE);
+    assert_denied(&pdp.decide(&request), DenyReason::NoApplicableRule);
+    assert_eq!(pdp.cached_decision_count(), 1);
+    let hits_before_grant = pdp.cache_statistics().hits;
+    let revocation_before = pdp.delegations().revocation_epoch();
+    let context_before = pdp.registry().context_epoch();
+    let version_before = pdp.policies().active_version(&application());
+
+    grant_with(
+        &mut pdp,
+        "grant-1",
+        OWNER,
+        DELEGATE,
+        None,
+        &["notify-owner"],
+    );
+
+    assert_eq!(pdp.delegations().revocation_epoch(), revocation_before);
+    assert_eq!(pdp.registry().context_epoch(), context_before);
+    assert_eq!(
+        pdp.policies().active_version(&application()),
+        version_before
+    );
+
+    let permitted = pdp.decide(&request);
+    assert_eq!(
+        permit_obligations(&permitted),
+        obligations(&["log-access", "notify-owner"])
+    );
+    assert_eq!(
+        pdp.cache_statistics().hits,
+        hits_before_grant,
+        "the cached denial must not be served after the grant"
+    );
+    assert!(pdp.decide(&request_for(&pdp, OWNER)).is_permit());
+}
+
+/// SEC-09: revoke still denies, and a later restore of a granted snapshot does not resurrect
+/// a stale denial.
+#[test]
+fn remediation_sec_09_revoke_denies_and_restore_does_not_resurrect_denial() {
+    let mut pdp = fixture();
+    let request = request_for(&pdp, DELEGATE);
+    grant_with(
+        &mut pdp,
+        "grant-1",
+        OWNER,
+        DELEGATE,
+        None,
+        &["notify-owner"],
+    );
+    assert!(pdp.decide(&request).is_permit());
+
+    pdp.revoke_delegation(&delegation_id("grant-1")).unwrap();
+    assert_denied(&pdp.decide(&request), DenyReason::DelegationRevoked);
+
+    let mut granted = fixture();
+    assert_denied(
+        &granted.decide(&request_for(&granted, DELEGATE)),
+        DenyReason::NoApplicableRule,
+    );
+    grant_with(
+        &mut granted,
+        "grant-1",
+        OWNER,
+        DELEGATE,
+        None,
+        &["notify-owner"],
+    );
+    assert!(granted.decide(&request_for(&granted, DELEGATE)).is_permit());
+
+    let signer = ratahq_authz::SnapshotSigner::from_custody_secret([0x21; 32]);
+    let verifying =
+        ratahq_authz::SnapshotVerifyingKey::from_configured_hex(&signer.verification_key_hex())
+            .unwrap();
+    let sealed = granted.seal(&signer).unwrap();
+    let mut restored = PolicyDecisionPoint::restore_sealed(&sealed, &verifying).unwrap();
+    assert_eq!(restored.cached_decision_count(), 0);
+    assert_eq!(
+        permit_obligations(&restored.decide(&request_for(&restored, DELEGATE))),
+        obligations(&["log-access", "notify-owner"])
+    );
+
+    assert_denied(
+        &restored.decide(&request_for(&restored, OUTSIDER)),
+        DenyReason::NoApplicableRule,
+    );
+    grant_with(
+        &mut restored,
+        "grant-outsider",
+        OWNER,
+        OUTSIDER,
+        None,
+        &["notify-outsider"],
+    );
+    assert_eq!(
+        permit_obligations(&restored.decide(&request_for(&restored, OUTSIDER))),
+        obligations(&["log-access", "notify-outsider"])
+    );
+}
+
+/// SEC-09: a cached denial that survives capacity pressure until a grant must still be
+/// evicted by the authority-generation axis, and later capacity eviction must recompute
+/// from live state rather than resurrect the denial.
+#[test]
+fn remediation_sec_09_capacity_eviction_does_not_resurrect_stale_denial() {
+    let mut pdp = fixture_with_capacities(1, MAX_EVENT_LOG_RECORDS);
+    let delegate_request = request_for(&pdp, DELEGATE);
+    assert_denied(&pdp.decide(&delegate_request), DenyReason::NoApplicableRule);
+    assert_eq!(pdp.cached_decision_count(), 1);
+    let evictions_before_grant = pdp.cache_statistics().evictions;
+
+    grant_with(
+        &mut pdp,
+        "grant-1",
+        OWNER,
+        DELEGATE,
+        None,
+        &["notify-owner"],
+    );
+    assert_eq!(
+        permit_obligations(&pdp.decide(&delegate_request)),
+        obligations(&["log-access", "notify-owner"])
+    );
+    assert!(
+        pdp.cache_statistics().evictions > evictions_before_grant,
+        "the grant must stale-evict the cached denial, not serve it"
+    );
+
+    assert!(pdp.decide(&request_for(&pdp, OWNER)).is_permit());
+    assert_eq!(pdp.cached_decision_count(), 1);
+    assert_eq!(
+        permit_obligations(&pdp.decide(&delegate_request)),
+        obligations(&["log-access", "notify-owner"])
+    );
+}
+
+/// SEC-09: a stored ledger from before the authority-generation field is incomplete schema.
+#[test]
+fn remediation_sec_09_incomplete_ledger_schema_is_refused() {
+    let incomplete = r#"{"grants":{},"revoked":[],"revocation_epoch":0}"#;
+    assert!(
+        matches!(
+            StoredDelegationLedger::decode(incomplete),
+            Err(AuthzError::RestoreDecode {
+                artifact: "delegation ledger",
+                ..
+            })
+        ),
+        "a ledger omitting authority_generation must refuse restore"
+    );
+}
+
+/// SEC-09: grants persisted at generation 0 never recorded a grant mutation.
+#[test]
+fn remediation_sec_09_zero_generation_with_grants_is_refused_at_restore() {
+    let mut base = fixture();
+    grant_with(&mut base, "grant-1", OWNER, DELEGATE, None, &[]);
+    let encoded = serde_json::to_string(base.delegations()).unwrap();
+    let zeroed = encoded.replace("\"authority_generation\":1", "\"authority_generation\":0");
+    assert_ne!(zeroed, encoded, "authority_generation was not found");
+    let stored = StoredDelegationLedger::decode(&zeroed).unwrap();
+    assert!(
+        matches!(
+            PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), stored),
+            Err(AuthzError::DelegationRevocationStateRefused { .. })
+        ),
+        "grants at authority generation 0 must refuse restore"
+    );
+}
+
+/// RT-01: installing the last ordinary version exhausts this u64 domain. The next activation
+/// is refused. The ceiling was not lowered to fake further headroom.
+#[test]
+fn remediation_rt_01_exhausted_policy_version_refuses_next_activation() {
+    assert_eq!(POLICY_VERSION_HEADROOM, 1024);
+    assert_eq!(
+        POLICY_VERSION_ACTIVATION_CEILING.value(),
+        u64::MAX - POLICY_VERSION_HEADROOM
+    );
+    assert_eq!(
+        POLICY_VERSION_LAST_ORDINARY.value() + 1,
+        POLICY_VERSION_ACTIVATION_CEILING.value()
+    );
+
+    let mut pdp = fixture();
+    pdp.activate_policy(policy_set(
+        POLICY_VERSION_LAST_ORDINARY.value(),
+        vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])],
+    ))
+    .unwrap();
+    assert_eq!(
+        pdp.policies().active_version(&application()),
+        Some(POLICY_VERSION_LAST_ORDINARY)
+    );
+    assert!(pdp.decide(&request_for(&pdp, OWNER)).is_permit());
+
+    let next = pdp.activate_policy(policy_set(
+        POLICY_VERSION_ACTIVATION_CEILING.value(),
+        vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])],
+    ));
+    assert!(
+        matches!(
+            &next,
+            Err(AuthzError::PolicyVersionDomainExhausted {
+                highest,
+                last_ordinary,
+                ..
+            }) if *highest == POLICY_VERSION_LAST_ORDINARY.value()
+                && *last_ordinary == POLICY_VERSION_LAST_ORDINARY.value()
+        ),
+        "next activation after last ordinary must be domain exhaustion, got {next:?}"
+    );
+    assert_eq!(
+        pdp.policies().active_version(&application()),
+        Some(POLICY_VERSION_LAST_ORDINARY)
+    );
+}
+
+/// RT-01: a restored terminal policy still refuses the next activation. Recovery is not
+/// lowering this ceiling.
+#[test]
+fn remediation_rt_01_exhausted_state_restores_and_still_refuses() {
+    let mut pdp = fixture();
+    pdp.activate_policy(policy_set(
+        POLICY_VERSION_LAST_ORDINARY.value(),
+        vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])],
+    ))
+    .unwrap();
+    let signer = ratahq_authz::SnapshotSigner::from_custody_secret([0x21; 32]);
+    let verifying =
+        ratahq_authz::SnapshotVerifyingKey::from_configured_hex(&signer.verification_key_hex())
+            .unwrap();
+    let sealed = pdp.seal(&signer).unwrap();
+    let mut restored = PolicyDecisionPoint::restore_sealed(&sealed, &verifying).unwrap();
+    assert_eq!(
+        restored.policies().active_version(&application()),
+        Some(POLICY_VERSION_LAST_ORDINARY)
+    );
+    let next = restored.activate_policy(policy_set(
+        POLICY_VERSION_LAST_ORDINARY.value().saturating_add(1),
+        vec![permit_rule("rule-owner-read", OWNER, PURPOSE, &[])],
+    ));
+    assert!(
+        matches!(&next, Err(AuthzError::PolicyVersionDomainExhausted { .. })),
+        "restored exhaustion must still refuse, got {next:?}"
+    );
+    assert_eq!(POLICY_VERSION_HEADROOM, 1024);
+}
+
+/// CLOSE-01 gap 7: restore compares the declared chain depth against the depth the recorded
+/// parent chain derives, independently of the parent requirement. Only `depth` changes here;
+/// the parent stays recorded and alive, and the untouched ledger is the positive control.
+#[test]
+fn remediation_close_01_gap7_declared_depth_alone_is_compared() {
+    let mut base = fixture();
+    base.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    base.grant_delegation(delegation(
+        "grant-2",
+        DELEGATE,
+        SUBDELEGATE,
+        Some("grant-1"),
+    ))
+    .unwrap();
+    let encoded = serde_json::to_string(base.delegations()).unwrap();
+
+    let untouched = StoredDelegationLedger::decode(&encoded).unwrap();
+    assert!(
+        PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), untouched)
+            .is_ok(),
+        "the unmodified ledger must restore"
+    );
+
+    for (declared, expected_detail) in [
+        (1, "declares chain depth 1, but its parent chain derives 2"),
+        (3, "declares chain depth 3, but its parent chain derives 2"),
+    ] {
+        let understated = encoded.replace(
+            r#""parent":"grant-1","obligations":[],"depth":2"#,
+            &format!(r#""parent":"grant-1","obligations":[],"depth":{declared}"#),
+        );
+        assert_ne!(understated, encoded, "the child grant was not found");
+        let stored = StoredDelegationLedger::decode(&understated).unwrap();
+        let restored =
+            PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), stored);
+        match restored {
+            Err(AuthzError::DelegationRestoreRefused { delegation, detail }) => {
+                assert_eq!(delegation, "grant-2");
+                assert_eq!(detail, expected_detail);
+            }
+            other => panic!("depth {declared} must be refused by the depth comparison: {other:?}"),
+        }
+    }
+}
+
+/// SEC-09 (independent review): a held permit is bound to the delegation-authority generation,
+/// and a permit minted at a saturated freshness axis can never prove it is still current.
+/// Pre-fix, `revalidate` compared only the two epochs, so a grant that left the revocation
+/// epoch untouched, or a revocation at a saturated epoch, left a held permit admissible.
+#[test]
+fn remediation_sec_09_held_permits_bind_generation_and_refuse_saturated_axes() {
+    // A new grant moves the authority generation but not the revocation epoch.
+    let mut pdp = fixture();
+    let permit = pdp
+        .authorize(&request_for(&pdp, OWNER))
+        .into_permit()
+        .expect("the owner is permitted");
+    assert_eq!(pdp.revalidate(&permit), Ok(()));
+    let epoch_before = pdp.delegations().revocation_epoch();
+    pdp.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    assert_eq!(pdp.delegations().revocation_epoch(), epoch_before);
+    assert_eq!(
+        pdp.revalidate(&permit),
+        Err(PermitStaleness::DelegationAuthorityMoved)
+    );
+    assert!(pdp.admit(permit).is_err());
+
+    // A revocation at a saturated revocation epoch cannot advance the epoch; the permit minted
+    // there is refused even though every recorded position still "matches".
+    let mut base = fixture();
+    base.grant_delegation(delegation("grant-1", OWNER, DELEGATE, None))
+        .unwrap();
+    let encoded = serde_json::to_string(base.delegations()).unwrap();
+    let saturated = encoded.replace(
+        "\"revocation_epoch\":0",
+        "\"revocation_epoch\":18446744073709551615",
+    );
+    assert_ne!(
+        saturated, encoded,
+        "the fixture revocation epoch was not found"
+    );
+    let ledger = StoredDelegationLedger::decode(&saturated).unwrap();
+    let mut pdp =
+        PolicyDecisionPoint::restore(base.registry().clone(), base.policies().clone(), ledger)
+            .unwrap();
+    let held = pdp
+        .authorize(&request_for(&pdp, DELEGATE))
+        .into_permit()
+        .expect("the delegate is permitted through grant-1");
+    assert_eq!(
+        pdp.revalidate(&held),
+        Err(PermitStaleness::FreshnessAxisSaturated)
+    );
+    pdp.revoke_delegation(&delegation_id("grant-1")).unwrap();
+    assert_eq!(
+        pdp.delegations().revocation_epoch().value(),
+        u64::MAX,
+        "a saturated epoch stays where it is"
+    );
+    assert!(
+        pdp.admit(held).is_err(),
+        "authorize -> revoke -> admit must not accept authority the revocation ended"
+    );
+    assert_denied(
+        &pdp.decide(&request_for(&pdp, DELEGATE)),
+        DenyReason::DelegationRevoked,
     );
 }

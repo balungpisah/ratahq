@@ -51,6 +51,11 @@ pub mod extract;
 pub mod security;
 pub mod telemetry;
 
+#[cfg(test)]
+mod remediation;
+#[cfg(test)]
+mod test_support;
+
 use std::sync::Arc;
 
 use axum::{

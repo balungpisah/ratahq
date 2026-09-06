@@ -1,0 +1,3 @@
+PRODUCTION_ADMISSION_EVIDENCE_CHECKER_OK
+COUNTEREXAMPLE ACCEPTED: expired fabricated evidence
+COUNTEREXAMPLE ACCEPTED: caller removes required controls

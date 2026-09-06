@@ -68,7 +68,6 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("engine-self-observation", 422),
     ("engine-unobserved-count", 422),
     ("engine-conflicting-duplicate-observation", 422),
-    ("operation-capacity-exhausted", 429),
     ("assertion-replay-capacity-exhausted", 429),
     ("access-token-capacity-exhausted", 429),
     ("dependency-unavailable", 503),
@@ -158,6 +157,11 @@ pub fn map_client_error(error: ratahq_consumer_client::Error) -> (StatusCode, St
             StatusCode::UNPROCESSABLE_ENTITY,
             "idempotency-key-invalid".to_owned(),
             "idempotency key is invalid".to_owned(),
+        ),
+        ratahq_consumer_client::Error::InvalidPassportLimit => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "owner-presentation-refused".to_owned(),
+            "passport page limit must be from 1 through 200".to_owned(),
         ),
         ratahq_consumer_client::Error::InvalidApplicationId => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -267,6 +271,14 @@ mod tests {
             (status, code.as_str()),
             (StatusCode::UNPROCESSABLE_ENTITY, "idempotency-key-invalid")
         );
+        let (status, code, _) = map_client_error(ClientError::InvalidPassportLimit);
+        assert_eq!(
+            (status, code.as_str()),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "owner-presentation-refused"
+            )
+        );
         assert!(canonical_status("idempotency-key-invalid").is_some());
         assert!(canonical_status("application-context-invalid").is_some());
     }
@@ -282,5 +294,25 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_GATEWAY);
             assert_eq!(code, "upstream-unavailable");
         }
+    }
+
+    #[tokio::test]
+    async fn remediation_sec_13_problem_json_echoes_only_the_supplied_id() {
+        let response = problem_response(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            "route not found".to_owned(),
+            "rqh-00000000000000ab",
+        );
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["request_id"], "rqh-00000000000000ab");
+        assert_eq!(body["code"], "not-found");
     }
 }

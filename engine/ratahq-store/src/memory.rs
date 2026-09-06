@@ -16,23 +16,39 @@ use ratahq_engine::{
 };
 
 use crate::{
-    AtomicServiceOperationOutcome, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
-    OperationKey, OperationRecord, SealedContinuityRoster, SealedRegistrySnapshot,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
-    StoredEvidenceRecord, StoredEvidenceTransition, StoredRegistrySnapshot, StoredServiceSnapshot,
-    bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
-    check_evidence_erasure_request, check_evidence_record_envelope,
-    check_evidence_transition_envelope, check_operation, check_operation_key,
-    check_sealed_registry_snapshot, check_sealed_service_snapshot, content_sha256,
+    AtomicServiceOperationOutcome, ContributionRecordWrite, EvidenceDeliveryKey,
+    EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope,
+    EvidenceTransitionEnvelope, JournalRecord, MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey,
+    OperationRecord, SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, Store,
+    StoreError, StoreEvent, StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
+    StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
+    check_contribution_record, check_evidence_delivery_key, check_evidence_erasure_request,
+    check_evidence_record_envelope, check_evidence_transition_envelope, check_operation,
+    check_operation_key, check_sealed_service_snapshot, content_sha256, contribution_record_sha256,
 };
+struct MemoryOperation {
+    record: OperationRecord,
+    result_sha256: String,
+}
+
+impl MemoryOperation {
+    fn verified_record(&self) -> Result<OperationRecord, StoreError> {
+        if bytes_sha256(&self.record.result_bytes) != self.result_sha256 {
+            return Err(StoreError::Backend {
+                reason: "stored operation result digest mismatch".to_owned(),
+            });
+        }
+        Ok(self.record.clone())
+    }
+}
 
 #[derive(Default)]
 struct State {
     rosters: BTreeMap<String, FirstPartyControlRoster>,
-    registry_snapshots: BTreeMap<String, StoredRegistrySnapshot>,
     service_snapshots: BTreeMap<String, StoredServiceSnapshot>,
-    operations: BTreeMap<(String, OperationKey), OperationRecord>,
+    operations: BTreeMap<(String, OperationKey), MemoryOperation>,
+    operation_ids: BTreeMap<(String, String), OperationKey>,
+    contribution_records: BTreeMap<String, Vec<StoredContributionRecord>>,
     snapshots: BTreeMap<(String, String), (String, ObservationSnapshot)>,
     manifests: BTreeMap<String, MechanismManifest>,
     artifacts: BTreeMap<String, ExecutionArtifact>,
@@ -123,6 +139,31 @@ impl InMemoryStore {
         self.with_state(|state| {
             state.journal.retain(|record| record.sequence != sequence);
         })
+    }
+
+    /// Test seam for lifecycle-exhaustion parity. Production writes can only advance this
+    /// counter through `put_evidence_transition`; tests may place an existing row at the shared
+    /// adapter ceiling to prove the next write refuses without effects.
+    #[doc(hidden)]
+    pub fn set_evidence_lifecycle_revision_for_test(
+        &self,
+        record_kind: &str,
+        record_id: &str,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        let identity = (record_kind.to_owned(), record_id.to_owned());
+        self.with_state(|state| {
+            let record = state.evidence_records.get_mut(&identity).ok_or_else(|| {
+                StoreError::RecordRefused {
+                    reason: format!(
+                        "evidence record {}/{} is not stored",
+                        identity.0, identity.1
+                    ),
+                }
+            })?;
+            record.lifecycle_revision = revision;
+            Ok(())
+        })?
     }
 }
 
@@ -230,70 +271,6 @@ impl Store for InMemoryStore {
         self.with_state(|state| state.rosters.get(operator.as_str()).cloned())
     }
 
-    async fn put_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedRegistrySnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        check_sealed_registry_snapshot(snapshot)?;
-        // Over the sealed bytes as given: the store has no opinion about their content.
-        let digest = bytes_sha256(&snapshot.snapshot_bytes);
-        let recorded_at = now_unix_seconds()?;
-        let operator = operator.to_string();
-        self.with_state(|state| {
-            if let Some(stored) = state.service_snapshots.get(&operator) {
-                return Err(StoreError::RevisionConflict {
-                    expected: expected.map(|revision| revision.0),
-                    found: Some(stored.revision.0),
-                });
-            }
-            let current = state
-                .registry_snapshots
-                .get(&operator)
-                .map(|stored| stored.revision);
-            if current != expected {
-                return Err(StoreError::RevisionConflict {
-                    expected: expected.map(|revision| revision.0),
-                    found: current.map(|revision| revision.0),
-                });
-            }
-
-            let next = SnapshotRevision(match current {
-                Some(revision) => revision
-                    .0
-                    .checked_add(1)
-                    .ok_or_else(|| StoreError::Backend {
-                        reason: "registry snapshot revision numbering is exhausted".to_owned(),
-                    })?,
-                None => 1,
-            });
-            state.registry_snapshots.insert(
-                operator.clone(),
-                StoredRegistrySnapshot {
-                    snapshot: snapshot.clone(),
-                    revision: next,
-                },
-            );
-            append(
-                state,
-                recorded_at,
-                StoreEvent::RegistrySnapshotReplaced {
-                    operator_principal: operator,
-                    registry_snapshot_sha256: digest,
-                },
-            );
-            Ok(next)
-        })?
-    }
-
-    async fn get_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
-        self.with_state(|state| state.registry_snapshots.get(operator.as_str()).cloned())
-    }
-
     async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -308,13 +285,7 @@ impl Store for InMemoryStore {
             let current = state
                 .service_snapshots
                 .get(&operator)
-                .map(|stored| stored.revision)
-                .or_else(|| {
-                    state
-                        .registry_snapshots
-                        .get(&operator)
-                        .map(|stored| stored.revision)
-                });
+                .map(|stored| stored.revision);
             if current != expected {
                 return Err(StoreError::RevisionConflict {
                     expected: expected.map(|revision| revision.0),
@@ -361,9 +332,14 @@ impl Store for InMemoryStore {
         expected: SnapshotRevision,
         operation: &OperationRecord,
         prune_before_unix_seconds: u64,
+        records: &[ContributionRecordWrite],
+        expected_record_count: u64,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         check_sealed_service_snapshot(snapshot)?;
         check_operation(operation)?;
+        for record in records {
+            check_contribution_record(record)?;
+        }
         let operator = operator.to_string();
         let snapshot = snapshot.clone();
         let operation = operation.clone();
@@ -374,14 +350,9 @@ impl Store for InMemoryStore {
             let current = state
                 .service_snapshots
                 .get(&operator)
-                .map(|stored| stored.revision)
-                .or_else(|| {
-                    state
-                        .registry_snapshots
-                        .get(&operator)
-                        .map(|stored| stored.revision)
-                });
+                .map(|stored| stored.revision);
             if let Some(existing) = state.operations.get(&operation_storage_key) {
+                let existing = existing.verified_record()?;
                 if existing.semantic_fingerprint_sha256 != operation.semantic_fingerprint_sha256 {
                     return Err(StoreError::IdempotencyConflict {
                         key: operation.key.idempotency_key.clone(),
@@ -392,7 +363,7 @@ impl Store for InMemoryStore {
                 })?;
                 return Ok(AtomicServiceOperationOutcome::Existing {
                     revision,
-                    operation: Box::new(existing.clone()),
+                    operation: Box::new(existing),
                 });
             }
             if current != Some(expected) {
@@ -401,6 +372,47 @@ impl Store for InMemoryStore {
                     found: current.map(|revision| revision.0),
                 });
             }
+            let actual = state
+                .contribution_records
+                .get(&operator)
+                .and_then(|rows| rows.last())
+                .map_or(0, |row| row.sequence);
+            if actual != expected_record_count {
+                return Err(StoreError::RevisionConflict {
+                    expected: Some(expected_record_count),
+                    found: Some(actual),
+                });
+            }
+            if let Some(key) = state
+                .operation_ids
+                .get(&(operator.clone(), operation.operation_id.clone()))
+                && state
+                    .operations
+                    .get(&(operator.clone(), key.clone()))
+                    .is_some_and(|stored| {
+                        stored.record.created_at_unix_seconds >= prune_before_unix_seconds
+                    })
+            {
+                return Err(StoreError::RecordRefused {
+                    reason: "operation id is already bound to a different operation key".to_owned(),
+                });
+            }
+            let mut sequence = actual;
+            let additions = records
+                .iter()
+                .map(|record| {
+                    sequence = sequence.checked_add(1).ok_or_else(|| StoreError::Backend {
+                        reason: "contribution record sequence numbering is exhausted".to_owned(),
+                    })?;
+                    Ok(StoredContributionRecord {
+                        sequence,
+                        kind: record.kind,
+                        record_key: record.record_key.clone(),
+                        record_bytes: record.record_bytes.clone(),
+                        record_sha256: contribution_record_sha256(&record.record_bytes),
+                    })
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
             let next =
                 SnapshotRevision(
                     expected
@@ -410,11 +422,27 @@ impl Store for InMemoryStore {
                             reason: "service snapshot revision numbering is exhausted".to_owned(),
                         })?,
                 );
-            state.operations.retain(|(stored_operator, _), record| {
-                stored_operator != &operator
-                    || record.created_at_unix_seconds >= prune_before_unix_seconds
+            state.operations.retain(|(stored_operator, _), stored| {
+                let retain = stored_operator != &operator
+                    || stored.record.created_at_unix_seconds >= prune_before_unix_seconds;
+                if !retain {
+                    state
+                        .operation_ids
+                        .remove(&(stored_operator.clone(), stored.record.operation_id.clone()));
+                }
+                retain
             });
-            state.operations.insert(operation_storage_key, operation);
+            state.operation_ids.insert(
+                (operator.clone(), operation.operation_id.clone()),
+                operation.key.clone(),
+            );
+            state.operations.insert(
+                operation_storage_key,
+                MemoryOperation {
+                    result_sha256: bytes_sha256(&operation.result_bytes),
+                    record: operation,
+                },
+            );
             state.service_snapshots.insert(
                 operator.clone(),
                 StoredServiceSnapshot {
@@ -422,6 +450,13 @@ impl Store for InMemoryStore {
                     revision: next,
                 },
             );
+            if !additions.is_empty() {
+                state
+                    .contribution_records
+                    .entry(operator.clone())
+                    .or_default()
+                    .extend(additions);
+            }
             append(
                 state,
                 recorded_at,
@@ -431,6 +466,28 @@ impl Store for InMemoryStore {
                 },
             );
             Ok(AtomicServiceOperationOutcome::Committed { revision: next })
+        })?
+    }
+
+    async fn list_contribution_records(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        self.with_state(|state| {
+            let Some(rows) = state.contribution_records.get(operator.as_str()) else {
+                return Ok(Vec::new());
+            };
+            for row in rows {
+                if contribution_record_sha256(&row.record_bytes) != row.record_sha256 {
+                    return Err(StoreError::Backend {
+                        reason: format!(
+                            "stored contribution record {} digest mismatch",
+                            row.sequence
+                        ),
+                    });
+                }
+            }
+            Ok(rows.clone())
         })?
     }
 
@@ -444,8 +501,30 @@ impl Store for InMemoryStore {
             state
                 .operations
                 .get(&(operator.to_string(), key.clone()))
-                .cloned()
-        })
+                .map(MemoryOperation::verified_record)
+                .transpose()
+        })?
+    }
+
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        crate::check_store_key(operation_id, "operation id")?;
+        self.with_state(|state| {
+            let Some(key) = state
+                .operation_ids
+                .get(&(operator.to_string(), operation_id.to_owned()))
+            else {
+                return Ok(None);
+            };
+            state
+                .operations
+                .get(&(operator.to_string(), key.clone()))
+                .map(MemoryOperation::verified_record)
+                .transpose()
+        })?
     }
 
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
@@ -650,6 +729,7 @@ impl Store for InMemoryStore {
                         record_bytes: envelope.record_bytes,
                     },
                     tombstone_sha256: None,
+                    lifecycle_revision: 0,
                 },
             );
             state
@@ -723,10 +803,28 @@ impl Store for InMemoryStore {
                 });
             }
             let target = (envelope.target_kind.clone(), envelope.target_id.clone());
-            if !state.evidence_records.contains_key(&target) {
+            let Some(found) = state
+                .evidence_records
+                .get(&target)
+                .map(|record| record.lifecycle_revision)
+            else {
                 return Err(StoreError::RecordRefused {
                     reason: format!(
                         "evidence transition targets record {}/{} which is not stored",
+                        target.0, target.1
+                    ),
+                });
+            };
+            if found != envelope.expected_lifecycle_revision {
+                return Err(StoreError::RevisionConflict {
+                    expected: Some(envelope.expected_lifecycle_revision),
+                    found: Some(found),
+                });
+            }
+            if found == MAX_EVIDENCE_LIFECYCLE_REVISION {
+                return Err(StoreError::Backend {
+                    reason: format!(
+                        "evidence lifecycle revision numbering is exhausted for {}/{}",
                         target.0, target.1
                     ),
                 });
@@ -760,6 +858,16 @@ impl Store for InMemoryStore {
             state
                 .evidence_deliveries
                 .insert(envelope.delivery, digest.clone());
+            state
+                .evidence_records
+                .get_mut(&target)
+                .ok_or_else(|| StoreError::Backend {
+                    reason: format!(
+                        "locked evidence record {}/{} disappeared during transition",
+                        target.0, target.1
+                    ),
+                })?
+                .lifecycle_revision = found + 1;
             append(
                 state,
                 recorded_at,
@@ -892,6 +1000,8 @@ impl Store for InMemoryStore {
         roster: &SealedContinuityRoster,
         expected: Option<SnapshotRevision>,
     ) -> Result<SnapshotRevision, StoreError> {
+        // Shared shape gate first: a malformed signature is RecordRefused here, never a
+        // later backend surprise, and never a compare-and-set outcome.
         check_continuity_roster(tenant_id, roster)?;
         let digest = bytes_sha256(&roster.roster_bytes);
         let recorded_at = now_unix_seconds()?;
@@ -1100,10 +1210,9 @@ mod tests {
         ));
     }
 
-    fn sealed(bytes: &[u8], signature: &str) -> SealedRegistrySnapshot {
-        SealedRegistrySnapshot {
+    fn sealed(bytes: &[u8]) -> SealedServiceSnapshot {
+        SealedServiceSnapshot {
             snapshot_bytes: bytes.to_vec(),
-            signature_hex: signature.to_owned(),
         }
     }
 
@@ -1112,129 +1221,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_snapshots_replace_whole_and_journal() {
+    async fn service_snapshots_replace_whole_and_journal() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
         assert!(
             store
-                .get_registry_snapshot(&principal)
+                .get_service_snapshot(&principal)
                 .await
                 .unwrap()
                 .is_none()
         );
 
-        // Binary, including a NUL byte: `bytea` is byte-transparent, so the U+0000 rule that
-        // applies to jsonb records must not apply here.
-        let first = sealed(b"sealed\x00registry-v1", "aa11");
-        let revision = store
-            .put_registry_snapshot(&principal, &first, None)
-            .await
-            .unwrap();
-        assert_eq!(revision, SnapshotRevision(1));
+        // Opaque bytes, including NUL, survive exactly; JSON record restrictions do not apply.
+        let first = sealed(b"sealed\x00service-v1");
+        assert_eq!(
+            store
+                .put_service_snapshot(&principal, &first, None)
+                .await
+                .unwrap(),
+            SnapshotRevision(1)
+        );
         let read = store
-            .get_registry_snapshot(&principal)
+            .get_service_snapshot(&principal)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(read.snapshot, first);
         assert_eq!(read.revision, SnapshotRevision(1));
 
-        // The newest snapshot wins whole, signature included.
-        let second = sealed(b"sealed-registry-v2", "bb22");
+        let second = sealed(b"sealed-service-v2");
         assert_eq!(
             store
-                .put_registry_snapshot(&principal, &second, Some(SnapshotRevision(1)))
+                .put_service_snapshot(&principal, &second, Some(SnapshotRevision(1)))
                 .await
                 .unwrap(),
             SnapshotRevision(2)
         );
         let read = store
-            .get_registry_snapshot(&principal)
+            .get_service_snapshot(&principal)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(read.snapshot, second);
-        assert_eq!(read.snapshot.signature_hex, "bb22");
         assert_eq!(read.revision, SnapshotRevision(2));
-
         let journal = store.journal(0, 10).await.unwrap();
         assert_eq!(journal.len(), 2);
         assert!(matches!(
             &journal[1].event,
-            StoreEvent::RegistrySnapshotReplaced {
+            StoreEvent::ServiceSnapshotReplaced {
                 operator_principal,
-                registry_snapshot_sha256,
+                service_snapshot_sha256,
             } if operator_principal == "operator-principal"
-                && registry_snapshot_sha256 == &crate::bytes_sha256(b"sealed-registry-v2")
+                && service_snapshot_sha256 == &crate::bytes_sha256(b"sealed-service-v2")
         ));
     }
 
     #[tokio::test]
-    async fn unverifiable_registry_snapshots_refuse_and_operators_are_isolated() {
+    async fn empty_service_snapshots_refuse_and_operators_are_isolated() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
-
-        // No bytes, or no signature: nothing that could ever be verified is stored.
         assert!(matches!(
             store
-                .put_registry_snapshot(&principal, &sealed(b"", "aa11"), None)
-                .await,
-            Err(StoreError::RecordRefused { .. })
-        ));
-        assert!(matches!(
-            store
-                .put_registry_snapshot(&principal, &sealed(b"sealed", ""), None)
+                .put_service_snapshot(&principal, &sealed(b""), None)
                 .await,
             Err(StoreError::RecordRefused { .. })
         ));
         assert!(
             store
-                .get_registry_snapshot(&principal)
+                .get_service_snapshot(&principal)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(store.journal(0, 10).await.unwrap().is_empty());
 
-        // One operator's snapshot is not another's.
         let other = operator("other-operator");
         store
-            .put_registry_snapshot(&principal, &sealed(b"mine", "aa11"), None)
+            .put_service_snapshot(&principal, &sealed(b"mine"), None)
             .await
             .unwrap();
-        assert!(store.get_registry_snapshot(&other).await.unwrap().is_none());
+        assert!(store.get_service_snapshot(&other).await.unwrap().is_none());
         store
-            .put_registry_snapshot(&other, &sealed(b"theirs", "bb22"), None)
+            .put_service_snapshot(&other, &sealed(b"theirs"), None)
             .await
             .unwrap();
         assert_eq!(
             store
-                .get_registry_snapshot(&principal)
+                .get_service_snapshot(&principal)
                 .await
                 .unwrap()
                 .unwrap()
                 .snapshot,
-            sealed(b"mine", "aa11")
+            sealed(b"mine")
         );
-        assert_eq!(
-            store
-                .get_registry_snapshot(&other)
-                .await
-                .unwrap()
-                .unwrap()
-                .snapshot,
-            sealed(b"theirs", "bb22")
-        );
-        // Revisions are per operator, so the second operator's first write is also revision 1.
-        assert_eq!(
-            store
-                .get_registry_snapshot(&other)
-                .await
-                .unwrap()
-                .unwrap()
-                .revision,
-            SnapshotRevision(1)
-        );
+        let other_stored = store.get_service_snapshot(&other).await.unwrap().unwrap();
+        assert_eq!(other_stored.snapshot, sealed(b"theirs"));
+        assert_eq!(other_stored.revision, SnapshotRevision(1));
     }
 
     #[tokio::test]
@@ -1242,41 +1324,29 @@ mod tests {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
         store
-            .put_registry_snapshot(&principal, &sealed(b"first", "aa11"), None)
+            .put_service_snapshot(&principal, &sealed(b"first"), None)
             .await
             .unwrap();
         store
-            .put_registry_snapshot(
-                &principal,
-                &sealed(b"second", "bb22"),
-                Some(SnapshotRevision(1)),
-            )
+            .put_service_snapshot(&principal, &sealed(b"second"), Some(SnapshotRevision(1)))
             .await
             .unwrap();
-
-        // A writer that still believes the row is at revision 1.
         assert_eq!(
             store
-                .put_registry_snapshot(
-                    &principal,
-                    &sealed(b"clobber", "cc33"),
-                    Some(SnapshotRevision(1))
-                )
+                .put_service_snapshot(&principal, &sealed(b"clobber"), Some(SnapshotRevision(1)))
                 .await,
             Err(StoreError::RevisionConflict {
                 expected: Some(1),
-                found: Some(2),
+                found: Some(2)
             })
         );
-
         let read = store
-            .get_registry_snapshot(&principal)
+            .get_service_snapshot(&principal)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(read.snapshot, sealed(b"second", "bb22"));
+        assert_eq!(read.snapshot, sealed(b"second"));
         assert_eq!(read.revision, SnapshotRevision(2));
-        // A refused write must not journal: a half-write is worse than a refusal.
         assert_eq!(store.journal(0, 10).await.unwrap().len(), 2);
     }
 
@@ -1284,31 +1354,26 @@ mod tests {
     async fn a_fresh_writer_may_not_clobber_an_existing_row_and_a_stale_one_may_not_invent_it() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
-
-        // `Some(_)` against an absent row: the writer believes in state that is not there.
         assert_eq!(
             store
-                .put_registry_snapshot(&principal, &sealed(b"x", "aa11"), Some(SnapshotRevision(1)))
+                .put_service_snapshot(&principal, &sealed(b"x"), Some(SnapshotRevision(1)))
                 .await,
             Err(StoreError::RevisionConflict {
                 expected: Some(1),
-                found: None,
+                found: None
             })
         );
-
         store
-            .put_registry_snapshot(&principal, &sealed(b"x", "aa11"), None)
+            .put_service_snapshot(&principal, &sealed(b"x"), None)
             .await
             .unwrap();
-
-        // `None` against an existing row: a fresh writer that would overwrite blindly.
         assert_eq!(
             store
-                .put_registry_snapshot(&principal, &sealed(b"y", "bb22"), None)
+                .put_service_snapshot(&principal, &sealed(b"y"), None)
                 .await,
             Err(StoreError::RevisionConflict {
                 expected: None,
-                found: Some(1),
+                found: Some(1)
             })
         );
     }
@@ -1317,68 +1382,48 @@ mod tests {
     async fn identical_bytes_written_twice_still_advance_the_revision() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
-        let same = sealed(b"identical", "aa11");
+        let same = sealed(b"identical");
         assert_eq!(
             store
-                .put_registry_snapshot(&principal, &same, None)
+                .put_service_snapshot(&principal, &same, None)
                 .await
                 .unwrap(),
             SnapshotRevision(1)
         );
-        // The fence tracks writes, not changes: two writers with identical content still need
-        // to know whether one of them was overtaken.
+        // The fence tracks writes, not changes.
         assert_eq!(
             store
-                .put_registry_snapshot(&principal, &same, Some(SnapshotRevision(1)))
+                .put_service_snapshot(&principal, &same, Some(SnapshotRevision(1)))
                 .await
                 .unwrap(),
             SnapshotRevision(2)
         );
     }
 
-    /// Guarantee probe: performs the forbidden write and asserts what the store HOLDS — never
-    /// which error came back. `scripts/falsify_guards.py` reruns it with the fence disabled.
+    /// Guarantee probe: asserts what the store holds, independent of the returned error.
+    /// `scripts/falsify_guards.py` reruns it with the fence disabled.
     #[tokio::test]
     async fn probe_a_stale_writer_changes_neither_bytes_nor_revision() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
         store
-            .put_registry_snapshot(&principal, &sealed(b"first", "aa11"), None)
+            .put_service_snapshot(&principal, &sealed(b"first"), None)
             .await
             .unwrap();
         store
-            .put_registry_snapshot(
-                &principal,
-                &sealed(b"second", "bb22"),
-                Some(SnapshotRevision(1)),
-            )
+            .put_service_snapshot(&principal, &sealed(b"second"), Some(SnapshotRevision(1)))
             .await
             .unwrap();
-
-        // The attack: a writer that still believes the row is at revision 1. Outcome ignored.
         let _ = store
-            .put_registry_snapshot(
-                &principal,
-                &sealed(b"clobber", "cc33"),
-                Some(SnapshotRevision(1)),
-            )
+            .put_service_snapshot(&principal, &sealed(b"clobber"), Some(SnapshotRevision(1)))
             .await;
-
         let read = store
-            .get_registry_snapshot(&principal)
+            .get_service_snapshot(&principal)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            read.snapshot,
-            sealed(b"second", "bb22"),
-            "a stale write must not have replaced the bytes"
-        );
-        assert_eq!(
-            read.revision,
-            SnapshotRevision(2),
-            "a stale write must not have advanced the revision"
-        );
+        assert_eq!(read.snapshot, sealed(b"second"));
+        assert_eq!(read.revision, SnapshotRevision(2));
     }
 
     #[tokio::test]
@@ -1397,19 +1442,15 @@ mod tests {
     async fn production_consumer_records_are_fenced_exact_and_replay_safe() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
-        store
-            .put_registry_snapshot(&principal, &sealed(b"legacy", "aa11"), None)
-            .await
-            .unwrap();
         let service = SealedServiceSnapshot {
             snapshot_bytes: b"complete-service-state".to_vec(),
         };
         assert_eq!(
             store
-                .put_service_snapshot(&principal, &service, Some(SnapshotRevision(1)))
+                .put_service_snapshot(&principal, &service, None)
                 .await
                 .unwrap(),
-            SnapshotRevision(2)
+            SnapshotRevision(1)
         );
         assert_eq!(
             store
@@ -1420,16 +1461,6 @@ mod tests {
                 .snapshot,
             service
         );
-        assert!(matches!(
-            store
-                .put_registry_snapshot(
-                    &principal,
-                    &sealed(b"partial", "bb22"),
-                    Some(SnapshotRevision(1))
-                )
-                .await,
-            Err(StoreError::RevisionConflict { found: Some(2), .. })
-        ));
 
         let key = OperationKey {
             client_id: "client.one".to_owned(),
@@ -1449,19 +1480,35 @@ mod tests {
         let candidate = SealedServiceSnapshot {
             snapshot_bytes: b"complete-service-v2".to_vec(),
         };
+        let records = [
+            ContributionRecordWrite {
+                kind: crate::ContributionRecordKind::Claim,
+                record_key: "tenant\u{1f}application\u{1f}claim-1".to_owned(),
+                record_bytes: b"claim-bytes".to_vec(),
+            },
+            ContributionRecordWrite {
+                kind: crate::ContributionRecordKind::Event,
+                record_key: "tenant\u{1f}application\u{1f}event-1".to_owned(),
+                record_bytes: b"event-bytes".to_vec(),
+            },
+        ];
         let (first, second) = tokio::join!(
             store.put_service_snapshot_and_operation(
                 &principal,
                 &candidate,
-                SnapshotRevision(2),
+                SnapshotRevision(1),
                 &operation,
+                0,
+                &records,
                 0,
             ),
             store.put_service_snapshot_and_operation(
                 &principal,
                 &candidate,
-                SnapshotRevision(2),
+                SnapshotRevision(1),
                 &operation,
+                0,
+                &records,
                 0,
             ),
         );
@@ -1472,7 +1519,7 @@ mod tests {
                 .filter(|outcome| matches!(
                     outcome,
                     AtomicServiceOperationOutcome::Committed {
-                        revision: SnapshotRevision(3)
+                        revision: SnapshotRevision(2)
                     }
                 ))
                 .count(),
@@ -1481,10 +1528,75 @@ mod tests {
         assert_eq!(
             outcomes
                 .iter()
-                .filter(|outcome| matches!(outcome, AtomicServiceOperationOutcome::Existing { revision: SnapshotRevision(3), operation: existing } if **existing == operation))
+                .filter(|outcome| matches!(outcome, AtomicServiceOperationOutcome::Existing { revision: SnapshotRevision(2), operation: existing } if **existing == operation))
                 .count(),
             1
         );
+        let rows = store.list_contribution_records(&principal).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.sequence).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(rows[0].record_bytes, records[0].record_bytes);
+        assert_eq!(rows[1].record_bytes, records[1].record_bytes);
+        let committed = store.get_service_snapshot(&principal).await.unwrap();
+        let journal = store.journal(0, 100).await.unwrap();
+        let mut stale = operation.clone();
+        stale.key.idempotency_key = "stale-count".to_owned();
+        assert_eq!(
+            store
+                .put_service_snapshot_and_operation(
+                    &principal,
+                    &service,
+                    SnapshotRevision(2),
+                    &stale,
+                    1_000,
+                    &records,
+                    0,
+                )
+                .await,
+            Err(StoreError::RevisionConflict {
+                expected: Some(0),
+                found: Some(2)
+            }),
+        );
+        assert_eq!(
+            store.get_operation(&principal, &stale.key).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.get_service_snapshot(&principal).await.unwrap(),
+            committed
+        );
+        assert_eq!(
+            store.list_contribution_records(&principal).await.unwrap(),
+            rows
+        );
+        assert_eq!(store.journal(0, 100).await.unwrap(), journal);
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation(
+                    &principal,
+                    &service,
+                    SnapshotRevision(1),
+                    &operation,
+                    1_000,
+                    &records,
+                    0,
+                )
+                .await
+                .unwrap(),
+            AtomicServiceOperationOutcome::Existing { .. }
+        ));
+        assert_eq!(
+            store.get_service_snapshot(&principal).await.unwrap(),
+            committed
+        );
+        assert_eq!(
+            store.list_contribution_records(&principal).await.unwrap(),
+            rows
+        );
+        assert_eq!(store.journal(0, 100).await.unwrap(), journal);
         let mut conflict = operation.clone();
         conflict.semantic_fingerprint_sha256 = format!("sha256:{}", "c".repeat(64));
         assert!(matches!(
@@ -1492,9 +1604,11 @@ mod tests {
                 .put_service_snapshot_and_operation(
                     &principal,
                     &candidate,
-                    SnapshotRevision(2),
+                    SnapshotRevision(1),
                     &conflict,
                     0,
+                    &[],
+                    2,
                 )
                 .await,
             Err(StoreError::IdempotencyConflict { .. })
@@ -1503,6 +1617,28 @@ mod tests {
             store.get_operation(&principal, &key).await.unwrap(),
             Some(operation)
         );
+    }
+
+    #[test]
+    fn contribution_keys_allow_partition_separators_but_no_other_controls() {
+        let mut record = ContributionRecordWrite {
+            kind: crate::ContributionRecordKind::Claim,
+            record_key: "tenant\u{1f}application\u{1f}claim".to_owned(),
+            record_bytes: b"claim".to_vec(),
+        };
+        assert_eq!(check_contribution_record(&record), Ok(()));
+        for key in ["", "tenant\0claim", "tenant\nclaim", "tenant\u{7f}claim"] {
+            record.record_key = key.to_owned();
+            assert!(matches!(
+                check_contribution_record(&record),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        record.record_key = "k".repeat(crate::MAX_CONTRIBUTION_RECORD_KEY_BYTES + 1);
+        assert!(matches!(
+            check_contribution_record(&record),
+            Err(StoreError::RecordRefused { .. })
+        ));
     }
 
     #[tokio::test]
@@ -1554,6 +1690,8 @@ mod tests {
                 SnapshotRevision(1),
                 &operation_a,
                 0,
+                &[],
+                0,
             )
             .await
             .unwrap();
@@ -1564,6 +1702,8 @@ mod tests {
                 SnapshotRevision(1),
                 &operation_b,
                 1_000,
+                &[],
+                0,
             )
             .await
             .unwrap();
@@ -1575,6 +1715,75 @@ mod tests {
             store.get_operation(&operator_b, &key).await.unwrap(),
             Some(operation_b.clone())
         );
+        assert_eq!(
+            store
+                .get_operation_by_id(&operator_a, &operation_a.operation_id)
+                .await
+                .unwrap(),
+            Some(operation_a.clone()),
+        );
+        assert_eq!(
+            store
+                .get_operation_by_id(&operator_a, "unknown")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_operation_by_id(&operator_b, &operation_a.operation_id)
+                .await
+                .unwrap(),
+            None,
+        );
+        for invalid in ["", "bad\0id", &"x".repeat(crate::MAX_STORE_KEY_BYTES + 1)] {
+            assert!(matches!(
+                store.get_operation_by_id(&operator_a, invalid).await,
+                Err(StoreError::RecordRefused { .. }),
+            ));
+        }
+        let duplicate = OperationRecord {
+            key: OperationKey {
+                idempotency_key: "different-key-same-id".to_owned(),
+                ..key.clone()
+            },
+            ..operation_a.clone()
+        };
+        let snapshot_before = store.get_service_snapshot(&operator_a).await.unwrap();
+        let journal_before = store.journal(0, 100).await.unwrap();
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation(
+                    &operator_a,
+                    &initial,
+                    SnapshotRevision(2),
+                    &duplicate,
+                    0,
+                    &[],
+                    0,
+                )
+                .await,
+            Err(StoreError::RecordRefused { .. }),
+        ));
+        assert_eq!(
+            store.get_service_snapshot(&operator_a).await.unwrap(),
+            snapshot_before
+        );
+        assert_eq!(
+            store
+                .get_operation(&operator_a, &duplicate.key)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_operation_by_id(&operator_a, &operation_a.operation_id)
+                .await
+                .unwrap(),
+            Some(operation_a.clone()),
+        );
+        assert_eq!(store.journal(0, 100).await.unwrap(), journal_before);
 
         let newer = OperationRecord {
             key: OperationKey {
@@ -1595,10 +1804,26 @@ mod tests {
                 SnapshotRevision(2),
                 &newer,
                 100,
+                &[],
+                0,
             )
             .await
             .unwrap();
         assert_eq!(store.get_operation(&operator_a, &key).await.unwrap(), None);
+        assert_eq!(
+            store
+                .get_operation_by_id(&operator_a, &operation_a.operation_id)
+                .await
+                .unwrap(),
+            None,
+        );
+        assert_eq!(
+            store
+                .get_operation_by_id(&operator_a, &newer.operation_id)
+                .await
+                .unwrap(),
+            Some(newer),
+        );
         assert_eq!(
             store.get_operation(&operator_b, &key).await.unwrap(),
             Some(operation_b)
@@ -1674,6 +1899,7 @@ mod tests {
         id: &str,
         key: &str,
         target_id: &str,
+        expected_lifecycle_revision: u64,
         bytes: &[u8],
     ) -> EvidenceTransitionEnvelope {
         EvidenceTransitionEnvelope {
@@ -1681,6 +1907,7 @@ mod tests {
             target_kind: "typed-interaction-event".to_owned(),
             target_id: target_id.to_owned(),
             delivery: delivery_key(key),
+            expected_lifecycle_revision,
             transition_bytes: bytes.to_vec(),
         }
     }
@@ -1767,6 +1994,17 @@ mod tests {
             store.put_evidence_record(&no_id).await,
             Err(StoreError::RecordRefused { .. })
         ));
+        let out_of_range_revision = transition_envelope(
+            "transition-1",
+            "idem-transition",
+            "event-1",
+            MAX_EVIDENCE_LIFECYCLE_REVISION + 1,
+            b"transition",
+        );
+        assert!(matches!(
+            store.put_evidence_transition(&out_of_range_revision).await,
+            Err(StoreError::RecordRefused { .. })
+        ));
         assert!(store.list_evidence_records().await.unwrap().is_empty());
         assert!(store.journal(0, 100).await.unwrap().is_empty());
     }
@@ -1781,6 +2019,7 @@ mod tests {
                     "transition-1",
                     "idem-t1",
                     "event-1",
+                    0,
                     b"transition-bytes"
                 ))
                 .await,
@@ -1796,6 +2035,7 @@ mod tests {
                     "transition-1",
                     "idem-t1",
                     "event-1",
+                    0,
                     b"transition-bytes"
                 ))
                 .await
@@ -1809,6 +2049,7 @@ mod tests {
                     "transition-1",
                     "idem-t1",
                     "event-1",
+                    MAX_EVIDENCE_LIFECYCLE_REVISION,
                     b"transition-bytes"
                 ))
                 .await
@@ -1821,6 +2062,7 @@ mod tests {
                     "transition-1",
                     "idem-t2",
                     "event-1",
+                    1,
                     b"other-bytes"
                 ))
                 .await,
@@ -1832,6 +2074,7 @@ mod tests {
                     "transition-1",
                     "idem-t3",
                     "event-1",
+                    1,
                     b"transition-bytes"
                 ))
                 .await,
@@ -1845,6 +2088,116 @@ mod tests {
         assert_eq!(read.transition_sha256, bytes_sha256(b"transition-bytes"));
         assert_eq!(read.target_id, "event-1");
         assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .get_evidence_record("typed-interaction-event", "event-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_revision,
+            1
+        );
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn remediation_persist_03_transition_cas_is_atomic_and_duplicate_first() {
+        let store = InMemoryStore::new();
+        store
+            .put_evidence_record(&evidence_envelope("event-cas", "idem-record", b"wire"))
+            .await
+            .unwrap();
+        let left = transition_envelope("transition-left", "idem-left", "event-cas", 0, b"left");
+        let right = transition_envelope("transition-right", "idem-right", "event-cas", 0, b"right");
+
+        let (left_result, right_result) = tokio::join!(
+            store.put_evidence_transition(&left),
+            store.put_evidence_transition(&right)
+        );
+        let (winner, loser_delivery) = match (&left_result, &right_result) {
+            (
+                Ok(EvidencePutOutcome::Stored { .. }),
+                Err(StoreError::RevisionConflict {
+                    expected: Some(0),
+                    found: Some(1),
+                }),
+            ) => (&left, &right.delivery),
+            (
+                Err(StoreError::RevisionConflict {
+                    expected: Some(0),
+                    found: Some(1),
+                }),
+                Ok(EvidencePutOutcome::Stored { .. }),
+            ) => (&right, &left.delivery),
+            unexpected => panic!("expected one CAS winner and one stale loser, got {unexpected:?}"),
+        };
+
+        assert_eq!(
+            store
+                .get_evidence_record("typed-interaction-event", "event-cas")
+                .await
+                .unwrap()
+                .unwrap()
+                .lifecycle_revision,
+            1
+        );
+        assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+        assert_eq!(
+            store.get_evidence_delivery(loser_delivery).await.unwrap(),
+            None
+        );
+
+        let duplicate = EvidenceTransitionEnvelope {
+            expected_lifecycle_revision: MAX_EVIDENCE_LIFECYCLE_REVISION,
+            ..winner.clone()
+        };
+        assert_eq!(
+            store.put_evidence_transition(&duplicate).await.unwrap(),
+            EvidencePutOutcome::DuplicateDelivery
+        );
+        let stale = transition_envelope("transition-stale", "idem-stale", "event-cas", 0, b"stale");
+        assert!(matches!(
+            store.put_evidence_transition(&stale).await,
+            Err(StoreError::RevisionConflict {
+                expected: Some(0),
+                found: Some(1),
+            })
+        ));
+        assert_eq!(
+            store.get_evidence_delivery(&stale.delivery).await.unwrap(),
+            None
+        );
+        assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+
+        store
+            .set_evidence_lifecycle_revision_for_test(
+                "typed-interaction-event",
+                "event-cas",
+                MAX_EVIDENCE_LIFECYCLE_REVISION,
+            )
+            .unwrap();
+        let exhausted = transition_envelope(
+            "transition-exhausted",
+            "idem-exhausted",
+            "event-cas",
+            MAX_EVIDENCE_LIFECYCLE_REVISION,
+            b"exhausted",
+        );
+        assert!(matches!(
+            store.put_evidence_transition(&exhausted).await,
+            Err(StoreError::Backend { .. })
+        ));
+        assert_eq!(
+            store
+                .get_evidence_delivery(&exhausted.delivery)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.list_evidence_transitions().await.unwrap().len(), 1);
+        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1875,6 +2228,7 @@ mod tests {
                 "transition-erase",
                 "idem-t1",
                 "event-2",
+                0,
                 b"erasure-wire",
             ))
             .await
@@ -1889,6 +2243,7 @@ mod tests {
                 "transition-erase-1",
                 "idem-t2",
                 "event-1",
+                0,
                 b"erasure-wire-1",
             ))
             .await
@@ -1958,9 +2313,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remediation_math_01_memory_adapter_put_artifact_matrix() {
+        crate::check_artifact_binding_store_conformance(&InMemoryStore::new())
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn remediation_persist_06_validator_shape_table() {
+        crate::check_continuity_signature_shape_cases().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
+        crate::check_continuity_signature_store_conformance(&InMemoryStore::new())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn continuity_rosters_replace_whole_and_journal() {
         let store = InMemoryStore::new();
-        // A stand-in governor signature: the store never reads it, only requires it present.
+        // A stand-in governor signature: the store never verifies it, but it must be the
+        // shared 128-lowercase-hex shape every adapter accepts.
         let signature = "ab".repeat(64);
         assert!(
             store
@@ -2077,6 +2452,7 @@ mod tests {
                 "transition-1",
                 "idem-t1",
                 "event-1",
+                0,
                 b"transition-bytes",
             ))
             .await
@@ -2129,6 +2505,7 @@ mod tests {
                 "transition-erase",
                 "idem-t1",
                 "event-1",
+                0,
                 b"erasure-wire",
             ))
             .await

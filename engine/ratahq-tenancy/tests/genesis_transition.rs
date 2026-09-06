@@ -231,7 +231,7 @@ fn genesis_installs_exact_management_pair() {
 }
 
 #[test]
-fn genesis_requirement_distinguishes_fresh_completed_and_legacy_state() {
+fn genesis_requirement_distinguishes_fresh_and_completed_state() {
     let seal_key = signer();
 
     let fresh = ApplicationRegistry::new();
@@ -247,24 +247,14 @@ fn genesis_requirement_distinguishes_fresh_completed_and_legacy_state() {
         .unwrap();
     assert!(!completed.requires_genesis());
 
-    let mut legacy = ApplicationRegistry::new();
-    legacy
-        .register_tenant(management_tenant("legacy-tenant", "Legacy"), ADMIN)
-        .unwrap();
-    let mut legacy_document = document(&legacy.seal(&seal_key).unwrap());
-    legacy_document.as_object_mut().unwrap().remove("genesis");
-    let mut restored_legacy =
-        ApplicationRegistry::restore_sealed(&sign_document(legacy_document), &verifying()).unwrap();
-    assert!(!restored_legacy.requires_genesis());
-    assert!(restored_legacy.genesis_disposition().is_none());
-    assert!(matches!(
-        restored_legacy.stage_genesis_registry(request(
-            plan("Management"),
-            "requirement-legacy-reopen-attempt",
-            UnixSeconds(2_000),
-        )),
-        Err(TenancyError::GenesisPermanentlyIneligible)
-    ));
+    let restored =
+        ApplicationRegistry::restore_sealed(&completed.seal(&seal_key).unwrap(), &verifying())
+            .unwrap();
+    assert!(!restored.requires_genesis());
+    assert_eq!(
+        restored.genesis_disposition(),
+        completed.genesis_disposition()
+    );
 }
 
 #[test]
@@ -456,21 +446,6 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
         Err(TenancyError::GenesisPlanMalformed { .. })
     ));
 
-    let mut partial = ApplicationRegistry::new();
-    partial
-        .register_tenant(management_tenant("existing-tenant", "Existing"), ADMIN)
-        .unwrap();
-    let before = partial.seal(&seal_key).unwrap();
-    assert!(matches!(
-        partial.stage_genesis_registry(request(
-            plan("Management"),
-            "partial-attempt",
-            UnixSeconds(2_000)
-        )),
-        Err(TenancyError::GenesisPermanentlyIneligible)
-    ));
-    assert_eq!(partial.seal(&seal_key).unwrap(), before);
-
     let mut completed = ApplicationRegistry::new();
     let original_plan = plan("Management");
     let original_receipt = completed
@@ -547,15 +522,9 @@ fn genesis_disposition_survives_and_revalidates_restore() {
 
     let mut missing = document(&sealed);
     missing.as_object_mut().unwrap().remove("genesis");
-    let mut restored_missing =
-        ApplicationRegistry::restore_sealed(&sign_document(missing), &verifying()).unwrap();
     assert!(matches!(
-        restored_missing.stage_genesis_registry(request(
-            plan("Management"),
-            "missing-disposition-reopen-attempt",
-            UnixSeconds(2_000),
-        )),
-        Err(TenancyError::GenesisPermanentlyIneligible)
+        ApplicationRegistry::restore_sealed(&sign_document(missing), &verifying()),
+        Err(TenancyError::RestoreRevalidationFailed { .. })
     ));
 
     let mut missing_initial_credential = document(&sealed);
@@ -586,21 +555,6 @@ fn genesis_disposition_survives_and_revalidates_restore() {
         ApplicationRegistry::restore_sealed(&sign_document(reopened), &verifying()),
         Err(TenancyError::RestoreRevalidationFailed { .. })
     ));
-
-    // A genuinely empty snapshot from before the genesis field existed remains safe: it can
-    // restore only as empty-and-eligible, never by erasing a completed disposition.
-    let empty = ApplicationRegistry::new().seal(&seal_key).unwrap();
-    let mut pre_genesis = document(&empty);
-    pre_genesis.as_object_mut().unwrap().remove("genesis");
-    let mut restored_pre_genesis =
-        ApplicationRegistry::restore_sealed(&sign_document(pre_genesis), &verifying()).unwrap();
-    restored_pre_genesis
-        .stage_genesis_registry(request(
-            plan("Management"),
-            "safe-pre-genesis-attempt",
-            UnixSeconds(2_000),
-        ))
-        .unwrap();
 }
 
 #[test]
@@ -777,60 +731,13 @@ fn genesis_digest_covers_every_plan_field_and_is_canonical() {
 }
 
 #[test]
-fn genesis_restore_matrix_handles_legacy_partial_and_evolved_states() {
+fn genesis_restore_matrix_handles_fresh_completed_and_evolved_states() {
     let seal_key = signer();
 
     let empty = ApplicationRegistry::new().seal(&seal_key).unwrap();
-    let mut legacy_empty = document(&empty);
-    legacy_empty.as_object_mut().unwrap().remove("genesis");
-    let legacy_empty = sign_document(legacy_empty);
-    let restored_empty = ApplicationRegistry::restore_sealed(&legacy_empty, &verifying()).unwrap();
+    let restored_empty = ApplicationRegistry::restore_sealed(&empty, &verifying()).unwrap();
+    assert!(restored_empty.requires_genesis());
     assert!(restored_empty.genesis_disposition().is_none());
-
-    let mut explicit_legacy_empty = document(&empty);
-    explicit_legacy_empty["genesis"] = json!({ "state": "legacy-ineligible" });
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(explicit_legacy_empty), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
-
-    let mut legacy_nonempty_registry = ApplicationRegistry::new();
-    legacy_nonempty_registry
-        .register_tenant(management_tenant("legacy-tenant", "Legacy"), ADMIN)
-        .unwrap();
-    let explicit_legacy_nonempty = legacy_nonempty_registry.seal(&seal_key).unwrap();
-    ApplicationRegistry::restore_sealed(&explicit_legacy_nonempty, &verifying()).unwrap();
-
-    let mut missing_legacy_disposition = document(&explicit_legacy_nonempty);
-    missing_legacy_disposition
-        .as_object_mut()
-        .unwrap()
-        .remove("genesis");
-    let mut restored_legacy_nonempty = ApplicationRegistry::restore_sealed(
-        &sign_document(missing_legacy_disposition),
-        &verifying(),
-    )
-    .unwrap();
-    assert!(matches!(
-        restored_legacy_nonempty.stage_genesis_registry(request(
-            plan("Management"),
-            "legacy-reopen-attempt",
-            UnixSeconds(2_000),
-        )),
-        Err(TenancyError::GenesisPermanentlyIneligible)
-    ));
-    let resealed_legacy_nonempty = document(&restored_legacy_nonempty.seal(&seal_key).unwrap());
-    assert_eq!(
-        resealed_legacy_nonempty["genesis"],
-        json!({ "state": "legacy-ineligible" })
-    );
-
-    let mut never_attempted_nonempty = document(&explicit_legacy_nonempty);
-    never_attempted_nonempty["genesis"] = json!({ "state": "never-attempted" });
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(never_attempted_nonempty), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
 
     let mut committed = ApplicationRegistry::new();
     committed
@@ -841,6 +748,20 @@ fn genesis_restore_matrix_handles_legacy_partial_and_evolved_states() {
         ))
         .unwrap();
     let committed_seal = committed.seal(&seal_key).unwrap();
+    let restored_committed =
+        ApplicationRegistry::restore_sealed(&committed_seal, &verifying()).unwrap();
+    assert!(!restored_committed.requires_genesis());
+    assert_eq!(
+        restored_committed.genesis_disposition(),
+        committed.genesis_disposition()
+    );
+
+    let mut never_attempted_nonempty = document(&committed_seal);
+    never_attempted_nonempty["genesis"] = json!({ "state": "never-attempted" });
+    assert!(matches!(
+        ApplicationRegistry::restore_sealed(&sign_document(never_attempted_nonempty), &verifying()),
+        Err(TenancyError::RestoreRevalidationFailed { .. })
+    ));
 
     let mut absent_application = document(&committed_seal);
     absent_application["applications"] = json!({});
@@ -895,6 +816,7 @@ fn genesis_restore_matrix_handles_legacy_partial_and_evolved_states() {
     }
     let evolved = committed.seal(&seal_key).unwrap();
     let restored_evolved = ApplicationRegistry::restore_sealed(&evolved, &verifying()).unwrap();
+    assert!(!restored_evolved.requires_genesis());
     assert!(restored_evolved.is_reserved(&ApplicationId::new("management-application").unwrap()));
     assert_eq!(restored_evolved.application_count(), 1);
     assert_eq!(
@@ -905,4 +827,24 @@ fn genesis_restore_matrix_handles_legacy_partial_and_evolved_states() {
             .as_str(),
         "evolved-attempt"
     );
+}
+
+#[test]
+fn remediation_idten_05_genesis_round_trip() {
+    let seal_key = signer();
+    let mut registry = ApplicationRegistry::new();
+    registry
+        .stage_genesis_registry(request(
+            plan("Management"),
+            "idten-05-genesis",
+            UnixSeconds(2_000),
+        ))
+        .unwrap();
+    let sealed = registry.seal(&seal_key).unwrap();
+    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying()).unwrap();
+    assert_eq!(
+        restored.genesis_disposition().unwrap().attempt().as_str(),
+        "idten-05-genesis"
+    );
+    assert_eq!(restored.seal(&seal_key).unwrap(), sealed);
 }

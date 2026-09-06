@@ -9,7 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
+use ratahq_store::{
+    ContributionRecordKind, ContributionRecordWrite, StoredContributionRecord,
+    check_contribution_record, contribution_chain_genesis_sha256, contribution_chain_step_sha256,
+    contribution_record_sha256,
+};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,7 +33,6 @@ const MAX_IDEMPOTENCY_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS: u64 = 5 * 60;
 const MAX_REPLAY_HORIZON_SECONDS: u64 =
     MAX_IDEMPOTENCY_AGE_SECONDS + MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS;
-const MAX_RETAINED_OPERATIONS: usize = 10_000;
 const MAX_RETAINED_ASSERTIONS: usize = 10_000;
 const MAX_RETAINED_TOKENS: usize = 10_000;
 
@@ -202,20 +208,14 @@ pub struct ClientAuthState {
     clock_high_water_unix_seconds: u64,
     registrations: BTreeMap<String, RegisteredWorkloadClient>,
     grants: BTreeMap<String, WorkloadGrant>,
+    #[serde(with = "crate::sealed_bytes::byte_map")]
     application_authority: BTreeMap<String, Vec<u8>>,
+    #[serde(with = "crate::sealed_bytes::byte_map")]
     onboarding_packages: BTreeMap<String, Vec<u8>>,
     eligible_clients: BTreeSet<String>,
-    operations: BTreeMap<String, StoredOperation>,
-    /// Authoritative typed contribution claims, namespaced by tenant/application/claim id.
-    /// These are part of the sealed service state; affirmative/adverse pair counts never enter
-    /// this map and are derived only when a purpose-bound passport is read.
-    #[serde(default)]
-    contribution_claims: BTreeMap<String, Vec<u8>>,
-    /// Append-only lifecycle events, namespaced by tenant/application/event id.
-    #[serde(default)]
-    contribution_events: BTreeMap<String, Vec<u8>>,
+    /// Constant-size witness over append-only contribution rows stored with each revision.
+    contribution_chain: ContributionChain,
     /// The current participation epoch first established by an admitted typed claim.
-    #[serde(default)]
     contribution_subject_epochs: BTreeMap<String, u64>,
     consumed_onboarding_packages: BTreeSet<String>,
     replay: BTreeMap<String, ReplayRecord>,
@@ -225,12 +225,11 @@ pub struct ClientAuthState {
 impl Default for ClientAuthState {
     fn default() -> Self {
         Self {
-            version: 4,
+            version: 7,
             retention_policy: Some(RetentionPolicy {
                 idempotency_max_age_seconds: MAX_IDEMPOTENCY_AGE_SECONDS,
                 idempotency_max_future_skew_seconds: MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS,
                 replay_horizon_seconds: MAX_REPLAY_HORIZON_SECONDS,
-                max_operations: MAX_RETAINED_OPERATIONS,
                 max_assertion_replays: MAX_RETAINED_ASSERTIONS,
                 max_tokens: MAX_RETAINED_TOKENS,
             }),
@@ -240,15 +239,36 @@ impl Default for ClientAuthState {
             application_authority: BTreeMap::new(),
             onboarding_packages: BTreeMap::new(),
             eligible_clients: BTreeSet::new(),
-            operations: BTreeMap::new(),
-            contribution_claims: BTreeMap::new(),
-            contribution_events: BTreeMap::new(),
+            contribution_chain: ContributionChain::default(),
             contribution_subject_epochs: BTreeMap::new(),
             consumed_onboarding_packages: BTreeSet::new(),
             replay: BTreeMap::new(),
             tokens: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContributionChain {
+    length: u64,
+    head_sha256: String,
+}
+
+impl Default for ContributionChain {
+    fn default() -> Self {
+        Self {
+            length: 0,
+            head_sha256: contribution_chain_genesis_sha256(),
+        }
+    }
+}
+
+/// Rebuilt only at restore. Command checkpoints carry this index without copying the ledger.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ContributionIndex {
+    pub(crate) claims: BTreeMap<String, Vec<u8>>,
+    pub(crate) events: BTreeMap<String, Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -278,32 +298,6 @@ struct TokenRecord {
     revoked: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredOperation {
-    client_id: String,
-    application_id: String,
-    tenant_id: String,
-    fingerprint: String,
-    operation_kind: String,
-    idempotency_key: String,
-    created_at_unix_seconds: u64,
-    result_sha256: String,
-}
-
-pub(crate) struct OperationPreparation {
-    pub operation_id: String,
-    pub client_id: String,
-    pub application_id: String,
-    pub tenant_id: String,
-    pub operation_kind: String,
-    pub idempotency_key: String,
-    pub fingerprint: String,
-    pub result_sha256: String,
-    pub created_at_unix_seconds: u64,
-    pub now: u64,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LifecycleExpectation {
     pub client_id: String,
@@ -313,14 +307,13 @@ pub(crate) struct LifecycleExpectation {
     pub expected_grant_epoch: u64,
 }
 
-/// Service-owned bounds for token/assertion and operation replay state.
+/// Service-owned token/assertion capacities and durable operation replay windows.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionPolicy {
     pub idempotency_max_age_seconds: u64,
     pub idempotency_max_future_skew_seconds: u64,
     pub replay_horizon_seconds: u64,
-    pub max_operations: usize,
     pub max_assertion_replays: usize,
     pub max_tokens: usize,
 }
@@ -328,18 +321,55 @@ pub struct RetentionPolicy {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientAuthAuthority {
     state: ClientAuthState,
+    contribution_index: ContributionIndex,
+    pending_records: Vec<ContributionRecordWrite>,
+    // Offsets into pending_records keep the overlay from copying record payloads.
+    pending_claims: BTreeMap<String, usize>,
+    pending_events: BTreeMap<String, usize>,
 }
 
 impl ClientAuthAuthority {
     pub(crate) fn contribution_claim(&self, key: &str) -> Option<&[u8]> {
-        self.state.contribution_claims.get(key).map(Vec::as_slice)
+        self.pending_claims
+            .get(key)
+            .map(|index| self.pending_records[*index].record_bytes.as_slice())
+            .or_else(|| self.contribution_index.claims.get(key).map(Vec::as_slice))
     }
 
-    pub(crate) fn contribution_claims(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        self.state
-            .contribution_claims
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_slice()))
+    pub(crate) fn contribution_claims<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        use std::ops::Bound::{Included, Unbounded};
+
+        let mut committed = self
+            .contribution_index
+            .claims
+            .range::<str, _>((Included(prefix), Unbounded))
+            .take_while(move |(key, _)| key.starts_with(prefix))
+            .peekable();
+        let mut pending = self
+            .pending_claims
+            .range::<str, _>((Included(prefix), Unbounded))
+            .take_while(move |(key, _)| key.starts_with(prefix))
+            .map(|(key, index)| (key, &self.pending_records[*index].record_bytes))
+            .peekable();
+        std::iter::from_fn(move || {
+            let next = match (committed.peek(), pending.peek()) {
+                (Some((left, _)), Some((right, _))) => match left.cmp(right) {
+                    std::cmp::Ordering::Less => committed.next(),
+                    std::cmp::Ordering::Equal => {
+                        committed.next();
+                        pending.next()
+                    }
+                    std::cmp::Ordering::Greater => pending.next(),
+                },
+                (Some(_), None) => committed.next(),
+                (None, Some(_)) => pending.next(),
+                (None, None) => None,
+            };
+            next.map(|(key, value)| (key.as_str(), value.as_slice()))
+        })
     }
 
     pub(crate) fn put_contribution_claim(
@@ -347,13 +377,10 @@ impl ClientAuthAuthority {
         key: String,
         value: Vec<u8>,
     ) -> Result<(), ClientAuthError> {
-        match self.state.contribution_claims.get(&key) {
-            Some(existing) if existing == &value => Ok(()),
+        match self.contribution_claim(&key) {
+            Some(existing) if existing == value.as_slice() => Ok(()),
             Some(_) => Err(ClientAuthError::OperationConflict),
-            None => {
-                self.state.contribution_claims.insert(key, value);
-                Ok(())
-            }
+            None => self.stage_contribution_record(ContributionRecordKind::Claim, key, value),
         }
     }
 
@@ -362,17 +389,17 @@ impl ClientAuthAuthority {
         key: &str,
         value: Vec<u8>,
     ) -> Result<(), ClientAuthError> {
-        let existing = self
-            .state
-            .contribution_claims
-            .get_mut(key)
-            .ok_or(ClientAuthError::InvalidOperation)?;
-        *existing = value;
-        Ok(())
+        if self.contribution_claim(key).is_none() {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        self.stage_contribution_record(ContributionRecordKind::Claim, key.to_owned(), value)
     }
 
     pub(crate) fn contribution_event(&self, key: &str) -> Option<&[u8]> {
-        self.state.contribution_events.get(key).map(Vec::as_slice)
+        self.pending_events
+            .get(key)
+            .map(|index| self.pending_records[*index].record_bytes.as_slice())
+            .or_else(|| self.contribution_index.events.get(key).map(Vec::as_slice))
     }
 
     pub(crate) fn put_contribution_event(
@@ -380,13 +407,138 @@ impl ClientAuthAuthority {
         key: String,
         value: Vec<u8>,
     ) -> Result<(), ClientAuthError> {
-        match self.state.contribution_events.get(&key) {
-            Some(existing) if existing == &value => Ok(()),
+        match self.contribution_event(&key) {
+            Some(existing) if existing == value.as_slice() => Ok(()),
             Some(_) => Err(ClientAuthError::OperationConflict),
-            None => {
-                self.state.contribution_events.insert(key, value);
-                Ok(())
+            None => self.stage_contribution_record(ContributionRecordKind::Event, key, value),
+        }
+    }
+
+    fn stage_contribution_record(
+        &mut self,
+        kind: ContributionRecordKind,
+        record_key: String,
+        record_bytes: Vec<u8>,
+    ) -> Result<(), ClientAuthError> {
+        let record = ContributionRecordWrite {
+            kind,
+            record_key,
+            record_bytes,
+        };
+        check_contribution_record(&record).map_err(|_| ClientAuthError::InvalidOperation)?;
+        let length = self
+            .state
+            .contribution_chain
+            .length
+            .checked_add(1)
+            .ok_or(ClientAuthError::InvalidOperation)?;
+        let head_sha256 = contribution_chain_step_sha256(
+            &self.state.contribution_chain.head_sha256,
+            kind,
+            &record.record_key,
+            &contribution_record_sha256(&record.record_bytes),
+        );
+        match kind {
+            ContributionRecordKind::Claim => &mut self.pending_claims,
+            ContributionRecordKind::Event => &mut self.pending_events,
+        }
+        .insert(record.record_key.clone(), self.pending_records.len());
+        self.pending_records.push(record);
+        self.state.contribution_chain = ContributionChain {
+            length,
+            head_sha256,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn contribution_record_count(&self) -> u64 {
+        self.state.contribution_chain.length
+    }
+
+    pub(crate) fn take_pending(&mut self) -> Vec<ContributionRecordWrite> {
+        self.pending_claims.clear();
+        self.pending_events.clear();
+        std::mem::take(&mut self.pending_records)
+    }
+
+    pub(crate) fn discard_pending(&mut self) {
+        self.pending_records.clear();
+        self.pending_claims.clear();
+        self.pending_events.clear();
+    }
+
+    /// Called only after the matching sealed candidate is durably installed.
+    pub(crate) fn commit_pending(&mut self, records: Vec<ContributionRecordWrite>) {
+        for record in records {
+            match record.kind {
+                ContributionRecordKind::Claim => &mut self.contribution_index.claims,
+                ContributionRecordKind::Event => &mut self.contribution_index.events,
             }
+            .insert(record.record_key, record.record_bytes);
+        }
+    }
+
+    pub(crate) fn install_contribution_records(
+        &mut self,
+        rows: Vec<StoredContributionRecord>,
+    ) -> Result<(), ClientAuthError> {
+        let mut index = ContributionIndex::default();
+        let mut chain = ContributionChain::default();
+        for row in rows {
+            let sequence = chain
+                .length
+                .checked_add(1)
+                .ok_or(ClientAuthError::InvalidOperation)?;
+            if row.sequence != sequence
+                || row.sequence > self.state.contribution_chain.length
+                || row.record_sha256 != contribution_record_sha256(&row.record_bytes)
+            {
+                return Err(ClientAuthError::InvalidOperation);
+            }
+            let record = ContributionRecordWrite {
+                kind: row.kind,
+                record_key: row.record_key,
+                record_bytes: row.record_bytes,
+            };
+            check_contribution_record(&record).map_err(|_| ClientAuthError::InvalidOperation)?;
+            chain.head_sha256 = contribution_chain_step_sha256(
+                &chain.head_sha256,
+                record.kind,
+                &record.record_key,
+                &row.record_sha256,
+            );
+            chain.length = sequence;
+            match record.kind {
+                ContributionRecordKind::Claim => {
+                    index.claims.insert(record.record_key, record.record_bytes);
+                }
+                ContributionRecordKind::Event => {
+                    if index
+                        .events
+                        .insert(record.record_key, record.record_bytes)
+                        .is_some()
+                    {
+                        return Err(ClientAuthError::InvalidOperation);
+                    }
+                }
+            }
+        }
+        if chain != self.state.contribution_chain
+            || !index.is_valid(&self.state.contribution_subject_epochs)
+        {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        self.contribution_index = index;
+        self.discard_pending();
+        Ok(())
+    }
+
+    /// Move the committed index across a verified checkpoint/candidate installation.
+    pub(crate) fn restore_with_index(restored: Self, previous: &mut Self) -> Self {
+        previous.discard_pending();
+        Self {
+            contribution_index: std::mem::take(&mut previous.contribution_index),
+            ..restored
         }
     }
 
@@ -418,15 +570,32 @@ impl ClientAuthAuthority {
     pub fn new() -> Self {
         Self {
             state: ClientAuthState::default(),
+            contribution_index: ContributionIndex::default(),
+            pending_records: Vec::new(),
+            pending_claims: BTreeMap::new(),
+            pending_events: BTreeMap::new(),
         }
     }
 
-    pub fn restore(state: ClientAuthState) -> Result<Self, ClientAuthError> {
-        if state.version != 4 {
+    /// Restore both sealed authority and its complete contribution ledger before exposing reads.
+    pub fn restore_with_records(
+        state: ClientAuthState,
+        records: Vec<StoredContributionRecord>,
+    ) -> Result<Self, ClientAuthError> {
+        let mut authority = Self::restore(state)?;
+        authority.install_contribution_records(records)?;
+        Ok(authority)
+    }
+
+    pub(crate) fn restore(state: ClientAuthState) -> Result<Self, ClientAuthError> {
+        if state.version != 7 {
             return Err(ClientAuthError::UnsupportedStateVersion);
         }
         validate_restored_state(&state)?;
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            ..Self::new()
+        })
     }
 
     pub fn snapshot(&self) -> ClientAuthState {
@@ -482,7 +651,6 @@ impl ClientAuthAuthority {
             }
         }
         if [
-            retention_policy.max_operations,
             retention_policy.max_assertion_replays,
             retention_policy.max_tokens,
         ]
@@ -495,7 +663,6 @@ impl ClientAuthAuthority {
             && self.state.grants.is_empty()
             && self.state.replay.is_empty()
             && self.state.tokens.is_empty()
-            && self.state.operations.is_empty()
         {
             self.state.retention_policy = Some(retention_policy);
             self.register(registration, grant)?;
@@ -657,33 +824,11 @@ impl ClientAuthAuthority {
 
     pub(crate) fn prepare_operation(
         &mut self,
-        preparation: OperationPreparation,
+        created_at_unix_seconds: u64,
+        now: u64,
     ) -> Result<u64, ClientAuthError> {
-        let OperationPreparation {
-            operation_id: key,
-            client_id,
-            application_id,
-            tenant_id,
-            operation_kind,
-            idempotency_key,
-            fingerprint,
-            result_sha256,
-            created_at_unix_seconds,
-            now,
-        } = preparation;
-        if !valid_hex_digest(&key)
-            || !valid_identifier(&client_id)
-            || !valid_identifier(&application_id)
-            || !valid_identifier(&tenant_id)
-            || !valid_identifier(&operation_kind)
-            || validate_idempotency_key(&idempotency_key).is_err()
-            || !valid_sha256(&fingerprint)
-            || !valid_sha256(&result_sha256)
-        {
-            return Err(ClientAuthError::InvalidOperation);
-        }
         self.observe_time(now)?;
-        let policy = self.retention_policy()?.clone();
+        let policy = self.retention_policy()?;
         let latest = now
             .checked_add(policy.idempotency_max_future_skew_seconds)
             .ok_or(ClientAuthError::InvalidOperation)?;
@@ -691,93 +836,7 @@ impl ClientAuthAuthority {
         if created_at_unix_seconds < oldest || created_at_unix_seconds > latest {
             return Err(ClientAuthError::OperationStale);
         }
-        let prune_before = now.saturating_sub(policy.replay_horizon_seconds);
-        self.state
-            .operations
-            .retain(|_, operation| operation.created_at_unix_seconds >= prune_before);
-        match self.state.operations.get(&key) {
-            Some(existing)
-                if existing.fingerprint == fingerprint
-                    && existing.result_sha256 == result_sha256 =>
-            {
-                Ok(prune_before)
-            }
-            Some(_) => Err(ClientAuthError::OperationConflict),
-            None => {
-                let share = self.client_share(&client_id, policy.max_operations)?;
-                if self
-                    .state
-                    .operations
-                    .values()
-                    .filter(|operation| operation.client_id == client_id)
-                    .count()
-                    >= share
-                    || self.state.operations.len() >= policy.max_operations
-                {
-                    return Err(ClientAuthError::OperationCapacity);
-                }
-                self.state.operations.insert(
-                    key,
-                    StoredOperation {
-                        client_id,
-                        application_id,
-                        tenant_id,
-                        fingerprint,
-                        operation_kind,
-                        idempotency_key,
-                        created_at_unix_seconds,
-                        result_sha256,
-                    },
-                );
-                Ok(prune_before)
-            }
-        }
-    }
-
-    pub(crate) fn operation_matches(
-        &self,
-        key: &str,
-        fingerprint: &str,
-    ) -> Result<bool, ClientAuthError> {
-        match self.state.operations.get(key) {
-            Some(entry) if entry.fingerprint == fingerprint => Ok(true),
-            Some(_) => Err(ClientAuthError::OperationConflict),
-            None => Ok(false),
-        }
-    }
-
-    pub(crate) fn operation_created_at(&self, key: &str) -> Option<u64> {
-        self.state
-            .operations
-            .get(key)
-            .map(|operation| operation.created_at_unix_seconds)
-    }
-
-    pub(crate) fn operation_key_by_id(
-        &self,
-        key: &str,
-        client_id: &str,
-        application_id: &str,
-        tenant_id: &str,
-    ) -> Result<Option<ratahq_store::OperationKey>, ClientAuthError> {
-        match self.state.operations.get(key) {
-            Some(entry)
-                if entry.client_id == client_id
-                    && entry.application_id == application_id
-                    && entry.tenant_id == tenant_id =>
-            {
-                Ok(Some(ratahq_store::OperationKey {
-                    client_id: entry.client_id.clone(),
-                    application_id: entry.application_id.clone(),
-                    tenant_id: entry.tenant_id.clone(),
-                    api_major: "1".to_owned(),
-                    operation_kind: entry.operation_kind.clone(),
-                    idempotency_key: entry.idempotency_key.clone(),
-                }))
-            }
-            Some(_) => Err(ClientAuthError::ContextMismatch),
-            None => Ok(None),
-        }
+        Ok(now.saturating_sub(policy.replay_horizon_seconds))
     }
 
     pub(crate) fn authenticate_registered(
@@ -1235,7 +1294,6 @@ pub enum ClientAuthError {
     BootstrapMismatch,
     RetentionPolicyMissing,
     OperationStale,
-    OperationCapacity,
     ReplayCapacity,
     ClockRollback,
     TokenCapacity,
@@ -1281,7 +1339,6 @@ impl ClientAuthError {
             Self::BootstrapMismatch => "management-bootstrap-mismatch",
             Self::RetentionPolicyMissing => "retention-policy-missing",
             Self::OperationStale => "idempotency-window-stale",
-            Self::OperationCapacity => "operation-capacity-exhausted",
             Self::ReplayCapacity => "assertion-replay-capacity-exhausted",
             Self::ClockRollback => "clock-rollback-refused",
             Self::TokenCapacity => "access-token-capacity-exhausted",
@@ -1471,13 +1528,11 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
         .ok_or(ClientAuthError::InvalidOperation)?;
     if policy.idempotency_max_age_seconds == 0
         || policy.replay_horizon_seconds < required_horizon
-        || policy.max_operations == 0
         || policy.max_assertion_replays == 0
         || policy.max_tokens == 0
         || policy.idempotency_max_age_seconds > MAX_IDEMPOTENCY_AGE_SECONDS
         || policy.idempotency_max_future_skew_seconds > MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS
         || policy.replay_horizon_seconds > MAX_REPLAY_HORIZON_SECONDS
-        || policy.max_operations > MAX_RETAINED_OPERATIONS
         || policy.max_assertion_replays > MAX_RETAINED_ASSERTIONS
         || policy.max_tokens > MAX_RETAINED_TOKENS
     {
@@ -1487,14 +1542,22 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
 }
 
 fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthError> {
+    if !valid_sha256(&state.contribution_chain.head_sha256)
+        || (state.contribution_chain.length == 0
+            && state.contribution_chain.head_sha256 != contribution_chain_genesis_sha256())
+        || state
+            .contribution_subject_epochs
+            .values()
+            .any(|epoch| *epoch == 0)
+    {
+        return Err(ClientAuthError::InvalidOperation);
+    }
     let populated = !state.registrations.is_empty()
         || !state.grants.is_empty()
         || !state.application_authority.is_empty()
         || !state.onboarding_packages.is_empty()
         || !state.eligible_clients.is_empty()
-        || !state.operations.is_empty()
-        || !state.contribution_claims.is_empty()
-        || !state.contribution_events.is_empty()
+        || state.contribution_chain.length != 0
         || !state.contribution_subject_epochs.is_empty()
         || !state.consumed_onboarding_packages.is_empty()
         || !state.replay.is_empty()
@@ -1509,17 +1572,7 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         }
         None => return Ok(()),
     };
-    if state.operations.len() > policy.max_operations
-        || state.replay.len() > policy.max_assertion_replays
-        || state.tokens.len() > policy.max_tokens
-    {
-        return Err(ClientAuthError::InvalidOperation);
-    }
-    if !crate::consumer::contribution_state_is_valid(
-        &state.contribution_claims,
-        &state.contribution_events,
-        &state.contribution_subject_epochs,
-    ) {
+    if state.replay.len() > policy.max_assertion_replays || state.tokens.len() > policy.max_tokens {
         return Err(ClientAuthError::InvalidOperation);
     }
     if state.onboarding_packages.len() > 256
@@ -1565,13 +1618,9 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         let mut expected_eligible = package_clients;
         expected_eligible.insert(non_package_clients[0].clone());
         if state.eligible_clients != expected_eligible
-            || [
-                policy.max_operations,
-                policy.max_assertion_replays,
-                policy.max_tokens,
-            ]
-            .into_iter()
-            .any(|capacity| capacity < state.eligible_clients.len())
+            || [policy.max_assertion_replays, policy.max_tokens]
+                .into_iter()
+                .any(|capacity| capacity < state.eligible_clients.len())
         {
             return Err(ClientAuthError::InvalidOperation);
         }
@@ -1616,24 +1665,6 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
             .any(|id| !valid_identifier(id))
     {
         return Err(ClientAuthError::InvalidGrant);
-    }
-    for (operation_id, operation) in &state.operations {
-        if !valid_hex_digest(operation_id)
-            || !valid_identifier(&operation.client_id)
-            || !valid_identifier(&operation.application_id)
-            || !valid_identifier(&operation.tenant_id)
-            || !valid_identifier(&operation.operation_kind)
-            || validate_idempotency_key(&operation.idempotency_key).is_err()
-            || !valid_sha256(&operation.fingerprint)
-            || !valid_sha256(&operation.result_sha256)
-            || operation.created_at_unix_seconds == 0
-            || operation.created_at_unix_seconds
-                > state
-                    .clock_high_water_unix_seconds
-                    .saturating_add(policy.idempotency_max_future_skew_seconds)
-        {
-            return Err(ClientAuthError::InvalidOperation);
-        }
     }
     if state.replay.iter().any(|(key, replay)| {
         !valid_hex_digest(key) || !valid_identifier(&replay.client_id) || replay.expires_at == 0
@@ -1783,34 +1814,54 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_base64url(input: &str) -> Result<Vec<u8>, ClientAuthError> {
+    // Same unpadded URL-safe engine the confidential-workload client uses to mint assertions.
+    // Empty / padded / len%4==1 stay fail-closed here so JWT segment checks cannot depend on
+    // crate error-variant mapping. This is not a claim that a parser bypass was found.
     if input.is_empty() || input.contains('=') || input.len() % 4 == 1 {
         return Err(ClientAuthError::InvalidBase64);
     }
-    let mut output = Vec::with_capacity(input.len() * 3 / 4);
-    let mut accumulator = 0_u32;
-    let mut bits = 0_u8;
-    for byte in input.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return Err(ClientAuthError::InvalidBase64),
-        };
-        accumulator = (accumulator << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            output.push(((accumulator >> bits) & 0xff) as u8);
-            accumulator &= if bits == 0 { 0 } else { (1_u32 << bits) - 1 };
+    URL_SAFE_NO_PAD
+        .decode(input)
+        .map_err(|_| ClientAuthError::InvalidBase64)
+}
+
+#[cfg(test)]
+mod wire_profile_tests {
+    use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+    #[test]
+    fn remediation_sec_risk_03_unpadded_base64url_matches_client_engine() {
+        let payloads: &[&[u8]] = &[
+            b"{}",
+            br#"{"alg":"EdDSA","kid":"workload-key-7","typ":"JWT"}"#,
+            &[0_u8; 64],
+            &[0xff_u8; 32],
+        ];
+        for payload in payloads {
+            let encoded = URL_SAFE_NO_PAD.encode(payload);
+            assert!(
+                !encoded.contains('='),
+                "client engine must emit unpadded segments"
+            );
+            assert_eq!(
+                decode_base64url(&encoded).unwrap_or_else(|error| {
+                    panic!("canonical client encoding must decode: {error:?}")
+                }),
+                *payload
+            );
+        }
+
+        let padded_standard = STANDARD.encode(b"{}");
+        for invalid in ["", "A", "eA==", "e9", padded_standard.as_str()] {
+            assert_eq!(
+                decode_base64url(invalid),
+                Err(ClientAuthError::InvalidBase64),
+                "fixture {invalid:?}"
+            );
         }
     }
-    // Non-zero unused bits would admit multiple encodings of the same bytes.
-    if bits > 0 && (accumulator & ((1_u32 << bits) - 1)) != 0 {
-        return Err(ClientAuthError::InvalidBase64);
-    }
-    Ok(output)
 }
 
 #[cfg(test)]
@@ -1823,22 +1874,8 @@ mod retention_tests {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_operations: 2,
             max_assertion_replays: 2,
             max_tokens: 2,
-        }
-    }
-
-    fn operation(created_at: u64) -> StoredOperation {
-        StoredOperation {
-            client_id: "client-one".to_owned(),
-            application_id: "application-one".to_owned(),
-            tenant_id: "tenant-one".to_owned(),
-            fingerprint: format!("sha256:{}", "a".repeat(64)),
-            operation_kind: "submit".to_owned(),
-            idempotency_key: "key-one-opaque-value-001".to_owned(),
-            created_at_unix_seconds: created_at,
-            result_sha256: format!("sha256:{}", "b".repeat(64)),
         }
     }
 
@@ -1876,39 +1913,6 @@ mod retention_tests {
             .registrations
             .insert("client-one".to_owned(), registration);
         state.grants.insert("client-one".to_owned(), grant);
-    }
-
-    #[test]
-    fn restore_revalidates_retention_capacity_and_canonical_operation_metadata() {
-        let mut state = ClientAuthState::default();
-        state.retention_policy = Some(policy());
-        state.clock_high_water_unix_seconds = 100;
-        install_manager_shape(&mut state);
-        state.operations.insert("a".repeat(64), operation(100));
-        assert!(ClientAuthAuthority::restore(state.clone()).is_ok());
-
-        state.operations.insert("B".repeat(64), operation(100));
-        assert_eq!(
-            ClientAuthAuthority::restore(state).unwrap_err(),
-            ClientAuthError::InvalidOperation
-        );
-
-        let mut over_capacity = ClientAuthState::default();
-        let mut bounded = policy();
-        bounded.max_operations = 1;
-        over_capacity.retention_policy = Some(bounded);
-        over_capacity.clock_high_water_unix_seconds = 100;
-        install_manager_shape(&mut over_capacity);
-        over_capacity
-            .operations
-            .insert("a".repeat(64), operation(100));
-        over_capacity
-            .operations
-            .insert("b".repeat(64), operation(100));
-        assert_eq!(
-            ClientAuthAuthority::restore(over_capacity).unwrap_err(),
-            ClientAuthError::InvalidOperation
-        );
     }
 
     #[test]
@@ -1981,51 +1985,33 @@ mod retention_tests {
         );
 
         // Conservative JSON upper bound: every retained token may carry 32 maximum-length
-        // scopes plus all fixed maximum-length coordinates; operations/replays receive similarly
-        // padded bounds. This intentionally overcounts punctuation and map keys.
+        // scopes plus all fixed maximum-length coordinates; assertion replays receive similarly
+        // padded bounds. Operation receipts live only in the store, outside sealed authority.
         let token_bytes = (32 + 12) * MAX_CONSUMER_IDENTIFIER_BYTES + 2_048;
-        let operation_bytes = 12 * MAX_CONSUMER_IDENTIFIER_BYTES + 1_024;
         let replay_bytes = 4 * MAX_CONSUMER_IDENTIFIER_BYTES + 512;
         let worst_case = MAX_RETAINED_TOKENS * token_bytes
-            + MAX_RETAINED_OPERATIONS * operation_bytes
             + MAX_RETAINED_ASSERTIONS * replay_bytes
             + 4 * 1024 * 1024;
         assert!(worst_case < ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
     }
 
     #[test]
-    fn operation_window_prunes_only_beyond_horizon_and_refuses_capacity_and_rollback() {
+    fn operation_window_preserves_time_boundaries_without_retaining_receipts() {
         let mut authority = ClientAuthAuthority::new();
         authority.state.retention_policy = Some(policy());
-        let prepare = |authority: &mut ClientAuthAuthority, key_byte: char, created_at, now| {
-            authority.prepare_operation(OperationPreparation {
-                operation_id: key_byte.to_string().repeat(64),
-                client_id: "client-one".to_owned(),
-                application_id: "application-one".to_owned(),
-                tenant_id: "tenant-one".to_owned(),
-                operation_kind: "submit".to_owned(),
-                idempotency_key: format!("key-{key_byte}-opaque-value-001"),
-                fingerprint: format!("sha256:{}", key_byte.to_string().repeat(64)),
-                result_sha256: format!("sha256:{}", "f".repeat(64)),
-                created_at_unix_seconds: created_at,
-                now,
-            })
-        };
-        prepare(&mut authority, 'a', 100, 100).unwrap();
-        prepare(&mut authority, 'b', 100, 100).unwrap();
+        assert_eq!(authority.prepare_operation(100, 100).unwrap(), 0);
+        assert_eq!(authority.prepare_operation(111, 711).unwrap(), 101);
         assert_eq!(
-            prepare(&mut authority, 'c', 100, 100).unwrap_err(),
-            ClientAuthError::OperationCapacity
+            authority.prepare_operation(110, 711).unwrap_err(),
+            ClientAuthError::OperationStale
         );
-        // At 711 the proven cutoff is 101, so both creation-time-100 entries may be removed.
-        prepare(&mut authority, 'd', 711, 711).unwrap();
-        assert_eq!(authority.state.operations.len(), 1);
+        assert_eq!(authority.prepare_operation(721, 711).unwrap(), 101);
         assert_eq!(
-            prepare(&mut authority, 'e', 100, 711).unwrap_err(),
+            authority.prepare_operation(722, 711).unwrap_err(),
             ClientAuthError::OperationStale
         );
         assert_eq!(
-            authority.observe_service_time(710).unwrap_err(),
+            authority.prepare_operation(710, 710).unwrap_err(),
             ClientAuthError::ClockRollback
         );
     }

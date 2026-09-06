@@ -94,6 +94,18 @@ pub enum AuthzError {
         ceiling: u64,
     },
 
+    /// The application's last ordinary policy version has already been activated. The u64
+    /// version domain is finite: there is no successor below the ceiling, and lowering the
+    /// ceiling is not a rotation. Continued rotation requires a new versioned authority.
+    #[error(
+        "policy version domain for application {application} is exhausted at ordinary version {highest}; last ordinary version is {last_ordinary}"
+    )]
+    PolicyVersionDomainExhausted {
+        application: String,
+        highest: u64,
+        last_ordinary: u64,
+    },
+
     /// A rule named an application other than the set's own. A set is scoped to exactly one
     /// application; a stray rule would be evaluated for traffic it was not written for.
     #[error("rule {rule} names application {found}, but its policy set is scoped to {expected}")]

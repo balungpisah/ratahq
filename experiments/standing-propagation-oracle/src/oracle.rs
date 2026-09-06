@@ -38,6 +38,66 @@ struct DependencyGroup {
     routes: BTreeMap<RouteKey, Rational>,
 }
 
+/// Immutable implementation ceilings for the legacy raw oracle. A manifest's own
+/// `resource_budget` is intersected with these values by [`effective_resource_budget`]; no
+/// input can raise them. They bound work and retained state, not correctness.
+pub const MAX_NODES_CEILING: usize = 100_000;
+pub const MAX_EDGES_CEILING: usize = 1_000_000;
+pub const MAX_TRACE_ATOMS_CEILING: usize = 10_000_000;
+pub const MAX_ITERATIONS_CEILING: u32 = 10_000;
+/// Longest identifier (node coordinate, edge id, key, class, epoch, digest) the oracle admits.
+pub const MAX_IDENTIFIER_BYTES: usize = 256;
+
+/// The budget the oracle actually enforces: each declared value intersected with its ceiling.
+pub fn effective_resource_budget(manifest: &Manifest) -> crate::model::ResourceBudget {
+    let declared = &manifest.resource_budget;
+    crate::model::ResourceBudget {
+        max_nodes: declared.max_nodes.min(MAX_NODES_CEILING),
+        max_edges: declared.max_edges.min(MAX_EDGES_CEILING),
+        max_trace_atoms: declared.max_trace_atoms.min(MAX_TRACE_ATOMS_CEILING),
+        max_iterations: declared.max_iterations.min(MAX_ITERATIONS_CEILING),
+    }
+}
+
+/// Expansion work charged *before* an expanded atom is built or inserted, so a manifest cannot
+/// force allocation of a map that only a later check would refuse.
+struct TraceWorkBudget {
+    maximum: usize,
+    charged: usize,
+}
+
+impl TraceWorkBudget {
+    fn new(maximum: usize) -> Self {
+        Self {
+            maximum,
+            charged: 0,
+        }
+    }
+
+    fn charge(&mut self, atoms: usize) -> Result<(), OracleError> {
+        self.charged = self.charged.checked_add(atoms).ok_or_else(|| {
+            OracleError::Resource("trace work accounting overflowed the host size".into())
+        })?;
+        if self.charged > self.maximum {
+            return Err(OracleError::Resource(format!(
+                "{} cumulative trace atoms charged before expansion exceed max_trace_atoms {}",
+                self.charged, self.maximum
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn require_identifier_bytes(name: &str, value: &str) -> Result<(), OracleError> {
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        return Err(OracleError::Resource(format!(
+            "{name} is {} bytes and exceeds the {MAX_IDENTIFIER_BYTES}-byte identifier ceiling",
+            value.len()
+        )));
+    }
+    Ok(())
+}
+
 pub fn execute(manifest: &Manifest) -> Result<ArtifactEnvelope, OracleError> {
     let node_index = validate(manifest)?;
     let (anchor_vector, anchor_entries) = build_anchors(manifest, &node_index)?;
@@ -75,6 +135,7 @@ pub fn execute(manifest: &Manifest) -> Result<ArtifactEnvelope, OracleError> {
         stop_reason,
         actual_depth,
     };
+    require_artifact_encodable(&artifact)?;
     let canonical = serde_json::to_vec(&artifact)?;
     let digest = Sha256::digest(canonical);
     Ok(ArtifactEnvelope {
@@ -115,41 +176,64 @@ fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Node>, OracleError> 
         if value.trim().is_empty() {
             return Err(OracleError::Invalid(format!("{name} must be pinned")));
         }
+        require_identifier_bytes(name, value)?;
     }
     if manifest.nodes.is_empty() {
         return Err(OracleError::Invalid("at least one node is required".into()));
     }
-    if manifest.nodes.len() > manifest.resource_budget.max_nodes {
+    let budget = effective_resource_budget(manifest);
+    if manifest.nodes.len() > budget.max_nodes {
         return Err(OracleError::Resource(format!(
-            "{} nodes exceed max_nodes {}",
+            "{} nodes exceed max_nodes {} (declared {}, ceiling {MAX_NODES_CEILING})",
             manifest.nodes.len(),
+            budget.max_nodes,
             manifest.resource_budget.max_nodes
         )));
     }
-    if manifest.edges.len() > manifest.resource_budget.max_edges {
+    if manifest.edges.len() > budget.max_edges {
         return Err(OracleError::Resource(format!(
-            "{} edges exceed max_edges {}",
+            "{} edges exceed max_edges {} (declared {}, ceiling {MAX_EDGES_CEILING})",
             manifest.edges.len(),
+            budget.max_edges,
             manifest.resource_budget.max_edges
         )));
     }
-    if manifest.resource_budget.max_trace_atoms == 0 {
+    if budget.max_trace_atoms == 0 {
         return Err(OracleError::Invalid(
             "max_trace_atoms must be positive".into(),
         ));
     }
-    if manifest.resource_budget.max_iterations == 0
-        || manifest.parameters.max_contributing_depth > manifest.resource_budget.max_iterations
+    if budget.max_iterations == 0
+        || manifest.parameters.max_contributing_depth > budget.max_iterations
     {
         return Err(OracleError::Resource(format!(
-            "max_contributing_depth {} exceeds max_iterations {}",
-            manifest.parameters.max_contributing_depth, manifest.resource_budget.max_iterations
+            "max_contributing_depth {} exceeds max_iterations {} (declared {}, ceiling \
+             {MAX_ITERATIONS_CEILING})",
+            manifest.parameters.max_contributing_depth,
+            budget.max_iterations,
+            manifest.resource_budget.max_iterations
         )));
+    }
+    for (name, value) in manifest
+        .parameters
+        .canonical_principal_budgets
+        .keys()
+        .map(|key| ("canonical_principal_budgets key", key))
+        .chain(
+            manifest
+                .parameters
+                .dependency_discounts
+                .keys()
+                .map(|key| ("dependency_discounts key", key)),
+        )
+    {
+        require_identifier_bytes(name, value)?;
     }
 
     let mut nodes = BTreeMap::new();
     let mut principal_accounting = BTreeMap::<String, (String, String)>::new();
     let mut budget_classes = BTreeMap::<String, String>::new();
+    let mut grouped_budgets = BTreeMap::<GroupedControlIdentity, String>::new();
     for node in &manifest.nodes {
         for (name, value) in [
             ("coordinate", &node.coordinate),
@@ -170,6 +254,7 @@ fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Node>, OracleError> 
                     node.coordinate
                 )));
             }
+            require_identifier_bytes(&format!("node {name}"), value)?;
         }
         require_positive_unit(&node.clip_cap, "node clip_cap")?;
         if nodes
@@ -224,6 +309,15 @@ fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Node>, OracleError> 
                     &node.budget_class,
                     "common-control",
                 )?;
+                bind_grouped_budget(
+                    &mut grouped_budgets,
+                    GroupedControlIdentity::Common {
+                        group: control_group_key.clone(),
+                        epoch: control_epoch.clone(),
+                    },
+                    &node.budget_key,
+                    &node.coordinate,
+                )?;
             }
             crate::model::ControlDisposition::ProvisionalOrContested {
                 identity_resolution_case,
@@ -235,6 +329,15 @@ fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Node>, OracleError> 
                     case_epoch,
                     &node.budget_class,
                     "provisional-or-contested",
+                )?;
+                bind_grouped_budget(
+                    &mut grouped_budgets,
+                    GroupedControlIdentity::Provisional {
+                        case: identity_resolution_case.clone(),
+                        epoch: case_epoch.clone(),
+                    },
+                    &node.budget_key,
+                    &node.coordinate,
                 )?;
             }
             crate::model::ControlDisposition::AuthorizedOpaqueGroup {
@@ -248,8 +351,21 @@ fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Node>, OracleError> 
                     &node.budget_class,
                     "authorized-opaque-control",
                 )?;
+                bind_grouped_budget(
+                    &mut grouped_budgets,
+                    GroupedControlIdentity::Opaque {
+                        key: opaque_control_key.clone(),
+                        epoch: control_epoch.clone(),
+                    },
+                    &node.budget_key,
+                    &node.coordinate,
+                )?;
             }
             crate::model::ControlDisposition::UnknownOrUnavailable { reason_class } => {
+                require_identifier_bytes(
+                    &format!("node {} reason_class", node.coordinate),
+                    reason_class,
+                )?;
                 return Err(OracleError::Refused(format!(
                     "node {} has unknown-or-unavailable control: {}",
                     node.coordinate, reason_class
@@ -281,6 +397,9 @@ fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Node>, OracleError> 
                 "anchor group and dependency must be explicit".into(),
             ));
         }
+        require_identifier_bytes("anchor node", &anchor.node)?;
+        require_identifier_bytes("anchor_group", &anchor.anchor_group)?;
+        require_identifier_bytes("anchor dependency_id", &anchor.dependency_id)?;
         require_positive(&anchor.raw_weight, "anchor raw_weight")?;
     }
 
@@ -292,6 +411,21 @@ fn validate(manifest: &Manifest) -> Result<BTreeMap<String, Node>, OracleError> 
                 "duplicate edge_id {}",
                 edge.edge_id
             )));
+        }
+        for (name, value) in [
+            ("edge_id", &edge.edge_id),
+            ("edge_type", &edge.edge_type),
+            ("semantic_path_id", &edge.semantic_path_id),
+            ("path_authority_digest", &edge.path_authority_digest),
+            ("dependency_id", &edge.dependency_id),
+            ("dependency_class", &edge.dependency_class),
+            ("influence_principal", &edge.influence_principal),
+            ("budget_key", &edge.budget_key),
+        ] {
+            require_identifier_bytes(&format!("edge {name}"), value)?;
+        }
+        for predecessor in &edge.allowed_predecessor_path_ids {
+            require_identifier_bytes("edge allowed_predecessor_path_id", predecessor)?;
         }
         if !edge.eligible_affirmative {
             return Err(OracleError::Refused(format!(
@@ -722,14 +856,12 @@ fn iterate(
     let transition_factor = &one_minus_rho * delta;
     let distance_factor = &one_minus_rho * &one_minus_delta;
 
+    let max_trace_atoms = effective_resource_budget(manifest).max_trace_atoms;
+    let mut work = TraceWorkBudget::new(max_trace_atoms);
+    work.charge(anchor_entries.len())?;
     let mut current = restart_atoms(anchor_entries, rho);
     let mut consumed_trace_atoms = 0;
-    enforce_trace_budget(
-        &current,
-        &[],
-        manifest.resource_budget.max_trace_atoms,
-        &mut consumed_trace_atoms,
-    )?;
+    enforce_trace_budget(&current, &[], max_trace_atoms, &mut consumed_trace_atoms)?;
     let initial_node_ledgers = node_ledgers(nodes, &current);
     let initial_full = Rational::sum(initial_node_ledgers.iter().map(|node| &node.value));
     if initial_full != *rho {
@@ -759,6 +891,7 @@ fn iterate(
     let mut actual_depth = 0;
     for depth in 1..=manifest.parameters.max_contributing_depth {
         let previous_values = values(&current);
+        work.charge(anchor_entries.len())?;
         let mut y = restart_atoms(anchor_entries, rho);
         let mut distance_atoms = AtomMap::new();
         let mut row_atoms = AtomMap::new();
@@ -769,9 +902,11 @@ fn iterate(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             for (trace, mass) in atoms {
+                work.charge(1)?;
                 add_atom(&mut distance_atoms, trace.clone(), mass * &distance_factor);
                 let row_sum = row_sums.get(source).cloned().unwrap_or_else(Rational::zero);
                 let missing_row = &Rational::one() - &row_sum;
+                work.charge(1)?;
                 add_atom(
                     &mut row_atoms,
                     trace.clone(),
@@ -798,6 +933,7 @@ fn iterate(
                             route.route.semantic_path_id
                         )));
                     }
+                    work.charge(1)?;
                     let mut next_trace = trace.clone();
                     next_trace.hops.push(source_hop(route));
                     let propagated =
@@ -822,6 +958,7 @@ fn iterate(
             let lost_scale = &Rational::one() - &scale;
             let mut kept_atoms = AtomMap::new();
             for (trace, mass) in atoms {
+                work.charge(2)?;
                 add_atom(&mut kept_atoms, trace.clone(), &mass * &scale);
                 add_atom(&mut clip_atoms, trace, &mass * &lost_scale);
             }
@@ -834,12 +971,7 @@ fn iterate(
             sink_ledger("row", row_atoms),
             sink_ledger("clip", clip_atoms),
         ];
-        enforce_trace_budget(
-            &next,
-            &sinks,
-            manifest.resource_budget.max_trace_atoms,
-            &mut consumed_trace_atoms,
-        )?;
+        enforce_trace_budget(&next, &sinks, max_trace_atoms, &mut consumed_trace_atoms)?;
         let ledgers = node_ledgers(nodes, &next);
         let node_total = Rational::sum(ledgers.iter().map(|node| &node.value));
         let sink_total = Rational::sum(sinks.iter().map(|sink| &sink.value));
@@ -941,6 +1073,8 @@ fn require_group_fields(
             "node {coordinate} has an incomplete control disposition"
         )));
     }
+    require_identifier_bytes(&format!("node {coordinate} control key"), key)?;
+    require_identifier_bytes(&format!("node {coordinate} control_epoch"), epoch)?;
     if budget_class != required_class {
         return Err(OracleError::Invalid(format!(
             "node {coordinate} control disposition requires budget class {required_class}"
@@ -1072,4 +1206,100 @@ fn require_positive(value: &Rational, name: &str) -> Result<(), OracleError> {
 fn require_positive_unit(value: &Rational, name: &str) -> Result<(), OracleError> {
     require_unit(value, name)?;
     require_positive(value, name)
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum GroupedControlIdentity {
+    Common { group: String, epoch: String },
+    Provisional { case: String, epoch: String },
+    Opaque { key: String, epoch: String },
+}
+
+fn bind_grouped_budget(
+    grouped_budgets: &mut BTreeMap<GroupedControlIdentity, String>,
+    identity: GroupedControlIdentity,
+    budget_key: &str,
+    coordinate: &str,
+) -> Result<(), OracleError> {
+    match grouped_budgets.get(&identity) {
+        Some(existing) if existing != budget_key => {
+            return Err(OracleError::Invalid(format!(
+                "declared control group for node {coordinate} is split across budget keys"
+            )));
+        }
+        Some(_) => {}
+        None => {
+            grouped_budgets.insert(identity, budget_key.into());
+        }
+    }
+    Ok(())
+}
+
+fn require_encodable(value: &Rational, context: &str) -> Result<(), OracleError> {
+    if value.is_encodable() {
+        Ok(())
+    } else {
+        Err(OracleError::DerivedValueUnencodable {
+            context: context.into(),
+        })
+    }
+}
+
+fn require_artifact_encodable(artifact: &OracleArtifact) -> Result<(), OracleError> {
+    require_encodable(&artifact.contraction_l1, "contraction_l1")?;
+    for weight in artifact.anchor_vector.values() {
+        require_encodable(weight, "anchor vector")?;
+    }
+    for route in &artifact.routes {
+        require_encodable(&route.retained_weight, "retained route weight")?;
+        require_encodable(&route.dependency_allocation, "dependency allocation")?;
+        require_encodable(&route.discounted_weight, "discounted weight")?;
+        require_encodable(
+            &route.principal_budgeted_weight,
+            "principal-budgeted weight",
+        )?;
+    }
+    for sink in &artifact.dependency_sinks {
+        require_encodable(&sink.copy_loss, "dependency copy loss")?;
+        require_encodable(&sink.allocation_loss, "dependency allocation loss")?;
+        require_encodable(&sink.discount_loss, "dependency discount loss")?;
+    }
+    for sink in &artifact.principal_budget_sinks {
+        require_encodable(&sink.input_mass, "principal budget input mass")?;
+        require_encodable(&sink.allocated_mass, "principal budget allocated mass")?;
+        require_encodable(&sink.clipped_mass, "principal budget clipped mass")?;
+        require_encodable(&sink.unused_budget, "principal unused budget")?;
+    }
+    for entry in &artifact.transition_matrix {
+        require_encodable(&entry.weight, "transition matrix weight")?;
+    }
+    for iteration in &artifact.iterations {
+        require_encodable(&iteration.delta_l1, "iteration delta_l1")?;
+        require_encodable(&iteration.residual_bound, "iteration residual bound")?;
+        require_encodable(&iteration.conservation_left, "iteration conservation left")?;
+        require_encodable(
+            &iteration.conservation_right,
+            "iteration conservation right",
+        )?;
+        require_encodable(&iteration.full_mass, "iteration full mass")?;
+        require_encodable(&iteration.anchor_origin, "iteration anchor origin")?;
+        require_encodable(&iteration.depth_positive, "iteration depth positive")?;
+        for ledger in &iteration.nodes {
+            require_encodable(&ledger.value, "node ledger value")?;
+            require_encodable(&ledger.anchor_origin, "node ledger anchor origin")?;
+            require_encodable(&ledger.depth_positive, "node ledger depth positive")?;
+            for atom in &ledger.atoms {
+                require_encodable(&atom.mass, "trace atom mass")?;
+            }
+        }
+        for sink in &iteration.sinks {
+            require_encodable(&sink.value, "sink ledger value")?;
+            require_encodable(&sink.anchor_origin, "sink ledger anchor origin")?;
+            require_encodable(&sink.depth_positive, "sink ledger depth positive")?;
+            for atom in &sink.atoms {
+                require_encodable(&atom.mass, "sink trace atom mass")?;
+            }
+        }
+    }
+    Ok(())
 }

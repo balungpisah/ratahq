@@ -24,7 +24,8 @@
 //!
 //! [`IdentityRegister::create_or_bind`] never revives a relation. When a pair-reserving
 //! membership already exists it returns that membership's safe status — linking the presented
-//! key if the key is free — and stops. Reactivation is
+//! key if the key is free and the membership still admits attachment (departure has not
+//! committed) — and stops. Reactivation is
 //! [`IdentityRegister::transition_membership`] with [`MembershipTransition::Reactivate`],
 //! which exists only for `suspended` and requires the adjudicator role.
 
@@ -56,14 +57,19 @@ use crate::{
     snapshot::{SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey},
 };
 
-/// Every monotonic counter in this aggregate is bounded by `u64::MAX`. A counter parked at or
-/// near its ceiling is refused at restore and every advance is `checked_add`-guarded and
-/// pre-validated before any mutation, so no command can panic, wrap to a reused value, or
-/// leave a partial mutation behind on overflow.
+/// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
+/// counter parked at the ceiling, so producers refuse the advance that would publish
+/// unrestorable `MAX`. Every advance is `checked_add`-guarded and pre-validated before any
+/// mutation, so no command can panic, wrap to a reused value, leave a partial mutation behind
+/// on overflow, or seal a snapshot that cannot restart.
 fn checked_advance(value: u64, counter: &'static str) -> Result<u64, IdentityError> {
-    value
+    let next = value
         .checked_add(1)
-        .ok_or(IdentityError::OrdinalCeilingReached { counter })
+        .ok_or(IdentityError::OrdinalCeilingReached { counter })?;
+    if next == u64::MAX {
+        return Err(IdentityError::OrdinalCeilingReached { counter });
+    }
+    Ok(next)
 }
 
 /// The recorded create-or-bind branch. Exactly one is chosen and journalled per ceremony.
@@ -258,9 +264,11 @@ pub struct SplitAuthorization {
 /// The Identity owner's aggregate.
 ///
 /// Serializing the register serializes operator-internal state, including the
-/// [`HandleDerivationKey`]. A store adapter must hold it under approved custody and must
-/// never expose the register's serialized form to an application; the application-facing
-/// forms are [`ApplicationMembershipView`] and [`ResolutionOutcome`].
+/// [`HandleDerivationKey`]. That payload is the custody envelope: snapshot signing proves
+/// integrity of the bytes, not confidentiality, and a store adapter must hold it under
+/// approved custody and must never expose the register's serialized form to an application;
+/// the application-facing forms are [`ApplicationMembershipView`] and [`ResolutionOutcome`].
+/// `Debug` of the key (and of a sealed snapshot) redacts the secret so logs cannot print it.
 ///
 /// It deliberately does not derive `Deserialize`. A derived deserializer would trust arbitrary
 /// bytes to reconstruct the live aggregate, letting a crafted snapshot install duplicate or
@@ -272,6 +280,7 @@ pub struct SplitAuthorization {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct IdentityRegister {
     operator: OperatorPrincipal,
+    #[serde(serialize_with = "crate::domain::serialize_handle_derivation_key")]
     handle_key: HandleDerivationKey,
     applications: BTreeMap<ApplicationId, TenantId>,
     /// `provider_kind|canonical_issuer -> adapter`. Registered configuration: a login can only
@@ -304,6 +313,7 @@ pub struct IdentityRegister {
 #[serde(deny_unknown_fields)]
 struct RegisterSnapshot {
     operator: OperatorPrincipal,
+    #[serde(deserialize_with = "crate::domain::deserialize_handle_derivation_key")]
     handle_key: HandleDerivationKey,
     applications: BTreeMap<ApplicationId, TenantId>,
     provider_adapters: BTreeMap<String, StoredProviderAdapter>,
@@ -348,6 +358,9 @@ impl IdentityRegister {
     }
 
     /// Seal the register for persistence under a custody-held signing key.
+    ///
+    /// The sealed bytes include the handle-derivation key in plaintext. The signature proves
+    /// integrity, not confidentiality; the store adapter is the custody boundary.
     pub fn seal(&self, signer: &SnapshotSigner) -> Result<SealedRegisterSnapshot, IdentityError> {
         let snapshot =
             serde_json::to_vec(self).map_err(|error| IdentityError::RecordSerialization {
@@ -703,6 +716,12 @@ impl IdentityRegister {
                 return refuse(format!(
                     "membership {} names unknown subject {}",
                     membership.membership_id, membership.subject
+                ));
+            }
+            if let Err(error) = self.revalidate_tenant(membership) {
+                return refuse(format!(
+                    "membership {} tenant does not match the registered application: {error}",
+                    membership.membership_id
                 ));
             }
             let expected = MembershipHandle::derive(
@@ -1095,7 +1114,9 @@ impl IdentityRegister {
     // -----------------------------------------------------------------------------------
 
     /// The one create-or-bind ceremony. OAuth and direct signup both enter here and exactly
-    /// one branch is recorded.
+    /// one branch is recorded. The whole ceremony runs on a working clone published only on
+    /// complete success, and key availability plus every ordinal, epoch, revision, and event
+    /// budget is proved before the first mutation.
     pub fn create_or_bind(
         &mut self,
         cap: &RoleCapability,
@@ -1109,6 +1130,18 @@ impl IdentityRegister {
         request
             .authenticated
             .require_application(&request.application)?;
+        let _tenant = self.owning_tenant(&request.application)?;
+        let mut working = self.clone();
+        let record = working.apply_create_or_bind(cap, request)?;
+        *self = working;
+        Ok(record)
+    }
+
+    fn apply_create_or_bind(
+        &mut self,
+        cap: &RoleCapability,
+        request: CreateOrBindRequest,
+    ) -> Result<CeremonyRecord, IdentityError> {
         let tenant = self.owning_tenant(&request.application)?;
 
         match request.branch.clone() {
@@ -1210,7 +1243,8 @@ impl IdentityRegister {
         self.require_sequence_headroom(3)?;
 
         // Create is disjoint: an existing pair-reserving membership is reported, and the
-        // presented key is linked if it is free. Nothing is reactivated.
+        // presented key is linked if it is free and the membership still admits attachment.
+        // Departure has committed at `leaving`, so attach refuses there.
         if let Some(existing) = self
             .pair_reservations
             .get(&pair_key(&subject, &request.application))
@@ -1270,6 +1304,10 @@ impl IdentityRegister {
             });
         }
 
+        let presented = request.authenticated.key().canonical();
+        if self.key_reservations.contains_key(&presented) {
+            return Err(IdentityError::BindingKeyReserved { key: presented });
+        }
         let binding_state = if person.uncertainty().is_some() {
             BindingState::Quarantined
         } else {
@@ -1522,6 +1560,9 @@ impl IdentityRegister {
 
     /// Activate the person's one proposed participation epoch after its decision manifest is
     /// complete. No membership becomes active before this.
+    ///
+    /// The person and journal counters are preflighted before the state change, so a typed
+    /// refusal cannot publish either half of the state-plus-event transaction.
     pub fn activate_participation_epoch(
         &mut self,
         cap: &RoleCapability,
@@ -1563,6 +1604,9 @@ impl IdentityRegister {
 
     /// Adjudicate a provisional root as this human's canonical record, after the declared
     /// duplicate review. It is never automatic and never a side effect of activity.
+    ///
+    /// The person and journal counters are preflighted before the state change, so a typed
+    /// refusal cannot publish either half of the state-plus-event transaction.
     pub fn canonicalize_person(
         &mut self,
         cap: &RoleCapability,
@@ -1615,6 +1659,9 @@ impl IdentityRegister {
     /// Open a suspected-duplicate or contested case against a person. The membership is not
     /// silently downgraded here: the adjudicator applies the exact risk decision through
     /// [`Self::transition_membership`].
+    ///
+    /// The person and journal counters are preflighted before the case change, so a typed
+    /// refusal cannot publish either half of the state-plus-event transaction.
     pub fn open_resolution_case(
         &mut self,
         cap: &RoleCapability,
@@ -1663,6 +1710,9 @@ impl IdentityRegister {
 
     /// Close the person's open case. The person returns to `settled`; portable influence
     /// becomes available again only if every other predicate also passes.
+    ///
+    /// The person and journal counters are preflighted before the case change, so a typed
+    /// refusal cannot publish either half of the state-plus-event transaction.
     pub fn close_resolution_case(
         &mut self,
         cap: &RoleCapability,
@@ -1705,7 +1755,8 @@ impl IdentityRegister {
 
     /// Record a compromise of person control: control moves to `compromised`, every
     /// pair-reserving membership is suspended, and every live binding is quarantined under
-    /// the exhaustive dependency fence.
+    /// the exhaustive dependency fence. The whole command runs on a working clone after
+    /// preflighting every person/membership/binding epoch, revision, and event budget.
     pub fn record_compromise(
         &mut self,
         cap: &RoleCapability,
@@ -1720,9 +1771,19 @@ impl IdentityRegister {
             ],
             "record-compromise",
         )?;
-        // One control event plus every event the exhaustive subject fence will journal.
-        let budget = 1 + self.fence_event_budget(subject, true);
-        self.require_sequence_headroom(budget)?;
+        let mut working = self.clone();
+        working.apply_record_compromise(cap, subject, reason_class)?;
+        *self = working;
+        Ok(())
+    }
+
+    fn apply_record_compromise(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        self.preflight_compromise(subject)?;
         let person = self.person_mut(subject)?;
         let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
         let before = person.control;
@@ -1745,7 +1806,16 @@ impl IdentityRegister {
         self.fence_subject(cap, subject, reason_class, true)
     }
 
-    /// Begin a recovery ceremony. Control is held, not restored; nothing reactivates here.
+    /// Hold control while an independently authenticated recovery is adjudicated.
+    ///
+    /// This is an administrative Identity-ledger transition, not passkey authentication.
+    /// [`RoleCapability`] proves only authority to request this state change; this crate does
+    /// not verify a credential or recovery ceremony. An owning service must perform and bind
+    /// that authentication before invoking this command. Nothing is restored or reactivated
+    /// here.
+    ///
+    /// The person and journal counters are preflighted before the control change, so a typed
+    /// refusal cannot publish either half of the state-plus-event transaction.
     pub fn begin_recovery(
         &mut self,
         cap: &RoleCapability,
@@ -1783,6 +1853,11 @@ impl IdentityRegister {
     ///
     /// It creates no second person, revives no terminal membership, and reactivates nothing.
     /// A suspended membership stays suspended until a separately authorized reactivation.
+    ///
+    /// This is an administrative Identity-ledger adjudication, not proof that a passkey or
+    /// other authenticator was verified. The adjudicator capability authorizes this ledger
+    /// transition only; an owning service must independently verify and bind any required
+    /// recovery ceremony before invoking it.
     ///
     /// Recovery mutates one person and every one of its live relations, so it holds the same
     /// all-or-nothing discipline as merge and split: EVERY counter it will advance — the person
@@ -1912,6 +1987,26 @@ impl IdentityRegister {
         transition: MembershipTransition,
         reason_class: &str,
     ) -> Result<MembershipState, IdentityError> {
+        if matches!(
+            transition,
+            MembershipTransition::Leave | MembershipTransition::CloseTermination
+        ) {
+            let mut working = self.clone();
+            let after =
+                working.apply_leave_or_close(cap, membership_id, transition, reason_class)?;
+            *self = working;
+            return Ok(after);
+        }
+        self.apply_single_membership_transition(cap, membership_id, transition, reason_class)
+    }
+
+    fn apply_single_membership_transition(
+        &mut self,
+        cap: &RoleCapability,
+        membership_id: &MembershipId,
+        transition: MembershipTransition,
+        reason_class: &str,
+    ) -> Result<MembershipState, IdentityError> {
         require_capability(
             cap,
             required_membership_roles(transition),
@@ -2029,9 +2124,76 @@ impl IdentityRegister {
         Ok(())
     }
 
+    fn apply_leave_or_close(
+        &mut self,
+        cap: &RoleCapability,
+        membership_id: &MembershipId,
+        transition: MembershipTransition,
+        reason_class: &str,
+    ) -> Result<MembershipState, IdentityError> {
+        let membership = self
+            .memberships
+            .get(membership_id)
+            .ok_or_else(|| IdentityError::UnknownMembership {
+                membership: membership_id.to_string(),
+            })?
+            .clone();
+        next_membership_state(membership.state, transition).ok_or(
+            IdentityError::InvalidMembershipTransition {
+                membership: membership_id.to_string(),
+                from: membership.state.as_token(),
+                transition: transition.as_token(),
+            },
+        )?;
+        let live = self.live_bindings_of(membership_id);
+        checked_advance(membership.membership_epoch, "membership-epoch")?;
+        self.preflight_revoke_bindings(membership_id)?;
+        self.require_sequence_headroom(1 + live.len() as u64)?;
+        match transition {
+            MembershipTransition::CloseTermination => {
+                for binding_id in &live {
+                    self.transition_binding(
+                        cap,
+                        binding_id,
+                        BindingTransition::Revoke,
+                        "departure-fence",
+                    )?;
+                }
+                self.apply_single_membership_transition(
+                    cap,
+                    membership_id,
+                    transition,
+                    reason_class,
+                )
+            }
+            MembershipTransition::Leave => {
+                let after = self.apply_single_membership_transition(
+                    cap,
+                    membership_id,
+                    transition,
+                    reason_class,
+                )?;
+                for binding_id in &live {
+                    self.transition_binding(
+                        cap,
+                        binding_id,
+                        BindingTransition::Revoke,
+                        "departure-fence",
+                    )?;
+                }
+                Ok(after)
+            }
+            _ => Err(IdentityError::InvalidMembershipTransition {
+                membership: membership_id.to_string(),
+                from: membership.state.as_token(),
+                transition: transition.as_token(),
+            }),
+        }
+    }
+
     /// Commit an authorized terminal departure: `-> leaving`, then every binding is revoked
     /// and every dependency fenced. The person and its memberships in other applications are
-    /// untouched.
+    /// untouched. Direct [`MembershipTransition::Leave`] uses the same fence.
     pub fn leave_application(
         &mut self,
         cap: &RoleCapability,
@@ -2045,27 +2207,17 @@ impl IdentityRegister {
             .ok_or_else(|| IdentityError::UnknownMembership {
                 membership: pair_key(subject, application),
             })?;
-        // One departure transition plus one revoke per binding the departure will fence.
-        self.require_sequence_headroom(1 + self.live_bindings_of(&membership_id).len() as u64)?;
         self.transition_membership(
             cap,
             &membership_id,
             MembershipTransition::Leave,
             "authorized-departure",
         )?;
-        for binding_id in self.live_bindings_of(&membership_id) {
-            self.transition_binding(
-                cap,
-                &binding_id,
-                BindingTransition::Revoke,
-                "departure-fence",
-            )?;
-        }
         Ok(membership_id)
     }
 
-    /// Close a fenced departure as `terminated`. The ID and handle remain historical and can
-    /// never become current again.
+    /// Close a fenced departure as `terminated`. Remaining live bindings are revoked
+    /// atomically with the terminal transition so a leftover attach cannot keep a key.
     pub fn close_departure(
         &mut self,
         cap: &RoleCapability,
@@ -2186,10 +2338,7 @@ impl IdentityRegister {
         // holds its pair reservation and has not committed to departure. Quarantine and the
         // terminal edges stay available in every membership state: fencing and releasing a
         // binding must never be blocked by the state of the relation it hangs off.
-        if after == BindingState::Active
-            && (!membership.state.is_pair_reserving()
-                || membership.state == MembershipState::Leaving)
-        {
+        if after == BindingState::Active && !membership.state.admits_attach_or_restore_binding() {
             return Err(IdentityError::BindingMembershipStateIllegal {
                 binding: binding_id.to_string(),
                 membership: membership.membership_id.to_string(),
@@ -2957,7 +3106,7 @@ impl IdentityRegister {
         // `u64::MAX` and the rejoin after that overflowed — a panic in debug, a wrap to a
         // reused handle-derivation input in release. It is now checked, and the allocation
         // additionally stops one short of the ceiling so the register it produces is still
-        // restorable: a membership parked at `u64::MAX` is refused by `validate_invariants`.
+        // restorable: producers refuse the advance that would park a counter at `u64::MAX`.
         // Both checks run before any mutation, so a ceiling refusal leaves nothing behind.
         let rejoin_ordinal = match self
             .memberships
@@ -3066,7 +3215,7 @@ impl IdentityRegister {
             .ok_or_else(|| IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
             })?;
-        if !membership.state.is_pair_reserving() {
+        if !membership.state.admits_attach_or_restore_binding() {
             return Err(IdentityError::InvalidMembershipTransition {
                 membership: membership_id.to_string(),
                 from: membership.state.as_token(),
@@ -3178,11 +3327,18 @@ impl IdentityRegister {
     /// never journalled the registration at all. Every mutating command now proves its journal
     /// budget here first, so a ceiling refusal mutates nothing and leaves nothing installed.
     fn require_sequence_headroom(&self, events: u64) -> Result<(), IdentityError> {
-        self.next_sequence.checked_add(events).map(|_| ()).ok_or(
-            IdentityError::OrdinalCeilingReached {
+        let next =
+            self.next_sequence
+                .checked_add(events)
+                .ok_or(IdentityError::OrdinalCeilingReached {
+                    counter: "sequence",
+                })?;
+        if next == u64::MAX {
+            return Err(IdentityError::OrdinalCeilingReached {
                 counter: "sequence",
-            },
-        )
+            });
+        }
+        Ok(())
     }
 
     /// How many events [`Self::fence_subject`] will journal for this subject right now. It is
@@ -3213,15 +3369,65 @@ impl IdentityRegister {
             .sum()
     }
 
+    fn preflight_revoke_bindings(&self, membership_id: &MembershipId) -> Result<(), IdentityError> {
+        let membership = self.memberships.get(membership_id).ok_or_else(|| {
+            IdentityError::UnknownMembership {
+                membership: membership_id.to_string(),
+            }
+        })?;
+        let mut binding_epoch = membership.binding_epoch;
+        for binding_id in self.live_bindings_of(membership_id) {
+            let binding =
+                self.bindings
+                    .get(&binding_id)
+                    .ok_or_else(|| IdentityError::UnknownBinding {
+                        binding: binding_id.to_string(),
+                    })?;
+            checked_advance(binding.binding_revision, "binding-revision")?;
+            binding_epoch = checked_advance(binding_epoch, "binding-epoch")?;
+        }
+        Ok(())
+    }
+
+    fn preflight_compromise(&self, subject: &SubjectId) -> Result<(), IdentityError> {
+        let person = self
+            .persons
+            .get(subject)
+            .ok_or_else(|| IdentityError::UnknownSubject {
+                subject: subject.to_string(),
+            })?;
+        checked_advance(person.person_epoch, "person-epoch")?;
+        for membership in self.memberships.values().filter(|membership| {
+            &membership.subject == subject
+                && next_membership_state(membership.state, MembershipTransition::Suspend).is_some()
+        }) {
+            checked_advance(membership.membership_epoch, "membership-epoch")?;
+            let mut binding_epoch = membership.binding_epoch;
+            for binding_id in self.live_bindings_of(&membership.membership_id) {
+                let Some(binding) = self.bindings.get(&binding_id) else {
+                    continue;
+                };
+                if binding.state != BindingState::Active {
+                    continue;
+                }
+                checked_advance(binding.binding_revision, "binding-revision")?;
+                binding_epoch = checked_advance(binding_epoch, "binding-epoch")?;
+            }
+        }
+        self.require_sequence_headroom(1 + self.fence_event_budget(subject, true))?;
+        Ok(())
+    }
+
     /// Journal one accepted fact.
     ///
     /// It is fallible for one reason only: the monotonic sequence counter is checked rather
     /// than incremented blindly, so the log can never wrap to a reused sequence and make the
     /// journal ambiguous. Every command that appends already returns a typed refusal, every
     /// command pre-validates its journal budget through [`Self::require_sequence_headroom`]
-    /// before its first mutation, and the multi-mutation commands (merge, split, recovery
-    /// completion) additionally run on a working clone, so a ceiling refusal here is a refusal
-    /// of the whole command rather than a partial write.
+    /// before its first mutation. Multi-record commands (create-or-bind, leave,
+    /// close-departure, compromise, merge, split, recovery completion) additionally run on a
+    /// working clone, so a ceiling refusal here is a refusal of the whole command rather than a
+    /// partial write.
     fn append(
         &mut self,
         cap: &RoleCapability,
@@ -3479,6 +3685,19 @@ mod tests {
         let (signer, verifying) = test_snapshot_authority();
         let sealed = register.seal(&signer).unwrap();
         IdentityRegister::restore_sealed(&sealed, &verifying).unwrap()
+    }
+
+    fn restore_patched(
+        register: &IdentityRegister,
+        patch: impl FnOnce(&mut serde_json::Value),
+    ) -> IdentityRegister {
+        let mut snapshot = serde_json::to_value(register).unwrap();
+        patch(&mut snapshot);
+        IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap()
+    }
+
+    fn assert_whole_state_eq(left: &IdentityRegister, right: &IdentityRegister) {
+        assert_eq!(left, right);
     }
 
     fn provider_kind() -> ProviderKind {
@@ -5947,9 +6166,10 @@ mod tests {
     fn binding_ordinal_allocation_refuses_at_the_ceiling() {
         let mut register = register();
         settled_person(&mut register, "alice", APP_A, "user-1");
-        // Park the binding counter one below its ceiling; the snapshot is otherwise valid.
+        // Park so one allocation can still succeed and leave `next` at the last restorable
+        // value (`MAX - 1`). The following allocation would publish unrestorable `MAX`.
         let mut snapshot = serde_json::to_value(&*register).unwrap();
-        snapshot["next_binding_ordinal"] = serde_json::json!(u64::MAX - 1);
+        snapshot["next_binding_ordinal"] = serde_json::json!(u64::MAX - 2);
         register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
         let login_one = account_login(
@@ -6172,10 +6392,11 @@ mod tests {
             IdentityError::RestoreInvariantViolated { .. }
         ));
 
-        // One below the ceiling is legitimate state, and recovery's FIRST completion consumes
-        // it. The second relation-fencing advance would overflow, so the whole command refuses.
+        // One below the reserved ceiling is legitimate state, and recovery's FIRST completion
+        // consumes it to `MAX - 1`. The second relation-fencing advance would publish
+        // unrestorable `MAX`, so the whole command refuses.
         snapshot["memberships"][membership.as_str()]["binding_epoch"] =
-            serde_json::json!(u64::MAX - 1);
+            serde_json::json!(u64::MAX - 2);
         register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
         register
@@ -6183,7 +6404,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             register.membership(&membership).unwrap().binding_epoch,
-            u64::MAX
+            u64::MAX - 1
         );
 
         let before = serde_json::to_vec(&*register).unwrap();
@@ -6223,10 +6444,10 @@ mod tests {
             IdentityError::RestoreInvariantViolated { .. }
         ));
 
-        snapshot["persons"]["alice"]["person_epoch"] = serde_json::json!(u64::MAX - 1);
+        snapshot["persons"]["alice"]["person_epoch"] = serde_json::json!(u64::MAX - 2);
         register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        // One advance fits.
+        // One advance fits, and parks at the last restorable value.
         register
             .open_resolution_case(
                 &adjudicator(),
@@ -6237,7 +6458,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             register.person(&subject("alice")).unwrap().person_epoch,
-            u64::MAX
+            u64::MAX - 1
         );
         // The next does not, and refuses without touching the resolution state or the log.
         let before = serde_json::to_vec(&*register).unwrap();
@@ -6268,6 +6489,7 @@ mod tests {
             IdentityError::RestoreInvariantViolated { .. }
         ));
     }
+
     /// A departed relation: the membership is `terminated` and its binding `revoked`, so
     /// neither holds a reservation and neither is reachable through `pair_reservations` or
     /// `key_reservations`. That is exactly the shape in which a key/record identity mismatch
@@ -6424,11 +6646,11 @@ mod tests {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
         let mut snapshot = serde_json::to_value(&*register).unwrap();
-        snapshot["next_sequence"] = serde_json::json!(u64::MAX - 1);
+        snapshot["next_sequence"] = serde_json::json!(u64::MAX - 2);
         register.register =
             IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
 
-        // The last journal slot is consumable.
+        // The last restorable journal slot is consumable.
         register
             .register_application(
                 &registry(),
@@ -6604,5 +6826,595 @@ mod tests {
             admin_cap.actor().role,
             IdentityActorRole::TenantAdministrator
         );
+    }
+
+    #[test]
+    fn remediation_idten_01_existing_person_conflicting_key_creates_no_membership_or_event() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-alice");
+        settled_person(&mut register, "bob", APP_B, "user-bob");
+        let before = register.register.clone();
+        let error = register
+            .create_or_bind(CreateOrBindRequest {
+                authenticated: account_login(
+                    &register,
+                    APP_B,
+                    "user-bob",
+                    ProofClass::ApplicationCredential,
+                ),
+                application: application(APP_B),
+                route: CreationRoute::DirectSignup,
+                branch: CeremonyBranch::BindExistingPerson {
+                    subject: subject("alice"),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(
+            error,
+            IdentityError::BindingKeyReserved {
+                key: "account|app-two|local|user-bob|v1".into()
+            }
+        );
+        assert_whole_state_eq(&register.register, &before);
+        assert!(
+            register
+                .pair_reserving_membership(&subject("alice"), &application(APP_B))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn remediation_idten_01_departure_epoch_exhaustion_is_atomic_with_multiple_bindings() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let oauth = oauth_login(&register, APP_A, "provider-sub-1");
+        let second = register
+            .link_binding(
+                &controller(),
+                &subject("alice"),
+                &application(APP_A),
+                &oauth,
+            )
+            .unwrap();
+
+        register.register = restore_patched(&register, |snapshot| {
+            snapshot["bindings"][second.as_str()]["binding_revision"] =
+                serde_json::json!(u64::MAX - 1);
+        });
+        let before = register.register.clone();
+        assert_eq!(
+            register
+                .leave_application(&controller(), &subject("alice"), &application(APP_A))
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "binding-revision"
+            }
+        );
+        assert_whole_state_eq(&register.register, &before);
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Active
+        );
+
+        let mut epoch_register = RegisterHarness::new();
+        let epoch_membership = settled_person(&mut epoch_register, "alice", APP_A, "user-1");
+        let oauth = oauth_login(&epoch_register, APP_A, "provider-sub-1");
+        epoch_register
+            .link_binding(
+                &controller(),
+                &subject("alice"),
+                &application(APP_A),
+                &oauth,
+            )
+            .unwrap();
+        epoch_register.register = restore_patched(&epoch_register, |snapshot| {
+            snapshot["memberships"][epoch_membership.as_str()]["binding_epoch"] =
+                serde_json::json!(u64::MAX - 2);
+        });
+        let before_epoch = epoch_register.register.clone();
+        assert_eq!(
+            epoch_register
+                .leave_application(&controller(), &subject("alice"), &application(APP_A))
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "binding-epoch"
+            }
+        );
+        assert_whole_state_eq(&epoch_register.register, &before_epoch);
+    }
+
+    #[test]
+    fn remediation_idten_01_compromise_epoch_exhaustion_is_atomic_across_memberships() {
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let second = register
+            .create_or_bind(CreateOrBindRequest {
+                authenticated: account_login(
+                    &register,
+                    APP_B,
+                    "user-1b",
+                    ProofClass::ApplicationCredential,
+                ),
+                application: application(APP_B),
+                route: CreationRoute::DirectSignup,
+                branch: CeremonyBranch::BindExistingPerson {
+                    subject: subject("alice"),
+                },
+            })
+            .unwrap()
+            .membership
+            .unwrap();
+        register.register = restore_patched(&register, |snapshot| {
+            snapshot["memberships"][second.as_str()]["membership_epoch"] =
+                serde_json::json!(u64::MAX - 1);
+        });
+        let before = register.register.clone();
+        assert_eq!(
+            register
+                .record_compromise(&adjudicator(), &subject("alice"), "theft")
+                .unwrap_err(),
+            IdentityError::OrdinalCeilingReached {
+                counter: "membership-epoch"
+            }
+        );
+        assert_whole_state_eq(&register.register, &before);
+        assert_eq!(
+            register.person(&subject("alice")).unwrap().control,
+            ControlState::Controlled
+        );
+    }
+
+    #[test]
+    fn remediation_idten_02_departing_membership_refuses_link_and_create_or_bind() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        register
+            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .unwrap();
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Leaving
+        );
+        let before = register.register.clone();
+        let oauth = oauth_login(&register, APP_A, "provider-sub-leave");
+        assert!(matches!(
+            register
+                .link_binding(
+                    &controller(),
+                    &subject("alice"),
+                    &application(APP_A),
+                    &oauth,
+                )
+                .unwrap_err(),
+            IdentityError::InvalidMembershipTransition { .. }
+        ));
+        assert_whole_state_eq(&register.register, &before);
+        assert!(matches!(
+            register
+                .create_or_bind(CreateOrBindRequest {
+                    authenticated: account_login(
+                        &register,
+                        APP_A,
+                        "user-new",
+                        ProofClass::ApplicationCredential,
+                    ),
+                    application: application(APP_A),
+                    route: CreationRoute::DirectSignup,
+                    branch: CeremonyBranch::BindExistingPerson {
+                        subject: subject("alice"),
+                    },
+                })
+                .unwrap_err(),
+            IdentityError::InvalidMembershipTransition { .. }
+        ));
+        assert_whole_state_eq(&register.register, &before);
+    }
+
+    #[test]
+    fn remediation_idten_02_closed_departure_has_no_live_binding_reservations() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let original_key = account_key(APP_A, "user-1");
+        let oauth = oauth_login(&register, APP_A, "provider-sub-close");
+        register
+            .link_binding(
+                &controller(),
+                &subject("alice"),
+                &application(APP_A),
+                &oauth,
+            )
+            .unwrap();
+        register
+            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .unwrap();
+        register
+            .close_departure(&controller(), &membership)
+            .unwrap();
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Terminated
+        );
+        for binding in register.register.bindings.values() {
+            if binding.membership_id == membership {
+                assert!(
+                    !binding.state.holds_reservation(),
+                    "{} still holds a reservation after close",
+                    binding.binding_id
+                );
+            }
+        }
+        assert!(
+            !register
+                .register
+                .key_reservations
+                .contains_key(&original_key.canonical())
+        );
+        assert!(
+            !register
+                .register
+                .key_reservations
+                .contains_key(&oauth_key(&register, APP_A, "provider-sub-close").canonical())
+        );
+
+        let mut leftover = serde_json::to_value(&*register).unwrap();
+        leftover["memberships"][membership.as_str()]["state"] = serde_json::json!("leaving");
+        leftover["pair_reservations"][pair_key(&subject("alice"), &application(APP_A))] =
+            serde_json::json!(membership.as_str());
+        let binding_id = leftover["bindings"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        leftover["bindings"][&binding_id]["state"] = serde_json::json!("active");
+        leftover["key_reservations"][original_key.canonical()] = serde_json::json!(binding_id);
+        register.register =
+            IdentityRegister::restore(&serde_json::to_vec(&leftover).unwrap()).unwrap();
+        register
+            .close_departure(&controller(), &membership)
+            .unwrap();
+        assert_eq!(
+            register.membership(&membership).unwrap().state,
+            MembershipState::Terminated
+        );
+        assert!(
+            !register
+                .register
+                .key_reservations
+                .contains_key(&original_key.canonical())
+        );
+        let restored = restore_sealed_roundtrip(&register);
+        assert_whole_state_eq(&register.register, &restored);
+    }
+
+    #[test]
+    fn remediation_idten_02_same_key_rejoins_after_departure_and_restart() {
+        let mut register = register();
+        let first = settled_person(&mut register, "alice", APP_A, "user-1");
+        register
+            .leave_application(&controller(), &subject("alice"), &application(APP_A))
+            .unwrap();
+        register.close_departure(&controller(), &first).unwrap();
+        let restored = restore_sealed_roundtrip(&register);
+        register.register = restored;
+        let record = register
+            .create_or_bind(CreateOrBindRequest {
+                authenticated: account_login(
+                    &register,
+                    APP_A,
+                    "user-1",
+                    ProofClass::ApplicationCredential,
+                ),
+                application: application(APP_A),
+                route: CreationRoute::DirectSignup,
+                branch: CeremonyBranch::BindExistingPerson {
+                    subject: subject("alice"),
+                },
+            })
+            .unwrap();
+        let successor = record.membership.clone().unwrap();
+        assert_ne!(successor, first);
+        assert_eq!(
+            register
+                .binding(&record.binding.clone().unwrap())
+                .unwrap()
+                .key,
+            account_key(APP_A, "user-1")
+        );
+        let restarted = restore_sealed_roundtrip(&register);
+        assert_whole_state_eq(&register.register, &restarted);
+    }
+
+    #[test]
+    fn remediation_idten_03_every_successful_boundary_command_seals_and_restores() {
+        fn refuse_next(register: &mut RegisterHarness, counter: &'static str) {
+            let before = register.register.clone();
+            let error = match counter {
+                "person-epoch" => register
+                    .close_resolution_case(&adjudicator(), &subject("alice"), &case("case-1"))
+                    .unwrap_err(),
+                "membership-epoch" => {
+                    let membership_id = register
+                        .pair_reserving_membership(&subject("alice"), &application(APP_A))
+                        .unwrap()
+                        .membership_id
+                        .clone();
+                    register
+                        .transition_membership(
+                            &policy(),
+                            &membership_id,
+                            MembershipTransition::Suspend,
+                            "ceiling",
+                        )
+                        .map(|_| ())
+                        .unwrap_err()
+                }
+                "binding" => {
+                    let login = account_login(
+                        register,
+                        APP_A,
+                        "user-ceiling-next",
+                        ProofClass::ApplicationCredential,
+                    );
+                    register
+                        .link_binding(
+                            &controller(),
+                            &subject("alice"),
+                            &application(APP_A),
+                            &login,
+                        )
+                        .map(|_| ())
+                        .unwrap_err()
+                }
+                "membership" => {
+                    let authenticated = account_login(
+                        register,
+                        APP_B,
+                        "user-ceiling-mem",
+                        ProofClass::ApplicationCredential,
+                    );
+                    register
+                        .create_or_bind(CreateOrBindRequest {
+                            authenticated,
+                            application: application(APP_B),
+                            route: CreationRoute::DirectSignup,
+                            branch: CeremonyBranch::CreateProvisionalPerson {
+                                subject: subject("bob"),
+                                participation_epoch: epoch("epoch-bob"),
+                            },
+                        })
+                        .map(|_| ())
+                        .unwrap_err()
+                }
+                "sequence" => register
+                    .register_application(
+                        &registry(),
+                        application("app-four"),
+                        TenantId::new(TENANT).unwrap(),
+                    )
+                    .unwrap_err(),
+                "binding-epoch" => {
+                    let membership = register
+                        .pair_reserving_membership(&subject("alice"), &application(APP_A))
+                        .unwrap()
+                        .membership_id
+                        .clone();
+                    let binding = register
+                        .register
+                        .bindings
+                        .values()
+                        .find(|binding| binding.membership_id == membership)
+                        .unwrap()
+                        .binding_id
+                        .clone();
+                    register
+                        .transition_binding(
+                            &adjudicator(),
+                            &binding,
+                            BindingTransition::Restore,
+                            "ceiling",
+                        )
+                        .unwrap_err()
+                }
+                other => panic!("unexpected counter {other}"),
+            };
+            assert_eq!(error, IdentityError::OrdinalCeilingReached { counter });
+            assert_whole_state_eq(&register.register, &before);
+        }
+
+        #[allow(clippy::type_complexity)]
+        let cases: [(&str, Box<dyn Fn(&mut serde_json::Value, &MembershipId)>); 6] = [
+            (
+                "person-epoch",
+                Box::new(|snapshot, _| {
+                    snapshot["persons"]["alice"]["person_epoch"] = serde_json::json!(u64::MAX - 2);
+                }),
+            ),
+            (
+                "membership-epoch",
+                Box::new(|snapshot, membership| {
+                    snapshot["memberships"][membership.as_str()]["membership_epoch"] =
+                        serde_json::json!(u64::MAX - 2);
+                }),
+            ),
+            (
+                "binding-epoch",
+                Box::new(|snapshot, membership| {
+                    snapshot["memberships"][membership.as_str()]["binding_epoch"] =
+                        serde_json::json!(u64::MAX - 2);
+                }),
+            ),
+            (
+                "binding",
+                Box::new(|snapshot, _| {
+                    snapshot["next_binding_ordinal"] = serde_json::json!(u64::MAX - 2);
+                }),
+            ),
+            (
+                "membership",
+                Box::new(|snapshot, _| {
+                    snapshot["next_membership_ordinal"] = serde_json::json!(u64::MAX - 2);
+                }),
+            ),
+            (
+                "sequence",
+                Box::new(|snapshot, _| {
+                    snapshot["next_sequence"] = serde_json::json!(u64::MAX - 2);
+                }),
+            ),
+        ];
+
+        for (counter, patch) in cases {
+            let mut register = register();
+            let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+            if counter == "person-epoch" {
+                register.register =
+                    restore_patched(&register, |snapshot| patch(snapshot, &membership));
+                register
+                    .open_resolution_case(
+                        &adjudicator(),
+                        &subject("alice"),
+                        case("case-1"),
+                        DuplicateRiskDecision::Contested,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    register.person(&subject("alice")).unwrap().person_epoch,
+                    u64::MAX - 1
+                );
+            } else if counter == "membership-epoch" {
+                register.register =
+                    restore_patched(&register, |snapshot| patch(snapshot, &membership));
+                register
+                    .transition_membership(
+                        &policy(),
+                        &membership,
+                        MembershipTransition::Restrict,
+                        "boundary",
+                    )
+                    .unwrap();
+                assert_eq!(
+                    register.membership(&membership).unwrap().membership_epoch,
+                    u64::MAX - 1
+                );
+            } else if counter == "binding-epoch" {
+                register.register =
+                    restore_patched(&register, |snapshot| patch(snapshot, &membership));
+                let binding = register
+                    .register
+                    .bindings
+                    .values()
+                    .find(|binding| binding.membership_id == membership)
+                    .unwrap()
+                    .binding_id
+                    .clone();
+                register
+                    .transition_binding(
+                        &policy(),
+                        &binding,
+                        BindingTransition::Quarantine,
+                        "boundary",
+                    )
+                    .unwrap();
+                assert_eq!(
+                    register.membership(&membership).unwrap().binding_epoch,
+                    u64::MAX - 1
+                );
+            } else if counter == "binding" {
+                register.register =
+                    restore_patched(&register, |snapshot| patch(snapshot, &membership));
+                let login = account_login(
+                    &register,
+                    APP_A,
+                    "user-ceiling-1",
+                    ProofClass::ApplicationCredential,
+                );
+                register
+                    .link_binding(
+                        &controller(),
+                        &subject("alice"),
+                        &application(APP_A),
+                        &login,
+                    )
+                    .unwrap();
+                assert_eq!(register.register.next_binding_ordinal, u64::MAX - 1);
+            } else if counter == "membership" {
+                register.register =
+                    restore_patched(&register, |snapshot| patch(snapshot, &membership));
+                let authenticated = account_login(
+                    &register,
+                    APP_B,
+                    "user-1b",
+                    ProofClass::ApplicationCredential,
+                );
+                register
+                    .create_or_bind(CreateOrBindRequest {
+                        authenticated,
+                        application: application(APP_B),
+                        route: CreationRoute::DirectSignup,
+                        branch: CeremonyBranch::BindExistingPerson {
+                            subject: subject("alice"),
+                        },
+                    })
+                    .unwrap();
+                assert_eq!(register.register.next_membership_ordinal, u64::MAX - 1);
+            } else if counter == "sequence" {
+                register.register =
+                    restore_patched(&register, |snapshot| patch(snapshot, &membership));
+                register
+                    .register_application(
+                        &registry(),
+                        application("app-three"),
+                        TenantId::new(TENANT).unwrap(),
+                    )
+                    .unwrap();
+                assert_eq!(register.register.next_sequence, u64::MAX - 1);
+            }
+            let restarted = restore_sealed_roundtrip(&register);
+            assert_whole_state_eq(&register.register, &restarted);
+            refuse_next(&mut register, counter);
+        }
+    }
+
+    #[test]
+    fn remediation_idten_05_restore_refuses_membership_tenant_mismatch() {
+        let mut register = register();
+        let membership = settled_person(&mut register, "alice", APP_A, "user-1");
+        let (signer, verifying) = test_snapshot_authority();
+        let mut snapshot = serde_json::to_value(&*register).unwrap();
+        snapshot["memberships"][membership.as_str()]["tenant"] = serde_json::json!("tenant-two");
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let sealed = SealedRegisterSnapshot {
+            snapshot: bytes.clone(),
+            signature_hex: signer.sign_snapshot(&bytes),
+        };
+        let error = IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err();
+        assert!(
+            matches!(error, IdentityError::RestoreInvariantViolated { .. }),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("tenant"),
+            "tenant mismatch must be named: {error}"
+        );
+        let ordinary = restore_sealed_roundtrip(&register);
+        assert_whole_state_eq(&register.register, &ordinary);
+    }
+
+    #[test]
+    fn remediation_sec_risk_02_register_debug_and_sealed_snapshot_omit_the_key() {
+        let secret = "operator-handle-key";
+        let mut register = register();
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let rendered = format!("{:?}", register.register);
+        assert!(rendered.contains("HandleDerivationKey(\"<redacted>\")"));
+        assert!(!rendered.contains(secret));
+        let (signer, _) = test_snapshot_authority();
+        let sealed = register.seal(&signer).unwrap();
+        let sealed_debug = format!("{sealed:?}");
+        assert!(sealed_debug.contains("<redacted>"));
+        assert!(!sealed_debug.contains(secret));
+        assert!(!format!("{signer:?}").contains(secret));
     }
 }

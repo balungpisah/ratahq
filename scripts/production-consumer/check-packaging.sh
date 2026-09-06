@@ -3,114 +3,398 @@ set -Eeuo pipefail
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 DOCKERFILE="$REPO_ROOT/Dockerfile"
-MANIFEST="$REPO_ROOT/deploy/kubernetes/ratahq.yaml"
-SQL_TEMPLATE="$REPO_ROOT/deploy/sql/least-privilege.sql.example"
-RUNBOOK="$REPO_ROOT/operations/production-consumer-v1.md"
-API_SRC="$REPO_ROOT/engine/ratahq-api/src"
-POSTGRES_SRC="$REPO_ROOT/engine/ratahq-store-postgres/src"
+COMPOSE="$REPO_ROOT/deploy/development/compose.yaml"
+SHELL_CREDENTIAL_FIXTURE="$REPO_ROOT/deploy/development/fixtures/shell-credential.compose-config.json"
+ALERTMANAGER_FIXTURE="$REPO_ROOT/deploy/observability/alertmanager.yaml"
+RUNTIME_BASE_REF='debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171'
+OWNER_LABEL_KEY='io.ratahq.packaging-run'
 
 fail() {
     printf 'PRODUCTION_CONSUMER_PACKAGING_REFUSED: %s\n' "$*" >&2
     exit 1
 }
 
-require_text() {
-    local file=$1 pattern=$2 label=$3
-    rg -q -- "$pattern" "$file" || fail "$label"
+command -v docker >/dev/null 2>&1 || fail 'docker is required'
+command -v python3 >/dev/null 2>&1 || fail 'python3 is required'
+docker info >/dev/null 2>&1 || fail 'docker daemon is unavailable'
+docker compose version >/dev/null 2>&1 || fail 'docker compose is unavailable'
+[ -f "$DOCKERFILE" ] || fail 'Dockerfile missing'
+[ -f "$COMPOSE" ] || fail 'development Compose file missing'
+[ -f "$SHELL_CREDENTIAL_FIXTURE" ] || fail 'nonsecret shell Compose fixture missing'
+[ -f "$ALERTMANAGER_FIXTURE" ] || fail 'nonsecret Alertmanager fixture missing'
+
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-packaging.XXXXXX")
+suffix=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+[ -n "$suffix" ] || fail 'could not allocate an ownership suffix'
+owner_label="$OWNER_LABEL_KEY=$suffix"
+runtime_image="ratahq-packaging-runtime:$suffix"
+shell_image="ratahq-packaging-shell:$suffix"
+consumer_image="ratahq-packaging-consumer:$suffix"
+owned_images=("$runtime_image" "$shell_image" "$consumer_image")
+owned_containers=()
+
+cleanup() {
+    local resource actual
+    set +e
+    for resource in "${owned_containers[@]}"; do
+        actual=$(docker container inspect --format "{{ index .Config.Labels \"$OWNER_LABEL_KEY\" }}" "$resource" 2>/dev/null)
+        if [ "$actual" = "$suffix" ]; then
+            docker container rm --force --volumes "$resource" >/dev/null 2>&1
+        fi
+    done
+    for resource in "${owned_images[@]}"; do
+        actual=$(docker image inspect --format "{{ index .Config.Labels \"$OWNER_LABEL_KEY\" }}" "$resource" 2>/dev/null)
+        if [ "$actual" = "$suffix" ]; then
+            docker image rm "$resource" >/dev/null 2>&1
+        fi
+    done
+    rm -rf -- "$tmp_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' HUP TERM
+
+for image in "${owned_images[@]}"; do
+    if docker image inspect "$image" >/dev/null 2>&1; then
+        fail "refusing to overwrite preexisting image tag $image"
+    fi
+done
+
+docker pull "$RUNTIME_BASE_REF" >/dev/null || fail 'digest-pinned runtime base could not be pulled'
+docker image inspect "$RUNTIME_BASE_REF" >"$tmp_dir/runtime-base.inspect.json" \
+    || fail 'digest-pinned runtime base could not be inspected'
+
+build_image() {
+    local image=$1 target=${2:-}
+    local -a target_args=()
+    if [ -n "$target" ]; then
+        target_args=(--target "$target")
+    fi
+    DOCKER_BUILDKIT=1 docker build \
+        --pull \
+        --file "$DOCKERFILE" \
+        "${target_args[@]}" \
+        --label "$owner_label" \
+        --tag "$image" \
+        "$REPO_ROOT"
 }
 
-[ -f "$REPO_ROOT/.dockerignore" ] || fail '.dockerignore missing'
-[ -f "$DOCKERFILE" ] || fail 'Dockerfile missing'
-[ -f "$MANIFEST" ] || fail 'Kubernetes manifest missing'
-[ -f "$SQL_TEMPLATE" ] || fail 'least-privilege SQL missing'
+# The production runtime target builds the complete locked binary graph. The two remaining target
+# builds then reuse those builder and runtime-base layers from BuildKit's local cache.
+build_image "$runtime_image" runtime || fail 'runtime image build failed'
+build_image "$shell_image" shell || fail 'shell image build failed'
+build_image "$consumer_image" consumer || fail 'consumer image build failed'
 
-require_text "$DOCKERFILE" '^FROM .+ AS builder$' 'multi-stage builder missing'
-require_text "$DOCKERFILE" '^FROM debian:bookworm-slim AS runtime$' 'minimal runtime missing'
-require_text "$DOCKERFILE" 'cargo build .*--locked.*--release.*--bin ratahq-api' 'locked release build missing'
-require_text "$DOCKERFILE" '^USER 65532:65532$' 'non-root runtime user missing'
-require_text "$DOCKERFILE" '^HEALTHCHECK ' 'container healthcheck missing'
-require_text "$MANIFEST" 'runAsNonRoot: true' 'pod non-root policy missing'
-require_text "$MANIFEST" 'readOnlyRootFilesystem: true' 'read-only root filesystem missing'
-require_text "$MANIFEST" 'allowPrivilegeEscalation: false' 'privilege escalation denial missing'
-require_text "$MANIFEST" 'drop: \["ALL"\]' 'capability drop missing'
-require_text "$MANIFEST" 'path: /healthz' 'liveness endpoint missing'
-require_text "$MANIFEST" 'path: /readyz' 'readiness endpoint missing'
-require_text "$MANIFEST" 'terminationGracePeriodSeconds: 45' 'bounded termination missing'
-require_text "$MANIFEST" 'RATAHQ_DATABASE_URL' 'database secret reference missing'
-require_text "$MANIFEST" 'secretKeyRef:' 'database URL must come from Secret'
-require_text "$SQL_TEMPLATE" '^REVOKE CREATE ON SCHEMA' 'schema create revocation missing'
-require_text "$SQL_TEMPLATE" '^GRANT USAGE ON SCHEMA' 'runtime schema usage grant missing'
-require_text "$SQL_TEMPLATE" '^REVOKE INSERT, UPDATE, DELETE ON TABLE .*_sqlx_migrations' \
-    'runtime migration-table mutation revocation missing'
-if rg -q 'GRANT .*ON ALL TABLES' "$SQL_TEMPLATE"; then
-    fail 'runtime SQL grants broader DML than the supported store path'
-fi
-require_text "$RUNBOOK" 'ratahq-api --migrate-only' 'explicit migrate-only procedure missing'
-require_text "$RUNBOOK" 'runtime-role URL' 'runtime/migration role separation missing'
-rg -q 'healthz' "$API_SRC" || fail 'binary does not expose liveness used by packaging'
-rg -q 'readyz' "$API_SRC" || fail 'binary does not expose readiness used by packaging'
-rg -q 'check_runtime_readiness' "$API_SRC/main.rs" "$POSTGRES_SRC" || \
-    fail 'readiness does not verify writable-primary and runtime privilege posture'
-rg -q 'durable service became poisoned; restart required' "$API_SRC/main.rs" || \
-    fail 'unresolved durable poison does not force supervisor restart'
-rg -q -- 'migrate-only|migrate_only' "$API_SRC" || fail 'binary does not expose migrate-only mode'
-rg -q 'connect_runtime|connect_without_migrations|connect_without_ddl' "$API_SRC" "$POSTGRES_SRC" || \
-    fail 'normal serve does not use a migration-free runtime connection seam'
-python3 - "$API_SRC/main.rs" <<'PY' || exit 1
+for target in runtime shell consumer; do
+    image_variable="${target}_image"
+    image=${!image_variable}
+    docker image inspect "$image" >"$tmp_dir/$target.inspect.json" \
+        || fail "$target image could not be inspected"
+done
+
+python3 - "$tmp_dir" "$suffix" <<'PY' || fail 'built OCI image contract is invalid'
+import json
 import pathlib
 import sys
 
-source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+root = pathlib.Path(sys.argv[1])
+owner = sys.argv[2]
 
-def valid_startup_order(candidate: str) -> bool:
-    connect = candidate.find("PostgresStore::connect_runtime")
-    readiness = candidate.find("store.check_runtime_readiness()", connect + 1)
-    restore = candidate.find("PersistedService::start", connect + 1)
-    return -1 not in (connect, readiness, restore) and connect < readiness < restore
 
-if not valid_startup_order(source):
-    raise SystemExit(
-        "PRODUCTION_CONSUMER_PACKAGING_REFUSED: runtime privilege readiness is not before service restore"
-    )
-mutated = source.replace("store.check_runtime_readiness()", "store.runtime_check_removed()", 1)
-if valid_startup_order(mutated):
-    raise SystemExit(
-        "PRODUCTION_CONSUMER_PACKAGING_REFUSED: startup-order mutation control did not fail"
-    )
-wait_start = source.find("async fn wait_for_stop")
-wait_end = source.find("async fn wait_for_database_health", wait_start)
-if wait_start < 0 or wait_end < 0 or "server_result = server" not in source[wait_start:wait_end]:
-    raise SystemExit(
-        "PRODUCTION_CONSUMER_PACKAGING_REFUSED: HTTP server completion is absent from the stop arbiter"
-    )
+def load(name):
+    value = json.loads((root / name).read_text(encoding="utf-8"))
+    if not isinstance(value, list) or len(value) != 1:
+        raise SystemExit(f"{name}: expected exactly one inspected image")
+    return value[0]
+
+
+def refuse(target, message):
+    raise SystemExit(f"{target}: {message}")
+
+
+base = load("runtime-base.inspect.json")
+images = {name: load(f"{name}.inspect.json") for name in ("runtime", "shell", "consumer")}
+base_layers = base.get("RootFS", {}).get("Layers") or []
+if not base_layers:
+    refuse("runtime-base", "has no inspectable filesystem layers")
+
+expected = {
+    "runtime": {
+        "entrypoint": ["/usr/local/bin/ratahq-api"],
+        "workdir": "/nonexistent",
+        "ports": {"8791/tcp"},
+        "health": ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8791/healthz"],
+    },
+    "shell": {
+        "entrypoint": ["/usr/local/bin/ratahq-shell"],
+        "workdir": "/nonexistent",
+        "ports": {"8890/tcp"},
+        "health": ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8890/healthz"],
+    },
+    "consumer": {
+        "entrypoint": ["/usr/local/bin/ratahq-consumer"],
+        "workdir": "/work",
+        "ports": set(),
+        "health": None,
+    },
+}
+
+layer_sets = []
+for target, image in images.items():
+    config = image.get("Config") or {}
+    contract = expected[target]
+    if config.get("User") != "65532:65532":
+        refuse(target, f"configured user is {config.get('User')!r}, not 65532:65532")
+    if config.get("Entrypoint") != contract["entrypoint"]:
+        refuse(target, f"entrypoint is {config.get('Entrypoint')!r}")
+    if config.get("Cmd") not in (None, []):
+        refuse(target, f"unexpected default command {config.get('Cmd')!r}")
+    if config.get("WorkingDir") != contract["workdir"]:
+        refuse(target, f"working directory is {config.get('WorkingDir')!r}")
+    if config.get("StopSignal") != "SIGTERM":
+        refuse(target, f"stop signal is {config.get('StopSignal')!r}")
+    labels = config.get("Labels") or {}
+    if labels.get("io.ratahq.packaging-run") != owner:
+        refuse(target, "does not carry this gate's ownership label")
+    ports = set((config.get("ExposedPorts") or {}).keys())
+    if ports != contract["ports"]:
+        refuse(target, f"exposed ports are {sorted(ports)!r}")
+    health = config.get("Healthcheck")
+    if contract["health"] is None:
+        if health not in (None, {}):
+            refuse(target, f"unexpected healthcheck {health!r}")
+    else:
+        if not isinstance(health, dict) or health.get("Test") != contract["health"]:
+            refuse(target, f"healthcheck command is {(health or {}).get('Test')!r}")
+        expected_health_metadata = {
+            "Interval": 15_000_000_000,
+            "Timeout": 3_000_000_000,
+            "StartPeriod": 10_000_000_000,
+            "Retries": 4,
+        }
+        for key, value in expected_health_metadata.items():
+            if health.get(key) != value:
+                refuse(target, f"healthcheck {key} is {health.get(key)!r}")
+    layers = image.get("RootFS", {}).get("Layers") or []
+    if layers[: len(base_layers)] != base_layers:
+        refuse(target, "does not descend from the required digest-pinned runtime base")
+    if len(layers) <= len(base_layers):
+        refuse(target, "does not contain runtime-base and executable layers")
+    layer_sets.append(layers)
+
+common = []
+for values in zip(*layer_sets):
+    if len(set(values)) != 1:
+        break
+    common.append(values[0])
+if len(common) <= len(base_layers):
+    refuse("images", "do not share a materialized runtime-base layer above the pinned distribution")
+if any(len(layers) <= len(common) for layers in layer_sets):
+    refuse("images", "one target has no target-specific executable layer")
 PY
-if sed -n '/^apiVersion: batch\/v1$/,/^---$/p' "$MANIFEST" | \
-    rg -q 'RATAHQ_CONFIG_PATH|custody|genesis|bootstrap'; then
-    fail 'migrate-only Job mounts service configuration or custody'
-fi
 
-# Deployment templates construct URLs from runtime-provided `$...` variables. Continue to reject
-# literal URL passwords while allowing those secret references to remain in version control.
-if rg -q '(postgres(ql)?://[^[:space:]]+:[^$[:space:]@][^[:space:]@]*@|BEGIN (RSA|OPENSSH|PRIVATE) KEY)' \
-    "$REPO_ROOT/deploy" "$DOCKERFILE"; then
-    fail 'deployment assets contain apparent live credentials'
-fi
+rendered_compose="$tmp_dir/development-compose.json"
+env -u RATAHQ_SHELL_OPERATOR_TOKEN_FILE \
+    -u RATAHQ_SHELL_MANAGEMENT_BASE_URL \
+    -u RATAHQ_SHELL_OPERATOR_TOKEN \
+    RATAHQ_MIGRATION_PASSWORD=packaging-fixture-migration \
+    RATAHQ_RUNTIME_PASSWORD=packaging-fixture-runtime \
+    DEVELOPMENT_DOMAIN=packaging.invalid \
+    RATAHQ_SHELL_CREDENTIAL="$SHELL_CREDENTIAL_FIXTURE" \
+    ALERTMANAGER_CONFIG="$ALERTMANAGER_FIXTURE" \
+    docker compose --env-file /dev/null --file "$COMPOSE" config --format json \
+    >"$rendered_compose" || fail 'development Compose cannot render without ambient configuration'
 
-tmp_dir=$(mktemp -d)
-trap 'rm -rf -- "$tmp_dir"' EXIT
-sed 's/^USER 65532:65532$/USER root/' "$DOCKERFILE" >"$tmp_dir/root.Dockerfile"
-if rg -q '^USER 65532:65532$' "$tmp_dir/root.Dockerfile"; then
-    fail 'non-root mutation self-test is invalid'
-fi
-sed 's/readOnlyRootFilesystem: true/readOnlyRootFilesystem: false/' "$MANIFEST" >"$tmp_dir/writable.yaml"
-if rg -q 'readOnlyRootFilesystem: true' "$tmp_dir/writable.yaml"; then
-    fail 'read-only mutation self-test is invalid'
-fi
+python3 - "$rendered_compose" <<'PY' || fail 'rendered development Compose contract is invalid'
+import json
+import math
+import sys
 
-cargo build --manifest-path "$REPO_ROOT/engine/Cargo.toml" --locked --release --bin ratahq-api
+with open(sys.argv[1], encoding="utf-8") as stream:
+    document = json.load(stream)
+services = document.get("services") or {}
 
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    docker build --check --file "$DOCKERFILE" "$REPO_ROOT"
-fi
+
+def refuse(message):
+    raise SystemExit(message)
+
+
+def service(name):
+    value = services.get(name)
+    if not isinstance(value, dict):
+        refuse(f"service {name!r} is absent")
+    return value
+
+
+def bytes_value(value):
+    if isinstance(value, int):
+        return value
+    text = str(value).strip().lower()
+    if text.isdigit():
+        return int(text)
+    suffixes = {
+        "k": 1024,
+        "kb": 1024,
+        "kib": 1024,
+        "m": 1024**2,
+        "mb": 1024**2,
+        "mib": 1024**2,
+        "g": 1024**3,
+        "gb": 1024**3,
+        "gib": 1024**3,
+    }
+    for suffix, multiplier in suffixes.items():
+        if text.endswith(suffix):
+            return int(float(text[: -len(suffix)]) * multiplier)
+    refuse(f"unrecognized byte quantity {value!r}")
+
+
+def environment(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list):
+        return dict(item.split("=", 1) for item in value if "=" in item)
+    refuse(f"unrecognized environment representation {value!r}")
+
+
+def assert_bounded(name, memory, pids):
+    value = service(name)
+    if bytes_value(value.get("mem_limit")) != memory:
+        refuse(f"{name}: memory limit is {value.get('mem_limit')!r}")
+    if int(value.get("pids_limit")) != pids:
+        refuse(f"{name}: PID limit is {value.get('pids_limit')!r}")
+
+
+def assert_locked_down(name, memory, pids, kept_capabilities=()):
+    value = service(name)
+    assert_bounded(name, memory, pids)
+    if value.get("read_only") is not True:
+        refuse(f"{name}: root filesystem is not read-only")
+    if {str(item).upper() for item in value.get("cap_drop", [])} != {"ALL"}:
+        refuse(f"{name}: capabilities are not dropped exactly to ALL")
+    if {str(item).upper() for item in value.get("cap_add", [])} != set(kept_capabilities):
+        refuse(f"{name}: kept capabilities are {value.get('cap_add')!r}")
+    security = {str(item).lower().replace("=", ":") for item in value.get("security_opt", [])}
+    if "no-new-privileges:true" not in security:
+        refuse(f"{name}: no-new-privileges is absent")
+
+
+def assert_hardened(name, memory, cpus, pids, health_url):
+    value = service(name)
+    assert_locked_down(name, memory, pids)
+    if not math.isclose(float(value.get("cpus")), cpus):
+        refuse(f"{name}: CPU limit is {value.get('cpus')!r}")
+    health = value.get("healthcheck") or {}
+    test = health.get("test") or []
+    if test != ["CMD", "curl", "--fail", "--silent", "--show-error", health_url]:
+        refuse(f"{name}: healthcheck is {test!r}")
+
+
+# Ceilings for a 4 GB host without swap; every service is bounded so a runaway tenant is
+# contained in its own cgroup. The sum (~3.1 GB) must stay below physical memory.
+assert_hardened("ratahq", 1024**3, 2.0, 256, "http://127.0.0.1:8791/readyz")
+assert_hardened("shell", 256 * 1024**2, 1.0, 128, "http://127.0.0.1:8890/healthz")
+assert_bounded("postgres", 1024**3, 256)
+assert_locked_down("prometheus", 512 * 1024**2, 128)
+assert_locked_down("alertmanager", 128 * 1024**2, 64)
+assert_locked_down("caddy", 256 * 1024**2, 128, kept_capabilities=("NET_BIND_SERVICE",))
+ceiling_total = sum(
+    bytes_value(service(name).get("mem_limit"))
+    for name in ("ratahq", "shell", "postgres", "prometheus", "alertmanager", "caddy")
+)
+if ceiling_total > 3_500 * 1024**2:
+    refuse(f"declared memory ceilings total {ceiling_total} bytes, above the 4 GB host budget")
+
+api = service("ratahq")
+shell = service("shell")
+migrate = service("migrate")
+grant = service("grant-runtime")
+api_env = environment(api.get("environment"))
+migrate_env = environment(migrate.get("environment"))
+shell_env = environment(shell.get("environment"))
+if "postgresql://ratahq_runtime:" not in api_env.get("RATAHQ_DATABASE_URL", ""):
+    refuse("ratahq: rendered database URL does not use the runtime role")
+if "postgresql://ratahq_migration:" not in migrate_env.get("RATAHQ_DATABASE_URL", ""):
+    refuse("migrate: rendered database URL does not use the migration role")
+if any(key.startswith("RATAHQ_CONFIG_PATH") for key in migrate_env):
+    refuse("migrate: service configuration leaked into the migration role")
+if migrate.get("volumes"):
+    refuse("migrate: runtime configuration or secrets are mounted")
+if (api.get("depends_on") or {}).get("grant-runtime", {}).get("condition") != "service_completed_successfully":
+    refuse("ratahq: runtime does not wait for the privilege grant")
+if (grant.get("depends_on") or {}).get("migrate", {}).get("condition") != "service_completed_successfully":
+    refuse("grant-runtime: privilege grant does not wait for migration")
+if api.get("image") != "ratahq:development" or migrate.get("image") != "ratahq:development":
+    refuse("default development runtime image name changed")
+if shell.get("image") != "ratahq-shell:development":
+    refuse("default development shell image name changed")
+build = shell.get("build") or {}
+if build.get("target") != "shell":
+    refuse("shell: rendered build does not select the shell target")
+if shell_env.get("RATAHQ_SHELL_LISTEN") != "0.0.0.0:8890":
+    refuse("shell: internal listen port changed")
+if api_env.get("RATAHQ_CONFIG_PATH") != "/run/config/ratahq/runtime.json":
+    refuse("ratahq: runtime configuration mount target changed")
+PY
+
+secure_run() {
+    local name=$1 image=$2
+    shift 2
+    owned_containers+=("$name")
+    if docker container inspect "$name" >/dev/null 2>&1; then
+        fail "refusing to overwrite preexisting container $name"
+    fi
+    docker run --rm \
+        --name "$name" \
+        --label "$owner_label" \
+        --network none \
+        --read-only \
+        --cap-drop ALL \
+        --security-opt no-new-privileges=true \
+        --memory 128m \
+        --cpus 0.5 \
+        --pids-limit 64 \
+        "$image" "$@"
+}
+
+run_help() {
+    local target=$1 image=$2 name="ratahq-packaging-$target-help-$suffix"
+    if ! secure_run "$name" "$image" --help \
+        >"$tmp_dir/$target.help.stdout" 2>"$tmp_dir/$target.help.stderr"; then
+        cat "$tmp_dir/$target.help.stderr" >&2
+        fail "$target --help did not exit successfully in the restricted container"
+    fi
+    [ -s "$tmp_dir/$target.help.stdout" ] \
+        || fail "$target --help returned no usage document"
+    if docker container inspect "$name" >/dev/null 2>&1; then
+        fail "$target --help left a container behind"
+    fi
+}
+
+run_invalid() {
+    local target=$1 image=$2 expected_status=$3 name="ratahq-packaging-$target-invalid-$suffix" status
+    set +e
+    secure_run "$name" "$image" --packaging-invalid \
+        >"$tmp_dir/$target.invalid.stdout" 2>"$tmp_dir/$target.invalid.stderr"
+    status=$?
+    set -e
+    if [ "$status" -ne "$expected_status" ]; then
+        cat "$tmp_dir/$target.invalid.stdout" >&2
+        cat "$tmp_dir/$target.invalid.stderr" >&2
+        fail "$target invalid argument exited $status, expected typed refusal $expected_status"
+    fi
+    [ -s "$tmp_dir/$target.invalid.stderr" ] \
+        || fail "$target invalid argument produced no refusal diagnostic"
+    if docker container inspect "$name" >/dev/null 2>&1; then
+        fail "$target invalid argument left a container behind"
+    fi
+}
+
+run_help runtime "$runtime_image"
+run_invalid runtime "$runtime_image" 1
+run_help shell "$shell_image"
+run_invalid shell "$shell_image" 2
+run_help consumer "$consumer_image"
+run_invalid consumer "$consumer_image" 2
 
 printf 'PRODUCTION_CONSUMER_PACKAGING_OK\n'

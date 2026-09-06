@@ -37,6 +37,6 @@ pub mod two_channel_passport;
 pub mod two_channel_preregistration;
 pub mod two_channel_synthetic_execution;
 
-pub use error::OracleError;
+pub use error::{OracleError, WorldArtifactError};
 pub use model::{ArtifactEnvelope, Manifest};
 pub use oracle::execute;

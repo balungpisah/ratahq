@@ -192,12 +192,84 @@ canonical_identifier!(
     ActorRef,
     "actor_ref"
 );
-canonical_identifier!(
-    /// The operator-held key material from which membership handles are derived. Held here
-    /// by value because this crate has no custody boundary of its own; see the crate docs.
-    HandleDerivationKey,
-    "handle_derivation_key"
-);
+
+/// Floor on operator-held handle-derivation material.
+///
+/// This rejects accidental empty or tiny secrets. It is not a claim that 16 identifier
+/// bytes are high-entropy: operators must supply high-entropy custody material and encrypt
+/// sealed snapshots at rest. Snapshot signing proves integrity, not confidentiality.
+pub const MIN_HANDLE_DERIVATION_KEY_BYTES: usize = 16;
+
+/// Operator-held secret from which membership handles are derived.
+///
+/// This is a dedicated secret type: `Debug` and `Display` redact the material, and the
+/// public type does not implement `Serialize` or `Deserialize`. The sealed register snapshot
+/// still carries the key inside the store adapter's custody envelope so restore can
+/// re-derive handles — that envelope is signed for integrity, not encrypted. Parent
+/// persistence owns at-rest encryption, transport, and backup exposure.
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct HandleDerivationKey(String);
+
+impl HandleDerivationKey {
+    pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
+        let value = value.into();
+        validate_handle_derivation_key(&value)?;
+        Ok(Self(value))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for HandleDerivationKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("HandleDerivationKey")
+            .field(&"<redacted>")
+            .finish()
+    }
+}
+
+impl fmt::Display for HandleDerivationKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+pub(crate) fn serialize_handle_derivation_key<S: serde::Serializer>(
+    key: &HandleDerivationKey,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(key.as_str())
+}
+
+pub(crate) fn deserialize_handle_derivation_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HandleDerivationKey, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    HandleDerivationKey::new(value).map_err(serde::de::Error::custom)
+}
+
+fn validate_handle_derivation_key(value: &str) -> Result<(), IdentityError> {
+    validate_identifier("handle_derivation_key", value)?;
+    if value.len() < MIN_HANDLE_DERIVATION_KEY_BYTES {
+        return Err(IdentityError::InvalidIdentifier {
+            field: "handle_derivation_key",
+            reason: format!(
+                "must be at least {MIN_HANDLE_DERIVATION_KEY_BYTES} bytes of custody material"
+            ),
+        });
+    }
+    let bytes = value.as_bytes();
+    if bytes.iter().all(|byte| *byte == bytes[0]) {
+        return Err(IdentityError::InvalidIdentifier {
+            field: "handle_derivation_key",
+            reason: "must not be a repeated single character".to_owned(),
+        });
+    }
+    Ok(())
+}
 
 /// The single application-visible address of one membership.
 ///
@@ -980,6 +1052,21 @@ mod tests {
             serde_json::from_str::<MembershipHandle>(&format!("\"{handle_a}\"")).unwrap(),
             handle_a
         );
+    }
+
+    #[test]
+    fn remediation_sec_risk_02_handle_derivation_key_debug_and_display_omit_the_secret() {
+        let secret = "operator-handle-key";
+        let key = HandleDerivationKey::new(secret).unwrap();
+        let debug = format!("{key:?}");
+        let display = format!("{key}");
+        assert_eq!(debug, "HandleDerivationKey(\"<redacted>\")");
+        assert_eq!(display, "<redacted>");
+        assert!(!debug.contains(secret));
+        assert!(!display.contains(secret));
+        assert!(HandleDerivationKey::new("short").is_err());
+        assert!(HandleDerivationKey::new("aaaaaaaaaaaaaaaa").is_err());
+        assert!(HandleDerivationKey::new("operator-handle-key").is_ok());
     }
 
     #[test]

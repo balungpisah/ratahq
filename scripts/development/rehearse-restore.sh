@@ -66,9 +66,40 @@ pg=ratahq-rehearsal-pg-$suffix
 app=ratahq-rehearsal-app-$suffix
 tmp=$(mktemp -d)
 steps='[]'
+owned_destroyed=false
+residue=()
+destroy_owned() {
+    residue=()
+    if [[ ${RATAHQ_RESTORE_INJECT_CLEANUP_FAILURE:-} == 1 ]]; then
+        residue+=("injected:$app")
+        return 1
+    fi
+    if docker inspect "$app" >/dev/null 2>&1; then
+        if ! docker rm -f -v "$app" >/dev/null 2>&1; then
+            residue+=("container:$app")
+        fi
+    fi
+    if docker inspect "$pg" >/dev/null 2>&1; then
+        if ! docker rm -f -v "$pg" >/dev/null 2>&1; then
+            residue+=("container:$pg")
+        fi
+    fi
+    if docker network inspect "$net" >/dev/null 2>&1; then
+        if ! docker network rm "$net" >/dev/null 2>&1; then
+            residue+=("network:$net")
+        fi
+    fi
+    if [[ ${#residue[@]} -eq 0 ]]; then
+        owned_destroyed=true
+        return 0
+    fi
+    owned_destroyed=false
+    return 1
+}
 cleanup() {
-    docker rm -f -v "$app" "$pg" >/dev/null 2>&1 || true
-    docker network rm "$net" >/dev/null 2>&1 || true
+    if [[ $owned_destroyed != true ]]; then
+        destroy_owned || true
+    fi
     if [[ -f $tmp/plain.dump ]]; then shred -u -- "$tmp/plain.dump" 2>/dev/null || rm -P -f -- "$tmp/plain.dump" 2>/dev/null || rm -f -- "$tmp/plain.dump"; fi
     rm -rf -- "$tmp"
 }
@@ -95,9 +126,15 @@ expected_cipher=$(jq -r .ciphertext.sha256 "$manifest")
 expected_plain=$(jq -r .plaintext.sha256 "$manifest")
 expected_counts=$(jq -c .source.row_counts "$manifest")
 expected_image=$(jq -r .compatible_with.image_id "$manifest")
+expected_runtime=$(jq -r .compatible_with.runtime_json_sha256 "$manifest")
+expected_genesis=$(jq -r .compatible_with.genesis_plan_sha256 "$manifest")
 actual_image=$(docker image inspect "$image" --format '{{.Id}}')
 [[ $actual_image == "$expected_image" ]] || fail_step image-compatibility "image $actual_image is not the manifest's $expected_image"
-step image-compatibility "identical image id"
+actual_runtime=$(sha256 "$runtime_dir/runtime.json")
+actual_genesis=$(sha256 "$runtime_dir/genesis-plan.json")
+[[ $actual_runtime == "$expected_runtime" ]] || fail_step runtime-compatibility "runtime.json $actual_runtime is not the manifest's $expected_runtime"
+[[ $actual_genesis == "$expected_genesis" ]] || fail_step genesis-compatibility "genesis-plan.json $actual_genesis is not the manifest's $expected_genesis"
+step image-compatibility "identical image id, runtime.json and genesis-plan.json"
 
 [[ $(sha256 "$backup") == "$expected_cipher" ]] || fail_step ciphertext-checksum "ciphertext does not match manifest"
 step ciphertext-checksum "match"
@@ -168,7 +205,7 @@ step readiness-gauges "accepting, database, service and clock all 1"
 
 # curl runs inside the container, so the body comes back over stdout with the status appended.
 response=$(app_curl --write-out $'\n%{http_code}' \
-    "http://127.0.0.1:8791/api/v1/trust/operations/$(printf '0%.0s' $(seq 1 64))")
+    "http://127.0.0.1:8791/api/v1/contribution/claims/$(printf '0%.0s' $(seq 1 32))/dispute-state")
 status=${response##*$'\n'}
 printf '%s' "${response%$'\n'*}" >"$tmp/problem.json"
 [[ $status == 401 ]] || fail_step unauthenticated-read "expected 401, got $status"
@@ -193,20 +230,43 @@ jq -e 'all(.after >= .before) and all(.table | IN("journal", "service_snapshots"
 step restart "ready again; durable tables unchanged, startup appended $(jq -c . <<<"$count_drift")"
 
 finished_at=$(now)
-result=$(jq -n \
-    --arg backup_id "$backup_id" --arg started_at "$started_at" --arg finished_at "$finished_at" \
-    --arg cipher "$expected_cipher" --arg plain "$expected_plain" --arg image "$actual_image" \
-    --arg postgres_image "$postgres_image" --arg data_cutoff_at "$(jq -r .data_cutoff_at "$manifest")" \
-    --argjson rto_seconds "$(( ready_epoch - started_epoch ))" \
-    --argjson row_counts "$restored_counts" --argjson steps "$steps" \
-    '{
-        schema_version: 1, outcome: "RESTORE_REHEARSAL_OK", backup_id: $backup_id,
-        started_at: $started_at, finished_at: $finished_at, data_cutoff_at: $data_cutoff_at,
-        recovery_time_seconds: $rto_seconds,
-        ciphertext_sha256: $cipher, plaintext_sha256: $plain,
-        image_id: $image, postgres_image: $postgres_image,
-        restored_row_counts: $row_counts, steps: $steps,
-        target_destroyed: true
-    }')
-if [[ -n $record ]]; then printf '%s\n' "$result" >"$record"; fi
-printf 'RESTORE_REHEARSAL_OK %s rto=%ss\n' "$backup_id" "$(( ready_epoch - started_epoch ))"
+write_record() {
+    local outcome=$1 destroyed=$2
+    local residue_json
+    if [[ ${#residue[@]} -eq 0 ]]; then
+        residue_json='[]'
+    else
+        residue_json=$(printf '%s\n' "${residue[@]}" | jq -R . | jq -s .)
+    fi
+    result=$(jq -n \
+        --arg backup_id "$backup_id" --arg started_at "$started_at" --arg finished_at "$finished_at" \
+        --arg cipher "$expected_cipher" --arg plain "$expected_plain" --arg image "$actual_image" \
+        --arg postgres_image "$postgres_image" --arg data_cutoff_at "$(jq -r .data_cutoff_at "$manifest")" \
+        --arg outcome "$outcome" \
+        --argjson rto_seconds "$(( ready_epoch - started_epoch ))" \
+        --argjson row_counts "$restored_counts" --argjson steps "$steps" \
+        --argjson destroyed "$destroyed" \
+        --argjson residue "$residue_json" \
+        '{
+            schema_version: 1, outcome: $outcome, backup_id: $backup_id,
+            started_at: $started_at, finished_at: $finished_at, data_cutoff_at: $data_cutoff_at,
+            recovery_time_seconds: $rto_seconds,
+            ciphertext_sha256: $cipher, plaintext_sha256: $plain,
+            image_id: $image, postgres_image: $postgres_image,
+            restored_row_counts: $row_counts, steps: $steps,
+            target_destroyed: $destroyed,
+            residue: $residue
+        }')
+    if [[ -n $record ]]; then printf '%s\n' "$result" >"$record"; fi
+}
+
+if destroy_owned; then
+    step destroy-target "owned containers and network absent"
+    write_record RESTORE_REHEARSAL_OK true
+    printf 'RESTORE_REHEARSAL_OK %s rto=%ss\n' "$backup_id" "$(( ready_epoch - started_epoch ))"
+else
+    step destroy-target "owned resources remain: ${residue[*]}"
+    write_record RESTORE_REHEARSAL_CLEANUP_FAILED false
+    printf 'RESTORE_REHEARSAL_REFUSED: destroy-target: owned resources remain: %s\n' "${residue[*]}" >&2
+    exit 1
+fi

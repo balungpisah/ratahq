@@ -294,6 +294,8 @@ mod tests {
             ratahq_authn::session::SESSION_ID_VERIFIER_DOMAIN,
             ratahq_authn::SESSION_AUTHORITY_SNAPSHOT_SIGNING_DOMAIN,
             ratahq_authn::SUBJECT_BINDING_DOMAIN,
+            ratahq_authn::SUBJECT_BINDING_KEYED_DOMAIN,
+            ratahq_authn::PROVIDER_ROUTE_IDENTITY_DOMAIN,
             // ratahq-authz
             ratahq_authz::PDP_SNAPSHOT_SIGNING_DOMAIN,
             // ratahq-engine (the control-receipt domain)
@@ -303,11 +305,12 @@ mod tests {
             // ratahq-tenancy
             ratahq_tenancy::snapshot::REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
         ];
-        // The workspace defines exactly these fourteen. If a new domain constant appears, this
-        // count and the array must grow together, or the new domain escapes the check.
+        // The workspace defines exactly these sixteen imported constants. If a new domain
+        // constant appears, this count and the array must grow together, or the new domain
+        // escapes the check.
         assert_eq!(
             domains.len(),
-            14,
+            16,
             "domain inventory drifted from the workspace"
         );
         for (index, domain) in domains.iter().enumerate() {

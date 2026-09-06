@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use ratahq_standing_propagation_oracle::WorldArtifactError;
 use ratahq_standing_propagation_oracle::comparators::{
     ComparatorMethod, ComparatorParameters, run,
 };
@@ -77,14 +78,32 @@ fn validation_accepts_exact_specs_and_rejects_bounds_and_noncanonical_seed() {
         .cohorts
         .newcomers
         .push(artifact.cohorts.anchors[0].clone());
-    assert!(artifact.validate().unwrap_err().contains("not disjoint"));
+    assert!(
+        artifact
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("not disjoint")
+    );
     let mut artifact = generate_world(&spec(WorldFamily::SparseNewcomer)).unwrap();
     artifact.latent_labels[0].utility_outcome_positive =
         !artifact.latent_labels[0].utility_outcome_positive;
-    assert!(artifact.validate().unwrap_err().contains("tampered"));
+    assert!(
+        artifact
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("tampered")
+    );
     let mut artifact = generate_world(&spec(WorldFamily::SparseNewcomer)).unwrap();
     artifact.spec.positive_utility_count -= 1;
-    assert!(artifact.validate().unwrap_err().contains("symmetric-flip"));
+    assert!(
+        artifact
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("symmetric-flip")
+    );
 }
 
 #[test]
@@ -345,4 +364,65 @@ fn deterministic_bytes_and_domain_commitments_are_distinct() {
     assert!(!first.representative_fairness_claimed);
     assert!(!first.privacy_sufficiency_claimed);
     assert!(!first.real_person_validity_claimed);
+}
+
+#[test]
+fn remediation_research_04_overflowing_observations_and_empty_anchors_refuse() {
+    let world = generate_world(&spec(WorldFamily::HonestIndependent)).unwrap();
+    let focal = world.subjects[0].clone();
+    let target = world.subjects[1].clone();
+    let baseline = world
+        .comparator_input(
+            ComparatorMethod::DirectEvidenceOnly,
+            &focal,
+            &target,
+            ComparatorParameters::none(),
+        )
+        .unwrap();
+    run(&baseline).unwrap();
+
+    let mut overflowing = world.clone();
+    let record = overflowing
+        .evidence
+        .iter_mut()
+        .find(|record| record.status == ObservationStatus::Present)
+        .unwrap();
+    record.p = u32::MAX;
+    record.n = 1;
+    let overflow =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overflowing.validate()));
+    match overflow {
+        Ok(Err(WorldArtifactError::OverflowingObservations)) => {}
+        Ok(other) => panic!("expected overflowing-observations refusal, got {other:?}"),
+        Err(_) => panic!("overflowing observations unwound"),
+    }
+
+    let mut empty_anchors = world.clone();
+    empty_anchors.cohorts.anchors.clear();
+    let empty = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        empty_anchors.comparator_input(
+            ComparatorMethod::DirectEvidenceOnly,
+            &focal,
+            &target,
+            ComparatorParameters::none(),
+        )
+    }));
+    match empty {
+        Ok(Err(WorldArtifactError::EmptyAnchors)) => {}
+        Ok(other) => panic!("expected empty-anchors refusal, got {other:?}"),
+        Err(_) => panic!("empty anchors unwound"),
+    }
+
+    let mut evaluator_only = world.clone();
+    evaluator_only.evaluator_rows[0].utility_outcome_positive =
+        !evaluator_only.evaluator_rows[0].utility_outcome_positive;
+    let projected = evaluator_only
+        .comparator_input(
+            ComparatorMethod::DirectEvidenceOnly,
+            &focal,
+            &target,
+            ComparatorParameters::none(),
+        )
+        .unwrap();
+    assert_eq!(projected, baseline);
 }

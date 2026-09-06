@@ -19,32 +19,52 @@ durable command at `/api/v1/management/clients/{client_id}/lifecycle`; the clien
 only in the path. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
-Contribution claims enter through `/contribution/typed-claims` as the closed §2 claim vocabulary
-and complete fifteen-field envelope. Lifecycle changes enter separately through
-`/contribution/lifecycle-events`; both commands require the current participation epoch in the
-`Expected-Participation-Epoch` header and the same idempotency ceremony as every consequential
-v1 command. Lifecycle bodies contain only the stable semantic event; receipt time is assigned by
-the service and does not participate in the semantic fingerprint. The former public trust-snapshot
-routes were retired: no supported request accepts `affirmative`/`adverse` pair integers. Passport
-reads are authenticated owner-presented projections bound to one consent grant, purpose,
-recipient, and period. Their four per-domain counts are output-only derived views over admitted
-typed claims, never evidence inputs or a whole-person number.
+Contribution claims enter through `/contribution/typed-claims` as a platform-neutral flat signal
+wire and complete fifteen-field envelope. `signal_type` is the submitting platform's bounded,
+versioned semantic identifier; `category` is one of the reusable source/evidence categories. RataHQ
+does not certify a global signal registry or turn arbitrary `value` JSON into a score. Expressions
+may be positive, neutral, negative, conflicting, or uncertain. Optional `incentive_context` records
+declared participation mechanisms without manufacturing an automatic weight.
+
+The reusable categories include app-witnessed activity, human testimony, self declaration,
+platform-issued credential, and explicit derived interpretation. Provenance says who supplied an
+assertion, not whether it is true. At admission the service stamps application and tenant
+attribution from the authenticated workload; callers cannot supply that service authority.
+`processing_basis` records platform-declared consent and jurisdiction remains explicitly
+unavailable where the wire does not state it. Raya is one platform mapping its native acts into
+these types, not the ontology.
+
+Lifecycle changes enter separately through `/contribution/lifecycle-events`; both commands require
+the current participation epoch in the `Expected-Participation-Epoch` header and the same
+idempotency ceremony as every consequential v1 command. Lifecycle bodies contain only the stable
+semantic event; receipt time is assigned by the service and does not participate in the semantic
+fingerprint. The former `raya_act` and `rung` fields and public trust-snapshot pair integers are
+retired rather than accepted as aliases.
+
+Passport reads are authenticated platform-local projections bound to one tenant, application,
+owner-presented consent grant, purpose, recipient, and period. A response returns lossless
+`signals`, full-selection `counts_by_type`, and `next_cursor`. Active/final signals count as
+`active`; disputed signals remain visible and count only as `disputed`. Withdrawn, corrected,
+superseded, revoked, and expired payloads are not disclosed. Confidential safety records remain
+restricted to the safety purpose. Missing records do not manufacture declared inactivity or
+not-disclosure, and this surface does not claim a cross-platform global subject merge.
+
+Pages use stable claim-ID ordering. `limit` defaults to 50 and must be from 1 through 200;
+`after_claim_id` is the preceding page's `next_cursor`. Counts describe the complete authorized
+selection, not merely the current page, and are neither rankings nor a whole-person number.
 
 Typed-claim submission additionally requires `Owner-Presentation-Grant-Id`. This URL-safe opaque
-header identifies the owner's consent grant without changing Raya's native record body. It is
-deliberately distinct from `entitlement`, which says why the speaker may make that claim and never
-authorizes disclosure.
+header identifies the owner's platform-declared consent grant. It is deliberately distinct from
+`entitlement`, which says why the source may make that claim and never authorizes disclosure.
 
 Contribution claim and subject identifiers are opaque bounded UTF-8 references, not workload
-identifiers. URI-shaped Raya values such as `raya://orang/<slug>/amanah/event/<n>` are valid; HTTP
-clients must percent-encode each value as one path segment without changing the identifier read
-back from the response.
+identifiers. URI-shaped values are valid; HTTP clients must percent-encode each value as one path
+segment without changing the identifier returned by the response.
 
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and
 boundary fixtures, proves negative fixtures fail, compares the runtime problem allowlist exactly
-to `problem-types.json`, verifies that pair counts cannot reappear on a request boundary, and
-verifies `SHA256SUMS`.
+to `problem-types.json`, refuses retired contribution names, and verifies `SHA256SUMS`.
 
 Run `scripts/production-consumer/check-public-contract.sh` and the `consumer_api` conformance
 tests after any public transport change.

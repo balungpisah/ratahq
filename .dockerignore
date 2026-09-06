@@ -1,34 +1,15 @@
 *
 !Dockerfile
 !.dockerignore
-!engine/
-engine/*
-!engine/Cargo.toml
-!engine/Cargo.lock
-!engine/rust-toolchain.toml
-!engine/ratahq-api/
-!engine/ratahq-api/**
-!engine/ratahq-authn/
-!engine/ratahq-authn/**
-!engine/ratahq-authz/
-!engine/ratahq-authz/**
-!engine/ratahq-cli/
-!engine/ratahq-cli/**
-!engine/ratahq-consumer-client/
-!engine/ratahq-consumer-client/**
-!engine/ratahq-engine/
-!engine/ratahq-engine/**
-!engine/ratahq-identity/
-!engine/ratahq-identity/**
-!engine/ratahq-service/
-!engine/ratahq-service/**
-!engine/ratahq-store/
-!engine/ratahq-store/**
-!engine/ratahq-store-postgres/
-!engine/ratahq-store-postgres/**
-!engine/ratahq-tenancy/
-!engine/ratahq-tenancy/**
-engine/target
-**/target
+!engine
+!engine/**
+
+# Build outputs and workstation debris are not Cargo inputs. Everything else under engine remains
+# available so workspace members, build scripts, static assets, and compile-time includes cannot
+# silently disappear from container builds.
+engine/target/
+engine/target/**
+**/target/
+**/target/**
 **/*.log
 **/.DS_Store

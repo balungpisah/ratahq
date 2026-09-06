@@ -1,0 +1,10 @@
+Running: cargo test --locked -p ratahq-engine --all-features remediation_math_01 -- --nocapture --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.45s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_engine-524f051d2b1ceb2f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 73 filtered out; finished in 0.00s
+
+
+REGRESSION_REFUSED: MATH-01: exit=0, passed=0; missing/ignored tests never count

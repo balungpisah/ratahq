@@ -14,14 +14,14 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use ratahq_api::{AppState, router};
+use ratahq_api::{AppState, MAX_JOURNAL_LIMIT, router};
 use ratahq_engine::{
     AnchorDesignation, ConsumerId, ControlDisposition, ControllerId, DependencyId,
     EXECUTION_ARTIFACT_SCHEMA_VERSION, ExecutionArtifact, FirstPartyControlRoster,
     MechanismManifest, NodeTerminal, Observation, ObservationSnapshot, OperatorPrincipal, Rational,
     SnapshotEpoch, SourceHopReceipt, SubjectId, TraceAtom,
 };
-use ratahq_store::InMemoryStore;
+use ratahq_store::{InMemoryStore, Store};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -638,4 +638,37 @@ async fn the_manifest_digest_the_store_returns_is_the_one_the_engine_computed() 
         recorded["schema_version"],
         json!("ratahq-mechanism-manifest/1")
     );
+}
+
+/// CLOSE-01 gap 5: the journal limit cap actually truncates. With one record more than
+/// `MAX_JOURNAL_LIMIT` stored, an oversized limit returns exactly the cap and a cursor that
+/// reaches the remainder on the next page.
+#[tokio::test]
+async fn remediation_close_01_gap5_journal_limit_cap_truncates_beyond_max() {
+    let store = Arc::new(InMemoryStore::new());
+    for index in 0..=MAX_JOURNAL_LIMIT {
+        let mut record = snapshot(1);
+        record.snapshot_epoch = SnapshotEpoch::new(format!("epoch-{index:05}")).unwrap();
+        store.put_snapshot(&record).await.unwrap();
+    }
+    let app = router(AppState::new(store, TOKEN).expect("test token satisfies the strength floor"));
+
+    let (status, page) = send(&app, authed("GET", "/journal?limit=100000", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["records"].as_array().unwrap().len(), MAX_JOURNAL_LIMIT);
+    assert_eq!(page["next_after"], MAX_JOURNAL_LIMIT);
+
+    let (status, page) = send(
+        &app,
+        authed(
+            "GET",
+            &format!("/journal?after={MAX_JOURNAL_LIMIT}&limit=100000"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["records"].as_array().unwrap().len(), 1);
+    assert_eq!(page["records"][0]["sequence"], MAX_JOURNAL_LIMIT + 1);
+    assert_eq!(page["next_after"], MAX_JOURNAL_LIMIT + 1);
 }

@@ -13,16 +13,15 @@ use ratahq_engine::Rational;
 use ratahq_service::{
     ASSESSMENT_SCHEMA, Assessment, AssessmentContent, AssessmentDirection, AssessmentId,
     AssessmentMeaning, AssessmentWire, BaselineMode, CANONICAL_CONTINUITY_ROSTER_SCHEMA,
-    CalibrationRule, CanonicalContinuityRosterContent, CanonicalContinuityRosterWire,
-    ContextDescriptorWire, ContextId, ContinuityDisposition, ContinuityEntry, ControlGroupId,
-    DerivationCaps, DisabledSuccessor, DurableEvidenceLedger, EvidenceClock, EvidenceContextRef,
-    EvidenceEnvelope, EvidenceKeyRegistry, EvidenceProvenance, EvidenceRetentionPolicy,
-    EvidenceSubmission, ExactContextFallback, IdempotencyKey, MAX_GROUP_IDENTIFIER_BYTES,
-    MAX_ROOM_PARTICIPANTS, MappingLineage, MappingSetId, MembershipHandle, ModerationWorkflow,
-    NoticeVersion, OUTCOME_SCHEMA, ObservationOpportunityId, Outcome, OutcomeContent, OutcomeId,
-    OutcomeTypeId, OutcomeWire, PassportDerivationParameterSet,
-    PassportDerivationParameterSetContent, PortabilityDefault, ProjectionPresentation,
-    ProtectedContentReference, ProvenanceChannel, RESOLUTION_SCHEMA,
+    CanonicalContinuityRosterContent, CanonicalContinuityRosterWire, ContextDescriptorWire,
+    ContextId, ContinuityDisposition, ContinuityEntry, ControlGroupId, DerivationCaps,
+    DurableEvidenceLedger, EvidenceClock, EvidenceContextRef, EvidenceEnvelope,
+    EvidenceKeyRegistry, EvidenceProvenance, EvidenceRetentionPolicy, EvidenceSubmission,
+    IdempotencyKey, MAX_GROUP_IDENTIFIER_BYTES, MAX_ROOM_PARTICIPANTS, MappingLineage,
+    MappingSetId, MembershipHandle, ModerationWorkflow, NoticeVersion, OUTCOME_SCHEMA,
+    ObservationOpportunityId, Outcome, OutcomeContent, OutcomeId, OutcomeTypeId, OutcomeWire,
+    PassportDerivationParameterSet, PassportDerivationParameterSetContent, PortabilityDefault,
+    ProjectionPresentation, ProtectedContentReference, ProvenanceChannel, RESOLUTION_SCHEMA,
     ROOM_CONTEXT_DECLARATION_SCHEMA, ROOM_INFLUENCE_GROUPING_SCHEMA, RecordAuthorityDeclaration,
     RegisteredEventType, RegisteredPurposeId, ReliabilityDerivationError,
     ReliabilityDerivationInput, ReliabilityKey, ReliabilitySnapshot, Resolution, ResolutionBearing,
@@ -113,7 +112,6 @@ fn parameters() -> PassportDerivationParameterSetContent {
         prior_strength: Rational::new(2, 1),
         baseline_mode: BaselineMode::LocalNeutral,
         context_baseline: Rational::new(1, 2),
-        exact_context_fallback: ExactContextFallback::Abstain,
         lower_tail_probability: Rational::new(1, 20),
         central_interval_tail_probability: Rational::new(1, 40),
         wilson_z_squared: Rational::new(2_401, 625),
@@ -123,11 +121,6 @@ fn parameters() -> PassportDerivationParameterSetContent {
         minimum_adverse_support: Rational::zero(),
         maximum_interval_width: Rational::one(),
         minimum_mature_resolution_rate: Rational::zero(),
-        maturity_horizon_seconds: 1,
-        calibration_rule: CalibrationRule::ReportAgainstDeclaredBaseline,
-        recency_decay: DisabledSuccessor::Disabled,
-        vocabulary_transfer: DisabledSuccessor::Disabled,
-        transfer_family_strength: Rational::zero(),
         caps: DerivationCaps {
             individual: Rational::one(),
             dependency: Rational::one(),
@@ -137,12 +130,9 @@ fn parameters() -> PassportDerivationParameterSetContent {
         },
         reliability_bonus_ceiling: Rational::one(),
         stewardship_bonus_ceiling: Rational::zero(),
-        maximum_context_count: 1,
         maximum_mapping_hops: 1,
         quantile_decimal_places: 6,
         quantile_max_iterations: 128,
-        drift_shutdown_limit: Rational::one(),
-        rollback_on_manifest_mismatch: true,
     }
 }
 fn derivation_input() -> ReliabilityDerivationInput {
@@ -162,7 +152,6 @@ fn derivation_input() -> ReliabilityDerivationInput {
             calculation_epoch: 1,
         },
         declarations: vec![],
-        stewardship: vec![],
         mapping_lineage: MappingLineage {
             mapping_set_id: mapping,
             mapping_set_version: 1,
@@ -186,6 +175,18 @@ fn roster(governor: &SigningKey) -> (CanonicalContinuityRosterWire, String) {
             ContinuityEntry {
                 membership_handle: handle("source-2"),
                 control_group_id: ControlGroupId::new("control-2").unwrap(),
+                disposition: ContinuityDisposition::Established,
+            },
+            // Independence requires known control groups for the outcome observer and the
+            // resolver; unknown continuity abstains with CommonControlUnavailable.
+            ContinuityEntry {
+                membership_handle: handle("observer-1"),
+                control_group_id: ControlGroupId::new("control-3").unwrap(),
+                disposition: ContinuityDisposition::Established,
+            },
+            ContinuityEntry {
+                membership_handle: handle("resolver-1"),
+                control_group_id: ControlGroupId::new("control-4").unwrap(),
                 disposition: ContinuityDisposition::Established,
             },
         ],
@@ -377,6 +378,12 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
     let governor = SigningKey::from_bytes(&[9; 32]);
     let store = InMemoryStore::new();
     let mut keys = EvidenceKeyRegistry::new();
+    keys.establish_attestation_secret([
+        0x5a, 0x11, 0x7c, 0x03, 0x9e, 0x42, 0xd8, 0x67, 0x2b, 0xf0, 0x15, 0xa9, 0x3c, 0x88, 0x51,
+        0xe6, 0x0d, 0x74, 0xbb, 0x29, 0x93, 0x4f, 0xc1, 0x6a, 0xd2, 0x38, 0x7e, 0x05, 0xac, 0x61,
+        0x1f, 0xe9,
+    ])
+    .unwrap();
     keys.establish_continuity_governor(tenant(), governor.verifying_key().to_bytes())
         .unwrap();
     let (r, s) = roster(&governor);
@@ -401,6 +408,17 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
     let declaration = TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
         protocol_id: "protocol-1".into(),
         declared_at_unix_seconds: 1,
+        source_continuity: handle("source-1"),
+        assessment_meaning: AssessmentMeaning::Observation,
+        direction: AssessmentDirection::Favorable,
+        context: EvidenceContextRef {
+            context_id: ContextId::new("context-1").unwrap(),
+            vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
+            vocabulary_pack_version: 1,
+        },
+        mapping_set_id: MappingSetId::new("mapping-1").unwrap(),
+        mapping_set_version: 1,
+        outcome_type: OutcomeTypeId::new("binary-support").unwrap(),
         assessment_id: AssessmentId::new("missing-a").unwrap(),
         assessment_digest: format!("sha256:{}", "a".repeat(64)),
         outcome_id: OutcomeId::new("missing-o").unwrap(),
@@ -409,6 +427,8 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
         resolution_digest: format!("sha256:{}", "c".repeat(64)),
         canonical_dependency: UpstreamFactId::new("missing-d").unwrap(),
         predeclared_binary_interpretation: true,
+        maturity_horizon_seconds: 1,
+        mature_unresolved_trials_count_toward_coverage: true,
         adequate_authority: true,
         treatment_recorded: true,
         confounding_bounded: true,
@@ -463,6 +483,12 @@ async fn malformed_declaration_is_refused_at_derivation_not_build() {
     let governor = SigningKey::from_bytes(&[9; 32]);
     let store = InMemoryStore::new();
     let mut keys = EvidenceKeyRegistry::new();
+    keys.establish_attestation_secret([
+        0x5a, 0x11, 0x7c, 0x03, 0x9e, 0x42, 0xd8, 0x67, 0x2b, 0xf0, 0x15, 0xa9, 0x3c, 0x88, 0x51,
+        0xe6, 0x0d, 0x74, 0xbb, 0x29, 0x93, 0x4f, 0xc1, 0x6a, 0xd2, 0x38, 0x7e, 0x05, 0xac, 0x61,
+        0x1f, 0xe9,
+    ])
+    .unwrap();
     keys.establish_continuity_governor(tenant(), governor.verifying_key().to_bytes())
         .unwrap();
     let (r, s) = roster(&governor);
@@ -480,8 +506,19 @@ async fn malformed_declaration_is_refused_at_derivation_not_build() {
     let mut input = derivation_input();
     input.declarations.push(
         TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
-            protocol_id: "".into(),
+            protocol_id: "protocol-1".into(),
             declared_at_unix_seconds: 0,
+            source_continuity: handle("source-1"),
+            assessment_meaning: AssessmentMeaning::Observation,
+            direction: AssessmentDirection::Favorable,
+            context: EvidenceContextRef {
+                context_id: ContextId::new("context-1").unwrap(),
+                vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
+                vocabulary_pack_version: 1,
+            },
+            mapping_set_id: MappingSetId::new("mapping-1").unwrap(),
+            mapping_set_version: 1,
+            outcome_type: OutcomeTypeId::new("binary-support").unwrap(),
             assessment_id: serde_json::from_str("\"a\"").unwrap(),
             assessment_digest: "".into(),
             outcome_id: serde_json::from_str("\"o\"").unwrap(),
@@ -490,6 +527,8 @@ async fn malformed_declaration_is_refused_at_derivation_not_build() {
             resolution_digest: "".into(),
             canonical_dependency: serde_json::from_str("\"d\"").unwrap(),
             predeclared_binary_interpretation: true,
+            maturity_horizon_seconds: 1,
+            mature_unresolved_trials_count_toward_coverage: true,
             adequate_authority: true,
             treatment_recorded: true,
             confounding_bounded: true,
@@ -528,6 +567,12 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
     let resolver = SigningKey::from_bytes(&[12; 32]);
     let store = InMemoryStore::new();
     let mut keys = EvidenceKeyRegistry::new();
+    keys.establish_attestation_secret([
+        0x5a, 0x11, 0x7c, 0x03, 0x9e, 0x42, 0xd8, 0x67, 0x2b, 0xf0, 0x15, 0xa9, 0x3c, 0x88, 0x51,
+        0xe6, 0x0d, 0x74, 0xbb, 0x29, 0x93, 0x4f, 0xc1, 0x6a, 0xd2, 0x38, 0x7e, 0x05, 0xac, 0x61,
+        0x1f, 0xe9,
+    ])
+    .unwrap();
     keys.establish_continuity_governor(tenant(), governor.verifying_key().to_bytes())
         .unwrap();
     for (actor, key) in [
@@ -613,6 +658,17 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
     let declaration = TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
         protocol_id: "protocol-1".into(),
         declared_at_unix_seconds: 90,
+        source_continuity: handle("source-1"),
+        assessment_meaning: AssessmentMeaning::Observation,
+        direction: AssessmentDirection::Favorable,
+        context: EvidenceContextRef {
+            context_id: ContextId::new("context-1").unwrap(),
+            vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
+            vocabulary_pack_version: 1,
+        },
+        mapping_set_id: MappingSetId::new("mapping-1").unwrap(),
+        mapping_set_version: 1,
+        outcome_type: OutcomeTypeId::new("binary-support").unwrap(),
         assessment_id,
         assessment_digest: assessment_wire.content_digest.clone(),
         outcome_id,
@@ -621,6 +677,8 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
         resolution_digest: resolution_wire.content_digest.clone(),
         canonical_dependency: dependency,
         predeclared_binary_interpretation: true,
+        maturity_horizon_seconds: 1,
+        mature_unresolved_trials_count_toward_coverage: true,
         adequate_authority: true,
         treatment_recorded: true,
         confounding_bounded: true,
@@ -668,10 +726,14 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
     .await
     .unwrap();
     assert_eq!(snapshot.content.counts.raw_favorable, 1);
-    assert!(matches!(
-        snapshot.content.reliability,
-        ratahq_service::DerivedReliability::Published { .. }
-    ));
+    assert!(
+        matches!(
+            snapshot.content.reliability,
+            ratahq_service::DerivedReliability::Published { .. }
+        ),
+        "{:?}",
+        snapshot.content.reliability
+    );
     verify_snapshot(&ledger, &manifest, &snapshot)
         .await
         .unwrap();
@@ -820,6 +882,12 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
     let governor = SigningKey::from_bytes(&[9; 32]);
     let store = InMemoryStore::new();
     let mut keys = EvidenceKeyRegistry::new();
+    keys.establish_attestation_secret([
+        0x5a, 0x11, 0x7c, 0x03, 0x9e, 0x42, 0xd8, 0x67, 0x2b, 0xf0, 0x15, 0xa9, 0x3c, 0x88, 0x51,
+        0xe6, 0x0d, 0x74, 0xbb, 0x29, 0x93, 0x4f, 0xc1, 0x6a, 0xd2, 0x38, 0x7e, 0x05, 0xac, 0x61,
+        0x1f, 0xe9,
+    ])
+    .unwrap();
     keys.establish_continuity_governor(tenant(), governor.verifying_key().to_bytes())
         .unwrap();
     let (r, s) = roster(&governor);

@@ -1,5 +1,8 @@
 # Gates: tenancy-owned genesis transition
 
+Historical gate record, superseded by the 2026-09-06 strict genesis snapshot cutover.
+The recorded outcomes below describe the previous format and are not current verification.
+
 Scope: The registry can install exactly one initial management tenant/application as one checked,
 snapshot-persistent, non-reopenable genesis transition.
 

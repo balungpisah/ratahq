@@ -5,7 +5,7 @@
 //! result execution. The deterministic custodian at the bottom of the file exists only in tests.
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -454,6 +454,19 @@ struct CustodyReceiptClaimsWire {
 }
 
 impl CustodyReceipt {
+    /// When the custodian says it issued this receipt. (`dead_code` allowed: a test target
+    /// compiles this file standalone without the publication module that calls it.)
+    #[allow(dead_code)]
+    pub(crate) fn issued_at_unix_seconds(&self) -> u64 {
+        self.claims.issued_at_unix_seconds
+    }
+
+    /// When this receipt's claim window ends.
+    #[allow(dead_code)]
+    pub(crate) fn expires_at_unix_seconds(&self) -> u64 {
+        self.claims.expires_at_unix_seconds
+    }
+
     pub fn from_json(bytes: &[u8]) -> Result<Self, CustodyError> {
         let wire: CustodyReceiptWire = parse_bounded(bytes, RECEIPT_MAX_BYTES)?;
         let state = match wire.claims.state.as_str() {
@@ -755,12 +768,31 @@ impl CheckpointTracker {
         self.checkpoint_sha256 = evidence.checkpoint_digest()?;
         Ok(())
     }
+
+    /// Speculative verification view. Publication installs it only after the corresponding
+    /// prepared payload has also finalized, so an unverified response cannot consume recovery
+    /// progress in the caller's tracker.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            campaign_digest_sha256: self.campaign_digest_sha256.clone(),
+            tree_size: self.tree_size,
+            root_sha256: self.root_sha256.clone(),
+            checkpoint_sha256: self.checkpoint_sha256.clone(),
+        }
+    }
 }
 
 /// Capability yielded only by a verified external claim receipt and witnessed log extension.
 ///
 /// This type intentionally implements neither `Clone`, `Serialize`, nor `Deserialize`. Both the
 /// signed wall-clock expiry and the locally captured monotonic deadline must remain live.
+///
+/// In-flight expiry policy: a live claim authorizes *starting* claimed seed generation, execution,
+/// and calibration. Each of those seams samples a trusted clock and refuses once the claim has
+/// expired. Work that has already entered a seam may run to completion; this crate does not
+/// interrupt in-flight generation, runner execution, or calibration arithmetic. Boundary checks
+/// cannot provide hard real-time cancellation. Historical committed-audit verification is not
+/// live execution authority and remains valid after expiry.
 pub struct VerifiedClaim {
     campaign_digest_sha256: String,
     approval_receipt_sha256: String,
@@ -780,6 +812,16 @@ impl VerifiedClaim {
         &self.claim_receipt_sha256
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn issued_at_unix_seconds(&self) -> u64 {
+        self.issued_at_unix_seconds
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn expires_at_unix_seconds(&self) -> u64 {
+        self.expires_at_unix_seconds
+    }
+
     pub fn ensure_live(&self, now_unix_seconds: u64) -> Result<(), CustodyError> {
         if now_unix_seconds >= self.expires_at_unix_seconds
             || Instant::now() >= self.monotonic_deadline
@@ -787,6 +829,64 @@ impl VerifiedClaim {
             return Err(CustodyError::TimeRefused);
         }
         Ok(())
+    }
+
+    /// Recheck liveness against a fresh trusted clock sample before starting claimed work.
+    #[allow(dead_code)]
+    pub fn ensure_currently_live(&self) -> Result<(), CustodyError> {
+        self.ensure_live(sample_trusted_unix_seconds()?)
+    }
+}
+
+/// Sample the trusted wall clock used by live-claim seams.
+///
+/// Production reads the OS clock. Tests may install [`test_clock::FakeUnixClock`] so expiry can be
+/// advanced without sleeping or running a held-out campaign.
+#[allow(dead_code)]
+pub(crate) fn sample_trusted_unix_seconds() -> Result<u64, CustodyError> {
+    #[cfg(test)]
+    if let Some(now) = test_clock::current() {
+        return Ok(now);
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| CustodyError::TimeRefused)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// Installs a fake unix clock for the current thread until dropped.
+    pub(crate) struct FakeUnixClock {
+        previous: Option<u64>,
+    }
+
+    impl FakeUnixClock {
+        pub(crate) fn install(now: u64) -> Self {
+            let previous = NOW.with(|cell| cell.replace(Some(now)));
+            Self { previous }
+        }
+
+        pub(crate) fn set(&self, now: u64) {
+            NOW.with(|cell| cell.set(Some(now)));
+        }
+    }
+
+    impl Drop for FakeUnixClock {
+        fn drop(&mut self) {
+            NOW.with(|cell| cell.set(self.previous));
+        }
+    }
+
+    pub(crate) fn current() -> Option<u64> {
+        NOW.with(Cell::get)
     }
 }
 
@@ -1372,13 +1472,16 @@ pub mod conformance {
                 .iter()
                 .map(|key| hex(key.verifying_key().as_bytes()))
                 .collect::<Vec<_>>();
+            // Conformance claims must stay live for a complete synthetic campaign execution on a
+            // loaded machine; `VerifiedClaim` also pins a real monotonic deadline from this window.
+            // Expiry cases advance the fake clock past the whole hour instead of waiting it out.
             TrustedCustodyPolicy::new(
                 &hex(self.approver.verifying_key().as_bytes()),
                 &hex(self.custodian.verifying_key().as_bytes()),
                 &witness_hex,
                 2,
                 lineage,
-                600,
+                3_600,
             )
             .expect("fixed policy is valid")
         }
@@ -1476,6 +1579,27 @@ pub mod conformance {
                 CustodyState::Committed,
                 Some(envelope_sha256),
                 now,
+                true,
+            )
+        }
+
+        /// Signs a commit receipt at `now` even when that instant is at or after claim expiry.
+        ///
+        /// Production custodians must not issue this; tests use it to prove late-issued receipts
+        /// still refuse historical verification.
+        #[allow(dead_code)]
+        pub fn commit_issued_at_unchecked(
+            &mut self,
+            campaign_digest: &str,
+            envelope_sha256: &str,
+            now: u64,
+        ) -> Result<(CustodyReceipt, CheckpointEvidence), CustodyError> {
+            self.terminal(
+                campaign_digest,
+                CustodyState::Committed,
+                Some(envelope_sha256),
+                now,
+                false,
             )
         }
 
@@ -1484,7 +1608,7 @@ pub mod conformance {
             campaign_digest: &str,
             now: u64,
         ) -> Result<(CustodyReceipt, CheckpointEvidence), CustodyError> {
-            self.terminal(campaign_digest, CustodyState::Burned, None, now)
+            self.terminal(campaign_digest, CustodyState::Burned, None, now, true)
         }
 
         fn terminal(
@@ -1493,6 +1617,7 @@ pub mod conformance {
             state: CustodyState,
             envelope: Option<&str>,
             now: u64,
+            enforce_claim_liveness: bool,
         ) -> Result<(CustodyReceipt, CheckpointEvidence), CustodyError> {
             let record = self
                 .records
@@ -1507,7 +1632,7 @@ pub mod conformance {
             }
             let claim = record.claim.clone();
             let prior_checkpoint = record.checkpoint.clone();
-            if now >= claim.claims.expires_at_unix_seconds {
+            if enforce_claim_liveness && now >= claim.claims.expires_at_unix_seconds {
                 return Err(CustodyError::TimeRefused);
             }
             let receipt = self.receipt(CustodyReceiptClaims {

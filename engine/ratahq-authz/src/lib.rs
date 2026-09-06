@@ -16,8 +16,9 @@
 //!
 //! # Shape
 //!
-//! - [`domain`] — validated identifiers, the identity-certainty vocabulary, and the three
-//!   monotonic epochs (policy version, revocation, context).
+//! - [`domain`] — validated identifiers, the identity-certainty vocabulary, and the four
+//!   monotonic counters (policy version, revocation epoch, delegation-authority generation,
+//!   context epoch).
 //! - [`registry`] — the policy information point: the authoritative facts a decision is built
 //!   from. Lookup only; it has no enumeration surface.
 //! - [`policy`] — versioned, immutable, content-addressed policy sets, and the policy
@@ -25,7 +26,7 @@
 //! - [`delegation`] — explicit, bounded, non-widening, revocable grants.
 //! - [`decision`] — the typed request, the typed decision, the closed deny vocabulary, and
 //!   the audit trace.
-//! - [`cache`] — decisions cached against three freshness axes, never served stale.
+//! - [`cache`] — decisions cached against four freshness axes, never served stale.
 //! - [`event_log`] — a deterministic, append-only record of every activation, retirement,
 //!   grant, revocation, and decision.
 //! - [`pdp`] — the decision point that composes all of the above.
@@ -159,9 +160,9 @@ pub use delegation::{
 };
 pub use digest::{digest_of, digest_of_value};
 pub use domain::{
-    ActionId, ActorId, ApplicationId, ContextEpoch, DelegationId, IdentityCertainty,
-    MAX_IDENTIFIER_BYTES, ObligationId, PolicySetId, PolicyVersion, PurposeId, ResourceClass,
-    ResourceInstance, RevocationEpoch, RuleId, TenantId,
+    ActionId, ActorId, ApplicationId, ContextEpoch, DelegationAuthorityGeneration, DelegationId,
+    IdentityCertainty, MAX_IDENTIFIER_BYTES, ObligationId, PolicySetId, PolicyVersion, PurposeId,
+    ResourceClass, ResourceInstance, RevocationEpoch, RuleId, TenantId,
 };
 pub use error::AuthzError;
 pub use event_log::{
@@ -170,9 +171,11 @@ pub use event_log::{
 pub use pdp::PolicyDecisionPoint;
 pub use policy::{
     ActivatedPolicySet, ApplicationPolicyHistory, POLICY_VERSION_ACTIVATION_CEILING,
-    POLICY_VERSION_HEADROOM, PolicyRegistry, PolicyRule, PolicySet, ResourceScope, RuleEffect,
+    POLICY_VERSION_HEADROOM, POLICY_VERSION_LAST_ORDINARY, PolicyRegistry, PolicyRule, PolicySet,
+    ResourceScope, RuleEffect,
 };
 pub use registry::{ActorRecord, ContextRegistry};
 pub use snapshot::{
-    PDP_SNAPSHOT_SIGNING_DOMAIN, SealedPdpSnapshot, SnapshotSigner, SnapshotVerifyingKey,
+    PDP_SNAPSHOT_SCHEMA_VERSION, PDP_SNAPSHOT_SIGNING_DOMAIN, SealedPdpSnapshot, SnapshotSigner,
+    SnapshotVerifyingKey,
 };

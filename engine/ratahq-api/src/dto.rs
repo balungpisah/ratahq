@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use ratahq_service::{
     AffectedParties, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimEnvelope,
-    ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
-    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
-    ManagementOnboardingCommand, OccupationalDomain, OwnerPresentedProjectionRequest,
-    SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
+    ContributionClaimType, ContributionDomain, ContributionEvidenceKind,
+    ContributionIncentiveContext, ContributionLifecycleEvent, ContributionOrigin,
+    ContributionPeriod, ContributionPurpose, ContributionSensitivity, ManagementOnboardingCommand,
+    OwnerPresentedProjectionRequest, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+    TestimonyVantage, TypedContributionClaim,
 };
 
 #[derive(Clone, Deserialize, Eq, PartialEq)]
@@ -124,29 +125,16 @@ mod consumer_identifier {
 }
 
 mod ed25519_public_key {
+    use base64::DecodeError;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
-
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
     pub fn serialize<S>(value: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let mut encoded = String::with_capacity(43);
-        for chunk in value.chunks(3) {
-            let word = (u32::from(chunk[0]) << 16)
-                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-                | u32::from(*chunk.get(2).unwrap_or(&0));
-            encoded.push(char::from(ALPHABET[((word >> 18) & 63) as usize]));
-            encoded.push(char::from(ALPHABET[((word >> 12) & 63) as usize]));
-            if chunk.len() > 1 {
-                encoded.push(char::from(ALPHABET[((word >> 6) & 63) as usize]));
-            }
-            if chunk.len() > 2 {
-                encoded.push(char::from(ALPHABET[(word & 63) as usize]));
-            }
-        }
-        serializer.serialize_str(&encoded)
+        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(value))
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
@@ -159,34 +147,15 @@ mod ed25519_public_key {
                 "verifying_key must be 43 unpadded base64url characters",
             ));
         }
-        let mut sextets = [0_u8; 43];
-        for (slot, byte) in sextets.iter_mut().zip(encoded.bytes()) {
-            *slot = ALPHABET
-                .iter()
-                .position(|candidate| *candidate == byte)
-                .and_then(|index| u8::try_from(index).ok())
-                .ok_or_else(|| D::Error::custom("verifying_key is not canonical base64url"))?;
-        }
-        if sextets[42] & 0b11 != 0 {
-            return Err(D::Error::custom(
+        match URL_SAFE_NO_PAD.decode(&encoded) {
+            Ok(bytes) => <[u8; 32]>::try_from(bytes).map_err(|_| {
+                D::Error::custom("verifying_key must be 43 unpadded base64url characters")
+            }),
+            Err(DecodeError::InvalidLastSymbol(_, _)) => Err(D::Error::custom(
                 "verifying_key has noncanonical base64url tail bits",
-            ));
+            )),
+            Err(_) => Err(D::Error::custom("verifying_key is not canonical base64url")),
         }
-        let mut decoded = [0_u8; 32];
-        let mut output = 0;
-        for group in sextets.chunks(4) {
-            let word = (u32::from(group[0]) << 18)
-                | (u32::from(group[1]) << 12)
-                | (u32::from(*group.get(2).unwrap_or(&0)) << 6)
-                | u32::from(*group.get(3).unwrap_or(&0));
-            for shift in [16, 8, 0] {
-                if output < decoded.len() {
-                    decoded[output] = ((word >> shift) & 0xff) as u8;
-                    output += 1;
-                }
-            }
-        }
-        Ok(decoded)
     }
 }
 
@@ -236,10 +205,10 @@ impl ClientLifecycleRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitTypedClaimRequest {
-    pub raya_act: String,
-    pub rung: ContributionClaimType,
+    pub signal_type: String,
+    pub category: ContributionClaimType,
     pub intended_use: ContributionPurpose,
-    pub authority: RayaClaimAuthority,
+    pub authority: SignalAuthority,
     pub subject: String,
     pub actor: String,
     pub recorded_at: String,
@@ -256,7 +225,7 @@ pub struct SubmitTypedClaimRequest {
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
-    pub period: Option<RayaIsoPeriod>,
+    pub period: Option<SignalIsoPeriod>,
     #[serde(default)]
     pub claim: Option<String>,
     #[serde(default)]
@@ -266,7 +235,7 @@ pub struct SubmitTypedClaimRequest {
     #[serde(default)]
     pub observed_at: Option<String>,
     #[serde(default)]
-    pub domain: Option<OccupationalDomain>,
+    pub domain: Option<ContributionDomain>,
     #[serde(default)]
     pub basis: Option<String>,
     #[serde(default)]
@@ -277,18 +246,22 @@ pub struct SubmitTypedClaimRequest {
     pub criteria: Option<String>,
     #[serde(default)]
     pub supersedes: Option<String>,
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub incentive_context: Option<ContributionIncentiveContext>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum RayaClaimAuthority {
+pub enum SignalAuthority {
     App,
     Human,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct RayaIsoPeriod {
+pub struct SignalIsoPeriod {
     pub from: String,
     pub to: String,
 }
@@ -310,8 +283,7 @@ impl SubmitTypedClaimRequest {
             (None, Some(claimed)) => (recorded_at, parse_iso8601(claimed)?),
             _ => {
                 return Err(
-                    "exactly one of observed_at or claimed_at must accompany a Raya claim"
-                        .to_owned(),
+                    "exactly one of observed_at or claimed_at must accompany a signal".to_owned(),
                 );
             }
         };
@@ -325,48 +297,28 @@ impl SubmitTypedClaimRequest {
             })
             .transpose()?;
         let origin = match self.authority {
-            RayaClaimAuthority::App => ContributionOrigin::App,
-            RayaClaimAuthority::Human => ContributionOrigin::Human,
+            SignalAuthority::App => ContributionOrigin::App,
+            SignalAuthority::Human => ContributionOrigin::Human,
         };
-        if self.rung == ContributionClaimType::Role
-            && (self.raya_act != "mandate_accounted"
-                || self.authority != RayaClaimAuthority::App
-                || self.role.as_deref().is_none_or(str::is_empty)
-                || period.is_none())
-        {
-            return Err(
-                "role is closed to an app-authoritative mandate_accounted record with role and period"
-                    .to_owned(),
-            );
-        }
-        if self.rung == ContributionClaimType::ReviewedOutcome {
-            let human_accept = self.raya_act == "accept_lpj"
-                && self.authority == RayaClaimAuthority::Human
-                && self.outcome.as_deref() == Some("accepted")
-                && self.subject != self.actor;
-            let app_flow = self.raya_act == "flow_outcome"
-                && self.authority == RayaClaimAuthority::App
-                && self.outcome.as_deref() == Some("completed")
-                && self.subject == self.actor;
-            if !human_accept && !app_flow {
-                return Err(
-                    "reviewed_outcome is closed to human accept_lpj/accepted by another or app flow_outcome/completed by the holder"
-                        .to_owned(),
-                );
-            }
-        }
-        let evidence_kind = match self.rung {
+        let evidence_kind = match self.category {
             ContributionClaimType::Participation
             | ContributionClaimType::Role
             | ContributionClaimType::Acknowledgment
             | ContributionClaimType::TaskCompletion
-            | ContributionClaimType::Fulfilment => ContributionEvidenceKind::AppWitnessedActivity,
+            | ContributionClaimType::Fulfilment
+            | ContributionClaimType::Observation => ContributionEvidenceKind::AppWitnessedActivity,
             ContributionClaimType::Affirmation
             | ContributionClaimType::Attestation
-            | ContributionClaimType::ExpertVoucher => ContributionEvidenceKind::HumanTestimony,
+            | ContributionClaimType::ExpertVoucher
+            | ContributionClaimType::Reaction => ContributionEvidenceKind::HumanTestimony,
             ContributionClaimType::SafetyReport => ContributionEvidenceKind::HumanTestimonyReviewed,
             ContributionClaimType::VoucherVerification | ContributionClaimType::ReviewedOutcome => {
                 ContributionEvidenceKind::ReviewedOutcome
+            }
+            ContributionClaimType::SelfDeclaration => ContributionEvidenceKind::SelfDeclared,
+            ContributionClaimType::Credential => ContributionEvidenceKind::PlatformIssuedCredential,
+            ContributionClaimType::Interpretation => {
+                ContributionEvidenceKind::DerivedInterpretation
             }
         };
         let consent_period = period.clone().unwrap_or(ContributionPeriod {
@@ -375,20 +327,18 @@ impl SubmitTypedClaimRequest {
         });
         let claim = TypedContributionClaim {
             claim_id: self.receipt.clone(),
+            signal_type: self.signal_type,
             evidence_kind,
-            claim_type: self.rung,
+            category: self.category,
             origin,
             envelope: ContributionClaimEnvelope {
-                actor: self.actor.clone(),
+                actor: self.actor,
                 subject: self.subject,
-                protected_origin_attribution: self.actor.clone(),
+                protected_origin_attribution: "service-stamped-at-admission".to_owned(),
                 activity_context: self.context_ref.clone(),
-                witness_source: match self.authority {
-                    RayaClaimAuthority::App => "raya".to_owned(),
-                    RayaClaimAuthority::Human => self.actor,
-                },
+                witness_source: "service-stamped-at-admission".to_owned(),
                 vantage: Some(self.vantage),
-                authority: self.entitlement.clone(),
+                authority: self.entitlement,
                 audience_purpose: self.intended_use,
                 evidence_uris: self.evidence,
                 known_gaps: self.known_gaps,
@@ -401,12 +351,12 @@ impl SubmitTypedClaimRequest {
                 consent_period,
                 contest_path: self.contest_path,
                 sensitivity: self.sensitivity,
-                processing_basis: "consent".to_owned(),
-                jurisdiction: "unavailable:raya-wire".to_owned(),
+                processing_basis: "platform-declared-consent".to_owned(),
+                jurisdiction: "unavailable:platform-wire".to_owned(),
                 affected_parties: AffectedParties::Unavailable {
                     unavailable: "not derived at echo time".to_owned(),
                 },
-                accountable_operator: "raya".to_owned(),
+                accountable_operator: "service-stamped-at-admission".to_owned(),
             },
             domain: self.domain,
             claim_text: self.claim,
@@ -414,14 +364,13 @@ impl SubmitTypedClaimRequest {
             modifier: self.modifier,
             stake: self.stake,
             outcome: self.outcome,
-            criteria: self.criteria.or_else(|| {
-                (self.rung == ContributionClaimType::ReviewedOutcome)
-                    .then_some("room-declared acceptance rule".to_owned())
-            }),
+            criteria: self.criteria,
             role_label: self.role,
             period,
             assisted_by: self.assistance,
             supersedes: self.supersedes,
+            value: self.value,
+            incentive_context: self.incentive_context,
         };
         Ok(SubmitTypedClaimCommand {
             idempotency_key,
@@ -565,6 +514,10 @@ pub struct PassportProjectionQuery {
     pub recipient: String,
     pub period_starts_at_unix_seconds: u64,
     pub period_ends_at_unix_seconds: u64,
+    #[serde(default)]
+    pub after_claim_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u16>,
 }
 
 impl PassportProjectionQuery {
@@ -578,10 +531,11 @@ impl PassportProjectionQuery {
                 starts_at_unix_seconds: self.period_starts_at_unix_seconds,
                 ends_at_unix_seconds: self.period_ends_at_unix_seconds,
             },
+            after_claim_id: self.after_claim_id,
+            limit: self.limit,
         }
     }
 }
-
 impl fmt::Debug for TokenResponse {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -594,9 +548,6 @@ impl fmt::Debug for TokenResponse {
     }
 }
 
-/// Public operation views expose the typed result once. The owning service keeps exact canonical
-/// bytes for replay comparison; returning those bytes as a second JSON integer array would leak
-/// an internal persistence representation and double large responses.
 #[derive(Clone, Eq, PartialEq)]
 pub struct CanonicalOperationResponse {
     body: Vec<u8>,
@@ -629,5 +580,73 @@ impl IntoResponse for CanonicalOperationResponse {
             HeaderValue::from_static("application/json"),
         );
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+    #[test]
+    fn remediation_sec_risk_03_verifying_key_uses_unpadded_url_safe_base64url() {
+        let key = [7_u8; 32];
+        let encoded = URL_SAFE_NO_PAD.encode(key);
+        assert_eq!(encoded.len(), 43);
+        let parsed: ClientLifecycleActionRequest = serde_json::from_value(serde_json::json!({
+            "action": "rotate-key",
+            "key_id": "workload-key-7",
+            "verifying_key": encoded,
+        }))
+        .expect("canonical verifying_key must parse");
+        match parsed {
+            ClientLifecycleActionRequest::RotateKey { verifying_key, .. } => {
+                assert_eq!(verifying_key, key);
+            }
+            ClientLifecycleActionRequest::DisableAuthority => {
+                panic!("rotate-key fixture must not parse as disable")
+            }
+        }
+
+        let wire = serde_json::to_value(&ClientLifecycleActionRequest::RotateKey {
+            key_id: "workload-key-7".to_owned(),
+            verifying_key: key,
+        })
+        .expect("rotate-key must serialize");
+        assert_eq!(wire["verifying_key"], encoded);
+
+        let mut leftover = encoded.clone();
+        leftover.replace_range(42.., "B");
+        let leftover_err =
+            serde_json::from_value::<ClientLifecycleActionRequest>(serde_json::json!({
+                "action": "rotate-key",
+                "key_id": "workload-key-7",
+                "verifying_key": leftover,
+            }))
+            .expect_err("noncanonical tail bits must refuse");
+        assert!(
+            leftover_err
+                .to_string()
+                .contains("noncanonical base64url tail bits"),
+            "{leftover_err}"
+        );
+
+        let standard = STANDARD.encode(key);
+        let alphabet_err =
+            serde_json::from_value::<ClientLifecycleActionRequest>(serde_json::json!({
+                "action": "rotate-key",
+                "key_id": "workload-key-7",
+                "verifying_key": standard,
+            }))
+            .expect_err("padded standard base64 must refuse");
+        assert!(
+            alphabet_err
+                .to_string()
+                .contains("43 unpadded base64url characters"),
+            "{alphabet_err}"
+        );
     }
 }

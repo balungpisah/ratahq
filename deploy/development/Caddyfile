@@ -40,20 +40,105 @@
 		reverse_proxy ratahq:8791
 	}
 
-	@trust_submit {
+	@typed_claim_submit {
 		method POST
-		path /api/v1/trust/operations
+		path /api/v1/contribution/typed-claims
 	}
-	handle @trust_submit {
+	handle @typed_claim_submit {
 		reverse_proxy ratahq:8791
 	}
 
-	@trust_read {
-		method GET
-		path_regexp trust_operation ^/api/v1/trust/operations/[0-9a-f]{64}$
+	@lifecycle_submit {
+		method POST
+		path /api/v1/contribution/lifecycle-events
 	}
-	handle @trust_read {
+	handle @lifecycle_submit {
 		reverse_proxy ratahq:8791
+	}
+
+	# Subject and claim identifiers are opaque UTF-8, including Raya URIs. Clients percent-encode
+	# each id as one path segment (`:` kept, `/` as %2F). Go/Caddy decode %2F back to `/` in
+	# URL.Path, so the matcher must allow slashes between the prefix and the terminal segment.
+	# Retired /api/v1/trust/* is intentionally absent; the catch-all 404 is the policy.
+	@passport_projection {
+		method GET
+		path_regexp passport_projection ^/api/v1/passport/subjects/.+/projection$
+	}
+	handle @passport_projection {
+		reverse_proxy ratahq:8791
+	}
+
+	@claim_dispute {
+		method GET
+		path_regexp claim_dispute ^/api/v1/contribution/claims/.+/dispute-state$
+	}
+	handle @claim_dispute {
+		reverse_proxy ratahq:8791
+	}
+
+	handle {
+		respond 404
+	}
+}
+
+# Demo shell: the browser-facing BFF. Same hardening as the API edge, but only
+# the demo surface is reachable; operator routes and the token endpoint 404.
+shell.{$DEVELOPMENT_DOMAIN} {
+	tls internal
+	request_body {
+		max_size 1MiB
+	}
+	header {
+		-Server
+		Cache-Control "no-store"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+	}
+
+	@declared_oversized expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 1048576`
+	handle @declared_oversized {
+		respond 413
+	}
+
+	@browser_read {
+		method GET
+		path / /static/* /healthz /readyz
+	}
+	handle @browser_read {
+		reverse_proxy shell:8890
+	}
+
+	@demo_submit {
+		method POST
+		path /demo/contribution/typed-claims
+	}
+	handle @demo_submit {
+		reverse_proxy shell:8890
+	}
+
+	@demo_lifecycle {
+		method POST
+		path /demo/contribution/lifecycle-events
+	}
+	handle @demo_lifecycle {
+		reverse_proxy shell:8890
+	}
+
+	@demo_dispute {
+		method GET
+		path_regexp demo_dispute ^/demo/contribution/claims/.+/dispute-state$
+	}
+	handle @demo_dispute {
+		reverse_proxy shell:8890
+	}
+
+	@demo_passport {
+		method GET
+		path_regexp demo_passport ^/demo/passport/subjects/.+/projection$
+	}
+	handle @demo_passport {
+		reverse_proxy shell:8890
 	}
 
 	handle {

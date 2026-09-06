@@ -1,11 +1,10 @@
 //! The offline operator tool for the RataHQ first-party engine.
 //!
-//! This crate is an adapter and nothing else. It reads JSON files (or stdin), calls the
-//! five decided algorithms of [`ratahq_engine`] — roster dispositions, snapshot →
-//! mechanism manifest, attribution, revocation, and the anchor-relative score — and writes
-//! their serde forms back out. There is no domain logic here: every value this tool prints
-//! was computed by the engine, and every refusal it prints is the engine's own message,
-//! passed through verbatim rather than rephrased.
+//! This crate is a file adapter and nothing else. It reads JSON files (or stdin), calls the
+//! decided algorithms of [`ratahq_engine`], and writes their serde forms back out. Artifact
+//! bookkeeping remains intact under an `attribution` or `scores` field; the adapter adds an
+//! explicit manifest-binding disposition and the artifact's quarantine facts. Engine refusals
+//! are passed through verbatim rather than rephrased.
 //!
 //! What this tool is not:
 //!
@@ -16,7 +15,7 @@
 //!   no door to one. An `ExecutionArtifact` is an input to be read, never an output;
 //! - it is not the storage or service layer. Persistence lives in `ratahq-store` /
 //!   `ratahq-store-postgres` and the network surface in `ratahq-api`; this tool touches
-//!   neither, so an operator can run it on an air-gapped machine over files alone.
+//!   neither, so local manifest custody or authenticity is not established by this CLI.
 //!
 //! Everything is fail-closed, including argument handling: an unknown command, an unknown
 //! flag, a flag given twice, a flag missing its value, or two inputs both asking to read
@@ -58,8 +57,8 @@ the engine computes from them. Storage and the service surface are separate crat
 usage:
   ratahq-cli roster-dispositions --roster <file> --subjects <comma-list>
   ratahq-cli manifest --snapshot <file> --roster <file>
-  ratahq-cli attribute --artifact <file>
-  ratahq-cli scores --artifact <file>
+  ratahq-cli attribute --artifact <file> [--manifest <file>]
+  ratahq-cli scores --artifact <file> [--manifest <file>]
   ratahq-cli revoke --snapshot <file> --subject <id>
   ratahq-cli residue --artifact <file> --group <anchor-group>
   ratahq-cli verify-manifest --manifest <file>
@@ -68,14 +67,19 @@ usage:
 commands:
   roster-dispositions  derive control dispositions for exactly the named subjects
   manifest             build the mechanism manifest for a snapshot under a roster
-  attribute            decompose an executed artifact's terminals by anchor group
-  scores               report the revocation-stable anchor-relative scores
+  attribute            decompose terminals; optionally verify against a supplied manifest
+  scores               report scores; optionally verify against a supplied manifest
   revoke               withdraw one anchor designation, printing the revoked snapshot
   residue              audit an executed artifact for traces of a revoked anchor group
   verify-manifest      recompute a manifest's digest and compare it to the declared one
 
 Any <file> may be \"-\" to read that input from stdin; at most one input may do so.
-Output is pretty-printed JSON in the engine types' own serde forms.
+Artifact outputs always include `manifest_binding.status`: `unverified` without
+`--manifest`, or `verified` only after engine binding verification against the supplied
+manifest. The standalone CLI does not authenticate manifest custody or provenance.
+Artifact outputs also retain `publication_state` and `production_authorized`; accepted
+artifacts remain quarantined internal experiments and cannot claim production authority.
+Output is pretty-printed JSON.
 
 exit codes:
   0 success
@@ -161,8 +165,8 @@ fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> 
 }
 
 // --------------------------------------------------------------------------
-// Commands. Each one reads its inputs, calls the engine once, and prints.
-// --------------------------------------------------------------------------
+// Commands. Each reads its inputs, invokes the applicable engine boundaries, and prints.
+// Artifact commands may invoke binding verification before intact bookkeeping derivation.
 
 fn roster_dispositions<R: Read>(
     args: &[String],
@@ -190,17 +194,31 @@ fn attribute_command<R: Read>(
     args: &[String],
     inputs: &mut Inputs<'_, R>,
 ) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["artifact"])?;
+    let flags = parse_flags(args, &["artifact", "manifest"])?;
     let artifact: ExecutionArtifact = inputs.read_json(require(&flags, "artifact")?)?;
+    let manifest_binding =
+        manifest_binding(&artifact, flags.get("manifest").map(String::as_str), inputs)?;
     let attribution: AttributionSet = attribute(&artifact)?;
-    emit(&attribution)
+    emit(&AttributionOutput {
+        manifest_binding,
+        publication_state: &artifact.publication_state,
+        production_authorized: artifact.production_authorized,
+        attribution,
+    })
 }
 
 fn scores<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let flags = parse_flags(args, &["artifact"])?;
+    let flags = parse_flags(args, &["artifact", "manifest"])?;
     let artifact: ExecutionArtifact = inputs.read_json(require(&flags, "artifact")?)?;
+    let manifest_binding =
+        manifest_binding(&artifact, flags.get("manifest").map(String::as_str), inputs)?;
     let scores: AnchorRelativeScores = anchor_relative_scores(&artifact)?;
-    emit(&scores)
+    emit(&ScoresOutput {
+        manifest_binding,
+        publication_state: &artifact.publication_state,
+        production_authorized: artifact.production_authorized,
+        scores,
+    })
 }
 
 fn revoke<R: Read>(args: &[String], inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
@@ -231,6 +249,54 @@ fn verify_manifest<R: Read>(
     emit(&DigestReport {
         mechanism_sha256: manifest.mechanism_sha256,
     })
+}
+
+fn manifest_binding<'artifact, R: Read>(
+    artifact: &'artifact ExecutionArtifact,
+    manifest_path: Option<&str>,
+    inputs: &mut Inputs<'_, R>,
+) -> Result<ManifestBindingDisposition<'artifact>, Failure> {
+    let (status, basis) = match manifest_path {
+        Some(path) => {
+            let manifest: MechanismManifest = inputs.read_json(path)?;
+            artifact.verify_binding(&manifest)?;
+            ("verified", "supplied-manifest")
+        }
+        None => ("unverified", "standalone-structural-validation-only"),
+    };
+    Ok(ManifestBindingDisposition {
+        status,
+        basis,
+        manifest_sha256: &artifact.manifest_sha256,
+        manifest_authentication: "not-established-by-standalone-cli",
+    })
+}
+
+/// Machine-readable scope of the binding claim made by an artifact command.
+#[derive(Serialize)]
+struct ManifestBindingDisposition<'a> {
+    status: &'static str,
+    basis: &'static str,
+    manifest_sha256: &'a str,
+    manifest_authentication: &'static str,
+}
+
+/// Attribution plus the validation scope and quarantine facts of its source artifact.
+#[derive(Serialize)]
+struct AttributionOutput<'a> {
+    manifest_binding: ManifestBindingDisposition<'a>,
+    publication_state: &'a str,
+    production_authorized: bool,
+    attribution: AttributionSet,
+}
+
+/// Scores plus the validation scope and quarantine facts of their source artifact.
+#[derive(Serialize)]
+struct ScoresOutput<'a> {
+    manifest_binding: ManifestBindingDisposition<'a>,
+    publication_state: &'a str,
+    production_authorized: bool,
+    scores: AnchorRelativeScores,
 }
 
 /// The `residue` verdict. A refusal is the engine's residue error, never a `false` here:

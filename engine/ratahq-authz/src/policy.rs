@@ -44,28 +44,37 @@ use crate::{
     wire,
 };
 
-/// How much headroom the activation ceiling reserves below `u64::MAX`.
+/// How far below `u64::MAX` the activation ceiling sits.
 ///
-/// The reserve exists so that a version approaching the ceiling is refused while successors can
-/// still be activated, rather than at the last moment when nothing can follow it.
+/// This band keeps activated versions off the cache's saturated policy-version axis (`u64::MAX`).
+/// It does **not** leave a successor after [`POLICY_VERSION_LAST_ORDINARY`]: that value is still
+/// a terminal ordinary version in a finite strictly ordered domain. Lowering this constant by
+/// one merely moves the same lockout; continued rotation after exhaustion requires a new
+/// versioned authority (a new snapshot/schema generation), not a smaller ceiling on the same u64.
 pub const POLICY_VERSION_HEADROOM: u64 = 1024;
 
 /// The activation ceiling: activation is refused **at or above** this version.
 ///
-/// The highest activatable version is therefore `POLICY_VERSION_ACTIVATION_CEILING - 1`. The
-/// boundary is deliberately exclusive: activation is forward-only, so a version *equal* to the
-/// ceiling would be admitted once and then permanently lock the application out of rotation —
-/// every successor would be at or above the ceiling and refused, leaving no version that could
-/// ever supersede it. An inclusive boundary would be the same permanent lockout the reserve
-/// exists to prevent, merely 1024 versions earlier.
+/// The last ordinary activatable version is [`POLICY_VERSION_LAST_ORDINARY`]. Installing it
+/// exhausts the domain: every successor is at or above this ceiling and is refused. The
+/// exclusive boundary still matters for a premature jump *into* the forbidden band before the
+/// last ordinary version has been used — that is [`crate::error::AuthzError::PolicyVersionAtCeiling`], not
+/// a promise that `ceiling - 1` leaves future rotation room.
 ///
-/// Activating near `u64::MAX` is a self-inflicted denial of service on two axes at once: the
-/// decision cache treats a saturated freshness axis as never-fresh, so every lookup would evict
-/// and re-evaluate forever, and activation is forward-only, so no successor version could ever
-/// be activated again. Neither is recoverable, so the ceiling is refused with a typed error
-/// rather than accepted as an operator's prerogative.
+/// Activating near `u64::MAX` is a self-inflicted denial of service on the cache axis: a
+/// saturated freshness axis is never-fresh, so every lookup would evict and re-evaluate.
+/// Versions in this band are refused with a typed error rather than accepted as an operator's
+/// prerogative.
 pub const POLICY_VERSION_ACTIVATION_CEILING: PolicyVersion =
     PolicyVersion(u64::MAX - POLICY_VERSION_HEADROOM);
+
+/// The last version this u64 policy-version domain can activate.
+///
+/// After this version is in history, the next activation is
+/// [`crate::error::AuthzError::PolicyVersionDomainExhausted`]. Retirement of this version leaves
+/// the application with no activatable successor in this domain.
+pub const POLICY_VERSION_LAST_ORDINARY: PolicyVersion =
+    PolicyVersion(u64::MAX - POLICY_VERSION_HEADROOM - 1);
 
 /// What a rule does when it matches.
 ///
@@ -425,18 +434,6 @@ impl PolicyRegistry {
     pub fn activate(&mut self, set: PolicySet) -> Result<PolicyVersion, AuthzError> {
         let application = set.application.clone();
         let version = set.version;
-        // Refuse the ceiling before anything is recorded, *at or above* it and not merely above
-        // it. A version there disables the decision cache permanently (a saturated axis is never
-        // fresh, so every lookup evicts) and, since activation is forward-only, leaves no version
-        // that could ever supersede it. Admitting the exact ceiling would itself be that lockout:
-        // the application could never activate again.
-        if version >= POLICY_VERSION_ACTIVATION_CEILING {
-            return Err(AuthzError::PolicyVersionAtCeiling {
-                application: application.to_string(),
-                proposed: version.value(),
-                ceiling: POLICY_VERSION_ACTIVATION_CEILING.value(),
-            });
-        }
         let history = self.applications.entry(application.clone()).or_default();
         if history.versions.contains_key(&version) {
             return Err(AuthzError::PolicyVersionAlreadyActivated {
@@ -444,13 +441,31 @@ impl PolicyRegistry {
                 version: version.value(),
             });
         }
-        if let Some(highest) = history.versions.keys().next_back().copied()
-            && version <= highest
-        {
-            return Err(AuthzError::PolicyVersionNotIncreasing {
+        if let Some(highest) = history.versions.keys().next_back().copied() {
+            // The last ordinary version is terminal. A successor does not exist below the
+            // ceiling; this is exhaustion, not "headroom that failed to save us."
+            if highest >= POLICY_VERSION_LAST_ORDINARY {
+                return Err(AuthzError::PolicyVersionDomainExhausted {
+                    application: application.to_string(),
+                    highest: highest.value(),
+                    last_ordinary: POLICY_VERSION_LAST_ORDINARY.value(),
+                });
+            }
+            if version <= highest {
+                return Err(AuthzError::PolicyVersionNotIncreasing {
+                    application: application.to_string(),
+                    proposed: version.value(),
+                    highest: highest.value(),
+                });
+            }
+        }
+        // A premature jump into the forbidden band, while ordinary successors still exist,
+        // is still refused. This is not a rotation safeguard after last-ordinary installation.
+        if version >= POLICY_VERSION_ACTIVATION_CEILING {
+            return Err(AuthzError::PolicyVersionAtCeiling {
                 application: application.to_string(),
                 proposed: version.value(),
-                highest: highest.value(),
+                ceiling: POLICY_VERSION_ACTIVATION_CEILING.value(),
             });
         }
         let activated = ActivatedPolicySet::activate(set)?;

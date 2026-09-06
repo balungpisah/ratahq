@@ -48,14 +48,20 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
+import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-ENGINE = REPO / "engine"
+LIVE_ENGINE = REPO / "engine"
+# Mutations and cargo invocations use WORK_ENGINE, a disposable copy. LIVE_ENGINE is never written.
+WORK_ENGINE = LIVE_ENGINE
 
 # Every file a mutation has touched, mapped to its pristine content. Updated incrementally as
 # each file is backed up and written, and cleared as each file is restored. Three recovery
@@ -64,6 +70,55 @@ ENGINE = REPO / "engine"
 # SIGKILL or a crash mid-write — no handler runs for those, so they can still leave the tree
 # mutated; this map only shrinks that window, it does not close it.
 PENDING_BACKUPS: dict[pathlib.Path, str] = {}
+_CARGO_TARGET_DIR: pathlib.Path | None = None
+
+
+def _cargo_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if _CARGO_TARGET_DIR is not None:
+        env["CARGO_TARGET_DIR"] = str(_CARGO_TARGET_DIR)
+    return env
+
+
+def _ignore_engine_copy(directory: str, names: list[str]) -> set[str]:
+    ignored = set()
+    if "target" in names:
+        ignored.add("target")
+    return ignored
+
+
+def _iter_source_files(root: pathlib.Path):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name != "target"]
+        for name in filenames:
+            yield pathlib.Path(dirpath) / name
+
+
+def _tree_digest(root: pathlib.Path) -> str:
+    hasher = hashlib.sha256()
+    for path in sorted(_iter_source_files(root)):
+        rel = path.relative_to(root).as_posix().encode()
+        hasher.update(rel)
+        hasher.update(b"\0")
+        hasher.update(path.read_bytes())
+    return hasher.hexdigest()
+
+
+def isolate_engine_copy() -> pathlib.Path:
+    """Copy live engine sources into an owned disposable tree. Never mutate LIVE_ENGINE."""
+    global WORK_ENGINE, _CARGO_TARGET_DIR
+    workspace = pathlib.Path(tempfile.mkdtemp(prefix="ratahq-falsify-"))
+    destination = workspace / "engine"
+    # symlinks=False materializes link targets as ordinary files: a link that resolves back
+    # into the live tree would otherwise route an "isolated" mutation write through to it.
+    shutil.copytree(LIVE_ENGINE, destination, symlinks=False, ignore=_ignore_engine_copy)
+    for path in destination.rglob("*"):
+        if path.is_symlink():
+            raise RuntimeError(f"isolated copy still contains a symbolic link: {path}")
+    WORK_ENGINE = destination
+    _CARGO_TARGET_DIR = workspace / "target"
+    _CARGO_TARGET_DIR.mkdir(parents=True, exist_ok=True)
+    return workspace
 
 
 class RestoreIntegrityError(RuntimeError):
@@ -91,7 +146,7 @@ class Mutation:
 
     @property
     def file(self) -> pathlib.Path:
-        return ENGINE / self.path
+        return WORK_ENGINE / self.path
 
 
 @dataclasses.dataclass(frozen=True)
@@ -735,14 +790,14 @@ GUARANTEES: list[Guarantee] = [
         ),
     ),
     Guarantee(
-        name="store-registry-fence",
+        name="store-service-fence",
         kind="state",
         crate="ratahq-store",
         target=("--lib",),
         probe="probe_a_stale_writer_changes_neither_bytes_nor_revision",
         guards=(
             Mutation(
-                name="store-registry-fence",
+                name="store-service-fence",
                 path="ratahq-store/src/memory.rs",
                 old="            if current != expected {",
                 new="            if false && current != expected {",
@@ -789,8 +844,21 @@ def apply_mutations(mutations: tuple[Mutation, ...]) -> dict[pathlib.Path, str]:
             )
         backups.setdefault(mutation.file, source)
         PENDING_BACKUPS.setdefault(mutation.file, source)
+        _require_inside_work_engine(mutation.file)
         mutation.file.write_text(source.replace(mutation.old, mutation.new))
     return backups
+
+
+def _require_inside_work_engine(path: pathlib.Path) -> None:
+    """Refuse any mutation write whose resolved target leaves the disposable copy."""
+    if WORK_ENGINE is None:
+        raise RuntimeError("mutation attempted before the disposable copy was created")
+    resolved = path.resolve()
+    root = WORK_ENGINE.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise RuntimeError(
+            f"refusing mutation outside the disposable copy: {path} resolves to {resolved}"
+        )
 
 
 def restore(backups: dict[pathlib.Path, str]) -> list[pathlib.Path]:
@@ -860,9 +928,10 @@ def resolve_probe(guarantee: Guarantee) -> str | None:
     """
     listed = subprocess.run(
         ["cargo", "test", "-p", guarantee.crate, *guarantee.target, "--", "--list"],
-        cwd=ENGINE,
+        cwd=WORK_ENGINE,
         capture_output=True,
         text=True,
+        env=_cargo_env(),
     )
     names = [
         # `rsplit`, not `split`: a path like `registry::tests::name` is full of colons.
@@ -880,9 +949,10 @@ def run_probe(guarantee: Guarantee, resolved: str) -> tuple[bool, bool]:
     """Run the probe by exact name. Returns (compiled, passed)."""
     result = subprocess.run(
         ["cargo", "test", "-p", guarantee.crate, *guarantee.target, "--", "--exact", resolved],
-        cwd=ENGINE,
+        cwd=WORK_ENGINE,
         capture_output=True,
         text=True,
+        env=_cargo_env(),
     )
     combined = result.stdout + result.stderr
     if "error[E" in combined or "error: could not compile" in combined:
@@ -1008,11 +1078,36 @@ def main() -> int:
     parser.add_argument("names", nargs="*", help="guarantees to falsify (default: all)")
     parser.add_argument("--list", action="store_true", help="list guarantee names and exit")
     parser.add_argument("--json", metavar="PATH", help="also write verdicts as JSON")
+    parser.add_argument(
+        "--self-test-isolation",
+        action="store_true",
+        help="prove the live engine tree is untouched while the copy is mutated",
+    )
     args = parser.parse_args()
 
     if args.list:
         for guarantee in GUARANTEES:
             print(f"{guarantee.name}  [{guarantee.kind}]")
+        return 0
+
+    if args.self_test_isolation:
+        before = _tree_digest(LIVE_ENGINE)
+        workspace = isolate_engine_copy()
+        try:
+            marker = WORK_ENGINE / "ratahq-identity" / "src" / "lib.rs"
+            marker.write_text(marker.read_text() + "\n// isolation-marker\n")
+            if _tree_digest(LIVE_ENGINE) != before:
+                print("FALSIFY_ISOLATION_REFUSED: live engine digest changed", file=sys.stderr)
+                return 1
+            if b"isolation-marker" not in (WORK_ENGINE / "ratahq-identity" / "src" / "lib.rs").read_bytes():
+                print("FALSIFY_ISOLATION_REFUSED: copy was not mutated", file=sys.stderr)
+                return 1
+        finally:
+            shutil.rmtree(workspace, ignore_errors=True)
+        if _tree_digest(LIVE_ENGINE) != before:
+            print("FALSIFY_ISOLATION_REFUSED: live engine digest changed after cleanup", file=sys.stderr)
+            return 1
+        print("FALSIFY_ISOLATION_OK")
         return 0
 
     selected = [g for g in GUARANTEES if not args.names or g.name in args.names]
@@ -1021,13 +1116,19 @@ def main() -> int:
         print(f"unknown guarantee(s): {', '.join(sorted(unknown))}", file=sys.stderr)
         return 2
 
-    # Before any probe runs: install the interrupt guard. Its scope is exactly SIGINT and
-    # SIGTERM, the two signals the handler can run for. A SIGKILL, or a crash mid-write,
-    # runs no handler and is excepted: those can still leave the tree mutated. Exceptions
-    # are covered separately, by the finally around the loop below.
+    workspace: pathlib.Path | None = None
+    # Digest the live tree BEFORE copying so the copy step itself is inside the guarantee.
+    live_digest = _tree_digest(LIVE_ENGINE)
+    workspace = isolate_engine_copy()
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    print(
+        f"falsifying {len(selected)} guarantee(s) in disposable copy {WORK_ENGINE}\n"
+        f"live engine digest {live_digest} at HEAD {head or 'unknown'}\n"
+    )
+    # Before any probe runs: install the interrupt guard. Restore only touches WORK_ENGINE.
     install_signal_handlers()
-
-    print(f"falsifying {len(selected)} guarantee(s): baseline, oracle, then each guard alone\n")
     verdicts: list[Verdict] = []
     halted: str | None = None
     try:
@@ -1044,17 +1145,23 @@ def main() -> int:
     except RestoreIntegrityError as exc:
         halted = str(exc)
     finally:
-        # On ANY exception out of the loop — anchor failures, unexpected errors, a halted
-        # run — attempt to restore whatever is still pending before exiting, so a raised
-        # error cannot strand a mutated tree the way a silent one would.
         if PENDING_BACKUPS:
             leftovers = restore(PENDING_BACKUPS)
             if leftovers:
                 names = ", ".join(str(file) for file in leftovers)
                 print(
-                    f"FATAL: the engine tree may still be mutated; could not restore: {names}",
+                    f"FATAL: the disposable copy may still be mutated; could not restore: {names}",
                     file=sys.stderr,
                 )
+        after = _tree_digest(LIVE_ENGINE)
+        if after != live_digest:
+            print(
+                "FATAL: live engine tree changed during falsification; isolation failed",
+                file=sys.stderr,
+            )
+            halted = halted or "live engine digest changed"
+        if workspace is not None:
+            shutil.rmtree(workspace, ignore_errors=True)
 
     if halted:
         print(f"\nRUN HALTED — HARNESS INTEGRITY LOST: {halted}", file=sys.stderr)

@@ -1,0 +1,12 @@
+{
+  "head": "294c4724462ac0d54a7b25e5b5a1e112a37dc86b",
+  "files": 851,
+  "rust_files": 203,
+  "rust_lines": 140668,
+  "syntax_checks": {
+    "json_parse": 100,
+    "shell_syntax": 68,
+    "python_ast": 38
+  },
+  "failures": []
+}

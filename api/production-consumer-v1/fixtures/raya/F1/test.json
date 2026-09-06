@@ -1,6 +1,6 @@
 {
   "fixture": "F1",
-  "description": "A closed kegiatan produces one admitted co_work participation claim for each of two book-open members.",
+  "description": "A closed kegiatan produces one admitted collaboration:co-work/v1 participation signal for each of two book-open members.",
   "steps": [
     {
       "order": 1,

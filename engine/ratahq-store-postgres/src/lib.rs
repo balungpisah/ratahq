@@ -22,31 +22,32 @@
 //!   very conflict the contract requires be reported.
 //! - **Whole replacement for current state.** A roster put deletes and re-inserts the row
 //!   inside one transaction. History is in the journal, not in the overwritten row. A
-//!   sealed tenant-registry snapshot is current state on the same terms, except that its
+//!   complete sealed service snapshot is the sole operator revision authority, and its
 //!   replacement is **fenced**: the caller states the revision it believes the row holds, the
 //!   adapter compares that against the row read inside the same serializable transaction, and
 //!   a mismatch is [`StoreError::RevisionConflict`] with nothing written — no row change and
 //!   no journal append. Blind replace-whole is what let two writers clobber each other.
-//! - **Sealed control-plane bytes are opaque.** Registry snapshots are stored in `bytea`
-//!   with their detached signature and are never parsed, decoded, or verified here. The
-//!   read still fails closed on a corrupted row — the stored `sha256` witness must
-//!   re-derive from the bytes — but authenticity is the signature's job, and the signature
-//!   is for the key holder, not for this adapter.
+//! - **Sealed service bytes are opaque.** Complete snapshots are stored in `bytea` and are
+//!   never parsed, decoded, or verified here. Reads fail closed on a corrupted row — the
+//!   stored `sha256` witness must re-derive from the bytes — but authenticity is the sealed
+//!   state's signatures' job, and verification belongs to the key holder, not this adapter.
 //! - **Gapless append-only journal.** Sequences start at 1 with no holes; see
-//!   [`migrations/0001_store_schema.sql`](../migrations) for why a PostgreSQL sequence is
+//!   [`migrations/0001_schema.sql`](../migrations) for why a PostgreSQL sequence is
 //!   deliberately not used.
-//! - **Nothing is validated away.** `manifest.verify_digest()` and `artifact.validate()`
-//!   run before any row is written; a refusal produces [`StoreError::RecordRefused`] and no
-//!   storage effect. Reads are fail-closed too: a stored row whose digest no longer
-//!   re-derives is reported as [`StoreError::Backend`] rather than returned.
+//! - **Nothing is validated away.** `manifest.verify_digest()`, `artifact.validate()`, and
+//!   `artifact.verify_binding()` against the already-stored manifest run before any artifact row
+//!   is written; a refusal produces [`StoreError::RecordRefused`] and no storage effect. Reads are
+//!   fail-closed too: a stored row whose digest no longer re-derives is reported as
+//!   [`StoreError::Backend`] rather than returned.
 //!
 //! # Transactions and retry
 //!
 //! Every mutating operation runs as one `SERIALIZABLE` transaction containing both the
 //! table mutation and its journal append. SQLSTATE `40001` (serialization failure),
 //! `40P01` (deadlock detected), and `23505` (unique violation, which under concurrent
-//! inserts is the same "someone else got there first" signal) are classified as retryable:
-//! the *complete* attempt is re-run, up to [`MAX_TRANSACTION_ATTEMPTS`] attempts, with a
+//! inserts is the same "someone else got there first" signal) are classified as retryable,
+//! except an operation-id collision, which refuses the insert. The *complete* attempt is
+//! re-run, up to [`MAX_TRANSACTION_ATTEMPTS`] attempts, with a
 //! small bounded backoff. A retry re-reads current state, so a genuine immutable conflict
 //! still resolves to a conflict rather than being retried away. Every other database error
 //! maps to [`StoreError::Backend`] carrying the driver's reason.
@@ -61,15 +62,18 @@
 //! # The fence protects cooperative writers only — known gap
 //!
 //! The compare-and-set is correct for everything that goes through this adapter. It is not a
-//! database-enforced invariant: `revision` is an ordinary mutable column with a check
-//! constraint, and there is no trigger or privilege boundary requiring a content write to
-//! advance it. Two consequences, both real:
+//! database-enforced invariant: `revision` and `lifecycle_revision` are ordinary mutable columns
+//! with check constraints, and no trigger forces a direct content/history write to advance them.
+//! Consequences, all real:
 //!
-//! - An operations tool that updates the snapshot bytes directly without bumping the revision
-//!   leaves a service holding the old revision, whose next write is accepted and silently
-//!   overwrites the intervening state.
-//! - A delete-and-reinsert by another SQL writer resets the revision to its default, which is
-//!   ABA: a stale expectation can match a row that is not the row it was taken from.
+//! - An operations tool that updates snapshot bytes directly without bumping `revision` leaves a
+//!   service holding the old revision, whose next write can overwrite the intervening state.
+//! - A delete-and-reinsert by another SQL writer can reuse an earlier snapshot revision, which
+//!   is ABA: a stale expectation can match a row that is not the row it was taken from.
+//! - A direct evidence-transition insert that does not advance `lifecycle_revision`, or a direct
+//!   counter rewrite without the transition/delivery/journal tuple, bypasses the lifecycle fence.
+//!   Service rebuild cross-checks refuse that divergence, but the serving role must still be the
+//!   only cooperative writer.
 //!
 //! [`PostgresStore::check_runtime_readiness`] verifies that the serving role has only SELECT on
 //! the migration ledger and the bounded DML its tables require. Deployment must still ensure no
@@ -97,6 +101,7 @@ use std::{
     future::Future,
     pin::Pin,
     str::FromStr,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -105,15 +110,16 @@ use ratahq_engine::{
     OperatorPrincipal,
 };
 use ratahq_store::{
-    AtomicServiceOperationOutcome, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
-    OperationKey, OperationRecord, SealedContinuityRoster, SealedRegistrySnapshot,
+    AtomicServiceOperationOutcome, ContributionRecordKind, ContributionRecordWrite,
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
+    MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey, OperationRecord, SealedContinuityRoster,
     SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
-    StoredEvidenceRecord, StoredEvidenceTransition, StoredRegistrySnapshot, StoredServiceSnapshot,
-    bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
-    check_evidence_erasure_request, check_evidence_record_envelope,
+    StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
+    StoredServiceSnapshot, bytes_sha256, check_continuity_roster, check_contribution_record,
+    check_evidence_delivery_key, check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_operation, check_operation_key,
-    check_sealed_registry_snapshot, check_sealed_service_snapshot, check_store_key, content_sha256,
+    check_sealed_service_snapshot, check_store_key, content_sha256, contribution_record_sha256,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -137,11 +143,12 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// more. This is the single source the deployment template
 /// (`deploy/sql/least-privilege.sql.example`) and the process gate mirror.
 ///
-/// Contextual Passport v2 evidence (migration 0005): `evidence_records` is inserted and later
-/// UPDATEd by erasure (content nulled, tombstone written), never deleted; `evidence_transitions`
-/// and `evidence_deliveries` are append-only; `continuity_rosters` is replaced whole (DELETE then
-/// INSERT) under a `SELECT ... FOR UPDATE` revision fence, and PostgreSQL grants that row lock
-/// only with UPDATE privilege, exactly like the registry and service snapshot fences.
+/// Contextual Passport v2 evidence: `evidence_records` is inserted and
+/// UPDATEd for lifecycle-revision advancement and erasure (content nulled, tombstone written),
+/// never deleted; `evidence_transitions` and `evidence_deliveries` are append-only;
+/// `continuity_rosters` is replaced whole (DELETE then INSERT) under a `SELECT ... FOR UPDATE`
+/// revision fence. PostgreSQL grants either row lock only with UPDATE privilege, exactly like the
+/// service snapshot fence.
 const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
     ("journal", &["SELECT", "INSERT"]),
     ("rosters", &["SELECT", "INSERT", "DELETE"]),
@@ -149,14 +156,11 @@ const REQUIRED_TABLE_PRIVILEGES: &[(&str, &[&str])] = &[
     ("manifests", &["SELECT", "INSERT"]),
     ("artifacts", &["SELECT", "INSERT"]),
     (
-        "registry_snapshots",
-        &["SELECT", "INSERT", "UPDATE", "DELETE"],
-    ),
-    (
         "service_snapshots",
         &["SELECT", "INSERT", "UPDATE", "DELETE"],
     ),
     ("operations", &["SELECT", "INSERT", "UPDATE", "DELETE"]),
+    ("contribution_records", &["SELECT", "INSERT"]),
     ("evidence_records", &["SELECT", "INSERT", "UPDATE"]),
     ("evidence_transitions", &["SELECT", "INSERT"]),
     ("evidence_deliveries", &["SELECT", "INSERT"]),
@@ -526,9 +530,9 @@ fn sqlstate_of(error: &sqlx::Error) -> Option<String> {
 ///
 /// - `40001` serialization failure and `40P01` deadlock detected are proven pre-commit
 ///   aborts: the transaction did not commit, so re-running the complete attempt is safe.
-/// - `23505` unique violation on these tables can only mean a concurrent transaction
-///   inserted the same key first. Re-running re-reads that row and resolves deterministically
-///   to an idempotent success or an immutable conflict, so it is the same concurrency signal.
+/// - `23505` unique violations not already classified at their write site mean a concurrent
+///   insert won first. Re-running re-reads that row and resolves deterministically to an
+///   idempotent success or immutable conflict. An operation-id collision is refused at insert.
 ///
 /// Everything else — domain conflict, invalid input, connection loss, syntax, permissions —
 /// is not a serialization retry.
@@ -605,6 +609,34 @@ fn verify_bytes_digest(bytes: &[u8], expected: &str, label: &str) -> Result<(), 
     }
 }
 
+fn operation_row(
+    row: &sqlx::postgres::PgRow,
+    key: OperationKey,
+) -> Result<OperationRecord, StoreError> {
+    let result_bytes: Vec<u8> = row.try_get("result_bytes").map_err(read_failed)?;
+    let result_sha256: String = row.try_get("result_sha256").map_err(read_failed)?;
+    verify_bytes_digest(&result_bytes, &result_sha256, "operation result")?;
+    let operation = OperationRecord {
+        key,
+        operation_id: row.try_get("operation_id").map_err(read_failed)?,
+        semantic_fingerprint_sha256: row
+            .try_get("semantic_fingerprint_sha256")
+            .map_err(read_failed)?,
+        created_at_unix_seconds: u64::try_from(
+            row.try_get::<i64, _>("created_at_unix_seconds")
+                .map_err(read_failed)?,
+        )
+        .map_err(|_| StoreError::Backend {
+            reason: "stored operation creation time is negative".to_owned(),
+        })?,
+        result_bytes,
+    };
+    check_operation(&operation).map_err(|error| StoreError::Backend {
+        reason: format!("stored operation row is invalid: {error}"),
+    })?;
+    Ok(operation)
+}
+
 /// Translate a journal page request into database bounds, or `None` when no row can match.
 fn journal_bounds(after_sequence: u64, limit: usize) -> Option<(i64, i64)> {
     if limit == 0 {
@@ -648,7 +680,7 @@ fn revision_from_row(stored: i64) -> Result<SnapshotRevision, StoreError> {
 
 /// Narrow a revision the adapter is about to write down to the column's `BIGINT`.
 ///
-/// Unreachable in practice — see `migrations/0003_registry_snapshot_revisions.sql` — but a
+/// Unreachable in practice — see `migrations/0001_schema.sql` — but a
 /// revision that cannot be represented is a refusal to write, never a silently wrapped value.
 fn revision_for_row(revision: SnapshotRevision) -> Result<i64, StoreError> {
     i64::try_from(revision.0).map_err(|_| StoreError::Backend {
@@ -682,6 +714,26 @@ fn evidence_epoch_for_row(epoch: u64) -> Result<i64, AttemptError> {
     })
 }
 
+/// Widen a stored per-record lifecycle revision. The schema constrains this native BIGINT
+/// to the range shared by both adapters.
+fn evidence_lifecycle_revision_from_row(stored: i64) -> Result<u64, StoreError> {
+    u64::try_from(stored).map_err(|_| StoreError::Backend {
+        reason: format!("stored evidence lifecycle revision is negative: {stored}"),
+    })
+}
+
+/// Narrow the next per-record lifecycle revision for the PostgreSQL row. The caller checks the
+/// shared adapter ceiling before reaching this conversion.
+fn evidence_lifecycle_revision_for_row(revision: u64) -> Result<i64, AttemptError> {
+    i64::try_from(revision).map_err(|_| {
+        AttemptError::Refused(StoreError::Backend {
+            reason: format!(
+                "evidence lifecycle revision {revision} is beyond the representable column range"
+            ),
+        })
+    })
+}
+
 /// Rebuild the contract's stored-record view from one row, fail-closed: an available
 /// payload whose digest no longer re-derives is corruption and is reported, never
 /// returned; a tombstoned payload carries no re-derivable content by design.
@@ -695,6 +747,7 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
     let record_bytes: Option<Vec<u8>> = row.try_get("record_bytes").map_err(read_failed)?;
     let tombstone_bytes: Option<Vec<u8>> = row.try_get("tombstone_bytes").map_err(read_failed)?;
     let tombstone_sha256: Option<String> = row.try_get("tombstone_sha256").map_err(read_failed)?;
+    let lifecycle_revision: i64 = row.try_get("lifecycle_revision").map_err(read_failed)?;
     let payload = match (record_bytes, tombstone_bytes, tombstone_sha256) {
         // Available content carries no tombstone witness: its presence would mean the row
         // was erased and then resurrected without going through `erase_evidence_record`.
@@ -733,6 +786,7 @@ fn evidence_record_row(row: &sqlx::postgres::PgRow) -> Result<StoredEvidenceReco
             idempotency_key,
         },
         payload,
+        lifecycle_revision: evidence_lifecycle_revision_from_row(lifecycle_revision)?,
         tombstone_sha256: tombstone_witness,
     })
 }
@@ -853,164 +907,6 @@ impl Store for PostgresStore {
         Ok(Some(roster))
     }
 
-    async fn put_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedRegistrySnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        // Refused before storage, and refused without reading the bytes: the only judgement
-        // the store may make about a sealed snapshot is that both halves are present.
-        check_sealed_registry_snapshot(snapshot)?;
-        let operator = operator.to_string();
-        // Over the sealed bytes exactly as supplied. No canonicalization, no serde: the
-        // bytes were signed byte-for-byte and are stored in `bytea` byte-for-byte, so the
-        // jsonb U+0000 restriction does not apply to them.
-        let digest = bytes_sha256(&snapshot.snapshot_bytes);
-        let bytes = snapshot.snapshot_bytes.clone();
-        let signature = snapshot.signature_hex.clone();
-        let recorded_at = now_unix_seconds()?;
-
-        self.in_serializable_transaction(move |connection| {
-            let (operator, digest, bytes, signature) = (
-                operator.clone(),
-                digest.clone(),
-                bytes.clone(),
-                signature.clone(),
-            );
-            Box::pin(async move {
-                // Service-state cutover is one-way. Once a complete snapshot exists it is
-                // the sole revision authority; accepting a legacy registry write would let
-                // a partial state overwrite the service's complete durable lineage.
-                let service_revision: Option<i64> = sqlx::query_scalar(
-                    "SELECT revision FROM service_snapshots \
-                     WHERE operator_principal = $1 FOR KEY SHARE",
-                )
-                .bind(&operator)
-                .fetch_optional(&mut *connection)
-                .await?;
-                if let Some(service_revision) = service_revision {
-                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
-                        expected: expected.map(|revision| revision.0),
-                        found: Some(revision_from_row(service_revision)?.0),
-                    }));
-                }
-                // The compare half of the compare-and-set, read inside the same SERIALIZABLE
-                // transaction as the write so no one can slip a revision in between. `FOR
-                // UPDATE` locks an existing row outright; when the row is absent there is
-                // nothing to lock, and the insert below collides on the primary key (23505)
-                // or SSI aborts the loser (40001) — both retryable, and the retry re-reads
-                // and resolves to a conflict rather than a clobber.
-                let current: Option<i64> = sqlx::query_scalar(
-                    "SELECT revision FROM registry_snapshots \
-                     WHERE operator_principal = $1 FOR UPDATE",
-                )
-                .bind(&operator)
-                .fetch_optional(&mut *connection)
-                .await?;
-                let current = current.map(revision_from_row).transpose()?;
-
-                if current != expected {
-                    // A LOGICAL refusal, not a serialization failure: the caller's belief
-                    // about the row is wrong, and re-running the attempt would only find the
-                    // same wrong belief. It leaves the transaction with nothing written —
-                    // no row change and no journal append — and propagates untouched through
-                    // the retry classifier as `AttemptError::Refused`.
-                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
-                        expected: expected.map(|revision| revision.0),
-                        found: current.map(|revision| revision.0),
-                    }));
-                }
-
-                let next = SnapshotRevision(match current {
-                    Some(revision) => {
-                        revision
-                            .0
-                            .checked_add(1)
-                            .ok_or_else(|| StoreError::Backend {
-                                reason: "registry snapshot revision numbering is exhausted"
-                                    .to_owned(),
-                            })?
-                    }
-                    None => 1,
-                });
-                let next_column = revision_for_row(next)?;
-
-                // Whole replacement, not a merge: the previous sealed snapshot is removed
-                // outright, exactly as a roster put does it. Only the revision carries over,
-                // and only as `current + 1`.
-                sqlx::query("DELETE FROM registry_snapshots WHERE operator_principal = $1")
-                    .bind(&operator)
-                    .execute(&mut *connection)
-                    .await?;
-                sqlx::query(
-                    "INSERT INTO registry_snapshots \
-                     (operator_principal, snapshot_bytes, signature_hex, snapshot_sha256, \
-                     revision) \
-                     VALUES ($1, $2, $3, $4, $5)",
-                )
-                .bind(&operator)
-                .bind(&bytes)
-                .bind(&signature)
-                .bind(&digest)
-                .bind(next_column)
-                .execute(&mut *connection)
-                .await?;
-                append_journal(
-                    connection,
-                    recorded_at,
-                    StoreEvent::RegistrySnapshotReplaced {
-                        operator_principal: operator,
-                        registry_snapshot_sha256: digest,
-                    },
-                )
-                .await?;
-                Ok(next)
-            })
-        })
-        .await
-    }
-
-    async fn get_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
-        let row = sqlx::query(
-            "SELECT snapshot_bytes, signature_hex, snapshot_sha256, revision \
-             FROM registry_snapshots WHERE operator_principal = $1",
-        )
-        .bind(operator.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(read_failed)?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let snapshot_bytes: Vec<u8> = row.try_get("snapshot_bytes").map_err(read_failed)?;
-        let signature_hex: String = row.try_get("signature_hex").map_err(read_failed)?;
-        let stored_digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;
-        let stored_revision: i64 = row.try_get("revision").map_err(read_failed)?;
-        // Fail closed on a corrupted row, the same rule the jsonb rows follow. This is an
-        // integrity check on the storage, not a verification of the snapshot: only the
-        // holder of the verifying key can do the latter, using `signature_hex`.
-        let recomputed = bytes_sha256(&snapshot_bytes);
-        if recomputed != stored_digest {
-            return Err(StoreError::Backend {
-                reason: format!(
-                    "stored registry snapshot row digest mismatch: expected {stored_digest}, \
-                     recomputed {recomputed}"
-                ),
-            });
-        }
-        Ok(Some(StoredRegistrySnapshot {
-            snapshot: SealedRegistrySnapshot {
-                snapshot_bytes,
-                signature_hex,
-            },
-            revision: revision_from_row(stored_revision)?,
-        }))
-    }
-
     async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -1026,28 +922,17 @@ impl Store for PostgresStore {
         self.in_serializable_transaction(move |connection| {
             let (operator, bytes, digest) = (operator.clone(), bytes.clone(), digest.clone());
             Box::pin(async move {
-                // Read the complete row first. Only before it exists may the legacy
-                // registry revision seed this row's one-way cutover.
-                let service_current: Option<i64> = sqlx::query_scalar(
+                // Compare and replace inside one SERIALIZABLE transaction. An absent row
+                // has no lock; concurrent inserts collide or SSI aborts, then retry observes
+                // the winning revision and returns a conflict rather than clobbering it.
+                let current: Option<i64> = sqlx::query_scalar(
                     "SELECT revision FROM service_snapshots \
                      WHERE operator_principal = $1 FOR UPDATE",
                 )
                 .bind(&operator)
                 .fetch_optional(&mut *connection)
                 .await?;
-                let service_current = service_current.map(revision_from_row).transpose()?;
-                let current = match service_current {
-                    Some(revision) => Some(revision),
-                    None => sqlx::query_scalar(
-                        "SELECT revision FROM registry_snapshots \
-                         WHERE operator_principal = $1 FOR KEY SHARE",
-                    )
-                    .bind(&operator)
-                    .fetch_optional(&mut *connection)
-                    .await?
-                    .map(revision_from_row)
-                    .transpose()?,
-                };
+                let current = current.map(revision_from_row).transpose()?;
                 if current != expected {
                     return Err(AttemptError::Refused(StoreError::RevisionConflict {
                         expected: expected.map(|revision| revision.0),
@@ -1131,9 +1016,23 @@ impl Store for PostgresStore {
         expected: SnapshotRevision,
         operation: &OperationRecord,
         prune_before_unix_seconds: u64,
+        records: &[ContributionRecordWrite],
+        expected_record_count: u64,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         check_sealed_service_snapshot(snapshot)?;
         check_operation(operation)?;
+        for record in records {
+            check_contribution_record(record)?;
+        }
+        let records: Arc<[(ContributionRecordWrite, String)]> = records
+            .iter()
+            .map(|record| {
+                (
+                    record.clone(),
+                    contribution_record_sha256(&record.record_bytes),
+                )
+            })
+            .collect();
         let operator = operator.to_string();
         let bytes = snapshot.snapshot_bytes.clone();
         let snapshot_digest = bytes_sha256(&bytes);
@@ -1150,6 +1049,7 @@ impl Store for PostgresStore {
             let snapshot_digest = snapshot_digest.clone();
             let operation = operation.clone();
             let result_digest = result_digest.clone();
+            let records = records.clone();
             Box::pin(async move {
                 let key = &operation.key;
                 // Operation disposition precedes the revision fence. This makes a committed
@@ -1169,23 +1069,13 @@ impl Store for PostgresStore {
                 .bind(&key.idempotency_key)
                 .fetch_optional(&mut *connection)
                 .await?;
-                let service_current: Option<i64> = sqlx::query_scalar(
+                let current: Option<i64> = sqlx::query_scalar(
                     "SELECT revision FROM service_snapshots WHERE operator_principal = $1 FOR UPDATE",
                 )
                 .bind(&operator)
                 .fetch_optional(&mut *connection)
                 .await?;
-                let current = match service_current {
-                    Some(revision) => Some(revision_from_row(revision)?),
-                    None => sqlx::query_scalar(
-                        "SELECT revision FROM registry_snapshots WHERE operator_principal = $1 FOR KEY SHARE",
-                    )
-                    .bind(&operator)
-                    .fetch_optional(&mut *connection)
-                    .await?
-                    .map(revision_from_row)
-                    .transpose()?,
-                };
+                let current = current.map(revision_from_row).transpose()?;
                 if let Some(row) = existing {
                     let fingerprint: String = row.try_get("semantic_fingerprint_sha256").map_err(read_failed)?;
                     if fingerprint != operation.semantic_fingerprint_sha256 {
@@ -1193,22 +1083,7 @@ impl Store for PostgresStore {
                             key: key.idempotency_key.clone(),
                         }));
                     }
-                    let result_bytes: Vec<u8> = row.try_get("result_bytes").map_err(read_failed)?;
-                    let stored_result_digest: String = row.try_get("result_sha256").map_err(read_failed)?;
-                    verify_bytes_digest(&result_bytes, &stored_result_digest, "operation result")?;
-                    let existing = OperationRecord {
-                        key: key.clone(),
-                        operation_id: row.try_get("operation_id").map_err(read_failed)?,
-                        semantic_fingerprint_sha256: fingerprint,
-                        created_at_unix_seconds: u64::try_from(
-                            row.try_get::<i64, _>("created_at_unix_seconds").map_err(read_failed)?,
-                        )
-                        .map_err(|_| StoreError::Backend {
-                            reason: "stored operation creation time is negative".to_owned(),
-                        })?,
-                        result_bytes,
-                    };
-                    check_operation(&existing)?;
+                    let existing = operation_row(&row, key.clone())?;
                     let revision = current.ok_or_else(|| StoreError::Backend {
                         reason: "operation exists without an operator service revision".to_owned(),
                     })?;
@@ -1221,6 +1096,24 @@ impl Store for PostgresStore {
                     return Err(AttemptError::Refused(StoreError::RevisionConflict {
                         expected: Some(expected.0),
                         found: current.map(|revision| revision.0),
+                    }));
+                }
+                // The service snapshot row lock serializes this operator's appends, including
+                // the empty ledger. Do not lock contribution rows: FOR UPDATE would require
+                // UPDATE privileges on the append-only table (and cannot lock an aggregate).
+                let actual: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(sequence), 0) FROM contribution_records WHERE operator_principal = $1",
+                )
+                .bind(&operator)
+                .fetch_one(&mut *connection)
+                .await?;
+                let actual = u64::try_from(actual).map_err(|_| StoreError::Backend {
+                    reason: "stored contribution sequence is negative".to_owned(),
+                })?;
+                if actual != expected_record_count {
+                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
+                        expected: Some(expected_record_count),
+                        found: Some(actual),
                     }));
                 }
                 let next = SnapshotRevision(expected.0.checked_add(1).ok_or_else(|| StoreError::Backend {
@@ -1265,7 +1158,41 @@ impl Store for PostgresStore {
                 .bind(&operation.result_bytes)
                 .bind(&result_digest)
                 .execute(&mut *connection)
-                .await?;
+                .await.map_err(|error| {
+                    if error.as_database_error().is_some_and(|database|
+                        database.is_unique_violation() && database.constraint() == Some("operations_by_id")
+                    ) {
+                        AttemptError::Refused(StoreError::RecordRefused {
+                            reason: "operation id is already bound to a different operation key".to_owned(),
+                        })
+                    } else {
+                        AttemptError::from(error)
+                    }
+                })?;
+                let mut sequence = expected_record_count;
+                for (record, digest) in records.iter() {
+                    sequence = sequence.checked_add(1).ok_or_else(|| StoreError::Backend {
+                        reason: "contribution record sequence numbering is exhausted".to_owned(),
+                    })?;
+                    let sequence_column = i64::try_from(sequence).map_err(|_| StoreError::RecordRefused {
+                        reason: "contribution record sequence is not PostgreSQL-representable".to_owned(),
+                    })?;
+                    sqlx::query(
+                        "INSERT INTO contribution_records (operator_principal, sequence, kind, record_key, record_bytes, record_sha256) \
+                         VALUES ($1, $2, $3, $4, $5, $6)",
+                    )
+                    .bind(&operator)
+                    .bind(sequence_column)
+                    .bind(match record.kind {
+                        ContributionRecordKind::Claim => "claim",
+                        ContributionRecordKind::Event => "event",
+                    })
+                    .bind(&record.record_key)
+                    .bind(&record.record_bytes)
+                    .bind(digest)
+                    .execute(&mut *connection)
+                    .await?;
+                }
                 append_journal(
                     connection,
                     recorded_at,
@@ -1279,6 +1206,54 @@ impl Store for PostgresStore {
             })
         })
         .await
+    }
+
+    async fn list_contribution_records(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Vec<StoredContributionRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT sequence, kind, record_key, record_bytes, record_sha256 \
+             FROM contribution_records WHERE operator_principal = $1 ORDER BY sequence",
+        )
+        .bind(operator.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        rows.into_iter()
+            .map(|row| {
+                let sequence = row.try_get::<i64, _>("sequence").map_err(read_failed)?;
+                let sequence = u64::try_from(sequence)
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| StoreError::Backend {
+                        reason: "stored contribution sequence is not positive".to_owned(),
+                    })?;
+                let kind = match row
+                    .try_get::<String, _>("kind")
+                    .map_err(read_failed)?
+                    .as_str()
+                {
+                    "claim" => ContributionRecordKind::Claim,
+                    "event" => ContributionRecordKind::Event,
+                    _ => {
+                        return Err(StoreError::Backend {
+                            reason: "stored contribution kind is invalid".to_owned(),
+                        });
+                    }
+                };
+                let record_bytes: Vec<u8> = row.try_get("record_bytes").map_err(read_failed)?;
+                let record_sha256: String = row.try_get("record_sha256").map_err(read_failed)?;
+                verify_bytes_digest(&record_bytes, &record_sha256, "contribution record")?;
+                Ok(StoredContributionRecord {
+                    sequence,
+                    kind,
+                    record_key: row.try_get("record_key").map_err(read_failed)?,
+                    record_bytes,
+                    record_sha256,
+                })
+            })
+            .collect()
     }
 
     async fn get_operation(
@@ -1305,30 +1280,37 @@ impl Store for PostgresStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let operation_id: String = row.try_get("operation_id").map_err(read_failed)?;
-        let fingerprint: String = row
-            .try_get("semantic_fingerprint_sha256")
-            .map_err(read_failed)?;
-        let result_bytes: Vec<u8> = row.try_get("result_bytes").map_err(read_failed)?;
-        let result_sha256: String = row.try_get("result_sha256").map_err(read_failed)?;
-        verify_bytes_digest(&result_bytes, &result_sha256, "operation result")?;
-        let operation = OperationRecord {
-            key: key.clone(),
-            operation_id,
-            semantic_fingerprint_sha256: fingerprint,
-            created_at_unix_seconds: u64::try_from(
-                row.try_get::<i64, _>("created_at_unix_seconds")
-                    .map_err(read_failed)?,
-            )
-            .map_err(|_| StoreError::Backend {
-                reason: "stored operation creation time is negative".to_owned(),
-            })?,
-            result_bytes,
+        Ok(Some(operation_row(&row, key.clone())?))
+    }
+
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        check_store_key(operation_id, "operation id")?;
+        let row = sqlx::query(
+            "SELECT client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, \
+             operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
+             FROM operations WHERE operator_principal = $1 AND operation_id = $2",
+        )
+        .bind(operator.as_str())
+        .bind(operation_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_failed)?;
+        let Some(row) = row else {
+            return Ok(None);
         };
-        check_operation(&operation).map_err(|error| StoreError::Backend {
-            reason: format!("stored operation row is invalid: {error}"),
-        })?;
-        Ok(Some(operation))
+        let key = OperationKey {
+            client_id: row.try_get("client_id").map_err(read_failed)?,
+            application_id: row.try_get("application_id").map_err(read_failed)?,
+            tenant_id: row.try_get("tenant_id").map_err(read_failed)?,
+            api_major: row.try_get("api_major").map_err(read_failed)?,
+            operation_kind: row.try_get("operation_kind").map_err(read_failed)?,
+            idempotency_key: row.try_get("idempotency_key").map_err(read_failed)?,
+        };
+        Ok(Some(operation_row(&row, key)?))
     }
 
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
@@ -1710,8 +1692,9 @@ impl Store for PostgresStore {
                 sqlx::query(
                     "INSERT INTO evidence_records \
                      (record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
-                      record_sha256, record_bytes, tombstone_bytes, tombstone_sha256) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL)",
+                      record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, \
+                      lifecycle_revision) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 0)",
                 )
                 .bind(&envelope.record_kind)
                 .bind(&envelope.record_id)
@@ -1760,7 +1743,7 @@ impl Store for PostgresStore {
         check_store_key(record_id, "evidence record id")?;
         let row = sqlx::query(
             "SELECT record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
-             record_sha256, record_bytes, tombstone_bytes, tombstone_sha256 \
+             record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision \
              FROM evidence_records WHERE record_kind = $1 AND record_id = $2",
         )
         .bind(record_kind)
@@ -1777,7 +1760,7 @@ impl Store for PostgresStore {
     async fn list_evidence_records(&self) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
         let rows = sqlx::query(
             "SELECT record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
-             record_sha256, record_bytes, tombstone_bytes, tombstone_sha256 \
+             record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision \
              FROM evidence_records ORDER BY record_kind, record_id",
         )
         .fetch_all(&self.pool)
@@ -1817,25 +1800,41 @@ impl Store for PostgresStore {
                         }))
                     };
                 }
-                // The record a transition targets must already be stored, judged inside
-                // the same serializable transaction as the insert so the pair is decided
-                // against one consistent state.
-                let target_exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM evidence_records \
-                     WHERE record_kind = $1 AND record_id = $2)",
+                // Lock the target row before judging a novel transition. The row-local
+                // lifecycle revision is the cooperative multi-process fence; the transaction
+                // keeps this comparison atomic with transition, delivery, journal, and counter.
+                let stored_revision: Option<i64> = sqlx::query_scalar(
+                    "SELECT lifecycle_revision FROM evidence_records \
+                     WHERE record_kind = $1 AND record_id = $2 FOR UPDATE",
                 )
                 .bind(&envelope.target_kind)
                 .bind(&envelope.target_id)
-                .fetch_one(&mut *connection)
+                .fetch_optional(&mut *connection)
                 .await?;
-                if !target_exists {
+                let Some(stored_revision) = stored_revision else {
                     return Err(AttemptError::Refused(StoreError::RecordRefused {
                         reason: format!(
                             "evidence transition targets record {}/{} which is not stored",
                             envelope.target_kind, envelope.target_id
                         ),
                     }));
+                };
+                let found = evidence_lifecycle_revision_from_row(stored_revision)?;
+                if found != envelope.expected_lifecycle_revision {
+                    return Err(AttemptError::Refused(StoreError::RevisionConflict {
+                        expected: Some(envelope.expected_lifecycle_revision),
+                        found: Some(found),
+                    }));
                 }
+                if found == MAX_EVIDENCE_LIFECYCLE_REVISION {
+                    return Err(AttemptError::Refused(StoreError::Backend {
+                        reason: format!(
+                            "evidence lifecycle revision numbering is exhausted for {}/{}",
+                            envelope.target_kind, envelope.target_id
+                        ),
+                    }));
+                }
+                let next_revision = evidence_lifecycle_revision_for_row(found + 1)?;
                 let existing: Option<String> = sqlx::query_scalar(
                     "SELECT transition_sha256 FROM evidence_transitions \
                      WHERE transition_id = $1",
@@ -1886,6 +1885,23 @@ impl Store for PostgresStore {
                 .bind(&digest)
                 .execute(&mut *connection)
                 .await?;
+                let advanced = sqlx::query(
+                    "UPDATE evidence_records SET lifecycle_revision = $3 \
+                     WHERE record_kind = $1 AND record_id = $2",
+                )
+                .bind(&envelope.target_kind)
+                .bind(&envelope.target_id)
+                .bind(next_revision)
+                .execute(&mut *connection)
+                .await?;
+                if advanced.rows_affected() != 1 {
+                    return Err(AttemptError::Refused(StoreError::Backend {
+                        reason: format!(
+                            "locked evidence record {}/{} disappeared during transition",
+                            envelope.target_kind, envelope.target_id
+                        ),
+                    }));
+                }
                 append_journal(
                     connection,
                     recorded_at,
@@ -2082,6 +2098,8 @@ impl Store for PostgresStore {
         roster: &SealedContinuityRoster,
         expected: Option<SnapshotRevision>,
     ) -> Result<SnapshotRevision, StoreError> {
+        // Shared shape gate first: a malformed signature is RecordRefused here, never a
+        // PostgreSQL CHECK failure mapped to Backend, and never a compare-and-set outcome.
         check_continuity_roster(tenant_id, roster)?;
         let digest = bytes_sha256(&roster.roster_bytes);
         let recorded_at = now_unix_seconds()?;
@@ -2304,5 +2322,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, StoreError::Backend { .. }));
+    }
+
+    #[test]
+    fn remediation_persist_06_validator_shape_table() {
+        ratahq_store::check_continuity_signature_shape_cases().unwrap();
     }
 }

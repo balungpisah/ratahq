@@ -1,0 +1,55 @@
+{
+  "scope": "audit bookkeeping, not application safety",
+  "source_files_preserved": 851,
+  "rust_files": 203,
+  "rust_lines": 140668,
+  "finding_packets": 65,
+  "priorities_including_scoped_risks": {
+    "P1": 17,
+    "P2": 38,
+    "P3": 10
+  },
+  "closure_gates": 7,
+  "remediation_met": 0,
+  "remediation_open": 72,
+  "test_counts": {
+    "workspace": {
+      "summaries": 37,
+      "passed": 902,
+      "failed": 0,
+      "ignored": 0
+    },
+    "research-fast": {
+      "summaries": 6,
+      "passed": 50,
+      "failed": 0,
+      "ignored": 0
+    },
+    "persistence-witnesses": {
+      "summaries": 9,
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0
+    }
+  },
+  "fresh_check_exit_codes": {
+    "admission-counterexamples": 0,
+    "admission": 1,
+    "clean-environment": 1,
+    "dependencies-engine": 0,
+    "dependencies-research": 0,
+    "documentation": 0,
+    "failure-waiver-counterexample": 0,
+    "inventory": 0,
+    "math-numeric": 0,
+    "persistence-witnesses": 0,
+    "production-docs": 0,
+    "public-contract": 0,
+    "raya-fixtures": 0,
+    "regression-empty-refusal": 1,
+    "regression-runner-tests": 0,
+    "research-fast": 0,
+    "workspace": 0
+  },
+  "source_changes_since_inventory": []
+}

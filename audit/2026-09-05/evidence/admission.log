@@ -1,0 +1,2 @@
+time="2026-09-05T02:20:38+07:00" level=warning msg="The \"RATAHQ_SHELL_CREDENTIAL\" variable is not set. Defaulting to a blank string."
+invalid spec: :/run/secrets/ratahq-shell/credential.json:ro: empty section between colons

@@ -2,16 +2,19 @@
 # Independently reproducible gate for the readiness-ledger row
 # "Architecture / authorization and policy".
 #
-# It proves three things and nothing more:
+# It proves four things and nothing more:
 #   1. the ratahq-authz suite passes from a clean --locked invocation;
 #   2. the journey tests this row's evidence object names still exist in the
 #      source tree, so the evidence cannot silently rot away from the code;
-#   3. the crate's own fail-closed lints are still declared in its manifest.
+#   3. the crate's own fail-closed lints are still declared in its manifest;
+#   4. the owning-service mediation tests still exist: RataHqService holds the
+#      sole PolicyDecisionPoint and routes privileged commands through
+#      admit → pdp.authorize → pdp.admit.
 #
-# It does NOT prove that any protected operation in this repository actually
-# reaches the decision point: nothing calls ratahq-authz yet. That absence is
-# the row's headline limitation and is stated in the evidence object rather
-# than papered over here.
+# It does NOT prove that every HTTP, worker, cache, or direct-storage path is
+# mediated. Policy/session/registry administration still uses a MaintenanceToken
+# bypass. Those residuals are stated in the evidence object rather than papered
+# over here.
 #
 # It does NOT re-run cargo fmt / clippy: those are owned by the existing
 # scripts/check_v6_*_regressions.sh gates, and duplicating them here would let
@@ -132,6 +135,24 @@ for name in authorization_identifiers_validate_at_the_boundary only_canonical_id
   fi
 done
 
+echo "--- owning-service mediation ---"
+owning_journey="$repository_root/engine/ratahq-service/tests/owning_service_journey.rs"
+if [ ! -f "$owning_journey" ]; then
+  echo "AUTHORIZATION_POLICY_REFUSED: owning-service journey is missing at $owning_journey" >&2
+  exit 1
+fi
+for name in \
+  a_permit_for_one_action_cannot_be_spent_on_another \
+  a_permit_for_one_target_cannot_be_spent_on_another \
+  a_permit_for_one_application_cannot_register_another
+do
+  required_count=$((required_count + 1))
+  if ! grep -qE "^fn ${name}\(" "$owning_journey"; then
+    echo "AUTHORIZATION_POLICY_REFUSED: owning-service mediation test '$name' does not exist" >&2
+    exit 1
+  fi
+done
+
 echo "all $required_count required test functions exist"
 
 # ---------------------------------------------------------------------------
@@ -150,6 +171,6 @@ for lint in 'unsafe_code = "forbid"' 'unwrap_used = "deny"' 'expect_used = "deny
 done
 echo "unsafe_code forbidden; unwrap_used and expect_used denied"
 
-echo "NOTE: no protected operation in this repository is mediated by this crate yet;"
-echo "NOTE: this gate evidences the decision contract, not live enforcement."
+echo "NOTE: RataHqService mediates privileged commands through ratahq-authz;"
+echo "NOTE: maintenance-token administration and unmediated alternate paths remain residual."
 echo AUTHORIZATION_POLICY_OK

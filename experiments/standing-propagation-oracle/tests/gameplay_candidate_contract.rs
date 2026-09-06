@@ -174,3 +174,31 @@ fn execution_is_order_invariant_and_heldout_is_refused() {
     heldout.spec.split_label = "held-out".into();
     assert!(execute_development_world(&heldout, &target, &GameplayPolicy::default()).is_err());
 }
+
+#[test]
+fn remediation_research_02_canonical_adapter_still_shares_one_group_budget() {
+    let world = world();
+    let target = &world.subjects[3];
+    let controlled = world.subjects.iter().take(4).cloned().collect::<Vec<_>>();
+    let common = GameplayPolicy {
+        known_common_control: controlled
+            .iter()
+            .map(|node| (node.clone(), "controller-1".into()))
+            .collect(),
+        ..GameplayPolicy::default()
+    };
+    let first = execute_development_world(&world, target, &common).unwrap();
+    assert_eq!(first.candidate_state, CandidateExecutionState::Executed);
+
+    let reversed = GameplayPolicy {
+        known_common_control: controlled
+            .iter()
+            .rev()
+            .map(|node| (node.clone(), "controller-1".into()))
+            .collect(),
+        ..GameplayPolicy::default()
+    };
+    let second = execute_development_world(&world, target, &reversed).unwrap();
+    assert_eq!(first, second);
+    assert!(first.candidate_artifact_sha256.is_some());
+}

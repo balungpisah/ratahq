@@ -1,0 +1,62 @@
+Command: CARGO_TARGET_DIR=/tmp/ratahq-persistence-audit.1r5qqB/engine/target bash audit/2026-09-05/probes/persistence-run.sh
+Isolated source copy: /var/folders/jl/0ytjkq411f96wd9_txdvchs40000gn/T/ratahq-persistence-audit.tio6hs/engine
+Finished test profile in 14.82s; exit code: 0
+
+running 2 tests
+AUDIT CONFIRMED: erased live state authorizes inspection; pre-tombstone manifest verifies after payload erasure
+test evidence_persistence::tests::audit_pending_erasure_still_authorizes_inspection_and_manifest_ignores_completion ... ok
+AUDIT CONFIRMED: both lifecycle writes acknowledged, durable history cannot reopen
+test evidence_persistence::tests::audit_stale_ledger_commits_unreplayable_history ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 135 filtered out; finished in 0.01s
+
+     Running tests/client_authentication.rs (/tmp/ratahq-persistence-audit.1r5qqB/engine/target/debug/deps/client_authentication-ccf44812929643f7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests/consumer_boundary_contextual_passport.rs (/tmp/ratahq-persistence-audit.1r5qqB/engine/target/debug/deps/consumer_boundary_contextual_passport-2f4dd34fc551fa8a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+     Running tests/consumer_restart_replay.rs (/tmp/ratahq-persistence-audit.1r5qqB/engine/target/debug/deps/consumer_restart_replay-d719aa5232c02328)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+     Running tests/consumer_service_journey.rs (/tmp/ratahq-persistence-audit.1r5qqB/engine/target/debug/deps/consumer_service_journey-ce1e4d978ef5fc4f)
+
+running 1 test
+AUDIT CONFIRMED: revoked claim count 0 becomes count 1 after Finality
+test audit_finality_resurrects_revoked_projection_count ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.24s
+
+     Running tests/genesis_bootstrap.rs (/tmp/ratahq-persistence-audit.1r5qqB/engine/target/debug/deps/genesis_bootstrap-02a2700b8a837f66)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+     Running tests/owning_service_journey.rs (/tmp/ratahq-persistence-audit.1r5qqB/engine/target/debug/deps/owning_service_journey-b4ba3c01270c19f9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.00s
+
+     Running tests/raya_contribution_authority.rs (/tmp/ratahq-persistence-audit.1r5qqB/engine/target/debug/deps/raya_contribution_authority-c2544adbb35b2aac)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/registry_persistence.rs (/tmp/ratahq-persistence-audit.1r5qqB/engine/target/debug/deps/registry_persistence-0ebcb3d91cb1a9ff)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.00s
+

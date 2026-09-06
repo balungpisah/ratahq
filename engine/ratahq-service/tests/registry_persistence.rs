@@ -28,8 +28,8 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, JournalRecord, OperationKey, OperationRecord,
-    SealedRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
-    StoredRegistrySnapshot, StoredServiceSnapshot, memory::InMemoryStore,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoredServiceSnapshot,
+    memory::InMemoryStore,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -275,61 +275,6 @@ impl TestStore {
 }
 
 impl Store for TestStore {
-    async fn put_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedRegistrySnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        *self.put_calls.lock().unwrap() += 1;
-        let fault = *self.fault.lock().unwrap();
-        let injected = || StoreError::Backend {
-            reason: "injected write failure".to_owned(),
-        };
-        match fault {
-            Fault::None => {
-                self.inner
-                    .put_registry_snapshot(operator, snapshot, expected)
-                    .await
-            }
-            Fault::CommitThenReportFailure => {
-                self.inner
-                    .put_registry_snapshot(operator, snapshot, expected)
-                    .await?;
-                Err(injected())
-            }
-            Fault::FailWithoutCommitting | Fault::FailAndBlindObservation => Err(injected()),
-            Fault::BlindObservationOnly => {
-                self.inner
-                    .put_registry_snapshot(operator, snapshot, expected)
-                    .await
-            }
-            Fault::FailTimes(remaining) => {
-                if remaining == 0 {
-                    self.inner
-                        .put_registry_snapshot(operator, snapshot, expected)
-                        .await
-                } else {
-                    *self.fault.lock().unwrap() = Fault::FailTimes(remaining - 1);
-                    Err(injected())
-                }
-            }
-        }
-    }
-
-    async fn get_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
-        let fault = *self.fault.lock().unwrap();
-        if fault == Fault::FailAndBlindObservation || fault == Fault::BlindObservationOnly {
-            return Err(StoreError::Backend {
-                reason: "injected read failure".to_owned(),
-            });
-        }
-        self.inner.get_registry_snapshot(operator).await
-    }
-
     async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -392,6 +337,8 @@ impl Store for TestStore {
         expected: SnapshotRevision,
         operation: &OperationRecord,
         prune_before_unix_seconds: u64,
+        records: &[ratahq_store::ContributionRecordWrite],
+        expected_record_count: u64,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         self.inner
             .put_service_snapshot_and_operation(
@@ -400,15 +347,32 @@ impl Store for TestStore {
                 expected,
                 operation,
                 prune_before_unix_seconds,
+                records,
+                expected_record_count,
             )
             .await
     }
+    async fn list_contribution_records(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
+        self.inner.list_contribution_records(operator).await
+    }
+
     async fn get_operation(
         &self,
         operator: &OperatorPrincipal,
         key: &OperationKey,
     ) -> Result<Option<OperationRecord>, StoreError> {
         self.inner.get_operation(operator, key).await
+    }
+
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.inner.get_operation_by_id(operator, operation_id).await
     }
 
     async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
@@ -583,7 +547,7 @@ async fn a_command_that_refuses_writes_nothing_and_does_not_poison() {
     assert!(!service.is_poisoned());
     assert!(
         store
-            .get_registry_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+            .get_service_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
             .await
             .unwrap()
             .is_none(),
@@ -617,52 +581,25 @@ async fn durable_state_that_does_not_verify_refuses_at_start_rather_than_startin
     // And a tampered snapshot, which is the same refusal from the other direction.
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
     let mut stored = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap();
-    stored.snapshot.snapshot_bytes[10] ^= 0x01;
+    let mut sealed =
+        ratahq_service::service::SealedServiceState::from_bytes(&stored.snapshot.snapshot_bytes)
+            .unwrap();
+    sealed.registry.snapshot[10] ^= 0x01;
+    sealed.revision = SnapshotRevision(stored.revision.0 + 1);
+    stored.snapshot.snapshot_bytes = sealed.to_bytes().unwrap();
     store
-        .put_registry_snapshot(&operator, &stored.snapshot, Some(stored.revision))
+        .put_service_snapshot(&operator, &stored.snapshot, Some(stored.revision))
         .await
         .unwrap();
 
     let error = PersistedService::start(config(), store).await.unwrap_err();
     assert!(
-        matches!(
-            error,
-            ServiceError::Tenancy(ratahq_tenancy::TenancyError::SnapshotSignatureInvalid { .. })
-        ),
+        matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
         "{error:?}"
-    );
-}
-
-/// The limitation, tested so it cannot quietly become folklore that everything persists.
-#[tokio::test]
-async fn nothing_but_the_registry_survives_a_restart() {
-    let store = TestStore::default();
-    {
-        let mut service = PersistedService::start(config(), store.clone())
-            .await
-            .unwrap();
-        genesis_service(&mut service).await;
-        assert!(service.service().directory().is_empty());
-    }
-
-    let restarted = PersistedService::start(config(), store).await.unwrap();
-    assert_eq!(
-        restarted.service().registry().application_count(),
-        1,
-        "the registry survives"
-    );
-    assert!(
-        restarted.service().directory().is_empty(),
-        "the principal directory does not: a restarted service has no enrolments"
-    );
-    assert_eq!(
-        restarted.service().identity().events().len(),
-        0,
-        "and no identity history"
     );
 }
 
@@ -782,7 +719,7 @@ async fn an_overlapping_exact_genesis_observes_the_same_durable_publication() {
 
     // The first writer's state is intact and still at its own revision.
     let durable = store
-        .get_registry_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+        .get_service_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -1484,7 +1421,7 @@ async fn probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state
         SnapshotRevision(2)
     );
     let current = store
-        .get_registry_snapshot(&operator)
+        .get_service_snapshot(&operator)
         .await
         .unwrap()
         .unwrap()

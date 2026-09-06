@@ -181,6 +181,8 @@ pub enum EvidenceContractError {
     SelfDirectedEvidence,
     #[error("the governed re-entry budget is exhausted")]
     ReEntryBudgetExhausted,
+    #[error("record identity is immutable and already admitted")]
+    ImmutableRecordIdentity,
     #[error("serialization failed: {0}")]
     Serialization(String),
 }
@@ -771,14 +773,21 @@ pub(crate) struct LedgerRecordState {
     /// The handle that most recently moved this record to `Disputed`, if any. Used to keep an
     /// appeal plural: the appealing handle may not be the disputing handle.
     pub(crate) disputing_handle: Option<MembershipHandle>,
+    /// Per-record lifecycle revision. Starts at 0 on first admission and advances by one on
+    /// every successful transition. It is not a tenant partition or a wire field.
+    pub(crate) lifecycle_revision: u64,
 }
 
 /// The accountable in-memory admission view for Phase 2. It tracks idempotency identity, record
 /// lifecycle status, and dependency identity so duplicate delivery and copied evidence can never
 /// multiply influence. It is not persistence: Phase 3 owns the authoritative ledger.
 ///
-/// Delivery identity is the tuple `(tenant_id, key_epoch, idempotency_key)`, so the same
-/// idempotency key under a different key epoch or a different tenant names a distinct delivery.
+/// Record identity (`EvidenceRecordRef`) is immutable and **not tenant-scoped**: the same typed
+/// identifier cannot be re-admitted under a fresh delivery key, key epoch, or tenant, and a
+/// duplicate delivery never resets a terminal lifecycle back to Active. Delivery identity is
+/// still the tuple `(tenant_id, key_epoch, idempotency_key)` for idempotency of one submission.
+/// This type does not isolate tenants; identical local IDs collide. The durable store remains
+/// the live HTTP fence.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UnifiedEvidenceLedger {
     deliveries: BTreeMap<(TenantId, u64, IdempotencyKey), String>,
@@ -798,19 +807,13 @@ impl UnifiedEvidenceLedger {
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
         let event = TypedInteractionEvent::admit(wire, now)?;
         let wire = event.wire();
-        let outcome = self.register_delivery(
-            &wire.content.envelope.tenant_id,
-            wire.content.envelope.key_epoch,
-            &wire.content.envelope.idempotency_key,
+        let outcome = self.admit_new_record(
+            EvidenceRecordRef::Event(wire.content.event_id.clone()),
+            &wire.content.envelope,
             &wire.content_digest,
         )?;
         if outcome == DeliveryOutcome::Accepted {
             self.dependencies.insert(wire.content.upstream_fact.clone());
-            self.insert_record(
-                EvidenceRecordRef::Event(wire.content.event_id.clone()),
-                &wire.content.envelope,
-                &wire.content_digest,
-            );
         }
         Ok(outcome)
     }
@@ -822,19 +825,13 @@ impl UnifiedEvidenceLedger {
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
         let assessment = Assessment::admit(wire, now)?;
         let wire = assessment.wire();
-        let outcome = self.register_delivery(
-            &wire.content.envelope.tenant_id,
-            wire.content.envelope.key_epoch,
-            &wire.content.envelope.idempotency_key,
+        let outcome = self.admit_new_record(
+            EvidenceRecordRef::Assessment(wire.content.assessment_id.clone()),
+            &wire.content.envelope,
             &wire.content_digest,
         )?;
         if outcome == DeliveryOutcome::Accepted {
             self.dependencies.insert(wire.content.upstream_fact.clone());
-            self.insert_record(
-                EvidenceRecordRef::Assessment(wire.content.assessment_id.clone()),
-                &wire.content.envelope,
-                &wire.content_digest,
-            );
         }
         Ok(outcome)
     }
@@ -846,19 +843,13 @@ impl UnifiedEvidenceLedger {
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
         let outcome_record = Outcome::admit(wire, now)?;
         let wire = outcome_record.wire();
-        let outcome = self.register_delivery(
-            &wire.content.envelope.tenant_id,
-            wire.content.envelope.key_epoch,
-            &wire.content.envelope.idempotency_key,
+        let outcome = self.admit_new_record(
+            EvidenceRecordRef::Outcome(wire.content.outcome_id.clone()),
+            &wire.content.envelope,
             &wire.content_digest,
         )?;
         if outcome == DeliveryOutcome::Accepted {
             self.dependencies.insert(wire.content.upstream_fact.clone());
-            self.insert_record(
-                EvidenceRecordRef::Outcome(wire.content.outcome_id.clone()),
-                &wire.content.envelope,
-                &wire.content_digest,
-            );
         }
         Ok(outcome)
     }
@@ -870,20 +861,11 @@ impl UnifiedEvidenceLedger {
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
         let action = BoundaryAction::admit(wire, now)?;
         let wire = action.wire();
-        let outcome = self.register_delivery(
-            &wire.content.envelope.tenant_id,
-            wire.content.envelope.key_epoch,
-            &wire.content.envelope.idempotency_key,
+        self.admit_new_record(
+            EvidenceRecordRef::BoundaryAction(wire.content.boundary_action_id.clone()),
+            &wire.content.envelope,
             &wire.content_digest,
-        )?;
-        if outcome == DeliveryOutcome::Accepted {
-            self.insert_record(
-                EvidenceRecordRef::BoundaryAction(wire.content.boundary_action_id.clone()),
-                &wire.content.envelope,
-                &wire.content_digest,
-            );
-        }
-        Ok(outcome)
+        )
     }
 
     pub fn admit_safety_report(
@@ -893,20 +875,11 @@ impl UnifiedEvidenceLedger {
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
         let report = SafetyReport::admit(wire, now)?;
         let wire = report.wire();
-        let outcome = self.register_delivery(
-            &wire.content.envelope.tenant_id,
-            wire.content.envelope.key_epoch,
-            &wire.content.envelope.idempotency_key,
+        self.admit_new_record(
+            EvidenceRecordRef::SafetyReport(wire.content.safety_report_id.clone()),
+            &wire.content.envelope,
             &wire.content_digest,
-        )?;
-        if outcome == DeliveryOutcome::Accepted {
-            self.insert_record(
-                EvidenceRecordRef::SafetyReport(wire.content.safety_report_id.clone()),
-                &wire.content.envelope,
-                &wire.content_digest,
-            );
-        }
-        Ok(outcome)
+        )
     }
 
     pub fn admit_portable_claim(
@@ -916,20 +889,11 @@ impl UnifiedEvidenceLedger {
     ) -> Result<DeliveryOutcome, EvidenceContractError> {
         let claim = PortableClaim::admit(wire, now)?;
         let wire = claim.wire();
-        let outcome = self.register_delivery(
-            &wire.content.envelope.tenant_id,
-            wire.content.envelope.key_epoch,
-            &wire.content.envelope.idempotency_key,
+        self.admit_new_record(
+            EvidenceRecordRef::PortableClaim(wire.content.portable_claim_id.clone()),
+            &wire.content.envelope,
             &wire.content_digest,
-        )?;
-        if outcome == DeliveryOutcome::Accepted {
-            self.insert_record(
-                EvidenceRecordRef::PortableClaim(wire.content.portable_claim_id.clone()),
-                &wire.content.envelope,
-                &wire.content_digest,
-            );
-        }
-        Ok(outcome)
+        )
     }
 
     /// Admit a resolution connecting an outcome to an assessment. An assessment, vote, or report
@@ -943,26 +907,31 @@ impl UnifiedEvidenceLedger {
     ) -> Result<Resolution, EvidenceContractError> {
         let resolution = Resolution::admit(wire, now)?;
         let wire = resolution.wire();
-        let assessment_ref = EvidenceRecordRef::Assessment(wire.content.assessment_id.clone());
-        let outcome_ref = EvidenceRecordRef::Outcome(wire.content.outcome_id.clone());
-        let assessment = self.require_live_active(&assessment_ref, now)?;
-        let outcome = self.require_live_active(&outcome_ref, now)?;
-        if wire.content.envelope.actor_handle == assessment.actor_handle
-            || wire.content.envelope.actor_handle == outcome.actor_handle
-        {
-            return Err(EvidenceContractError::ResolutionAuthorityNotPlural);
-        }
-        self.register_delivery(
+        match self.delivery_binding(
             &wire.content.envelope.tenant_id,
             wire.content.envelope.key_epoch,
             &wire.content.envelope.idempotency_key,
-            &wire.content_digest,
-        )?;
-        self.insert_record(
-            EvidenceRecordRef::Resolution(wire.content.resolution_id.clone()),
-            &wire.content.envelope,
-            &wire.content_digest,
-        );
+        ) {
+            Some(bound) if bound == wire.content_digest.as_str() => return Ok(resolution),
+            Some(_) => return Err(EvidenceContractError::IdempotencyConflict),
+            None => {}
+        }
+        let record = EvidenceRecordRef::Resolution(wire.content.resolution_id.clone());
+        if self.records.contains_key(&record) {
+            return Err(EvidenceContractError::ImmutableRecordIdentity);
+        }
+        let assessment_ref = EvidenceRecordRef::Assessment(wire.content.assessment_id.clone());
+        let outcome_ref = EvidenceRecordRef::Outcome(wire.content.outcome_id.clone());
+        let assessment = self.require_live_active(&assessment_ref, now)?;
+        let outcome_state = self.require_live_active(&outcome_ref, now)?;
+        if wire.content.envelope.actor_handle == assessment.actor_handle
+            || wire.content.envelope.actor_handle == outcome_state.actor_handle
+        {
+            return Err(EvidenceContractError::ResolutionAuthorityNotPlural);
+        }
+        let delivery =
+            self.admit_new_record(record, &wire.content.envelope, &wire.content_digest)?;
+        debug_assert_eq!(delivery, DeliveryOutcome::Accepted);
         Ok(resolution)
     }
 
@@ -1104,6 +1073,7 @@ impl UnifiedEvidenceLedger {
             .get_mut(&content.target)
             .ok_or(EvidenceContractError::UnknownRecord)?;
         state.status = next;
+        state.lifecycle_revision = state.lifecycle_revision.saturating_add(1);
         if content.kind == TransitionKind::ReEntry {
             state.re_entries += 1;
         }
@@ -1197,6 +1167,47 @@ impl UnifiedEvidenceLedger {
         self.records.len()
     }
 
+    /// Current in-memory lifecycle revision. Persistence passes it to the store as an expected
+    /// value; only the store can enforce the durable compare-and-swap fence.
+    pub(crate) fn lifecycle_revision(&self, record: &EvidenceRecordRef) -> Option<u64> {
+        self.records
+            .get(record)
+            .map(|state| state.lifecycle_revision)
+    }
+
+    /// Admit a new record under immutable identity. Duplicate delivery of the same content is
+    /// an idempotent no-op. A fresh delivery of an already-admitted record identity is refused
+    /// without consuming the new delivery identity, so a rejected insert cannot burn a key.
+    fn admit_new_record(
+        &mut self,
+        record: EvidenceRecordRef,
+        envelope: &EvidenceEnvelope,
+        content_digest: &str,
+    ) -> Result<DeliveryOutcome, EvidenceContractError> {
+        match self.delivery_binding(
+            &envelope.tenant_id,
+            envelope.key_epoch,
+            &envelope.idempotency_key,
+        ) {
+            Some(bound) if bound == content_digest => Ok(DeliveryOutcome::DuplicateDelivery),
+            Some(_) => Err(EvidenceContractError::IdempotencyConflict),
+            None => {
+                if self.records.contains_key(&record) {
+                    return Err(EvidenceContractError::ImmutableRecordIdentity);
+                }
+                let outcome = self.register_delivery(
+                    &envelope.tenant_id,
+                    envelope.key_epoch,
+                    &envelope.idempotency_key,
+                    content_digest,
+                )?;
+                debug_assert_eq!(outcome, DeliveryOutcome::Accepted);
+                self.insert_record(record, envelope, content_digest);
+                Ok(DeliveryOutcome::Accepted)
+            }
+        }
+    }
+
     fn register_delivery(
         &mut self,
         tenant_id: &TenantId,
@@ -1231,6 +1242,7 @@ impl UnifiedEvidenceLedger {
                 expires_at: envelope.expires_at,
                 re_entries: 0,
                 disputing_handle: None,
+                lifecycle_revision: 0,
             },
         );
     }
@@ -2645,8 +2657,8 @@ mod tests {
             DeliveryOutcome::Accepted
         );
 
-        // Same key under a new key epoch is a distinct delivery.
-        let mut new_epoch = wire.clone();
+        // Same key under a new key epoch is a distinct delivery when the record identity is new.
+        let mut new_epoch = event_wire("event-epoch-2", "actor-1", "delivery-1", "fact-1");
         new_epoch.content.envelope.key_epoch = 2;
         new_epoch.content_digest = must(digest_of_value(&new_epoch.content));
         assert_eq!(
@@ -2668,8 +2680,8 @@ mod tests {
             Err(EvidenceContractError::IdempotencyConflict)
         );
 
-        // Same key and epoch under a different tenant is a distinct delivery.
-        let mut other_tenant = wire.clone();
+        // Same key and epoch under a different tenant is a distinct delivery for a new record.
+        let mut other_tenant = event_wire("event-tenant-2", "actor-1", "delivery-1", "fact-1");
         other_tenant.content.envelope.tenant_id = must(TenantId::new("tenant-2"));
         other_tenant.content_digest = must(digest_of_value(&other_tenant.content));
         assert_eq!(
@@ -2808,5 +2820,226 @@ mod tests {
             )),
             LifecycleStatus::Active
         );
+    }
+
+    fn event_with_delivery(
+        event_id: &str,
+        actor: &str,
+        key: &str,
+        fact: &str,
+        tenant: &str,
+        key_epoch: u64,
+    ) -> TypedInteractionEventWire {
+        let mut wire = event_wire(event_id, actor, key, fact);
+        wire.content.envelope.tenant_id = must(TenantId::new(tenant));
+        wire.content.envelope.key_epoch = key_epoch;
+        wire.content_digest = must(digest_of_value(&wire.content));
+        wire
+    }
+
+    #[test]
+    fn remediation_math_11_fresh_delivery_cannot_reset_withdrawn_or_erased_record() {
+        for (label, terminal_kind, terminal_status, actor) in [
+            (
+                "withdrawn",
+                TransitionKind::Withdrawal,
+                LifecycleStatus::Withdrawn,
+                "actor-1",
+            ),
+            (
+                "erased",
+                TransitionKind::Erasure,
+                LifecycleStatus::Erased,
+                "eraser-1",
+            ),
+        ] {
+            let mut ledger = UnifiedEvidenceLedger::new();
+            let original = event_wire("event-stable", "actor-1", "delivery-1", "fact-1");
+            let digest = original.content_digest.clone();
+            must(ledger.deliver_event(original, NOW));
+            let event_ref = EvidenceRecordRef::Event(id("event-stable", EventId::new));
+            must(ledger.apply_transition(
+                transition_wire(
+                    actor,
+                    "delivery-terminal",
+                    event_ref.clone(),
+                    terminal_kind,
+                    &digest,
+                    None,
+                ),
+                NOW,
+            ));
+            let re_entries_before = ledger
+                .record_state(&event_ref)
+                .unwrap_or_else(|| panic!("{label}: record state"))
+                .re_entries;
+            let deliveries_before = ledger.delivery_count();
+
+            for (retry_label, retry) in [
+                (
+                    "fresh-key",
+                    event_with_delivery(
+                        "event-stable",
+                        "actor-1",
+                        "delivery-fresh-key",
+                        "fact-1",
+                        "tenant-1",
+                        1,
+                    ),
+                ),
+                (
+                    "fresh-epoch",
+                    event_with_delivery(
+                        "event-stable",
+                        "actor-1",
+                        "delivery-fresh-epoch",
+                        "fact-1",
+                        "tenant-1",
+                        2,
+                    ),
+                ),
+                (
+                    "fresh-tenant",
+                    event_with_delivery(
+                        "event-stable",
+                        "actor-1",
+                        "delivery-fresh-tenant",
+                        "fact-1",
+                        "tenant-2",
+                        1,
+                    ),
+                ),
+            ] {
+                assert_eq!(
+                    ledger.deliver_event(retry.clone(), NOW),
+                    Err(EvidenceContractError::ImmutableRecordIdentity),
+                    "{label}/{retry_label} must not reset {terminal_status:?}"
+                );
+                assert_eq!(
+                    ledger.status(&event_ref),
+                    Some(terminal_status),
+                    "{label}/{retry_label} lifecycle"
+                );
+                assert_eq!(
+                    ledger
+                        .record_state(&event_ref)
+                        .unwrap_or_else(|| panic!("{label}/{retry_label}: record state"))
+                        .re_entries,
+                    re_entries_before,
+                    "{label}/{retry_label} re-entry counter"
+                );
+                assert_eq!(
+                    ledger.delivery_count(),
+                    deliveries_before,
+                    "{label}/{retry_label} rejected insert must not consume delivery identity"
+                );
+                assert!(
+                    ledger
+                        .delivery_binding(
+                            &retry.content.envelope.tenant_id,
+                            retry.content.envelope.key_epoch,
+                            &retry.content.envelope.idempotency_key,
+                        )
+                        .is_none(),
+                    "{label}/{retry_label} delivery key remains free"
+                );
+            }
+
+            let mut other = event_with_delivery(
+                "event-other",
+                "actor-1",
+                "delivery-fresh-key",
+                "fact-other",
+                "tenant-1",
+                1,
+            );
+            other.content_digest = must(digest_of_value(&other.content));
+            assert_eq!(
+                must(ledger.deliver_event(other, NOW)),
+                DeliveryOutcome::Accepted,
+                "{label}: the refused key must still admit a different record"
+            );
+        }
+    }
+
+    #[test]
+    fn remediation_math_11_duplicate_resolution_delivery_does_not_reactivate() {
+        for (label, kind, status) in [
+            (
+                "disputed",
+                TransitionKind::Dispute,
+                LifecycleStatus::Disputed,
+            ),
+            (
+                "withdrawn",
+                TransitionKind::Withdrawal,
+                LifecycleStatus::Withdrawn,
+            ),
+        ] {
+            let mut ledger = UnifiedEvidenceLedger::new();
+            must(ledger.deliver_assessment(
+                assessment_wire("assessment-1", "assessor-1", "delivery-1", "fact-1"),
+                NOW,
+            ));
+            must(ledger.admit_outcome(
+                outcome_wire("outcome-1", "observer-1", "delivery-2", "fact-2"),
+                NOW,
+            ));
+            let resolution = resolution_wire(
+                "resolution-1",
+                "resolver-1",
+                "delivery-3",
+                "assessment-1",
+                "outcome-1",
+            );
+            must(ledger.resolve(resolution.clone(), NOW));
+            let resolution_ref =
+                EvidenceRecordRef::Resolution(id("resolution-1", ResolutionId::new));
+            let digest = resolution.content_digest.clone();
+            let actor = if kind == TransitionKind::Withdrawal {
+                "resolver-1"
+            } else {
+                "contestant-1"
+            };
+            must(ledger.apply_transition(
+                transition_wire(
+                    actor,
+                    "delivery-4",
+                    resolution_ref.clone(),
+                    kind,
+                    &digest,
+                    None,
+                ),
+                NOW,
+            ));
+            assert_eq!(ledger.status(&resolution_ref), Some(status), "{label}");
+
+            must(ledger.resolve(resolution, NOW));
+            assert_eq!(
+                ledger.status(&resolution_ref),
+                Some(status),
+                "duplicate resolution delivery must not reactivate {label}"
+            );
+
+            let mut fresh = resolution_wire(
+                "resolution-1",
+                "resolver-1",
+                "delivery-fresh",
+                "assessment-1",
+                "outcome-1",
+            );
+            fresh.content.envelope.key_epoch = 2;
+            fresh.content_digest = must(digest_of_value(&fresh.content));
+            assert_eq!(
+                ledger.resolve(fresh, NOW),
+                Err(EvidenceContractError::ImmutableRecordIdentity),
+                "{label} fresh identity"
+            );
+            assert_eq!(
+                ledger.status(&resolution_ref),
+                Some(status),
+                "{label} preserved"
+            );
+        }
     }
 }

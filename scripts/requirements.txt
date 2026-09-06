@@ -1,0 +1,5 @@
+# Versioned Python dependencies for repository gate scripts.
+# Install: python3 -m pip install --disable-pip-version-check -r scripts/requirements.txt
+jsonschema>=4.26,<5
+referencing>=0.28.4,<1
+packaging>=24,<27

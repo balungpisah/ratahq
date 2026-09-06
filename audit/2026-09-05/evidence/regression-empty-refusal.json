@@ -1,0 +1,11 @@
+{
+  "command": [
+    "python3",
+    "audit/2026-09-05/check_regression.py",
+    "engine",
+    "ratahq-engine",
+    "MATH-01"
+  ],
+  "exit_code": 1,
+  "elapsed_seconds": 22.6
+}

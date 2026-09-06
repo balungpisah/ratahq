@@ -1,6 +1,10 @@
-use std::{env, fs, process::ExitCode};
+use std::{env, process::ExitCode};
 
-use ratahq_standing_propagation_oracle::{Manifest, execute};
+use ratahq_standing_propagation_oracle::{
+    Manifest,
+    bounded_artifact::{ArtifactClass, load_bounded_json},
+    execute,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -20,8 +24,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if arguments.next().is_some() {
         return Err("usage: standing-oracle <synthetic-manifest.json>".into());
     }
-    let bytes = fs::read(input)?;
-    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    let manifest: Manifest = load_bounded_json(&input, ArtifactClass::Manifest)?;
     let envelope = execute(&manifest)?;
     println!("{}", serde_json::to_string_pretty(&envelope)?);
     Ok(())

@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Executable gates for Contextual Passport v2 Phase 5 room projection."""
+"""Executable gates for Contextual Passport v2 Phase 5 room projection.
+
+Workspace verification delegates to Phase 4's disposable-PostgreSQL path. Named
+service groups share one library suite execution per process. `--all` does not
+re-invoke Phase 4 `--all` or `--workspace` as a subprocess.
+"""
 
 from __future__ import annotations
 
 import argparse
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 ENGINE = REPO / "engine"
+
+import check_contextual_passport_v2_phase4 as phase4
 
 BASELINE_TESTS = (
     "room_moderation_projection::tests::newcomer_without_history_receives_nonzero_equal_control_baseline",
@@ -36,8 +42,17 @@ PHASE4_REPAIR_TEST = (
 )
 SERVICE_TESTS = BASELINE_TESTS + FREEZE_TESTS + BUDGET_TESTS + PHASE4_REPAIR_TEST
 
+COMMAND_TRACE: list[tuple[str, ...]] = []
+_SERVICE_RESULT: tuple[int, str] | None = None
+
 
 def run(command: list[str], cwd: Path, timeout: int = 3600) -> tuple[int, str]:
+    argv = tuple(str(part) for part in command)
+    COMMAND_TRACE.append(argv)
+    trace_path = os.environ.get("RATAHQ_GATE_COMMAND_TRACE")
+    if trace_path:
+        with open(trace_path, "a", encoding="utf-8") as handle:
+            handle.write(" ".join(argv) + "\n")
     environment = os.environ.copy()
     environment.setdefault("CARGO_BUILD_JOBS", "2")
     environment.setdefault("RUST_TEST_THREADS", "4")
@@ -60,44 +75,36 @@ def fail(message: str, output: str = "") -> int:
     return 1
 
 
+def service_output() -> tuple[int, str]:
+    global _SERVICE_RESULT
+    if _SERVICE_RESULT is None:
+        _SERVICE_RESULT = run(
+            ["cargo", "test", "--locked", "-p", "ratahq-service", "--lib"], ENGINE
+        )
+    return _SERVICE_RESULT
+
+
 def check_service(names: tuple[str, ...], sentinel: str) -> int:
-    status, output = run(
-        ["cargo", "test", "--locked", "-p", "ratahq-service", "--lib"], ENGINE
-    )
+    status, output = service_output()
     if status != 0:
         return fail("ratahq-service library suite failed", output)
-    for name in names:
-        if not re.search(rf"^test {re.escape(name)} \.\.\. ok$", output, re.MULTILINE):
-            return fail(f"required test did not execute successfully: {name}", output)
-    summary = re.search(r"test result: ok\. (\d+) passed; 0 failed", output)
-    if not summary:
-        return fail("service suite emitted no zero-failure summary", output)
-    print(
-        f"ratahq-service: {summary.group(1)} passed, 0 failed; "
-        f"{len(names)} required tests present"
-    )
-    print(sentinel)
-    return 0
+    return phase4.evaluate_service_output(output, names, sentinel)
 
 
 def check_workspace() -> int:
-    status, output = run(
-        ["python3", "scripts/check_contextual_passport_v2_phase4.py", "--workspace"],
-        REPO,
-    )
-    if status != 0 or "CPV2_PHASE4_WORKSPACE_OK" not in output:
-        return fail("Phase 4 workspace gate failed after Phase 5", output)
-    print("Phase 5 workspace checks preserve the documented seventeen environment gates")
+    # Phase 5 inherits Phase 4's complete required-name inventory and zero/skipped refusal:
+    # `phase4.check_workspace` evaluates the same disposable-PostgreSQL run against
+    # `phase4.REQUIRED_WORKSPACE_TESTS`, so a Phase-4-only named test cannot be deleted and
+    # escape this aggregate.
+    status = phase4.check_workspace()
+    if status != 0:
+        return fail("Phase 4 workspace gate failed after Phase 5")
+    print("Phase 5 workspace checks use the disposable PostgreSQL harness with no failure allowlist")
     print("CPV2_PHASE5_WORKSPACE_OK")
     return 0
 
 
-def check_regression() -> int:
-    status, output = run(
-        ["python3", "scripts/check_contextual_passport_v2_phase4.py", "--all"], REPO
-    )
-    if status != 0 or "CPV2_PHASE4_ALL_OK" not in output:
-        return fail("Phase 4 complete gate regressed", output)
+def check_production_invariants() -> int:
     consumer = (ENGINE / "ratahq-service" / "src" / "consumer.rs").read_text()
     projection = (
         ENGINE / "ratahq-service" / "src" / "room_moderation_projection.rs"
@@ -108,9 +115,24 @@ def check_regression() -> int:
         return fail("governor-authenticated influence grouping boundary is absent")
     if "current_vote" in projection.lower():
         return fail("projection source admits a current-vote input")
+    return 0
+
+
+def check_regression() -> int:
+    status, output = run(
+        ["python3", "scripts/check_contextual_passport_v2_phase4.py", "--all"], REPO
+    )
+    if status != 0 or "CPV2_PHASE4_ALL_OK" not in output:
+        return fail("Phase 4 complete gate regressed", output)
+    if check_production_invariants() != 0:
+        return 1
     print("Phase 4, current gates, PostgreSQL evidence and production abstention remain green")
     print("CPV2_PHASE5_REGRESSION_OK")
     return 0
+
+
+def combined_trace() -> list[tuple[str, ...]]:
+    return list(COMMAND_TRACE) + list(phase4.COMMAND_TRACE)
 
 
 def main() -> int:
@@ -120,22 +142,49 @@ def main() -> int:
         group.add_argument(f"--{option}", action="store_true")
     args = parser.parse_args()
 
-    checks = []
-    if args.service or args.all:
-        checks.append(lambda: check_service(SERVICE_TESTS, "CPV2_PHASE5_SERVICE_OK"))
-    if args.freeze or args.all:
-        checks.append(lambda: check_service(FREEZE_TESTS, "CPV2_PHASE5_FREEZE_OK"))
-    if args.budgets or args.all:
-        checks.append(lambda: check_service(BUDGET_TESTS, "CPV2_PHASE5_BUDGETS_OK"))
+    groups: list[tuple[tuple[str, ...], str]] = []
+    if args.service:
+        groups.append((SERVICE_TESTS, "CPV2_PHASE5_SERVICE_OK"))
+    elif args.freeze:
+        groups.append((FREEZE_TESTS, "CPV2_PHASE5_FREEZE_OK"))
+    elif args.budgets:
+        groups.append((BUDGET_TESTS, "CPV2_PHASE5_BUDGETS_OK"))
+    elif args.all:
+        groups.extend(
+            (
+                (SERVICE_TESTS, "CPV2_PHASE5_SERVICE_OK"),
+                (FREEZE_TESTS, "CPV2_PHASE5_FREEZE_OK"),
+                (BUDGET_TESTS, "CPV2_PHASE5_BUDGETS_OK"),
+            )
+        )
+
+    for names, sentinel in groups:
+        status = check_service(names, sentinel)
+        if status != 0:
+            return status
     if args.workspace or args.all:
-        checks.append(check_workspace)
-    if args.regression or args.all:
-        checks.append(check_regression)
-    for check in checks:
-        status = check()
+        status = check_workspace()
+        if status != 0:
+            return status
+    if args.regression:
+        status = check_regression()
         if status != 0:
             return status
     if args.all:
+        if check_production_invariants() != 0:
+            return 1
+        recursive = [
+            command
+            for command in combined_trace()
+            if any("check_contextual_passport_v2_phase4.py" in part for part in command)
+            and any(part in {"--all", "--workspace", "--regression"} for part in command)
+        ]
+        if recursive:
+            return fail(f"Phase 5 aggregate recursively re-ran Phase 4: {recursive}")
+        duplicates = phase4.duplicate_commands(combined_trace())
+        if duplicates:
+            return fail(f"identical suites executed more than once: {duplicates}")
+        print("Phase 5 aggregate used one service suite and one disposable PostgreSQL workspace run")
         print("CPV2_PHASE5_ALL_OK")
     return 0
 

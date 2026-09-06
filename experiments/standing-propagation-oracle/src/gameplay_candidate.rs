@@ -110,11 +110,19 @@ pub struct GameplayExecution {
     pub production_authorized: bool,
 }
 
+/// Test-only count of development executions actually performed, so a report's stored
+/// executions can be compared with the work done (RESEARCH-07).
+#[cfg(test)]
+pub(crate) static DEVELOPMENT_EXECUTIONS_PERFORMED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 pub fn execute_development_world(
     world: &WorldArtifact,
     target: &str,
     policy: &GameplayPolicy,
 ) -> Result<GameplayExecution, OracleError> {
+    #[cfg(test)]
+    DEVELOPMENT_EXECUTIONS_PERFORMED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if world.spec.split_label == "held-out" {
         return Err(OracleError::Refused(
             "gameplay development adapter has no held-out capability".into(),
@@ -289,7 +297,7 @@ fn execute_comparator(
         .ok_or_else(|| OracleError::Invalid("gameplay world has no anchor".into()))?;
     let mut input = world
         .comparator_input(method, focal, target, parameters)
-        .map_err(OracleError::Invalid)?;
+        .map_err(|error| OracleError::Invalid(error.into()))?;
     for observation in &mut input.observations {
         if policy
             .same_epoch_dependencies

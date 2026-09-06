@@ -1,6 +1,10 @@
-use std::{env, fs, process::ExitCode};
+use std::{env, process::ExitCode};
 
-use ratahq_standing_propagation_oracle::{pilot::run_pilot, preregistration::Preregistration};
+use ratahq_standing_propagation_oracle::{
+    bounded_artifact::{ArtifactClass, load_bounded_json},
+    pilot::run_pilot,
+    preregistration::Preregistration,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -29,7 +33,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
-    let preregistration: Preregistration = serde_json::from_slice(&fs::read(path)?)?;
+    let preregistration: Preregistration =
+        load_bounded_json(&path, ArtifactClass::Preregistration)?;
     let report = run_pilot(
         &preregistration,
         &preregistration_commit,

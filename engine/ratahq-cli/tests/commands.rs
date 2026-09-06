@@ -85,6 +85,25 @@ impl Fixtures {
     fn artifact(&self) -> String {
         self.write("artifact.json", ARTIFACT)
     }
+
+    fn manifest_and_bound_artifact(&self) -> (String, String) {
+        let snapshot = self.snapshot();
+        let roster = self.roster();
+        let built = cli(&["manifest", "--snapshot", &snapshot, "--roster", &roster]);
+        assert_eq!(built.code, EXIT_SUCCESS, "stderr: {}", built.stderr);
+        let digest = built.json()["mechanism_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let manifest = self.write("manifest.json", &built.stdout);
+        let mut artifact: ExecutionArtifact = serde_json::from_str(ARTIFACT).unwrap();
+        artifact.manifest_sha256 = digest;
+        let artifact = self.write(
+            "bound-artifact.json",
+            &serde_json::to_string_pretty(&artifact).unwrap(),
+        );
+        (manifest, artifact)
+    }
 }
 
 impl Drop for Fixtures {
@@ -195,6 +214,15 @@ fn atom_json() -> Value {
             "source_person_provenance_epoch": "provenance.person-00",
             "dependency": "review.00.02"
         }]
+    })
+}
+
+fn binding_json(status: &str, basis: &str, manifest_sha256: &str) -> Value {
+    json!({
+        "status": status,
+        "basis": basis,
+        "manifest_sha256": manifest_sha256,
+        "manifest_authentication": "not-established-by-standalone-cli"
     })
 }
 
@@ -321,58 +349,170 @@ fn manifest_prints_the_engine_manifest_with_a_self_consistent_digest() {
 }
 
 #[test]
-fn attribute_prints_the_exact_attribution_set() {
+fn attribute_prints_exact_bookkeeping_with_explicit_binding_scope() {
     let fixtures = Fixtures::new("attribute");
-    let artifact = fixtures.artifact();
-    let run = cli(&["attribute", "--artifact", &artifact]);
+    let (manifest, artifact) = fixtures.manifest_and_bound_artifact();
+    let run = cli(&[
+        "attribute",
+        "--artifact",
+        &artifact,
+        "--manifest",
+        &manifest,
+    ]);
+    let digest = run.json()["manifest_binding"]["manifest_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(
         run.json(),
         json!({
-            "manifest_sha256": ARTIFACT_MANIFEST_DIGEST,
-            "subjects": {
-                "person-02": {
-                    "value": "1/8",
-                    "contributions": {
-                        "anchor-group:person-00": {
-                            "total": "1/8",
-                            "atoms": [atom_json()]
+            "manifest_binding": binding_json("verified", "supplied-manifest", &digest),
+            "publication_state": "quarantined-internal-experiment",
+            "production_authorized": false,
+            "attribution": {
+                "manifest_sha256": digest,
+                "subjects": {
+                    "person-02": {
+                        "value": "1/8",
+                        "contributions": {
+                            "anchor-group:person-00": {
+                                "total": "1/8",
+                                "atoms": [atom_json()]
+                            }
                         }
                     }
-                }
-            },
-            "sinks": {}
+                },
+                "sinks": {}
+            }
         })
     );
 }
 
 #[test]
-fn scores_prints_the_dense_anchor_relative_vector() {
+fn scores_prints_exact_bookkeeping_with_explicit_binding_scope() {
     let fixtures = Fixtures::new("scores");
-    let artifact = fixtures.artifact();
-    let run = cli(&["scores", "--artifact", &artifact]);
+    let (manifest, artifact) = fixtures.manifest_and_bound_artifact();
+    let run = cli(&["scores", "--artifact", &artifact, "--manifest", &manifest]);
+    let digest = run.json()["manifest_binding"]["manifest_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     // 1/8 of mass divided by the 1/2 normalized restart weight is exactly 1/4.
     assert_eq!(
         run.json(),
         json!({
-            "manifest_sha256": ARTIFACT_MANIFEST_DIGEST,
-            "anchor_vector": {
-                "anchor-group:person-00": "1/2",
-                "anchor-group:person-01": "1/2"
-            },
+            "manifest_binding": binding_json("verified", "supplied-manifest", &digest),
+            "publication_state": "quarantined-internal-experiment",
+            "production_authorized": false,
             "scores": {
-                "person-02": {
-                    "anchor-group:person-00": "1/4",
-                    "anchor-group:person-01": "0"
-                }
-            },
-            "group_mass": {
-                "person-02": {
-                    "anchor-group:person-00": "1/8",
-                    "anchor-group:person-01": "0"
+                "manifest_sha256": digest,
+                "anchor_vector": {
+                    "anchor-group:person-00": "1/2",
+                    "anchor-group:person-01": "1/2"
+                },
+                "scores": {
+                    "person-02": {
+                        "anchor-group:person-00": "1/4",
+                        "anchor-group:person-01": "0"
+                    }
+                },
+                "group_mass": {
+                    "person-02": {
+                        "anchor-group:person-00": "1/8",
+                        "anchor-group:person-01": "0"
+                    }
                 }
             }
         })
     );
+}
+
+#[test]
+fn standalone_artifact_bookkeeping_is_machine_readably_unverified() {
+    let fixtures = Fixtures::new("standalone-unverified");
+    let artifact = fixtures.artifact();
+    for (command, output_key) in [("attribute", "attribution"), ("scores", "scores")] {
+        let run = cli(&[command, "--artifact", &artifact]);
+        let output = run.json();
+        assert_eq!(
+            output["manifest_binding"],
+            binding_json(
+                "unverified",
+                "standalone-structural-validation-only",
+                ARTIFACT_MANIFEST_DIGEST
+            ),
+            "{command}"
+        );
+        assert_eq!(
+            output["publication_state"], "quarantined-internal-experiment",
+            "{command}"
+        );
+        assert_eq!(output["production_authorized"], false, "{command}");
+        assert_eq!(
+            output[output_key]["manifest_sha256"], ARTIFACT_MANIFEST_DIGEST,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn remediation_math_01c_forged_normalized_weights_are_never_reported_as_verified() {
+    let fixtures = Fixtures::new("forged-weights");
+    let (manifest, artifact) = fixtures.manifest_and_bound_artifact();
+    let mut forged: Value = serde_json::from_str(&fs::read_to_string(&artifact).unwrap()).unwrap();
+    forged["anchor_vector"]["anchor-group:person-00"] = json!("9/10");
+    forged["anchor_vector"]["anchor-group:person-01"] = json!("1/10");
+    let forged = fixtures.write(
+        "forged-weights.json",
+        &serde_json::to_string_pretty(&forged).unwrap(),
+    );
+
+    for command in ["attribute", "scores"] {
+        let standalone = cli(&[command, "--artifact", &forged]);
+        assert_eq!(
+            standalone.json()["manifest_binding"]["status"],
+            "unverified",
+            "{command}"
+        );
+
+        let checked = cli(&[command, "--artifact", &forged, "--manifest", &manifest]);
+        assert_eq!(checked.code, EXIT_REFUSED, "{command}");
+        assert_eq!(checked.stdout, "", "{command}");
+        assert_eq!(
+            checked.stderr,
+            format!(
+                "refused: {}\n",
+                EngineError::ArtifactRefused {
+                    reason:
+                        "artifact anchor vector weights do not match the manifest's normalized restart weights"
+                            .to_owned()
+                }
+            ),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn supplied_manifest_digest_mismatch_refuses_without_bookkeeping_output() {
+    let fixtures = Fixtures::new("binding-digest-mismatch");
+    let (manifest, _) = fixtures.manifest_and_bound_artifact();
+    let artifact = fixtures.artifact();
+    let checked_manifest: MechanismManifest =
+        serde_json::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    let expected = EngineError::ArtifactRefused {
+        reason: format!(
+            "artifact binds manifest {ARTIFACT_MANIFEST_DIGEST} but was checked against {}",
+            checked_manifest.mechanism_sha256
+        ),
+    };
+
+    for command in ["attribute", "scores"] {
+        let run = cli(&[command, "--artifact", &artifact, "--manifest", &manifest]);
+        assert_eq!(run.code, EXIT_REFUSED, "{command}");
+        assert_eq!(run.stdout, "", "{command}");
+        assert_eq!(run.stderr, format!("refused: {expected}\n"), "{command}");
+    }
 }
 
 #[test]
@@ -449,6 +589,27 @@ fn help_and_no_arguments_both_print_the_usage_text() {
     ] {
         assert!(USAGE.contains(command), "usage omits {command}");
     }
+    assert!(
+        helped
+            .stdout
+            .contains("attribute --artifact <file> [--manifest <file>]")
+    );
+    assert!(
+        helped
+            .stdout
+            .contains("scores --artifact <file> [--manifest <file>]")
+    );
+    assert!(helped.stdout.contains("`unverified` without"));
+    assert!(
+        helped
+            .stdout
+            .contains("`verified` only after engine binding verification")
+    );
+    assert!(
+        helped
+            .stdout
+            .contains("does not authenticate manifest custody or provenance")
+    );
 }
 
 #[test]
@@ -468,7 +629,19 @@ fn output_is_pretty_printed_json_followed_by_one_newline() {
 #[test]
 fn a_dash_reads_that_input_from_stdin() {
     let run = cli_with_stdin(&["attribute", "--artifact", "-"], ARTIFACT);
-    assert_eq!(run.json()["manifest_sha256"], ARTIFACT_MANIFEST_DIGEST);
+    let output = run.json();
+    assert_eq!(
+        output["manifest_binding"],
+        binding_json(
+            "unverified",
+            "standalone-structural-validation-only",
+            ARTIFACT_MANIFEST_DIGEST
+        )
+    );
+    assert_eq!(
+        output["attribution"]["manifest_sha256"],
+        ARTIFACT_MANIFEST_DIGEST
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Additive Contextual Passport v2 Phase 5 room-moderation projection.
+//! Additive Contextual Passport Phase 5 room-moderation projection.
 //!
 //! This module consumes only prior verified reliability snapshots and emits an in-memory internal
 //! projection. It has no vote input, ledger write, persistence, API, or production activation path.
@@ -391,7 +391,9 @@ fn project_from_cut(
 
     let baseline = &policy.content.newcomer_baseline;
     let total_cap = baseline * &policy.content.maximum_total_multiplier;
+    require_room_encodable(&total_cap)?;
     let bonus_headroom = &total_cap - baseline;
+    require_room_encodable(&bonus_headroom)?;
     let mut control_ids = BTreeMap::new();
     let mut control_sizes: BTreeMap<String, u64> = BTreeMap::new();
     for handle in &input.participants {
@@ -411,21 +413,25 @@ fn project_from_cut(
         let baseline_allocation = baseline
             .checked_div(&Rational::new(control_sizes[control] as i64, 1))
             .ok_or(RoomModerationProjectionError::ArithmeticUnavailable)?;
+        require_room_encodable(&baseline_allocation)?;
         let snapshot = snapshot_index.get(handle).copied();
-        let reliability_bonus = snapshot
-            .and_then(|snapshot| match &snapshot.content.reliability {
-                DerivedReliability::Published { estimate } => Some(
-                    (&estimate.conservative_lower_quantile
+        let reliability_bonus = match snapshot {
+            Some(snapshot) => match &snapshot.content.reliability {
+                DerivedReliability::Published { estimate } => {
+                    let product = &estimate.conservative_lower_quantile
                         * &snapshot
                             .content
                             .parameter_set
                             .content
-                            .reliability_bonus_ceiling)
-                        .min_ref(&bonus_headroom),
-                ),
-                DerivedReliability::Abstained { .. } => None,
-            })
-            .unwrap_or_else(Rational::zero);
+                            .reliability_bonus_ceiling;
+                    require_room_encodable(&product)?;
+                    product.min_ref(&bonus_headroom)
+                }
+                DerivedReliability::Abstained { .. } => Rational::zero(),
+            },
+            None => Rational::zero(),
+        };
+        require_room_encodable(&reliability_bonus)?;
         influences.push(ParticipantInfluence {
             membership_handle: handle.clone(),
             baseline_allocation: baseline_allocation.clone(),
@@ -489,6 +495,7 @@ fn project_from_cut(
         influence.total_influence = &(&influence.baseline_allocation
             + &influence.reliability_bonus)
             + &influence.stewardship_bonus;
+        require_room_encodable(&influence.total_influence)?;
         if influence.total_influence <= Rational::zero() || influence.total_influence > total_cap {
             return Err(RoomModerationProjectionError::ArithmeticUnavailable);
         }
@@ -499,6 +506,8 @@ fn project_from_cut(
         .fold(Rational::zero(), |total, influence| {
             &total + &influence.total_influence
         });
+    require_room_encodable(&total_influence)?;
+    require_projection_encodable(&influences, &total_influence, &policy.content)?;
     let mut snapshot_digests: Vec<_> = input
         .snapshots
         .iter()
@@ -526,11 +535,13 @@ fn project_from_cut(
         total_influence,
         replay_input: input,
     };
-    Ok(RoomModerationProjection {
+    let projection = RoomModerationProjection {
         schema_version: ROOM_MODERATION_PROJECTION_SCHEMA.to_owned(),
         content_digest: digest_value(&content)?,
         content,
-    })
+    };
+    ensure_projection_wire_closed(&projection)?;
+    Ok(projection)
 }
 
 fn cap_bonus_groups(
@@ -550,13 +561,16 @@ fn cap_bonus_groups(
         let bonus = indices.iter().fold(Rational::zero(), |total, index| {
             &total + &influences[*index].reliability_bonus
         });
+        require_room_encodable(&bonus)?;
         if bonus > *per_control_headroom && !bonus.is_zero() {
             let scale = per_control_headroom
                 .checked_div(&bonus)
                 .ok_or(RoomModerationProjectionError::ArithmeticUnavailable)?;
+            require_room_encodable(&scale)?;
             for index in indices {
-                influences[*index].reliability_bonus =
-                    &influences[*index].reliability_bonus * &scale;
+                let scaled = &influences[*index].reliability_bonus * &scale;
+                require_room_encodable(&scaled)?;
+                influences[*index].reliability_bonus = scaled;
             }
         }
     }
@@ -587,9 +601,12 @@ fn validate_policy(
         &value.collapse_threshold,
         &value.review_queue_threshold,
     ] {
-        if !threshold.checked_unit_interval() {
+        if !threshold.checked_unit_interval() || !threshold.is_encodable() {
             return Err(RoomModerationProjectionError::PolicyBound("threshold"));
         }
+    }
+    if !value.newcomer_baseline.is_encodable() || !value.maximum_total_multiplier.is_encodable() {
+        return Err(RoomModerationProjectionError::PolicyBound("identity"));
     }
     Ok(())
 }
@@ -627,6 +644,47 @@ fn validate_projection_input(
     Ok(())
 }
 
+fn require_room_encodable(value: &Rational) -> Result<(), RoomModerationProjectionError> {
+    if value.is_encodable() {
+        Ok(())
+    } else {
+        Err(RoomModerationProjectionError::ArithmeticUnavailable)
+    }
+}
+
+fn require_projection_encodable(
+    influences: &[ParticipantInfluence],
+    total_influence: &Rational,
+    policy: &RoomModerationPolicyContent,
+) -> Result<(), RoomModerationProjectionError> {
+    require_room_encodable(total_influence)?;
+    require_room_encodable(&policy.ordering_threshold)?;
+    require_room_encodable(&policy.collapse_threshold)?;
+    require_room_encodable(&policy.review_queue_threshold)?;
+    require_room_encodable(&policy.newcomer_baseline)?;
+    require_room_encodable(&policy.maximum_total_multiplier)?;
+    for influence in influences {
+        require_room_encodable(&influence.baseline_allocation)?;
+        require_room_encodable(&influence.reliability_bonus)?;
+        require_room_encodable(&influence.stewardship_bonus)?;
+        require_room_encodable(&influence.total_influence)?;
+    }
+    Ok(())
+}
+
+fn ensure_projection_wire_closed(
+    projection: &RoomModerationProjection,
+) -> Result<(), RoomModerationProjectionError> {
+    let bytes = serde_json::to_vec(projection)
+        .map_err(|error| RoomModerationProjectionError::Serialization(error.to_string()))?;
+    let parsed: RoomModerationProjection = serde_json::from_slice(&bytes)
+        .map_err(|_| RoomModerationProjectionError::ArithmeticUnavailable)?;
+    if parsed != *projection {
+        return Err(RoomModerationProjectionError::ArithmeticUnavailable);
+    }
+    Ok(())
+}
+
 fn valid_group_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_GROUP_IDENTIFIER_BYTES
@@ -660,15 +718,13 @@ mod tests {
     use super::*;
     use crate::{
         AssessmentDirection, AssessmentMeaning, BaselineMode, CANONICAL_CONTINUITY_ROSTER_SCHEMA,
-        CalibrationRule, CanonicalContinuityRosterContent, ContextDescriptorWire, ContextId,
-        ContinuityDisposition, ContinuityEntry, ControlGroupId, DerivationCaps, DisabledSuccessor,
-        ExactContextFallback, MappingLineage, MappingSetId, OutcomeTypeId,
-        PASSPORT_DERIVATION_PARAMETER_SCHEMA, PassportDerivationParameterSet,
-        PassportDerivationParameterSetContent, PortabilityDefault, PublishedReliability,
-        RELIABILITY_METHOD_ID, RegisteredPurposeId, ReliabilityComparators, ReliabilityCounts,
-        ReliabilityDerivationInput, ReliabilityKey, ReliabilitySnapshotContent, RoomDeclarationId,
-        RoomDiscoverability, StewardshipSummary, VisibilityDefault, VocabularyConceptId,
-        VocabularyPackId,
+        CanonicalContinuityRosterContent, ContextDescriptorWire, ContextId, ContinuityDisposition,
+        ContinuityEntry, ControlGroupId, DerivationCaps, MappingLineage, MappingSetId,
+        OutcomeTypeId, PassportDerivationParameterSet, PassportDerivationParameterSetContent,
+        PortabilityDefault, PublishedReliability, RELIABILITY_METHOD_ID, RegisteredPurposeId,
+        ReliabilityComparators, ReliabilityCounts, ReliabilityDerivationInput, ReliabilityKey,
+        ReliabilitySnapshotContent, RoomDeclarationId, RoomDiscoverability, StewardshipSummary,
+        VisibilityDefault, VocabularyConceptId, VocabularyPackId,
     };
 
     fn handle(value: &str) -> MembershipHandle {
@@ -796,7 +852,6 @@ mod tests {
             prior_strength: Rational::new(2, 1),
             baseline_mode: BaselineMode::LocalNeutral,
             context_baseline: Rational::new(1, 2),
-            exact_context_fallback: ExactContextFallback::Abstain,
             lower_tail_probability: Rational::new(1, 20),
             central_interval_tail_probability: Rational::new(1, 40),
             wilson_z_squared: Rational::new(2_401, 625),
@@ -806,11 +861,6 @@ mod tests {
             minimum_adverse_support: Rational::zero(),
             maximum_interval_width: Rational::one(),
             minimum_mature_resolution_rate: Rational::zero(),
-            maturity_horizon_seconds: 1,
-            calibration_rule: CalibrationRule::ReportAgainstDeclaredBaseline,
-            recency_decay: DisabledSuccessor::Disabled,
-            vocabulary_transfer: DisabledSuccessor::Disabled,
-            transfer_family_strength: Rational::zero(),
             caps: DerivationCaps {
                 individual: Rational::one(),
                 dependency: Rational::one(),
@@ -820,12 +870,9 @@ mod tests {
             },
             reliability_bonus_ceiling: bonus_ceiling,
             stewardship_bonus_ceiling: Rational::zero(),
-            maximum_context_count: 1,
             maximum_mapping_hops: 1,
             quantile_decimal_places: 6,
             quantile_max_iterations: 128,
-            drift_shutdown_limit: Rational::new(1, 10),
-            rollback_on_manifest_mismatch: true,
         })
         .unwrap()
     }
@@ -849,7 +896,6 @@ mod tests {
         let replay_input = ReliabilityDerivationInput {
             key: key.clone(),
             declarations: Vec::new(),
-            stewardship: Vec::new(),
             mapping_lineage: MappingLineage {
                 mapping_set_id: mapping_set_id.clone(),
                 mapping_set_version: 1,
@@ -872,7 +918,6 @@ mod tests {
             dependency_cluster_digests: Vec::new(),
             calculation_cutoff_unix_seconds: 400,
             calculation_epoch: 1,
-            code_build_identity: "test-build".into(),
             key,
             counts: ReliabilityCounts {
                 raw_favorable: 1,
@@ -888,7 +933,7 @@ mod tests {
             reliability: DerivedReliability::Published {
                 estimate: Box::new(PublishedReliability {
                     posterior_mean: Rational::new(3, 4),
-                    calibration_delta_from_baseline: Rational::new(1, 4),
+                    baseline_distance_from_prior: Rational::new(1, 4),
                     conservative_lower_quantile: lower,
                     central_interval_lower: Rational::new(1, 4),
                     central_interval_upper: Rational::new(9, 10),
@@ -1161,14 +1206,109 @@ mod tests {
         );
     }
 
+    fn power_of_ten(zeros: usize) -> String {
+        format!("1{}", "0".repeat(zeros))
+    }
+
+    fn parse_rational(value: &str) -> Rational {
+        value.parse().unwrap()
+    }
+
+    fn assert_projection_rationals_round_trip(projection: &RoomModerationProjection) {
+        let encoded = serde_json::to_vec(projection).unwrap();
+        let decoded: RoomModerationProjection = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, *projection);
+        fn walk(value: &serde_json::Value) {
+            match value {
+                serde_json::Value::String(text) => {
+                    if let Ok(rational) = text.parse::<Rational>() {
+                        assert!(
+                            rational.is_encodable(),
+                            "projection emitted unencodable rational {text}"
+                        );
+                    }
+                }
+                serde_json::Value::Array(values) => values.iter().for_each(walk),
+                serde_json::Value::Object(map) => map.values().for_each(walk),
+                _ => {}
+            }
+        }
+        walk(&serde_json::from_slice(&encoded).unwrap());
+    }
+
     #[test]
-    fn production_contract_remains_outside_projection_module() {
-        let source = include_str!("consumer.rs");
-        assert!(source.contains("ContextualAbstentionReason::PropagationNotAuthorized"));
-        assert!(!source.contains(ROOM_MODERATION_PROJECTION_SCHEMA));
+    fn remediation_math_06_room_unencodable_product_refuses() {
+        let handles = [handle("source-1")];
+        let lower = parse_rational(&format!("1/{}", power_of_ten(32)));
+        let ceiling = parse_rational(&format!("1/{}", power_of_ten(33)));
+        assert!(lower.is_encodable());
+        assert!(ceiling.is_encodable());
+        assert!(!(&lower * &ceiling).is_encodable());
+        assert!(matches!(
+            project(
+                &handles,
+                roster(&[("source-1", "control-1")]),
+                policy(Rational::new(2, 1)),
+                grouping(&handles),
+                input(&handles),
+                vec![snapshot("source-1", lower, ceiling)],
+            ),
+            Err(RoomModerationProjectionError::ArithmeticUnavailable)
+        ));
+    }
+
+    #[test]
+    fn remediation_math_06_room_adjacent_64_digit_product_round_trips() {
+        let handles = [handle("source-1")];
+        let lower = parse_rational(&format!("1/{}", power_of_ten(31)));
+        let ceiling = parse_rational(&format!("1/{}", power_of_ten(32)));
+        let expected_bonus = &lower * &ceiling;
+        assert!(expected_bonus.is_encodable());
+        let projection = project(
+            &handles,
+            roster(&[("source-1", "control-1")]),
+            policy(Rational::new(2, 1)),
+            grouping(&handles),
+            input(&handles),
+            vec![snapshot("source-1", lower, ceiling)],
+        )
+        .unwrap();
         assert_eq!(
-            PASSPORT_DERIVATION_PARAMETER_SCHEMA,
-            "ratahq-passport-derivation-parameters/1"
+            projection.content.participant_influence[0].reliability_bonus,
+            expected_bonus
         );
+        assert_projection_rationals_round_trip(&projection);
+    }
+
+    #[test]
+    fn remediation_math_06_room_projection_rationals_round_trip() {
+        let handles = [handle("source-1"), handle("source-2")];
+        let mut grouping = grouping(&handles);
+        grouping.content.entries[0].principal_group_id = "principal-1".into();
+        grouping.content.entries[1].principal_group_id = "principal-2".into();
+        grouping.content.entries[0].reciprocal_group_id = "reciprocal-1".into();
+        grouping.content.entries[1].reciprocal_group_id = "reciprocal-2".into();
+        grouping.content_digest = digest_value(&grouping.content).unwrap();
+        let coprime = [
+            Rational::new(2, 3),
+            Rational::new(3, 5),
+            Rational::new(5, 7),
+            Rational::new(8, 13),
+        ];
+        for lower in coprime {
+            let projection = project(
+                &handles,
+                roster(&[("source-1", "control-1"), ("source-2", "control-1")]),
+                policy(Rational::new(5, 4)),
+                grouping.clone(),
+                input(&handles),
+                vec![
+                    snapshot("source-1", lower.clone(), Rational::one()),
+                    snapshot("source-2", Rational::new(3, 4), Rational::one()),
+                ],
+            )
+            .unwrap();
+            assert_projection_rationals_round_trip(&projection);
+        }
     }
 }

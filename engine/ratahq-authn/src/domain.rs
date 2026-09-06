@@ -11,10 +11,16 @@
 //! The contract requires that a session never expose the canonical `SubjectId` to an
 //! application. That is enforced here by construction rather than by convention:
 //! [`SubjectBinding`] consumes the canonical subject at construction and retains no field
-//! holding it, and the only thing it emits is a [`SubjectBindingHandle`] — a digest
-//! over `(canonical subject, application)`. Two applications therefore receive two
-//! unequal handles for the same human, and neither can be reversed to the canonical
-//! identifier or correlated with the other.
+//! holding it, and the only thing it emits is a [`SubjectBindingHandle`] — a digest over
+//! `(canonical subject, application)`, optionally keyed.
+//!
+//! **Threat model.** The unkeyed constructor yields unequal handles across applications
+//! and never retains the canonical identifier. It does **not** resist offline dictionary
+//! matching of known or guessable subject IDs: anyone who can enumerate candidate IDs can
+//! test `H(candidate, application)` against a handle. Callers that need
+//! dictionary-resistance must use [`SubjectBinding::bind_keyed`] with custody-held key
+//! material. Cross-application inequality without knowing the subject ID still holds;
+//! dictionary-correlation does not.
 
 use std::fmt;
 
@@ -24,8 +30,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::AuthnError;
 
-/// Domain separator for the per-application subject binding handle.
+/// Domain separator for the per-application subject binding handle (unkeyed).
 pub const SUBJECT_BINDING_DOMAIN: &str = "ratahq:authn:subject-binding:v1";
+/// Domain separator for keyed subject-handle derivation. Distinct from the unkeyed
+/// domain so a handle minted under a key cannot collide with an unkeyed handle of the
+/// same subject/application pair.
+pub const SUBJECT_BINDING_KEYED_DOMAIN: &str = "ratahq:authn:subject-binding-keyed:v1";
 
 fn validate_canonical(field: &'static str, value: &str) -> Result<(), AuthnError> {
     match SubjectId::new(value) {
@@ -163,8 +173,9 @@ impl fmt::Display for UnixSeconds {
     }
 }
 
-/// A monotonic session epoch. Bumping an epoch is the epoch-wide revocation primitive: a
-/// claim whose recorded epoch is below the live epoch of its family never verifies again.
+/// A monotonic session-family generation. Application and binding families are independent:
+/// a claim verifies only when both recorded epochs are at least the live epoch of that
+/// family. Exhaustion (`u64::MAX`) refuses the next cut rather than saturating.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct SessionEpoch(u64);
@@ -180,10 +191,17 @@ impl SessionEpoch {
         self.0
     }
 
-    /// The next epoch, saturating. Saturation is safe here because an epoch that stopped
-    /// advancing would only ever refuse more, never less.
-    pub fn next(self) -> Self {
-        Self(self.0.saturating_add(1))
+    /// The next epoch. `None` at `u64::MAX` so generation exhaustion is a refusal rather
+    /// than a saturating successful cut.
+    pub fn checked_next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+
+    /// True at the last representable epoch. A family at this position can never record
+    /// another cut, so nothing minted or verified against it can prove it is still current:
+    /// issuance and verification fail closed here rather than trusting a frozen counter.
+    pub fn is_saturated(self) -> bool {
+        self.0 == u64::MAX
     }
 }
 
@@ -236,8 +254,9 @@ impl fmt::Display for FactorClass {
 /// over the canonical subject and the application, as `sha256:<hex>`.
 ///
 /// It is the *only* subject identity that reaches a session claim, a journal event, or a
-/// caller. It is per-application by construction, so two applications cannot correlate the
-/// same human by comparing handles.
+/// caller. It is per-application by construction: two applications receive unequal handles
+/// for the same human. Unkeyed handles do **not** resist dictionary matching of known
+/// subject IDs; see [`SubjectBinding`].
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct SubjectBindingHandle(String);
@@ -275,6 +294,30 @@ impl fmt::Display for SubjectBindingHandle {
     }
 }
 
+/// Custody-held secret for dictionary-resistant subject-handle derivation.
+///
+/// No `Serialize`, no `Clone` of the raw bytes out, redacted `Debug`. Production key
+/// material comes from custody; this crate never generates or rotates it. Without this
+/// key, a known subject ID cannot be matched to a keyed handle.
+pub struct SubjectBindingKey([u8; 32]);
+
+impl SubjectBindingKey {
+    /// Take 32 bytes from custody. This crate generates no randomness and cannot attest
+    /// to the quality of what it is given.
+    pub fn from_custody_secret(secret: [u8; 32]) -> Self {
+        Self(secret)
+    }
+}
+
+impl std::fmt::Debug for SubjectBindingKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SubjectBindingKey")
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
 /// The internal binding of one canonical subject to one application.
 ///
 /// The canonical subject is *consumed* at construction and never retained: the binding
@@ -288,10 +331,33 @@ pub struct SubjectBinding {
 }
 
 impl SubjectBinding {
+    /// Unkeyed per-application digest. Prevents accidental `SubjectId` leakage and yields
+    /// unequal handles across applications. It does **not** resist offline dictionary
+    /// matching of known or guessable subject IDs. Use [`Self::bind_keyed`] when that
+    /// property is required.
     pub fn new(subject: SubjectId, application: ApplicationId) -> Self {
         let handle = SubjectBindingHandle(digest_of(
             SUBJECT_BINDING_DOMAIN,
             [subject.as_str(), application.as_str()],
+        ));
+        Self {
+            application,
+            handle,
+        }
+    }
+
+    /// Keyed per-application digest. Dictionary matching without this key does not
+    /// identify the subject; the same subject under a different key produces a different
+    /// handle.
+    pub fn bind_keyed(
+        subject: SubjectId,
+        application: ApplicationId,
+        key: &SubjectBindingKey,
+    ) -> Self {
+        let key_hex = encode_hex(&key.0);
+        let handle = SubjectBindingHandle(digest_of(
+            SUBJECT_BINDING_KEYED_DOMAIN,
+            [key_hex.as_str(), subject.as_str(), application.as_str()],
         ));
         Self {
             application,
@@ -402,6 +468,77 @@ mod tests {
     }
 
     #[test]
+    fn remediation_sec_risk_01_unkeyed_handles_are_dictionary_matchable() {
+        // Stated threat model: unkeyed construction does not claim dictionary-resistance.
+        // A party who knows or can guess the subject ID reproduces the handle.
+        let published = binding("alice", "app.one");
+        let dictionary = ["bob", "alice", "carol"];
+        let matched = dictionary
+            .iter()
+            .copied()
+            .find(|candidate| binding(candidate, "app.one").handle() == published.handle());
+        assert_eq!(matched, Some("alice"));
+        assert_eq!(
+            format!("{:?}", SubjectBindingKey::from_custody_secret([7u8; 32])),
+            "SubjectBindingKey { key: \"<redacted>\" }"
+        );
+    }
+
+    #[test]
+    fn remediation_sec_risk_01_keyed_handles_resist_dictionary_matching_without_the_key() {
+        let key = SubjectBindingKey::from_custody_secret([7u8; 32]);
+        let other_key = SubjectBindingKey::from_custody_secret([8u8; 32]);
+        let published = SubjectBinding::bind_keyed(
+            SubjectId::new("alice").unwrap(),
+            ApplicationId::new("app.one").unwrap(),
+            &key,
+        );
+        let dictionary = ["bob", "alice", "carol"];
+        let matched_without_key = dictionary
+            .iter()
+            .copied()
+            .find(|candidate| binding(candidate, "app.one").handle() == published.handle());
+        assert_eq!(
+            matched_without_key, None,
+            "unkeyed dictionary matching must not identify a keyed handle"
+        );
+        let matched_wrong_key = dictionary.iter().copied().find(|candidate| {
+            SubjectBinding::bind_keyed(
+                SubjectId::new(*candidate).unwrap(),
+                ApplicationId::new("app.one").unwrap(),
+                &other_key,
+            )
+            .handle()
+                == published.handle()
+        });
+        assert_eq!(matched_wrong_key, None);
+        let matched_with_key = dictionary.iter().copied().find(|candidate| {
+            SubjectBinding::bind_keyed(
+                SubjectId::new(*candidate).unwrap(),
+                ApplicationId::new("app.one").unwrap(),
+                &key,
+            )
+            .handle()
+                == published.handle()
+        });
+        assert_eq!(matched_with_key, Some("alice"));
+        assert_ne!(
+            published.handle(),
+            binding("alice", "app.one").handle(),
+            "keyed and unkeyed domains are distinct"
+        );
+        assert_ne!(
+            published.handle(),
+            SubjectBinding::bind_keyed(
+                SubjectId::new("alice").unwrap(),
+                ApplicationId::new("app.two").unwrap(),
+                &key,
+            )
+            .handle()
+        );
+    }
+
+    #[test]
     fn canonical_encoding_is_injective_and_domain_separated() {
         // Field-boundary ambiguity is impossible: ("ab", "c") and ("a", "bc") differ.
         assert_ne!(
@@ -428,8 +565,15 @@ mod tests {
 
     #[test]
     fn epochs_and_instants_are_bounded() {
-        assert_eq!(SessionEpoch::GENESIS.next().as_u64(), 1);
-        assert_eq!(SessionEpoch::new(u64::MAX).next().as_u64(), u64::MAX);
+        assert_eq!(
+            SessionEpoch::GENESIS.checked_next(),
+            Some(SessionEpoch::new(1))
+        );
+        assert_eq!(
+            SessionEpoch::new(u64::MAX).checked_next(),
+            None,
+            "exhaustion fail-closes rather than saturating a successful cut"
+        );
         assert_eq!(
             UnixSeconds::new(10).checked_add_seconds(5),
             Some(UnixSeconds::new(15))

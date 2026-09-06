@@ -1,0 +1,54 @@
+Research custody source coverage — 2026-09-05
+Base: experiments/standing-propagation-oracle/
+FULL means every source line read, including inline tests and comments.
+READ ONLY. No research tests, binaries, held-out/protected ceremonies or exploit PoCs executed.
+
+IMPLEMENTATION: 25 files, 15,496 lines
+FULL src/successor_analysis.rs 1-1100
+FULL src/successor_authority.rs 1-630
+FULL src/successor_preregistration.rs 1-345
+FULL src/successor_runner.rs 1-2418
+FULL src/successor_v5_run.rs 1-576
+FULL src/successor_v6_audit.rs 1-868
+FULL src/successor_v6_custody.rs 1-1940
+FULL src/successor_v6_execution.rs 1-353
+FULL src/successor_v6_interpretation.rs 1-311
+FULL src/successor_v6_publication.rs 1-660
+FULL src/successor_v6_run.rs 1-611
+FULL src/successor_v6_trust_anchor.rs 1-587
+FULL src/successor_world.rs 1-1657
+FULL src/replacement_preregistration.rs 1-550
+FULL src/replacement_preregistration_v4.rs 1-349
+FULL src/replacement_preregistration_v5.rs 1-416
+FULL src/replacement_preregistration_v6.rs 1-413
+FULL src/two_channel_passport.rs 1-780
+FULL src/two_channel_preregistration.rs 1-208
+FULL src/two_channel_synthetic_execution.rs 1-368
+FULL src/bounded_artifact.rs 1-147
+FULL src/bin/standing-successor-preregister.rs 1-24
+FULL src/bin/standing-successor-v5-preregister.rs 1-32
+FULL src/bin/standing-two-channel-heldout.rs 1-146
+FULL src/bin/standing-two-channel-passport.rs 1-7
+
+INTEGRATION TEST SOURCE: 14 files, 4,726 lines; execution NOT RUN
+FULL tests/successor_analysis_contract.rs 1-690
+FULL tests/successor_authority_contract.rs 1-384
+FULL tests/successor_preregistration_contract.rs 1-540
+FULL tests/successor_runner_contract.rs 1-567
+FULL tests/successor_v4_preregistration_contract.rs 1-121
+FULL tests/successor_v5_preregistration_contract.rs 1-147
+FULL tests/successor_v6_custody_contract.rs 1-484
+FULL tests/successor_v6_execution_contract.rs 1-281
+FULL tests/successor_v6_interpretation_contract.rs 1-173
+FULL tests/successor_v6_preregistration_contract.rs 1-195
+FULL tests/successor_v6_trust_anchor_contract.rs 1-399
+FULL tests/successor_world_contract.rs 1-466
+FULL tests/replacement_preregistration_contract.rs 1-228
+FULL tests/two_channel_passport_contract.rs 1-51
+
+FULL TOTAL: 39 files, 20,222 lines
+TARGETED src/lib.rs exports for production reachability; not counted in full total.
+Test disposition: all listed tests reviewed as source; assertions not freshly validated by execution.
+Not independently read: raw protected fixtures; other computation-leaf files/tests.
+Not verified: external signer/custodian/executor operation or independence, power-loss durability, runtime performance, deployment state.
+Adversarial disposition: v5 quarantine intentional; v6 cross-process claim replay explicitly documented by existing contract test; no finding claims a deployed arbitrary-user bypass.

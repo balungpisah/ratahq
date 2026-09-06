@@ -85,7 +85,7 @@ POSTGRES_REQUIRED_TESTS = (
     "runtime_readiness_requires_primary_writable_and_least_privilege_dml",
 )
 
-# The exact privileges migration 0005's tables need. Mirrors the Postgres adapter's actual
+# The exact privileges the evidence tables need. Mirrors the Postgres adapter's actual
 # statements; the readiness matrix in the adapter is the source and the other sites mirror it.
 EVIDENCE_TABLES = {
     "evidence_records": {"SELECT", "INSERT", "UPDATE"},

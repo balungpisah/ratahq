@@ -3,6 +3,9 @@
 //! Public rehydration goes through [`crate::register::IdentityRegister::restore_sealed`], which
 //! verifies a domain-separated ed25519 signature before structural revalidation. Unsealed bytes
 //! are reachable only through crate-private restore paths used in tests.
+//!
+//! Signing is integrity, not encryption. The snapshot payload includes the handle-derivation
+//! key; a store adapter must treat sealed bytes as custody material.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -89,11 +92,25 @@ impl SnapshotVerifyingKey {
 }
 
 /// A register snapshot plus its detached signature.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// The snapshot bytes are the custody envelope: they include the handle-derivation key in
+/// plaintext. Signing proves integrity of those bytes, not confidentiality. `Debug` therefore
+/// omits the payload so logs cannot print the key.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealedRegisterSnapshot {
     pub snapshot: Vec<u8>,
     pub signature_hex: String,
+}
+
+impl std::fmt::Debug for SealedRegisterSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SealedRegisterSnapshot")
+            .field("snapshot_bytes", &self.snapshot.len())
+            .field("signature_hex", &"<redacted>")
+            .finish()
+    }
 }
 
 fn signing_message(snapshot: &[u8]) -> Vec<u8> {

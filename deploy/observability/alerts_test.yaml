@@ -1,0 +1,76 @@
+rule_files:
+  - alerts.yaml
+evaluation_interval: 1m
+tests:
+  - name: contextual probe absent
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: RataHQContextualProbeMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warn
+            exp_annotations:
+              summary: "No synthetic probe is asserting contextual-orientation abstention"
+              description: "Deploy the probe and export ratahq_contextual_probe_abstained{instance} = 1 when the abstention holds, 0 otherwise."
+              runbook: operations/production-consumer-v1.md#deferred-contextual-orientation-release-authority
+  - name: contextual probe violation
+    interval: 1m
+    input_series:
+      - series: 'ratahq_contextual_probe_abstained{instance="local"}'
+        values: "0"
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: RataHQContextualProbeViolation
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              instance: local
+            exp_annotations:
+              summary: "Synthetic probe observed a non-abstaining contextual orientation response"
+              description: "The current public contract must abstain. A 0 series is a product-invariant violation, not a missing scrape."
+              runbook: operations/production-consumer-v1.md#deferred-contextual-orientation-release-authority
+  - name: contextual probe holding
+    interval: 1m
+    input_series:
+      - series: 'ratahq_contextual_probe_abstained{instance="local"}'
+        values: "1+0x10"
+      # last-run advances with every minute of evaluation time (unix seconds), so age stays 0.
+      - series: 'ratahq_contextual_probe_last_run_unix_seconds{instance="local"}'
+        values: "0+60x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RataHQContextualProbeViolation
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: RataHQContextualProbeMissing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: RataHQContextualProbeStale
+        exp_alerts: []
+  - name: contextual probe stale while its textfile is still scraped
+    interval: 1m
+    input_series:
+      - series: 'ratahq_contextual_probe_abstained{instance="local"}'
+        values: "1+0x20"
+      # The prober stopped at t=0 but its textfile keeps being scraped with the same value.
+      - series: 'ratahq_contextual_probe_last_run_unix_seconds{instance="local"}'
+        values: "0+0x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RataHQContextualProbeStale
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: RataHQContextualProbeStale
+        exp_alerts:
+          - exp_labels:
+              severity: warn
+              instance: local
+            exp_annotations:
+              summary: "Contextual abstention probe is stale"
+              description: "The probe last completed a decision more than ten minutes ago. Treat this as a prober outage, distinct from a 0 violation."
+              runbook: operations/production-consumer-v1.md#deferred-contextual-orientation-release-authority
+      - eval_time: 11m
+        alertname: RataHQContextualProbeViolation
+        exp_alerts: []

@@ -1,0 +1,8 @@
+{
+  "command": [
+    "bash",
+    "scripts/test_all_gates.sh"
+  ],
+  "exit_code": 0,
+  "elapsed_seconds": 4.43
+}

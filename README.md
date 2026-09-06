@@ -27,9 +27,10 @@ bash scripts/test_rebase_checks.sh
 
 ## Build and verification
 
-Prerequisites are Git, Python 3, Rustup, Docker, Bash, `curl`, `jq`, `perl`, and `rg`. Check the pinned toolchain and locked dependency graphs with:
+Prerequisites are Git, Python 3, Rustup, Docker, Bash, `curl`, `jq`, `perl`, and `rg`. Python gate scripts declare third-party packages in [`scripts/requirements.txt`](scripts/requirements.txt) (`jsonschema` 4.26 or newer, plus `referencing`). Check the pinned toolchain, locked Rust graphs, and declared Python packages with:
 
 ```sh
+python3 -m pip install -r scripts/requirements.txt
 bash scripts/bootstrap-dev.sh
 ```
 

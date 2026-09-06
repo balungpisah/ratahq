@@ -1,6 +1,6 @@
 {
-  "raya_act": "attest",
-  "rung": "attestation",
+  "signal_type": "collaboration:attestation/v1",
+  "category": "attestation",
   "intended_use": "living_record",
   "authority": "human",
   "subject": "raya://orang/ayu",

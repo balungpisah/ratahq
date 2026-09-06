@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Validate the production-consumer public contract artifacts."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import json
+import pathlib
+import sys
+from collections.abc import Iterator
+from typing import Any
+
+
+def iter_refs(value: Any) -> Iterator[str]:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == "$ref" and isinstance(child, str):
+                yield child
+            yield from iter_refs(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from iter_refs(child)
+
+
+def main(root: pathlib.Path) -> None:
+    try:
+        import jsonschema
+        from referencing import Registry, Resource
+    except Exception as exc:
+        raise SystemExit(
+            f"PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: python jsonschema unavailable: {exc}"
+        ) from exc
+
+    version = importlib.metadata.version("jsonschema")
+    if tuple(map(int, version.split(".")[:2])) < (4, 26):
+        raise SystemExit(
+            f"PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: jsonschema >=4.26 required, found {version}"
+        )
+
+    schemas = root / "schemas"
+    documents = {
+        path.resolve(): json.loads(path.read_text(encoding="utf-8"))
+        for path in root.rglob("*.json")
+    }
+    for path, document in documents.items():
+        if path.parent == schemas:
+            jsonschema.Draft202012Validator.check_schema(document)
+
+    resources: list[tuple[str, Resource[Any]]] = []
+    known_ids: set[str] = set()
+    for path, document in documents.items():
+        if not isinstance(document, dict) or "$schema" not in document:
+            continue
+        resource = Resource.from_contents(document)
+        resources.append((path.as_uri(), resource))
+        identifier = document.get("$id")
+        if isinstance(identifier, str):
+            known_ids.add(identifier)
+            resources.append((identifier, resource))
+    registry = Registry().with_resources(resources)
+
+    for path, document in documents.items():
+        for ref in iter_refs(document):
+            if ref.startswith("#"):
+                continue
+            if ref.startswith("urn:ratahq:production-consumer-v1:"):
+                identifier = ref.split("#", 1)[0]
+                if identifier not in known_ids:
+                    raise SystemExit(
+                        f"PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: missing local URN $ref {ref!r}"
+                    )
+                continue
+            target = (path.parent / ref.split("#", 1)[0]).resolve()
+            if "://" in ref or not target.is_relative_to(root) or target not in documents:
+                raise SystemExit(
+                    "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
+                    f"unsafe or missing $ref {ref!r} in {path.relative_to(root)}"
+                )
+
+    fixture_schemas = {
+        "token-request": "token-request.schema.json",
+        "token-response": "token-response.schema.json",
+        "management-onboarding-request": "management-onboarding-request.schema.json",
+        "client-lifecycle-request": "client-lifecycle-request.schema.json",
+        "onboarding-operation-response": "onboarding-operation-response.schema.json",
+        "lifecycle-operation-response": "lifecycle-operation-response.schema.json",
+        "problem": "problem.schema.json",
+        "typed-claim-request": "typed-claim-request.schema.json",
+    }
+    validators = {
+        name: jsonschema.Draft202012Validator(
+            documents[(schemas / schema_name).resolve()], registry=registry
+        )
+        for name, schema_name in fixture_schemas.items()
+    }
+    for category, should_pass in (("positive", True), ("boundary", True), ("negative", False)):
+        for fixture in sorted((root / "fixtures" / category).glob("*.json")):
+            prefix = next(
+                (name for name in fixture_schemas if fixture.name.startswith(name)), None
+            )
+            if prefix is None:
+                raise SystemExit(
+                    f"PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: unmapped fixture {fixture}"
+                )
+            valid = not list(validators[prefix].iter_errors(documents[fixture.resolve()]))
+            if valid != should_pass:
+                raise SystemExit(
+                    "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
+                    f"fixture expectation failed: {fixture.relative_to(root)}"
+                )
+
+    openapi = documents[(root / "openapi.json").resolve()]
+    if openapi.get("openapi") != "3.1.2" or openapi.get("servers") != [{"url": "/api/v1"}]:
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: OpenAPI version/server drift"
+        )
+    if any(path.startswith("/v1") for path in openapi["paths"]):
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: undocumented /v1 alias"
+        )
+
+    components = openapi.get("components", {})
+    if components.get("securitySchemes", {}).get("workloadBearer") != {
+        "type": "http",
+        "scheme": "bearer",
+    }:
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: workload bearer scheme drift"
+        )
+    for route, path_item in openapi["paths"].items():
+        for method, operation in path_item.items():
+            if method not in {"get", "post", "put", "patch", "delete"}:
+                continue
+            expected_security = None if route == "/token" else [{"workloadBearer": []}]
+            if operation.get("security") != expected_security:
+                raise SystemExit(
+                    "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
+                    f"authorization requirement drift at {method.upper()} {route}"
+                )
+            if route != "/token" and "401" not in operation.get("responses", {}):
+                raise SystemExit(
+                    "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: "
+                    f"authenticated operation lacks 401 response at {method.upper()} {route}"
+                )
+
+    header = components["parameters"]["IdempotencyKey"]["schema"]
+    if header != {
+        "type": "string",
+        "minLength": 22,
+        "maxLength": 128,
+        "pattern": "^[A-Za-z0-9_-]+$",
+    }:
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: idempotency profile drift"
+        )
+    owner_header = components["parameters"]["OwnerPresentationGrantId"]
+    if (
+        owner_header.get("name") != "Owner-Presentation-Grant-Id"
+        or owner_header.get("in") != "header"
+        or owner_header.get("required") is not True
+    ):
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: owner presentation grant header drift"
+        )
+    if owner_header.get("schema") != header:
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: opaque owner grant syntax profile drift"
+        )
+
+    problem_registry = documents[(root / "problem-types.json").resolve()]
+    codes = problem_registry.get("codes")
+    if (
+        not isinstance(codes, list)
+        or not codes
+        or not all(isinstance(code, str) and code for code in codes)
+        or len(codes) != len(set(codes))
+    ):
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: invalid problem code registry"
+        )
+    if problem_registry.get("type_template") != "{public_issuer}/problems/v1/{code}":
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: governed problem template drift"
+        )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: check_public_contract.py <contract-root>")
+    main(pathlib.Path(sys.argv[1]).resolve())

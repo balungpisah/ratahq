@@ -471,15 +471,13 @@ impl GenesisOwnerReceipt {
     }
 }
 
-/// Snapshot-persistent eligibility state. `LegacyIneligible` records an ordinary mutation made
-/// without this new genesis seam, preserving current callers without falsely claiming genesis.
+/// Snapshot-persistent state of the typed genesis transition.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case", tag = "state", content = "disposition")]
 pub(crate) enum GenesisRegistryState {
     #[default]
     NeverAttempted,
     Completed(Box<GenesisDisposition>),
-    LegacyIneligible,
 }
 
 impl GenesisRegistryState {
@@ -490,13 +488,7 @@ impl GenesisRegistryState {
     pub(crate) fn disposition(&self) -> Option<&GenesisDisposition> {
         match self {
             Self::Completed(disposition) => Some(disposition),
-            Self::NeverAttempted | Self::LegacyIneligible => None,
-        }
-    }
-
-    pub(crate) fn note_ordinary_mutation(&mut self) {
-        if matches!(self, Self::NeverAttempted) {
-            *self = Self::LegacyIneligible;
+            Self::NeverAttempted => None,
         }
     }
 }

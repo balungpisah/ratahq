@@ -1,7 +1,7 @@
 {
   "fixture": "F6",
-  "description": "In an isolated authenticated journey seeded by the byte-identical F4 vouch, file_case maps to Dispute and rule:voided maps to Revocation with the stake-return reason. Isolation is required because F4 Finality is terminal.",
-  "isolation_reason": "F4 proves verify Finality; F6 starts from the same active F4 vouch in fresh state because terminal Finality cannot be reopened.",
+  "description": "In an isolated authenticated journey seeded by the byte-identical F4 vouch, the claim is disputed and then revoked with the recorded reason. Isolation is required because F4 Finality is terminal.",
+  "isolation_reason": "F4 proves terminal Finality; F6 starts from the same active F4 vouch in fresh state because a finalized claim cannot be reopened.",
   "steps": [
     {
       "order": 1,

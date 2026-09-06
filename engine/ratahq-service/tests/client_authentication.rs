@@ -1,3 +1,5 @@
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer, SigningKey};
 use pretty_assertions::assert_eq;
 use ratahq_service::client_auth::{
@@ -196,7 +198,7 @@ fn assertion_replay_and_stale_authority_refuse_across_restart() {
     let restored_state = serde_json::from_slice(&serialized)
         .unwrap_or_else(|error| panic!("state must deserialize: {error}"));
     assert_eq!(
-        ClientAuthAuthority::restore(restored_state),
+        ClientAuthAuthority::restore_with_records(restored_state, Vec::new()),
         Err(ClientAuthError::InvalidOperation),
         "an unconfigured standalone authentication cache is not a restorable service authority"
     );
@@ -334,7 +336,7 @@ fn opaque_workload_tokens_are_bounded_and_separately_authorized() {
     let restored_state = serde_json::from_str(&persisted)
         .unwrap_or_else(|error| panic!("state must deserialize: {error}"));
     assert_eq!(
-        ClientAuthAuthority::restore(restored_state),
+        ClientAuthAuthority::restore_with_records(restored_state, Vec::new()),
         Err(ClientAuthError::InvalidOperation),
         "only a fully installed service authority is restartable"
     );
@@ -424,32 +426,29 @@ fn authentication_is_never_operation_authorization() {
 }
 
 fn encode_base64url(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut output = String::new();
-    let mut index = 0;
-    while index + 3 <= input.len() {
-        let value = (u32::from(input[index]) << 16)
-            | (u32::from(input[index + 1]) << 8)
-            | u32::from(input[index + 2]);
-        output.push(char::from(TABLE[((value >> 18) & 63) as usize]));
-        output.push(char::from(TABLE[((value >> 12) & 63) as usize]));
-        output.push(char::from(TABLE[((value >> 6) & 63) as usize]));
-        output.push(char::from(TABLE[(value & 63) as usize]));
-        index += 3;
-    }
-    match input.len() - index {
-        1 => {
-            let value = u32::from(input[index]) << 16;
-            output.push(char::from(TABLE[((value >> 18) & 63) as usize]));
-            output.push(char::from(TABLE[((value >> 12) & 63) as usize]));
-        }
-        2 => {
-            let value = (u32::from(input[index]) << 16) | (u32::from(input[index + 1]) << 8);
-            output.push(char::from(TABLE[((value >> 18) & 63) as usize]));
-            output.push(char::from(TABLE[((value >> 12) & 63) as usize]));
-            output.push(char::from(TABLE[((value >> 6) & 63) as usize]));
-        }
-        _ => {}
-    }
-    output
+    URL_SAFE_NO_PAD.encode(input)
+}
+
+#[test]
+fn remediation_sec_risk_03_client_engine_jwt_segments_authenticate() {
+    let registered = registration();
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","kid":"workload-key-7","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(
+        format!(
+            r#"{{"iss":"client-production","sub":"client-production","aud":"https://api.ratahq.test/v1/token","iat":{NOW},"exp":{},"jti":"client-engine"}}"#,
+            NOW + 120
+        )
+        .as_bytes(),
+    );
+    let signing_input = format!("{header}.{claims}");
+    let signature = signing_key().sign(signing_input.as_bytes());
+    let jwt = format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(signature.to_bytes())
+    );
+    assert!(
+        ClientAuthAuthority::new()
+            .authenticate(request(&jwt), &registered, NOW)
+            .is_ok()
+    );
 }

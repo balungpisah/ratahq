@@ -1,0 +1,8 @@
+{
+  "command": [
+    "bash",
+    "scripts/production-consumer/workspace-gate.sh"
+  ],
+  "exit_code": 0,
+  "elapsed_seconds": 609.8
+}

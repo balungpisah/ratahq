@@ -32,8 +32,6 @@ pub const V5_AUTHORITY_VERIFICATION_KEY_HEX: &str =
     "d259f7c07ec6aa1c622ac986758d91e1c83fe4f93f1fc889e2cef18a19f5c166";
 pub const V5_SEED_COMMITMENT_SHA256: &str =
     "faba1ffab24468522c7bbe6175fba4c8b4e4f7bef634344c3a29b25777e8e330";
-pub const V5_LEDGER_CANONICAL_PATH: &str =
-    "/Users/laptopdp/.local/share/ratahq/standing-successor-v5-ledger";
 pub const V5_LEDGER_NAMESPACE_SHA256: &str =
     "0af8e06a0117db5fb670141113b6b4a9cd85f577ac53daeb5f67fad7ca264272";
 pub const V5_AUTHORITY_POLICY: &str = "ratahq/standing-successor/v5/policy|key=d259f7c07ec6aa1c622ac986758d91e1c83fe4f93f1fc889e2cef18a19f5c166|ledger=0af8e06a0117db5fb670141113b6b4a9cd85f577ac53daeb5f67fad7ca264272|max-window=3600|max-entries=64|max-runs=1|consume-before-seed|signed-review-evidence|descriptive-only|no-production";
@@ -269,7 +267,6 @@ impl ReplacementPreregistrationV5 {
 
     fn validate_authority(&self) -> Result<(), OracleError> {
         if self.authority.ed25519_verification_key_hex != V5_AUTHORITY_VERIFICATION_KEY_HEX
-            || self.authority.ledger_canonical_path != V5_LEDGER_CANONICAL_PATH
             || self.authority.ledger_namespace_sha256 != V5_LEDGER_NAMESPACE_SHA256
             || self.authority.authority_policy != V5_AUTHORITY_POLICY
             || self.authority.authority_policy_sha256 != V5_AUTHORITY_POLICY_SHA256

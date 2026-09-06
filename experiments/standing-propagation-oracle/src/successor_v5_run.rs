@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -18,7 +18,10 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     OracleError,
-    bounded_artifact::{ArtifactClass, REPORT_JSON_MAX_BYTES, load_bounded_json},
+    bounded_artifact::{
+        ArtifactClass, BoundedArtifactError, REPORT_JSON_MAX_BYTES, load_bounded_bytes,
+        load_bounded_json,
+    },
     successor_authority::{
         ActiveHeldOutSession, SignedAuthorization, TrustedAuthorityConfig, verify_and_consume,
     },
@@ -34,7 +37,6 @@ use crate::{
 };
 
 pub const HELDOUT_RUN_ENVELOPE_SCHEMA: &str = "ratahq.standing-successor-held-out-envelope.v5";
-const SEED_FILE_MAX_BYTES: usize = 65;
 
 /// Caller-selected transport paths. None of these values can alter the frozen authority policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -333,39 +335,12 @@ fn treatment_families() -> [TreatmentFamily; 5] {
 }
 
 fn read_bounded_secret(path: &Path) -> Result<String, OracleError> {
-    let path_metadata = fs::symlink_metadata(path)?;
-    if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
-        return Err(refused("seed path must be a non-symlink regular file"));
-    }
-    if path_metadata.len() > SEED_FILE_MAX_BYTES as u64 {
-        return Err(OracleError::Resource(
-            "seed file exceeds 65-byte cap".into(),
-        ));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(0x20_000);
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    options.custom_flags(0x100);
-    let file = options.open(path)?;
-    let opened_metadata = file.metadata()?;
-    if !opened_metadata.is_file() {
-        return Err(refused("seed path must be a regular file"));
-    }
-    #[cfg(unix)]
-    if path_metadata.dev() != opened_metadata.dev() || path_metadata.ino() != opened_metadata.ino()
-    {
-        return Err(refused("seed pathname changed while opening"));
-    }
-    let mut bytes = Vec::new();
-    file.take((SEED_FILE_MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > SEED_FILE_MAX_BYTES {
-        return Err(OracleError::Resource(
-            "seed file exceeds 65-byte cap".into(),
-        ));
-    }
+    let bytes = load_bounded_bytes(path, ArtifactClass::Seed).map_err(|error| match error {
+        BoundedArtifactError::TooLarge { .. } => {
+            OracleError::Resource("seed file exceeds 65-byte cap".into())
+        }
+        other => refused(other.to_string()),
+    })?;
     let text = String::from_utf8(bytes).map_err(|_| refused("seed file is not UTF-8"))?;
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }

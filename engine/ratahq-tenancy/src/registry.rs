@@ -23,7 +23,7 @@
 //!   predecessor link is provenance and confers no authority.
 //! - **Reactivation mints a real credential epoch.** `ratahq-lifecycle` can only take the
 //!   caller's word that a new epoch exists; the registry holds the ledger, so here the epoch is
-//!   minted as part of the transition or the transition does not happen.
+//!   minted as part of the transition, named on the lifecycle signal, and re-checked on restore.
 //!
 //! # What this module does NOT establish
 //!
@@ -50,8 +50,8 @@ use crate::{
     credential::{CredentialLedger, MintRequest, RotationWindow},
     domain::{
         ApplicationId, ApplicationLifecycleState, AttemptId, ConsequenceClass, CredentialEpoch,
-        CredentialReference, Environment, IntegrationCapabilityId, PolicyVersion, QuotaClass,
-        RegistryRole, TenantId, TenantKind, UnixSeconds,
+        CredentialEpochState, CredentialReference, Environment, IntegrationCapabilityId,
+        PolicyVersion, QuotaClass, RegistryRole, TenantId, TenantKind, UnixSeconds,
     },
     error::TenancyError,
     genesis::{
@@ -203,8 +203,7 @@ pub struct ApplicationRegistry {
     /// refuses a second for the tenant's whole lifetime. Without it, tombstone-then-reregister
     /// would install two applications over one singleton tenant's lifetime.
     singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
-    /// Whether this namespace can still perform genesis, completed it, or was made permanently
-    /// ineligible by a legacy ordinary mutation.
+    /// Whether this namespace still requires typed genesis or has completed it.
     genesis: GenesisRegistryState,
 }
 
@@ -252,11 +251,6 @@ impl ApplicationRegistry {
 
     /// Whether this namespace is genuinely fresh and must complete typed genesis before ordinary
     /// durable mutation.
-    ///
-    /// A legacy-established non-empty registry has no typed completed disposition, but it is not
-    /// fresh: restore classifies it as permanently genesis-ineligible. Returning `false` for that
-    /// state lets an owning persistence layer continue ordinary operation without reopening the
-    /// one-time genesis transition.
     pub fn requires_genesis(&self) -> bool {
         self.genesis.requires_genesis()
     }
@@ -313,9 +307,6 @@ impl ApplicationRegistry {
                 return Err(TenancyError::GenesisAlreadyCompleted {
                     attempt: disposition.attempt().clone(),
                 });
-            }
-            GenesisRegistryState::LegacyIneligible => {
-                return Err(TenancyError::GenesisPermanentlyIneligible);
             }
             GenesisRegistryState::NeverAttempted => {}
         }
@@ -382,15 +373,11 @@ impl ApplicationRegistry {
     /// waiting: it held its one application, and the lifetime upper bound in
     /// [`Self::register_application`] refuses it a second.
     pub fn singleton_tenants_without_an_application(&self) -> Vec<TenantId> {
-        self.tenants
-            .iter()
-            .filter(|(id, record)| {
-                record.kind() == TenantKind::SystemCreatedSingleton
-                    && !self.singleton_owner.contains_key(*id)
-                    && !self.singleton_ever_owned.contains_key(*id)
-            })
-            .map(|(id, _)| id.clone())
-            .collect()
+        singleton_tenants_awaiting(
+            &self.tenants,
+            &self.singleton_owner,
+            &self.singleton_ever_owned,
+        )
     }
 
     /// Register a tenant.
@@ -411,7 +398,6 @@ impl ApplicationRegistry {
                 limit: MAX_TENANTS,
             });
         }
-        self.genesis.note_ordinary_mutation();
         self.tenants.insert(record.tenant().clone(), record);
         Ok(())
     }
@@ -634,7 +620,9 @@ impl ApplicationRegistry {
             actor_role,
             approvals: approvals.clone(),
             credential_epoch: if reactivating {
-                CredentialEpochSignal::NewEpochMinted
+                // Preflight only needs the variant; the recorded transition names the minted
+                // epoch after the ledger returns it.
+                CredentialEpochSignal::NewEpochMinted(CredentialEpoch(1))
             } else {
                 CredentialEpochSignal::NoNewEpoch
             },
@@ -670,7 +658,7 @@ impl ApplicationRegistry {
                     application: application.clone(),
                 })?
                 .environment();
-            self.credentials.mint(MintRequest {
+            let minted = self.credentials.mint(MintRequest {
                 application: application.clone(),
                 environment,
                 reference,
@@ -678,7 +666,7 @@ impl ApplicationRegistry {
                 expires_at: None,
                 rotation_window: reactivation_rotation_window,
             })?;
-            CredentialEpochSignal::NewEpochMinted
+            CredentialEpochSignal::NewEpochMinted(minted)
         } else {
             CredentialEpochSignal::NoNewEpoch
         };
@@ -757,27 +745,10 @@ impl ApplicationRegistry {
                 application: predecessor.clone(),
             })?;
 
-        if !matches!(
-            predecessor_state,
-            ApplicationLifecycleState::Decommissioning | ApplicationLifecycleState::Tombstoned
-        ) {
-            return Err(TenancyError::SuccessorRequiresRetiredPredecessor {
-                predecessor,
-                state: predecessor_state,
-            });
-        }
-
         if request.record.predecessor() != Some(&predecessor) {
             return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
                 predecessor,
                 what: "provenance link, which must name the predecessor exactly",
-            });
-        }
-
-        if request.record.application() == &predecessor {
-            return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
-                predecessor,
-                what: "identifier",
             });
         }
 
@@ -811,26 +782,20 @@ impl ApplicationRegistry {
             });
         }
 
-        // A tenant change is the whole point of succession. A successor under the same tenant
-        // is a re-registration wearing a provenance link, and would let an operator manufacture
-        // a fresh identifier for an application that was never transferred.
-        //
-        // The predecessor's tenant is read from the record while it exists and from the
-        // tombstone record afterwards, so this does not lapse once the predecessor is
-        // tombstoned.
         let predecessor_tenant = self
             .applications
             .get(&predecessor)
             .map(|record| record.owning_tenant().clone())
             .or_else(|| self.tombstoned_tenant.get(&predecessor).cloned());
-        if let Some(previous) = predecessor_tenant
-            && &previous == request.record.owning_tenant()
-        {
-            return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
-                predecessor,
-                what: "owning tenant, which a succession exists to change",
-            });
-        }
+        // Retirement, non-self identifier, and different-tenant are the publication
+        // checks restore reuses. Credential and provenance-link shape stay here because
+        // they read the registration request, which a snapshot does not carry.
+        check_successor_cross_record(
+            &predecessor,
+            Some(predecessor_state),
+            predecessor_tenant.as_ref(),
+            &request.record,
+        )?;
 
         self.register_application_inner(request, true)
     }
@@ -938,6 +903,12 @@ impl ApplicationRegistry {
                 tenant: awaiting.clone(),
             });
         }
+        if self.requires_genesis() && !self.is_completely_empty() {
+            return Err(TenancyError::GenesisRequired);
+        }
+        for history in self.histories.values() {
+            check_reactivation_epoch_chronology(history, &self.credentials)?;
+        }
         let document = RegistrySnapshotDocument {
             tenants: self.tenants.clone(),
             applications: self.applications.clone(),
@@ -948,7 +919,7 @@ impl ApplicationRegistry {
             singleton_owner: self.singleton_owner.clone(),
             singleton_ever_owned: self.singleton_ever_owned.clone(),
             tombstoned_tenant: self.tombstoned_tenant.clone(),
-            genesis: Some(self.genesis.clone()),
+            genesis: self.genesis.clone(),
         };
         let bytes = encode_document(&document)?;
         let signature_hex = signer.sign_snapshot(&bytes);
@@ -1015,22 +986,10 @@ impl ApplicationRegistry {
             && tombstoned_tenant.is_empty()
             && singleton_owner.is_empty()
             && singleton_ever_owned.is_empty();
-        let genesis = match genesis {
-            None if collections_are_empty => GenesisRegistryState::NeverAttempted,
-            None => GenesisRegistryState::LegacyIneligible,
-            Some(genesis) => genesis,
-        };
         match &genesis {
             GenesisRegistryState::NeverAttempted if !collections_are_empty => {
                 return Err(TenancyError::RestoreRevalidationFailed {
-                    detail: "non-empty registry has no durable genesis or legacy disposition"
-                        .to_owned(),
-                });
-            }
-            GenesisRegistryState::LegacyIneligible if collections_are_empty => {
-                return Err(TenancyError::RestoreRevalidationFailed {
-                    detail: "empty registry claims a prior ordinary mutation; genesis eligibility cannot be reconstructed"
-                        .to_owned(),
+                    detail: "non-empty registry has no durable genesis disposition".to_owned(),
                 });
             }
             GenesisRegistryState::Completed(disposition) => {
@@ -1082,7 +1041,7 @@ impl ApplicationRegistry {
                     });
                 }
             }
-            GenesisRegistryState::NeverAttempted | GenesisRegistryState::LegacyIneligible => {}
+            GenesisRegistryState::NeverAttempted => {}
         }
 
         for (id, record) in &applications {
@@ -1382,21 +1341,55 @@ impl ApplicationRegistry {
                     ),
                 });
             }
-            // A provenance link is set only by `register_successor`, which requires a retired
-            // predecessor. Restore must not install one no such call ever validated.
-            if let Some(predecessor) = record.predecessor()
-                && !tombstones.contains(predecessor)
-                && !applications.get(predecessor).is_some_and(|previous| {
-                    previous.lifecycle_state() == ApplicationLifecycleState::Decommissioning
-                })
-            {
-                return Err(TenancyError::RestoreRevalidationFailed {
+            // A provenance link is set only by `register_successor`, which requires a retired,
+            // non-self, different-tenant predecessor. Restore must not install one no such call
+            // ever validated.
+            if let Some(predecessor) = record.predecessor() {
+                let predecessor_state = if tombstones.contains(predecessor) {
+                    Some(ApplicationLifecycleState::Tombstoned)
+                } else {
+                    applications
+                        .get(predecessor)
+                        .map(ApplicationRecord::lifecycle_state)
+                        .or_else(|| {
+                            histories
+                                .get(predecessor)
+                                .map(LifecycleHistory::current_state)
+                        })
+                };
+                let predecessor_tenant = applications
+                    .get(predecessor)
+                    .map(ApplicationRecord::owning_tenant)
+                    .or_else(|| tombstoned_tenant.get(predecessor));
+                check_successor_cross_record(
+                    predecessor,
+                    predecessor_state,
+                    predecessor_tenant,
+                    record,
+                )
+                .map_err(|error| TenancyError::RestoreRevalidationFailed {
                     detail: format!(
-                        "application {id} names predecessor {predecessor}, which is neither \
-                         retired nor tombstoned"
+                        "application {id} successor provenance is unrestorable: {error}"
                     ),
-                });
+                })?;
             }
+        }
+
+        if let Some(awaiting) =
+            singleton_tenants_awaiting(&tenants, &singleton_owner, &singleton_ever_owned)
+                .into_iter()
+                .next()
+        {
+            return Err(TenancyError::RestoreRevalidationFailed {
+                detail: format!(
+                    "the registry cannot be restored while system-created singleton tenant \
+                     {awaiting} holds no application"
+                ),
+            });
+        }
+
+        for history in histories.values() {
+            check_reactivation_epoch_chronology(history, &credentials)?;
         }
 
         Ok(Self {
@@ -1475,6 +1468,140 @@ fn require_registry_administrator(
         action,
         presented: role,
     })
+}
+
+fn singleton_tenants_awaiting(
+    tenants: &BTreeMap<TenantId, TenantRecord>,
+    singleton_owner: &BTreeMap<TenantId, ApplicationId>,
+    singleton_ever_owned: &BTreeMap<TenantId, ApplicationId>,
+) -> Vec<TenantId> {
+    tenants
+        .iter()
+        .filter(|(id, record)| {
+            record.kind() == TenantKind::SystemCreatedSingleton
+                && !singleton_owner.contains_key(*id)
+                && !singleton_ever_owned.contains_key(*id)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+fn check_successor_cross_record(
+    predecessor: &ApplicationId,
+    predecessor_state: Option<ApplicationLifecycleState>,
+    predecessor_tenant: Option<&TenantId>,
+    successor: &ApplicationRecord,
+) -> Result<(), TenancyError> {
+    let Some(state) = predecessor_state else {
+        return Err(TenancyError::PredecessorNotFound {
+            application: predecessor.clone(),
+        });
+    };
+    if !matches!(
+        state,
+        ApplicationLifecycleState::Decommissioning | ApplicationLifecycleState::Tombstoned
+    ) {
+        return Err(TenancyError::SuccessorRequiresRetiredPredecessor {
+            predecessor: predecessor.clone(),
+            state,
+        });
+    }
+    if successor.application() == predecessor {
+        return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
+            predecessor: predecessor.clone(),
+            what: "identifier",
+        });
+    }
+    if let Some(previous) = predecessor_tenant
+        && previous == successor.owning_tenant()
+    {
+        return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
+            predecessor: predecessor.clone(),
+            what: "owning tenant, which a succession exists to change",
+        });
+    }
+    Ok(())
+}
+
+fn check_reactivation_epoch_chronology(
+    history: &LifecycleHistory,
+    credentials: &CredentialLedger,
+) -> Result<(), TenancyError> {
+    let application = history.application();
+    for transition in history.transitions() {
+        let reactivating = transition.from == ApplicationLifecycleState::Suspended
+            && matches!(
+                transition.to,
+                ApplicationLifecycleState::Active | ApplicationLifecycleState::Restricted
+            );
+        match (reactivating, transition.credential_epoch) {
+            (false, CredentialEpochSignal::NoNewEpoch) => {}
+            (false, CredentialEpochSignal::NewEpochMinted(epoch)) => {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!(
+                        "application {application} records new epoch {epoch} on {} -> {}, which \
+                         is not a reactivation",
+                        transition.from, transition.to
+                    ),
+                });
+            }
+            (true, CredentialEpochSignal::NoNewEpoch) => {
+                return Err(TenancyError::RestoreRevalidationFailed {
+                    detail: format!(
+                        "application {application} records a reactivation without naming a \
+                         minted epoch"
+                    ),
+                });
+            }
+            (true, CredentialEpochSignal::NewEpochMinted(epoch)) => {
+                let Some(record) = credentials.epoch(application, epoch) else {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "application {application} records reactivation minting epoch \
+                             {epoch}, which the credential ledger does not hold"
+                        ),
+                    });
+                };
+                let prior_revoked = credentials.epochs(application).any(|existing| {
+                    existing.epoch() < epoch && existing.state() == CredentialEpochState::Revoked
+                });
+                if !prior_revoked {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "application {application} reactivation names epoch {epoch} without \
+                             a distinct prior revoked epoch"
+                        ),
+                    });
+                }
+                if record.created_at() != transition.effective_at {
+                    return Err(TenancyError::RestoreRevalidationFailed {
+                        detail: format!(
+                            "application {application} reactivation at {} names epoch {epoch} \
+                             created at {}",
+                            transition.effective_at,
+                            record.created_at()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    // Suspension revokes the live credential epoch (see `transition`), so a suspended
+    // application with an active epoch describes a state live publication never produces. A
+    // validly signed snapshot that flips a revoked epoch back to active while the lifecycle
+    // stays suspended is refused here rather than trusted (IDTEN-05, independent review).
+    if history.current_state() == ApplicationLifecycleState::Suspended
+        && let Some(active) = credentials.active_epoch(application)
+    {
+        return Err(TenancyError::RestoreRevalidationFailed {
+            detail: format!(
+                "application {application} is suspended but credential epoch {} is active; \
+                 suspension revokes the live epoch",
+                active.epoch()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// A length-prefixed digest over the fields that make one attempt the same attempt.
@@ -1601,9 +1728,38 @@ mod tests {
         }
     }
 
-    /// A registry holding one ordinary tenant and one registered application.
-    fn registry_with_one_application() -> ApplicationRegistry {
+    fn registry_after_genesis() -> ApplicationRegistry {
         let mut registry = ApplicationRegistry::new();
+        let mut application: ApplicationRecordWire =
+            record("management-application", "management-tenant").into();
+        application
+            .credential_references
+            .insert(cred("management-credential"));
+        let plan = crate::GenesisRegistryPlan::new(
+            crate::GenesisDeploymentId::new("test-deployment").unwrap(),
+            crate::GenesisIdentity::new("test-genesis").unwrap(),
+            tenant("management-tenant", TenantKind::Ordinary),
+            ApplicationRecord::new(application).unwrap(),
+            cred("management-credential"),
+            None,
+            UnixSeconds(10_000),
+        )
+        .unwrap();
+        registry
+            .stage_genesis_registry(GenesisRegistryRequest {
+                expected_plan_digest: plan.canonical_digest().unwrap(),
+                plan,
+                attempt: attempt("management-genesis"),
+                publication_revision: crate::GenesisPublicationRevision::new(1).unwrap(),
+                now: UnixSeconds(1_000),
+            })
+            .unwrap();
+        registry
+    }
+
+    /// A completed genesis plus one ordinary tenant and one registered application.
+    fn registry_with_one_application() -> ApplicationRegistry {
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(tenant("tenant-one", TenantKind::Ordinary), ADMIN)
             .unwrap();
@@ -1753,7 +1909,7 @@ mod tests {
 
     #[test]
     fn a_system_created_singleton_tenant_owns_exactly_one_application() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(
                 tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -1798,7 +1954,7 @@ mod tests {
                 "attempt-2",
             ))
             .unwrap();
-        assert_eq!(registry.application_count(), 2);
+        assert_eq!(registry.application_count(), 3);
     }
 
     /// The lifetime upper bound. Tombstoning clears the current-ownership entry, which used to
@@ -1806,7 +1962,7 @@ mod tests {
     /// tenant's lifetime. The registry now remembers the tenancy happened and refuses forever.
     #[test]
     fn a_singleton_tenant_refuses_a_second_application_even_after_the_first_is_tombstoned() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(
                 tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -1850,7 +2006,7 @@ mod tests {
     /// while a singleton tenant still awaits its one application.
     #[test]
     fn sealing_refuses_while_a_singleton_tenant_still_awaits_its_application() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(
                 tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -1879,7 +2035,7 @@ mod tests {
     /// application, and the lifetime upper bound forbids a second.
     #[test]
     fn sealing_succeeds_once_the_singleton_tenants_application_is_registered() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(
                 tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -1913,7 +2069,7 @@ mod tests {
 
     #[test]
     fn registering_into_an_unknown_tenant_refuses() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         let error = registry
             .register_application(registration("app-one", "tenant-ghost", "cred-one", "a-1"))
             .unwrap_err();
@@ -1937,7 +2093,7 @@ mod tests {
         assert_eq!(replayed, app("app-one"));
         assert_eq!(
             registry.application_count(),
-            1,
+            2,
             "replay creates nothing new"
         );
     }
@@ -1985,12 +2141,12 @@ mod tests {
             "the refused registration must have installed nothing"
         );
         assert!(registry.lifecycle_state(&app("app-two")).is_none());
-        assert_eq!(registry.application_count(), 1);
+        assert_eq!(registry.application_count(), 2);
     }
 
     #[test]
     fn only_a_registry_administrator_may_register() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         for role in [
             RegistryRole::CommunityAuthority,
             RegistryRole::RecipientRelyingParty,
@@ -2148,7 +2304,7 @@ mod tests {
 
     #[test]
     fn an_application_registered_in_one_environment_never_resolves_for_another() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(tenant("tenant-one", TenantKind::Ordinary), ADMIN)
             .unwrap();
@@ -2494,7 +2650,7 @@ mod tests {
 
     #[test]
     fn transitioning_an_unknown_application_refuses() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         let error = transition_to(
             &mut registry,
             "app-ghost",
@@ -2656,7 +2812,10 @@ mod tests {
         let sealed = registry.seal(&signer).unwrap();
 
         let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
-        document["tenants"] = serde_json::json!({});
+        document["tenants"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tenant-one");
         let bytes = serde_json::to_vec(&document).unwrap();
         let resealed = SealedRegistrySnapshot {
             signature_hex: signer.sign_snapshot(&bytes),
@@ -2755,7 +2914,11 @@ mod tests {
         let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
         // Move the record under a different key, leaving the record naming `app-one`.
         let record = document["applications"]["app-one"].clone();
-        document["applications"] = serde_json::json!({ "app-alias": record });
+        document["applications"]
+            .as_object_mut()
+            .unwrap()
+            .remove("app-one");
+        document["applications"]["app-alias"] = record;
         // The history is made consistent with the alias key, so the ONLY thing wrong with this
         // snapshot is that the application record disagrees with the key holding it. Leaving
         // the history inconsistent too would let the history check catch this, and the record
@@ -2765,7 +2928,11 @@ mod tests {
         for transition in history["transitions"].as_array_mut().into_iter().flatten() {
             transition["application"] = serde_json::json!("app-alias");
         }
-        document["histories"] = serde_json::json!({ "app-alias": history });
+        document["histories"]
+            .as_object_mut()
+            .unwrap()
+            .remove("app-one");
+        document["histories"]["app-alias"] = history;
 
         let bytes = serde_json::to_vec(&document).unwrap();
         let resealed = SealedRegistrySnapshot {
@@ -2813,7 +2980,7 @@ mod tests {
 
     #[test]
     fn a_correctly_signed_snapshot_whose_singleton_tenant_owns_two_applications_refuses() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(
                 tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -2868,7 +3035,7 @@ mod tests {
     /// one. Restore refuses it.
     #[test]
     fn a_correctly_signed_snapshot_claiming_a_singleton_tenant_held_two_applications_refuses() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(
                 tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -2909,10 +3076,9 @@ mod tests {
         );
     }
 
-    /// Snapshots written before `singleton_ever_owned` existed must still decode: the field
-    /// defaults to empty. A registry that never held a singleton tenant restores unchanged.
+    /// A signed snapshot must include its lifetime ledger, even when that ledger is empty.
     #[test]
-    fn a_snapshot_without_the_singleton_lifetime_field_still_restores() {
+    fn a_snapshot_without_the_singleton_lifetime_field_refuses() {
         let registry = registry_with_one_application();
         let signer = signer();
         let sealed = registry.seal(&signer).unwrap();
@@ -2926,98 +3092,10 @@ mod tests {
             signature_hex: signer.sign_snapshot(&bytes),
             snapshot: bytes,
         };
-        ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap();
-    }
-
-    /// The honest half of that compatibility story: an old-format snapshot — the lifetime
-    /// field absent — that records LIVE singleton ownership no longer loads. Restore refuses
-    /// it on the substantive ground: current ownership without the lifetime record is a
-    /// state no sequence of operations produces. The refusal IS the absence — restore
-    /// constructs a fresh registry or nothing, so an Err leaves no registry installed.
-    #[test]
-    fn an_old_format_snapshot_with_a_live_singleton_owner_refuses_and_installs_nothing() {
-        let mut registry = ApplicationRegistry::new();
-        registry
-            .register_tenant(
-                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
-                ADMIN,
-            )
-            .unwrap();
-        registry
-            .register_application(registration(
-                "app-solo",
-                "tenant-solo",
-                "cred-solo",
-                "attempt-1",
-            ))
-            .unwrap();
-
-        let signer = signer();
-        let sealed = registry.seal(&signer).unwrap();
-        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
-        document
-            .as_object_mut()
-            .unwrap()
-            .remove("singleton_ever_owned");
-        let bytes = serde_json::to_vec(&document).unwrap();
-        let resealed = SealedRegistrySnapshot {
-            signature_hex: signer.sign_snapshot(&bytes),
-            snapshot: bytes,
-        };
-
-        assert!(
-            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).is_err(),
-            "an old-format snapshot recording live singleton ownership must not restore; \
-             the refusal leaves no registry installed"
-        );
-    }
-
-    /// Same break, tombstoned shape: an old-format snapshot holding a TOMBSTONED singleton
-    /// application refuses, because the tombstone's former tenant is a singleton and no
-    /// lifetime record names the application. Again the refusal leaves no registry installed.
-    #[test]
-    fn an_old_format_snapshot_with_a_tombstoned_singleton_application_refuses_and_installs_nothing()
-    {
-        let mut registry = ApplicationRegistry::new();
-        registry
-            .register_tenant(
-                tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
-                ADMIN,
-            )
-            .unwrap();
-        registry
-            .register_application(registration(
-                "app-solo",
-                "tenant-solo",
-                "cred-solo",
-                "attempt-1",
-            ))
-            .unwrap();
-        for (to, at) in [
-            (ApplicationLifecycleState::Decommissioning, 3_000),
-            (ApplicationLifecycleState::Tombstoned, 3_001),
-        ] {
-            transition_to(&mut registry, "app-solo", to, RecordedApprovals::none(), at).unwrap();
-        }
-
-        let signer = signer();
-        let sealed = registry.seal(&signer).unwrap();
-        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
-        document
-            .as_object_mut()
-            .unwrap()
-            .remove("singleton_ever_owned");
-        let bytes = serde_json::to_vec(&document).unwrap();
-        let resealed = SealedRegistrySnapshot {
-            signature_hex: signer.sign_snapshot(&bytes),
-            snapshot: bytes,
-        };
-
-        assert!(
-            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).is_err(),
-            "an old-format snapshot holding a tombstoned singleton application must not \
-             restore; the refusal leaves no registry installed"
-        );
+        assert!(matches!(
+            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)),
+            Err(TenancyError::RestoreRevalidationFailed { .. })
+        ));
     }
 
     // -- refused commands must plant nothing ---------------------------------------
@@ -3171,7 +3249,7 @@ mod tests {
     /// producing a signed snapshot the registry's own restore refuses.
     #[test]
     fn tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(
                 tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -3620,13 +3698,21 @@ mod tests {
 
         let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
         let record = document["applications"]["app-one"].clone();
-        document["applications"] = serde_json::json!({ "app-alias": record });
+        document["applications"]
+            .as_object_mut()
+            .unwrap()
+            .remove("app-one");
+        document["applications"]["app-alias"] = record;
         let mut history = document["histories"]["app-one"].clone();
         history["application"] = serde_json::json!("app-alias");
         for transition in history["transitions"].as_array_mut().into_iter().flatten() {
             transition["application"] = serde_json::json!("app-alias");
         }
-        document["histories"] = serde_json::json!({ "app-alias": history });
+        document["histories"]
+            .as_object_mut()
+            .unwrap()
+            .remove("app-one");
+        document["histories"]["app-alias"] = history;
         let mut epochs = document["credentials"]["epochs"]["app-one"].clone();
         for epoch in epochs
             .as_object_mut()
@@ -3635,7 +3721,11 @@ mod tests {
         {
             epoch["application"] = serde_json::json!("app-alias");
         }
-        document["credentials"]["epochs"] = serde_json::json!({ "app-alias": epochs });
+        document["credentials"]["epochs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("app-one");
+        document["credentials"]["epochs"]["app-alias"] = epochs;
         for binding in document["credentials"]["bindings"]
             .as_object_mut()
             .into_iter()
@@ -3733,7 +3823,7 @@ mod tests {
     /// absence; which error refused is never read.
     #[test]
     fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
-        let mut registry = ApplicationRegistry::new();
+        let mut registry = registry_after_genesis();
         registry
             .register_tenant(
                 tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -3812,7 +3902,7 @@ mod tests {
         );
 
         // Attack the lower bound: a singleton tenant that never received its application.
-        let mut awaiting = ApplicationRegistry::new();
+        let mut awaiting = registry_after_genesis();
         awaiting
             .register_tenant(
                 tenant("tenant-lonely", TenantKind::SystemCreatedSingleton),
@@ -3823,5 +3913,345 @@ mod tests {
             awaiting.seal(&signer()).is_err(),
             "no snapshot may exist while a singleton tenant still awaits its one application"
         );
+    }
+
+    fn reseal_document(
+        signer: &crate::snapshot::RegistrySnapshotSigner,
+        document: serde_json::Value,
+    ) -> SealedRegistrySnapshot {
+        let bytes = serde_json::to_vec(&document).unwrap();
+        SealedRegistrySnapshot {
+            signature_hex: signer.sign_snapshot(&bytes),
+            snapshot: bytes,
+        }
+    }
+
+    fn restore_error_detail(error: TenancyError) -> String {
+        match error {
+            TenancyError::RestoreRevalidationFailed { detail } => detail,
+            other => panic!("expected restore revalidation, got {other:?}"),
+        }
+    }
+
+    /// Seal vs restore mismatch: a singleton tenant with no live owner and no lifetime
+    /// entry is legal in memory but cannot be sealed. Restore must refuse the same state
+    /// when it arrives as a correctly signed snapshot.
+    #[test]
+    fn remediation_idten_05_restore_refuses_unfulfilled_singleton() {
+        let registry = registry_with_one_application();
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        document["tenants"]["tenant-awaiting"] = serde_json::to_value(tenant(
+            "tenant-awaiting",
+            TenantKind::SystemCreatedSingleton,
+        ))
+        .unwrap();
+        let resealed = reseal_document(&signer, document);
+
+        let error =
+            ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+        let detail = restore_error_detail(error);
+        assert!(
+            detail.contains("tenant-awaiting")
+                && (detail.contains("no application") || detail.contains("await")),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn remediation_idten_05_restore_refuses_self_or_same_tenant_successor() {
+        let signer = signer();
+
+        let mut self_named = registry_with_one_application();
+        transition_to(
+            &mut self_named,
+            "app-one",
+            ApplicationLifecycleState::Decommissioning,
+            RecordedApprovals::none(),
+            3_000,
+        )
+        .unwrap();
+        let sealed = self_named.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        document["applications"]["app-one"]["predecessor"] = serde_json::json!("app-one");
+        let error = ApplicationRegistry::restore_sealed(
+            &reseal_document(&signer, document),
+            &verifying(&signer),
+        )
+        .unwrap_err();
+        let detail = restore_error_detail(error);
+        assert!(
+            detail.contains("identifier") || detail.contains("app-one"),
+            "{detail}"
+        );
+
+        let mut same_tenant = registry_with_one_application();
+        same_tenant
+            .register_application(registration(
+                "app-two",
+                "tenant-one",
+                "cred-two",
+                "attempt-2",
+            ))
+            .unwrap();
+        transition_to(
+            &mut same_tenant,
+            "app-one",
+            ApplicationLifecycleState::Decommissioning,
+            RecordedApprovals::none(),
+            3_000,
+        )
+        .unwrap();
+        let sealed = same_tenant.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        document["applications"]["app-two"]["predecessor"] = serde_json::json!("app-one");
+        let error = ApplicationRegistry::restore_sealed(
+            &reseal_document(&signer, document),
+            &verifying(&signer),
+        )
+        .unwrap_err();
+        let detail = restore_error_detail(error);
+        assert!(
+            detail.contains("owning tenant") || detail.contains("tenant-one"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn remediation_idten_05_ordinary_terminal_round_trip() {
+        let mut registry = registry_with_one_application();
+        for (to, at) in [
+            (ApplicationLifecycleState::Decommissioning, 3_000),
+            (ApplicationLifecycleState::Tombstoned, 3_001),
+        ] {
+            transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
+        }
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+        assert!(restored.is_reserved(&app("app-one")));
+        assert_eq!(restored.seal(&signer).unwrap(), sealed);
+    }
+
+    fn registry_after_reactivation() -> ApplicationRegistry {
+        registry_after_reactivation_to(ApplicationLifecycleState::Active)
+    }
+
+    fn registry_after_reactivation_to(to: ApplicationLifecycleState) -> ApplicationRegistry {
+        let mut registry = registry_with_one_application();
+        activate(&mut registry, "app-one", 3_000);
+        transition_to(
+            &mut registry,
+            "app-one",
+            ApplicationLifecycleState::Suspended,
+            RecordedApprovals::none(),
+            3_010,
+        )
+        .unwrap();
+        registry
+            .transition(TransitionApplication {
+                application: app("app-one"),
+                to,
+                reason: TransitionReason::new("reviewed").unwrap(),
+                approvals: two_approvals(),
+                actor_role: ADMIN,
+                now: UnixSeconds(3_030),
+                reactivation_credential: Some(cred("cred-rotated")),
+                reactivation_rotation_window: None,
+            })
+            .unwrap();
+        registry
+    }
+
+    fn last_reactivation_epoch_signal(document: &mut serde_json::Value) -> &mut serde_json::Value {
+        document["histories"]["app-one"]["transitions"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .get_mut("credential_epoch")
+            .unwrap()
+    }
+
+    /// Valid signature, one isolated inconsistency: the reactivation still names the original
+    /// epoch rather than the distinct mint that live publication recorded.
+    /// IDTEN-05 (independent review): suspend -> reactivate (epoch 2 minted) -> suspend again
+    /// (epoch 2 revoked). A validly signed snapshot that flips epoch 2 back to active while the
+    /// lifecycle stays suspended must be refused; the untouched snapshot round-trips.
+    #[test]
+    fn remediation_idten_05_restore_refuses_active_epoch_under_suspension() {
+        let mut registry = registry_after_reactivation();
+        transition_to(
+            &mut registry,
+            "app-one",
+            ApplicationLifecycleState::Suspended,
+            RecordedApprovals::none(),
+            3_040,
+        )
+        .unwrap();
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        assert!(ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).is_ok());
+
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        let epochs = document["credentials"]["epochs"]["app-one"]
+            .as_object_mut()
+            .unwrap();
+        let highest = epochs.keys().max().cloned().unwrap();
+        assert_eq!(epochs[&highest]["state"], serde_json::json!("revoked"));
+        epochs.get_mut(&highest).unwrap()["state"] = serde_json::json!("active");
+        let error = ApplicationRegistry::restore_sealed(
+            &reseal_document(&signer, document),
+            &verifying(&signer),
+        )
+        .unwrap_err();
+        let detail = restore_error_detail(error);
+        assert!(
+            detail.contains("suspended") && detail.contains("active"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn remediation_idten_05_restore_refuses_reactivation_without_distinct_minted_epoch() {
+        let registry = registry_after_reactivation();
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        *last_reactivation_epoch_signal(&mut document) = serde_json::json!({"new-epoch-minted": 1});
+        let error = ApplicationRegistry::restore_sealed(
+            &reseal_document(&signer, document),
+            &verifying(&signer),
+        )
+        .unwrap_err();
+        let detail = restore_error_detail(error);
+        assert!(
+            detail.contains("distinct")
+                || detail.contains("created at")
+                || detail.contains("epoch 1"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn remediation_idten_05_restore_refuses_unnamed_new_epoch_minted_signal() {
+        let registry = registry_after_reactivation();
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+        *last_reactivation_epoch_signal(&mut document) = serde_json::json!("new-epoch-minted");
+        assert!(
+            ApplicationRegistry::restore_sealed(
+                &reseal_document(&signer, document),
+                &verifying(&signer),
+            )
+            .is_err(),
+            "the previous incomplete unit token must not restore"
+        );
+    }
+
+    #[test]
+    fn remediation_idten_05_reactivation_round_trip() {
+        let signer = signer();
+        for to in [
+            ApplicationLifecycleState::Active,
+            ApplicationLifecycleState::Restricted,
+        ] {
+            let registry = registry_after_reactivation_to(to);
+            let sealed = registry.seal(&signer).unwrap();
+            let restored =
+                ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+            assert_eq!(restored.lifecycle_state(&app("app-one")), Some(to));
+            assert_eq!(restored.seal(&signer).unwrap(), sealed);
+            let outcome = restored
+                .resolve_application(
+                    &cred("cred-rotated"),
+                    Environment::Production,
+                    UnixSeconds(4_000),
+                )
+                .unwrap();
+            match to {
+                ApplicationLifecycleState::Active => {
+                    assert!(matches!(outcome, ResolutionOutcome::Resolved(_)));
+                }
+                ApplicationLifecycleState::Restricted => {
+                    assert!(matches!(outcome, ResolutionOutcome::Restricted(_)));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn remediation_idten_05_valid_different_tenant_successor_round_trip() {
+        let mut registry = registry_with_one_application();
+        registry
+            .register_tenant(tenant("tenant-two", TenantKind::Ordinary), ADMIN)
+            .unwrap();
+        transition_to(
+            &mut registry,
+            "app-one",
+            ApplicationLifecycleState::Decommissioning,
+            RecordedApprovals::none(),
+            3_000,
+        )
+        .unwrap();
+        registry
+            .register_successor(
+                app("app-one"),
+                RegisterApplication {
+                    record: record_with(
+                        "app-successor",
+                        "tenant-two",
+                        Environment::Production,
+                        Some(app("app-one")),
+                    ),
+                    attempt: attempt("attempt-succ"),
+                    credential: cred("cred-successor"),
+                    credential_expires_at: None,
+                    now: UnixSeconds(5_000),
+                    actor_role: ADMIN,
+                },
+            )
+            .unwrap();
+        let signer = signer();
+        let sealed = registry.seal(&signer).unwrap();
+        let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+        assert_eq!(
+            restored
+                .application(&app("app-successor"))
+                .unwrap()
+                .owning_tenant(),
+            &tenant_id("tenant-two")
+        );
+        assert_eq!(
+            restored
+                .application(&app("app-one"))
+                .unwrap()
+                .owning_tenant(),
+            &tenant_id("tenant-one")
+        );
+        assert_eq!(restored.seal(&signer).unwrap(), sealed);
+
+        transition_to(
+            &mut registry,
+            "app-one",
+            ApplicationLifecycleState::Tombstoned,
+            RecordedApprovals::none(),
+            3_001,
+        )
+        .unwrap();
+        let sealed = registry.seal(&signer).unwrap();
+        let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+        assert!(restored.is_reserved(&app("app-one")));
+        assert_eq!(
+            restored
+                .application(&app("app-successor"))
+                .unwrap()
+                .predecessor(),
+            Some(&app("app-one"))
+        );
+        assert_eq!(restored.seal(&signer).unwrap(), sealed);
     }
 }

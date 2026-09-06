@@ -24,9 +24,9 @@
 //!
 //! # Limitation
 //!
-//! This journal is in-memory and per-process. Durable journaling, ordering across
-//! processes, and the audit-retention obligations of the operations contract are a later
-//! wave; nothing here evidences them.
+//! This journal is in-memory while an authority is live and is included in that authority's
+//! sealed snapshot for restart. It does not coordinate ordering across concurrently live
+//! processes or satisfy the audit-retention obligations of the operations contract.
 
 use std::collections::BTreeMap;
 
@@ -60,6 +60,8 @@ pub enum AuthnEventKind {
     SessionFamilyRevoked,
     /// A recovery attempt was opened.
     RecoveryOpened,
+    /// Trusted-owner administration enrolled or refreshed a recovery passkey binding.
+    RecoveryPasskeyEnrolled,
     /// A recovery attempt's policy-required independent factors were challenged and counted.
     RecoveryFactorsChallenged,
     /// A recovery attempt entered quarantine, and the subject's sessions were revoked.
@@ -82,6 +84,7 @@ impl AuthnEventKind {
             Self::SessionRevoked => "session-revoked",
             Self::SessionFamilyRevoked => "session-family-revoked",
             Self::RecoveryOpened => "recovery-opened",
+            Self::RecoveryPasskeyEnrolled => "recovery-passkey-enrolled",
             Self::RecoveryFactorsChallenged => "recovery-factors-challenged",
             Self::RecoveryQuarantined => "recovery-quarantined",
             Self::RecoveryControlRestored => "recovery-control-restored",

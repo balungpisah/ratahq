@@ -113,8 +113,8 @@ pub enum TenancyError {
     #[error("tenancy genesis was already consumed by attempt {attempt}")]
     GenesisAlreadyCompleted { attempt: AttemptId },
 
-    #[error("this registry is permanently ineligible for genesis after an ordinary mutation")]
-    GenesisPermanentlyIneligible,
+    #[error("typed genesis must complete before non-empty registry state can be sealed")]
+    GenesisRequired,
 
     // -- environment and isolation -------------------------------------------------------
     #[error(
@@ -175,6 +175,14 @@ pub enum TenancyError {
     EffectiveTimeNotMonotonic {
         previous: UnixSeconds,
         presented: UnixSeconds,
+    },
+
+    /// A history is one application's chain. Recording another application's transition would
+    /// serialize, then refuse on restore — so the live preflight must refuse it too.
+    #[error("lifecycle history of {history} cannot record a transition naming {presented}")]
+    LifecycleTransitionApplicationMismatch {
+        history: ApplicationId,
+        presented: ApplicationId,
     },
 
     // -- credentials ---------------------------------------------------------------------

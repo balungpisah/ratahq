@@ -66,12 +66,6 @@ pub enum ServiceError {
         found: ratahq_store::SnapshotRevision,
     },
 
-    /// The current durable row cannot advance to another publication revision.
-    #[error("registry revision {current} is exhausted; genesis cannot predict a next revision")]
-    GenesisPublicationRevisionExhausted {
-        current: ratahq_store::SnapshotRevision,
-    },
-
     /// An ordinary command attempted to alter the immutable completed genesis disposition.
     #[error("an ordinary command attempted to change the immutable genesis disposition")]
     GenesisDispositionChanged,

@@ -39,7 +39,8 @@
 //! - A credential reference is bound to one application and one environment, for all time, and
 //!   the binding survives revocation so the reference can never be recycled.
 //! - Suspension revokes the live credential. Revocation is final, so reactivation must mint a
-//!   fresh epoch — and the registry mints it, rather than believing a caller who says one exists.
+//!   fresh epoch — the registry mints it, records the minted epoch number on the lifecycle
+//!   signal, and restore re-checks that name against the ledger.
 //! - Registry administration reaches no subject or evidence data.
 //!   [`domain::RegistryRole::may_reach_subject_data`] is `false` for every role.
 //!

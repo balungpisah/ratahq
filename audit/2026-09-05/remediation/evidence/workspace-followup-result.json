@@ -1,0 +1,24 @@
+{
+  "completed_at": "2026-09-05T08:01:41.502710+00:00",
+  "head": "294c4724462ac0d54a7b25e5b5a1e112a37dc86b",
+  "command": "bash scripts/production-consumer/workspace-gate.sh",
+  "exit_code": 0,
+  "test_summaries": 39,
+  "passed": 1095,
+  "failed": 0,
+  "ignored": 0,
+  "sentinel": "PRODUCTION_CONSUMER_WORKSPACE_OK",
+  "strict_clippy_and_format": "passed",
+  "source_manifest": "workspace-followup-state.json",
+  "source_manifest_sha256": "36ddf7aedc0e2f9df6f1cda051a0c7e4327669979a5669b35a38658977bdb082",
+  "start_worktree_scope_sha256": "7126cb74446d227ea58dc5508e9b54474cf6ee86ce261d6c959e10fcd8a2f2bb",
+  "end_worktree_scope_sha256": "f67c2c9e1d7d3f568af695ada2f7b5a7fc6d537c0318841b073e87931a240b07",
+  "changed_during_run": [
+    "scripts/development/rehearse-version-compatibility.sh"
+  ],
+  "change_disposition": "Only the separately executed compatibility rehearsal script changed. All engine files, workspace gate scripts, manifests and lockfile stayed byte-identical throughout the full workspace run. The final rehearsal script independently passed all live phases, persisted-schema checks and verified cleanup.",
+  "separate_rehearsal_script_sha256": "c5663cc33e4e4b62f669a3fed575df3836997854f63518ca884b108db93a7bb7",
+  "workspace_output_sha256": "2ad10a6da0eb0671e7c697d25aa784da2659032ff4db4090018e09355c0740d5",
+  "rehearsal_output_sha256": "2b754af6c5d793a65d4e35ef7a0a44771d9c9b7b0cc768b44fc933f4532f2051",
+  "deployment_status": "blocked; suite completion is not independent invariant review, external runner-isolation evidence, candidate promotion or ISO conformity"
+}

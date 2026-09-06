@@ -28,11 +28,12 @@
 //!   or unconflicted, or whether the approval was granted for *this* transition. Two references
 //!   minted by one person defeat the count and this module will not notice.
 //!
-//! - **The credential epoch signal is a caller's word.** [`CredentialEpochSignal`] is a claim
-//!   that a new epoch was minted. This module owns no credentials and verifies nothing; a caller
-//!   that passes [`CredentialEpochSignal::NewEpochMinted`] without minting anything reactivates
-//!   an application on its old credentials. Only the credential module can make that signal
-//!   true.
+//! - **The credential epoch signal is a named claim, not a ledger.** [`CredentialEpochSignal`]
+//!   records whether a new epoch was minted and, when it was, which epoch number the caller
+//!   named. This module owns no credentials and cannot check that the named epoch exists or that
+//!   the previous one was revoked. A caller that names an epoch without minting it still
+//!   reactivates as far as this machine is concerned. Only the registry, which holds both the
+//!   history and the ledger, can make the name true.
 //!
 //! - **The role is presented, not authenticated.** [`LifecycleTransition::actor_role`] is a
 //!   field on a struct the caller builds. Competence is checked against the presented role; that
@@ -58,19 +59,20 @@
 //! approvals, and the bound — and the recorded `current` and `last_effective_at` must be the ones
 //! the replay arrives at rather than whatever the bytes claimed.
 //!
-//! What that does NOT establish is the same thing the live path cannot establish, and restore
-//! makes it worse rather than better: [`CredentialEpochSignal::NewEpochMinted`] in a snapshot is
-//! still only a claim. Replay proves a reactivation *recorded* a new epoch; it cannot prove one
-//! exists, because this module still holds no ledger. Only a restore that holds both — the
-//! registry's — can check that claim against the epoch it names, and that is where it is checked.
+//! What that does NOT establish is the same thing the live path cannot establish: a named
+//! [`CredentialEpochSignal::NewEpochMinted`] in a snapshot is still only a claim. Replay proves
+//! a reactivation *recorded* a specific epoch number; it cannot prove that epoch exists or that
+//! the previous one was revoked, because this module still holds no ledger. Only a restore that
+//! holds both — the registry's — can check that claim against the epoch it names, and that is
+//! where it is checked.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ApplicationId, ApplicationLifecycleState, ApprovalReference, RegistryRole, TransitionReason,
-    UnixSeconds,
+    ApplicationId, ApplicationLifecycleState, ApprovalReference, CredentialEpoch, RegistryRole,
+    TransitionReason, UnixSeconds,
 };
 use crate::error::TenancyError;
 
@@ -86,51 +88,68 @@ pub const INDEPENDENT_APPROVALS_REQUIRED: usize = 2;
 ///
 /// Deliberately not a `bool`: `true` at a call site says nothing, and the whole point of this
 /// field is that reactivation is a decision somebody made rather than a default that fell out.
-/// Not `Deserialize` — accepting this off a wire would let a serialized document authorize a
-/// reactivation.
+/// [`Self::NewEpochMinted`] names the epoch so a restore that also holds the credential ledger
+/// can check the claim against that epoch rather than against "some active epoch exists".
+/// Not `Deserialize` by derivation — accepting this off a wire would let a serialized document
+/// authorize a reactivation.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case", try_from = "CredentialEpochSignalWire")]
 pub enum CredentialEpochSignal {
     /// No new epoch was minted for this transition.
     NoNewEpoch,
     /// A new credential epoch was minted, and the previous one is no longer current.
-    NewEpochMinted,
+    ///
+    /// The number is the minted epoch, not a later one. Epoch `0` is not a mint the ledger
+    /// can produce; restore refuses it.
+    NewEpochMinted(CredentialEpoch),
 }
 
 impl CredentialEpochSignal {
     pub fn as_token(self) -> &'static str {
         match self {
             Self::NoNewEpoch => "no-new-epoch",
-            Self::NewEpochMinted => "new-epoch-minted",
+            Self::NewEpochMinted(_) => "new-epoch-minted",
         }
     }
 
     pub fn is_new_epoch(self) -> bool {
-        matches!(self, Self::NewEpochMinted)
+        matches!(self, Self::NewEpochMinted(_))
+    }
+
+    pub fn minted_epoch(self) -> Option<CredentialEpoch> {
+        match self {
+            Self::NoNewEpoch => None,
+            Self::NewEpochMinted(epoch) => Some(epoch),
+        }
     }
 }
 
 /// The wire form of a [`CredentialEpochSignal`].
 ///
-/// It exists so that no path into the signal is a derived `Deserialize`. The conversion cannot
-/// refuse anything — a two-variant enum has no invalid shape — and saying so here is more honest
-/// than a validation that only looks like one. The claim this signal makes is checked where the
-/// evidence is, on [`crate::registry::ApplicationRegistry::restore_sealed`].
+/// It exists so that no path into the signal is a derived `Deserialize`. The unit token
+/// `"new-epoch-minted"` is the previous incomplete schema and is refused: a minted signal must
+/// name the epoch. The claim that the named epoch actually exists is checked where the evidence
+/// is, on [`crate::registry::ApplicationRegistry::restore_sealed`].
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CredentialEpochSignalWire {
     NoNewEpoch,
-    NewEpochMinted,
+    NewEpochMinted(CredentialEpoch),
 }
 
 impl TryFrom<CredentialEpochSignalWire> for CredentialEpochSignal {
     type Error = TenancyError;
 
     fn try_from(wire: CredentialEpochSignalWire) -> Result<Self, Self::Error> {
-        Ok(match wire {
-            CredentialEpochSignalWire::NoNewEpoch => Self::NoNewEpoch,
-            CredentialEpochSignalWire::NewEpochMinted => Self::NewEpochMinted,
-        })
+        match wire {
+            CredentialEpochSignalWire::NoNewEpoch => Ok(Self::NoNewEpoch),
+            CredentialEpochSignalWire::NewEpochMinted(epoch) if epoch.0 == 0 => {
+                Err(TenancyError::RestoreRevalidationFailed {
+                    detail: "a minted credential epoch signal must name a nonzero epoch".to_owned(),
+                })
+            }
+            CredentialEpochSignalWire::NewEpochMinted(epoch) => Ok(Self::NewEpochMinted(epoch)),
+        }
     }
 }
 
@@ -351,6 +370,13 @@ pub fn check_transition(transition: &LifecycleTransition) -> Result<(), TenancyE
         });
     }
 
+    if transition.credential_epoch.minted_epoch() == Some(CredentialEpoch(0)) {
+        return Err(TenancyError::RecordMalformed {
+            field: "credential_epoch",
+            reason: "a minted credential epoch signal must name a nonzero epoch".to_owned(),
+        });
+    }
+
     Ok(())
 }
 
@@ -480,6 +506,13 @@ impl LifecycleHistory {
             });
         }
 
+        if transition.application != self.application {
+            return Err(TenancyError::LifecycleTransitionApplicationMismatch {
+                history: self.application.clone(),
+                presented: transition.application.clone(),
+            });
+        }
+
         if transition.from != self.current {
             // The requested edge may be a real one, but not from where this application is.
             return Err(TenancyError::TransitionNotPermitted {
@@ -571,7 +604,11 @@ mod tests {
             reason: TransitionReason::new("reviewed-decision").unwrap(),
             actor_role: RegistryRole::TenantApplicationAdministrator,
             approvals: two_distinct_approvals(),
-            credential_epoch: CredentialEpochSignal::NewEpochMinted,
+            credential_epoch: if is_reactivation(from, to) {
+                CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2))
+            } else {
+                CredentialEpochSignal::NoNewEpoch
+            },
             effective_at: UnixSeconds(at),
         }
     }
@@ -946,15 +983,39 @@ mod tests {
 
     #[test]
     fn the_credential_epoch_signal_is_an_explicit_choice_and_renders_as_its_token() {
-        assert!(CredentialEpochSignal::NewEpochMinted.is_new_epoch());
+        assert!(CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).is_new_epoch());
         assert!(!CredentialEpochSignal::NoNewEpoch.is_new_epoch());
         assert_eq!(
-            CredentialEpochSignal::NewEpochMinted.to_string(),
+            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).minted_epoch(),
+            Some(CredentialEpoch(2))
+        );
+        assert_eq!(
+            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).to_string(),
             "new-epoch-minted"
         );
         assert_eq!(
             CredentialEpochSignal::NoNewEpoch.to_string(),
             "no-new-epoch"
+        );
+        assert!(serde_json::from_str::<CredentialEpochSignal>(r#""new-epoch-minted""#).is_err());
+        assert_eq!(
+            serde_json::from_str::<CredentialEpochSignal>(r#"{"new-epoch-minted":2}"#).unwrap(),
+            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2))
+        );
+        assert!(
+            serde_json::from_str::<CredentialEpochSignal>(r#"{"new-epoch-minted":0}"#).is_err()
+        );
+        let mut zero = well_formed(State::Suspended, State::Active, 10);
+        zero.credential_epoch = CredentialEpochSignal::NewEpochMinted(CredentialEpoch(0));
+        assert!(
+            matches!(
+                check_transition(&zero),
+                Err(TenancyError::RecordMalformed {
+                    field: "credential_epoch",
+                    ..
+                })
+            ),
+            "in-memory epoch 0 must refuse so a recorded history cannot serialize what restore rejects"
         );
     }
 
@@ -968,5 +1029,77 @@ mod tests {
                 .name()
                 .is_none()
         );
+    }
+
+    fn assert_history_round_trips(history: &LifecycleHistory) {
+        let encoded = serde_json::to_string(history).unwrap();
+        let restored: LifecycleHistory = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, *history);
+    }
+
+    #[test]
+    fn remediation_idten_04_history_rejects_foreign_application_without_mutation() {
+        let mut history = LifecycleHistory::new(application());
+        assert_eq!(
+            history.record(well_formed(State::Proposed, State::InReview, 100)),
+            Ok(())
+        );
+        let before = history.clone();
+
+        let mut foreign = well_formed(State::InReview, State::Active, 200);
+        foreign.application = ApplicationId::new("app-foreign").unwrap();
+
+        assert_eq!(
+            history.check(&foreign),
+            Err(TenancyError::LifecycleTransitionApplicationMismatch {
+                history: application(),
+                presented: foreign.application.clone(),
+            })
+        );
+        assert_eq!(
+            history.record(foreign),
+            Err(TenancyError::LifecycleTransitionApplicationMismatch {
+                history: application(),
+                presented: ApplicationId::new("app-foreign").unwrap(),
+            })
+        );
+        assert_eq!(history, before);
+
+        let mut empty = LifecycleHistory::new(application());
+        let empty_before = empty.clone();
+        let mut first_foreign = well_formed(State::Proposed, State::InReview, 1);
+        first_foreign.application = ApplicationId::new("app-foreign").unwrap();
+        assert!(empty.record(first_foreign).is_err());
+        assert_eq!(empty, empty_before);
+    }
+
+    #[test]
+    fn remediation_idten_04_accepted_histories_round_trip() {
+        let mut history = LifecycleHistory::new(application());
+        assert_history_round_trips(&history);
+
+        let path = [
+            (State::Proposed, State::InReview),
+            (State::InReview, State::Active),
+            (State::Active, State::Restricted),
+            (State::Restricted, State::Active),
+            (State::Active, State::Suspended),
+            (State::Suspended, State::Restricted),
+            (State::Restricted, State::Suspended),
+            (State::Suspended, State::Active),
+            (State::Active, State::Decommissioning),
+            (State::Decommissioning, State::Tombstoned),
+        ];
+        for (index, (from, to)) in path.into_iter().enumerate() {
+            let at = 100 + index as u64;
+            assert_eq!(
+                history.record(well_formed(from, to, at)),
+                Ok(()),
+                "{from} -> {to}"
+            );
+            assert_history_round_trips(&history);
+        }
+        assert_eq!(history.current_state(), State::Tombstoned);
+        assert_eq!(history.transitions().len(), path.len());
     }
 }

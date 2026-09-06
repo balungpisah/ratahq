@@ -1,13 +1,16 @@
 //! Extraction: the operator-token gate, and JSON/query decoding that reports failures in
 //! the same problem shape as everything else.
 
+use std::collections::BTreeSet;
+
 use axum::{
     Json,
-    extract::{FromRequest, FromRequestParts, Query, Request, rejection::JsonRejection},
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, rejection::JsonRejection},
     http::{HeaderName, StatusCode, header, header::AUTHORIZATION, request::Parts},
 };
 use ratahq_store::Store;
 use serde::de::DeserializeOwned;
+use subtle::ConstantTimeEq;
 
 use crate::{AppState, error::ApiError};
 
@@ -145,21 +148,17 @@ where
     }
 }
 
-/// Compare two byte strings without an early exit on the first differing byte.
+/// Compare two byte strings with `subtle::ConstantTimeEq`.
 ///
-/// Honest limit: this leaks the *length* of the presented token by returning immediately on
-/// a length mismatch, exactly as a fixed-length digest comparison would not. That is
-/// acceptable for a localhost operator token of at least 16 bytes and is not a claim about
-/// the cryptographic stack this repository will eventually adopt.
+/// Length mismatch returns false immediately: presented-token length is already visible at
+/// parse. The selected stack forbids a hand-written comparison loop, so this extractor uses
+/// the same maintained primitive as `ratahq-authn`. That is not a claim that a timing oracle
+/// was observed here.
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let mut difference: u8 = 0;
-    for (a, b) in left.iter().zip(right.iter()) {
-        difference |= a ^ b;
-    }
-    difference == 0
+    left.ct_eq(right).into()
 }
 
 impl<S> FromRequestParts<AppState<S>> for OperatorAuth
@@ -252,7 +251,11 @@ fn map_json_rejection(rejection: JsonRejection) -> ApiError {
     }
 }
 
-/// `Query<T>` with the same treatment.
+/// `Query<T>` with the same problem envelope as JSON bodies.
+///
+/// Duplicate query keys are refused after percent-decoding the key. Last-wins and first-wins
+/// coalescing are not used: `purpose=a&purpose=b` and `purpose=a&pur%70ose=b` are both
+/// `malformed-request`. Invalid percent-encoding is refused before serde sees the string.
 #[derive(Debug)]
 pub struct ApiQuery<T>(pub T);
 
@@ -264,6 +267,7 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        validate_query_string(parts.uri.query())?;
         let Query(value) =
             Query::<T>::from_request_parts(parts, state)
                 .await
@@ -271,5 +275,153 @@ where
                     reason: rejection.body_text(),
                 })?;
         Ok(Self(value))
+    }
+}
+
+/// `Path<T>` whose rejection is this crate's problem body rather than axum's plain-text
+/// rejection. Invalid percent-encoding or non-UTF-8 in a path segment (`%FF`) is a
+/// `malformed-request` inside the typed envelope, with the request ID, like every other refusal.
+#[derive(Debug)]
+pub struct ApiPath<T>(pub T);
+
+impl<T, S> FromRequestParts<S> for ApiPath<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(value) =
+            Path::<T>::from_request_parts(parts, state)
+                .await
+                .map_err(|rejection| ApiError::MalformedRequest {
+                    reason: rejection.body_text(),
+                })?;
+        Ok(Self(value))
+    }
+}
+
+fn malformed_query(reason: impl Into<String>) -> ApiError {
+    ApiError::MalformedRequest {
+        reason: reason.into(),
+    }
+}
+
+/// Refuse non-ASCII, invalid `%` sequences, empty keys, and duplicate keys (decoded).
+pub(crate) fn validate_query_string(query: Option<&str>) -> Result<(), ApiError> {
+    let Some(query) = query else {
+        return Ok(());
+    };
+    if query.is_empty() {
+        return Ok(());
+    }
+    if !query.is_ascii() {
+        return Err(malformed_query(
+            "query string is not valid percent-encoding".to_owned(),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            return Err(malformed_query("query field is missing a name".to_owned()));
+        }
+        let (raw_key, raw_value) = pair
+            .split_once('=')
+            .map_or((pair, None), |(key, value)| (key, Some(value)));
+        if raw_key.is_empty() {
+            return Err(malformed_query("query field is missing a name".to_owned()));
+        }
+        let key = decode_form_component(raw_key)?;
+        if let Some(value) = raw_value {
+            decode_form_component(value)?;
+        }
+        if !seen.insert(key.clone()) {
+            return Err(malformed_query(format!(
+                "query field {key} must appear exactly once"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn decode_form_component(raw: &str) -> Result<String, ApiError> {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let high = bytes.get(index + 1).copied().and_then(hex_nibble);
+                let low = bytes.get(index + 2).copied().and_then(hex_nibble);
+                let (Some(high), Some(low)) = (high, low) else {
+                    return Err(malformed_query(
+                        "query string is not valid percent-encoding".to_owned(),
+                    ));
+                };
+                decoded.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded)
+        .map_err(|_| malformed_query("query string is not valid percent-encoding".to_owned()))
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod query_string_tests {
+    use super::validate_query_string;
+
+    #[test]
+    fn duplicate_query_keys_are_refused_after_percent_decoding() {
+        assert!(validate_query_string(None).is_ok());
+        assert!(validate_query_string(Some("")).is_ok());
+        assert!(validate_query_string(Some("purpose=living_record&recipient=room-one")).is_ok());
+        assert!(validate_query_string(Some("purpose=living_record&purpose=safety")).is_err());
+        assert!(
+            validate_query_string(Some("purpose=living_record&purpose=living_record")).is_err()
+        );
+        assert!(validate_query_string(Some("purpose=living_record&pur%70ose=safety")).is_err());
+        assert!(validate_query_string(Some("period_starts_at_unix_seconds=%zz")).is_err());
+        assert!(validate_query_string(Some("purpose=%")).is_err());
+        assert!(validate_query_string(Some("=missing-name")).is_err());
+        assert!(validate_query_string(Some("purpose=living_record&")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod operator_token_compare_tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn remediation_sec_risk_03_operator_token_compare_is_exact_equality() {
+        assert!(constant_time_eq(
+            b"secret-token-value",
+            b"secret-token-value"
+        ));
+        assert!(!constant_time_eq(
+            b"secret-token-value",
+            b"secret-token-valuf"
+        ));
+        assert!(!constant_time_eq(b"short", b"much-longer-value"));
+        assert!(constant_time_eq(&[], &[]));
+        assert!(!constant_time_eq(&[], b"x"));
     }
 }

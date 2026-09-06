@@ -156,16 +156,37 @@ groups:
 
   - name: ratahq-contextual-orientation
     rules:
-      # The v1 service must always abstain. A non-abstaining response cannot be observed through
-      # metrics alone; this rule exists so the deployment does not silently lack the control the
-      # runbook demands. Pair it with a synthetic probe that asserts
-      # `contextual_orientation.outcome.reason == "propagation-not-authorized"` on a known operation.
+      # Pair with scripts/development/contextual-abstention-probe.sh. The probe exports
+      # ratahq_contextual_probe_abstained 1 when the current public contract abstains, 0 when
+      # a response violates abstention. Separate rules cover missing, violating, and stale series.
       - alert: RataHQContextualProbeMissing
-        expr: absent(ratahq_contextual_probe_abstained)
+        expr: absent(ratahq_contextual_probe_abstained) or absent(ratahq_contextual_probe_last_run_unix_seconds)
         for: 30m
         labels:
           severity: warn
         annotations:
           summary: "No synthetic probe is asserting contextual-orientation abstention"
           description: "Deploy the probe and export ratahq_contextual_probe_abstained{instance} = 1 when the abstention holds, 0 otherwise."
+          runbook: operations/production-consumer-v1.md#deferred-contextual-orientation-release-authority
+
+      - alert: RataHQContextualProbeViolation
+        expr: ratahq_contextual_probe_abstained == 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "Synthetic probe observed a non-abstaining contextual orientation response"
+          description: "The current public contract must abstain. A 0 series is a product-invariant violation, not a missing scrape."
+          runbook: operations/production-consumer-v1.md#deferred-contextual-orientation-release-authority
+
+      - alert: RataHQContextualProbeStale
+        # Probe execution age, not sample age: a textfile that keeps being scraped after the
+        # prober stopped running would otherwise look fresh forever.
+        expr: time() - ratahq_contextual_probe_last_run_unix_seconds > 600
+        for: 0m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Contextual abstention probe is stale"
+          description: "The probe last completed a decision more than ten minutes ago. Treat this as a prober outage, distinct from a 0 violation."
           runbook: operations/production-consumer-v1.md#deferred-contextual-orientation-release-authority

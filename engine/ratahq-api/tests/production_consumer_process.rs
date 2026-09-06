@@ -54,6 +54,68 @@ static JOURNEY_LOCK: Mutex<()> = Mutex::new(());
 const PUBLIC_ISSUER: &str = "https://api.ratahq.test";
 const PUBLIC_AUDIENCE: &str = "ratahq-consumer-api";
 
+/// Generates rehearsal-only material from the same typed constructors used by the process
+/// tests. An external destination is optional; otherwise the test allocates and removes a private
+/// temporary directory. No deployment credential is a source.
+#[test]
+fn generate_synthetic_version_compatibility_fixture() {
+    let external = std::env::var_os("RATAHQ_SYNTHETIC_FIXTURE_DIR").map(PathBuf::from);
+    let root = external.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "ratahq-synthetic-fixture-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    });
+    if external.is_none() {
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    assert!(root.is_dir(), "fixture destination is not a directory");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let config_path = write_fixture_files(&root, "0.0.0.0:8791", &Names::new("compat"), now);
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["custody_bundle"]["path"] = json!("/run/secrets/ratahq/custody.json");
+    config["genesis_plan"]["path"] = json!("/run/config/ratahq/genesis-plan.json");
+    config["management_bootstrap"]["path"] = json!("/run/secrets/ratahq/management-bootstrap.json");
+    fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let files: BTreeSet<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        files,
+        [
+            "custody.json".to_owned(),
+            "genesis-plan.json".to_owned(),
+            "management-bootstrap.json".to_owned(),
+            "runtime.json".to_owned(),
+        ]
+        .into_iter()
+        .collect()
+    );
+    for file in &files {
+        let bytes = fs::read(root.join(file)).unwrap();
+        let _: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!bytes.is_empty());
+    }
+    if external.is_none() {
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 #[derive(Clone)]
 struct Names {
     suffix: &'static str,
@@ -212,13 +274,6 @@ impl Fixture {
                 .await
                 .unwrap();
             let operator = OperatorPrincipal::new(self.names.operator.clone()).unwrap();
-            assert!(
-                store
-                    .get_registry_snapshot(&operator)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
             assert!(
                 store
                     .get_service_snapshot(&operator)
@@ -639,8 +694,8 @@ fn onboard_second(fixture: &Fixture, manager: &str, key: &str) -> HttpResponse {
 
 fn typed_claim(key: &str, variant: u32) -> Value {
     json!({
-        "raya_act": "mandate_accounted",
-        "rung": "role",
+        "signal_type": "community:accounted-role/v1",
+        "category": "role",
         "intended_use": "living_record",
         "authority": "app",
         "subject": "alice",
@@ -941,6 +996,9 @@ fn process_proves_result_retry_conflict_restart_and_recovery() {
     assert_eq!(dispute.body, dispute_after_database_restart.body);
 
     fixture.stop_database_while_serving();
+    // An idempotent command consults the durable operation ledger before it mutates anything.
+    // During an outage that read-only lookup refuses, the live state is untouched and nothing
+    // poisons, so the same instance recovers readiness once the database returns.
     let operation_b_body = serde_json::to_vec(&typed_claim("operation-b-j3", 3)).unwrap();
     let operation_b_during_outage = request_with_command_headers(
         &fixture.address,
@@ -955,6 +1013,35 @@ fn process_proves_result_retry_conflict_restart_and_recovery() {
         operation_b_during_outage.is_err()
             || operation_b_during_outage.is_ok_and(|response| response.status != 200),
         "database-outage operation was reported successful before durable reconciliation"
+    );
+    fixture.start_database();
+    fixture.wait_for_api_readiness();
+
+    // A durable write with no read-only preflight (token exchange) attempted against a stopped
+    // database poisons the instance, which exits so that a restart settles durable truth.
+    fixture.stop_database_while_serving();
+    let assertion_during_outage = json!({
+        "client_id": fixture.names.consumer_client,
+        "client_assertion_type": CLIENT_ASSERTION_TYPE,
+        "client_assertion": jwt(
+            &fixture.names.consumer_client,
+            "consumer-key",
+            12,
+            "consumer-j3-outage",
+            fixture.now,
+        ),
+    });
+    let token_during_outage = request(
+        &fixture.address,
+        "POST",
+        "/api/v1/token",
+        None,
+        Some(&serde_json::to_vec(&assertion_during_outage).unwrap()),
+    );
+    assert!(
+        token_during_outage.is_err()
+            || token_during_outage.is_ok_and(|response| response.status != 200),
+        "database-outage token exchange was reported successful"
     );
     fixture.wait_for_poison_exit();
     fixture.start_database();
@@ -1669,7 +1756,6 @@ fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_operations: 128,
             max_assertion_replays: 128,
             max_tokens: 128,
         },
@@ -1747,7 +1833,7 @@ fn write_fixture_files(root: &Path, address: &str, names: &Names, now: u64) -> P
         "directory_snapshot": hex(&[5; 32]),
         "registry_snapshot": hex(&[6; 32]),
         "session_signing_key_id": "session-key.v1",
-        "handle_derivation_key": format!("handle-key-{}", names.suffix),
+        "handle_derivation_key": format!("handle-key-fixture-{}", names.suffix),
     }))
     .unwrap();
     fs::write(&custody_path, &custody_bytes).unwrap();

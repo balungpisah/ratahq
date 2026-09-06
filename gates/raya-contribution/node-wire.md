@@ -1,13 +1,14 @@
-# Gates: raya wire integration
+# Gates: Contribution wire integration
 
-Scope: Integrate the Gap 1 and Gap 2 implementation.
+Scope: Integrate the platform-neutral wire and lossless Passport behaviors described in
+`leaf-wire-counts.md`. Evidence was observed by Main on 2026-09-05.
 
-- [x] I1: The wire/counts leaf is fully met.
-  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/raya-contribution/leaf-wire-counts.md
-  EXPECT: /ALL MET/
-  EVIDENCE: gates/raya-contribution/leaf-wire-counts.md: 7 gates | ALL MET (7 met)
+- [x] I1: Management-scoped authority, contribution command ceremony, and lossless pagination compose through the supported consumer surface.
+  CHECK: bash scripts/production-consumer/check-contribution-authority.sh
+  EXPECT: /PRODUCTION_CONTRIBUTION_AUTHORITY_OK/
+  EVIDENCE: 2026-09-05 — Main ran `bash scripts/production-consumer/check-contribution-authority.sh`: OK (`PRODUCTION_CONTRIBUTION_AUTHORITY_OK`); exact tests cover management onboarding without authority widening, `wire_ceremony`, and `platform_signals_are_lossless_and_paginate_by_stable_claim_id`.
 
-- [x] I2: The affected service and API in-memory suites pass; DB-backed process suites are retained for the root workspace gate.
-  CHECK: cargo test --locked --manifest-path engine/Cargo.toml -p ratahq-service && cargo test --locked --manifest-path engine/Cargo.toml -p ratahq-api --lib --test consumer_api --test consumer_boundary_http --test raya_contribution_seam --test operator_shell
-  EXPECT: /test result: ok/
-  EVIDENCE: {"code":null,"duration_ms":30,"event":"http-request","level":"info","method":"POST","request_id":"rqh-000000000000008d","route":"/api/v1/token","status":200,"ts":1788513707.427731} | {"code":"claim-no
+- [x] I2: The complete targeted API contribution seam suite passes.
+  CHECK: cargo test --manifest-path engine/Cargo.toml -p ratahq-api --test raya_contribution_seam
+  EXPECT: /test result: ok\. 20 passed/
+  EVIDENCE: 2026-09-05 — Main ran `cargo test -p ratahq-api --test raya_contribution_seam` from the engine workspace: 20 passed.

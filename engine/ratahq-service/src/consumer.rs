@@ -28,8 +28,8 @@ use ratahq_tenancy::{
 
 use crate::{
     client_auth::{
-        AuthorizedWorkload, ClientAssertionRequest, LifecycleExpectation, OperationPreparation,
-        RegisteredWorkloadClient, RetentionPolicy, TokenEntropy, TokenOutcome, WorkloadGrant,
+        AuthorizedWorkload, ClientAssertionRequest, LifecycleExpectation, RegisteredWorkloadClient,
+        RetentionPolicy, TokenEntropy, TokenOutcome, WorkloadGrant,
     },
     error::ServiceError,
     service::RataHqService,
@@ -232,8 +232,8 @@ pub struct ConsumerSubmissionCommand {
     pub evidence: Vec<SignedControlReceipt>,
 }
 
-/// Closed contribution vocabulary agreed with raya. These are authoritative input semantics;
-/// the legacy observation pair's affirmative/adverse integers are deliberately absent.
+/// Reusable signal categories. A category constrains source/evidence semantics; the separately
+/// persisted `signal_type` carries each platform's versioned local meaning.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContributionClaimType {
@@ -248,6 +248,11 @@ pub enum ContributionClaimType {
     Acknowledgment,
     TaskCompletion,
     Fulfilment,
+    Observation,
+    Reaction,
+    SelfDeclaration,
+    Credential,
+    Interpretation,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -257,6 +262,9 @@ pub enum ContributionEvidenceKind {
     HumanTestimony,
     HumanTestimonyReviewed,
     ReviewedOutcome,
+    SelfDeclared,
+    PlatformIssuedCredential,
+    DerivedInterpretation,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -274,6 +282,7 @@ pub enum TestimonyVantage {
     Opinion,
     Unstated,
     Witnessed,
+    Inferred,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -300,13 +309,20 @@ pub struct ContributionPeriod {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct OccupationalDomain {
+pub struct ContributionDomain {
     pub id: String,
     pub version: String,
 }
 
-/// Affected parties are never guessed. Raya cannot derive them at echo time, so its adapter
-/// records that unavailability explicitly instead of turning absence into an empty fact.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionIncentiveContext {
+    pub mechanisms: Vec<String>,
+    pub description: String,
+}
+
+/// Affected parties are never guessed. A platform that cannot derive them records that
+/// unavailability explicitly instead of turning absence into an empty fact.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum AffectedParties {
@@ -348,11 +364,12 @@ pub struct ContributionClaimEnvelope {
 #[serde(deny_unknown_fields)]
 pub struct TypedContributionClaim {
     pub claim_id: String,
+    pub signal_type: String,
     pub evidence_kind: ContributionEvidenceKind,
-    pub claim_type: ContributionClaimType,
+    pub category: ContributionClaimType,
     pub origin: ContributionOrigin,
     pub envelope: ContributionClaimEnvelope,
-    pub domain: Option<OccupationalDomain>,
+    pub domain: Option<ContributionDomain>,
     pub claim_text: Option<String>,
     pub basis: Option<String>,
     pub modifier: Option<String>,
@@ -363,6 +380,8 @@ pub struct TypedContributionClaim {
     pub period: Option<ContributionPeriod>,
     pub assisted_by: Option<String>,
     pub supersedes: Option<String>,
+    pub value: Option<serde_json::Value>,
+    pub incentive_context: Option<ContributionIncentiveContext>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -393,6 +412,10 @@ struct StoredContributionClaim {
     claim: TypedContributionClaim,
     participation_epoch: u64,
     state: ContributionClaimState,
+    /// Orthogonal to substantive eligibility: `true` means a Finality event has been applied and
+    /// the record refuses further lifecycle. `state == Final` is only ever written together with
+    /// `finalized == true`; a record that says otherwise is not this format.
+    finalized: bool,
     lifecycle_event_ids: Vec<String>,
 }
 
@@ -455,6 +478,9 @@ pub struct LifecycleEventResult {
     pub state: ContributionClaimState,
 }
 
+pub const DEFAULT_PASSPORT_LIMIT: u16 = 50;
+pub const MAX_PASSPORT_LIMIT: u16 = 200;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerPresentedProjectionRequest {
@@ -463,15 +489,23 @@ pub struct OwnerPresentedProjectionRequest {
     pub purpose: ContributionPurpose,
     pub recipient: String,
     pub period: ContributionPeriod,
+    pub after_claim_id: Option<String>,
+    pub limit: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct DomainContributionCounts {
-    pub affirmation: u32,
-    pub attestation: u32,
-    pub endorsement: u32,
-    pub participation: u32,
+pub struct SignalTypeCounts {
+    pub active: u32,
+    pub disputed: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PassportSignal {
+    pub claim: TypedContributionClaim,
+    pub state: ContributionClaimState,
+    pub finalized: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -493,7 +527,9 @@ pub struct PassportProjection {
     pub purpose: ContributionPurpose,
     pub recipient: String,
     pub period: ContributionPeriod,
-    pub counts_by_domain: BTreeMap<String, DomainContributionCounts>,
+    pub signals: Vec<PassportSignal>,
+    pub counts_by_type: BTreeMap<String, SignalTypeCounts>,
+    pub next_cursor: Option<String>,
     pub coverage_states: Vec<ContributionCoverageState>,
 }
 
@@ -631,6 +667,55 @@ pub struct OperationView<T> {
     /// Exact canonical bytes durably sealed for this operation. Exact replay returns these
     /// bytes, not a newly formatted approximation.
     pub result_bytes: Vec<u8>,
+}
+
+/// An authorized, validated command and its canonical durable intent. Only this module can
+/// construct one; persistence checks its immutable operation row before staging the command.
+pub(crate) struct PreparedConsumerOperation<C> {
+    command: C,
+    intent: ConsumerOperationIntent,
+}
+
+impl<C> PreparedConsumerOperation<C> {
+    pub(crate) fn key(&self) -> &ratahq_store::OperationKey {
+        &self.intent.key
+    }
+
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.intent.fingerprint
+    }
+}
+
+struct ConsumerOperationIntent {
+    workload: AuthorizedWorkload,
+    key: ratahq_store::OperationKey,
+    operation_id: String,
+    fingerprint: String,
+}
+
+impl ConsumerOperationIntent {
+    fn new(
+        workload: AuthorizedWorkload,
+        kind: &str,
+        idempotency_key: &str,
+        fingerprint: String,
+    ) -> Self {
+        let operation_id = operation_key(&workload, kind, idempotency_key);
+        let key = ratahq_store::OperationKey {
+            client_id: workload.client_id.clone(),
+            application_id: workload.application_id.clone(),
+            tenant_id: workload.tenant_id.clone(),
+            api_major: "1".to_owned(),
+            operation_kind: kind.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        Self {
+            workload,
+            key,
+            operation_id,
+            fingerprint,
+        }
+    }
 }
 
 impl RataHqService {
@@ -791,17 +876,120 @@ impl RataHqService {
             .issue_registered_token(&authenticated, entropy, now)?)
     }
 
-    pub fn onboard_workload(
-        &mut self,
+    pub(crate) fn prepare_onboarding(
+        &self,
         presented_token: &str,
         command: ManagementOnboardingCommand,
         now: u64,
-    ) -> Result<OperationView<OnboardingResult>, ServiceError> {
-        self.client_authority_mut().observe_service_time(now)?;
+    ) -> Result<PreparedConsumerOperation<ManagementOnboardingCommand>, ServiceError> {
         check_command(&command.idempotency_key, &command)?;
         let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        let fingerprint = fingerprint(&command)?;
-        let operation_key = operation_key(&manager, "onboard", &command.idempotency_key);
+        let intent = ConsumerOperationIntent::new(
+            manager,
+            "onboard",
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation { command, intent })
+    }
+
+    pub(crate) fn prepare_client_lifecycle(
+        &self,
+        presented_token: &str,
+        command: ClientLifecycleCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<ClientLifecycleCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        crate::client_auth::validate_consumer_identifier(&command.client_id)?;
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        if command.client_id == manager.client_id {
+            return consumer_refusal(
+                "client-lifecycle-self-refused",
+                "a bearer cannot rotate or revoke its own authority",
+            );
+        }
+        let intent = ConsumerOperationIntent::new(
+            manager,
+            "client-lifecycle",
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation { command, intent })
+    }
+
+    pub(crate) fn prepare_trust_input(
+        &self,
+        presented_token: &str,
+        command: ConsumerSubmissionCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<ConsumerSubmissionCommand>, ServiceError> {
+        check_submission(&command)?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let grant =
+            self.client_authority()
+                .grant(&workload.client_id)
+                .ok_or(ServiceError::ClientAuth(
+                    crate::client_auth::ClientAuthError::InvalidGrant,
+                ))?;
+        if command.expected_grant_epoch != grant.grant_epoch {
+            return consumer_refusal("authority-stale", "the expected grant epoch is not current");
+        }
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            "submit",
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation { command, intent })
+    }
+
+    pub(crate) fn prepare_typed_claim(
+        &self,
+        presented_token: &str,
+        mut command: SubmitTypedClaimCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<SubmitTypedClaimCommand>, ServiceError> {
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        stamp_workload_provenance(&mut command.claim, &workload);
+        check_command(&command.idempotency_key, &command)?;
+        validate_typed_claim(&command.claim)?;
+        // Receipt time is transport metadata; provenance and semantic claim content are bound.
+        let fingerprint = fingerprint(&(command.expected_participation_epoch, &command.claim))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            "typed-claim",
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation { command, intent })
+    }
+
+    pub(crate) fn prepare_contribution_lifecycle_event(
+        &self,
+        presented_token: &str,
+        command: SubmitLifecycleEventCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<SubmitLifecycleEventCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        validate_lifecycle_event(&command.event)?;
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            "lifecycle-event",
+            &command.idempotency_key,
+            lifecycle_fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation { command, intent })
+    }
+
+    pub(crate) fn onboard_workload(
+        &mut self,
+        prepared: PreparedConsumerOperation<ManagementOnboardingCommand>,
+        now: u64,
+    ) -> Result<OperationView<OnboardingResult>, ServiceError> {
+        let PreparedConsumerOperation { command, intent } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let operation_key = &intent.operation_id;
         let authority_bytes = self
             .client_authority()
             .onboarding_package(&command.application_id)
@@ -814,31 +1002,6 @@ impl RataHqService {
             return consumer_refusal(
                 "application-onboarding-not-approved",
                 "requested application does not match its approved package",
-            );
-        }
-        if self
-            .client_authority()
-            .operation_matches(&operation_key, &fingerprint)?
-        {
-            let result = OnboardingResult {
-                operation_id: operation_key.clone(),
-                client_id: onboarding.registration.client_id.clone(),
-                workload_id: onboarding.registration.workload_id.clone(),
-                application_id: command.application_id.clone(),
-                tenant_id: onboarding.registration.tenant_id.clone(),
-            };
-            return store_view(
-                self,
-                StoreViewContext {
-                    workload: &manager,
-                    operation_kind: "onboard",
-                    idempotency_key: &command.idempotency_key,
-                    created_at_unix_seconds: command.created_at_unix_seconds,
-                    now,
-                    operation_id: operation_key,
-                    fingerprint,
-                },
-                result,
             );
         }
 
@@ -941,42 +1104,18 @@ impl RataHqService {
             application_id: registered_application,
             tenant_id: registered_tenant,
         };
-        store_view(
-            self,
-            StoreViewContext {
-                workload: &manager,
-                operation_kind: "onboard",
-                idempotency_key: &command.idempotency_key,
-                created_at_unix_seconds: command.created_at_unix_seconds,
-                now,
-                operation_id: operation_key,
-                fingerprint,
-            },
-            result,
-        )
+        store_view(self, intent, command.created_at_unix_seconds, now, result)
     }
 
-    pub fn manage_client_lifecycle(
+    pub(crate) fn manage_client_lifecycle(
         &mut self,
-        presented_token: &str,
-        command: ClientLifecycleCommand,
+        prepared: PreparedConsumerOperation<ClientLifecycleCommand>,
         now: u64,
     ) -> Result<OperationView<ClientLifecycleResult>, ServiceError> {
+        let PreparedConsumerOperation { command, intent } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
-        check_command(&command.idempotency_key, &command)?;
-        crate::client_auth::validate_consumer_identifier(&command.client_id)?;
-        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        if command.client_id == manager.client_id {
-            return consumer_refusal(
-                "client-lifecycle-self-refused",
-                "a bearer cannot rotate or revoke its own authority",
-            );
-        }
-        let fingerprint = fingerprint(&command)?;
-        let operation_id = operation_key(&manager, "client-lifecycle", &command.idempotency_key);
-        let exact_replay = self
-            .client_authority()
-            .operation_matches(&operation_id, &fingerprint)?;
+        let manager = &intent.workload;
+        let operation_id = &intent.operation_id;
         let expectation = LifecycleExpectation {
             client_id: command.client_id.clone(),
             tenant_id: manager.tenant_id.clone(),
@@ -988,47 +1127,14 @@ impl RataHqService {
             ClientLifecycleAction::RotateKey {
                 key_id,
                 verifying_key,
-            } => {
-                let next_key_epoch = command
-                    .expected_key_epoch
-                    .checked_add(1)
-                    .ok_or(crate::client_auth::ClientAuthError::LifecycleEpochExhausted)?;
-                if exact_replay {
-                    (
-                        command.expected_client_epoch,
-                        next_key_epoch,
-                        command.expected_grant_epoch,
-                        true,
-                    )
-                } else {
-                    self.client_authority_mut().rotate_registered_key(
-                        &expectation,
-                        key_id.clone(),
-                        *verifying_key,
-                    )?
-                }
-            }
-            ClientLifecycleAction::DisableAuthority => {
-                let next_client_epoch = command
-                    .expected_client_epoch
-                    .checked_add(1)
-                    .ok_or(crate::client_auth::ClientAuthError::LifecycleEpochExhausted)?;
-                let next_grant_epoch = command
-                    .expected_grant_epoch
-                    .checked_add(1)
-                    .ok_or(crate::client_auth::ClientAuthError::LifecycleEpochExhausted)?;
-                if exact_replay {
-                    (
-                        next_client_epoch,
-                        command.expected_key_epoch,
-                        next_grant_epoch,
-                        false,
-                    )
-                } else {
-                    self.client_authority_mut()
-                        .disable_registered_authority(&expectation)?
-                }
-            }
+            } => self.client_authority_mut().rotate_registered_key(
+                &expectation,
+                key_id.clone(),
+                *verifying_key,
+            )?,
+            ClientLifecycleAction::DisableAuthority => self
+                .client_authority_mut()
+                .disable_registered_authority(&expectation)?,
         };
         let result = ClientLifecycleResult {
             operation_id: operation_id.clone(),
@@ -1039,44 +1145,18 @@ impl RataHqService {
             grant_epoch,
             enabled,
         };
-        store_view(
-            self,
-            StoreViewContext {
-                workload: &manager,
-                operation_kind: "client-lifecycle",
-                idempotency_key: &command.idempotency_key,
-                created_at_unix_seconds: command.created_at_unix_seconds,
-                now,
-                operation_id,
-                fingerprint,
-            },
-            result,
-        )
+        store_view(self, intent, command.created_at_unix_seconds, now, result)
     }
 
-    pub fn submit_trust_input(
+    pub(crate) fn submit_trust_input(
         &mut self,
-        presented_token: &str,
-        command: ConsumerSubmissionCommand,
+        prepared: PreparedConsumerOperation<ConsumerSubmissionCommand>,
         now: u64,
     ) -> Result<OperationView<TrustResult>, ServiceError> {
+        let PreparedConsumerOperation { command, intent } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
-        check_submission(&command)?;
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        let grant =
-            self.client_authority()
-                .grant(&workload.client_id)
-                .ok_or(ServiceError::ClientAuth(
-                    crate::client_auth::ClientAuthError::InvalidGrant,
-                ))?;
-        if command.expected_grant_epoch != grant.grant_epoch {
-            return consumer_refusal("authority-stale", "the expected grant epoch is not current");
-        }
-
-        let fingerprint = fingerprint(&command)?;
-        let operation_key = operation_key(&workload, "submit", &command.idempotency_key);
-        self.client_authority()
-            .operation_matches(&operation_key, &fingerprint)?;
+        let workload = &intent.workload;
+        let operation_key = &intent.operation_id;
         let authority_bytes = self
             .client_authority()
             .application_authority(&workload.application_id)
@@ -1138,82 +1218,20 @@ impl RataHqService {
             manifest,
             contextual_orientation,
         };
-        store_view(
-            self,
-            StoreViewContext {
-                workload: &workload,
-                operation_kind: "submit",
-                idempotency_key: &command.idempotency_key,
-                created_at_unix_seconds: command.created_at_unix_seconds,
-                now,
-                operation_id: operation_key,
-                fingerprint,
-            },
-            result,
-        )
+        store_view(self, intent, command.created_at_unix_seconds, now, result)
     }
 
-    pub fn submit_typed_claim(
+    pub(crate) fn submit_typed_claim(
         &mut self,
-        presented_token: &str,
-        command: SubmitTypedClaimCommand,
+        prepared: PreparedConsumerOperation<SubmitTypedClaimCommand>,
         now: u64,
     ) -> Result<OperationView<TypedClaimResult>, ServiceError> {
+        let PreparedConsumerOperation { command, intent } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
-        check_command(&command.idempotency_key, &command)?;
-        validate_typed_claim(&command.claim)?;
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        // Receipt time is assigned by this service and therefore differs across retries. The
-        // semantic command is the expected stream epoch plus the translated Raya record.
-        let fingerprint = fingerprint(&(command.expected_participation_epoch, &command.claim))?;
-        let operation_id = operation_key(&workload, "typed-claim", &command.idempotency_key);
-        let exact_replay = self
-            .client_authority()
-            .operation_matches(&operation_id, &fingerprint)?;
-        let operation_created_at = if exact_replay {
-            self.client_authority()
-                .operation_created_at(&operation_id)
-                .ok_or_else(|| ServiceError::StartRefused {
-                    detail: "typed-claim replay result exists without operation metadata"
-                        .to_owned(),
-                })?
-        } else {
-            now
-        };
-        let claim_key = contribution_key(&workload, &command.claim.claim_id);
-        let subject_epoch_key = contribution_key(&workload, &command.claim.envelope.subject);
-
-        if exact_replay {
-            let stored: StoredContributionClaim = decode(
-                self.client_authority()
-                    .contribution_claim(&claim_key)
-                    .ok_or_else(|| ServiceError::StartRefused {
-                        detail: "typed-claim replay result exists without its authoritative claim"
-                            .to_owned(),
-                    })?,
-            )?;
-            return store_view(
-                self,
-                StoreViewContext {
-                    workload: &workload,
-                    operation_kind: "typed-claim",
-                    idempotency_key: &command.idempotency_key,
-                    created_at_unix_seconds: operation_created_at,
-                    now,
-                    operation_id: operation_id.clone(),
-                    fingerprint,
-                },
-                TypedClaimResult {
-                    operation_id,
-                    claim_id: stored.claim.claim_id,
-                    participation_epoch: stored.participation_epoch,
-                    // The operation result is an immutable admission receipt. Later lifecycle
-                    // events change the claim's current state, but cannot rewrite the bytes
-                    // returned by an exact retry of this typed-claim command.
-                    state: ContributionClaimState::Active,
-                },
-            );
-        }
+        let workload = &intent.workload;
+        let operation_id = &intent.operation_id;
+        let claim_key = contribution_key(workload, &command.claim.claim_id);
+        let subject_epoch_key = contribution_key(workload, &command.claim.envelope.subject);
 
         self.client_authority_mut()
             .establish_contribution_subject_epoch(
@@ -1238,6 +1256,7 @@ impl RataHqService {
             claim: command.claim.clone(),
             participation_epoch: command.expected_participation_epoch,
             state: ContributionClaimState::Active,
+            finalized: false,
             lifecycle_event_ids: Vec::new(),
         };
         self.client_authority_mut()
@@ -1252,56 +1271,26 @@ impl RataHqService {
             participation_epoch: command.expected_participation_epoch,
             state: ContributionClaimState::Active,
         };
-        store_view(
-            self,
-            StoreViewContext {
-                workload: &workload,
-                operation_kind: "typed-claim",
-                idempotency_key: &command.idempotency_key,
-                created_at_unix_seconds: operation_created_at,
-                now,
-                operation_id,
-                fingerprint,
-            },
-            result,
-        )
+        store_view(self, intent, now, now, result)
     }
 
-    pub fn submit_contribution_lifecycle_event(
+    pub(crate) fn submit_contribution_lifecycle_event(
         &mut self,
-        presented_token: &str,
-        command: SubmitLifecycleEventCommand,
+        prepared: PreparedConsumerOperation<SubmitLifecycleEventCommand>,
         now: u64,
     ) -> Result<OperationView<LifecycleEventResult>, ServiceError> {
+        let PreparedConsumerOperation { command, intent } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
-        check_command(&command.idempotency_key, &command)?;
-        validate_lifecycle_event(&command.event)?;
-        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
-        // Receipt time is service-owned transport metadata. Only the stream epoch and semantic
-        // lifecycle event participate in idempotency, so an unchanged wire body never ages.
-        let fingerprint = lifecycle_fingerprint(&command)?;
-        let operation_id = operation_key(&workload, "lifecycle-event", &command.idempotency_key);
-        let exact_replay = self
-            .client_authority()
-            .operation_matches(&operation_id, &fingerprint)?;
-        let operation_created_at = if exact_replay {
-            self.client_authority()
-                .operation_created_at(&operation_id)
-                .ok_or_else(|| ServiceError::StartRefused {
-                    detail: "lifecycle replay result exists without operation metadata".to_owned(),
-                })?
-        } else {
-            now
-        };
-        let claim_key = contribution_key(&workload, &command.event.target_claim_id);
-        let event_key = contribution_key(&workload, &command.event.event_id);
+        let workload = &intent.workload;
+        let operation_id = &intent.operation_id;
+        let claim_key = contribution_key(workload, &command.event.target_claim_id);
+        let event_key = contribution_key(workload, &command.event.event_id);
         let mut stored: StoredContributionClaim = decode(
             self.client_authority()
                 .contribution_claim(&claim_key)
                 .ok_or_else(|| ServiceError::ConsumerRefused {
                     code: "claim-not-found",
-                    detail: "the lifecycle target is unavailable in this authority context"
-                        .to_owned(),
+                    detail: "target claim is not admitted for this workload".to_owned(),
                 })?,
         )?;
         if stored.participation_epoch != command.expected_participation_epoch {
@@ -1311,35 +1300,6 @@ impl RataHqService {
             );
         }
 
-        if exact_replay {
-            let event: StoredContributionLifecycleEvent = decode(
-                self.client_authority()
-                    .contribution_event(&event_key)
-                    .ok_or_else(|| ServiceError::StartRefused {
-                        detail: "lifecycle replay result exists without its authoritative event"
-                            .to_owned(),
-                    })?,
-            )?;
-            return store_view(
-                self,
-                StoreViewContext {
-                    workload: &workload,
-                    operation_kind: "lifecycle-event",
-                    idempotency_key: &command.idempotency_key,
-                    created_at_unix_seconds: operation_created_at,
-                    now,
-                    operation_id: operation_id.clone(),
-                    fingerprint,
-                },
-                LifecycleEventResult {
-                    operation_id,
-                    event_id: event.event.event_id,
-                    claim_id: event.event.target_claim_id,
-                    participation_epoch: event.participation_epoch,
-                    state: event.resulting_state,
-                },
-            );
-        }
         if self
             .client_authority()
             .contribution_event(&event_key)
@@ -1350,8 +1310,7 @@ impl RataHqService {
                 "event identifier already names a different lifecycle event",
             );
         }
-        let next_state = lifecycle_next_state(&stored, &command.event, self, &workload)?;
-        stored.state = next_state;
+        let next_state = lifecycle_next_state(&mut stored, &command.event, self, workload)?;
         stored
             .lifecycle_event_ids
             .push(command.event.event_id.clone());
@@ -1379,19 +1338,7 @@ impl RataHqService {
             participation_epoch: command.expected_participation_epoch,
             state: next_state,
         };
-        store_view(
-            self,
-            StoreViewContext {
-                workload: &workload,
-                operation_kind: "lifecycle-event",
-                idempotency_key: &command.idempotency_key,
-                created_at_unix_seconds: operation_created_at,
-                now,
-                operation_id,
-                fingerprint,
-            },
-            result,
-        )
+        store_view(self, intent, now, now, result)
     }
 
     pub fn owner_presented_passport_projection(
@@ -1403,52 +1350,67 @@ impl RataHqService {
         validate_projection_request(&request)?;
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
         let prefix = contribution_prefix(&workload);
+        let limit = usize::from(request.limit.unwrap_or(DEFAULT_PASSPORT_LIMIT));
         let mut matched_grant = false;
-        let mut counts_by_domain = BTreeMap::<String, DomainContributionCounts>::new();
-        for (key, bytes) in self.client_authority().contribution_claims() {
-            if !key.starts_with(&prefix) {
-                continue;
-            }
+        let mut counts_by_type = BTreeMap::<String, SignalTypeCounts>::new();
+        let mut signals = Vec::with_capacity(limit.saturating_add(1));
+        for (_, bytes) in self.client_authority().contribution_claims(&prefix) {
             let stored: StoredContributionClaim = decode(bytes)?;
             let envelope = &stored.claim.envelope;
             if envelope.subject != request.subject
                 || envelope.consent_grant_id != request.owner_presentation_grant_id
                 || envelope.audience_purpose != request.purpose
                 || envelope.consent_recipient != request.recipient
-                || request.period.starts_at_unix_seconds
-                    < envelope.consent_period.starts_at_unix_seconds
                 || request.period.ends_at_unix_seconds
+                    < envelope.consent_period.starts_at_unix_seconds
+                || request.period.starts_at_unix_seconds
                     > envelope.consent_period.ends_at_unix_seconds
             {
                 continue;
             }
             matched_grant = true;
-            if !matches!(
-                stored.state,
-                ContributionClaimState::Active | ContributionClaimState::Final
-            ) || envelope.activity_at_unix_seconds < request.period.starts_at_unix_seconds
+            if !owner_presented_eligible(stored.state)
+                || envelope.activity_at_unix_seconds < request.period.starts_at_unix_seconds
                 || envelope.activity_at_unix_seconds > request.period.ends_at_unix_seconds
                 || (envelope.sensitivity == ContributionSensitivity::Confidential
                     && request.purpose != ContributionPurpose::Safety)
             {
                 continue;
             }
-            let domain = stored
-                .claim
-                .domain
-                .as_ref()
-                .map(|domain| format!("{}@{}", domain.id, domain.version))
-                .unwrap_or_else(|| "general".to_owned());
-            let counts = counts_by_domain.entry(domain).or_default();
-            accumulate_projection_count(counts, stored.claim.claim_type)?;
+            accumulate_signal_type_count(
+                counts_by_type
+                    .entry(stored.claim.signal_type.clone())
+                    .or_default(),
+                stored.state,
+            )?;
+            if request
+                .after_claim_id
+                .as_deref()
+                .is_some_and(|cursor| stored.claim.claim_id.as_str() <= cursor)
+                || signals.len() > limit
+            {
+                continue;
+            }
+            signals.push(PassportSignal {
+                claim: stored.claim,
+                state: stored.state,
+                finalized: stored.finalized,
+            });
         }
         if !matched_grant {
             return consumer_refusal(
                 "owner-presentation-refused",
-                "no admitted claim binds this subject, purpose, and owner-presented grant",
+                "no admitted claim binds this subject, purpose, recipient, period, and owner-presented grant",
             );
         }
-        let coverage_states = if counts_by_domain.is_empty() {
+        let next_cursor = if signals.len() > limit {
+            let cursor = signals[limit - 1].claim.claim_id.clone();
+            signals.truncate(limit);
+            Some(cursor)
+        } else {
+            None
+        };
+        let coverage_states = if counts_by_type.is_empty() {
             vec![ContributionCoverageState::NotObserved]
         } else {
             vec![ContributionCoverageState::ObservedActivity]
@@ -1459,7 +1421,9 @@ impl RataHqService {
             purpose: request.purpose,
             recipient: request.recipient,
             period: request.period,
-            counts_by_domain,
+            signals,
+            counts_by_type,
+            next_cursor,
             coverage_states,
         })
     }
@@ -1477,7 +1441,7 @@ impl RataHqService {
                 .contribution_claim(&contribution_key(&workload, claim_id))
                 .ok_or_else(|| ServiceError::ConsumerRefused {
                     code: "claim-not-found",
-                    detail: "claim is unavailable in this authority context".to_owned(),
+                    detail: "claim is not admitted for this workload".to_owned(),
                 })?,
         )?;
         Ok(DisputeState {
@@ -1488,23 +1452,7 @@ impl RataHqService {
         })
     }
 
-    pub(crate) fn resolve_consumer_operation(
-        &self,
-        presented_token: &str,
-        operation_id: &str,
-        required_scope: &str,
-        now: u64,
-    ) -> Result<Option<ratahq_store::OperationKey>, ServiceError> {
-        let workload = self.authorize(presented_token, required_scope, now)?;
-        Ok(self.client_authority().operation_key_by_id(
-            operation_id,
-            &workload.client_id,
-            &workload.application_id,
-            &workload.tenant_id,
-        )?)
-    }
-
-    fn authorize(
+    pub(crate) fn authorize(
         &self,
         token: &str,
         scope: &str,
@@ -1570,93 +1518,119 @@ fn contribution_prefix(workload: &AuthorizedWorkload) -> String {
     )
 }
 
-fn accumulate_projection_count(
-    counts: &mut DomainContributionCounts,
-    claim_type: ContributionClaimType,
-) -> Result<(), ServiceError> {
-    let target = match claim_type {
-        ContributionClaimType::Affirmation => Some(&mut counts.affirmation),
-        ContributionClaimType::Attestation => Some(&mut counts.attestation),
-        ContributionClaimType::ExpertVoucher => Some(&mut counts.endorsement),
-        ContributionClaimType::Participation => Some(&mut counts.participation),
-        _ => None,
-    };
-    if let Some(target) = target {
-        *target = target
-            .checked_add(1)
-            .ok_or_else(|| ServiceError::ConsumerRefused {
-                code: "projection-count-exhausted",
-                detail: "a bounded domain count cannot be represented".to_owned(),
-            })?;
-    }
-    Ok(())
+fn stamp_workload_provenance(claim: &mut TypedContributionClaim, workload: &AuthorizedWorkload) {
+    let platform_authority = format!(
+        "tenant:{}/application:{}",
+        workload.tenant_id, workload.application_id
+    );
+    claim.envelope.protected_origin_attribution = platform_authority.clone();
+    claim.envelope.witness_source = workload.application_id.clone();
+    claim.envelope.accountable_operator = platform_authority;
 }
 
-/// Build the compatibility view from authoritative typed claims. This function is intentionally
-/// one-way: callers cannot turn counts back into evidence or submit them as claims.
-pub fn derive_contribution_counts(
-    claim_types: impl IntoIterator<Item = ContributionClaimType>,
-) -> Result<DomainContributionCounts, ServiceError> {
-    let mut counts = DomainContributionCounts::default();
-    for claim_type in claim_types {
-        accumulate_projection_count(&mut counts, claim_type)?;
-    }
-    Ok(counts)
+fn accumulate_signal_type_count(
+    counts: &mut SignalTypeCounts,
+    state: ContributionClaimState,
+) -> Result<(), ServiceError> {
+    let target = if state == ContributionClaimState::Disputed {
+        &mut counts.disputed
+    } else {
+        &mut counts.active
+    };
+    *target = target
+        .checked_add(1)
+        .ok_or_else(|| ServiceError::ConsumerRefused {
+            code: "projection-count-exhausted",
+            detail: "a bounded signal-type count cannot be represented".to_owned(),
+        })?;
+    Ok(())
 }
 
 fn contribution_key(workload: &AuthorizedWorkload, identifier: &str) -> String {
     format!("{}{identifier}", contribution_prefix(workload))
 }
 
-pub(crate) fn contribution_state_is_valid(
-    claims: &BTreeMap<String, Vec<u8>>,
-    events: &BTreeMap<String, Vec<u8>>,
-    subject_epochs: &BTreeMap<String, u64>,
-) -> bool {
-    for (key, bytes) in claims {
-        let Ok(stored) = serde_json::from_slice::<StoredContributionClaim>(bytes) else {
-            return false;
-        };
-        let Some((prefix, identifier)) = key.rsplit_once('\u{1f}') else {
-            return false;
-        };
-        let epoch_key = format!("{prefix}\u{1f}{}", stored.claim.envelope.subject);
-        if identifier != stored.claim.claim_id
-            || stored.participation_epoch == 0
-            || subject_epochs.get(&epoch_key) != Some(&stored.participation_epoch)
-            || validate_typed_claim(&stored.claim).is_err()
-            || stored
-                .lifecycle_event_ids
-                .iter()
-                .collect::<BTreeSet<_>>()
-                .len()
-                != stored.lifecycle_event_ids.len()
-        {
-            return false;
+impl crate::client_auth::ContributionIndex {
+    pub(crate) fn is_valid(&self, subject_epochs: &BTreeMap<String, u64>) -> bool {
+        let claims = &self.claims;
+        let events = &self.events;
+        for (key, bytes) in claims {
+            let Ok(stored) = serde_json::from_slice::<StoredContributionClaim>(bytes) else {
+                return false;
+            };
+            let Some((prefix, identifier)) = key.rsplit_once('\u{1f}') else {
+                return false;
+            };
+            let Some((tenant_id, application_id)) = prefix.split_once('\u{1f}') else {
+                return false;
+            };
+            let expected_platform_authority =
+                format!("tenant:{tenant_id}/application:{application_id}");
+            if stored.state == ContributionClaimState::Final && !stored.finalized {
+                return false;
+            }
+            let epoch_key = format!("{prefix}\u{1f}{}", stored.claim.envelope.subject);
+            if identifier != stored.claim.claim_id
+                || stored.participation_epoch == 0
+                || subject_epochs.get(&epoch_key) != Some(&stored.participation_epoch)
+                || validate_typed_claim(&stored.claim).is_err()
+                || stored.claim.envelope.protected_origin_attribution != expected_platform_authority
+                || stored.claim.envelope.accountable_operator != expected_platform_authority
+                || stored.claim.envelope.witness_source != application_id
+                || stored
+                    .lifecycle_event_ids
+                    .iter()
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != stored.lifecycle_event_ids.len()
+                || stored
+                    .lifecycle_event_ids
+                    .iter()
+                    .any(|event_id| !events.contains_key(&format!("{prefix}\u{1f}{event_id}")))
+            {
+                return false;
+            }
+            if stored.finalized
+                && !stored.lifecycle_event_ids.is_empty()
+                && !stored.lifecycle_event_ids.iter().any(|event_id| {
+                    events
+                        .get(&format!("{prefix}\u{1f}{event_id}"))
+                        .and_then(|event_bytes| {
+                            serde_json::from_slice::<StoredContributionLifecycleEvent>(event_bytes)
+                                .ok()
+                        })
+                        .is_some_and(|event| {
+                            event.event.kind == ContributionLifecycleKind::Finality
+                        })
+                })
+            {
+                return false;
+            }
         }
-    }
-    for (key, bytes) in events {
-        let Ok(stored) = serde_json::from_slice::<StoredContributionLifecycleEvent>(bytes) else {
-            return false;
-        };
-        let Some((prefix, identifier)) = key.rsplit_once('\u{1f}') else {
-            return false;
-        };
-        let claim_key = format!("{prefix}\u{1f}{}", stored.event.target_claim_id);
-        let Ok(claim) = claims.get(&claim_key).ok_or(()).and_then(|bytes| {
-            serde_json::from_slice::<StoredContributionClaim>(bytes).map_err(|_| ())
-        }) else {
-            return false;
-        };
-        if identifier != stored.event.event_id
-            || stored.participation_epoch != claim.participation_epoch
-            || !claim.lifecycle_event_ids.contains(&stored.event.event_id)
-            || validate_lifecycle_event(&stored.event).is_err()
-        {
-            return false;
+        for (key, bytes) in events {
+            let Ok(stored) = serde_json::from_slice::<StoredContributionLifecycleEvent>(bytes)
+            else {
+                return false;
+            };
+            let Some((prefix, identifier)) = key.rsplit_once('\u{1f}') else {
+                return false;
+            };
+            let claim_key = format!("{prefix}\u{1f}{}", stored.event.target_claim_id);
+            let Ok(claim) = claims.get(&claim_key).ok_or(()).and_then(|bytes| {
+                serde_json::from_slice::<StoredContributionClaim>(bytes).map_err(|_| ())
+            }) else {
+                return false;
+            };
+            if identifier != stored.event.event_id
+                || stored.participation_epoch != claim.participation_epoch
+                || !claim.lifecycle_event_ids.contains(&stored.event.event_id)
+                || validate_lifecycle_event(&stored.event).is_err()
+            {
+                return false;
+            }
         }
+        subject_epochs.values().all(|epoch| *epoch > 0)
     }
-    subject_epochs.values().all(|epoch| *epoch > 0)
 }
 
 fn validate_text(_field: &'static str, value: &str, max: usize) -> Result<(), ServiceError> {
@@ -1671,6 +1645,7 @@ fn validate_text(_field: &'static str, value: &str, max: usize) -> Result<(), Se
 
 fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceError> {
     validate_text("claim_id", &claim.claim_id, 128)?;
+    validate_signal_type(&claim.signal_type)?;
     for (field, value, max) in [
         ("actor", claim.envelope.actor.as_str(), 512),
         ("subject", claim.envelope.subject.as_str(), 512),
@@ -1716,7 +1691,8 @@ fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceErr
     ] {
         validate_text(field, value, max)?;
     }
-    if claim.envelope.evidence_uris.len() > 256
+    if claim.envelope.evidence_uris.is_empty()
+        || claim.envelope.evidence_uris.len() > 256
         || claim.envelope.evidence_uris.iter().any(|value| {
             value.is_empty() || value.len() > 2048 || value.chars().any(char::is_control)
         })
@@ -1724,6 +1700,10 @@ fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceErr
         || claim.envelope.observed_at_unix_seconds > claim.envelope.claimed_at_unix_seconds
         || claim.envelope.book_open_at_unix_seconds > claim.envelope.claimed_at_unix_seconds
         || claim.envelope.consent_period.starts_at_unix_seconds
+            > claim.envelope.consent_period.ends_at_unix_seconds
+        || claim.envelope.activity_at_unix_seconds
+            < claim.envelope.consent_period.starts_at_unix_seconds
+        || claim.envelope.activity_at_unix_seconds
             > claim.envelope.consent_period.ends_at_unix_seconds
     {
         return consumer_refusal(
@@ -1746,32 +1726,44 @@ fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceErr
             );
         }
     }
-    let testimony = claim.origin == ContributionOrigin::Human;
-    let vantage_valid = match (testimony, claim.envelope.vantage) {
-        (true, Some(TestimonyVantage::Witnessed)) | (false, Some(TestimonyVantage::Unstated)) => {
-            false
-        }
-        (true, Some(_)) | (false, Some(TestimonyVantage::Witnessed)) => true,
-        _ => false,
+
+    let vantage_valid = if claim.category == ContributionClaimType::Interpretation {
+        claim.envelope.vantage == Some(TestimonyVantage::Inferred)
+    } else {
+        matches!(
+            (claim.origin, claim.envelope.vantage),
+            (ContributionOrigin::App, Some(TestimonyVantage::Witnessed))
+                | (
+                    ContributionOrigin::Human,
+                    Some(
+                        TestimonyVantage::Direct
+                            | TestimonyVantage::Hearsay
+                            | TestimonyVantage::Opinion
+                            | TestimonyVantage::Unstated,
+                    ),
+                )
+        )
     };
     if !vantage_valid {
         return consumer_refusal(
             "typed-claim-invalid",
-            "human testimony requires a testimony vantage and app-witnessed evidence requires witnessed",
+            "source authority, category, and vantage do not describe the same kind of signal",
         );
     }
-    let mapping_valid = match claim.claim_type {
+    let mapping_valid = match claim.category {
         ContributionClaimType::Participation
         | ContributionClaimType::Role
         | ContributionClaimType::Acknowledgment
         | ContributionClaimType::TaskCompletion
-        | ContributionClaimType::Fulfilment => {
+        | ContributionClaimType::Fulfilment
+        | ContributionClaimType::Observation => {
             claim.evidence_kind == ContributionEvidenceKind::AppWitnessedActivity
                 && claim.origin == ContributionOrigin::App
         }
         ContributionClaimType::Affirmation
         | ContributionClaimType::Attestation
-        | ContributionClaimType::ExpertVoucher => {
+        | ContributionClaimType::ExpertVoucher
+        | ContributionClaimType::Reaction => {
             claim.evidence_kind == ContributionEvidenceKind::HumanTestimony
                 && claim.origin == ContributionOrigin::Human
         }
@@ -1786,14 +1778,26 @@ fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceErr
         ContributionClaimType::ReviewedOutcome => {
             claim.evidence_kind == ContributionEvidenceKind::ReviewedOutcome
         }
+        ContributionClaimType::SelfDeclaration => {
+            claim.evidence_kind == ContributionEvidenceKind::SelfDeclared
+                && claim.origin == ContributionOrigin::Human
+                && claim.envelope.actor == claim.envelope.subject
+        }
+        ContributionClaimType::Credential => {
+            claim.evidence_kind == ContributionEvidenceKind::PlatformIssuedCredential
+                && claim.origin == ContributionOrigin::App
+        }
+        ContributionClaimType::Interpretation => {
+            claim.evidence_kind == ContributionEvidenceKind::DerivedInterpretation
+        }
     };
     if !mapping_valid {
         return consumer_refusal(
             "typed-claim-invalid",
-            "claim type, evidence kind, and signing origin do not match the closed mapping",
+            "category, evidence kind, source authority, and subject relation do not match",
         );
     }
-    if (claim.claim_type == ContributionClaimType::SafetyReport)
+    if (claim.category == ContributionClaimType::SafetyReport)
         != (claim.envelope.audience_purpose == ContributionPurpose::Safety
             && claim.envelope.sensitivity == ContributionSensitivity::Confidential)
     {
@@ -1807,8 +1811,12 @@ fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceErr
     {
         return consumer_refusal("typed-claim-invalid", "claim period is reversed");
     }
+    if let Some(domain) = &claim.domain {
+        validate_text("domain.id", &domain.id, 256)?;
+        validate_text("domain.version", &domain.version, 128)?;
+    }
     if matches!(
-        claim.claim_type,
+        claim.category,
         ContributionClaimType::Attestation | ContributionClaimType::ExpertVoucher
     ) && claim.domain.is_none()
     {
@@ -1817,32 +1825,33 @@ fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceErr
             "attestation and expert voucher claims require a versioned domain",
         );
     }
-    if claim.claim_type == ContributionClaimType::ExpertVoucher
-        && (claim.basis.as_deref().is_none_or(str::is_empty) || claim.stake.is_none())
+    if claim.category == ContributionClaimType::ExpertVoucher
+        && claim.basis.as_deref().is_none_or(str::is_empty)
     {
         return consumer_refusal(
             "typed-claim-invalid",
-            "expert voucher claims require verbatim basis and integer stake",
+            "expert voucher claims require a stated basis",
         );
     }
-    if claim.claim_type == ContributionClaimType::Role
+    if claim.category == ContributionClaimType::Role
         && (claim.role_label.as_deref().is_none_or(str::is_empty) || claim.period.is_none())
     {
         return consumer_refusal(
             "typed-claim-invalid",
-            "role claims require a role label and period",
+            "role claims require a stated role and period",
         );
     }
-    if claim.claim_type == ContributionClaimType::ReviewedOutcome
-        && (claim.outcome.as_deref().is_none_or(str::is_empty)
+    if claim.category == ContributionClaimType::ReviewedOutcome
+        && (claim.claim_text.as_deref().is_none_or(str::is_empty)
+            || claim.outcome.as_deref().is_none_or(str::is_empty)
             || claim.criteria.as_deref().is_none_or(str::is_empty))
     {
         return consumer_refusal(
             "typed-claim-invalid",
-            "reviewed outcomes require outcome and criteria",
+            "reviewed outcomes require a stated claim, outcome, and criteria",
         );
     }
-    if claim.claim_type == ContributionClaimType::VoucherVerification
+    if claim.category == ContributionClaimType::VoucherVerification
         && (claim.outcome.as_deref().is_none_or(str::is_empty)
             || claim.basis.as_deref().is_none_or(str::is_empty))
     {
@@ -1851,32 +1860,127 @@ fn validate_typed_claim(claim: &TypedContributionClaim) -> Result<(), ServiceErr
             "voucher verification requires outcome and basis",
         );
     }
-    if claim.assisted_by.as_deref().is_some_and(|value| {
-        value != "none"
-            && value != "none_declared"
-            && value != "assistant"
-            && !value.starts_with("agent:")
-    }) {
-        return consumer_refusal(
-            "typed-claim-invalid",
-            "assisted_by must be none, none_declared, assistant, or agent:<seat>",
-        );
-    }
-    if claim
-        .assisted_by
-        .as_deref()
-        .is_some_and(|value| value != "none")
-        && !matches!(
-            claim.claim_type,
-            ContributionClaimType::Affirmation | ContributionClaimType::Attestation
-        )
+    if claim.category == ContributionClaimType::Credential
+        && claim.claim_text.as_deref().is_none_or(str::is_empty)
     {
         return consumer_refusal(
             "typed-claim-invalid",
-            "assistance attribution is defined only for affirmation and attestation",
+            "credential signals require stated credential meaning and evidence links",
+        );
+    }
+    if claim.category == ContributionClaimType::Interpretation
+        && (claim.basis.as_deref().is_none_or(str::is_empty)
+            || claim.criteria.as_deref().is_none_or(str::is_empty))
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "interpretations require stated method or basis, criteria, and evidence links",
+        );
+    }
+    for (field, value, max) in [
+        ("claim", claim.claim_text.as_deref(), 8192),
+        ("basis", claim.basis.as_deref(), 8192),
+        ("modifier", claim.modifier.as_deref(), 512),
+        ("outcome", claim.outcome.as_deref(), 2048),
+        ("criteria", claim.criteria.as_deref(), 8192),
+        ("role", claim.role_label.as_deref(), 512),
+        ("assistance", claim.assisted_by.as_deref(), 2048),
+        ("supersedes", claim.supersedes.as_deref(), 2048),
+    ] {
+        if let Some(value) = value {
+            validate_text(field, value, max)?;
+        }
+    }
+    if let Some(value) = &claim.value {
+        validate_signal_value(value)?;
+    }
+    if let Some(context) = &claim.incentive_context
+        && (context.mechanisms.len() > 16
+            || context.mechanisms.iter().any(|mechanism| {
+                mechanism.is_empty()
+                    || mechanism.len() > 64
+                    || mechanism.chars().any(char::is_control)
+            })
+            || context.description.len() > 2048)
+    {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "incentive context exceeds its bounded descriptive provenance",
         );
     }
     Ok(())
+}
+
+fn validate_signal_type(signal_type: &str) -> Result<(), ServiceError> {
+    validate_text("signal_type", signal_type, 256)?;
+    let valid = signal_type
+        .split_once(':')
+        .is_some_and(|(namespace, local_name)| !namespace.is_empty() && !local_name.is_empty());
+    if !valid {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "signal_type must contain a non-empty namespace and local name separated by ':'",
+        );
+    }
+    Ok(())
+}
+
+fn validate_signal_value(value: &serde_json::Value) -> Result<(), ServiceError> {
+    if !signal_value_shape_is_valid(value, 0) {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "signal value exceeds nesting depth or contains a control-character object key",
+        );
+    }
+    let mut counter = BoundedJsonSize::default();
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return consumer_refusal(
+            "typed-claim-invalid",
+            "signal value exceeds 16384 serialized bytes",
+        );
+    }
+    Ok(())
+}
+
+fn signal_value_shape_is_valid(value: &serde_json::Value, container_depth: u8) -> bool {
+    match value {
+        serde_json::Value::Array(values) => {
+            let next_depth = container_depth.saturating_add(1);
+            next_depth <= 16
+                && values
+                    .iter()
+                    .all(|value| signal_value_shape_is_valid(value, next_depth))
+        }
+        serde_json::Value::Object(values) => {
+            let next_depth = container_depth.saturating_add(1);
+            next_depth <= 16
+                && values.iter().all(|(key, value)| {
+                    !key.chars().any(char::is_control)
+                        && signal_value_shape_is_valid(value, next_depth)
+                })
+        }
+        _ => true,
+    }
+}
+
+#[derive(Default)]
+struct BoundedJsonSize {
+    bytes: usize,
+}
+
+impl std::io::Write for BoundedJsonSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes.len())
+            .filter(|size| *size <= 16 * 1024)
+            .ok_or_else(|| std::io::Error::other("bounded JSON size exceeded"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn validate_lifecycle_event(event: &ContributionLifecycleEvent) -> Result<(), ServiceError> {
@@ -1899,21 +2003,38 @@ fn validate_lifecycle_event(event: &ContributionLifecycleEvent) -> Result<(), Se
     Ok(())
 }
 
+fn owner_presented_eligible(state: ContributionClaimState) -> bool {
+    matches!(
+        state,
+        ContributionClaimState::Active
+            | ContributionClaimState::Disputed
+            | ContributionClaimState::Final
+    )
+}
+
+fn claim_is_terminal(stored: &StoredContributionClaim) -> bool {
+    stored.finalized || stored.state == ContributionClaimState::Final
+}
+
 fn lifecycle_next_state(
-    stored: &StoredContributionClaim,
+    stored: &mut StoredContributionClaim,
     event: &ContributionLifecycleEvent,
     service: &RataHqService,
     workload: &AuthorizedWorkload,
 ) -> Result<ContributionClaimState, ServiceError> {
-    if stored.state == ContributionClaimState::Final {
+    if claim_is_terminal(stored) {
         return consumer_refusal(
             "lifecycle-transition-invalid",
             "Finality is terminal and cannot be reopened",
         );
     }
-    let next = match event.kind {
-        ContributionLifecycleKind::Withdrawal => ContributionClaimState::Withdrawn,
-        ContributionLifecycleKind::Correction => ContributionClaimState::Corrected,
+    match event.kind {
+        ContributionLifecycleKind::Withdrawal => {
+            stored.state = ContributionClaimState::Withdrawn;
+        }
+        ContributionLifecycleKind::Correction => {
+            stored.state = ContributionClaimState::Corrected;
+        }
         ContributionLifecycleKind::Supersession => {
             let replacement = event.replacement_claim_id.as_deref().unwrap_or_default();
             if replacement == event.target_claim_id
@@ -1927,14 +2048,25 @@ fn lifecycle_next_state(
                     "Supersession requires a distinct admitted replacement claim",
                 );
             }
-            ContributionClaimState::Superseded
+            stored.state = ContributionClaimState::Superseded;
         }
-        ContributionLifecycleKind::Dispute => ContributionClaimState::Disputed,
-        ContributionLifecycleKind::Revocation => ContributionClaimState::Revoked,
-        ContributionLifecycleKind::Expiry => ContributionClaimState::Expired,
-        ContributionLifecycleKind::Finality => ContributionClaimState::Final,
-    };
-    Ok(next)
+        ContributionLifecycleKind::Dispute => {
+            stored.state = ContributionClaimState::Disputed;
+        }
+        ContributionLifecycleKind::Revocation => {
+            stored.state = ContributionClaimState::Revoked;
+        }
+        ContributionLifecycleKind::Expiry => {
+            stored.state = ContributionClaimState::Expired;
+        }
+        ContributionLifecycleKind::Finality => {
+            stored.finalized = true;
+            if stored.state == ContributionClaimState::Active {
+                stored.state = ContributionClaimState::Final;
+            }
+        }
+    }
+    Ok(stored.state)
 }
 
 fn validate_projection_request(
@@ -1947,10 +2079,22 @@ fn validate_projection_request(
         512,
     )?;
     validate_text("recipient", &request.recipient, 512)?;
+    if let Some(after_claim_id) = &request.after_claim_id {
+        validate_text("after_claim_id", after_claim_id, 128)?;
+    }
     if request.period.starts_at_unix_seconds > request.period.ends_at_unix_seconds {
         return consumer_refusal(
             "owner-presentation-refused",
             "projection period is reversed",
+        );
+    }
+    if request
+        .limit
+        .is_some_and(|limit| limit == 0 || limit > MAX_PASSPORT_LIMIT)
+    {
+        return consumer_refusal(
+            "owner-presentation-refused",
+            "projection limit must be between 1 and 200",
         );
     }
     Ok(())
@@ -1993,63 +2137,28 @@ fn check_command<T: Serialize>(idempotency_key: &str, value: &T) -> Result<(), S
     Ok(())
 }
 
-struct StoreViewContext<'a> {
-    workload: &'a AuthorizedWorkload,
-    operation_kind: &'a str,
-    idempotency_key: &'a str,
-    created_at_unix_seconds: u64,
-    now: u64,
-    operation_id: String,
-    fingerprint: String,
-}
-
 fn store_view<T: Serialize + DeserializeOwned>(
     service: &mut RataHqService,
-    context: StoreViewContext<'_>,
+    intent: ConsumerOperationIntent,
+    created_at_unix_seconds: u64,
+    now: u64,
     result: T,
 ) -> Result<OperationView<T>, ServiceError> {
-    let StoreViewContext {
-        workload,
-        operation_kind,
-        idempotency_key,
-        created_at_unix_seconds,
-        now,
-        operation_id: key,
-        fingerprint,
-    } = context;
     let bytes = encode(&result)?;
-    let result_sha256 = format!("sha256:{:x}", Sha256::digest(&bytes));
-    let prune_before_unix_seconds =
-        service
-            .client_authority_mut()
-            .prepare_operation(OperationPreparation {
-                operation_id: key.clone(),
-                client_id: workload.client_id.clone(),
-                application_id: workload.application_id.clone(),
-                tenant_id: workload.tenant_id.clone(),
-                operation_kind: operation_kind.to_owned(),
-                idempotency_key: idempotency_key.to_owned(),
-                fingerprint: fingerprint.clone(),
-                result_sha256,
-                created_at_unix_seconds,
-                now,
-            })?;
+    let prune_before_unix_seconds = service
+        .client_authority_mut()
+        .prepare_operation(created_at_unix_seconds, now)?;
     service.stage_pending_operation(crate::service::PendingOperation {
         record: ratahq_store::OperationRecord {
-            key: ratahq_store::OperationKey {
-                client_id: workload.client_id.clone(),
-                application_id: workload.application_id.clone(),
-                tenant_id: workload.tenant_id.clone(),
-                api_major: "1".to_owned(),
-                operation_kind: operation_kind.to_owned(),
-                idempotency_key: idempotency_key.to_owned(),
-            },
-            operation_id: key,
-            semantic_fingerprint_sha256: fingerprint,
+            key: intent.key,
+            operation_id: intent.operation_id,
+            semantic_fingerprint_sha256: intent.fingerprint,
             created_at_unix_seconds,
             result_bytes: bytes.clone(),
         },
         prune_before_unix_seconds,
+        records: Vec::new(),
+        expected_record_count: service.client_authority().contribution_record_count(),
     })?;
     decode_view(bytes)
 }

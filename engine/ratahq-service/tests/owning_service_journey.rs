@@ -909,8 +909,13 @@ fn sealed_journey() -> (Harness, SessionId, SessionId, SealedServiceState) {
 #[test]
 fn a_sealed_service_restores_its_directory_and_still_refuses_an_unenrolled_binding() {
     let (harness, administrator, stranger, sealed) = sealed_journey();
-    let mut restored =
-        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed, EARLIER_REVISION).unwrap();
+    let mut restored = RataHqService::restore_sealed_with_records(
+        config(DIRECTORY_SECRET),
+        &sealed,
+        EARLIER_REVISION,
+        Vec::new(),
+    )
+    .unwrap();
 
     assert_eq!(restored.directory(), harness.service.directory());
     for subject in [ADMINISTRATOR_SUBJECT, CONTROLLER_SUBJECT] {
@@ -962,9 +967,13 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
         revision: sealed.revision,
     };
     tampered.directory.snapshot[0] ^= 0x01;
-    let error =
-        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &tampered, EARLIER_REVISION)
-            .unwrap_err();
+    let error = RataHqService::restore_sealed_with_records(
+        config(DIRECTORY_SECRET),
+        &tampered,
+        EARLIER_REVISION,
+        Vec::new(),
+    )
+    .unwrap_err();
     assert!(
         matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
         "{error:?}"
@@ -972,9 +981,13 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
 
     // The same untouched snapshot, offered to an operator whose configured directory key is a
     // different key. The snapshot cannot nominate the key that authenticates it.
-    let error =
-        RataHqService::restore_sealed(config(FOREIGN_DIRECTORY_SECRET), &sealed, EARLIER_REVISION)
-            .unwrap_err();
+    let error = RataHqService::restore_sealed_with_records(
+        config(FOREIGN_DIRECTORY_SECRET),
+        &sealed,
+        EARLIER_REVISION,
+        Vec::new(),
+    )
+    .unwrap_err();
     assert!(
         matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
         "{error:?}"
@@ -983,7 +996,13 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
     // The untouched snapshot under the configured key still restores, so the two refusals
     // above are about the signature and not about the snapshot being unusable.
     assert!(
-        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed, EARLIER_REVISION).is_ok()
+        RataHqService::restore_sealed_with_records(
+            config(DIRECTORY_SECRET),
+            &sealed,
+            EARLIER_REVISION,
+            Vec::new()
+        )
+        .is_ok()
     );
 }
 
@@ -997,8 +1016,13 @@ fn a_tampered_or_foreign_signed_directory_snapshot_is_refused_at_restore() {
 fn a_sealed_state_restores_only_at_the_revision_it_was_sealed_at() {
     let (_harness, _administrator, _stranger, sealed) = sealed_journey();
 
-    let error = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed, LATER_REVISION)
-        .unwrap_err();
+    let error = RataHqService::restore_sealed_with_records(
+        config(DIRECTORY_SECRET),
+        &sealed,
+        LATER_REVISION,
+        Vec::new(),
+    )
+    .unwrap_err();
     assert!(
         matches!(error, ServiceError::StaleSealedState { .. }),
         "a sealed state offered at a revision it was not sealed at must refuse: {error:?}"
@@ -1007,7 +1031,13 @@ fn a_sealed_state_restores_only_at_the_revision_it_was_sealed_at() {
     // The same state at its own revision restores, so the refusal above is the revision
     // comparison and nothing else.
     assert!(
-        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &sealed, EARLIER_REVISION).is_ok()
+        RataHqService::restore_sealed_with_records(
+            config(DIRECTORY_SECRET),
+            &sealed,
+            EARLIER_REVISION,
+            Vec::new()
+        )
+        .is_ok()
     );
 }
 
@@ -1024,8 +1054,13 @@ fn a_restored_service_binds_its_maintenance_door_to_the_restoring_instance_id() 
 
     let mut restoring_config = config(DIRECTORY_SECRET);
     restoring_config.instance_id = InstanceId::new("instance-restored").unwrap();
-    let mut restored =
-        RataHqService::restore_sealed(restoring_config, &sealed, EARLIER_REVISION).unwrap();
+    let mut restored = RataHqService::restore_sealed_with_records(
+        restoring_config,
+        &sealed,
+        EARLIER_REVISION,
+        Vec::new(),
+    )
+    .unwrap();
 
     // The attack: spend the sealing instance's token on the restored service's door and, if
     // it opens, register the attacker's tenant.
@@ -2017,8 +2052,13 @@ fn components_from_two_different_seals_cannot_be_spliced_into_one_restore() {
         revision: second.revision,
     };
 
-    let error = RataHqService::restore_sealed(config(DIRECTORY_SECRET), &spliced, LATER_REVISION)
-        .unwrap_err();
+    let error = RataHqService::restore_sealed_with_records(
+        config(DIRECTORY_SECRET),
+        &spliced,
+        LATER_REVISION,
+        Vec::new(),
+    )
+    .unwrap_err();
     assert!(
         matches!(error, ServiceError::DirectorySignatureInvalid { .. }),
         "a spliced composite must not restore: {error:?}"
@@ -2026,10 +2066,22 @@ fn components_from_two_different_seals_cannot_be_spliced_into_one_restore() {
 
     // Each component of the composite is individually authentic — that is the point.
     assert!(
-        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &first, EARLIER_REVISION).is_ok()
+        RataHqService::restore_sealed_with_records(
+            config(DIRECTORY_SECRET),
+            &first,
+            EARLIER_REVISION,
+            Vec::new()
+        )
+        .is_ok()
     );
     assert!(
-        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &second, LATER_REVISION).is_ok()
+        RataHqService::restore_sealed_with_records(
+            config(DIRECTORY_SECRET),
+            &second,
+            LATER_REVISION,
+            Vec::new()
+        )
+        .is_ok()
     );
 }
 
@@ -2441,7 +2493,13 @@ fn probe_a_spliced_composite_never_becomes_a_service() {
     };
 
     assert!(
-        RataHqService::restore_sealed(config(DIRECTORY_SECRET), &spliced, LATER_REVISION).is_err(),
+        RataHqService::restore_sealed_with_records(
+            config(DIRECTORY_SECRET),
+            &spliced,
+            LATER_REVISION,
+            Vec::new()
+        )
+        .is_err(),
         "components from two different seals must not restore into one service"
     );
 }

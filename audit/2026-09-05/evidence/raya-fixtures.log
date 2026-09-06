@@ -1,0 +1,9 @@
+RAYA_RESPONSE_FIELD_INVENTORY:
+- typed-claim admission: result.operation_id, result.claim_id, result.participation_epoch, result.state
+- lifecycle admission: result.operation_id, result.event_id, result.claim_id, result.participation_epoch, result.state
+- dispute-state read: claim_id, participation_epoch, state, lifecycle_event_ids[]
+- owner-presented projection: subject, owner_presentation_grant_id, purpose, recipient, period.starts_at_unix_seconds, period.ends_at_unix_seconds, counts_by_domain.<domain>.affirmation|attestation|endorsement|participation, coverage_states[]
+RAYA_CONTRACT_RESPONSE_OK
+RAYA_OPENAPI_EXAMPLES_OK: 12/12
+RAYA_RESPONSE_FIELDS_OK: 4/4
+RAYA_FIXTURES_OK: 8/8

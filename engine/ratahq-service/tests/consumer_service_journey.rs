@@ -16,10 +16,14 @@ use ratahq_engine::{
 };
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
-    ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
-    ClientLifecycleCommand, ConsumerSubmissionCommand, InitialManagementAuthority,
-    LocalGenesisApproval, ManagementOnboardingCommand, PersistedService, RetentionPolicy,
-    ServiceConfig, ServiceError, SnapshotInput,
+    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
+    ClientLifecycleCommand, ConsumerSubmissionCommand, ContributionClaimEnvelope,
+    ContributionClaimState, ContributionClaimType, ContributionEvidenceKind,
+    ContributionLifecycleEvent, ContributionLifecycleKind, ContributionOrigin, ContributionPeriod,
+    ContributionPurpose, ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
+    ManagementOnboardingCommand, OwnerPresentedProjectionRequest, PersistedService,
+    RetentionPolicy, ServiceConfig, ServiceError, SnapshotInput, SubmitLifecycleEventCommand,
+    SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, TokenEntropy,
         WorkloadGrant,
@@ -27,7 +31,7 @@ use ratahq_service::{
     custody::CustodyMaterial,
     service::InstanceId,
 };
-use ratahq_store::InMemoryStore;
+use ratahq_store::{ContributionRecordKind, InMemoryStore, Store};
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
     domain::{
@@ -320,7 +324,6 @@ fn initial_authority() -> InitialManagementAuthority {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_operations: 128,
             max_assertion_replays: 128,
             max_tokens: 128,
         },
@@ -394,23 +397,19 @@ async fn initialized_two_tenants(
     )
     .await;
     service
-        .commit(|service| {
-            service.onboard_workload(&manager, onboarding("share-first-onboard"), NOW)
-        })
+        .onboard_workload(&manager, onboarding("share-first-onboard"), NOW)
         .await
         .unwrap();
     service
-        .commit(|service| {
-            service.onboard_workload(
-                &manager,
-                ManagementOnboardingCommand {
-                    idempotency_key: "share-second-onboard-01".to_owned(),
-                    created_at_unix_seconds: NOW,
-                    application_id: "application-secondary".to_owned(),
-                },
-                NOW,
-            )
-        })
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: "share-second-onboard-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: "application-secondary".to_owned(),
+            },
+            NOW,
+        )
         .await
         .unwrap();
     service
@@ -507,7 +506,7 @@ async fn onboarded() -> (PersistedService<InMemoryStore>, String) {
     )
     .await;
     service
-        .commit(|service| service.onboard_workload(&manager, onboarding("onboard-one"), NOW))
+        .onboard_workload(&manager, onboarding("onboard-one"), NOW)
         .await
         .unwrap();
     let consumer = token(
@@ -607,16 +606,14 @@ async fn management_onboards_and_consumers_cannot_widen_authority() {
     let mut unapproved = onboarding("unapproved-app");
     unapproved.application_id = "application-unapproved".to_owned();
     assert!(matches!(
-        service
-            .commit(|service| service.onboard_workload(&manager, unapproved, NOW))
-            .await,
+        service.onboard_workload(&manager, unapproved, NOW).await,
         Err(ServiceError::ConsumerRefused {
             code: "application-onboarding-not-approved",
             ..
         })
     ));
     let result = service
-        .commit(|service| service.onboard_workload(&manager, onboarding("onboard-c1"), NOW))
+        .onboard_workload(&manager, onboarding("onboard-c1"), NOW)
         .await
         .unwrap();
     assert_eq!(result.result.application_id, CONSUMER_APPLICATION);
@@ -630,7 +627,7 @@ async fn management_onboards_and_consumers_cannot_widen_authority() {
     );
     let second = onboarding("second-package");
     assert!(matches!(
-        service.commit(|service| service.onboard_workload(&manager, second, NOW)).await,
+        service.onboard_workload(&manager, second, NOW).await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "application-onboarding-closed"
     ));
 
@@ -644,7 +641,7 @@ async fn management_onboards_and_consumers_cannot_widen_authority() {
     )
     .await;
     let denied = service
-        .commit(|service| service.onboard_workload(&consumer, onboarding("self-onboard"), NOW))
+        .onboard_workload(&consumer, onboarding("self-onboard"), NOW)
         .await
         .unwrap_err();
     assert!(matches!(denied, ServiceError::ClientAuth(_)));
@@ -671,16 +668,14 @@ async fn bounded_admission_and_service_derived_coordinates_fail_closed() {
     let mut oversized = submission("oversized");
     oversized.evidence = vec![evidence("alice"); 4_097];
     assert!(matches!(
-        service
-            .commit(|service| service.submit_trust_input(&consumer, oversized, NOW))
-            .await,
+        service.submit_trust_input(&consumer, oversized, NOW).await,
         Err(ServiceError::ConsumerRefused {
             code: "input-bound-exceeded",
             ..
         })
     ));
     let accepted = service
-        .commit(|service| service.submit_trust_input(&consumer, submission("bounded"), NOW))
+        .submit_trust_input(&consumer, submission("bounded"), NOW)
         .await
         .unwrap();
     assert_eq!(
@@ -693,11 +688,11 @@ async fn bounded_admission_and_service_derived_coordinates_fail_closed() {
 async fn computation_separates_direct_evidence_from_contextual_abstention() {
     let (mut service, consumer) = onboarded().await;
     let first = service
-        .commit(|service| service.submit_trust_input(&consumer, submission("deterministic"), NOW))
+        .submit_trust_input(&consumer, submission("deterministic"), NOW)
         .await
         .unwrap();
     let retry = service
-        .commit(|service| service.submit_trust_input(&consumer, submission("deterministic"), NOW))
+        .submit_trust_input(&consumer, submission("deterministic"), NOW)
         .await
         .unwrap();
     assert_eq!(first.result_bytes, retry.result_bytes);
@@ -749,11 +744,11 @@ async fn computation_separates_direct_evidence_from_contextual_abstention() {
 async fn retry_conflict_stale_and_isolation_outcomes_are_typed() {
     let (mut service, consumer) = onboarded().await;
     let original = service
-        .commit(|service| service.submit_trust_input(&consumer, submission("retry"), NOW))
+        .submit_trust_input(&consumer, submission("retry"), NOW)
         .await
         .unwrap();
     let retry = service
-        .commit(|service| service.submit_trust_input(&consumer, submission("retry"), NOW))
+        .submit_trust_input(&consumer, submission("retry"), NOW)
         .await
         .unwrap();
     assert_eq!(original.result_bytes, retry.result_bytes);
@@ -761,15 +756,16 @@ async fn retry_conflict_stale_and_isolation_outcomes_are_typed() {
     let mut changed = submission("retry");
     changed.snapshot.observations[0].affirmative = 4;
     assert!(matches!(
-        service.commit(|service| service.submit_trust_input(&consumer, changed, NOW)).await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-conflict"
+        service.submit_trust_input(&consumer, changed, NOW).await,
+        Err(ServiceError::ConsumerRefused {
+            code: "idempotency-conflict",
+            ..
+        })
     ));
     let mut stale = submission("stale");
     stale.expected_grant_epoch = 9;
     assert!(matches!(
-        service
-            .commit(|service| service.submit_trust_input(&consumer, stale, NOW))
-            .await,
+        service.submit_trust_input(&consumer, stale, NOW).await,
         Err(ServiceError::ConsumerRefused {
             code: "authority-stale",
             ..
@@ -790,17 +786,17 @@ async fn retry_conflict_stale_and_isolation_outcomes_are_typed() {
     let mut old_request = submission("old-window");
     old_request.created_at_unix_seconds = NOW - 601;
     assert!(matches!(
-        service.commit(|service| service.submit_trust_input(&consumer, old_request, NOW)).await,
+        service.submit_trust_input(&consumer, old_request, NOW).await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
     ));
     let mut future_request = submission("future-window");
     future_request.created_at_unix_seconds = NOW + 11;
     assert!(matches!(
-        service.commit(|service| service.submit_trust_input(&consumer, future_request, NOW)).await,
+        service.submit_trust_input(&consumer, future_request, NOW).await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
     ));
     assert!(matches!(
-        service.commit(|service| service.submit_trust_input("not-a-token", submission("malformed"), NOW)).await,
+        service.submit_trust_input("not-a-token", submission("malformed"), NOW).await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_invalid"
     ));
     let manager = token(
@@ -812,12 +808,20 @@ async fn retry_conflict_stale_and_isolation_outcomes_are_typed() {
         61,
     )
     .await;
-    assert!(matches!(
-        service.get_consumer_operation::<ratahq_service::TrustResult>(
-            &manager, &original.result.operation_id, "management-onboard", NOW
-        ).await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
-    ));
+    // A foreign workload cannot learn that the operation exists: the read collapses to absence
+    // rather than a context-mismatch refusal that would confirm the identifier.
+    assert!(
+        service
+            .get_consumer_operation::<ratahq_service::TrustResult>(
+                &manager,
+                &original.result.operation_id,
+                "management-onboard",
+                NOW
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
         service.get_consumer_operation::<ratahq_service::TrustResult>(
             &consumer, &original.result.operation_id, "trust-submit", NOW - 1
@@ -851,7 +855,7 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
     )
     .await;
     service
-        .commit(|service| service.onboard_workload(&manager, onboarding("lifecycle-onboard"), NOW))
+        .onboard_workload(&manager, onboarding("lifecycle-onboard"), NOW)
         .await
         .unwrap();
     let old_token = token(
@@ -865,25 +869,23 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
     .await;
 
     let rotated = service
-        .commit(|service| {
-            service.manage_client_lifecycle(
-                &manager,
-                lifecycle_command(
-                    "rotate-consumer",
-                    ClientLifecycleAction::RotateKey {
-                        key_id: "consumer-key-v2".to_owned(),
-                        verifying_key: signing_key(13).verifying_key().to_bytes(),
-                    },
-                ),
-                NOW,
-            )
-        })
+        .manage_client_lifecycle(
+            &manager,
+            lifecycle_command(
+                "rotate-consumer",
+                ClientLifecycleAction::RotateKey {
+                    key_id: "consumer-key-v2".to_owned(),
+                    verifying_key: signing_key(13).verifying_key().to_bytes(),
+                },
+            ),
+            NOW,
+        )
         .await
         .unwrap();
     assert_eq!(rotated.result.key_epoch, 2);
     assert!(matches!(
         service
-            .commit(|service| service.submit_trust_input(&old_token, submission("old-token"), NOW))
+            .submit_trust_input(&old_token, submission("old-token"), NOW)
             .await,
         Err(ServiceError::ClientAuth(_))
     ));
@@ -917,7 +919,7 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
     )
     .await;
     service
-        .commit(|service| service.submit_trust_input(&new_token, submission("new-token"), NOW))
+        .submit_trust_input(&new_token, submission("new-token"), NOW)
         .await
         .unwrap();
 
@@ -925,7 +927,7 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
         lifecycle_command("disable-consumer", ClientLifecycleAction::DisableAuthority);
     disable.expected_key_epoch = 2;
     let disabled = service
-        .commit(|service| service.manage_client_lifecycle(&manager, disable, NOW))
+        .manage_client_lifecycle(&manager, disable, NOW)
         .await
         .unwrap();
     assert_eq!(
@@ -935,11 +937,7 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
     assert!(!disabled.result.enabled);
     assert!(matches!(
         service
-            .commit(|service| service.submit_trust_input(
-                &new_token,
-                submission("revoked-token"),
-                NOW
-            ))
+            .submit_trust_input(&new_token, submission("revoked-token"), NOW)
             .await,
         Err(ServiceError::ClientAuth(_))
     ));
@@ -959,7 +957,7 @@ async fn lifecycle_retry_conflict_and_restart_are_exact() {
     )
     .await;
     service
-        .commit(|service| service.onboard_workload(&manager, onboarding("restart-lifecycle"), NOW))
+        .onboard_workload(&manager, onboarding("restart-lifecycle"), NOW)
         .await
         .unwrap();
     let command = lifecycle_command(
@@ -970,11 +968,11 @@ async fn lifecycle_retry_conflict_and_restart_are_exact() {
         },
     );
     let first = service
-        .commit(|service| service.manage_client_lifecycle(&manager, command.clone(), NOW))
+        .manage_client_lifecycle(&manager, command.clone(), NOW)
         .await
         .unwrap();
     let replay = service
-        .commit(|service| service.manage_client_lifecycle(&manager, command.clone(), NOW))
+        .manage_client_lifecycle(&manager, command.clone(), NOW)
         .await
         .unwrap();
     assert_eq!(first.result_bytes, replay.result_bytes);
@@ -985,20 +983,25 @@ async fn lifecycle_retry_conflict_and_restart_are_exact() {
     };
     assert!(matches!(
         service
-            .commit(|service| service.manage_client_lifecycle(&manager, conflict, NOW))
+            .manage_client_lifecycle(&manager, conflict, NOW)
             .await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-conflict"
+        Err(ServiceError::ConsumerRefused {
+            code: "idempotency-conflict",
+            ..
+        })
     ));
     drop(service);
 
     let mut restarted = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
+    let revision = restarted.revision();
     let after_restart = restarted
-        .commit(|service| service.manage_client_lifecycle(&manager, command, NOW))
+        .manage_client_lifecycle(&manager, command, NOW)
         .await
         .unwrap();
     assert_eq!(first.result_bytes, after_restart.result_bytes);
+    assert_eq!(restarted.revision(), revision);
     let token_before_disable = token(
         &mut restarted,
         CONSUMER_CLIENT,
@@ -1011,23 +1014,23 @@ async fn lifecycle_retry_conflict_and_restart_are_exact() {
     let mut disable = lifecycle_command("restart-disable", ClientLifecycleAction::DisableAuthority);
     disable.expected_key_epoch = 2;
     let disabled = restarted
-        .commit(|service| service.manage_client_lifecycle(&manager, disable.clone(), NOW))
+        .manage_client_lifecycle(&manager, disable.clone(), NOW)
         .await
         .unwrap();
     drop(restarted);
     let mut after_disable = PersistedService::start(config(), store).await.unwrap();
     let disabled_replay = after_disable
-        .commit(|service| service.manage_client_lifecycle(&manager, disable, NOW))
+        .manage_client_lifecycle(&manager, disable, NOW)
         .await
         .unwrap();
     assert_eq!(disabled.result_bytes, disabled_replay.result_bytes);
     assert!(matches!(
         after_disable
-            .commit(|service| service.submit_trust_input(
+            .submit_trust_input(
                 &token_before_disable,
                 submission("disabled-after-restart"),
                 NOW,
-            ))
+            )
             .await,
         Err(ServiceError::ClientAuth(_))
     ));
@@ -1072,27 +1075,23 @@ async fn lifecycle_authority_is_tenant_scoped_and_fail_closed() {
     )
     .await;
     service
-        .commit(|service| {
-            service.onboard_workload(
-                &bootstrap_manager,
-                onboarding("manager-package-onboard"),
-                NOW,
-            )
-        })
+        .onboard_workload(
+            &bootstrap_manager,
+            onboarding("manager-package-onboard"),
+            NOW,
+        )
         .await
         .unwrap();
     service
-        .commit(|service| {
-            service.onboard_workload(
-                &bootstrap_manager,
-                ManagementOnboardingCommand {
-                    idempotency_key: "foreign-package-onboard-01".to_owned(),
-                    created_at_unix_seconds: NOW,
-                    application_id: "application-secondary".to_owned(),
-                },
-                NOW,
-            )
-        })
+        .onboard_workload(
+            &bootstrap_manager,
+            ManagementOnboardingCommand {
+                idempotency_key: "foreign-package-onboard-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: "application-secondary".to_owned(),
+            },
+            NOW,
+        )
         .await
         .unwrap();
     let manager = token(
@@ -1112,7 +1111,7 @@ async fn lifecycle_authority_is_tenant_scoped_and_fail_closed() {
     self_target.client_id = CONSUMER_CLIENT.to_owned();
     assert!(matches!(
         service
-            .commit(|service| service.manage_client_lifecycle(&manager, self_target, NOW))
+            .manage_client_lifecycle(&manager, self_target, NOW)
             .await,
         Err(ServiceError::ConsumerRefused {
             code: "client-lifecycle-self-refused",
@@ -1130,7 +1129,7 @@ async fn lifecycle_authority_is_tenant_scoped_and_fail_closed() {
     };
     assert!(matches!(
         service
-            .commit(|service| service.manage_client_lifecycle(&manager, stale, NOW))
+            .manage_client_lifecycle(&manager, stale, NOW)
             .await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "client-lifecycle-stale"
     ));
@@ -1145,7 +1144,7 @@ async fn lifecycle_authority_is_tenant_scoped_and_fail_closed() {
     };
     assert!(matches!(
         service
-            .commit(|service| service.manage_client_lifecycle(&manager, unknown, NOW))
+            .manage_client_lifecycle(&manager, unknown, NOW)
             .await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
     ));
@@ -1160,7 +1159,7 @@ async fn lifecycle_authority_is_tenant_scoped_and_fail_closed() {
     };
     assert!(matches!(
         service
-            .commit(|service| service.manage_client_lifecycle(&manager, cross_tenant, NOW))
+            .manage_client_lifecycle(&manager, cross_tenant, NOW)
             .await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
     ));
@@ -1187,7 +1186,7 @@ async fn lifecycle_authority_is_tenant_scoped_and_fail_closed() {
         },
     };
     service
-        .commit(|service| service.manage_client_lifecycle(&manager, rotate_initial_manager, NOW))
+        .manage_client_lifecycle(&manager, rotate_initial_manager, NOW)
         .await
         .unwrap();
     token(
@@ -1214,7 +1213,7 @@ async fn malformed_rotated_key_and_noncanonical_idempotency_refuse() {
     )
     .await;
     service
-        .commit(|service| service.onboard_workload(&manager, onboarding("malformed-onboard"), NOW))
+        .onboard_workload(&manager, onboarding("malformed-onboard"), NOW)
         .await
         .unwrap();
     let invalid_key = (0_u8..=u8::MAX)
@@ -1230,16 +1229,14 @@ async fn malformed_rotated_key_and_noncanonical_idempotency_refuse() {
     );
     assert!(matches!(
         service
-            .commit(|service| service.manage_client_lifecycle(&manager, malformed, NOW))
+            .manage_client_lifecycle(&manager, malformed, NOW)
             .await,
         Err(ServiceError::ClientAuth(_))
     ));
     let mut short = onboarding("valid-before-short");
     short.idempotency_key = "too-short".to_owned();
     assert!(matches!(
-        service
-            .commit(|service| service.onboard_workload(&manager, short, NOW))
-            .await,
+        service.onboard_workload(&manager, short, NOW).await,
         Err(ServiceError::ConsumerRefused {
             code: "idempotency-key-invalid",
             ..
@@ -1261,7 +1258,7 @@ async fn complete_admission_provenance_is_deterministic_and_durable() {
     )
     .await;
     service
-        .commit(|service| service.onboard_workload(&manager, onboarding("provenance-onboard"), NOW))
+        .onboard_workload(&manager, onboarding("provenance-onboard"), NOW)
         .await
         .unwrap();
     let consumer = token(
@@ -1280,7 +1277,7 @@ async fn complete_admission_provenance_is_deterministic_and_durable() {
     let rejected_content_digest = rejected.content.evidence_digest();
     command.evidence.extend([rejected.clone(), rejected]);
     let first = service
-        .commit(|service| service.submit_trust_input(&consumer, command.clone(), NOW))
+        .submit_trust_input(&consumer, command.clone(), NOW)
         .await
         .unwrap();
     assert_eq!(first.result.evidence_admission.admissions.len(), 2);
@@ -1371,11 +1368,13 @@ async fn complete_admission_provenance_is_deterministic_and_durable() {
     );
     drop(service);
     let mut restarted = PersistedService::start(config(), store).await.unwrap();
+    let revision = restarted.revision();
     let replay = restarted
-        .commit(|service| service.submit_trust_input(&consumer, command, NOW))
+        .submit_trust_input(&consumer, command, NOW)
         .await
         .unwrap();
     assert_eq!(first.result_bytes, replay.result_bytes);
+    assert_eq!(restarted.revision(), revision);
 }
 
 #[tokio::test]
@@ -1393,21 +1392,19 @@ async fn two_live_tenants_are_mutually_isolated() {
     )
     .await;
     service
-        .commit(|service| service.onboard_workload(&manager, onboarding("tenant-one-onboard"), NOW))
+        .onboard_workload(&manager, onboarding("tenant-one-onboard"), NOW)
         .await
         .unwrap();
     service
-        .commit(|service| {
-            service.onboard_workload(
-                &manager,
-                ManagementOnboardingCommand {
-                    idempotency_key: "tenant-two-onboard-0001".to_owned(),
-                    created_at_unix_seconds: NOW,
-                    application_id: "application-secondary".to_owned(),
-                },
-                NOW,
-            )
-        })
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: "tenant-two-onboard-0001".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: "application-secondary".to_owned(),
+            },
+            NOW,
+        )
         .await
         .unwrap();
     let first_token = token(
@@ -1430,11 +1427,11 @@ async fn two_live_tenants_are_mutually_isolated() {
     .await;
     let command = submission("same-request-key");
     let first = service
-        .commit(|service| service.submit_trust_input(&first_token, command.clone(), NOW))
+        .submit_trust_input(&first_token, command.clone(), NOW)
         .await
         .unwrap();
     let second = service
-        .commit(|service| service.submit_trust_input(&second_token, command, NOW))
+        .submit_trust_input(&second_token, command, NOW)
         .await
         .unwrap();
     assert_ne!(first.result.operation_id, second.result.operation_id);
@@ -1457,7 +1454,7 @@ async fn two_live_tenants_are_mutually_isolated() {
                 NOW,
             )
             .await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
+        Ok(None)
     ));
     assert!(matches!(
         service
@@ -1468,7 +1465,7 @@ async fn two_live_tenants_are_mutually_isolated() {
                 NOW,
             )
             .await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "access_token_context_mismatch"
+        Ok(None)
     ));
 }
 
@@ -1541,14 +1538,14 @@ async fn bounded_onboarding_packages_are_exact_and_one_use() {
     .await;
     let first = onboarding("first-package-once");
     service
-        .commit(|service| service.onboard_workload(&manager, first.clone(), NOW))
+        .onboard_workload(&manager, first.clone(), NOW)
         .await
         .unwrap();
     let mut first_again = first;
     first_again.idempotency_key = "first-package-second-use".to_owned();
     assert!(matches!(
         service
-            .commit(|service| service.onboard_workload(&manager, first_again, NOW))
+            .onboard_workload(&manager, first_again, NOW)
             .await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "application-onboarding-closed"
     ));
@@ -1558,14 +1555,14 @@ async fn bounded_onboarding_packages_are_exact_and_one_use() {
         application_id: "application-secondary".to_owned(),
     };
     service
-        .commit(|service| service.onboard_workload(&manager, second.clone(), NOW))
+        .onboard_workload(&manager, second.clone(), NOW)
         .await
         .unwrap();
     let mut second_again = second;
     second_again.idempotency_key = "second-package-second-use".to_owned();
     assert!(matches!(
         service
-            .commit(|service| service.onboard_workload(&manager, second_again, NOW))
+            .onboard_workload(&manager, second_again, NOW)
             .await,
         Err(ServiceError::ClientAuth(error)) if error.code() == "application-onboarding-closed"
     ));
@@ -1590,23 +1587,19 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
     )
     .await;
     service
-        .commit(|service| {
-            service.onboard_workload(&bootstrap, onboarding("cross-first-onboard"), NOW)
-        })
+        .onboard_workload(&bootstrap, onboarding("cross-first-onboard"), NOW)
         .await
         .unwrap();
     service
-        .commit(|service| {
-            service.onboard_workload(
-                &bootstrap,
-                ManagementOnboardingCommand {
-                    idempotency_key: "cross-second-onboard-01".to_owned(),
-                    created_at_unix_seconds: NOW,
-                    application_id: "application-secondary".to_owned(),
-                },
-                NOW,
-            )
-        })
+        .onboard_workload(
+            &bootstrap,
+            ManagementOnboardingCommand {
+                idempotency_key: "cross-second-onboard-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: "application-secondary".to_owned(),
+            },
+            NOW,
+        )
         .await
         .unwrap();
     let first_token = token(
@@ -1629,19 +1622,19 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
     .await;
     let command = submission("shared-cross-replay");
     let first = service
-        .commit(|service| service.submit_trust_input(&first_token, command.clone(), NOW))
+        .submit_trust_input(&first_token, command.clone(), NOW)
         .await
         .unwrap();
     let second = service
-        .commit(|service| service.submit_trust_input(&second_token, command.clone(), NOW))
+        .submit_trust_input(&second_token, command.clone(), NOW)
         .await
         .unwrap();
     let first_replay = service
-        .commit(|service| service.submit_trust_input(&first_token, command.clone(), NOW))
+        .submit_trust_input(&first_token, command.clone(), NOW)
         .await
         .unwrap();
     let second_replay = service
-        .commit(|service| service.submit_trust_input(&second_token, command.clone(), NOW))
+        .submit_trust_input(&second_token, command.clone(), NOW)
         .await
         .unwrap();
     assert_eq!(first.result_bytes, first_replay.result_bytes);
@@ -1660,8 +1653,7 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
                     NOW,
                 )
                 .await,
-            Err(ServiceError::ClientAuth(error))
-                if error.code() == "access_token_context_mismatch"
+            Ok(None)
         ));
     }
     let cross_target = ClientLifecycleCommand {
@@ -1679,30 +1671,23 @@ async fn cross_tenant_replay_and_management_refuse_without_mutation() {
     for refused in [cross_target, absent_target] {
         assert!(matches!(
             service
-                .commit(|service| service.manage_client_lifecycle(&first_token, refused, NOW))
+                .manage_client_lifecycle(&first_token, refused, NOW)
                 .await,
             Err(ServiceError::ClientAuth(error))
                 if error.code() == "access_token_context_mismatch"
         ));
     }
     service
-        .commit(|service| {
-            service.submit_trust_input(&second_token, submission("foreign-still-active"), NOW)
-        })
+        .submit_trust_input(&second_token, submission("foreign-still-active"), NOW)
         .await
         .unwrap();
 }
 
-fn share_policy(
-    max_operations: usize,
-    max_assertion_replays: usize,
-    max_tokens: usize,
-) -> RetentionPolicy {
+fn share_policy(max_assertion_replays: usize, max_tokens: usize) -> RetentionPolicy {
     RetentionPolicy {
         idempotency_max_age_seconds: 600,
         idempotency_max_future_skew_seconds: 10,
         replay_horizon_seconds: 610,
-        max_operations,
         max_assertion_replays,
         max_tokens,
     }
@@ -1710,66 +1695,11 @@ fn share_policy(
 
 #[tokio::test]
 async fn per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors() {
-    // Operations: three startup-fixed eligible clients divide six slots into two each.
-    let operation_store = InMemoryStore::new();
-    let mut operations =
-        initialized_two_tenants(operation_store.clone(), share_policy(6, 9, 9), 101).await;
-    let first_token = token(
-        &mut operations,
-        CONSUMER_CLIENT,
-        "consumer-key",
-        12,
-        "operation-share-first",
-        102,
-    )
-    .await;
-    let second_token = token(
-        &mut operations,
-        "client-secondary",
-        "secondary-key",
-        16,
-        "operation-share-second",
-        103,
-    )
-    .await;
-    for key in ["operation-share-a-one", "operation-share-a-two"] {
-        operations
-            .commit(|service| service.submit_trust_input(&first_token, submission(key), NOW))
-            .await
-            .unwrap();
-    }
-    assert!(matches!(
-        operations
-            .commit(|service| service.submit_trust_input(
-                &first_token,
-                submission("operation-share-a-three"),
-                NOW,
-            ))
-            .await,
-        Err(ServiceError::ClientAuth(error)) if error.code() == "operation-capacity-exhausted"
-    ));
-    operations
-        .commit(|service| {
-            service.submit_trust_input(&second_token, submission("operation-share-b-one"), NOW)
-        })
-        .await
-        .unwrap();
-    drop(operations);
-    let mut operations = PersistedService::start(config(), operation_store)
-        .await
-        .unwrap();
-    operations
-        .commit(|service| {
-            service.submit_trust_input(&second_token, submission("operation-share-b-two"), NOW)
-        })
-        .await
-        .unwrap();
-
     // Assertion replays: A exhausts its two-entry share; B retains both of its entries across
     // restart. Token capacity is deliberately larger so the refusal names assertion capacity.
     let assertion_store = InMemoryStore::new();
     let mut assertions =
-        initialized_two_tenants(assertion_store.clone(), share_policy(9, 6, 9), 104).await;
+        initialized_two_tenants(assertion_store.clone(), share_policy(6, 9), 104).await;
     for (jti, entropy) in [
         ("assertion-share-a-one", 105),
         ("assertion-share-a-two", 106),
@@ -1831,7 +1761,7 @@ async fn per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors
     // Tokens: replay capacity is deliberately larger so A's third exact authentication reaches
     // and is refused by its two-token share; B remains issuable before and after restart.
     let token_store = InMemoryStore::new();
-    let mut tokens = initialized_two_tenants(token_store.clone(), share_policy(9, 9, 6), 110).await;
+    let mut tokens = initialized_two_tenants(token_store.clone(), share_policy(9, 6), 110).await;
     for (jti, entropy) in [("token-share-a-one", 111), ("token-share-a-two", 112)] {
         token(
             &mut tokens,
@@ -1881,4 +1811,521 @@ async fn per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors
         115,
     )
     .await;
+}
+
+fn command_key(label: &str) -> String {
+    let mut key = label.to_owned();
+    while key.len() < 22 {
+        key.push('0');
+    }
+    key
+}
+
+fn contribution_period() -> ContributionPeriod {
+    ContributionPeriod {
+        starts_at_unix_seconds: NOW - 100,
+        ends_at_unix_seconds: NOW + 100,
+    }
+}
+
+fn typed_claim(claim_id: &str) -> TypedContributionClaim {
+    TypedContributionClaim {
+        claim_id: claim_id.to_owned(),
+        signal_type: "test:affirmation/v1".to_owned(),
+        evidence_kind: ContributionEvidenceKind::HumanTestimony,
+        category: ContributionClaimType::Affirmation,
+        origin: ContributionOrigin::Human,
+        envelope: ContributionClaimEnvelope {
+            actor: "actor".to_owned(),
+            subject: "subject".to_owned(),
+            protected_origin_attribution: "origin".to_owned(),
+            activity_context: "context".to_owned(),
+            witness_source: "source".to_owned(),
+            vantage: Some(TestimonyVantage::Direct),
+            authority: "authority".to_owned(),
+            audience_purpose: ContributionPurpose::LivingRecord,
+            evidence_uris: vec!["test://evidence/affirmation".to_owned()],
+            known_gaps: "none".to_owned(),
+            activity_at_unix_seconds: NOW - 10,
+            observed_at_unix_seconds: NOW - 9,
+            claimed_at_unix_seconds: NOW - 8,
+            book_open_at_unix_seconds: NOW - 20,
+            consent_grant_id: "grant".to_owned(),
+            consent_recipient: "recipient".to_owned(),
+            consent_period: contribution_period(),
+            contest_path: "contest".to_owned(),
+            sensitivity: ContributionSensitivity::MemberVisible,
+            processing_basis: "basis".to_owned(),
+            jurisdiction: "jurisdiction".to_owned(),
+            affected_parties: AffectedParties::Available(vec![]),
+            accountable_operator: "operator".to_owned(),
+        },
+        domain: None,
+        claim_text: None,
+        basis: None,
+        modifier: None,
+        stake: None,
+        outcome: None,
+        criteria: None,
+        role_label: None,
+        period: None,
+        assisted_by: None,
+        supersedes: None,
+        value: Some(serde_json::json!({"expression": "negative", "strength": -2})),
+        incentive_context: Some(ratahq_service::ContributionIncentiveContext {
+            mechanisms: vec!["community-recognition".to_owned()],
+            description: "declared by the submitting platform".to_owned(),
+        }),
+    }
+}
+
+fn projection_request() -> OwnerPresentedProjectionRequest {
+    OwnerPresentedProjectionRequest {
+        subject: "subject".to_owned(),
+        owner_presentation_grant_id: "grant".to_owned(),
+        purpose: ContributionPurpose::LivingRecord,
+        recipient: "recipient".to_owned(),
+        period: contribution_period(),
+        after_claim_id: None,
+        limit: None,
+    }
+}
+
+fn affirmation_count(service: &PersistedService<InMemoryStore>, token: &str) -> u32 {
+    service
+        .owner_presented_passport_projection(token, projection_request(), NOW)
+        .unwrap()
+        .counts_by_type
+        .get("test:affirmation/v1")
+        .map_or(0, |counts| counts.active)
+}
+
+async fn admit_claim(service: &mut PersistedService<InMemoryStore>, token: &str, claim_id: &str) {
+    service
+        .submit_typed_claim(
+            token,
+            SubmitTypedClaimCommand {
+                idempotency_key: command_key(&format!("{claim_id}-admit")),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                claim: typed_claim(claim_id),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+}
+
+async fn apply_lifecycle(
+    service: &mut PersistedService<InMemoryStore>,
+    token: &str,
+    event_id: &str,
+    claim_id: &str,
+    kind: ContributionLifecycleKind,
+    replacement_claim_id: Option<String>,
+) -> ContributionClaimState {
+    service
+        .submit_contribution_lifecycle_event(
+            token,
+            SubmitLifecycleEventCommand {
+                idempotency_key: command_key(event_id),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                event: ContributionLifecycleEvent {
+                    event_id: event_id.to_owned(),
+                    target_claim_id: claim_id.to_owned(),
+                    kind,
+                    actor: "actor".to_owned(),
+                    reason: "audit".to_owned(),
+                    occurred_at_unix_seconds: NOW,
+                    replacement_claim_id,
+                },
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .state
+}
+
+fn inactive_lifecycle_cases() -> [(
+    &'static str,
+    ContributionLifecycleKind,
+    ContributionClaimState,
+); 6] {
+    [
+        (
+            "withdrawn",
+            ContributionLifecycleKind::Withdrawal,
+            ContributionClaimState::Withdrawn,
+        ),
+        (
+            "corrected",
+            ContributionLifecycleKind::Correction,
+            ContributionClaimState::Corrected,
+        ),
+        (
+            "superseded",
+            ContributionLifecycleKind::Supersession,
+            ContributionClaimState::Superseded,
+        ),
+        (
+            "disputed",
+            ContributionLifecycleKind::Dispute,
+            ContributionClaimState::Disputed,
+        ),
+        (
+            "revoked",
+            ContributionLifecycleKind::Revocation,
+            ContributionClaimState::Revoked,
+        ),
+        (
+            "expired",
+            ContributionLifecycleKind::Expiry,
+            ContributionClaimState::Expired,
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn remediation_persist_01_inactive_finality_keeps_projection_excluded() {
+    let (mut service, token) = onboarded().await;
+    for (label, kind, expected_state) in inactive_lifecycle_cases() {
+        let claim_id = format!("claim-{label}");
+        let prior_id = format!("prior-{label}");
+        let final_id = format!("final-{label}");
+        admit_claim(&mut service, &token, &claim_id).await;
+        let replacement = if kind == ContributionLifecycleKind::Supersession {
+            let replacement_id = format!("repl-{label}");
+            admit_claim(&mut service, &token, &replacement_id).await;
+            Some(replacement_id)
+        } else {
+            None
+        };
+        assert_eq!(
+            apply_lifecycle(
+                &mut service,
+                &token,
+                &prior_id,
+                &claim_id,
+                kind,
+                replacement
+            )
+            .await,
+            expected_state
+        );
+        let after_inactive = affirmation_count(&service, &token);
+        assert_eq!(
+            apply_lifecycle(
+                &mut service,
+                &token,
+                &final_id,
+                &claim_id,
+                ContributionLifecycleKind::Finality,
+                None,
+            )
+            .await,
+            expected_state,
+            "Finality must keep {expected_state:?}"
+        );
+        assert_eq!(
+            affirmation_count(&service, &token),
+            after_inactive,
+            "finalizing {expected_state:?} must not restore credit"
+        );
+        let dispute = service
+            .contribution_dispute_state(&token, &claim_id, NOW)
+            .unwrap();
+        assert_eq!(dispute.state, expected_state);
+        let refused = service
+            .submit_contribution_lifecycle_event(
+                &token,
+                SubmitLifecycleEventCommand {
+                    idempotency_key: command_key(&format!("reopen-{label}")),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    event: ContributionLifecycleEvent {
+                        event_id: format!("reopen-{label}"),
+                        target_claim_id: claim_id,
+                        kind: ContributionLifecycleKind::Withdrawal,
+                        actor: "actor".to_owned(),
+                        reason: "reopen".to_owned(),
+                        occurred_at_unix_seconds: NOW,
+                        replacement_claim_id: None,
+                    },
+                },
+                NOW,
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ServiceError::ConsumerRefused {
+                    code: "lifecycle-transition-invalid",
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        let replayed = apply_lifecycle(
+            &mut service,
+            &token,
+            &final_id,
+            &format!("claim-{label}"),
+            ContributionLifecycleKind::Finality,
+            None,
+        )
+        .await;
+        assert_eq!(replayed, expected_state);
+    }
+}
+
+#[tokio::test]
+async fn remediation_persist_01_active_finality_remains_eligible_and_terminal() {
+    let (mut service, token) = onboarded().await;
+    admit_claim(&mut service, &token, "claim-active-final").await;
+    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            "final-active-claim",
+            "claim-active-final",
+            ContributionLifecycleKind::Finality,
+            None,
+        )
+        .await,
+        ContributionClaimState::Final
+    );
+    assert_eq!(affirmation_count(&service, &token), 1);
+    let dispute = service
+        .contribution_dispute_state(&token, "claim-active-final", NOW)
+        .unwrap();
+    assert_eq!(dispute.state, ContributionClaimState::Final);
+    let refused = service
+        .submit_contribution_lifecycle_event(
+            &token,
+            SubmitLifecycleEventCommand {
+                idempotency_key: command_key("reopen-active-final"),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                event: ContributionLifecycleEvent {
+                    event_id: "reopen-active-final".to_owned(),
+                    target_claim_id: "claim-active-final".to_owned(),
+                    kind: ContributionLifecycleKind::Revocation,
+                    actor: "actor".to_owned(),
+                    reason: "reopen".to_owned(),
+                    occurred_at_unix_seconds: NOW,
+                    replacement_claim_id: None,
+                },
+            },
+            NOW,
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(ServiceError::ConsumerRefused {
+            code: "lifecycle-transition-invalid",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn remediation_persist_01_supersession_cannot_double_count_after_finality() {
+    let (mut service, token) = onboarded().await;
+    admit_claim(&mut service, &token, "claim-original").await;
+    admit_claim(&mut service, &token, "claim-replacement").await;
+    assert_eq!(affirmation_count(&service, &token), 2);
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            "supersede-original",
+            "claim-original",
+            ContributionLifecycleKind::Supersession,
+            Some("claim-replacement".to_owned()),
+        )
+        .await,
+        ContributionClaimState::Superseded
+    );
+    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            "final-superseded-original",
+            "claim-original",
+            ContributionLifecycleKind::Finality,
+            None,
+        )
+        .await,
+        ContributionClaimState::Superseded
+    );
+    assert_eq!(affirmation_count(&service, &token), 1);
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            "final-replacement",
+            "claim-replacement",
+            ContributionLifecycleKind::Finality,
+            None,
+        )
+        .await,
+        ContributionClaimState::Final
+    );
+    assert_eq!(affirmation_count(&service, &token), 1);
+}
+
+#[tokio::test]
+async fn remediation_persist_01_restart_preserves_finality_disposition() {
+    let store = InMemoryStore::new();
+    let mut service = initialized_with(store.clone(), initial_authority()).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-finality-restart",
+        81,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("finality-restart"), NOW)
+        .await
+        .unwrap();
+    let token = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-finality-restart",
+        82,
+    )
+    .await;
+    admit_claim(&mut service, &token, "claim-revoked-restart").await;
+    admit_claim(&mut service, &token, "claim-active-restart").await;
+    admit_claim(&mut service, &token, "claim-disputed-restart").await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let admitted_rows = store.list_contribution_records(&operator).await.unwrap();
+    assert_eq!(admitted_rows.len(), 3);
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "revoke-restart",
+        "claim-revoked-restart",
+        ContributionLifecycleKind::Revocation,
+        None,
+    )
+    .await;
+    let revoked_rows = store.list_contribution_records(&operator).await.unwrap();
+    assert_eq!(revoked_rows.len(), 5);
+    assert_eq!(&revoked_rows[..3], admitted_rows.as_slice());
+    let claim_versions = revoked_rows
+        .iter()
+        .filter(|row| {
+            row.kind == ContributionRecordKind::Claim
+                && row.record_key == admitted_rows[0].record_key
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        claim_versions.len(),
+        2,
+        "a lifecycle update appends; it does not overwrite"
+    );
+    assert_ne!(
+        claim_versions[0].record_bytes,
+        claim_versions[1].record_bytes
+    );
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "final-revoked-restart",
+        "claim-revoked-restart",
+        ContributionLifecycleKind::Finality,
+        None,
+    )
+    .await;
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "dispute-restart",
+        "claim-disputed-restart",
+        ContributionLifecycleKind::Dispute,
+        None,
+    )
+    .await;
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "final-disputed-restart",
+        "claim-disputed-restart",
+        ContributionLifecycleKind::Finality,
+        None,
+    )
+    .await;
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "final-active-restart",
+        "claim-active-restart",
+        ContributionLifecycleKind::Finality,
+        None,
+    )
+    .await;
+    assert_eq!(affirmation_count(&service, &token), 1);
+    let durable_rows = store.list_contribution_records(&operator).await.unwrap();
+    drop(service);
+    let mut restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(affirmation_count(&restarted, &token), 1);
+    let projection = restarted
+        .owner_presented_passport_projection(&token, projection_request(), NOW)
+        .unwrap();
+    assert_eq!(projection.counts_by_type["test:affirmation/v1"].disputed, 1);
+    let disputed = projection
+        .signals
+        .iter()
+        .find(|signal| signal.claim.claim_id == "claim-disputed-restart")
+        .unwrap();
+    assert_eq!(disputed.state, ContributionClaimState::Disputed);
+    assert!(disputed.finalized);
+    assert_eq!(
+        restarted
+            .contribution_dispute_state(&token, "claim-revoked-restart", NOW)
+            .unwrap()
+            .state,
+        ContributionClaimState::Revoked
+    );
+    assert_eq!(
+        restarted
+            .contribution_dispute_state(&token, "claim-active-restart", NOW)
+            .unwrap()
+            .state,
+        ContributionClaimState::Final
+    );
+    let checkpoint = restarted.seal_state().unwrap().to_bytes().unwrap();
+    assert_eq!(
+        apply_lifecycle(
+            &mut restarted,
+            &token,
+            "final-active-restart",
+            "claim-active-restart",
+            ContributionLifecycleKind::Finality,
+            None,
+        )
+        .await,
+        ContributionClaimState::Final
+    );
+    assert_eq!(
+        store.list_contribution_records(&operator).await.unwrap(),
+        durable_rows
+    );
+    assert_eq!(
+        restarted.seal_state().unwrap().to_bytes().unwrap(),
+        checkpoint
+    );
 }

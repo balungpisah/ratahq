@@ -32,6 +32,23 @@ impl Rational {
         Self(BigRational::new(numerator.into(), denominator.into()))
     }
 
+    /// Fail-closed construction: a zero denominator is `None`, never a panic.
+    pub fn checked_new(numerator: i64, denominator: i64) -> Option<Self> {
+        (denominator != 0).then(|| Self(BigRational::new(numerator.into(), denominator.into())))
+    }
+
+    /// Whether this value fits the crate's own canonical encoding: at most
+    /// [`MAX_RATIONAL_INTEGER_DIGITS`] decimal digits in the numerator magnitude and in the
+    /// denominator. Serialization is only closed under arithmetic when this holds, so any
+    /// derived value must be checked before it is emitted; a value that fails would
+    /// serialize into a document the crate's own parser refuses.
+    pub fn is_encodable(&self) -> bool {
+        let numerator_digits = self.0.numer().magnitude().to_string().len();
+        let denominator_digits = self.0.denom().magnitude().to_string().len();
+        numerator_digits <= MAX_RATIONAL_INTEGER_DIGITS
+            && denominator_digits <= MAX_RATIONAL_INTEGER_DIGITS
+    }
+
     pub fn is_zero(&self) -> bool {
         self.0.is_zero()
     }
@@ -146,6 +163,11 @@ impl Serialize for Rational {
     where
         S: Serializer,
     {
+        if !self.is_encodable() {
+            return Err(serde::ser::Error::custom(
+                "derived exact value exceeds the 64-digit canonical encoding bound",
+            ));
+        }
         serializer.serialize_str(&self.to_string())
     }
 }
@@ -224,5 +246,58 @@ mod tests {
                 "unexpectedly accepted {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn remediation_research_01_encoding_boundary_round_trips_or_refuses() {
+        let below: Rational = format!("1/1{}", "0".repeat(62)).parse().unwrap();
+        let at: Rational = format!("1/1{}", "0".repeat(63)).parse().unwrap();
+        assert!(below.is_encodable());
+        assert!(at.is_encodable());
+        assert_eq!(
+            serde_json::from_str::<Rational>(&serde_json::to_string(&below).unwrap()).unwrap(),
+            below
+        );
+        assert_eq!(
+            serde_json::from_str::<Rational>(&serde_json::to_string(&at).unwrap()).unwrap(),
+            at
+        );
+
+        let above = &at * &at;
+        assert!(!above.is_encodable());
+        assert!(serde_json::to_string(&above).is_err());
+        assert!(above.to_string().parse::<Rational>().is_err());
+        assert!(Rational::checked_new(1, 0).is_none());
+    }
+
+    #[test]
+    fn remediation_research_01_immediate_65_digit_outputs_refuse_serialization() {
+        let denominator_at_cap: Rational =
+            format!("1/1{}", "0".repeat(MAX_RATIONAL_INTEGER_DIGITS - 1))
+                .parse()
+                .unwrap();
+        let denominator_above = &denominator_at_cap * &Rational::new(1, 10);
+        assert_eq!(
+            denominator_above
+                .to_string()
+                .split_once('/')
+                .unwrap()
+                .1
+                .len(),
+            MAX_RATIONAL_INTEGER_DIGITS + 1
+        );
+        assert!(!denominator_above.is_encodable());
+        assert!(serde_json::to_string(&denominator_above).is_err());
+        assert!(denominator_above.to_string().parse::<Rational>().is_err());
+
+        let numerator_at_cap: Rational = "9".repeat(MAX_RATIONAL_INTEGER_DIGITS).parse().unwrap();
+        let numerator_above = &numerator_at_cap * &Rational::new(10, 1);
+        assert_eq!(
+            numerator_above.to_string().len(),
+            MAX_RATIONAL_INTEGER_DIGITS + 1
+        );
+        assert!(!numerator_above.is_encodable());
+        assert!(serde_json::to_string(&numerator_above).is_err());
+        assert!(numerator_above.to_string().parse::<Rational>().is_err());
     }
 }

@@ -9,8 +9,10 @@
 //! - **It is bounded in depth.** [`MAX_DELEGATION_DEPTH`] is a declared limit, enforced at
 //!   grant time and re-enforced as a loop bound when a chain is walked at decision time.
 //! - **It is revocable, and revocation takes the subtree.** Revoking a grant revokes
-//!   everything re-delegated from it, and advances the ledger's revocation epoch so that
-//!   every cached decision taken before the revocation is detectably stale.
+//!   everything re-delegated from it, and advances both the ledger's revocation epoch and its
+//!   delegation-authority generation so that every cached decision taken before the mutation is
+//!   detectably stale. Granting also advances the authority generation, so a cached denial
+//!   cannot survive a later legitimate grant.
 //!
 //! The ledger does not verify that a delegator holds the permission it is delegating — it
 //! cannot, because it does not hold the policy. That check lives in
@@ -39,8 +41,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     domain::{
-        ActionId, ActorId, ApplicationId, DelegationId, ObligationId, PurposeId, ResourceClass,
-        RevocationEpoch,
+        ActionId, ActorId, ApplicationId, DelegationAuthorityGeneration, DelegationId,
+        ObligationId, PurposeId, ResourceClass, RevocationEpoch,
     },
     error::AuthzError,
     policy::ResourceScope,
@@ -97,6 +99,7 @@ pub struct DelegationLedger {
     grants: BTreeMap<DelegationId, DelegationGrant>,
     revoked: BTreeSet<DelegationId>,
     revocation_epoch: RevocationEpoch,
+    authority_generation: DelegationAuthorityGeneration,
 }
 
 /// The wire form of one grant. Every field is carried across, including the declared `depth`,
@@ -125,6 +128,7 @@ struct DelegationLedgerWire {
     grants: Vec<(DelegationId, DelegationGrantWire)>,
     revoked: BTreeSet<DelegationId>,
     revocation_epoch: RevocationEpoch,
+    authority_generation: DelegationAuthorityGeneration,
 }
 
 /// A delegation ledger that has been decoded from storage but **not** proven admissible.
@@ -138,6 +142,7 @@ pub struct StoredDelegationLedger {
     pub(crate) grants: Vec<DelegationGrantWire>,
     pub(crate) revoked: BTreeSet<DelegationId>,
     pub(crate) revocation_epoch: RevocationEpoch,
+    pub(crate) authority_generation: DelegationAuthorityGeneration,
 }
 
 impl StoredDelegationLedger {
@@ -171,6 +176,7 @@ impl StoredDelegationLedger {
             grants,
             revoked: wire.revoked,
             revocation_epoch: wire.revocation_epoch,
+            authority_generation: wire.authority_generation,
         })
     }
 }
@@ -182,6 +188,17 @@ impl DelegationLedger {
 
     pub fn revocation_epoch(&self) -> RevocationEpoch {
         self.revocation_epoch
+    }
+
+    pub fn authority_generation(&self) -> DelegationAuthorityGeneration {
+        self.authority_generation
+    }
+
+    fn bump_authority_generation(&mut self) {
+        self.authority_generation = self
+            .authority_generation
+            .checked_next()
+            .unwrap_or(self.authority_generation);
     }
 
     pub fn get(&self, delegation: &DelegationId) -> Option<&DelegationGrant> {
@@ -308,6 +325,7 @@ impl DelegationLedger {
             depth,
         };
         self.grants.insert(grant.delegation.clone(), grant.clone());
+        self.bump_authority_generation();
         Ok(grant)
     }
 
@@ -332,7 +350,7 @@ impl DelegationLedger {
     /// and admitted.
     ///
     /// Revocation state is authority-shaped in the negative direction, so it gets the same
-    /// treatment: it is re-checked rather than trusted. Three invariants a live ledger cannot
+    /// treatment: it is re-checked rather than trusted. Four invariants a live ledger cannot
     /// violate are enforced here.
     ///
     /// - Every revoked identifier names a grant the ledger actually holds. A revocation of
@@ -345,10 +363,13 @@ impl DelegationLedger {
     ///   epoch that under-reports revocations is what lets a cache keep serving permits that a
     ///   revocation should have invalidated. (An *over*-stated epoch is not refused: it can only
     ///   cause recomputation, never a stale permit.)
+    /// - A ledger holding grants at authority generation 0 never recorded a grant mutation, so a
+    ///   cached denial could survive a grant that this snapshot claims happened.
     pub(crate) fn restore_revocations(
         &mut self,
         revoked: BTreeSet<DelegationId>,
         revocation_epoch: RevocationEpoch,
+        authority_generation: DelegationAuthorityGeneration,
     ) -> Result<(), AuthzError> {
         let refuse = |detail: String| AuthzError::DelegationRevocationStateRefused { detail };
         for delegation in &revoked {
@@ -361,6 +382,11 @@ impl DelegationLedger {
         if !revoked.is_empty() && revocation_epoch.value() == 0 {
             return Err(refuse(
                 "revocations are recorded at revocation epoch 0, which never advanced".to_owned(),
+            ));
+        }
+        if !self.grants.is_empty() && authority_generation.value() == 0 {
+            return Err(refuse(
+                "grants are recorded at authority generation 0, which never advanced".to_owned(),
             ));
         }
         for grant in self.grants.values() {
@@ -376,6 +402,7 @@ impl DelegationLedger {
         }
         self.revoked = revoked;
         self.revocation_epoch = revocation_epoch;
+        self.authority_generation = authority_generation;
         Ok(())
     }
 
@@ -421,6 +448,7 @@ impl DelegationLedger {
             .revocation_epoch
             .checked_next()
             .unwrap_or(self.revocation_epoch);
+        self.bump_authority_generation();
         Ok(subtree.into_iter().collect())
     }
 }

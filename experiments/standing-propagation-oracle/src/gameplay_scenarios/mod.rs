@@ -143,9 +143,9 @@ pub(crate) fn execute_all() -> Result<Vec<ExecutedScenario>, OracleError> {
     scenarios.extend(outcomes::execute()?);
     scenarios.extend(release::execute()?);
     scenarios.sort_by(|left, right| left.scenario_id.cmp(&right.scenario_id));
-    // Conformance fixtures remain diagnostics. Candidate evidence is rebuilt here as a canonical
-    // matched control/treatment pair over one exact world, so a fixture-only trace can never be
-    // mistaken for execution of the selected Passport candidate.
+    // Conformance fixtures remain diagnostics. Candidate evidence is constructed once here as a
+    // canonical matched control/treatment pair over one exact world, so a fixture-only trace can
+    // never be mistaken for execution of the selected Passport candidate.
     for scenario in &mut scenarios {
         scenario.candidate_executions = matched_candidate_executions(&scenario.scenario_id)?;
         scenario.validate()?;
@@ -345,30 +345,6 @@ pub(crate) fn scenario(
     }
 }
 
-pub(crate) fn with_candidate_execution(
-    mut scenario: ExecutedScenario,
-    execution: GameplayExecution,
-) -> ExecutedScenario {
-    scenario.candidate_executions.push(execution);
-    scenario
-}
-
-pub(crate) fn development_execution(
-    scenario_id: &str,
-    family: WorldFamily,
-    policy: &GameplayPolicy,
-) -> Result<GameplayExecution, OracleError> {
-    let spec = development_spec(scenario_id, family);
-    let world = generate_world(&spec).map_err(OracleError::Invalid)?;
-    let target = world
-        .subjects
-        .iter()
-        .find(|subject| !world.cohorts.anchors.contains(subject))
-        .ok_or_else(|| OracleError::Invalid("development world has no non-anchor target".into()))?
-        .clone();
-    execute_development_world(&world, &target, policy)
-}
-
 fn development_spec(scenario_id: &str, family: WorldFamily) -> WorldSpec {
     let mut spec = WorldSpec {
         schema_version: WORLD_SCHEMA_VERSION.into(),
@@ -397,54 +373,6 @@ fn development_spec(scenario_id: &str, family: WorldFamily) -> WorldSpec {
         WorldFamily::ReciprocalRing => spec.ring_count = 6,
     }
     spec
-}
-
-pub(crate) fn development_execution_with_same_epoch_exclusion(
-    scenario_id: &str,
-    family: WorldFamily,
-) -> Result<GameplayExecution, OracleError> {
-    let spec = WorldSpec {
-        schema_version: WORLD_SCHEMA_VERSION.into(),
-        match_id: format!("gameplay-{}-development", scenario_id.to_ascii_lowercase()),
-        master_seed_hex: format!("{:x}", Sha256::digest(scenario_id.as_bytes())),
-        split_label: "development".into(),
-        family: family.clone(),
-        population_size: 16,
-        positive_truth_count: 8,
-        positive_utility_count: 8,
-        utility_truth_flip_count_per_class: 2,
-        anchor_count: 2,
-        newcomer_count: 3,
-        marginalized_count: 0,
-        team_count: 0,
-        ring_count: 0,
-        observation_count: 24,
-        correct_observation_count: 16,
-        missing_observation_count: 2,
-    };
-    if family != WorldFamily::SparseNewcomer {
-        return Err(invalid(
-            "same-epoch development helper requires sparse newcomer world",
-        ));
-    }
-    let world = generate_world(&spec).map_err(OracleError::Invalid)?;
-    let target = world
-        .subjects
-        .iter()
-        .find(|subject| !world.cohorts.anchors.contains(subject))
-        .ok_or_else(|| OracleError::Invalid("development world has no non-anchor target".into()))?;
-    let same_epoch = world
-        .evidence
-        .iter()
-        .find(|record| record.p > 0)
-        .ok_or_else(|| OracleError::Invalid("development world has no admitted evidence".into()))?
-        .dependency_id
-        .clone();
-    let policy = GameplayPolicy {
-        same_epoch_dependencies: BTreeSet::from([same_epoch]),
-        ..GameplayPolicy::default()
-    };
-    execute_development_world(&world, target, &policy)
 }
 
 fn scenario_kind(scenario_id: &str) -> ScenarioKind {
@@ -795,4 +723,31 @@ fn digest<T: Serialize>(value: &T) -> Result<String, OracleError> {
 
 fn invalid(message: &str) -> OracleError {
     OracleError::Invalid(format!("standing gameplay scenario: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::execute_all;
+    use crate::gameplay_candidate::DEVELOPMENT_EXECUTIONS_PERFORMED;
+
+    /// RESEARCH-07 (independent review): every report-bound candidate execution is performed
+    /// exactly once. Pre-fix, scenario builders attached a preliminary execution that
+    /// `execute_all` then discarded, so the performed count exceeded the stored count.
+    #[test]
+    fn remediation_research_07_each_report_bound_execution_is_performed_once() {
+        let before = DEVELOPMENT_EXECUTIONS_PERFORMED.load(Ordering::SeqCst);
+        let scenarios = execute_all().unwrap();
+        let performed = DEVELOPMENT_EXECUTIONS_PERFORMED.load(Ordering::SeqCst) - before;
+        let stored: usize = scenarios
+            .iter()
+            .map(|scenario| scenario.candidate_executions.len())
+            .sum();
+        assert!(stored > 0, "the report must carry candidate executions");
+        assert_eq!(
+            performed, stored,
+            "development executions performed must equal executions stored in the report"
+        );
+    }
 }

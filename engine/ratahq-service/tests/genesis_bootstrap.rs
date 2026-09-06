@@ -9,7 +9,6 @@ use std::{
     },
 };
 
-use ed25519_dalek::{Signer, SigningKey};
 use ratahq_authn::{
     AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
     ProviderRouteRegistry, StepUpBoundary,
@@ -26,8 +25,7 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, InMemoryStore, JournalRecord, OperationKey, OperationRecord,
-    SealedRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
-    StoredRegistrySnapshot, StoredServiceSnapshot,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan, ResolutionOutcome,
@@ -41,9 +39,7 @@ use ratahq_tenancy::{
         ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
         QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
     },
-    snapshot::REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
 };
-use sha2::{Digest, Sha256};
 const OPERATOR: &str = "operator-genesis";
 const TENANT: &str = "tenant-management";
 const APPLICATION: &str = "application-management";
@@ -207,43 +203,6 @@ fn credential(suffix: &str) -> CredentialReference {
     .unwrap()
 }
 
-fn legacy_empty_snapshot() -> SealedRegistrySnapshot {
-    let (empty, _) = RataHqService::start(config()).unwrap();
-    legacy_snapshot(empty.seal(SnapshotRevision(1)).unwrap().registry)
-}
-
-fn legacy_snapshot(
-    current: ratahq_tenancy::snapshot::SealedRegistrySnapshot,
-) -> SealedRegistrySnapshot {
-    let mut document = serde_json::from_slice::<serde_json::Value>(&current.snapshot).unwrap();
-    document.as_object_mut().unwrap().remove("genesis");
-    let snapshot_bytes = serde_json::to_vec(&document).unwrap();
-    let digest = format!("sha256:{:x}", Sha256::digest(&snapshot_bytes));
-    let snapshot_hex = snapshot_bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let mut message = Vec::new();
-    for field in [
-        REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
-        digest.as_str(),
-        snapshot_hex.as_str(),
-    ] {
-        message.extend_from_slice(&(field.len() as u64).to_be_bytes());
-        message.extend_from_slice(field.as_bytes());
-    }
-    let signature_hex = SigningKey::from_bytes(&[6; 32])
-        .sign(&message)
-        .to_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    SealedRegistrySnapshot {
-        signature_hex,
-        snapshot_bytes,
-    }
-}
-
 fn assert_unresolvable(service: &PersistedService<TestStore>, suffix: &str) {
     assert!(
         service
@@ -284,7 +243,6 @@ struct FaultState {
     fault: Fault,
     puts: usize,
     reads: usize,
-    seeded_registry: Option<StoredRegistrySnapshot>,
 }
 
 #[derive(Clone, Default)]
@@ -303,72 +261,55 @@ impl TestStore {
         self.entered.store(false, Ordering::SeqCst);
     }
 
-    fn seed_registry_snapshot(&self, snapshot: SealedRegistrySnapshot, revision: SnapshotRevision) {
-        let mut state = self.state.lock().unwrap();
-        state.seeded_registry = Some(StoredRegistrySnapshot { snapshot, revision });
-        state.puts = 0;
-        state.reads = 0;
-    }
-
     fn put_count(&self) -> usize {
         self.state.lock().unwrap().puts
     }
 }
 
 impl Store for TestStore {
-    async fn put_registry_snapshot(
+    async fn put_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
-        snapshot: &SealedRegistrySnapshot,
+        snapshot: &SealedServiceSnapshot,
         expected: Option<SnapshotRevision>,
     ) -> Result<SnapshotRevision, StoreError> {
-        let (fault, put_number, seeded_revision) = {
+        let (fault, put_number) = {
             let mut state = self.state.lock().unwrap();
             state.puts += 1;
-            (
-                state.fault,
-                state.puts,
-                state.seeded_registry.as_ref().map(|stored| stored.revision),
-            )
+            (state.fault, state.puts)
         };
-        if let Some(found) = seeded_revision {
-            return Err(StoreError::RevisionConflict {
-                expected: expected.map(|revision| revision.0),
-                found: Some(found.0),
-            });
-        }
         let injected = || StoreError::Backend {
             reason: "injected genesis persistence fault".to_owned(),
         };
         match fault {
             Fault::None => {
                 self.inner
-                    .put_registry_snapshot(operator, snapshot, expected)
+                    .put_service_snapshot(operator, snapshot, expected)
                     .await
             }
             Fault::Fail | Fault::FailBlind => Err(injected()),
             Fault::CommitThenError | Fault::CommitThenErrorBlind => {
                 self.inner
-                    .put_registry_snapshot(operator, snapshot, expected)
+                    .put_service_snapshot(operator, snapshot, expected)
                     .await?;
                 Err(injected())
             }
             Fault::ReturnWrongRevision => {
                 let revision = self
                     .inner
-                    .put_registry_snapshot(operator, snapshot, expected)
+                    .put_service_snapshot(operator, snapshot, expected)
                     .await?;
                 Ok(SnapshotRevision(revision.0 + 1))
             }
             Fault::LostAckStaleThenConflict if put_number == 1 => {
                 self.inner
-                    .put_registry_snapshot(operator, snapshot, expected)
+                    .put_service_snapshot(operator, snapshot, expected)
                     .await?;
                 Err(injected())
             }
             Fault::LostAckStaleThenConflict => {
                 self.inner
-                    .put_registry_snapshot(operator, snapshot, expected)
+                    .put_service_snapshot(operator, snapshot, expected)
                     .await
             }
             Fault::BlockBeforeCommit => {
@@ -378,7 +319,7 @@ impl Store for TestStore {
             }
             Fault::BlockAfterCommit => {
                 self.inner
-                    .put_registry_snapshot(operator, snapshot, expected)
+                    .put_service_snapshot(operator, snapshot, expected)
                     .await?;
                 self.entered.store(true, Ordering::SeqCst);
                 pending::<()>().await;
@@ -387,43 +328,22 @@ impl Store for TestStore {
         }
     }
 
-    async fn get_registry_snapshot(
+    async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
-    ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
-        let (fault, read_number, seeded_registry) = {
+    ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+        let (fault, read_number) = {
             let mut state = self.state.lock().unwrap();
             state.reads += 1;
-            (state.fault, state.reads, state.seeded_registry.clone())
+            (state.fault, state.reads)
         };
         match fault {
             Fault::FailBlind | Fault::CommitThenErrorBlind => Err(StoreError::Backend {
                 reason: "injected blind readback".to_owned(),
             }),
             Fault::LostAckStaleThenConflict if read_number == 1 => Ok(None),
-            _ => match seeded_registry {
-                Some(stored) => Ok(Some(stored)),
-                None => self.inner.get_registry_snapshot(operator).await,
-            },
+            _ => self.inner.get_service_snapshot(operator).await,
         }
-    }
-
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        self.inner
-            .put_service_snapshot(operator, snapshot, expected)
-            .await
-    }
-
-    async fn get_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
-        self.inner.get_service_snapshot(operator).await
     }
 
     async fn put_service_snapshot_and_operation(
@@ -433,6 +353,8 @@ impl Store for TestStore {
         expected: SnapshotRevision,
         operation: &OperationRecord,
         prune_before_unix_seconds: u64,
+        records: &[ratahq_store::ContributionRecordWrite],
+        expected_record_count: u64,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         self.inner
             .put_service_snapshot_and_operation(
@@ -441,15 +363,32 @@ impl Store for TestStore {
                 expected,
                 operation,
                 prune_before_unix_seconds,
+                records,
+                expected_record_count,
             )
             .await
     }
+    async fn list_contribution_records(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
+        self.inner.list_contribution_records(operator).await
+    }
+
     async fn get_operation(
         &self,
         operator: &OperatorPrincipal,
         key: &OperationKey,
     ) -> Result<Option<OperationRecord>, StoreError> {
         self.inner.get_operation(operator, key).await
+    }
+
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.inner.get_operation_by_id(operator, operation_id).await
     }
 
     async fn put_roster(&self, roster: &FirstPartyControlRoster) -> Result<(), StoreError> {
@@ -511,6 +450,8 @@ async fn genesis_commits_exact_plan_and_returns_revision_bound_receipt() {
         .await
         .unwrap();
     let expected_digest = plan().canonical_digest().unwrap();
+    assert_eq!(service.revision(), None);
+    assert!(service.service().registry().requires_genesis());
 
     let receipt = genesis(&mut service).await.unwrap();
     assert_eq!(receipt.publication_revision(), SnapshotRevision(1));
@@ -520,6 +461,7 @@ async fn genesis_commits_exact_plan_and_returns_revision_bound_receipt() {
     assert_eq!(receipt.owner().application(), &application_id(""));
     assert_eq!(service.revision(), Some(SnapshotRevision(1)));
     assert!(service.service().registry().genesis_disposition().is_some());
+    assert!(!service.service().registry().requires_genesis());
     assert!(matches!(
         service.service().registry().resolve_application(
             &credential(""),
@@ -530,6 +472,8 @@ async fn genesis_commits_exact_plan_and_returns_revision_bound_receipt() {
     ));
 
     let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.revision(), Some(SnapshotRevision(1)));
+    assert!(!restarted.service().registry().requires_genesis());
     assert!(
         restarted
             .service()
@@ -674,30 +618,6 @@ async fn genesis_persistence_failures_never_publish_partial_success() {
         Ok(ResolutionOutcome::Suspended { .. })
     ));
 
-    // An eligible restored empty row at the maximum revision cannot reserve a successor
-    // revision. This refuses before staging, sealing, or putting and therefore stays healthy.
-    let exhausted_store = TestStore::default();
-    exhausted_store.seed_registry_snapshot(legacy_empty_snapshot(), SnapshotRevision(u64::MAX));
-    let mut exhausted = PersistedService::start(config(), exhausted_store.clone())
-        .await
-        .unwrap();
-    assert!(matches!(
-        genesis(&mut exhausted).await,
-        Err(ServiceError::GenesisPublicationRevisionExhausted {
-            current: SnapshotRevision(u64::MAX),
-        })
-    ));
-    assert_eq!(exhausted_store.put_count(), 0);
-    assert!(!exhausted.is_poisoned());
-    assert_unresolvable(&exhausted, "");
-    assert!(
-        exhausted
-            .service()
-            .registry()
-            .genesis_disposition()
-            .is_none()
-    );
-
     let store = TestStore::default();
     let mut winner = PersistedService::start(config(), store.clone())
         .await
@@ -736,6 +656,8 @@ async fn committed_genesis_is_irreversible_across_restart() {
     };
 
     let mut restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.revision(), Some(SnapshotRevision(2)));
+    assert!(!restarted.service().registry().requires_genesis());
     let retry = genesis(&mut restarted).await.unwrap();
     assert_eq!(retry, first_receipt);
     assert_eq!(retry.publication_revision(), SnapshotRevision(1));
@@ -763,48 +685,6 @@ async fn committed_genesis_is_irreversible_across_restart() {
     ));
     assert_eq!(restarted.service().registry().tenant_count(), 1);
     assert_eq!(restarted.service().registry().application_count(), 1);
-
-    // An empty snapshot written by the pre-genesis format is eligible. Its existing row means
-    // the first genesis publication is revision 2, and that exact original revision survives a
-    // later write, restart, and idempotent retry.
-    let legacy_store = TestStore::default();
-    legacy_store
-        .put_registry_snapshot(
-            &OperatorPrincipal::new(OPERATOR).unwrap(),
-            &legacy_empty_snapshot(),
-            None,
-        )
-        .await
-        .unwrap();
-    let legacy_receipt = {
-        let mut legacy = PersistedService::start(config(), legacy_store.clone())
-            .await
-            .unwrap();
-        let receipt = genesis(&mut legacy).await.unwrap();
-        assert_eq!(receipt.publication_revision(), SnapshotRevision(2));
-        assert_eq!(receipt.owner().publication_revision().get(), 2);
-        assert_eq!(legacy.revision(), Some(SnapshotRevision(2)));
-        legacy.commit(|_| Ok(())).await.unwrap();
-        assert_eq!(legacy.revision(), Some(SnapshotRevision(3)));
-        assert_eq!(genesis(&mut legacy).await.unwrap(), receipt);
-        receipt
-    };
-    let mut legacy_restarted = PersistedService::start(config(), legacy_store)
-        .await
-        .unwrap();
-    assert_eq!(
-        genesis(&mut legacy_restarted).await.unwrap(),
-        legacy_receipt
-    );
-    assert!(matches!(
-        legacy_restarted.service().registry().resolve_application(
-            &credential(""),
-            Environment::Production,
-            UnixSeconds(2_000),
-        ),
-        Ok(ResolutionOutcome::Suspended { application }) if application == application_id("")
-    ));
-    assert_eq!(legacy_restarted.service().registry().application_count(), 1);
 }
 
 #[tokio::test]
@@ -852,55 +732,18 @@ async fn ordinary_commit_cannot_bypass_genesis() {
         Some(&disposition)
     );
 
-    // A directly persisted partial legacy registry is not reinterpreted as a fresh namespace.
-    let partial_store = TestStore::default();
-    let (mut partial, partial_token) = RataHqService::start(config()).unwrap();
-    partial
-        .registry_administration(&partial_token)
-        .unwrap()
-        .register_tenant(
-            plan_named("partial", 10_000, None).tenant().clone(),
-            RegistryRole::TenantApplicationAdministrator,
-        )
-        .unwrap();
-    let partial_seal = legacy_snapshot(partial.seal(SnapshotRevision(1)).unwrap().registry);
-    partial_store
-        .put_registry_snapshot(
-            &OperatorPrincipal::new(OPERATOR).unwrap(),
-            &partial_seal,
-            None,
-        )
-        .await
-        .unwrap();
-    let mut restored = PersistedService::start(config(), partial_store.clone())
-        .await
-        .unwrap();
-    assert!(matches!(
-        genesis(&mut restored).await,
-        Err(ServiceError::Tenancy(
-            ratahq_tenancy::TenancyError::GenesisPermanentlyIneligible
-        ))
-    ));
-    assert_unresolvable(&restored, "");
-    assert!(!restored.is_poisoned());
-    assert_eq!(restored.revision(), Some(SnapshotRevision(1)));
-    restored.commit(|_| Ok(())).await.unwrap();
-    assert_eq!(restored.revision(), Some(SnapshotRevision(2)));
-    assert_eq!(restored.service().registry().tenant_count(), 1);
-
-    let mut legacy_restarted = PersistedService::start(config(), partial_store)
-        .await
-        .unwrap();
-    assert_eq!(legacy_restarted.revision(), Some(SnapshotRevision(2)));
-    assert_eq!(legacy_restarted.service().registry().tenant_count(), 1);
-    assert!(matches!(
-        genesis(&mut legacy_restarted).await,
-        Err(ServiceError::Tenancy(
-            ratahq_tenancy::TenancyError::GenesisPermanentlyIneligible
-        ))
-    ));
-    legacy_restarted.commit(|_| Ok(())).await.unwrap();
-    assert_eq!(legacy_restarted.revision(), Some(SnapshotRevision(3)));
+    // A complete snapshot restores its exact revision and needs no new genesis.
+    let revision = service.revision();
+    let mut restored = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restored.revision(), revision);
+    assert!(!restored.service().registry().requires_genesis());
+    let replay = genesis(&mut restored).await.unwrap();
+    assert_eq!(replay.publication_revision(), SnapshotRevision(1));
+    assert_eq!(restored.revision(), revision);
+    assert_eq!(
+        restored.service().registry().genesis_disposition(),
+        Some(&disposition)
+    );
 }
 
 #[tokio::test]

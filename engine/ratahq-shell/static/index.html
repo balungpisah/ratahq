@@ -1,30 +1,271 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RataHQ demo shell</title>
-<link rel="stylesheet" href="/static/app.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A same-origin integration workbench for RataHQ contribution signals, lifecycle events, and owner-presented Passport projections.">
+  <title>RataHQ integration workbench</title>
+  <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-<main>
-<h1>RataHQ demo shell</h1>
-<p class="note">Demo only. The browser never holds keys or tokens; this page talks to the shell, the shell talks to RataHQ.</p>
-<label for="body">Raya-native typed-claim JSON body</label>
-<textarea id="body" rows="12" spellcheck="false">{"raya_act":"mandate_accounted","rung":"role","intended_use":"living_record","authority":"app","subject":"alice","actor":"alice","recorded_at":"2026-09-01T10:00:00Z","receipt":"receipt-demo-one","context_ref":"kegiatan-demo","role":"bendahara","period":{"from":"2026-01-01T00:00:00Z","to":"2026-12-31T23:59:59Z"},"evidence":["raya://laporan/demo","raya://pengesahan/demo"],"entitlement":"memegang amanah bendahara","vantage":"witnessed","known_gaps":"off-app work not observed","contest_path":"raya://orang/alice/amanah/case/demo","sensitivity":"member-visible","observed_at":"2026-09-01T10:00:00Z"}</textarea>
-<label for="grant">Owner presentation grant ID</label>
-<input id="grant" type="text" value="owner-grant-demo-00001" autocomplete="off" spellcheck="false">
-<label for="key">Idempotency key (optional — the shell generates one when empty)</label>
-<input id="key" type="text" autocomplete="off" spellcheck="false">
-<div class="row">
-<button id="submit" type="button">Submit</button>
-<button id="poll" type="button">Read dispute state</button>
-</div>
-<h2>Status</h2>
-<pre id="status" aria-live="polite">idle</pre>
-<h2>Last problem+json</h2>
-<pre id="problem">(none)</pre>
-</main>
-<script src="/static/app.js"></script>
+  <a class="skip-link" href="#main">Skip to workbench</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="wordmark" href="#main" aria-label="RataHQ integration workbench home">
+        <span>RataHQ</span>
+        <span class="wordmark-detail">integration workbench</span>
+      </a>
+      <nav aria-label="Workbench workflows">
+        <a href="#capture">Capture</a>
+        <a href="#lifecycle">Lifecycle</a>
+        <a href="#passport">Passport</a>
+        <a href="#exchange">Exchange</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="intro" aria-labelledby="intro-title">
+      <div>
+        <p class="kicker">Same-origin demo workload</p>
+        <h1 id="intro-title">Inspect the record,<br>not a person score.</h1>
+      </div>
+      <div class="intro-copy">
+        <p>This page sends real requests through the shell workload to RataHQ using generated local bootstrap data, never real person data. It is not a user login, management console, social graph, or complete human dossier.</p>
+        <p class="boundary"><strong>Credential boundary:</strong> workload keys, client assertions, and bearer tokens stay in the BFF process. The browser sends no secret.</p>
+      </div>
+    </section>
+
+    <section class="concepts" aria-label="Signal interpretation guide">
+      <article>
+        <h2>Observation</h2>
+        <p>A platform records an act it could witness. Evidence and known gaps bound what the record can support.</p>
+      </article>
+      <article>
+        <h2>Expression</h2>
+        <p>A person states a reaction, declaration, or testimony. Negative and uncertain expressions remain meaningful records.</p>
+      </article>
+      <article>
+        <h2>Inference</h2>
+        <p>A declared method interprets prior evidence. It carries basis, criteria, and limitations; it never becomes witnessed fact.</p>
+      </article>
+      <article>
+        <h2>Incentives</h2>
+        <p>Mechanisms describe participation context. They are provenance, not an automatic competence weight or motivation score.</p>
+      </article>
+    </section>
+
+    <section id="capture" class="workflow" aria-labelledby="capture-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">01 / Capture</p>
+        <h2 id="capture-title">Submit a typed contribution signal</h2>
+        <p>Choose a canonical platform mapping, edit it, then send the shell envelope to the real typed-claim demo route.</p>
+      </header>
+
+      <form id="capture-form" class="workbench-grid">
+        <div class="editor-column">
+          <div class="field">
+            <label for="capture-example">Canonical example</label>
+            <select id="capture-example">
+              <option value="community">Community appreciation</option>
+              <option value="collaboration">Collaboration observation</option>
+              <option value="marketplace">Marketplace delivery reaction</option>
+              <option value="learning">Learning self-declaration</option>
+              <option value="credential">Learning credential</option>
+              <option value="inference">Evidence-bound interpretation</option>
+            </select>
+            <p id="capture-example-note" class="field-note"></p>
+          </div>
+          <div class="field editor-field">
+            <div class="label-row">
+              <label for="capture-body">Canonical claim JSON</label>
+              <span>sent as <code>claim</code></span>
+            </div>
+            <textarea id="capture-body" rows="26" spellcheck="false" aria-describedby="capture-wrap-note"></textarea>
+            <p id="capture-wrap-note" class="field-note">Browser envelope: <code>{ "claim": &lt;editor JSON&gt;, "expected_participation_epoch": …, "owner_presentation_grant_id": … }</code></p>
+          </div>
+        </div>
+
+        <aside class="binding-column" aria-label="Capture bindings">
+          <h3>Admission bindings</h3>
+          <div class="field">
+            <label for="capture-epoch">Expected participation epoch</label>
+            <input id="capture-epoch" type="number" min="1" step="1" value="1" inputmode="numeric" required>
+          </div>
+          <div class="field">
+            <label for="capture-grant">Owner presentation grant ID</label>
+            <input id="capture-grant" type="text" value="owner-grant-local-demo" autocomplete="off" spellcheck="false" required>
+          </div>
+          <div class="field">
+            <label for="capture-key">Idempotency key <span>(optional)</span></label>
+            <input id="capture-key" type="text" autocomplete="off" spellcheck="false" placeholder="Shell generates one when empty">
+          </div>
+          <button id="capture-submit" class="primary-action" type="submit">Submit signal</button>
+          <p class="field-note">A successful response is the upstream JSON unchanged. The shell returns its generated idempotency key in a response header.</p>
+        </aside>
+      </form>
+    </section>
+
+    <section id="lifecycle" class="workflow" aria-labelledby="lifecycle-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">02 / Lifecycle</p>
+        <h2 id="lifecycle-title">Change a claim without rewriting history</h2>
+        <p>Dispute, finalize, withdraw, correct, supersede, revoke, or expire an existing claim. State changes remain separate events.</p>
+      </header>
+
+      <div class="workbench-grid">
+        <form id="lifecycle-form" class="editor-column">
+          <div class="field editor-field">
+            <div class="label-row">
+              <label for="lifecycle-body">Full upstream lifecycle request JSON</label>
+              <span>sent as outer <code>event</code></span>
+            </div>
+            <textarea id="lifecycle-body" rows="17" spellcheck="false" aria-describedby="lifecycle-wrap-note"></textarea>
+            <p id="lifecycle-wrap-note" class="field-note">The editor must contain <code>{ "event": { … } }</code>. The browser wraps that complete upstream object as <code>{ "event": &lt;editor JSON&gt;, "expected_participation_epoch": … }</code>.</p>
+          </div>
+          <button id="lifecycle-submit" class="primary-action aligned-action" type="submit">Submit lifecycle event</button>
+        </form>
+
+        <div class="binding-column lifecycle-bindings">
+          <h3>Transition bindings</h3>
+          <div class="field">
+            <label for="lifecycle-kind">Transition</label>
+            <select id="lifecycle-kind">
+              <option value="Dispute">Dispute</option>
+              <option value="Finality">Finality</option>
+              <option value="Withdrawal">Withdrawal</option>
+              <option value="Correction">Correction</option>
+              <option value="Supersession">Supersession</option>
+              <option value="Revocation">Revocation</option>
+              <option value="Expiry">Expiry</option>
+            </select>
+            <p class="field-note">Correction and Supersession require a real replacement claim ID in the JSON editor.</p>
+          </div>
+          <div class="field">
+            <label for="lifecycle-epoch">Expected participation epoch</label>
+            <input id="lifecycle-epoch" type="number" min="1" step="1" value="1" inputmode="numeric" required form="lifecycle-form">
+          </div>
+          <div class="field">
+            <label for="lifecycle-key">Idempotency key <span>(optional)</span></label>
+            <input id="lifecycle-key" type="text" autocomplete="off" spellcheck="false" placeholder="Shell generates one when empty" form="lifecycle-form">
+          </div>
+
+          <form id="dispute-form" class="sub-workflow">
+            <h3>Read lifecycle state</h3>
+            <p class="field-note">Use the last admitted claim or paste any authorized opaque claim ID.</p>
+            <div class="field">
+              <label for="dispute-claim-id">Claim ID</label>
+              <input id="dispute-claim-id" type="text" autocomplete="off" spellcheck="false" required>
+            </div>
+            <button id="dispute-submit" class="secondary-action" type="submit">Read dispute state</button>
+            <div id="dispute-summary" class="inline-result empty-state" aria-live="polite">No lifecycle state read yet.</div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section id="passport" class="workflow" aria-labelledby="passport-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">03 / Passport</p>
+        <h2 id="passport-title">Read an authorized page of signals</h2>
+        <p>The projection is scoped to this platform workload, owner grant, purpose, recipient, and period. Missing records do not prove inactivity or nondisclosure.</p>
+      </header>
+
+      <form id="passport-form" class="passport-bindings">
+        <div class="field field-wide">
+          <label for="passport-subject">Subject</label>
+          <input id="passport-subject" type="text" value="subject-demo-alex" autocomplete="off" spellcheck="false" required>
+        </div>
+        <div class="field field-wide">
+          <label for="passport-grant">Owner presentation grant ID</label>
+          <input id="passport-grant" type="text" value="owner-grant-local-demo" autocomplete="off" spellcheck="false" required>
+        </div>
+        <div class="field">
+          <label for="passport-purpose">Purpose</label>
+          <select id="passport-purpose">
+            <option value="living_record">living_record</option>
+            <option value="standing_evidence">standing_evidence</option>
+            <option value="safety">safety</option>
+          </select>
+        </div>
+        <div class="field field-wide">
+          <label for="passport-recipient">Recipient</label>
+          <input id="passport-recipient" type="text" value="context-local-demo" autocomplete="off" spellcheck="false" required>
+        </div>
+        <div class="field">
+          <label for="passport-start">Period starts <span>(Unix seconds)</span></label>
+          <input id="passport-start" type="number" min="0" step="1" inputmode="numeric" required>
+        </div>
+        <div class="field">
+          <label for="passport-end">Period ends <span>(Unix seconds)</span></label>
+          <input id="passport-end" type="number" min="0" step="1" inputmode="numeric" required>
+        </div>
+        <div class="field">
+          <label for="passport-cursor">After claim ID <span>(optional)</span></label>
+          <input id="passport-cursor" type="text" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="passport-limit">Page limit</label>
+          <input id="passport-limit" type="number" min="1" max="200" step="1" value="20" inputmode="numeric">
+        </div>
+        <button id="passport-submit" class="primary-action" type="submit">Fetch Passport page</button>
+      </form>
+
+      <div class="passport-toolbar" aria-label="Passport pagination">
+        <p id="passport-page-status" aria-live="polite">No page fetched.</p>
+        <div>
+          <button id="passport-previous" class="secondary-action" type="button" disabled>Previous page</button>
+          <button id="passport-next" class="secondary-action" type="button" disabled>Next page</button>
+        </div>
+      </div>
+      <div id="passport-results" class="passport-results empty-state" aria-live="polite">
+        Fetch a page to inspect authorized signals, provenance, lifecycle state, and raw claim JSON.
+      </div>
+    </section>
+
+    <section id="exchange" class="workflow exchange" aria-labelledby="exchange-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">04 / Exchange</p>
+        <h2 id="exchange-title">Last browser to BFF exchange</h2>
+        <p>Errors remain errors. A refused, non-JSON, or unreachable response is never rendered as an admitted ledger result.</p>
+      </header>
+
+      <div id="exchange-state" class="exchange-state is-idle" role="status" aria-live="polite">
+        <span id="exchange-state-label">Idle</span>
+        <span id="exchange-operation">No request sent</span>
+      </div>
+      <dl class="exchange-meta">
+        <div>
+          <dt>HTTP status</dt>
+          <dd id="response-status">Not sent</dd>
+        </div>
+        <div>
+          <dt>x-request-id</dt>
+          <dd id="response-request-id">Not available</dd>
+        </div>
+        <div>
+          <dt>Idempotency-Key</dt>
+          <dd id="response-idempotency">Not available</dd>
+        </div>
+      </dl>
+      <div class="exchange-grid">
+        <div>
+          <h3>Request</h3>
+          <pre id="request-output" tabindex="0">No request sent.</pre>
+        </div>
+        <div>
+          <h3>Response</h3>
+          <pre id="response-output" tabindex="0">No response received.</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>RataHQ shell workbench</p>
+    <p>Management, token exchange, private keys, and cross-platform identity merging are intentionally absent from this browser surface.</p>
+  </footer>
+
+  <script src="/static/app.js"></script>
 </body>
 </html>

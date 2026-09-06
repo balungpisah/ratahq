@@ -1,0 +1,9 @@
+clean-environment developer setup gate (version 1)
+ok  versioned bootstrap: BOOTSTRAP_OK
+ok  engine: active toolchain 1.97.1-aarch64-apple-darwin (rustc 1.97.1)
+ok  experiments/standing-propagation-oracle: active toolchain 1.97.1-aarch64-apple-darwin (rustc 1.97.1)
+ok  engine/Cargo.lock: satisfies manifests under --locked
+ok  experiments/standing-propagation-oracle/Cargo.lock: satisfies manifests under --locked
+hidden dependency: scripts/check_raya_fixtures.py:13: jsonschema
+hidden dependency: scripts/check_raya_fixtures.py:14: referencing
+CLEAN_ENVIRONMENT_REFUSED: a repository Python script imports a non-stdlib module

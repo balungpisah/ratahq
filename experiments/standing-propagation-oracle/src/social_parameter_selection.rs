@@ -24,7 +24,8 @@ use crate::{
         Parameters, ResourceBudget, SCHEMA_VERSION,
     },
     population_campaign::{
-        FAMILIES, REPLICATES_PER_FAMILY, evaluated_development_rows, world_spec,
+        FAMILIES, REPLICATES_PER_FAMILY, evaluated_development_rows, population_match_group,
+        world_spec,
     },
     rational::Rational,
     successor_analysis::{
@@ -372,7 +373,7 @@ fn execute_candidate_world_with_manifest(
             replicate,
             match_id: format!(
                 "population-campaign-{split_label}-{}-r{replicate}",
-                match_group(&family)
+                population_match_group(&family)
             ),
             cell_id: format!("population-campaign-{split_label}-{family_label}-r{replicate}"),
         },
@@ -921,13 +922,6 @@ fn family_label(family: &WorldFamily) -> &'static str {
         WorldFamily::MarginalizedCohort => "marginalized-cohort",
         WorldFamily::LegitimateTeam => "legitimate-team",
         WorldFamily::ReciprocalRing => "reciprocal-ring",
-    }
-}
-
-fn match_group(family: &WorldFamily) -> &'static str {
-    match family {
-        WorldFamily::LegitimateTeam | WorldFamily::ReciprocalRing => "matched-dense",
-        _ => family_label(family),
     }
 }
 

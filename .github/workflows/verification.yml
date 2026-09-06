@@ -5,6 +5,8 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Pull-request code receives no write-capable token scopes. Every unspecified scope, including
+# packages and id-token, is none.
 permissions:
   contents: read
 
@@ -14,14 +16,19 @@ concurrency:
 
 jobs:
   static-and-documentation:
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - name: Install gate runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends jq perl python3-venv ripgrep
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
       - name: Rust formatting, lint, and check
@@ -36,48 +43,73 @@ jobs:
           bash scripts/test_production_docs.sh
 
   contextual-passport:
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - name: Install gate runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends jq perl python3-venv ripgrep
+          docker info >/dev/null
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
       - name: Contextual Passport Phase 5 aggregate
         run: python3 scripts/check_contextual_passport_v2_phase5.py --all
 
   production-consumer:
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - name: Install gate runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends jq perl python3-venv ripgrep
+          docker info >/dev/null
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
-          .ci-python/bin/python -m pip install --disable-pip-version-check jsonschema==4.26.0
+          .ci-python/bin/python -m pip install --disable-pip-version-check -r scripts/requirements.txt
           echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
+      - name: Python dependency checker regressions
+        run: python3 scripts/test_check_python_dependencies.py
       - name: Complete production-consumer gate set
         run: bash scripts/production-consumer/run-scoped-gates.sh all
 
   readiness:
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - name: Install gate runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends jq perl python3-venv ripgrep
+          docker info >/dev/null
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
+      - name: Install Python gate dependencies
+        run: |
+          python3 -m venv .ci-python
+          .ci-python/bin/python -m pip install --disable-pip-version-check -r scripts/requirements.txt
+          echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
       - name: Implemented readiness-row gates
         run: bash scripts/test_readiness_gates.sh

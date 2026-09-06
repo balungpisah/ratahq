@@ -9,8 +9,41 @@ use ratahq_shell::{
 };
 use serde_json::Value;
 
+const HELP: &str = "\
+ratahq-shell
+
+Browser-facing RataHQ integration workbench and backend-for-frontend.
+
+USAGE:
+    ratahq-shell
+
+OPTIONS:
+    -h, --help       Print help
+    -V, --version    Print version
+
+Runtime configuration is read from RATAHQ_SHELL_* environment variables only
+when the server is started. Help and version do not read credentials or contact
+the upstream.";
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    match arguments.as_slice() {
+        [] => {}
+        [argument] if argument == "--help" || argument == "-h" => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        [argument] if argument == "--version" || argument == "-V" => {
+            println!("ratahq-shell {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        _ => {
+            eprintln!("ratahq-shell: unexpected command-line argument\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    }
+
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

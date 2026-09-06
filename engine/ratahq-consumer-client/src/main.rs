@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use ratahq_consumer_client::{ConsumerClient, Credential};
+use ratahq_consumer_client::{ConsumerClient, Credential, PassportQuery, PreparedOnboarding};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -8,8 +8,7 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]\n  ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>\n  ratahq-consumer get-passport-projection --base-url <origin> --credential <file> --subject <id> --owner-presentation-grant-id <id> --purpose <purpose> --recipient <id> --period-start <unix> --period-end <unix>
-  ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only this root for the origin (private edge)\n";
+const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]\n  ratahq-consumer manage-client-lifecycle --base-url <origin> --credential <file> --client-id <id> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get-client-lifecycle-operation --base-url <origin> --credential <file> --operation-id <id>\n  ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]\n  ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>\n  ratahq-consumer get-passport-projection --base-url <origin> --credential <file> --subject <id> --owner-presentation-grant-id <id> --purpose <purpose> --recipient <id> --period-start <unix> --period-end <unix> [--after-claim-id <id>] [--limit <1..200>]\n  ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only this root for the origin (private edge)\n\nOnboard writes <credential>.onboard.<application-id>.json (or --prepared-request) before HTTP so a lost response can be retried after process restart without changing the service fingerprint. Keep that file until the operation is observed.\n";
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run(
@@ -57,7 +56,7 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
     } else {
         (args[0].clone(), 1)
     };
-    let flags = parse(&args[start..])?;
+    let flags = parse_command_flags(&command, &args[start..])?;
     let credential = || Credential::load(req(&flags, "credential")?).map_err(|e| e.to_string());
     match command.as_str() {
         "key generate" => {
@@ -69,25 +68,43 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
         }
         "key public" => serde_json::to_value(credential()?.public().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string()),
-        "onboard" => client(&flags, credential()?)?
-            .onboard(
-                req(&flags, "application-id")?,
+        "onboard" => {
+            let credential_path = req(&flags, "credential")?;
+            let application_id = req(&flags, "application-id")?;
+            let consumer = client(&flags, credential()?)?;
+            let prepared_path = flags
+                .get("prepared-request")
+                .cloned()
+                .unwrap_or_else(|| format!("{credential_path}.onboard.{application_id}.json"));
+            let prepared = PreparedOnboarding::load_or_create(
+                prepared_path,
+                application_id,
                 flags.get("idempotency-key").map(String::as_str),
             )
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())?;
+            consumer
+                .onboard_prepared(&prepared)
+                .map_err(|e| e.to_string())
+        }
+        "manage-client-lifecycle" => {
+            let client_id = req(&flags, "client-id")?;
+            ratahq_service::validate_consumer_identifier(client_id)
+                .map_err(|_| "invalid client id".to_owned())?;
+            if let Some(key) = flags.get("idempotency-key") {
+                ratahq_service::validate_idempotency_key(key)
+                    .map_err(|_| "invalid idempotency key".to_owned())?;
+            }
+            let body = read_json_input(&flags, stdin)?;
+            client(&flags, credential()?)?
+                .manage_client_lifecycle(
+                    client_id,
+                    &body,
+                    flags.get("idempotency-key").map(String::as_str),
+                )
+                .map_err(|e| e.to_string())
+        }
         "submit-typed-claim" | "submit-lifecycle-event" => {
-            let input = req(&flags, "input")?;
-            let mut data = String::new();
-            if input == "-" {
-                stdin
-                    .read_to_string(&mut data)
-                    .map_err(|_| "input read failed".to_string())?;
-            } else {
-                data =
-                    std::fs::read_to_string(input).map_err(|_| "input read failed".to_string())?
-            };
-            let body =
-                serde_json::from_str(&data).map_err(|_| "input is not valid JSON".to_string())?;
+            let body = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
             if command == "submit-typed-claim" {
                 client
@@ -111,21 +128,142 @@ fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, String> {
         "get-dispute-state" => client(&flags, credential()?)?
             .get_dispute_state(req(&flags, "claim-id")?)
             .map_err(|e| e.to_string()),
-        "get-passport-projection" => client(&flags, credential()?)?
-            .get_passport_projection(
-                req(&flags, "subject")?,
-                req(&flags, "owner-presentation-grant-id")?,
-                req(&flags, "purpose")?,
-                req(&flags, "recipient")?,
-                req_u64(&flags, "period-start")?,
-                req_u64(&flags, "period-end")?,
-            )
-            .map_err(|e| e.to_string()),
+        "get-passport-projection" => {
+            let query = PassportQuery {
+                subject: req(&flags, "subject")?,
+                owner_presentation_grant_id: req(&flags, "owner-presentation-grant-id")?,
+                purpose: req(&flags, "purpose")?,
+                recipient: req(&flags, "recipient")?,
+                period_starts_at_unix_seconds: req_u64(&flags, "period-start")?,
+                period_ends_at_unix_seconds: req_u64(&flags, "period-end")?,
+                after_claim_id: flags.get("after-claim-id").map(String::as_str),
+                limit: flags
+                    .get("limit")
+                    .map(|value| {
+                        value
+                            .parse::<u16>()
+                            .map_err(|_| "usage: --limit must be an unsigned integer".to_owned())
+                    })
+                    .transpose()?,
+            };
+            query.validate().map_err(|e| e.to_string())?;
+            client(&flags, credential()?)?
+                .get_passport_projection(&query)
+                .map_err(|e| e.to_string())
+        }
         "get-management-operation" => client(&flags, credential()?)?
             .get_management_operation(req(&flags, "operation-id")?)
             .map_err(|e| e.to_string()),
+        "get-client-lifecycle-operation" => client(&flags, credential()?)?
+            .get_client_lifecycle_operation(req(&flags, "operation-id")?)
+            .map_err(|e| e.to_string()),
         _ => Err(format!("usage: unknown command {command}")),
     }
+}
+
+fn read_json_input(
+    flags: &BTreeMap<String, String>,
+    stdin: &mut impl Read,
+) -> Result<Value, String> {
+    let input = req(flags, "input")?;
+    let mut data = String::new();
+    if input == "-" {
+        stdin
+            .read_to_string(&mut data)
+            .map_err(|_| "input read failed".to_string())?;
+    } else {
+        data = std::fs::read_to_string(input).map_err(|_| "input read failed".to_string())?;
+    }
+    serde_json::from_str(&data).map_err(|_| "input is not valid JSON".to_string())
+}
+struct FlagContract {
+    required: &'static [&'static str],
+    optional: &'static [&'static str],
+}
+impl FlagContract {
+    fn allows(&self, name: &str) -> bool {
+        self.required.contains(&name) || self.optional.contains(&name)
+    }
+}
+fn contract(command: &str) -> Option<FlagContract> {
+    Some(match command {
+        "key generate" => FlagContract {
+            required: &["client-id", "key-id", "output"],
+            optional: &[],
+        },
+        "key public" => FlagContract {
+            required: &["credential"],
+            optional: &[],
+        },
+        "onboard" => FlagContract {
+            required: &["base-url", "credential", "application-id"],
+            optional: &["token-audience", "idempotency-key", "prepared-request"],
+        },
+        "manage-client-lifecycle" => FlagContract {
+            required: &["base-url", "credential", "client-id", "input"],
+            optional: &["token-audience", "idempotency-key"],
+        },
+        "get-client-lifecycle-operation" => FlagContract {
+            required: &["base-url", "credential", "operation-id"],
+            optional: &["token-audience"],
+        },
+        "submit-typed-claim" => FlagContract {
+            required: &[
+                "base-url",
+                "credential",
+                "input",
+                "expected-participation-epoch",
+                "owner-presentation-grant-id",
+            ],
+            optional: &["token-audience", "idempotency-key"],
+        },
+        "submit-lifecycle-event" => FlagContract {
+            required: &[
+                "base-url",
+                "credential",
+                "input",
+                "expected-participation-epoch",
+            ],
+            optional: &["token-audience", "idempotency-key"],
+        },
+        "get-dispute-state" => FlagContract {
+            required: &["base-url", "credential", "claim-id"],
+            optional: &["token-audience"],
+        },
+        "get-passport-projection" => FlagContract {
+            required: &[
+                "base-url",
+                "credential",
+                "subject",
+                "owner-presentation-grant-id",
+                "purpose",
+                "recipient",
+                "period-start",
+                "period-end",
+            ],
+            optional: &["token-audience", "after-claim-id", "limit"],
+        },
+        "get-management-operation" => FlagContract {
+            required: &["base-url", "credential", "operation-id"],
+            optional: &["token-audience"],
+        },
+        _ => return None,
+    })
+}
+fn parse_command_flags(command: &str, args: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let spec = contract(command).ok_or_else(|| format!("usage: unknown command {command}"))?;
+    let flags = parse(args)?;
+    for name in flags.keys() {
+        if !spec.allows(name) {
+            return Err(format!("usage: unknown or inapplicable --{name}"));
+        }
+    }
+    for name in spec.required {
+        if !flags.contains_key(*name) {
+            return Err(format!("usage: missing --{name}"));
+        }
+    }
+    Ok(flags)
 }
 fn client(flags: &BTreeMap<String, String>, c: Credential) -> Result<ConsumerClient, String> {
     ConsumerClient::new(
@@ -222,5 +360,629 @@ mod tests {
                 .contains(secret["seed"].as_str().unwrap())
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn run_args(args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|value| (*value).to_owned()).collect();
+        let mut input = &b""[..];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(&args, &mut input, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn read_request(mut stream: &std::net::TcpStream) -> (String, Value) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            assert_ne!(count, 0, "request ended before its declared body");
+            bytes.extend_from_slice(&buffer[..count]);
+            let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .and_then(|value| value.parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if bytes.len() >= header_end + 4 + content_length {
+                let body =
+                    serde_json::from_slice(&bytes[header_end + 4..header_end + 4 + content_length])
+                        .unwrap();
+                return (headers, body);
+            }
+        }
+    }
+
+    fn read_head(mut stream: &std::net::TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let count = stream.read(&mut buffer).unwrap();
+            assert_ne!(count, 0, "request ended before its head");
+            bytes.extend_from_slice(&buffer[..count]);
+            if let Some(header_end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                return String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+            }
+        }
+    }
+
+    fn respond(mut stream: std::net::TcpStream, body: Value) {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        )
+        .unwrap();
+        stream.write_all(&bytes).unwrap();
+    }
+
+    #[test]
+    fn remediation_sec_07_rejects_unknown_typo_and_inapplicable_flags() {
+        let operation_id = "c".repeat(64);
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &[
+                    "onboard",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                    "--credential",
+                    "missing.json",
+                    "--application-id",
+                    "application-one",
+                    "--idempotncy-key",
+                    "abcdefghijklmnopqrstuvwxyz123456",
+                ],
+                "idempotncy-key",
+            ),
+            (
+                &[
+                    "onboard",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                    "--credential",
+                    "missing.json",
+                    "--application-id",
+                    "application-one",
+                    "--verbose",
+                    "1",
+                ],
+                "verbose",
+            ),
+            (
+                &[
+                    "onboard",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                    "--credential",
+                    "missing.json",
+                    "--application-id",
+                    "application-one",
+                    "--claim-id",
+                    "claim-one",
+                ],
+                "claim-id",
+            ),
+            (
+                &[
+                    "get-dispute-state",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                    "--credential",
+                    "missing.json",
+                    "--claim-id",
+                    "claim-one",
+                    "--idempotency-key",
+                    "abcdefghijklmnopqrstuvwxyz123456",
+                ],
+                "idempotency-key",
+            ),
+            (
+                &[
+                    "key",
+                    "public",
+                    "--credential",
+                    "missing.json",
+                    "--output",
+                    "x",
+                ],
+                "output",
+            ),
+            (
+                &[
+                    "submit-typed-claim",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                    "--credential",
+                    "missing.json",
+                    "--input",
+                    "-",
+                    "--expected-participation-epoch",
+                    "1",
+                    "--owner-presentation-grant-id",
+                    "owner-grant-client-001",
+                    "--application-id",
+                    "application-one",
+                ],
+                "application-id",
+            ),
+            (
+                &[
+                    "get-management-operation",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                    "--credential",
+                    "missing.json",
+                    "--operation-id",
+                    operation_id.as_str(),
+                    "--base_url",
+                    "x",
+                ],
+                "base_url",
+            ),
+            (
+                &[
+                    "manage-client-lifecycle",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                    "--credential",
+                    "missing.json",
+                    "--client-id",
+                    "client-one",
+                    "--input",
+                    "-",
+                    "--after-claim-id",
+                    "claim-one",
+                ],
+                "after-claim-id",
+            ),
+            (
+                &[
+                    "get-client-lifecycle-operation",
+                    "--base-url",
+                    "http://127.0.0.1:1",
+                    "--credential",
+                    "missing.json",
+                    "--operation-id",
+                    operation_id.as_str(),
+                    "--idempotency-key",
+                    "abcdefghijklmnopqrstuvwxyz123456",
+                ],
+                "idempotency-key",
+            ),
+        ];
+        for (args, flag) in cases {
+            let (code, out, err) = run_args(args);
+            assert_eq!(code, 2, "{args:?} {err}");
+            assert!(out.is_empty(), "{args:?}");
+            assert!(err.contains("usage"), "{args:?} {err}");
+            assert!(err.contains(&format!("--{flag}")), "{args:?} {err}");
+        }
+    }
+
+    #[test]
+    fn remediation_sec_07_unknown_flags_do_not_write_key_files() {
+        let path =
+            std::env::temp_dir().join(format!("ratahq-cli-sec07-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let output = path.to_string_lossy().into_owned();
+        let (code, out, err) = run_args(&[
+            "key",
+            "generate",
+            "--client-id",
+            "client-one",
+            "--key-id",
+            "key-one",
+            "--output",
+            &output,
+            "--idempotency-key",
+            "abcdefghijklmnopqrstuvwxyz123456",
+        ]);
+        assert_eq!(code, 2, "{err}");
+        assert!(out.is_empty());
+        assert!(err.contains("usage"));
+        assert!(err.contains("--idempotency-key"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn remediation_sec_07_invalid_flags_do_not_open_http() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let (code, out, err) = run_args(&[
+            "onboard",
+            "--base-url",
+            &base,
+            "--credential",
+            "missing.json",
+            "--application-id",
+            "application-one",
+            "--verbose",
+            "true",
+        ]);
+        assert_eq!(code, 2, "{err}");
+        assert!(out.is_empty());
+        assert!(err.contains("usage"));
+        assert!(err.contains("--verbose"));
+        let (duplicate_code, duplicate_out, duplicate_err) = run_args(&[
+            "get-passport-projection",
+            "--base-url",
+            &base,
+            "--credential",
+            "missing.json",
+            "--subject",
+            "member-one",
+            "--owner-presentation-grant-id",
+            "owner-grant-client-001",
+            "--purpose",
+            "living_record",
+            "--recipient",
+            "community-room-one",
+            "--period-start",
+            "1",
+            "--period-end",
+            "2",
+            "--limit",
+            "50",
+            "--limit",
+            "51",
+        ]);
+        assert_eq!(duplicate_code, 2, "{duplicate_err}");
+        assert!(duplicate_out.is_empty());
+        assert!(duplicate_err.contains("usage: duplicate --limit"));
+        assert!(
+            listener
+                .accept()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn invalid_passport_paging_is_refused_before_credential_or_transport() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let invalid = [
+            ("--limit", "0"),
+            ("--limit", "201"),
+            ("--after-claim-id", "line\nbreak"),
+            ("--recipient", ""),
+            ("--period-start", "3"),
+        ];
+        for (flag, value) in invalid {
+            let mut args = vec![
+                "get-passport-projection",
+                "--base-url",
+                &base,
+                "--credential",
+                "missing.json",
+                "--subject",
+                "member-one",
+                "--owner-presentation-grant-id",
+                "owner-grant-client-001",
+                "--purpose",
+                "living_record",
+                "--recipient",
+                "community-room-one",
+                "--period-start",
+                "1",
+                "--period-end",
+                "2",
+            ];
+            if flag == "--recipient" {
+                args[12] = value;
+            } else if flag == "--period-start" {
+                args[14] = value;
+            } else {
+                args.extend([flag, value]);
+            }
+            let (code, out, err) = run_args(&args);
+            assert_eq!(code, 1, "{args:?} {err}");
+            assert!(out.is_empty());
+            assert!(!err.contains("credential I/O failed"), "{args:?} {err}");
+        }
+        assert!(
+            listener
+                .accept()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn lifecycle_management_and_paginated_passport_commands_reach_wire() {
+        let credential_path = std::env::temp_dir().join(format!(
+            "ratahq-cli-management-credential-{}.json",
+            std::process::id()
+        ));
+        let body_path = std::env::temp_dir().join(format!(
+            "ratahq-cli-management-body-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&credential_path);
+        let _ = std::fs::remove_file(&body_path);
+        let credential = Credential::generate("manager-client", "manager-key").unwrap();
+        credential.save_new(&credential_path).unwrap();
+        let body = serde_json::json!({
+            "created_at_unix_seconds": 1,
+            "expected_client_epoch": 1,
+            "expected_key_epoch": 1,
+            "expected_grant_epoch": 1,
+            "action": {"action": "disable-authority"}
+        });
+        std::fs::write(&body_path, serde_json::to_vec(&body).unwrap()).unwrap();
+        let secret: Value =
+            serde_json::from_slice(&std::fs::read(&credential_path).unwrap()).unwrap();
+        let seed = secret["seed"].as_str().unwrap().to_owned();
+
+        let operation_id = "d".repeat(64);
+        let operation_id_for_server = operation_id.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for token in ["rt1_manage", "rt1_lifecycle_read", "rt1_passport"] {
+                let (token_stream, _) = listener.accept().unwrap();
+                let (headers, _) = read_request(&token_stream);
+                assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+                respond(
+                    token_stream,
+                    serde_json::json!({
+                        "access_token": token,
+                        "token_type": "Bearer",
+                        "expires_at": 4_000_000_000u64,
+                        "scope": ["management-onboard"],
+                    }),
+                );
+
+                let (operation_stream, _) = listener.accept().unwrap();
+                if token == "rt1_manage" {
+                    let (headers, received) = read_request(&operation_stream);
+                    assert!(headers.starts_with(
+                        "POST /api/v1/management/clients/client-managed-one/lifecycle HTTP/1.1"
+                    ));
+                    assert!(
+                        headers
+                            .to_ascii_lowercase()
+                            .contains("idempotency-key: lifecycle-command-key-001\r\n")
+                    );
+                    assert_eq!(received, body);
+                    respond(
+                        operation_stream,
+                        serde_json::json!({
+                            "result": {"operation_id": operation_id_for_server.clone()}
+                        }),
+                    );
+                } else {
+                    let headers = read_head(&operation_stream);
+                    if token == "rt1_lifecycle_read" {
+                        assert!(headers.starts_with(&format!(
+                            "GET /api/v1/management/client-lifecycle-operations/{operation_id_for_server} HTTP/1.1"
+                        )));
+                        respond(
+                            operation_stream,
+                            serde_json::json!({
+                                "result": {"operation_id": operation_id_for_server}
+                            }),
+                        );
+                    } else {
+                        assert!(
+                            headers.starts_with(
+                                "GET /api/v1/passport/subjects/member-one/projection?"
+                            )
+                        );
+                        assert!(headers.contains(
+                            "after_claim_id=collaboration%3A%2F%2Fclaims%2Fopaque%2F0007"
+                        ));
+                        assert!(headers.contains("limit=37"));
+                        respond(
+                            operation_stream,
+                            serde_json::json!({
+                                "subject": "member-one",
+                                "signals": [],
+                                "next_cursor": "collaboration://claims/opaque/0044"
+                            }),
+                        );
+                    }
+                }
+            }
+        });
+
+        let base = format!("http://{address}");
+        let credential_arg = credential_path.to_str().unwrap();
+        let body_arg = body_path.to_str().unwrap();
+        let managed = run_args(&[
+            "manage-client-lifecycle",
+            "--base-url",
+            &base,
+            "--credential",
+            credential_arg,
+            "--client-id",
+            "client-managed-one",
+            "--input",
+            body_arg,
+            "--idempotency-key",
+            "lifecycle-command-key-001",
+        ]);
+        assert_eq!(managed.0, 0, "{}", managed.2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&managed.1).unwrap()["result"]["operation_id"],
+            operation_id
+        );
+
+        let lifecycle = run_args(&[
+            "get-client-lifecycle-operation",
+            "--base-url",
+            &base,
+            "--credential",
+            credential_arg,
+            "--operation-id",
+            &operation_id,
+        ]);
+        assert_eq!(lifecycle.0, 0, "{}", lifecycle.2);
+
+        let passport = run_args(&[
+            "get-passport-projection",
+            "--base-url",
+            &base,
+            "--credential",
+            credential_arg,
+            "--subject",
+            "member-one",
+            "--owner-presentation-grant-id",
+            "owner-grant-client-001",
+            "--purpose",
+            "living_record",
+            "--recipient",
+            "community-room-one",
+            "--period-start",
+            "1",
+            "--period-end",
+            "2",
+            "--after-claim-id",
+            "collaboration://claims/opaque/0007",
+            "--limit",
+            "37",
+        ]);
+        assert_eq!(passport.0, 0, "{}", passport.2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&passport.1).unwrap()["next_cursor"],
+            "collaboration://claims/opaque/0044"
+        );
+        for output in [
+            managed.1,
+            managed.2,
+            lifecycle.1,
+            lifecycle.2,
+            passport.1,
+            passport.2,
+        ] {
+            assert!(!output.contains(&seed));
+            assert!(!output.contains("rt1_"));
+        }
+        server.join().unwrap();
+        std::fs::remove_file(credential_path).unwrap();
+        std::fs::remove_file(body_path).unwrap();
+    }
+
+    #[test]
+    fn remediation_sec_06_cli_lost_response_retry_survives_restart() {
+        use std::sync::mpsc;
+        use std::thread;
+
+        let credential = std::env::temp_dir().join(format!(
+            "ratahq-cli-onboard-cred-{}.json",
+            std::process::id()
+        ));
+        let sidecar = std::path::PathBuf::from(format!(
+            "{}.onboard.application-one.json",
+            credential.to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&credential);
+        let _ = std::fs::remove_file(&sidecar);
+        let (code, _, err) = run_args(&[
+            "key",
+            "generate",
+            "--client-id",
+            "client-one",
+            "--key-id",
+            "key-one",
+            "--output",
+            credential.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 0, "{err}");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let mut onboarding_requests = 0;
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, body) = read_request(&stream);
+                if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                    respond(
+                        stream,
+                        serde_json::json!({
+                            "access_token": "rt1_cli",
+                            "token_type": "Bearer",
+                            "expires_at": 4_000_000_000u64,
+                            "scope": ["trust-submit"],
+                        }),
+                    );
+                    continue;
+                }
+                seen_tx.send(body).unwrap();
+                onboarding_requests += 1;
+                if onboarding_requests == 1 {
+                    drop(stream);
+                } else {
+                    respond(
+                        stream,
+                        serde_json::json!({"result": {"operation_id": "onboard-operation-one"}}),
+                    );
+                }
+            }
+        });
+
+        let base = format!("http://{address}");
+        let cred = credential.to_str().unwrap();
+        let first = run_args(&[
+            "onboard",
+            "--base-url",
+            &base,
+            "--credential",
+            cred,
+            "--application-id",
+            "application-one",
+            "--idempotency-key",
+            "abcdefghijklmnopqrstuvwxyz123456",
+        ]);
+        assert_eq!(first.0, 1, "lost response must fail: {}", first.2);
+        assert!(first.1.is_empty());
+        assert!(first.2.contains("HTTP transport failed"));
+        assert!(sidecar.exists());
+        let prepared = PreparedOnboarding::load(&sidecar).unwrap();
+        let second = run_args(&[
+            "onboard",
+            "--base-url",
+            &base,
+            "--credential",
+            cred,
+            "--application-id",
+            "application-one",
+            "--idempotency-key",
+            "abcdefghijklmnopqrstuvwxyz123456",
+        ]);
+        assert_eq!(second.0, 0, "{}", second.2);
+        let restored = PreparedOnboarding::load(&sidecar).unwrap();
+        assert_eq!(
+            prepared.http_body_bytes().unwrap(),
+            restored.http_body_bytes().unwrap()
+        );
+        let recorded = [
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        assert_eq!(recorded[0], recorded[1]);
+        server.join().unwrap();
+        std::fs::remove_file(&credential).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
     }
 }

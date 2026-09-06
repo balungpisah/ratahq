@@ -38,12 +38,25 @@ pub const REASON_ROUTE_MALFORMED_ADAPTER_KEY: &str = "provider-route-malformed-a
 
 // --- recovery factor verification --------------------------------------------------------
 
-/// Recovery challenged `AdditionalPasskey` without a consumed provider assertion that
-/// performed a passkey ceremony for the subject binding.
+/// Recovery challenged `AdditionalPasskey` without an admitted provider assertion to
+/// consume for the enrolled credential.
 pub const REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED: &str = "recovery-passkey-assertion-required";
-/// The presented provider assertion does not match the recovery subject binding or is not a
-/// passkey ceremony.
+/// The presented provider assertion is not a passkey ceremony for the recovery attempt's
+/// exact application, audience, and tenant.
 pub const REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH: &str = "recovery-passkey-assertion-mismatch";
+/// No trusted-owner enrollment exists for the passkey credential named by a recovery
+/// assertion.
+pub const REASON_RECOVERY_PASSKEY_NOT_ENROLLED: &str = "recovery-passkey-not-enrolled";
+/// A recovery assertion names a credential enrolled to another subject binding.
+pub const REASON_RECOVERY_PASSKEY_OWNER_MISMATCH: &str = "recovery-passkey-owner-mismatch";
+/// A recovery passkey enrollment was made under a family epoch that is no longer current.
+pub const REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE: &str = "recovery-passkey-enrollment-stale";
+/// The provider ceremony funding an additional-passkey challenge was already consumed.
+pub const REASON_RECOVERY_PASSKEY_CEREMONY_REPLAYED: &str = "recovery-passkey-ceremony-replayed";
+/// Trusted-owner administration attempted to assign one credential to another subject
+/// without first establishing a distinct application/provider-scoped credential identity.
+pub const REASON_RECOVERY_PASSKEY_ENROLLMENT_CONFLICT: &str =
+    "recovery-passkey-enrollment-conflict";
 
 // --- session authority configuration ------------------------------------------------------
 
@@ -125,6 +138,14 @@ pub const REASON_RECOVERY_QUARANTINE_OVERFLOW: &str = "recovery-quarantine-delay
 /// refuses rather than restoring under a requirement it did not meet.
 pub const REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED: &str =
     "recovery-user-verification-unsatisfied";
+/// Session-family generation is exhausted (`u64::MAX`). Advancing it would be a saturating
+/// successful cut that displaces nothing, so the cut is refused and state is unchanged.
+pub const REASON_SESSION_EPOCH_EXHAUSTED: &str = "session-family-epoch-exhausted";
+/// Recovery challenged a passkey whose retained assertion expiry has elapsed, so the proof
+/// cannot be promoted at restore-control.
+pub const REASON_RECOVERY_PASSKEY_EXPIRED: &str = "recovery-passkey-assertion-expired";
+/// Recovery tried to promote a passkey proof whose admitting route is no longer registered.
+pub const REASON_RECOVERY_PASSKEY_ROUTE_UNREGISTERED: &str = "recovery-passkey-route-unregistered";
 /// A recovery attempt identifier that this ceremony has already opened was presented again.
 /// An attempt identifier names one ceremony; reusing it would let one challenge be replayed
 /// under a name an operator has already seen, so the ceremony keeps a registry of the

@@ -1,6 +1,6 @@
 {
-  "raya_act": "appreciate",
-  "rung": "affirmation",
+  "signal_type": "community:appreciation/v1",
+  "category": "affirmation",
   "intended_use": "living_record",
   "authority": "human",
   "subject": "raya://orang/ayu",

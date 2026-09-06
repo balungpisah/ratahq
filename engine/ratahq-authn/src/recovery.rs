@@ -46,15 +46,16 @@
 //! # IN-PROCESS TRUST BOUNDARY
 //!
 //! **A caller that names a [`RecoveryFactor`] is asserting that the factor was challenged and
-//! passed.** Nothing here verifies one except [`RecoveryFactor::AdditionalPasskey`]: naming it
-//! requires consuming a [`VerifiedProviderAssertion`] for a passkey ceremony that matches the
-//! subject binding, minted through [`RecoveryCeremony::challenge_verified`]. Other factors
-//! are still asserted by naming alone. No recovery code is generated or checked against a
-//! keyed verifier, no trusted contact is contacted, and no reviewer is identified. What this
-//! module enforces is the *shape and bound* of a recovery: distinct factors, mandatory
-//! revocation, a quarantine delay, a refusal to upgrade assurance, and a refusal to bind to a
-//! profile whose requirements the named factors do not meet. Closing the boundary fully
-//! requires a real verifier for each factor, owned outside this crate. It does not exist yet.
+//! passed.** Nothing here verifies one except [`RecoveryFactor::AdditionalPasskey`]: challenging
+//! it consumes a [`VerifiedProviderAssertion`] whose credential was independently pre-enrolled
+//! to the attempt's exact subject/application/current epoch pair by [`SessionAuthority`].
+//! The provider ceremony is consumed in the authority's sealed state before the attempt
+//! advances. Other factors are still asserted by naming alone. No recovery code is generated
+//! or checked against a keyed verifier, no trusted contact is contacted, and no reviewer is
+//! identified. What this module enforces is the *shape and bound* of a recovery: distinct
+//! factors, mandatory revocation, a quarantine delay, a refusal to upgrade assurance, and a
+//! refusal to bind to a profile whose named factors do not meet its requirements. Closing the
+//! boundary fully requires a real verifier for each remaining factor, owned outside this crate.
 //!
 //! Attempt identifiers are unique **per ceremony value, and therefore per process**: the
 //! registry that refuses a reused identifier is a private field of [`RecoveryCeremony`], and
@@ -75,10 +76,12 @@ use crate::{
         AuthnError, REASON_PROFILE_FACTOR_CLASS_MISMATCH, REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
         REASON_RECOVERY_ASSURANCE_UPGRADE, REASON_RECOVERY_ATTEMPT_ID_REUSE,
         REASON_RECOVERY_ATTEMPT_TERMINAL, REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
-        REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED, REASON_RECOVERY_POLICY_ZERO_FACTORS,
-        REASON_RECOVERY_QUARANTINE_ACTIVE, REASON_RECOVERY_QUARANTINE_OVERFLOW,
-        REASON_RECOVERY_STATE_TRANSITION, REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED,
-        REASON_SESSION_BINDING_MISMATCH,
+        REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED, REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE,
+        REASON_RECOVERY_PASSKEY_EXPIRED, REASON_RECOVERY_PASSKEY_ROUTE_UNREGISTERED,
+        REASON_RECOVERY_POLICY_ZERO_FACTORS, REASON_RECOVERY_QUARANTINE_ACTIVE,
+        REASON_RECOVERY_QUARANTINE_OVERFLOW, REASON_RECOVERY_STATE_TRANSITION,
+        REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED, REASON_SESSION_BINDING_MISMATCH,
+        REASON_SESSION_EPOCH_EXHAUSTED,
     },
     fact::AuthenticationFact,
     journal::{AuthnEventKind, AuthnJournal},
@@ -104,30 +107,6 @@ pub enum RecoveryFactor {
     TrustedContact,
     /// Delayed manual review by a reviewer who did not initiate the attempt.
     DelayedManualReview,
-}
-
-/// Independent recovery factors that were challenged and verified under policy.
-///
-/// No public constructor and no `Deserialize`. The only mint is
-/// [`RecoveryCeremony::challenge_verified`], which requires a consumed
-/// [`VerifiedProviderAssertion`] when [`RecoveryFactor::AdditionalPasskey`] is named.
-#[derive(Debug, Eq, PartialEq)]
-pub struct ChallengedRecoveryFactors {
-    factors: BTreeSet<RecoveryFactor>,
-}
-
-impl RecoveryFactor {
-    /// Whether presenting this factor establishes *user verification* in the authenticator
-    /// sense (not merely that some process occurred).
-    ///
-    /// Only a second, independently enrolled passkey performs a user-verifying ceremony.
-    /// A recovery code, an out-of-band organizational process, a trusted contact, and a
-    /// delayed manual review are all bounded control signals, but none of them is the
-    /// authenticator reporting user verification — so recovery does not let them manufacture
-    /// a [`AccountControlFact::UserVerificationObserved`](crate::fact::AccountControlFact).
-    fn establishes_user_verification(self) -> bool {
-        matches!(self, Self::AdditionalPasskey)
-    }
 }
 
 /// The explicit recovery states.
@@ -196,6 +175,12 @@ pub struct RecoveryAttempt {
     /// transition so restoration derives the recovered fact's user-verification claim from
     /// what was presented, never from a constant.
     challenged_factors: BTreeSet<RecoveryFactor>,
+    challenged_user_verification: bool,
+    challenged_assertion_expiry: Option<UnixSeconds>,
+    challenged_route_fingerprint: Option<String>,
+    challenged_application_epoch: Option<SessionEpoch>,
+    challenged_binding_epoch: Option<SessionEpoch>,
+    quarantine_binding_epoch: Option<SessionEpoch>,
     opened_at: UnixSeconds,
     state: RecoveryState,
 }
@@ -335,6 +320,12 @@ impl RecoveryCeremony {
             subject_binding: binding.handle().clone(),
             pre_recovery_profile,
             challenged_factors: BTreeSet::new(),
+            challenged_user_verification: false,
+            challenged_assertion_expiry: None,
+            challenged_route_fingerprint: None,
+            challenged_application_epoch: None,
+            challenged_binding_epoch: None,
+            quarantine_binding_epoch: None,
             opened_at: now,
             state: RecoveryState::Opened,
         })
@@ -342,23 +333,23 @@ impl RecoveryCeremony {
 
     /// Challenge the policy-required independent factors.
     ///
-    /// `challenged` must be minted by [`Self::challenge_verified`]; naming
-    /// [`RecoveryFactor::AdditionalPasskey`] without a consumed provider assertion is not
-    /// expressible through that path.
+    /// `AdditionalPasskey` requires an admitted provider assertion whose credential was
+    /// independently enrolled to this attempt's exact subject/application under the
+    /// authority's current epoch pair. Enrollment is never accepted as challenge input.
+    /// The authority consumes the provider ceremony in the same accepted transition, so
+    /// re-admitting the signed assertion cannot fund another attempt.
     pub fn challenge_factors(
         &self,
         attempt: &mut RecoveryAttempt,
-        challenged: ChallengedRecoveryFactors,
+        factors: BTreeSet<RecoveryFactor>,
+        passkey_assertion: Option<VerifiedProviderAssertion>,
         authority: &mut SessionAuthority,
         now: UnixSeconds,
     ) -> Result<(), AuthnError> {
-        let factors = challenged.factors;
-        let journal = authority.journal_mut();
-        self.require_state(attempt, "opened", now, journal)?;
+        self.require_state(attempt, "opened", now, authority.journal_mut())?;
         // The policy floor is at least one (refused at construction otherwise), so an empty
         // factor set can never satisfy it. The set is a `BTreeSet` of distinct variants, so
-        // its cardinality is exactly the count of *independent* factors — there is no way to
-        // pad the count with a repeated factor.
+        // its cardinality is exactly the count of independent factor classes.
         if factors.len() < self.policy.required_independent_factors {
             return Err(self.refuse_transition(
                 attempt,
@@ -369,17 +360,136 @@ impl RecoveryCeremony {
                     self.policy.required_independent_factors
                 ),
                 now,
-                journal,
+                authority.journal_mut(),
             ));
         }
+
+        let needs_passkey = factors.contains(&RecoveryFactor::AdditionalPasskey);
+        let mut user_verification = false;
+        let mut assertion_expiry = None;
+        let mut route_fingerprint = None;
+        let mut challenged_application_epoch = None;
+        let mut challenged_binding_epoch = None;
+        if needs_passkey {
+            let Some(verified) = passkey_assertion else {
+                return Err(self.refuse_transition(
+                    attempt,
+                    REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED,
+                    "AdditionalPasskey requires an admitted provider assertion".to_owned(),
+                    now,
+                    authority.journal_mut(),
+                ));
+            };
+            if verified.require_verified_by_external_verifier().is_err() {
+                return Err(self.refuse_transition(
+                    attempt,
+                    REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+                    "AdditionalPasskey requires a dedicated externally-verified ceremony"
+                        .to_owned(),
+                    now,
+                    authority.journal_mut(),
+                ));
+            }
+            let assertion = verified.assertion();
+            if assertion.factor_class != FactorClass::Passkey {
+                return Err(self.refuse_transition(
+                    attempt,
+                    REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+                    format!(
+                        "AdditionalPasskey requires a passkey ceremony but assertion exercised {}",
+                        assertion.factor_class
+                    ),
+                    now,
+                    authority.journal_mut(),
+                ));
+            }
+            if assertion.application != attempt.application
+                || assertion.audience != attempt.application
+                || assertion.tenant != attempt.tenant
+            {
+                return Err(self.refuse_transition(
+                    attempt,
+                    REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+                    "provider assertion application, audience, or tenant does not match the \
+                     recovery attempt"
+                        .to_owned(),
+                    now,
+                    authority.journal_mut(),
+                ));
+            }
+            if now >= assertion.assertion_expiry {
+                return Err(self.refuse_transition(
+                    attempt,
+                    REASON_RECOVERY_PASSKEY_EXPIRED,
+                    format!(
+                        "passkey assertion expired at {} presented at {now}",
+                        assertion.assertion_expiry
+                    ),
+                    now,
+                    authority.journal_mut(),
+                ));
+            }
+            if !authority
+                .routes()
+                .contains_fingerprint(verified.route_fingerprint())
+            {
+                return Err(self.refuse_transition(
+                    attempt,
+                    REASON_RECOVERY_PASSKEY_ROUTE_UNREGISTERED,
+                    format!(
+                        "passkey route {} is no longer registered",
+                        verified.route_fingerprint()
+                    ),
+                    now,
+                    authority.journal_mut(),
+                ));
+            }
+            let epochs = authority.consume_recovery_passkey_challenge(
+                &verified,
+                &attempt.application,
+                &attempt.subject_binding,
+                now,
+            );
+            let (application_epoch, binding_epoch) = match epochs {
+                Ok(epochs) => epochs,
+                Err(AuthnError::RecoveryRefused {
+                    reason_class,
+                    detail,
+                }) => {
+                    return Err(self.refuse_transition(
+                        attempt,
+                        reason_class,
+                        detail,
+                        now,
+                        authority.journal_mut(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            user_verification = assertion.user_verification;
+            assertion_expiry = Some(assertion.assertion_expiry);
+            route_fingerprint = Some(verified.route_fingerprint().to_owned());
+            challenged_application_epoch = Some(application_epoch);
+            challenged_binding_epoch = Some(binding_epoch);
+        } else if passkey_assertion.is_some() {
+            return Err(self.refuse_transition(
+                attempt,
+                REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+                "a provider assertion was presented but AdditionalPasskey was not named".to_owned(),
+                now,
+                authority.journal_mut(),
+            ));
+        }
+
         attempt.challenged_factors = factors.clone();
+        attempt.challenged_user_verification = user_verification;
+        attempt.challenged_assertion_expiry = assertion_expiry;
+        attempt.challenged_route_fingerprint = route_fingerprint;
+        attempt.challenged_application_epoch = challenged_application_epoch;
+        attempt.challenged_binding_epoch = challenged_binding_epoch;
         let challenged: Vec<String> = factors.iter().map(|factor| format!("{factor:?}")).collect();
         attempt.state = RecoveryState::FactorsChallenged { factors };
-        // Finding 4: the accepted opened -> factors-challenged transition used to append
-        // nothing, so the crate's "every accepted or refused recovery transition appends
-        // exactly one entry" claim was false for the one transition that decides what the
-        // recovered fact may assert. It journals now, naming the factors it counted.
-        journal.append(
+        authority.journal_mut().append(
             AuthnEventKind::RecoveryFactorsChallenged,
             now,
             &attempt.application,
@@ -394,64 +504,12 @@ impl RecoveryCeremony {
                 ),
                 (
                     "user_verification_established".to_owned(),
-                    attempt
-                        .challenged_factors
-                        .iter()
-                        .any(|factor| factor.establishes_user_verification())
-                        .to_string(),
+                    attempt.challenged_user_verification.to_string(),
                 ),
             ]
             .into(),
         );
         Ok(())
-    }
-
-    /// Mint [`ChallengedRecoveryFactors`] after verifying what each named factor requires.
-    ///
-    /// When `AdditionalPasskey` is named, `passkey_assertion` must be a consumed
-    /// [`VerifiedProviderAssertion`] for a passkey ceremony whose application matches
-    /// `binding`. Sibling code without an admitted assertion cannot name that factor honestly.
-    pub fn challenge_verified(
-        &self,
-        factors: BTreeSet<RecoveryFactor>,
-        passkey_assertion: Option<VerifiedProviderAssertion>,
-        binding: &SubjectBinding,
-    ) -> Result<ChallengedRecoveryFactors, AuthnError> {
-        let needs_passkey = factors.contains(&RecoveryFactor::AdditionalPasskey);
-        if needs_passkey {
-            let Some(verified) = passkey_assertion else {
-                return Err(AuthnError::RecoveryRefused {
-                    reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_REQUIRED,
-                    detail: "AdditionalPasskey requires a consumed provider assertion".to_owned(),
-                });
-            };
-            let assertion = verified.assertion();
-            if assertion.factor_class != FactorClass::Passkey {
-                return Err(AuthnError::RecoveryRefused {
-                    reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
-                    detail: format!(
-                        "AdditionalPasskey requires a passkey ceremony but assertion exercised {}",
-                        assertion.factor_class
-                    ),
-                });
-            }
-            if binding.application() != &assertion.application
-                || binding.application() != &assertion.audience
-            {
-                return Err(AuthnError::RecoveryRefused {
-                    reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
-                    detail: "provider assertion application does not match the subject binding"
-                        .to_owned(),
-                });
-            }
-        } else if passkey_assertion.is_some() {
-            return Err(AuthnError::RecoveryRefused {
-                reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
-                detail: "a provider assertion was presented but AdditionalPasskey was not named"
-                    .to_owned(),
-            });
-        }
-        Ok(ChallengedRecoveryFactors { factors })
     }
 
     /// Enter quarantine. This is where recovery revokes: the subject binding's session
@@ -483,12 +541,61 @@ impl RecoveryCeremony {
                 authority.journal_mut(),
             ));
         };
+        if let (Some(application_epoch), Some(binding_epoch)) = (
+            attempt.challenged_application_epoch,
+            attempt.challenged_binding_epoch,
+        ) {
+            let live_application_epoch = authority
+                .revocations()
+                .application_family_epoch(&attempt.application);
+            let live_binding_epoch = authority
+                .revocations()
+                .binding_family_epoch(&attempt.subject_binding);
+            if application_epoch != live_application_epoch
+                || binding_epoch != live_binding_epoch
+                || authority.revocations().pair_displaces(
+                    &attempt.application,
+                    &attempt.subject_binding,
+                    application_epoch,
+                    binding_epoch,
+                )
+            {
+                return Err(self.refuse_transition(
+                    attempt,
+                    REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE,
+                    format!(
+                        "challenged passkey epoch pair ({application_epoch}, {binding_epoch}) \
+                         is not the live pair ({live_application_epoch}, {live_binding_epoch})"
+                    ),
+                    now,
+                    authority.journal_mut(),
+                ));
+            }
+        }
+        let before = authority
+            .revocations()
+            .binding_family_epoch(&attempt.subject_binding);
         let epoch = authority.revoke_binding_family(
             &attempt.application,
             &attempt.subject_binding,
             RevocationCause::RecoveryQuarantine,
             now,
         );
+        if epoch == before {
+            return Err(self.refuse_transition(
+                attempt,
+                REASON_SESSION_EPOCH_EXHAUSTED,
+                format!(
+                    "binding family is exhausted at epoch {before}; quarantine refuses rather \
+                     than saturating a successful cut"
+                ),
+                now,
+                authority.journal_mut(),
+            ));
+        }
+        if attempt.challenged_binding_epoch.is_some() {
+            attempt.quarantine_binding_epoch = Some(epoch);
+        }
         attempt.state = RecoveryState::Quarantined { until };
         authority.journal_mut().append(
             AuthnEventKind::RecoveryQuarantined,
@@ -521,10 +628,9 @@ impl RecoveryCeremony {
     /// mint the session anyway is precisely the "recorded at mint time" failure this crate
     /// refuses everywhere else.
     ///
-    /// The live [`RevocationState`] is required because the recovered fact records the epoch
-    /// in force *now*, not the one quarantine advanced to: if the family was revoked again
-    /// between quarantine and restoration, the fact must carry the later epoch or be
-    /// displaced by it.
+    /// A passkey-backed attempt remains bound to the exact epoch pair at challenge and to the
+    /// one binding-family cut performed by its own quarantine. Any independent application or
+    /// binding cut makes the retained ownership proof stale instead of silently rebasing it.
     pub fn restore_control(
         &self,
         attempt: &mut RecoveryAttempt,
@@ -557,6 +663,38 @@ impl RecoveryCeremony {
                 authority.journal_mut(),
             ));
         }
+        if let (Some(application_epoch), Some(quarantine_binding_epoch)) = (
+            attempt.challenged_application_epoch,
+            attempt.quarantine_binding_epoch,
+        ) {
+            let live_application_epoch = authority
+                .revocations()
+                .application_family_epoch(&attempt.application);
+            let live_binding_epoch = authority
+                .revocations()
+                .binding_family_epoch(&attempt.subject_binding);
+            if application_epoch != live_application_epoch
+                || quarantine_binding_epoch != live_binding_epoch
+                || authority.revocations().pair_displaces(
+                    &attempt.application,
+                    &attempt.subject_binding,
+                    application_epoch,
+                    quarantine_binding_epoch,
+                )
+            {
+                return Err(self.refuse_transition(
+                    attempt,
+                    REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE,
+                    format!(
+                        "passkey recovery expected post-quarantine epoch pair \
+                         ({application_epoch}, {quarantine_binding_epoch}) but the live pair is \
+                         ({live_application_epoch}, {live_binding_epoch})"
+                    ),
+                    now,
+                    authority.journal_mut(),
+                ));
+            }
+        }
 
         let ceiling = self.catalog.recovery_assurance_ceiling().clone();
         let stronger_than_ceiling = !self.catalog.satisfies(&ceiling, &requested_profile)?;
@@ -577,19 +715,33 @@ impl RecoveryCeremony {
             ));
         }
 
-        // The recovered fact's user-verification claim is derived from the factors actually
-        // challenged, never manufactured: recovery asserts user verification only if a
-        // presented factor established it. The catalog fingerprint binds the fact to the
-        // catalog whose recovery ceiling bounded it, so it cannot be issued elsewhere.
-        let user_verification_established = attempt
-            .challenged_factors
-            .iter()
-            .any(|factor| factor.establishes_user_verification());
+        let user_verification_established = attempt.challenged_user_verification;
+        if let Some(expiry) = attempt.challenged_assertion_expiry
+            && now >= expiry
+        {
+            return Err(self.refuse_transition(
+                attempt,
+                REASON_RECOVERY_PASSKEY_EXPIRED,
+                format!("retained passkey proof expired at {expiry}, presented at {now}"),
+                now,
+                authority.journal_mut(),
+            ));
+        }
+        if let Some(fingerprint) = attempt.challenged_route_fingerprint.clone()
+            && !authority.routes().contains_fingerprint(&fingerprint)
+        {
+            return Err(self.refuse_transition(
+                attempt,
+                REASON_RECOVERY_PASSKEY_ROUTE_UNREGISTERED,
+                format!("passkey route {fingerprint} is no longer registered"),
+                now,
+                authority.journal_mut(),
+            ));
+        }
 
         // Finding 2: recovery must not bind itself to a profile whose declared requirements
-        // it cannot meet. Deriving `user_verification_established = false` and then restoring
-        // under a profile that requires user verification produced a fact that session
-        // issuance would have honoured without ever comparing the two.
+        // it cannot meet. Presence-only never satisfies a UV-required profile, even when
+        // AdditionalPasskey was named.
         let profile = self.catalog.resolve(&requested_profile)?;
         if profile.requires_user_verification && !user_verification_established {
             return Err(self.refuse_transition(
@@ -634,9 +786,12 @@ impl RecoveryCeremony {
 
         // The epoch is read live, so a family revoked again after quarantine is not papered
         // over by an epoch quarantine happened to advance to earlier.
+        let application_epoch = authority
+            .revocations()
+            .application_family_epoch(&attempt.application);
         let binding_epoch = authority
             .revocations()
-            .effective_epoch(&attempt.application, &attempt.subject_binding);
+            .binding_family_epoch(&attempt.subject_binding);
         let fact = AuthenticationFact::from_bounded_recovery(
             binding,
             attempt.tenant.clone(),
@@ -647,6 +802,7 @@ impl RecoveryCeremony {
             now,
             user_verification_established,
             self.catalog.fingerprint(),
+            application_epoch,
             binding_epoch,
         );
         attempt.state = RecoveryState::ControlRestored {
@@ -806,9 +962,20 @@ mod tests {
 
     fn world(delay: u64, required: usize) -> World {
         let signer = signer("primary", KEY_ID);
+        let mut authority = authority_for(&signer);
+        let passkey = assertion();
+        authority
+            .enroll_recovery_passkey(
+                &binding(),
+                passkey.provider_namespace,
+                passkey.issuer,
+                passkey.credential_handle,
+                UnixSeconds::new(1_000),
+            )
+            .unwrap();
         World {
             ceremony: ceremony(delay, required),
-            authority: authority_for(&signer),
+            authority,
             signer,
         }
     }
@@ -845,16 +1012,37 @@ mod tests {
         )
     }
 
-    fn recovery_passkey_assertion() -> crate::provider::VerifiedProviderAssertion {
-        let route = route();
+    fn recovery_passkey_document(
+        ceremony: &str,
+        credential: &str,
+    ) -> crate::provider::ProviderAssertion {
         let mut passkey = assertion();
-        passkey.ceremony = CeremonyId::new("recovery.passkey.001").unwrap();
+        passkey.ceremony = CeremonyId::new(ceremony).unwrap();
+        passkey.credential_handle = crate::domain::CredentialHandle::new(credential).unwrap();
         passkey.authenticated_at = OPEN_AT;
-        passkey.assertion_expiry = UnixSeconds::new(OPEN_AT.as_u64() + 300);
-        accept_assertion(&route, &passkey, OPEN_AT)
+        passkey.assertion_expiry = UnixSeconds::new(OPEN_AT.as_u64() + 10_000);
+        passkey
     }
 
-    fn challenged(world: &World, factors: BTreeSet<RecoveryFactor>) -> ChallengedRecoveryFactors {
+    fn admit_recovery_passkey(
+        passkey: &crate::provider::ProviderAssertion,
+        at: UnixSeconds,
+    ) -> crate::provider::VerifiedProviderAssertion {
+        accept_assertion(&route(), passkey, at)
+    }
+
+    fn recovery_passkey_assertion() -> crate::provider::VerifiedProviderAssertion {
+        admit_recovery_passkey(
+            &recovery_passkey_document("recovery.passkey.001", "credential.aaa-001"),
+            OPEN_AT,
+        )
+    }
+
+    fn challenge(
+        world: &mut World,
+        attempt: &mut RecoveryAttempt,
+        factors: BTreeSet<RecoveryFactor>,
+    ) -> Result<(), AuthnError> {
         let passkey = if factors.contains(&RecoveryFactor::AdditionalPasskey) {
             Some(recovery_passkey_assertion())
         } else {
@@ -862,8 +1050,7 @@ mod tests {
         };
         world
             .ceremony
-            .challenge_verified(factors, passkey, &binding())
-            .unwrap()
+            .challenge_factors(attempt, factors, passkey, &mut world.authority, OPEN_AT)
     }
 
     /// challenge + quarantine: the two transitions every restoration test needs behind it.
@@ -872,11 +1059,7 @@ mod tests {
         attempt: &mut RecoveryAttempt,
         factors: BTreeSet<RecoveryFactor>,
     ) {
-        let challenged = challenged(world, factors);
-        world
-            .ceremony
-            .challenge_factors(attempt, challenged, &mut world.authority, OPEN_AT)
-            .unwrap();
+        challenge(world, attempt, factors).unwrap();
         world
             .ceremony
             .quarantine(attempt, &mut world.authority, OPEN_AT)
@@ -1083,14 +1266,8 @@ mod tests {
                 .ceremony
                 .challenge_factors(
                     &mut attempt,
-                    world
-                        .ceremony
-                        .challenge_verified(
-                            BTreeSet::from([RecoveryFactor::PreEnrolledRecoveryCode]),
-                            None,
-                            &binding(),
-                        )
-                        .unwrap(),
+                    BTreeSet::from([RecoveryFactor::PreEnrolledRecoveryCode]),
+                    None,
                     &mut world.authority,
                     OPEN_AT,
                 )
@@ -1133,10 +1310,8 @@ mod tests {
             .ceremony
             .challenge_factors(
                 &mut attempt,
-                world
-                    .ceremony
-                    .challenge_verified(factors(), None, &binding())
-                    .unwrap(),
+                factors(),
+                None,
                 &mut world.authority,
                 UnixSeconds::new(5_700),
             )
@@ -1310,14 +1485,17 @@ mod tests {
     }
 
     #[test]
-    fn additional_passkey_without_a_consumed_assertion_cannot_be_challenged() {
-        let world = world(0, 1);
+    fn additional_passkey_without_an_admitted_assertion_cannot_be_challenged() {
+        let mut world = world(0, 1);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
         let error = world
             .ceremony
-            .challenge_verified(
+            .challenge_factors(
+                &mut attempt,
                 BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
                 None,
-                &binding(),
+                &mut world.authority,
+                OPEN_AT,
             )
             .unwrap_err();
         assert!(matches!(
@@ -1336,19 +1514,12 @@ mod tests {
         // and it must not advance the attempt out of factors-challenged.
         let mut world = world(10, 1);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
-        let challenged = world
-            .ceremony
-            .challenge_verified(
-                BTreeSet::from([RecoveryFactor::TrustedContact]),
-                None,
-                &binding(),
-            )
-            .unwrap();
         world
             .ceremony
             .challenge_factors(
                 &mut attempt,
-                challenged,
+                BTreeSet::from([RecoveryFactor::TrustedContact]),
+                None,
                 &mut world.authority,
                 UnixSeconds::new(u64::MAX - 5),
             )
@@ -1413,6 +1584,7 @@ mod tests {
         assert_eq!(
             world.authority.journal().kinds(),
             vec![
+                AuthnEventKind::RecoveryPasskeyEnrolled,
                 AuthnEventKind::RecoveryOpened,
                 // Regression (finding 4): the accepted opened -> factors-challenged
                 // transition appended nothing, so the "every accepted or refused recovery
@@ -1482,7 +1654,8 @@ mod tests {
                 OPEN_AT,
             )
             .unwrap();
-        assert_eq!(issued.claim.session_epoch, SessionEpoch::new(1));
+        assert_eq!(issued.claim.binding_epoch, SessionEpoch::new(1));
+        assert_eq!(issued.claim.application_epoch, SessionEpoch::GENESIS);
         assert_eq!(issued.claim.assurance_profile.as_str(), PROFILE_RECOVERY);
         // The recovery session's lifetime is the bounded profile's, not the strong one's.
         assert_eq!(
@@ -1506,11 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recovered_fact_records_the_epoch_live_at_restoration_not_the_one_quarantine_set() {
-        // Regression (blocker 1, recovery arm): if the family is revoked again between
-        // quarantine and restoration — a second compromise report during the delay — a fact
-        // stamped with quarantine's epoch would be issuable under a family that has since
-        // moved on. The epoch is therefore read live at restoration.
+    fn a_passkey_recovery_refuses_an_independent_epoch_cut_during_quarantine() {
         let mut world = world(0, 2);
         let mut attempt = opened(&mut world, PROFILE_PASSKEY);
         quarantine(&mut world, &mut attempt, user_verifying_factors());
@@ -1518,35 +1687,500 @@ mod tests {
             world
                 .authority
                 .revocations()
-                .effective_epoch(binding().application(), binding().handle()),
+                .binding_family_epoch(binding().handle()),
             SessionEpoch::new(1)
         );
 
-        // A second, independent revocation of the same family lands during quarantine.
+        // The passkey proved ownership at genesis and recovery's own quarantine accounts for
+        // exactly one cut. A second cut is independent invalidation, not an epoch to rebase onto.
         world.authority.record_compromise(
             binding().application(),
             binding().handle(),
             None,
             OPEN_AT,
         );
-        let restored = restore(
+        let error = restore(
             &mut world,
             &mut attempt,
             PROFILE_RECOVERY,
             "ceremony.recovery-8",
             OPEN_AT,
         )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE,
+                ..
+            }
+        ));
+        assert!(world.authority.store().is_empty());
+        assert_eq!(attempt.state().tag(), "quarantined");
+    }
+
+    fn presence_passkey_assertion() -> crate::provider::VerifiedProviderAssertion {
+        let route = crate::provider::fixture::presence_route();
+        let mut passkey = assertion();
+        passkey.ceremony = CeremonyId::new("recovery.passkey.presence").unwrap();
+        passkey.authenticated_at = OPEN_AT;
+        passkey.assertion_expiry = UnixSeconds::new(OPEN_AT.as_u64() + 10_000);
+        passkey.user_verification = false;
+        crate::provider::fixture::accept_assertion(&route, &passkey, OPEN_AT)
+    }
+
+    #[test]
+    fn remediation_sec_03_presence_only_passkey_never_satisfies_uv_required_profile() {
+        let mut world = world(0, 1);
+        world
+            .authority
+            .register_route(crate::provider::fixture::presence_route());
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        world
+            .ceremony
+            .challenge_factors(
+                &mut attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(presence_passkey_assertion()),
+                &mut world.authority,
+                OPEN_AT,
+            )
+            .unwrap();
+        world
+            .ceremony
+            .quarantine(&mut attempt, &mut world.authority, OPEN_AT)
+            .unwrap();
+        let error = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "ceremony.recovery-presence-uv",
+            OPEN_AT,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_USER_VERIFICATION_UNSATISFIED,
+                ..
+            }
+        ));
+        let restored = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY_PRESENCE,
+            "ceremony.recovery-presence-uv",
+            OPEN_AT,
+        )
         .unwrap();
-        assert_eq!(
-            restored.binding_epoch(),
-            SessionEpoch::new(2),
-            "the recovered fact carries the epoch in force at restoration"
+        assert!(
+            !restored
+                .control_facts()
+                .contains(&crate::fact::AccountControlFact::UserVerificationObserved)
+        );
+    }
+
+    #[test]
+    fn remediation_sec_03_uv_proven_passkey_may_restore_uv_profile() {
+        let mut world = world(0, 1);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        quarantine(
+            &mut world,
+            &mut attempt,
+            BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
         );
         assert!(
-            world
-                .authority
-                .issue(&world.signer, &restored, session_id(0x78), OPEN_AT)
-                .is_ok()
+            restore(
+                &mut world,
+                &mut attempt,
+                PROFILE_RECOVERY,
+                "ceremony.recovery-uv-ok",
+                OPEN_AT,
+            )
+            .is_ok()
         );
+        assert!(
+            matches!(
+                restore(
+                    &mut world,
+                    &mut attempt,
+                    PROFILE_RECOVERY,
+                    "ceremony.recovery-uv-reuse",
+                    OPEN_AT,
+                )
+                .unwrap_err(),
+                AuthnError::RecoveryRefused {
+                    reason_class: REASON_RECOVERY_ATTEMPT_TERMINAL,
+                    ..
+                }
+            ),
+            "a spent recovery proof cannot be promoted again at restore-control"
+        );
+    }
+
+    #[test]
+    fn remediation_sec_03_rejects_foreign_unknown_and_stale_recovery_passkeys() {
+        // A credential enrolled to another subject in the same application cannot be
+        // relabelled as the recovering subject by choosing that subject's attempt.
+        let mut foreign_world = world(0, 1);
+        let other = SubjectBinding::new(
+            ratahq_engine::SubjectId::new("another-human").unwrap(),
+            binding().application().clone(),
+        );
+        let foreign_document =
+            recovery_passkey_document("recovery.passkey.foreign", "credential.foreign");
+        foreign_world
+            .authority
+            .enroll_recovery_passkey(
+                &other,
+                foreign_document.provider_namespace.clone(),
+                foreign_document.issuer.clone(),
+                foreign_document.credential_handle.clone(),
+                UnixSeconds::new(OPEN_AT.as_u64() - 1),
+            )
+            .unwrap();
+        let mut foreign_attempt = opened(&mut foreign_world, PROFILE_PASSKEY);
+        let error = foreign_world
+            .ceremony
+            .challenge_factors(
+                &mut foreign_attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(admit_recovery_passkey(&foreign_document, OPEN_AT)),
+                &mut foreign_world.authority,
+                OPEN_AT,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: crate::error::REASON_RECOVERY_PASSKEY_OWNER_MISMATCH,
+                ..
+            }
+        ));
+        assert_eq!(foreign_attempt.state().tag(), "opened");
+        let mut rightful_attempt = foreign_world
+            .ceremony
+            .open(
+                attempt_id("recovery.foreign-owner"),
+                &other,
+                tenant(),
+                profile_id(PROFILE_PASSKEY),
+                &mut foreign_world.authority,
+                OPEN_AT,
+            )
+            .unwrap();
+        foreign_world
+            .ceremony
+            .challenge_factors(
+                &mut rightful_attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(admit_recovery_passkey(&foreign_document, OPEN_AT)),
+                &mut foreign_world.authority,
+                OPEN_AT,
+            )
+            .unwrap();
+        assert_eq!(
+            foreign_world
+                .authority
+                .revocations()
+                .binding_family_epoch(binding().handle()),
+            SessionEpoch::GENESIS
+        );
+
+        // Merely possessing a valid provider assertion for an unknown credential establishes
+        // no recovery ownership.
+        let mut unknown_world = world(0, 1);
+        let mut unknown_attempt = opened(&mut unknown_world, PROFILE_PASSKEY);
+        let unknown_document =
+            recovery_passkey_document("recovery.passkey.unknown", "credential.unknown");
+        let error = unknown_world
+            .ceremony
+            .challenge_factors(
+                &mut unknown_attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(admit_recovery_passkey(&unknown_document, OPEN_AT)),
+                &mut unknown_world.authority,
+                OPEN_AT,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: crate::error::REASON_RECOVERY_PASSKEY_NOT_ENROLLED,
+                ..
+            }
+        ));
+        assert_eq!(unknown_attempt.state().tag(), "opened");
+
+        // Even a credential genuinely enrolled to the same subject in another application
+        // cannot cross the attempt's application boundary.
+        let mut application_world = world(0, 1);
+        let foreign_application = ApplicationId::new("foreign-application").unwrap();
+        let foreign_application_binding = SubjectBinding::new(
+            ratahq_engine::SubjectId::new("canonical-subject-0001").unwrap(),
+            foreign_application.clone(),
+        );
+        let mut foreign_route_wire: crate::provider::ProviderRouteWire = route().into();
+        foreign_route_wire.application = foreign_application.clone();
+        foreign_route_wire.audience = foreign_application.clone();
+        let foreign_route = crate::provider::ProviderRoute::new(foreign_route_wire).unwrap();
+        application_world
+            .authority
+            .register_route(foreign_route.clone());
+        let mut foreign_application_document =
+            recovery_passkey_document("recovery.passkey.foreign-app", "credential.foreign-app");
+        foreign_application_document.application = foreign_application.clone();
+        foreign_application_document.audience = foreign_application;
+        application_world
+            .authority
+            .enroll_recovery_passkey(
+                &foreign_application_binding,
+                foreign_application_document.provider_namespace.clone(),
+                foreign_application_document.issuer.clone(),
+                foreign_application_document.credential_handle.clone(),
+                UnixSeconds::new(OPEN_AT.as_u64() - 1),
+            )
+            .unwrap();
+        let mut application_attempt = opened(&mut application_world, PROFILE_PASSKEY);
+        let error = application_world
+            .ceremony
+            .challenge_factors(
+                &mut application_attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(accept_assertion(
+                    &foreign_route,
+                    &foreign_application_document,
+                    OPEN_AT,
+                )),
+                &mut application_world.authority,
+                OPEN_AT,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ASSERTION_MISMATCH,
+                ..
+            }
+        ));
+        assert_eq!(application_attempt.state().tag(), "opened");
+
+        // Enrollment belongs to an exact authority epoch pair. A cut before challenge
+        // invalidates it without allowing the caller to restamp the current epoch.
+        let mut stale_world = world(0, 1);
+        stale_world.authority.record_compromise(
+            binding().application(),
+            binding().handle(),
+            None,
+            UnixSeconds::new(OPEN_AT.as_u64() - 1),
+        );
+        let mut stale_attempt = opened(&mut stale_world, PROFILE_PASSKEY);
+        let error = stale_world
+            .ceremony
+            .challenge_factors(
+                &mut stale_attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(recovery_passkey_assertion()),
+                &mut stale_world.authority,
+                OPEN_AT,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ENROLLMENT_STALE,
+                ..
+            }
+        ));
+        assert_eq!(stale_attempt.state().tag(), "opened");
+    }
+
+    #[test]
+    fn remediation_sec_03_consumes_a_provider_ceremony_across_attempts_and_restore() {
+        let mut world = world(0, 1);
+        let document = recovery_passkey_document("recovery.passkey.replayed", "credential.aaa-001");
+        let mut first = open_attempt(&mut world, "recovery.replay.1", PROFILE_PASSKEY).unwrap();
+        world
+            .ceremony
+            .challenge_factors(
+                &mut first,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(admit_recovery_passkey(&document, OPEN_AT)),
+                &mut world.authority,
+                OPEN_AT,
+            )
+            .unwrap();
+
+        let mut second = open_attempt(&mut world, "recovery.replay.2", PROFILE_PASSKEY).unwrap();
+        let replay = world
+            .ceremony
+            .challenge_factors(
+                &mut second,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(admit_recovery_passkey(&document, OPEN_AT)),
+                &mut world.authority,
+                OPEN_AT,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            AuthnError::RecoveryRefused {
+                reason_class: crate::error::REASON_RECOVERY_PASSKEY_CEREMONY_REPLAYED,
+                ..
+            }
+        ));
+
+        let snapshot_signer =
+            crate::authority_snapshot::AuthoritySnapshotSigner::from_custody_secret([0x39; 32]);
+        let verifying =
+            crate::authority_snapshot::AuthoritySnapshotVerifyingKey::from_configured_hex(
+                &snapshot_signer.verification_key_hex(),
+            )
+            .unwrap();
+        let sealed = world.authority.seal(&snapshot_signer).unwrap();
+        world.authority =
+            crate::session::SessionAuthority::restore_sealed(&sealed, &verifying).unwrap();
+        world.ceremony = ceremony(0, 1);
+
+        let mut third = open_attempt(&mut world, "recovery.replay.3", PROFILE_PASSKEY).unwrap();
+        let replay_after_restore = world
+            .ceremony
+            .challenge_factors(
+                &mut third,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(admit_recovery_passkey(&document, OPEN_AT)),
+                &mut world.authority,
+                OPEN_AT,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            replay_after_restore,
+            AuthnError::RecoveryRefused {
+                reason_class: crate::error::REASON_RECOVERY_PASSKEY_CEREMONY_REPLAYED,
+                ..
+            }
+        ));
+        assert_eq!(second.state().tag(), "opened");
+        assert_eq!(third.state().tag(), "opened");
+    }
+
+    #[test]
+    fn remediation_sec_03_legitimate_owner_recovery_restores_and_issues_exactly_once() {
+        let mut world = world(0, 1);
+        let mut attempt = opened(&mut world, PROFILE_PASSKEY);
+        challenge(
+            &mut world,
+            &mut attempt,
+            BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+        )
+        .unwrap();
+
+        // Restart after challenge: both trusted enrollment and ceremony consumption are
+        // sealed, while the valid in-flight attempt can still complete.
+        let snapshot_signer =
+            crate::authority_snapshot::AuthoritySnapshotSigner::from_custody_secret([0x3a; 32]);
+        let verifying =
+            crate::authority_snapshot::AuthoritySnapshotVerifyingKey::from_configured_hex(
+                &snapshot_signer.verification_key_hex(),
+            )
+            .unwrap();
+        let sealed = world.authority.seal(&snapshot_signer).unwrap();
+        world.authority =
+            crate::session::SessionAuthority::restore_sealed(&sealed, &verifying).unwrap();
+
+        world
+            .ceremony
+            .quarantine(&mut attempt, &mut world.authority, OPEN_AT)
+            .unwrap();
+        let restored = restore(
+            &mut world,
+            &mut attempt,
+            PROFILE_RECOVERY,
+            "recovery.passkey.001",
+            OPEN_AT,
+        )
+        .unwrap();
+        let issued = world
+            .authority
+            .issue(&world.signer, &restored, session_id(0x79), OPEN_AT)
+            .unwrap();
+
+        // Restart after issuance preserves the first session and the fact spend.
+        let sealed = world.authority.seal(&snapshot_signer).unwrap();
+        world.authority =
+            crate::session::SessionAuthority::restore_sealed(&sealed, &verifying).unwrap();
+        assert!(world.authority.verify(&issued.session_id, OPEN_AT).is_ok());
+        let replay = world
+            .authority
+            .issue(&world.signer, &restored, session_id(0x7a), OPEN_AT)
+            .unwrap_err();
+        assert!(matches!(
+            replay,
+            AuthnError::SessionIssueRefused {
+                reason_class: crate::error::REASON_SESSION_FACT_REPLAYED,
+                ..
+            }
+        ));
+        assert_eq!(world.authority.store().len(), 1);
+    }
+
+    #[test]
+    fn remediation_sec_03_expired_and_withdrawn_passkey_proofs_refuse_at_restore() {
+        let mut expired_world = world(0, 1);
+        let mut expired_attempt = opened(&mut expired_world, PROFILE_PASSKEY);
+        let mut expired_document =
+            recovery_passkey_document("recovery.passkey.expired", "credential.aaa-001");
+        expired_document.assertion_expiry = UnixSeconds::new(OPEN_AT.as_u64() + 1);
+        expired_world
+            .ceremony
+            .challenge_factors(
+                &mut expired_attempt,
+                BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+                Some(admit_recovery_passkey(&expired_document, OPEN_AT)),
+                &mut expired_world.authority,
+                OPEN_AT,
+            )
+            .unwrap();
+        expired_world
+            .ceremony
+            .quarantine(&mut expired_attempt, &mut expired_world.authority, OPEN_AT)
+            .unwrap();
+        assert!(matches!(
+            restore(
+                &mut expired_world,
+                &mut expired_attempt,
+                PROFILE_RECOVERY,
+                "ceremony.recovery-expired",
+                UnixSeconds::new(OPEN_AT.as_u64() + 2),
+            )
+            .unwrap_err(),
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_EXPIRED,
+                ..
+            }
+        ));
+
+        let mut withdrawn_world = world(0, 1);
+        let mut withdrawn_attempt = opened(&mut withdrawn_world, PROFILE_PASSKEY);
+        quarantine(
+            &mut withdrawn_world,
+            &mut withdrawn_attempt,
+            BTreeSet::from([RecoveryFactor::AdditionalPasskey]),
+        );
+        let fingerprint = route().fingerprint();
+        assert!(withdrawn_world.authority.withdraw_route(&fingerprint));
+        assert!(matches!(
+            restore(
+                &mut withdrawn_world,
+                &mut withdrawn_attempt,
+                PROFILE_RECOVERY,
+                "ceremony.recovery-withdrawn",
+                OPEN_AT,
+            )
+            .unwrap_err(),
+            AuthnError::RecoveryRefused {
+                reason_class: REASON_RECOVERY_PASSKEY_ROUTE_UNREGISTERED,
+                ..
+            }
+        ));
     }
 }

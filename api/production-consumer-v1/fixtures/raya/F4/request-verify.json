@@ -1,6 +1,6 @@
 {
-  "raya_act": "verify",
-  "rung": "voucher_verification",
+  "signal_type": "collaboration:voucher-verification/v1",
+  "category": "voucher_verification",
   "intended_use": "living_record",
   "authority": "app",
   "subject": "receipt-f4-vouch",

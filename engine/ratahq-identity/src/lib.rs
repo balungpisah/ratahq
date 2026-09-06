@@ -69,9 +69,10 @@
 //!   binding that still holds one, in whatever legal state it is in.
 //! - **No counter wraps and no command half-applies.** Every monotonic counter — ordinals,
 //!   person epochs, membership epochs, binding epochs, binding revisions, rejoin ordinals, and
-//!   the event sequence — is `checked_add`-guarded and validated BEFORE the first mutation of
-//!   its command. Merge, split, and recovery completion additionally run on a working clone
-//!   committed only on full success.
+//!   the event sequence — is `checked_add`-guarded, refuses the advance that would publish
+//!   unrestorable `u64::MAX`, and is validated BEFORE the first mutation of its command.
+//!   Create-or-bind, leave, close-departure, compromise, merge, split, and recovery completion
+//!   run on a working clone committed only on full success. Every successful seal restores.
 //!
 //! # What restore does and does not recheck
 //!
@@ -86,7 +87,8 @@
 //! register's own deriver produces from that membership's key, that no two memberships share
 //! one, and that the issued-handle set is exactly the set of membership handles; and that every
 //! registered provider adapter is filed under its own identity and would still pass its
-//! registration validator.
+//! registration validator; and that every membership's stored tenant still matches the
+//! consumed `ApplicationId -> TenantId` map, using the same validator live commands use.
 //!
 //! It is NOT a proof that the restored aggregate is semantically identical to the one that was
 //! written. It does not replay the event log against the state, does not verify that each
@@ -109,6 +111,8 @@
 //!   them a capability. That bootstrap holder is the in-process trust root for role minting
 //!   until an owning service binds capabilities to authenticated sessions (`ratahq-authn` /
 //!   `ratahq-authz`, not wired here).
+//!   Identity recovery methods are administrative ledger transitions: an adjudicator
+//!   capability is not evidence that a passkey or other authenticator was verified.
 //! - **Whoever holds the snapshot signing key is the trusted party for restore.** Public callers
 //!   must use [`register::IdentityRegister::restore_sealed`], which verifies a signature before
 //!   structural revalidation. A caller with the signing key can still seal any structurally
@@ -130,7 +134,10 @@
 //! - handles are derived deterministically from one operator-held
 //!   [`domain::HandleDerivationKey`]. A party holding that key can correlate handles across
 //!   applications. The operator already owns the canonical subject, so this adds no authority
-//!   the operator lacks — but it is a key, and it is not held under a custody boundary here;
+//!   the operator lacks. The type redacts `Debug`/`Display` and does not serialize on its
+//!   public API; sealed snapshots still carry the key under custody. Signing those bytes is
+//!   integrity, not encryption — at-rest encryption and backup exposure belong to the store
+//!   adapter. It is not held under a custody boundary *in this crate*;
 //! - a provider-public or tenant-scoped external key can be reserved by a membership in
 //!   another application. Resolution reports that as `unbound` rather than disclosing the
 //!   other application, but the subsequent create then refuses with a conflict, so a

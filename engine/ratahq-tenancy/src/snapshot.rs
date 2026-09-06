@@ -50,8 +50,9 @@ use crate::record::{ApplicationRecord, TenantRecord};
 /// Domain separator for registry snapshot signatures.
 ///
 /// Distinct from every other snapshot domain in the workspace, so a snapshot sealed for one
-/// module's state can never verify as another's.
-pub const REGISTRY_SNAPSHOT_SIGNING_DOMAIN: &str = "ratahq:tenancy:registry-snapshot:v1";
+/// module's state can never verify as another's. v2 binds a named reactivation epoch into the
+/// lifecycle signal; v1 snapshots that used the unit token `new-epoch-minted` are refused.
+pub const REGISTRY_SNAPSHOT_SIGNING_DOMAIN: &str = "ratahq:tenancy:registry-snapshot:v2";
 
 const VERIFICATION_KEY_BYTES: usize = 32;
 const SIGNATURE_BYTES: usize = 64;
@@ -155,33 +156,16 @@ pub struct RegistrySnapshotDocument {
     pub(crate) attempts: BTreeMap<AttemptId, String>,
     /// The tenant each tombstoned application belonged to, so succession checks keep working
     /// after the record is gone.
-    ///
-    /// Defaulted so a snapshot written before this field existed still loads. Restore then
-    /// refuses it on the substantive ground — a tombstone with no recorded former tenant —
-    /// rather than on a parse error that says nothing about why.
-    #[serde(default)]
     pub(crate) tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
     pub(crate) singleton_owner: BTreeMap<TenantId, ApplicationId>,
     /// The application each system-created singleton tenant has EVER held, so the "exactly one
     /// application" upper bound outlives tombstones.
     ///
     /// Tombstoning clears current ownership but never this record: the tenant's one application
-    /// is spent forever, and registration refuses it a second. Defaulted, so a snapshot written
-    /// before this field existed still DECODES — but it still loads UNLESS it records singleton
-    /// ownership. Such snapshots refuse on the substantive ground, in both shapes: an
-    /// old-format snapshot holding a LIVE singleton owner refuses because current ownership
-    /// without the lifetime record is a state no sequence of operations produces, and an
-    /// old-format snapshot holding a TOMBSTONED singleton application refuses because no
-    /// lifetime record names the tombstoned application of its singleton former tenant.
-    /// Neither refusal is a parse error; each says why. A pre-field snapshot that never held a
-    /// singleton tenant still restores unchanged.
-    #[serde(default)]
+    /// is spent forever, and registration refuses it a second.
     pub(crate) singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
-    /// `None` only while decoding a snapshot written before this field existed. Restore classifies
-    /// a missing field from the registry contents, while every newly sealed snapshot writes an
-    /// explicit state.
-    #[serde(default)]
-    pub(crate) genesis: Option<GenesisRegistryState>,
+    /// Explicit genesis state is required; restore never infers it from missing history.
+    pub(crate) genesis: GenesisRegistryState,
 }
 
 /// Serialize a document to the bytes that get signed.

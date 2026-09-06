@@ -1,0 +1,10 @@
+{
+  "command": [
+    "env",
+    "CARGO_TARGET_DIR=/tmp/ratahq-persistence-audit.1r5qqB/engine/target",
+    "bash",
+    "audit/2026-09-05/probes/persistence-run.sh"
+  ],
+  "exit_code": 0,
+  "elapsed_seconds": 19.3
+}

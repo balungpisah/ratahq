@@ -408,7 +408,7 @@ impl MappingSet {
             });
         }
         let mut pair_relations: BTreeMap<
-            (&VocabularyConceptId, &VocabularyConceptId),
+            (MappingRelationEndpoint<'_>, MappingRelationEndpoint<'_>),
             BTreeSet<VocabularyRelationKind>,
         > = BTreeMap::new();
         for (key, mapping) in &wire.mappings {
@@ -466,9 +466,17 @@ impl MappingSet {
                 return Err(ContextContractError::MappingUseIncompatible);
             }
             pair_relations
-                .entry(unordered_concept_pair(
-                    &mapping.source_concept_id,
-                    &mapping.target_concept_id,
+                .entry(unordered_mapping_endpoints(
+                    MappingRelationEndpoint {
+                        pack_id: &wire.source_pack_id,
+                        pack_version: wire.source_pack_version,
+                        concept_id: &mapping.source_concept_id,
+                    },
+                    MappingRelationEndpoint {
+                        pack_id: &wire.target_pack_id,
+                        pack_version: wire.target_pack_version,
+                        concept_id: &mapping.target_concept_id,
+                    },
                 ))
                 .or_default()
                 .insert(mapping.relation);
@@ -580,6 +588,7 @@ impl ContextDescriptor {
             let mapping = mapping_set
                 .mapping(&hop.mapping_id)
                 .ok_or(ContextContractError::MappingPathDisconnected)?;
+            require_active(mapping.effective_at, mapping.expires_at, now, "mapping")?;
             if mapping_set.wire().source_pack_id != current_pack_id
                 || mapping_set.wire().source_pack_version != current_pack_version
                 || mapping.source_concept_id != current
@@ -596,16 +605,25 @@ impl ContextDescriptor {
             current_pack_id = mapping_set.wire().target_pack_id.clone();
             current_pack_version = mapping_set.wire().target_pack_version;
         }
-        if let Some(target) = &wire.mapped_target
-            && (target.vocabulary_pack_id != current_pack_id
+        if let Some(target) = &wire.mapped_target {
+            if target.vocabulary_pack_id != current_pack_id
                 || target.vocabulary_pack_version != current_pack_version
                 || target.concept_id != current
-                || !packs.contains_key(&(
+            {
+                return Err(ContextContractError::MappingPathDisconnected);
+            }
+            let target_pack = packs
+                .get(&(
                     target.vocabulary_pack_id.clone(),
                     target.vocabulary_pack_version,
-                )))
-        {
-            return Err(ContextContractError::MappingPathDisconnected);
+                ))
+                .ok_or(ContextContractError::MappingPathDisconnected)?;
+            require_active(
+                target_pack.wire().effective_at,
+                target_pack.wire().expires_at,
+                now,
+                "vocabulary-pack",
+            )?;
         }
         Ok(Self(wire))
     }
@@ -785,6 +803,42 @@ fn require_descriptor_dependencies_cover(
             mapping_set.wire().expires_at,
             "room-context-declaration",
         )?;
+        let mapping = mapping_set
+            .mapping(&hop.mapping_id)
+            .ok_or(ContextContractError::MappingPathDisconnected)?;
+        require_dependency_window(
+            effective_at,
+            expires_at,
+            mapping.effective_at,
+            mapping.expires_at,
+            "room-context-declaration",
+        )?;
+        let target_pack = packs
+            .get(&(
+                mapping_set.wire().target_pack_id.clone(),
+                mapping_set.wire().target_pack_version,
+            ))
+            .ok_or(ContextContractError::ContextPackMismatch)?;
+        require_dependency_window(
+            effective_at,
+            expires_at,
+            target_pack.wire().effective_at,
+            target_pack.wire().expires_at,
+            "room-context-declaration",
+        )?;
+        let source_pack = packs
+            .get(&(
+                mapping_set.wire().source_pack_id.clone(),
+                mapping_set.wire().source_pack_version,
+            ))
+            .ok_or(ContextContractError::ContextPackMismatch)?;
+        require_dependency_window(
+            effective_at,
+            expires_at,
+            source_pack.wire().effective_at,
+            source_pack.wire().expires_at,
+            "room-context-declaration",
+        )?;
     }
     Ok(())
 }
@@ -858,13 +912,35 @@ fn require_digest(value: &str) -> Result<(), ContextContractError> {
     }
 }
 
-/// Normalize a directed concept pair to an unordered key. Relation and mapping entries stay
+/// Normalize a directed concept pair to an unordered key. Pack-internal relations stay
 /// directed on the wire; only the incompatibility-exclusivity key is order-blind, so
 /// `(A, B, Incompatible)` with `(B, A, any)` is refused in either direction.
 fn unordered_concept_pair<'a>(
     source: &'a VocabularyConceptId,
     target: &'a VocabularyConceptId,
 ) -> (&'a VocabularyConceptId, &'a VocabularyConceptId) {
+    if source <= target {
+        (source, target)
+    } else {
+        (target, source)
+    }
+}
+
+/// Pack-qualified mapping endpoint. Local concept IDs are not a namespace across packs
+/// or pack versions; incompatibility grouping must keep that identity.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct MappingRelationEndpoint<'a> {
+    pack_id: &'a VocabularyPackId,
+    pack_version: u64,
+    concept_id: &'a VocabularyConceptId,
+}
+
+/// Unordered pair of fully qualified endpoints. Symmetric incompatibility is exclusive
+/// within that pair; `A:x → B:y` and `A:y → B:x` remain distinct when A ≠ B or versions differ.
+fn unordered_mapping_endpoints<'a>(
+    source: MappingRelationEndpoint<'a>,
+    target: MappingRelationEndpoint<'a>,
+) -> (MappingRelationEndpoint<'a>, MappingRelationEndpoint<'a>) {
     if source <= target {
         (source, target)
     } else {
@@ -1727,5 +1803,345 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn packs_and_sets(
+        mapping_effective: u64,
+        mapping_expires: u64,
+        set_expires: u64,
+        admit_at: u64,
+    ) -> (
+        BTreeMap<(VocabularyPackId, u64), VocabularyPack>,
+        BTreeMap<(MappingSetId, u64), MappingSet>,
+        MappingHop,
+        VocabularyPack,
+        VocabularyPack,
+    ) {
+        let local = pack("local", "local.testing", VocabularyPackKind::ConsumerLocal);
+        let esco = pack("esco", "esco.testing", VocabularyPackKind::Esco);
+        let mut wire = exact_mapping(&local, &esco);
+        wire.expires_at = set_expires;
+        let mapping = wire
+            .mappings
+            .values_mut()
+            .next()
+            .unwrap_or_else(|| panic!("test mapping set must contain one mapping"));
+        mapping.effective_at = mapping_effective;
+        mapping.expires_at = mapping_expires;
+        let mapping_set = must(MappingSet::admit(wire, &local, &esco, admit_at));
+        let hop = MappingHop {
+            mapping_set_id: mapping_set.wire().mapping_set_id.clone(),
+            mapping_set_version: mapping_set.wire().version,
+            mapping_id: mapping_set
+                .wire()
+                .mappings
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| panic!("test mapping set must contain one mapping")),
+        };
+        let mapping_sets = BTreeMap::from([(
+            (hop.mapping_set_id.clone(), hop.mapping_set_version),
+            mapping_set,
+        )]);
+        let packs = BTreeMap::from([
+            (
+                (local.wire().pack_id.clone(), local.wire().version),
+                local.clone(),
+            ),
+            (
+                (esco.wire().pack_id.clone(), esco.wire().version),
+                esco.clone(),
+            ),
+        ]);
+        (packs, mapping_sets, hop, local, esco)
+    }
+
+    fn mapped_descriptor(
+        local: &VocabularyPack,
+        esco: &VocabularyPack,
+        hop: MappingHop,
+    ) -> ContextDescriptorWire {
+        ContextDescriptorWire {
+            schema_version: CONTEXT_DESCRIPTOR_SCHEMA.to_owned(),
+            context_id: id("testing", ContextId::new),
+            vocabulary_pack_id: local.wire().pack_id.clone(),
+            vocabulary_pack_version: local.wire().version,
+            concept_id: concept("local.testing"),
+            purposes: BTreeSet::from([id("collaboration-orientation", RegisteredPurposeId::new)]),
+            mapping_path: vec![hop],
+            mapped_target: Some(VocabularyConceptRef {
+                vocabulary_pack_id: esco.wire().pack_id.clone(),
+                vocabulary_pack_version: esco.wire().version,
+                concept_id: concept("esco.testing"),
+            }),
+        }
+    }
+
+    fn mapped_room(
+        descriptor: ContextDescriptorWire,
+        effective_at: u64,
+        expires_at: u64,
+    ) -> RoomContextDeclarationWire {
+        RoomContextDeclarationWire {
+            schema_version: ROOM_CONTEXT_DECLARATION_SCHEMA.to_owned(),
+            declaration_id: id("room-context-1", RoomDeclarationId::new),
+            application_id: must(ApplicationId::new("application-1")),
+            room_id: id("room-1", RoomId::new),
+            notice_version: id("notice-v1", NoticeVersion::new),
+            discoverability: RoomDiscoverability::Listed,
+            primary_context: descriptor,
+            secondary_contexts: Vec::new(),
+            supported_event_types: BTreeSet::from([id(
+                "typed-assessment",
+                RegisteredEventType::new,
+            )]),
+            visibility_default: VisibilityDefault::ApplicationLocal,
+            portability_default: PortabilityDefault::ApplicationLocal,
+            effective_at,
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn remediation_math_07_expired_mapping_cannot_be_reused_through_active_set() {
+        let (packs, mapping_sets, hop, local, esco) = packs_and_sets(900, 1_100, 1_500, 1_000);
+        let descriptor = mapped_descriptor(&local, &esco, hop);
+        must(ContextDescriptor::admit(
+            descriptor.clone(),
+            &packs,
+            &mapping_sets,
+            1_000,
+        ));
+        assert_eq!(
+            ContextDescriptor::admit(descriptor, &packs, &mapping_sets, 1_200),
+            Err(ContextContractError::OutsideLifecycle {
+                artifact: "mapping"
+            })
+        );
+    }
+
+    #[test]
+    fn remediation_math_07_exact_expiry_boundary_and_future_effective_mapping() {
+        let (packs, mapping_sets, hop, local, esco) = packs_and_sets(900, 1_100, 1_500, 1_000);
+        let descriptor = mapped_descriptor(&local, &esco, hop);
+        assert_eq!(
+            ContextDescriptor::admit(descriptor.clone(), &packs, &mapping_sets, 1_100),
+            Err(ContextContractError::OutsideLifecycle {
+                artifact: "mapping"
+            })
+        );
+        must(ContextDescriptor::admit(
+            descriptor,
+            &packs,
+            &mapping_sets,
+            1_099,
+        ));
+
+        let (packs, mapping_sets, hop, local, esco) = packs_and_sets(1_200, 1_500, 1_500, 1_200);
+        let descriptor = mapped_descriptor(&local, &esco, hop);
+        assert_eq!(
+            ContextDescriptor::admit(descriptor.clone(), &packs, &mapping_sets, 1_000),
+            Err(ContextContractError::OutsideLifecycle {
+                artifact: "mapping"
+            })
+        );
+        must(ContextDescriptor::admit(
+            descriptor,
+            &packs,
+            &mapping_sets,
+            1_200,
+        ));
+    }
+
+    #[test]
+    fn remediation_math_07_room_cannot_outlive_selected_mapping() {
+        let (packs, mapping_sets, hop, local, esco) = packs_and_sets(900, 1_100, 1_500, 1_000);
+        let descriptor = mapped_descriptor(&local, &esco, hop);
+        assert_eq!(
+            RoomContextDeclaration::admit(
+                mapped_room(descriptor.clone(), 900, 1_400),
+                &packs,
+                &mapping_sets,
+                1_000,
+            ),
+            Err(ContextContractError::DependencyWindowMismatch {
+                artifact: "room-context-declaration",
+            })
+        );
+        must(RoomContextDeclaration::admit(
+            mapped_room(descriptor, 900, 1_050),
+            &packs,
+            &mapping_sets,
+            1_000,
+        ));
+    }
+
+    #[test]
+    fn remediation_math_07_secondary_context_and_equal_mapping_expiry() {
+        let (packs, mapping_sets, hop, local, esco) = packs_and_sets(900, 1_100, 1_500, 1_000);
+        let primary = ContextDescriptorWire {
+            schema_version: CONTEXT_DESCRIPTOR_SCHEMA.to_owned(),
+            context_id: id("primary", ContextId::new),
+            vocabulary_pack_id: esco.wire().pack_id.clone(),
+            vocabulary_pack_version: esco.wire().version,
+            concept_id: concept("esco.testing"),
+            purposes: BTreeSet::from([id("collaboration-orientation", RegisteredPurposeId::new)]),
+            mapping_path: Vec::new(),
+            mapped_target: None,
+        };
+        let mut long_room = mapped_room(primary, 900, 1_400);
+        long_room.secondary_contexts.push(SecondaryRoomContextWire {
+            context: mapped_descriptor(&local, &esco, hop.clone()),
+            justification: "Mapped supporting context".to_owned(),
+        });
+        assert_eq!(
+            RoomContextDeclaration::admit(long_room, &packs, &mapping_sets, 1_000),
+            Err(ContextContractError::DependencyWindowMismatch {
+                artifact: "room-context-declaration",
+            })
+        );
+
+        let equal = mapped_descriptor(&local, &esco, hop.clone());
+        must(RoomContextDeclaration::admit(
+            mapped_room(equal, 900, 1_100),
+            &packs,
+            &mapping_sets,
+            1_000,
+        ));
+        must(ContextDescriptor::admit(
+            mapped_descriptor(&local, &esco, hop),
+            &packs,
+            &mapping_sets,
+            900,
+        ));
+    }
+
+    fn two_concept_pack(pack_id: &str, version: u64) -> VocabularyPack {
+        let mut wire = concept_pack(pack_id, "x", "y");
+        wire.version = version;
+        must(VocabularyPack::admit(wire, NOW))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn crossed_mapping_wire(
+        source: &VocabularyPack,
+        target: &VocabularyPack,
+        first_source: &str,
+        first_target: &str,
+        first_relation: VocabularyRelationKind,
+        first_uses: BTreeSet<MappingUse>,
+        second_source: &str,
+        second_target: &str,
+        second_relation: VocabularyRelationKind,
+        second_uses: BTreeSet<MappingUse>,
+    ) -> MappingSetWire {
+        let mut wire = exact_mapping(source, target);
+        wire.mappings = BTreeMap::from([
+            (
+                id("map-forward", MappingId::new),
+                mapping_with(
+                    "map-forward",
+                    first_source,
+                    first_target,
+                    first_relation,
+                    first_uses,
+                ),
+            ),
+            (
+                id("map-reverse", MappingId::new),
+                mapping_with(
+                    "map-reverse",
+                    second_source,
+                    second_target,
+                    second_relation,
+                    second_uses,
+                ),
+            ),
+        ]);
+        wire
+    }
+
+    #[test]
+    fn remediation_math_08_pack_qualified_endpoints_group_incompatibility() {
+        let incompatible_uses = BTreeSet::new();
+        let equivalent_uses =
+            BTreeSet::from([MappingUse::Discovery, MappingUse::ContextDeclaration]);
+        let cases = [
+            (
+                "cross-pack overlapping local ids",
+                "pack-a",
+                1,
+                "pack-b",
+                1,
+                true,
+            ),
+            (
+                "same-pack reverse conflict",
+                "shared",
+                1,
+                "shared",
+                1,
+                false,
+            ),
+            (
+                "differing versions of one pack",
+                "shared",
+                1,
+                "shared",
+                2,
+                true,
+            ),
+        ];
+        for (name, source_id, source_version, target_id, target_version, should_admit) in cases {
+            let source = two_concept_pack(source_id, source_version);
+            let target = if source_id == target_id && source_version == target_version {
+                source.clone()
+            } else {
+                two_concept_pack(target_id, target_version)
+            };
+            let wire = crossed_mapping_wire(
+                &source,
+                &target,
+                "x",
+                "y",
+                VocabularyRelationKind::Incompatible,
+                incompatible_uses.clone(),
+                "y",
+                "x",
+                VocabularyRelationKind::ExactEquivalent,
+                equivalent_uses.clone(),
+            );
+            let result = MappingSet::admit(wire, &source, &target, NOW);
+            if should_admit {
+                assert!(result.is_ok(), "{name} must admit distinct endpoint pairs");
+            } else {
+                assert_eq!(
+                    result,
+                    Err(ContextContractError::IncompatibleRelationPair),
+                    "{name} must refuse a true reverse conflict"
+                );
+            }
+        }
+
+        let source = two_concept_pack("pack-a", 1);
+        let target = two_concept_pack("pack-b", 1);
+        let same_directed = crossed_mapping_wire(
+            &source,
+            &target,
+            "x",
+            "y",
+            VocabularyRelationKind::Incompatible,
+            incompatible_uses,
+            "x",
+            "y",
+            VocabularyRelationKind::ExactEquivalent,
+            equivalent_uses,
+        );
+        assert_eq!(
+            MappingSet::admit(same_directed, &source, &target, NOW),
+            Err(ContextContractError::IncompatibleRelationPair)
+        );
     }
 }

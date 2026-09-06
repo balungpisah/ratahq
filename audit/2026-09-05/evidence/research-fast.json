@@ -1,0 +1,23 @@
+{
+  "command": [
+    "cargo",
+    "test",
+    "--locked",
+    "--manifest-path",
+    "experiments/standing-propagation-oracle/Cargo.toml",
+    "--test",
+    "oracle_contract",
+    "--test",
+    "experiment_world_contract",
+    "--test",
+    "first_party_control_roster_contract",
+    "--test",
+    "control_evidence_admission_contract",
+    "--test",
+    "consumer_pipeline_contract",
+    "--test",
+    "successor_v6_preregistration_contract"
+  ],
+  "exit_code": 0,
+  "elapsed_seconds": 3.38
+}

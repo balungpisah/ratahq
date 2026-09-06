@@ -6,16 +6,16 @@
 # workstation state, clean build/test and secret-free setup.
 #
 # What this gate proves, in order:
-#   1. the versioned bootstrap check passes on this machine (BOOTSTRAP_OK);
-#   2. both cargo roots carry a rust-toolchain.toml, they pin the SAME channel,
+#   1. scripts/requirements.txt is installed into this Python;
+#   2. the versioned bootstrap check passes on this machine (BOOTSTRAP_OK),
+#      including that every declared Python package is importable;
+#   3. both cargo roots carry a rust-toolchain.toml, they pin the SAME channel,
 #      and the toolchain cargo actually resolves to is that pinned channel;
-#   3. both Cargo.lock files are up to date — `cargo metadata --locked` fails
+#   4. both Cargo.lock files are up to date — `cargo metadata --locked` fails
 #      when the lockfile does not already satisfy the manifests, so a stale or
 #      absent lock cannot pass;
-#   4. no repository Python script imports anything outside the Python standard
-#      library (imports are classified against sys.stdlib_module_names plus the
-#      repository's own script modules), so `python3` alone is a truthful
-#      dependency declaration.
+#   5. no repository gate script imports a third-party module that
+#      scripts/requirements.txt does not declare.
 #
 # On success it prints CLEAN_ENVIRONMENT_OK. Any failure exits nonzero with a
 # CLEAN_ENVIRONMENT_REFUSED line naming the specific defect.
@@ -23,7 +23,7 @@
 # Evidence: readiness-evidence/clean-environment-developer-setup/evidence.json
 set -eu
 
-GATE_VERSION=1
+GATE_VERSION=2
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repository_root"
@@ -46,7 +46,19 @@ printf 'clean-environment developer setup gate (version %s)\n' "$GATE_VERSION"
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-clean-env.XXXXXX")
 trap 'rm -rf -- "$work_dir"' EXIT HUP INT TERM
 
-# --------------------------------------------------- 1. versioned bootstrap runs
+# ----------------------------------------- 1. declared Python packages installed
+command -v python3 >/dev/null 2>&1 || refuse 'python3 is required to install scripts/requirements.txt'
+if ! python3 -m pip install --disable-pip-version-check \
+    -r "$repository_root/scripts/requirements.txt" >"$work_dir/pip.out" 2>&1; then
+    if ! python3 -m pip install --disable-pip-version-check --user \
+        -r "$repository_root/scripts/requirements.txt" >"$work_dir/pip.out" 2>&1; then
+        cat "$work_dir/pip.out" >&2
+        refuse 'python3 -m pip install -r scripts/requirements.txt failed'
+    fi
+fi
+printf 'ok  python packages installed from scripts/requirements.txt\n'
+
+# --------------------------------------------------- 2. versioned bootstrap runs
 if ! sh "$repository_root/scripts/bootstrap-dev.sh" >"$work_dir/bootstrap.out" 2>&1; then
     cat "$work_dir/bootstrap.out" >&2
     refuse 'scripts/bootstrap-dev.sh did not succeed'
@@ -57,7 +69,7 @@ if ! grep -Fxq 'BOOTSTRAP_OK' "$work_dir/bootstrap.out"; then
 fi
 printf 'ok  versioned bootstrap: BOOTSTRAP_OK\n'
 
-# ------------------------------------------------------- 2. pinned toolchain wins
+# ------------------------------------------------------- 3. pinned toolchain wins
 for pin in "$engine_pin" "$oracle_pin"; do
     [ -f "$pin" ] || refuse "missing pinned toolchain file: ${pin#$repository_root/}"
 done
@@ -80,7 +92,7 @@ for root in engine experiments/standing-propagation-oracle; do
     printf 'ok  %s: active toolchain %s (rustc %s)\n' "$root" "$active" "$resolved"
 done
 
-# ----------------------------------------------------------- 3. lockfiles current
+# ----------------------------------------------------------- 4. lockfiles current
 # `cargo metadata --locked` exits nonzero when the lockfile would need to change
 # to satisfy the manifests, and when Cargo.lock is absent entirely.
 #
@@ -98,39 +110,12 @@ for root in engine experiments/standing-propagation-oracle; do
     printf 'ok  %s/Cargo.lock: satisfies manifests under --locked\n' "$root"
 done
 
-# --------------------------------------------- 4. python scripts are stdlib-only
-python3 - "$repository_root" <<'PY' || refuse 'a repository Python script imports a non-stdlib module'
-import re
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-scripts = sorted(root.glob("scripts/**/*.py"))
-if not scripts:
-    print("CLEAN_ENVIRONMENT_REFUSED: no Python scripts found to check", file=sys.stderr)
-    raise SystemExit(1)
-
-# A local sibling module is not a dependency: it ships in this repository.
-local = {p.stem for p in scripts}
-allowed = set(sys.stdlib_module_names) | local | {"__future__"}
-
-pattern = re.compile(r"^\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_.]*)")
-offenders = []
-for path in scripts:
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        match = pattern.match(line)
-        if not match:
-            continue
-        top = match.group(1).split(".")[0]
-        if top not in allowed:
-            offenders.append(f"{path.relative_to(root)}:{lineno}: {top}")
-
-if offenders:
-    for offender in offenders:
-        print(f"hidden dependency: {offender}", file=sys.stderr)
-    raise SystemExit(1)
-
-print(f"ok  python: {len(scripts)} script(s) import stdlib + local modules only")
-PY
+# ---------------------- 5. python imports match the versioned declaration
+if ! python3 "$repository_root/scripts/check_python_dependencies.py" --imports \
+    >"$work_dir/imports.out" 2>&1; then
+    cat "$work_dir/imports.out" >&2
+    refuse 'a repository script imports an undeclared Python module'
+fi
+cat "$work_dir/imports.out"
 
 printf 'CLEAN_ENVIRONMENT_OK\n'

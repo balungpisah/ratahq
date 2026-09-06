@@ -388,6 +388,14 @@ impl CalibrationSet {
     pub fn methods(&self) -> impl Iterator<Item = MethodId> + '_ {
         self.tables.keys().copied()
     }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn empty_for_liveness_test() -> Self {
+        Self {
+            tables: BTreeMap::new(),
+        }
+    }
 }
 
 /// Fits independent fixed-bin Beta(1,1) tables. Only supported training outputs contribute.
@@ -594,6 +602,9 @@ pub fn apply_claimed_campaign_calibration(
     claim: &VerifiedClaim,
     approval: &VerifiedApproval,
 ) -> Result<Vec<EvaluatedRow>, AnalysisError> {
+    claim
+        .ensure_currently_live()
+        .map_err(|error| invalid(error.to_string()))?;
     let lineage = approval.lineage();
     if rows
         .iter()

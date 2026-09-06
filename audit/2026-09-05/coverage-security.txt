@@ -1,0 +1,102 @@
+# Security leaf coverage — 2026-09-05
+# 91 assigned files; 54939 physical lines at inventory time.
+# FULL = whole file read; PROD = full production implementation read, test tail not fully reviewed.
+# PARTIAL = specified range only; TARGETED = searches/selected contract tests, not full reading.
+# INVENTORY = path/size known only, no substantive review. None means no additional source reading required by this leaf, not proof of correctness.
+# No exploit/PoC executed. Parent owns workspace test execution and dependency advisory checks.
+# Every file has a disposition; completion gate remains OPEN because assigned source/tests remain unread.
+# Supplementary review must finish every remaining range, with priority identity register and all tenancy.
+
+path | lines | disposition | inspected | remaining
+engine/ratahq-api/Cargo.toml | 46 | FULL | 1-46 | none (dependency-advisory review parent-owned)
+engine/ratahq-api/src/auth.rs | 60 | FULL | 1-60 | none
+engine/ratahq-api/src/consumer.rs | 923 | FULL | 1-923 | none
+engine/ratahq-api/src/dto.rs | 633 | FULL | 1-633 | none
+engine/ratahq-api/src/error.rs | 169 | FULL | 1-169 | none
+engine/ratahq-api/src/extract.rs | 275 | FULL | 1-275 | none
+engine/ratahq-api/src/lib.rs | 349 | FULL | 1-349 | none
+engine/ratahq-api/src/main.rs | 610 | FULL | 1-610 | none
+engine/ratahq-api/src/runtime_config.rs | 501 | FULL | 1-501 | none
+engine/ratahq-api/src/security.rs | 351 | FULL | 1-351 | none
+engine/ratahq-api/src/telemetry.rs | 536 | FULL | 1-536 | none
+engine/ratahq-api/tests/consumer_api.rs | 935 | INVENTORY | path and size | 1-935 full review (targeted observations do not discharge remainder)
+engine/ratahq-api/tests/consumer_boundary_http.rs | 1452 | INVENTORY | path and size | 1-1452 full review (targeted observations do not discharge remainder)
+engine/ratahq-api/tests/consumer_boundary_process.rs | 1757 | INVENTORY | path and size | 1-1757 full review (targeted observations do not discharge remainder)
+engine/ratahq-api/tests/operator_shell.rs | 641 | INVENTORY | path and size | 1-641 full review (targeted observations do not discharge remainder)
+engine/ratahq-api/tests/production_consumer_process.rs | 1810 | INVENTORY | path and size | 1-1810 full review (targeted observations do not discharge remainder)
+engine/ratahq-api/tests/raya_contribution_seam.rs | 788 | INVENTORY | path and size | 1-788 full review (targeted observations do not discharge remainder)
+engine/ratahq-authn/Cargo.toml | 30 | FULL | 1-30 | none (dependency-advisory review parent-owned)
+engine/ratahq-authn/doc/mint_fixture.rs | 70 | FULL | 1-70 | none
+engine/ratahq-authn/src/assurance.rs | 535 | PROD | 1-239; selected tests/fixtures additionally examined but not exhaustive | 240-535 test/helper tail continuous review
+engine/ratahq-authn/src/authority_snapshot.rs | 129 | FULL | 1-129 | none
+engine/ratahq-authn/src/domain.rs | 439 | PROD | 1-361; selected tests/fixtures additionally examined but not exhaustive | 362-439 test/helper tail continuous review
+engine/ratahq-authn/src/error.rs | 193 | FULL | 1-193 | none
+engine/ratahq-authn/src/fact.rs | 909 | PROD | 1-548; selected tests/fixtures additionally examined but not exhaustive | 549-909 test/helper tail continuous review
+engine/ratahq-authn/src/journal.rs | 266 | PROD | 1-190; selected tests/fixtures additionally examined but not exhaustive | 191-266 test/helper tail continuous review
+engine/ratahq-authn/src/lib.rs | 163 | FULL | 1-163 | none
+engine/ratahq-authn/src/provider.rs | 940 | PROD | 1-538; selected tests/fixtures additionally examined but not exhaustive | 539-940 test/helper tail continuous review
+engine/ratahq-authn/src/recovery.rs | 1552 | PROD | 1-742; selected tests/fixtures additionally examined but not exhaustive | 743-1552 test/helper tail continuous review
+engine/ratahq-authn/src/session.rs | 2849 | PROD | 1-1498; selected tests/fixtures additionally examined but not exhaustive | 1499-2849 test/helper tail continuous review
+engine/ratahq-authn/tests/authentication_session_journey.rs | 726 | INVENTORY | path and size | 1-726 full review (targeted observations do not discharge remainder)
+engine/ratahq-authz/Cargo.toml | 26 | FULL | 1-26 | none (dependency-advisory review parent-owned)
+engine/ratahq-authz/src/cache.rs | 259 | FULL | 1-259 | none
+engine/ratahq-authz/src/decision.rs | 481 | FULL | 1-481 | none
+engine/ratahq-authz/src/delegation.rs | 426 | FULL | 1-426 | none
+engine/ratahq-authz/src/digest.rs | 25 | FULL | 1-25 | none
+engine/ratahq-authz/src/domain.rs | 265 | PROD | 1-233; selected tests/fixtures additionally examined but not exhaustive | 234-265 test/helper tail continuous review
+engine/ratahq-authz/src/error.rs | 230 | FULL | 1-230 | none
+engine/ratahq-authz/src/event_log.rs | 194 | FULL | 1-194 | none
+engine/ratahq-authz/src/lib.rs | 178 | FULL | 1-178 | none
+engine/ratahq-authz/src/pdp.rs | 1192 | PROD | 1-1041; selected tests/fixtures additionally examined but not exhaustive | 1042-1192 test/helper tail continuous review
+engine/ratahq-authz/src/policy.rs | 585 | FULL | 1-585 | none
+engine/ratahq-authz/src/registry.rs | 309 | FULL | 1-309 | none
+engine/ratahq-authz/src/snapshot.rs | 190 | FULL | 1-190 | none
+engine/ratahq-authz/src/wire.rs | 90 | FULL | 1-90 | none
+engine/ratahq-authz/tests/authorization_contract.rs | 2210 | TARGETED | selected cache/delegation/restore contract searches; not continuous coverage | 1-2210 full review (targeted observations do not discharge remainder)
+engine/ratahq-cli/Cargo.toml | 21 | FULL | 1-21 | none (dependency-advisory review parent-owned)
+engine/ratahq-cli/src/lib.rs | 464 | FULL | 1-464 | none
+engine/ratahq-cli/src/main.rs | 30 | FULL | 1-30 | none
+engine/ratahq-cli/tests/commands.rs | 745 | INVENTORY | path and size | 1-745 full review (targeted observations do not discharge remainder)
+engine/ratahq-consumer-client/Cargo.toml | 28 | FULL | 1-28 | none (dependency-advisory review parent-owned)
+engine/ratahq-consumer-client/src/lib.rs | 1282 | FULL | 1-1282 | none
+engine/ratahq-consumer-client/src/main.rs | 226 | FULL | 1-226 | none
+engine/ratahq-identity/Cargo.toml | 24 | FULL | 1-24 | none (dependency-advisory review parent-owned)
+engine/ratahq-identity/src/capability.rs | 125 | PROD | 1-86; selected tests/fixtures additionally examined but not exhaustive | 87-125 test/helper tail continuous review
+engine/ratahq-identity/src/domain.rs | 1055 | PROD | 1-801; selected tests/fixtures additionally examined but not exhaustive | 802-1055 test/helper tail continuous review
+engine/ratahq-identity/src/error.rs | 249 | FULL | 1-249 | none
+engine/ratahq-identity/src/event.rs | 306 | PROD | 1-235; selected tests/fixtures additionally examined but not exhaustive | 236-306 test/helper tail continuous review
+engine/ratahq-identity/src/lib.rs | 219 | FULL | 1-219 | none
+engine/ratahq-identity/src/membership.rs | 627 | PROD | 1-424; selected tests/fixtures additionally examined but not exhaustive | 425-627 test/helper tail continuous review
+engine/ratahq-identity/src/person.rs | 594 | PROD | 1-388; selected tests/fixtures additionally examined but not exhaustive | 389-594 test/helper tail continuous review
+engine/ratahq-identity/src/register.rs | 6608 | PARTIAL | 1-1120 (source review including restore invariants; gap 680-793 filled) | 1121-3347 production; 3348-6608 tests
+engine/ratahq-identity/src/snapshot.rs | 138 | FULL | 1-138 | none
+engine/ratahq-service/src/client_auth.rs | 2113 | FULL | 1-2113 | none
+engine/ratahq-service/src/custody.rs | 468 | FULL | 1-468 | none
+engine/ratahq-shell/Cargo.toml | 35 | FULL | 1-35 | none (dependency-advisory review parent-owned)
+engine/ratahq-shell/README.md | 75 | FULL | 1-75 | none
+engine/ratahq-shell/src/app.rs | 307 | FULL | 1-307 | none
+engine/ratahq-shell/src/config.rs | 415 | FULL | 1-415 | none
+engine/ratahq-shell/src/demo.rs | 138 | FULL | 1-138 | none
+engine/ratahq-shell/src/error.rs | 286 | FULL | 1-286 | none
+engine/ratahq-shell/src/lib.rs | 15 | FULL | 1-15 | none
+engine/ratahq-shell/src/main.rs | 90 | FULL | 1-90 | none
+engine/ratahq-shell/src/operator.rs | 227 | FULL | 1-227 | none
+engine/ratahq-shell/src/rate_limit.rs | 93 | FULL | 1-93 | none
+engine/ratahq-shell/src/telemetry.rs | 58 | FULL | 1-58 | none
+engine/ratahq-shell/static/app.css | 6 | FULL | 1-6 | none
+engine/ratahq-shell/static/app.js | 96 | FULL | 1-96 | none
+engine/ratahq-shell/static/index.html | 30 | FULL | 1-30 | none
+engine/ratahq-shell/tests/integration.rs | 534 | INVENTORY | path and size | 1-534 full review (targeted observations do not discharge remainder)
+engine/ratahq-shell/tests/problem_codes_drift.rs | 9 | INVENTORY | path and size | 1-9 full review (targeted observations do not discharge remainder)
+engine/ratahq-tenancy/Cargo.toml | 24 | FULL | 1-24 | none (dependency-advisory review parent-owned)
+engine/ratahq-tenancy/src/credential.rs | 1325 | INVENTORY | path, size, exported-operation inventory | 1-1325
+engine/ratahq-tenancy/src/domain.rs | 579 | INVENTORY | path, size, exported-operation inventory | 1-579
+engine/ratahq-tenancy/src/error.rs | 306 | INVENTORY | path, size, exported-operation inventory | 1-306
+engine/ratahq-tenancy/src/genesis.rs | 502 | INVENTORY | path, size, exported-operation inventory | 1-502
+engine/ratahq-tenancy/src/lib.rs | 87 | INVENTORY | path, size, exported-operation inventory | 1-87
+engine/ratahq-tenancy/src/lifecycle.rs | 972 | INVENTORY | path, size, exported-operation inventory | 1-972
+engine/ratahq-tenancy/src/record.rs | 1028 | INVENTORY | path, size, exported-operation inventory | 1-1028
+engine/ratahq-tenancy/src/registry.rs | 3827 | INVENTORY | path, size, exported-operation inventory | 1-3827
+engine/ratahq-tenancy/src/snapshot.rs | 348 | INVENTORY | path, size, exported-operation inventory | 1-348
+engine/ratahq-tenancy/tests/genesis_transition.rs | 908 | INVENTORY | path and size | 1-908 full review (targeted observations do not discharge remainder)
+

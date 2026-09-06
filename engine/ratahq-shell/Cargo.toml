@@ -16,15 +16,16 @@ path = "src/main.rs"
 [dependencies]
 ratahq-consumer-client = { path = "../ratahq-consumer-client" }
 axum.workspace = true
+subtle.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 getrandom.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 ratahq-api = { path = "../ratahq-api" }
-reqwest.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
 [lints.rust]

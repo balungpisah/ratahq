@@ -11,7 +11,6 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rustix::{
@@ -43,10 +42,6 @@ pub enum PublicationError {
     Conflict,
     #[error("publication I/O failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("custodian call was refused")]
-    CustodianRefused,
-    #[error("custodian commit remained ambiguous after recovery")]
-    CustodianAmbiguous,
     #[error("local replica publication reached an ambiguous durability state")]
     LocalCommitAmbiguous,
     #[error("custody proof refused: {0}")]
@@ -119,7 +114,8 @@ impl CommittedAuditEnvelope {
     }
 }
 
-/// Resumable state returned after an ambiguous external commit response.
+/// Resumable ownership returned after any external commit or recovery answer that was not both
+/// verified and committed to this exact payload. Recovery queries never rerun the campaign.
 pub struct PendingCommit {
     prepared: PreparedV6AuditPayload,
 }
@@ -162,6 +158,23 @@ impl PublicationDirectory {
         }
         Ok(Self { fd: current })
     }
+
+    /// Exclusively create a regular file relative to this directory without following a final symlink.
+    pub(crate) fn create_exclusive_file(&self, name: &OsStr) -> Result<File, PublicationError> {
+        validate_basename(name)?;
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = fs::openat(&self.fd, Path::new(name), flags, Mode::RUSR | Mode::WUSR)
+            .map_err(io_error)?;
+        Ok(File::from(fd))
+    }
+
+    /// Synchronize the directory so a newly created name is durable on POSIX filesystems.
+    pub(crate) fn sync_directory(&self) -> Result<(), PublicationError> {
+        fs::fsync(&self.fd)
+            .map_err(io_error)
+            .map_err(|_| PublicationError::LocalCommitAmbiguous)
+    }
 }
 
 /// Commit the one typed scientific payload. No local final-looking file is created in this phase.
@@ -185,7 +198,7 @@ pub fn commit_prepared_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn commit_prepared_payload_at(
+pub(crate) fn commit_prepared_payload_at(
     prepared: PreparedV6AuditPayload,
     claim: VerifiedClaim,
     tracker: &mut CheckpointTracker,
@@ -200,93 +213,184 @@ fn commit_prepared_payload_at(
         return Err(PublicationError::Invalid);
     }
     claim.ensure_live(before_commit_unix_seconds)?;
+
+    // From this dispatch onward the function must return either verified committed output or
+    // ownership of the exact prepared payload. A transport-level refusal is not proof that an
+    // external service made no state change.
     let evidence = match custodian.commit(&campaign, &payload_sha256) {
         Ok(evidence) => evidence,
-        Err(CustodianCallError::Ambiguous) => {
-            return Ok(CommitResolution::Pending(Box::new(PendingCommit {
-                prepared,
-            })));
+        Err(CustodianCallError::Ambiguous | CustodianCallError::Refused) => {
+            return Ok(pending(prepared));
         }
-        Err(CustodianCallError::Refused) => return Err(PublicationError::CustodianRefused),
     };
-    let after_commit_unix_seconds = fresh_time()?;
-    let terminal = verify_terminal(
-        claim,
+    let after_commit_unix_seconds = match fresh_time() {
+        Ok(now) => now,
+        Err(_) => return Ok(pending(prepared)),
+    };
+    if claim.ensure_live(after_commit_unix_seconds).is_ok() {
+        let mut response_tracker = tracker.fork();
+        return Ok(
+            match verify_terminal(
+                claim,
+                &evidence.receipt,
+                &evidence.checkpoint,
+                &mut response_tracker,
+                policy,
+                after_commit_unix_seconds,
+            ) {
+                Ok(terminal)
+                    if terminal.state == CustodyState::Committed
+                        && terminal.envelope_sha256.as_deref() == Some(payload_sha256.as_str()) =>
+                {
+                    let resolution = finalize_committed_payload(prepared, evidence, policy);
+                    if matches!(&resolution, CommitResolution::Committed(_)) {
+                        *tracker = response_tracker;
+                    }
+                    resolution
+                }
+                Ok(_) => pending(prepared),
+                Err(CustodyError::TimeRefused) => finalize_delayed_historical_commit(
+                    prepared,
+                    evidence,
+                    tracker,
+                    policy,
+                    &campaign,
+                    &payload_sha256,
+                ),
+                Err(_) => pending(prepared),
+            },
+        );
+    }
+    Ok(finalize_delayed_historical_commit(
+        prepared,
+        evidence,
+        tracker,
+        policy,
+        &campaign,
+        &payload_sha256,
+    ))
+}
+
+fn finalize_delayed_historical_commit(
+    prepared: PreparedV6AuditPayload,
+    evidence: CommitEvidence,
+    tracker: &mut CheckpointTracker,
+    policy: &TrustedCustodyPolicy,
+    campaign: &str,
+    payload_sha256: &str,
+) -> CommitResolution {
+    // A delayed answer is authoritative only when the complete historical chain proves a timely
+    // commit of this exact payload. Every other answer retains both payload ownership and the
+    // caller's last verified checkpoint, so a later recovery answer can still be evaluated.
+    let mut response_tracker = tracker.fork();
+    match verify_delayed_history(&prepared, &evidence, &mut response_tracker, policy) {
+        Ok(authority)
+            if authority.campaign_digest_sha256() == campaign
+                && authority.committed_payload_sha256() == payload_sha256 =>
+        {
+            let resolution = finalize_committed_payload(prepared, evidence, policy);
+            if matches!(&resolution, CommitResolution::Committed(_)) {
+                *tracker = response_tracker;
+            }
+            resolution
+        }
+        Ok(_) | Err(_) => pending(prepared),
+    }
+}
+
+/// Historical verification of a delayed or recovered commit against the prepared payload's
+/// own custody history. Borrows only, so an unverifiable answer can keep the payload.
+fn verify_delayed_history(
+    prepared: &PreparedV6AuditPayload,
+    evidence: &CommitEvidence,
+    tracker: &mut CheckpointTracker,
+    policy: &TrustedCustodyPolicy,
+) -> Result<VerifiedAuditAuthority, PublicationError> {
+    let (approval_json, genesis_json, claim_json, claim_checkpoint_json) =
+        prepared.custody_history_bytes();
+    let approval = ApprovalReceipt::from_json(approval_json)?;
+    let genesis = CheckpointEvidence::from_json(genesis_json)?;
+    let claim_receipt = CustodyReceipt::from_json(claim_json)?;
+    let claim_checkpoint = CheckpointEvidence::from_json(claim_checkpoint_json)?;
+    // A receipt issued at or after claim expiry can never authorize a committed envelope. The
+    // caller still retains the prepared payload so a terminal decision cannot destroy custody.
+    if evidence.receipt.issued_at_unix_seconds() >= claim_receipt.expires_at_unix_seconds() {
+        return Err(CustodyError::TimeRefused.into());
+    }
+    Ok(verify_recovered_committed_history(
+        &approval,
+        &genesis,
+        &claim_receipt,
+        &claim_checkpoint,
         &evidence.receipt,
         &evidence.checkpoint,
         tracker,
         policy,
-        after_commit_unix_seconds,
-    )?;
-    if terminal.state != CustodyState::Committed
-        || terminal.envelope_sha256.as_deref() != Some(payload_sha256.as_str())
-    {
-        return Err(PublicationError::CustodianRefused);
+    )?)
+}
+
+fn pending(prepared: PreparedV6AuditPayload) -> CommitResolution {
+    CommitResolution::Pending(Box::new(PendingCommit { prepared }))
+}
+
+fn finalize_committed_payload(
+    prepared: PreparedV6AuditPayload,
+    evidence: CommitEvidence,
+    policy: &TrustedCustodyPolicy,
+) -> CommitResolution {
+    let receipt_json = match evidence.receipt_json() {
+        Ok(json) => json,
+        Err(_) => return pending(prepared),
+    };
+    let checkpoint_json = match evidence.checkpoint_json() {
+        Ok(json) => json,
+        Err(_) => return pending(prepared),
+    };
+    match prepared.finalize_recoverable(&receipt_json, &checkpoint_json, policy) {
+        Ok((envelope, authority)) => {
+            CommitResolution::Committed(Box::new(CommittedAuditEnvelope {
+                envelope,
+                authority,
+            }))
+        }
+        Err((prepared, _)) => pending(prepared),
     }
-    let envelope = prepared.finalize(
-        &evidence.receipt_json()?,
-        &evidence.checkpoint_json()?,
-        policy,
-    )?;
-    let authority = envelope.verify_custody(policy)?;
-    Ok(CommitResolution::Committed(Box::new(
-        CommittedAuditEnvelope {
-            envelope,
-            authority,
-        },
-    )))
 }
 
 impl PendingCommit {
-    /// Retry an ambiguous commit without needing a live execution capability. The signed history
-    /// must prove that the commit itself occurred within the original claim interval.
+    /// Digest of the exact scientific payload still owned by this recovery handle.
+    pub fn committed_payload_sha256(&self) -> Result<String, PublicationError> {
+        Ok(self.prepared.committed_payload_sha256()?)
+    }
+
+    /// Query recovery without needing live execution authority. This never invokes `commit` and
+    /// never drops prepared ownership: any refusal, malformed proof, noncommitted terminal, digest
+    /// mismatch, or local finalization failure returns another `Pending` handle.
     pub fn recover(
         self,
         tracker: &mut CheckpointTracker,
         policy: &TrustedCustodyPolicy,
         custodian: &mut impl IndependentCustodianClient,
-    ) -> Result<CommitResolution, PublicationError> {
+    ) -> CommitResolution {
         let campaign = self.prepared.campaign_sha256().to_owned();
-        let payload = self.prepared.committed_payload_sha256()?;
+        let payload = match self.prepared.committed_payload_sha256() {
+            Ok(payload) => payload,
+            Err(_) => return pending(self.prepared),
+        };
         let evidence = match custodian.recover_commit(&campaign, &payload) {
             Ok(evidence) => evidence,
-            Err(CustodianCallError::Ambiguous) => {
-                return Ok(CommitResolution::Pending(Box::new(self)));
+            Err(CustodianCallError::Ambiguous | CustodianCallError::Refused) => {
+                return pending(self.prepared);
             }
-            Err(CustodianCallError::Refused) => return Err(PublicationError::CustodianRefused),
         };
-        let (approval_json, genesis_json, claim_json, claim_checkpoint_json) =
-            self.prepared.custody_history_bytes();
-        let approval = ApprovalReceipt::from_json(approval_json)?;
-        let genesis = CheckpointEvidence::from_json(genesis_json)?;
-        let claim = CustodyReceipt::from_json(claim_json)?;
-        let claim_checkpoint = CheckpointEvidence::from_json(claim_checkpoint_json)?;
-        let authority = verify_recovered_committed_history(
-            &approval,
-            &genesis,
-            &claim,
-            &claim_checkpoint,
-            &evidence.receipt,
-            &evidence.checkpoint,
+        finalize_delayed_historical_commit(
+            self.prepared,
+            evidence,
             tracker,
             policy,
-        )?;
-        if authority.campaign_digest_sha256() != campaign
-            || authority.committed_payload_sha256() != payload
-        {
-            return Err(PublicationError::CustodianRefused);
-        }
-        let envelope = self.prepared.finalize(
-            &evidence.receipt_json()?,
-            &evidence.checkpoint_json()?,
-            policy,
-        )?;
-        Ok(CommitResolution::Committed(Box::new(
-            CommittedAuditEnvelope {
-                envelope,
-                authority,
-            },
-        )))
+            &campaign,
+            &payload,
+        )
     }
 }
 
@@ -444,10 +548,8 @@ fn validate_basename(name: &OsStr) -> Result<(), PublicationError> {
 }
 
 fn unix_seconds() -> Result<u64, PublicationError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    crate::successor_v6_custody::sample_trusted_unix_seconds()
         .map_err(|_| PublicationError::Invalid)
-        .map(|duration| duration.as_secs())
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -460,7 +562,11 @@ fn io_error(error: Errno) -> std::io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs as stdfs, path::PathBuf};
+    use std::{
+        fs as stdfs,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     use crate::successor_v6_custody::conformance::ConformanceCustodian;
 

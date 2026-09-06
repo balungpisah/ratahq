@@ -1,4 +1,4 @@
-//! Matched synthetic-population campaign for candidate-derived development outcomes.
+//! Unpaired synthetic-population campaign for candidate-derived development outcomes.
 //!
 //! This campaign uses evaluator truth only after method execution, fits calibration
 //! on a separate synthetic training split, and evaluates a synthetic development
@@ -25,7 +25,13 @@ use crate::{
     },
 };
 
-pub const POPULATION_CAMPAIGN_SCHEMA: &str = "ratahq.standing-population-campaign.development.v1";
+/// v2 labels legitimate-team and reciprocal-ring cells as an *unpaired* dense family: their
+/// generation seeds and match identities are family-specific (see `world_spec`), so they are
+/// not a matched pair. Frozen v1 report bytes retain the shared `matched-dense` label for those
+/// unpaired draws and must be interpreted with that caveat (RESEARCH-06).
+pub const POPULATION_CAMPAIGN_SCHEMA: &str = "ratahq.standing-population-campaign.development.v2";
+pub const POPULATION_CAMPAIGN_SCHEMA_V1: &str =
+    "ratahq.standing-population-campaign.development.v1";
 pub const REPLICATES_PER_FAMILY: u32 = 4;
 pub const POPULATION_SIZE: u32 = 24;
 
@@ -241,7 +247,7 @@ fn execute_world(
         match_id: format!(
             "population-campaign-{}-{}-r{replicate}",
             split_label(split),
-            match_group(&family)
+            population_match_group(&family)
         ),
         cell_id: format!(
             "population-campaign-{}-{}-r{replicate}",
@@ -412,7 +418,8 @@ fn validate_report(report: &PopulationCampaignReport) -> Result<(), OracleError>
         .map(|replicate| (POPULATION_SIZE - (2 + 2 * (replicate % 3))) as usize)
         .sum::<usize>();
     let rows = FAMILIES.len() * targets_per_family * MethodId::ALL.len();
-    if report.schema_version != POPULATION_CAMPAIGN_SCHEMA
+    if (report.schema_version != POPULATION_CAMPAIGN_SCHEMA
+        && report.schema_version != POPULATION_CAMPAIGN_SCHEMA_V1)
         || report.threshold_provenance != THRESHOLD_PROVENANCE
         || report.population_families != FAMILIES
         || report.replicates_per_family != REPLICATES_PER_FAMILY
@@ -523,6 +530,8 @@ pub(crate) fn world_spec(split: AnalysisSplit, family: WorldFamily, replicate: u
     let mut spec = WorldSpec {
         schema_version: WORLD_SCHEMA_VERSION.into(),
         match_id: format!("population-campaign-{split_label}-{family_label}-r{replicate}"),
+        // RESEARCH-06 residual: v1 seeds and match IDs remain family-specific so frozen
+        // campaign bytes stay replayable. Shared generation lives on WorldSpec::matched_dense_pair.
         master_seed_hex: format!(
             "{:x}",
             Sha256::digest(format!(
@@ -579,9 +588,13 @@ fn family_label(family: &WorldFamily) -> &'static str {
     }
 }
 
-fn match_group(family: &WorldFamily) -> &'static str {
+pub(crate) fn population_match_group(family: &WorldFamily) -> &'static str {
     match family {
-        WorldFamily::LegitimateTeam | WorldFamily::ReciprocalRing => "matched-dense",
+        WorldFamily::LegitimateTeam | WorldFamily::ReciprocalRing => "unpaired-dense-family",
+        // The campaign derives match_id and master_seed from family_label, so team and ring
+        // draws are unpaired and are labelled so. WorldSpec::matched_dense_pair is the
+        // shared-generation API for a genuinely matched contrast. world_spec() is not
+        // retroactively changed because the v1 campaign remains a frozen historical artifact.
         _ => family_label(family),
     }
 }
@@ -600,4 +613,39 @@ fn digest<T: Serialize>(value: &T) -> Result<String, OracleError> {
 
 fn invalid(message: impl Into<String>) -> OracleError {
     OracleError::Invalid(format!("standing population campaign: {}", message.into()))
+}
+
+#[cfg(test)]
+mod research_06_tests {
+    use super::*;
+
+    /// RESEARCH-06 (independent review): the v1 campaign's team and ring cells are generated
+    /// from family-specific seeds and match identities, so v2 labels them as an unpaired dense
+    /// family instead of advertising a matched pair. A genuinely matched contrast comes only
+    /// from `WorldSpec::matched_dense_pair`, which shares the generation inputs.
+    #[test]
+    fn remediation_research_06_family_cells_are_labelled_unpaired_not_matched() {
+        assert_eq!(
+            POPULATION_CAMPAIGN_SCHEMA,
+            "ratahq.standing-population-campaign.development.v2"
+        );
+        assert_eq!(
+            population_match_group(&WorldFamily::LegitimateTeam),
+            "unpaired-dense-family"
+        );
+        assert_eq!(
+            population_match_group(&WorldFamily::ReciprocalRing),
+            "unpaired-dense-family"
+        );
+        let team = world_spec(AnalysisSplit::Training, WorldFamily::LegitimateTeam, 0);
+        let ring = world_spec(AnalysisSplit::Training, WorldFamily::ReciprocalRing, 0);
+        assert_ne!(
+            team.master_seed_hex, ring.master_seed_hex,
+            "family draws are not paired"
+        );
+        assert_ne!(team.match_id, ring.match_id);
+        let (matched_team, matched_ring) = team.matched_dense_pair().unwrap();
+        assert_eq!(matched_team.master_seed_hex, matched_ring.master_seed_hex);
+        assert_eq!(matched_team.match_id, matched_ring.match_id);
+    }
 }

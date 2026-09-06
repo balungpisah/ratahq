@@ -1,4 +1,4 @@
-//! Additive Contextual Passport v2 Phase 4 reliability derivation.
+//! Additive Contextual Passport Phase 4 reliability derivation, wire schema v3.
 //!
 //! This module reads authenticated Phase 3 evidence and emits only in-memory, reproducible
 //! snapshots. It has no API, store, projection, or production activation path.
@@ -15,8 +15,8 @@ use crate::{
     context_contracts::{ContextId, MAX_CROSS_VOCABULARY_HOPS, MappingSetId, VocabularyPackId},
     evidence_contracts::{
         AssessmentDirection, AssessmentId, AssessmentMeaning, EvidenceContextRef,
-        EvidenceRecordRef, LifecycleStatus, MAX_EVIDENCE_CONTEXTS, MembershipHandle, OutcomeId,
-        OutcomeTypeId, ResolutionBearing, ResolutionId, UpstreamFactId,
+        EvidenceRecordRef, LifecycleStatus, MembershipHandle, OutcomeId, OutcomeTypeId,
+        ResolutionBearing, ResolutionId, UpstreamFactId,
     },
     evidence_persistence::{
         CanonicalContinuityRosterWire, DerivationLedgerRecord, DurableEvidenceLedger,
@@ -24,42 +24,27 @@ use crate::{
     },
 };
 
-pub const PASSPORT_DERIVATION_PARAMETER_SCHEMA: &str = "ratahq-passport-derivation-parameters/1";
-pub const RELIABILITY_SNAPSHOT_SCHEMA: &str = "ratahq-reliability-snapshot/1";
-pub const TRIAL_ELIGIBILITY_DECLARATION_SCHEMA: &str = "ratahq-trial-eligibility-declaration/1";
-pub const RELIABILITY_METHOD_ID: &str = "contextual-beta-conservative/1";
+pub const PASSPORT_DERIVATION_PARAMETER_SCHEMA: &str = "ratahq-passport-derivation-parameters/3";
+pub const RELIABILITY_SNAPSHOT_SCHEMA: &str = "ratahq-reliability-snapshot/3";
+pub const TRIAL_ELIGIBILITY_DECLARATION_SCHEMA: &str = "ratahq-trial-eligibility-declaration/3";
+pub const RELIABILITY_METHOD_ID: &str = "contextual-beta-conservative/3";
 pub const MAX_TRIAL_DECLARATIONS: usize = 1_024;
-pub const MAX_STEWARDSHIP_DECLARATIONS: usize = 256;
 pub const MIN_QUANTILE_DECIMAL_PLACES: u8 = 4;
 pub const MAX_QUANTILE_DECIMAL_PLACES: u8 = 9;
 pub const MIN_QUANTILE_ITERATIONS: u16 = 64;
 pub const MAX_QUANTILE_ITERATIONS: u16 = 512;
+/// Extra decimal places for certified integer-square-root brackets. Chosen so a 9-place
+/// outward rounding still has a proven remainder strictly inside the last displayed digit.
+const CERTIFIED_SQRT_EXTRA_PLACES: u8 = 12;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BaselineMode {
     LocalNeutral,
     DocumentedContext,
+    /// Refused by parameter schema v3: no other-source population is supplied, so this is
+    /// not a distinct implemented baseline.
     LeaveOneSourceOut,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ExactContextFallback {
-    Abstain,
-    DeclaredBaseline,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DisabledSuccessor {
-    Disabled,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CalibrationRule {
-    ReportAgainstDeclaredBaseline,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -81,7 +66,6 @@ pub struct PassportDerivationParameterSetContent {
     pub prior_strength: Rational,
     pub baseline_mode: BaselineMode,
     pub context_baseline: Rational,
-    pub exact_context_fallback: ExactContextFallback,
     pub lower_tail_probability: Rational,
     pub central_interval_tail_probability: Rational,
     pub wilson_z_squared: Rational,
@@ -91,20 +75,12 @@ pub struct PassportDerivationParameterSetContent {
     pub minimum_adverse_support: Rational,
     pub maximum_interval_width: Rational,
     pub minimum_mature_resolution_rate: Rational,
-    pub maturity_horizon_seconds: u64,
-    pub calibration_rule: CalibrationRule,
-    pub recency_decay: DisabledSuccessor,
-    pub vocabulary_transfer: DisabledSuccessor,
-    pub transfer_family_strength: Rational,
     pub caps: DerivationCaps,
     pub reliability_bonus_ceiling: Rational,
     pub stewardship_bonus_ceiling: Rational,
-    pub maximum_context_count: usize,
     pub maximum_mapping_hops: usize,
     pub quantile_decimal_places: u8,
     pub quantile_max_iterations: u16,
-    pub drift_shutdown_limit: Rational,
-    pub rollback_on_manifest_mismatch: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -160,14 +136,34 @@ pub struct ReliabilityKey {
 pub struct TrialEligibilityDeclarationContent {
     pub protocol_id: String,
     pub declared_at_unix_seconds: u64,
+    pub source_continuity: MembershipHandle,
+    pub assessment_meaning: AssessmentMeaning,
+    pub direction: AssessmentDirection,
+    pub context: EvidenceContextRef,
+    pub mapping_set_id: MappingSetId,
+    pub mapping_set_version: u64,
+    pub outcome_type: OutcomeTypeId,
     pub assessment_id: AssessmentId,
     pub assessment_digest: String,
+    /// Later binding only. Not part of the prospective registration digest.
     pub outcome_id: OutcomeId,
+    /// Later binding of authenticated outcome content. Empty means unbound. Not part of the
+    /// prospective registration digest.
     pub outcome_digest: String,
+    /// Later binding only. Not part of the prospective registration digest.
     pub resolution_id: ResolutionId,
+    /// Later binding of authenticated resolution content. Empty means unbound. Not part of the
+    /// prospective registration digest.
     pub resolution_digest: String,
     pub canonical_dependency: UpstreamFactId,
+    /// `true` freezes the only supported interpretation: corroborates is favorable,
+    /// contradicts is unfavorable, and inconclusive contributes no support.
     pub predeclared_binary_interpretation: bool,
+    /// A unit becomes mature at assessment occurrence plus this pre-outcome duration.
+    pub maturity_horizon_seconds: u64,
+    /// The supported censoring rule counts every eligible mature unresolved unit in the same
+    /// coverage denominator as resolved units.
+    pub mature_unresolved_trials_count_toward_coverage: bool,
     pub adequate_authority: bool,
     pub treatment_recorded: bool,
     pub confounding_bounded: bool,
@@ -193,7 +189,7 @@ impl TrialEligibilityDeclaration {
     pub fn build(
         content: TrialEligibilityDeclarationContent,
     ) -> Result<Self, ReliabilityDerivationError> {
-        let content_digest = digest_value(&content)?;
+        let content_digest = registration_digest(&content)?;
         Ok(Self {
             schema_version: TRIAL_ELIGIBILITY_DECLARATION_SCHEMA.to_owned(),
             content,
@@ -203,39 +199,26 @@ impl TrialEligibilityDeclaration {
 
     fn validate_digest(&self) -> Result<(), ReliabilityDerivationError> {
         if self.schema_version != TRIAL_ELIGIBILITY_DECLARATION_SCHEMA
-            || self.content_digest != digest_value(&self.content)?
+            || self.content_digest != registration_digest(&self.content)?
             || self.content.protocol_id.is_empty()
             || self.content.declared_at_unix_seconds == 0
+            || self.content.mapping_set_version == 0
+            || self.content.maturity_horizon_seconds == 0
+            || !self.content.mature_unresolved_trials_count_toward_coverage
             || !is_sha256_digest(&self.content.assessment_digest)
-            || !is_sha256_digest(&self.content.outcome_digest)
-            || !is_sha256_digest(&self.content.resolution_digest)
+        {
+            return Err(ReliabilityDerivationError::TrialDeclarationRefused);
+        }
+        let outcome_bound = !self.content.outcome_digest.is_empty();
+        let resolution_bound = !self.content.resolution_digest.is_empty();
+        if outcome_bound != resolution_bound
+            || (outcome_bound && !is_sha256_digest(&self.content.outcome_digest))
+            || (resolution_bound && !is_sha256_digest(&self.content.resolution_digest))
         {
             return Err(ReliabilityDerivationError::TrialDeclarationRefused);
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StewardshipDeclaration {
-    pub evidence_record: EvidenceRecordRef,
-    pub evidence_digest: String,
-    pub outcome_id: OutcomeId,
-    pub outcome_digest: String,
-    pub constructive_kind: StewardshipKind,
-    pub outcome_supported: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum StewardshipKind {
-    Maintenance,
-    CarefulReview,
-    Mentoring,
-    Correction,
-    FairDisputeHandling,
-    SelfCorrection,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -252,7 +235,6 @@ pub struct MappingLineage {
 pub struct ReliabilityDerivationInput {
     pub key: ReliabilityKey,
     pub declarations: Vec<TrialEligibilityDeclaration>,
-    pub stewardship: Vec<StewardshipDeclaration>,
     pub mapping_lineage: MappingLineage,
     pub vocabulary_pack_digest: String,
     pub calculation_cutoff_unix_seconds: u64,
@@ -284,7 +266,8 @@ pub enum ReliabilityAbstentionReason {
 #[serde(deny_unknown_fields)]
 pub struct PublishedReliability {
     pub posterior_mean: Rational,
-    pub calibration_delta_from_baseline: Rational,
+    /// Absolute distance from the declared prior baseline, not empirical calibration error.
+    pub baseline_distance_from_prior: Rational,
     pub conservative_lower_quantile: Rational,
     pub central_interval_lower: Rational,
     pub central_interval_upper: Rational,
@@ -361,7 +344,6 @@ pub struct ReliabilitySnapshotContent {
     pub dependency_cluster_digests: Vec<String>,
     pub calculation_cutoff_unix_seconds: u64,
     pub calculation_epoch: u64,
-    pub code_build_identity: String,
     pub key: ReliabilityKey,
     pub counts: ReliabilityCounts,
     pub reliability: DerivedReliability,
@@ -395,8 +377,6 @@ pub enum ReliabilityDerivationError {
     MissingLineage,
     #[error("a declared trial does not match authenticated durable evidence")]
     LedgerEvidenceMismatch,
-    #[error("the same outcome was assigned to reliability and stewardship")]
-    StewardshipDoubleCount,
     #[error("a snapshot does not reproduce exactly")]
     SnapshotReplayMismatch,
     #[error("bounded arithmetic could not produce an encodable conservative result")]
@@ -476,6 +456,28 @@ fn verify_snapshot_from_cut(
     Ok(())
 }
 
+struct DeclaredTrial {
+    facts: BTreeSet<UpstreamFactId>,
+    matures_at_unix_seconds: u64,
+    source_control: String,
+    resolver_control: Option<String>,
+    outcome_control: Option<String>,
+    independence_complete: bool,
+    bearing: Option<ResolutionBearing>,
+    resolution_ref: Option<EvidenceRecordRef>,
+}
+
+struct CollapsedUnit {
+    matures_at_unix_seconds: u64,
+    source_control: String,
+    resolver_controls: BTreeSet<String>,
+    outcome_controls: BTreeSet<String>,
+    independence_complete: bool,
+    bearing: Option<ResolutionBearing>,
+    resolution_refs: BTreeSet<EvidenceRecordRef>,
+    representative_facts: BTreeSet<UpstreamFactId>,
+}
+
 fn derive_from_cut(
     records: &[DerivationLedgerRecord],
     roster: &CanonicalContinuityRosterWire,
@@ -490,7 +492,7 @@ fn derive_from_cut(
         .collect();
     let source_control_group =
         match derivation_control_group_id(roster, &input.key.source_continuity) {
-            Ok(group) => Some(group.as_str()),
+            Ok(group) => Some(group.as_str().to_owned()),
             Err(EvidencePersistenceError::ContinuityUnavailable) => None,
             Err(error) => return Err(error.into()),
         };
@@ -499,248 +501,71 @@ fn derive_from_cut(
     if source_control_group.is_none() {
         applicable_reasons.insert(ReliabilityAbstentionReason::CommonControlUnavailable);
     }
-    let mut clusters: BTreeMap<(String, UpstreamFactId), ResolutionBearing> = BTreeMap::new();
-    let mut mature_clusters = BTreeSet::new();
-    let mut raw_favorable = 0u64;
-    let mut raw_unfavorable = 0u64;
     let mut lineages = BTreeSet::new();
-    let mut reliability_outcomes = BTreeSet::new();
-    let mut adverse_records = BTreeSet::new();
-    let mut source_control_groups = BTreeSet::new();
-
-    let mature_assessment_count = records
-        .iter()
-        .filter(|record| {
-            let PersistedRecord::Assessment { wire } = &record.record else {
-                return false;
-            };
-            record.status == LifecycleStatus::Active
-                && record.provenance.channel != ProvenanceChannel::PropagatedOrInferred
-                && wire.content.envelope.actor_handle == input.key.source_continuity
-                && wire.content.meaning == input.key.assessment_meaning
-                && wire.content.direction == input.key.direction
-                && exact_context_matches(&wire.content.envelope.contexts, &input.key)
-                && record.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds
-                && input
-                    .calculation_cutoff_unix_seconds
-                    .saturating_sub(wire.content.envelope.occurred_at)
-                    >= parameters.content.maturity_horizon_seconds
-        })
-        .count() as u64;
+    let mut declared = Vec::new();
 
     for declaration in &input.declarations {
+        if !declaration_matches_key(&declaration.content, &input.key) {
+            continue;
+        }
         declaration.validate_digest()?;
-        let content = &declaration.content;
-        let assessment_ref = EvidenceRecordRef::Assessment(content.assessment_id.clone());
-        let outcome_ref = EvidenceRecordRef::Outcome(content.outcome_id.clone());
-        let resolution_ref = EvidenceRecordRef::Resolution(content.resolution_id.clone());
-        let assessment_record = record_index
-            .get(&assessment_ref)
-            .ok_or(ReliabilityDerivationError::LedgerEvidenceMismatch)?;
-        let outcome_record = record_index
-            .get(&outcome_ref)
-            .ok_or(ReliabilityDerivationError::LedgerEvidenceMismatch)?;
-        let resolution_record = record_index
-            .get(&resolution_ref)
-            .ok_or(ReliabilityDerivationError::LedgerEvidenceMismatch)?;
-        let (
-            PersistedRecord::Assessment { wire: assessment },
-            PersistedRecord::Outcome { wire: outcome },
-            PersistedRecord::Resolution { wire: resolution },
-        ) = (
-            &assessment_record.record,
-            &outcome_record.record,
-            &resolution_record.record,
-        )
-        else {
-            return Err(ReliabilityDerivationError::LedgerEvidenceMismatch);
-        };
-        if assessment.content_digest != content.assessment_digest
-            || outcome.content_digest != content.outcome_digest
-            || resolution.content_digest != content.resolution_digest
-            || outcome.content.assessed_record.as_ref() != Some(&content.assessment_id)
-            || resolution.content.assessment_id != content.assessment_id
-            || resolution.content.outcome_id != content.outcome_id
-            || assessment.content.envelope.actor_handle == resolution.content.envelope.actor_handle
-            || outcome.content.envelope.actor_handle == resolution.content.envelope.actor_handle
-        {
-            return Err(ReliabilityDerivationError::LedgerEvidenceMismatch);
+        if let Some(trial) = collect_declared_trial(
+            declaration,
+            &record_index,
+            roster,
+            &input,
+            source_control_group.as_deref(),
+            &mut applicable_reasons,
+            &mut lineages,
+        )? {
+            declared.push(trial);
         }
-        let declaration_precommitted = assessment_record
-            .protected_references
-            .iter()
-            .any(|reference| reference.content_sha256 == declaration.content_digest)
-            && content.declared_at_unix_seconds <= assessment.content.envelope.occurred_at
-            && assessment_record.ingested_at_unix_seconds < outcome.content.envelope.occurred_at;
-        if !declaration_precommitted {
-            applicable_reasons.insert(ReliabilityAbstentionReason::MissingDerivationLineage);
-        }
-        for (record, digest) in [
-            (assessment_ref.clone(), content.assessment_digest.clone()),
-            (outcome_ref.clone(), content.outcome_digest.clone()),
-            (resolution_ref.clone(), content.resolution_digest.clone()),
-        ] {
-            lineages.insert(SnapshotRecordLineage {
-                record,
-                content_digest: digest,
-            });
-        }
-        reliability_outcomes.insert(content.outcome_id.clone());
+    }
 
-        let flags_eligible = apply_trial_refusals(content, &mut applicable_reasons);
-        let lifecycle_eligible = assessment_record.status == LifecycleStatus::Active
-            && outcome_record.status == LifecycleStatus::Active
-            && resolution_record.status == LifecycleStatus::Active
-            && assessment.content.envelope.occurred_at < outcome.content.envelope.occurred_at
-            && outcome.content.envelope.occurred_at < resolution.content.envelope.occurred_at
-            && resolution.content.envelope.occurred_at < input.calculation_cutoff_unix_seconds
-            && assessment_record.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds
-            && outcome_record.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds
-            && resolution_record.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds;
-        if !lifecycle_eligible {
-            applicable_reasons.insert(ReliabilityAbstentionReason::MissingLifecycle);
-        }
-        let dependency_eligible = assessment.content.upstream_fact == content.canonical_dependency
-            && outcome.content.upstream_fact == content.canonical_dependency;
-        if !dependency_eligible {
-            applicable_reasons.insert(ReliabilityAbstentionReason::DependencyUnbounded);
-        }
-        let key_eligible = assessment.content.meaning == input.key.assessment_meaning
-            && assessment.content.direction == input.key.direction
-            && assessment.content.envelope.actor_handle == input.key.source_continuity
-            && outcome.content.outcome_type == input.key.outcome_type
-            && content.protocol_id == input.key.protocol_id
-            && exact_context_matches(&assessment.content.envelope.contexts, &input.key)
-            && exact_context_matches(&outcome.content.envelope.contexts, &input.key)
-            && exact_context_matches(&resolution.content.envelope.contexts, &input.key)
-            && assessment.content.subject_handle == outcome.content.subject_handle
-            && assessment.content.envelope.tenant_id == outcome.content.envelope.tenant_id
-            && assessment.content.envelope.tenant_id == resolution.content.envelope.tenant_id;
-        if !key_eligible {
-            applicable_reasons.insert(
-                ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange,
-            );
-        }
-        let provenance_eligible = assessment_record.provenance.channel
-            != ProvenanceChannel::PropagatedOrInferred
-            && outcome_record.provenance.channel != ProvenanceChannel::PropagatedOrInferred
-            && resolution_record.provenance.channel != ProvenanceChannel::PropagatedOrInferred;
-        if !provenance_eligible {
-            applicable_reasons.insert(ReliabilityAbstentionReason::MissingProvenance);
-        }
-        let authority_eligible = !assessment_record.authority.purposes.is_empty()
-            && !outcome_record.authority.purposes.is_empty()
-            && !resolution_record.authority.purposes.is_empty();
-        if !authority_eligible {
-            applicable_reasons.insert(
-                ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange,
-            );
-        }
-        let structural_eligible = declaration_precommitted
-            && lifecycle_eligible
-            && dependency_eligible
-            && key_eligible
-            && provenance_eligible
-            && authority_eligible;
-        if !structural_eligible {
+    let units = collapse_declared_units(&declared, &mut applicable_reasons);
+    let mut adverse_records = BTreeSet::new();
+    let mut known_controls = BTreeSet::new();
+    if let Some(source_control) = &source_control_group {
+        known_controls.insert(source_control.clone());
+    }
+
+    let mut raw_favorable = 0u64;
+    let mut raw_unfavorable = 0u64;
+    let mut resolved_units = Vec::new();
+    for unit in &units {
+        known_controls.extend(unit.resolver_controls.iter().cloned());
+        known_controls.extend(unit.outcome_controls.iter().cloned());
+        let Some(bearing) = unit.bearing else {
             continue;
+        };
+        match bearing {
+            ResolutionBearing::Corroborates => raw_favorable += 1,
+            ResolutionBearing::Contradicts => raw_unfavorable += 1,
+            ResolutionBearing::Inconclusive => continue,
         }
-        if !flags_eligible || resolution.content.bearing == ResolutionBearing::Inconclusive {
-            continue;
-        }
-        let Some(control_group) = source_control_group else {
+        if !unit.independence_complete {
             applicable_reasons.insert(ReliabilityAbstentionReason::CommonControlUnavailable);
-            continue;
-        };
-        let cluster_key = (
-            control_group.to_owned(),
-            content.canonical_dependency.clone(),
-        );
-        source_control_groups.insert(control_group.to_owned());
-        match clusters.get(&cluster_key) {
-            Some(existing) if *existing != resolution.content.bearing => {
-                applicable_reasons.insert(ReliabilityAbstentionReason::DependencyUnbounded);
-            }
-            Some(_) => {}
-            None => {
-                if input
-                    .calculation_cutoff_unix_seconds
-                    .saturating_sub(assessment.content.envelope.occurred_at)
-                    >= parameters.content.maturity_horizon_seconds
-                {
-                    mature_clusters.insert(cluster_key.clone());
-                }
-                clusters.insert(cluster_key, resolution.content.bearing);
-                match resolution.content.bearing {
-                    ResolutionBearing::Corroborates => raw_favorable += 1,
-                    ResolutionBearing::Contradicts => raw_unfavorable += 1,
-                    ResolutionBearing::Inconclusive => {}
-                }
-                if input.key.direction == AssessmentDirection::Adverse
-                    && resolution.content.bearing == ResolutionBearing::Corroborates
-                {
-                    adverse_records.insert(resolution_ref);
-                }
-            }
         }
+        if input.key.direction == AssessmentDirection::Adverse
+            && bearing == ResolutionBearing::Corroborates
+        {
+            adverse_records.extend(unit.resolution_refs.iter().cloned());
+        }
+        resolved_units.push(unit);
     }
 
-    if source_control_groups.len() > 1 {
-        applicable_reasons.insert(ReliabilityAbstentionReason::MissingIdentityBudget);
-    }
-
-    let cluster_count = Rational::new(clusters.len() as i64, 1);
-    let dependency_total_cap = &parameters.content.caps.dependency * &cluster_count;
-    let cluster_cap = parameters
-        .content
-        .caps
-        .individual
-        .min_ref(&parameters.content.caps.principal)
-        .min_ref(&parameters.content.caps.reciprocal_group)
-        .min_ref(&parameters.content.caps.control_group)
-        .min_ref(&dependency_total_cap)
-        .min_ref(&cluster_count);
-    let total_raw = raw_favorable + raw_unfavorable;
-    let scale = if total_raw == 0 {
-        Rational::zero()
-    } else {
-        cluster_cap
-            .checked_div(&Rational::new(total_raw as i64, 1))
-            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?
-            .min_ref(&Rational::one())
-    };
-    let effective_favorable = &Rational::new(raw_favorable as i64, 1) * &scale;
-    let effective_unfavorable = &Rational::new(raw_unfavorable as i64, 1) * &scale;
+    let (effective_favorable, effective_unfavorable) =
+        partition_capped_weights(&resolved_units, &parameters.content.caps)?;
+    let independent_clusters = independent_support_count(&resolved_units);
     let resolved = raw_favorable + raw_unfavorable;
-    let mature_resolved = mature_clusters.len() as u64;
-    if mature_resolved > mature_assessment_count {
-        applicable_reasons.insert(ReliabilityAbstentionReason::MissingDerivationLineage);
-    }
-    let mature_resolution_rate = if mature_assessment_count == 0 {
-        Rational::zero()
-    } else {
-        Rational::new(
-            mature_resolved.min(mature_assessment_count) as i64,
-            mature_assessment_count as i64,
-        )
-    };
-    let mature_unresolved_count = mature_assessment_count.saturating_sub(mature_resolved);
-    let mut clusters_per_control: BTreeMap<&str, u64> = BTreeMap::new();
-    for (control, _) in clusters.keys() {
-        *clusters_per_control.entry(control).or_default() += 1;
-    }
-    let maximum_control_group_share = if resolved == 0 {
-        Rational::zero()
-    } else {
-        Rational::new(
-            clusters_per_control.values().copied().max().unwrap_or(0) as i64,
-            resolved as i64,
-        )
-    };
+    let (mature_resolution_rate, mature_unresolved_count) =
+        coverage_from_units(&units, input.calculation_cutoff_unix_seconds)?;
+    let maximum_control_group_share = maximum_terminal_control_share(&resolved_units, resolved)?;
+
     if resolved < parameters.content.minimum_eligible_trials {
         applicable_reasons.insert(ReliabilityAbstentionReason::TooFewEligibleTrials);
     }
-    if clusters.len() < parameters.content.minimum_effective_clusters as usize {
+    if independent_clusters < parameters.content.minimum_effective_clusters {
         applicable_reasons.insert(ReliabilityAbstentionReason::TooFewIndependentTerminalClusters);
     }
     if mature_resolution_rate < parameters.content.minimum_mature_resolution_rate {
@@ -756,52 +581,62 @@ fn derive_from_cut(
     let prior_success = &parameters.content.prior_strength * &parameters.content.context_baseline;
     let prior_failure = &parameters.content.prior_strength
         * &(&Rational::one() - &parameters.content.context_baseline);
-    let alpha = &prior_success + &effective_favorable;
-    let beta = &prior_failure + &effective_unfavorable;
-    let posterior_mean = alpha
-        .checked_div(&(&alpha + &beta))
-        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
-    let lower = beta_quantile_rounded(
-        &alpha,
-        &beta,
-        &parameters.content.lower_tail_probability,
-        parameters.content.quantile_decimal_places,
-        parameters.content.quantile_max_iterations,
-        false,
+    // Wire closure is a prerequisite to any interval evaluation. In particular, a 64-digit
+    // admitted cap that widens a posterior shape to 65 digits refuses here rather than being
+    // accidentally masked by a later certified-power exhaustion.
+    let (alpha, beta_shape, posterior_mean) = checked_posterior_shapes(
+        &prior_success,
+        &prior_failure,
+        &effective_favorable,
+        &effective_unfavorable,
     )?;
-    let central_lower = beta_quantile_rounded(
-        &alpha,
-        &beta,
-        &parameters.content.central_interval_tail_probability,
-        parameters.content.quantile_decimal_places,
-        parameters.content.quantile_max_iterations,
-        false,
-    )?;
-    let central_upper_probability =
-        &Rational::one() - &parameters.content.central_interval_tail_probability;
-    let central_upper = beta_quantile_rounded(
-        &alpha,
-        &beta,
-        &central_upper_probability,
-        parameters.content.quantile_decimal_places,
-        parameters.content.quantile_max_iterations,
-        true,
-    )?;
-    let interval_width = &central_upper - &central_lower;
-    if interval_width > parameters.content.maximum_interval_width {
-        applicable_reasons.insert(ReliabilityAbstentionReason::CredibleIntervalTooWide);
-    }
+
     let reliability = if applicable_reasons.is_empty() {
-        DerivedReliability::Published {
-            estimate: Box::new(PublishedReliability {
-                posterior_mean: posterior_mean.clone(),
-                calibration_delta_from_baseline: (&posterior_mean
-                    - &parameters.content.context_baseline)
-                    .abs(),
-                conservative_lower_quantile: lower,
-                central_interval_lower: central_lower,
-                central_interval_upper: central_upper,
-            }),
+        let lower = beta_quantile_rounded(
+            &alpha,
+            &beta_shape,
+            &parameters.content.lower_tail_probability,
+            parameters.content.quantile_decimal_places,
+            parameters.content.quantile_max_iterations,
+            false,
+        )?;
+        let central_lower = beta_quantile_rounded(
+            &alpha,
+            &beta_shape,
+            &parameters.content.central_interval_tail_probability,
+            parameters.content.quantile_decimal_places,
+            parameters.content.quantile_max_iterations,
+            false,
+        )?;
+        let central_upper_probability =
+            &Rational::one() - &parameters.content.central_interval_tail_probability;
+        let central_upper = beta_quantile_rounded(
+            &alpha,
+            &beta_shape,
+            &central_upper_probability,
+            parameters.content.quantile_decimal_places,
+            parameters.content.quantile_max_iterations,
+            true,
+        )?;
+        let interval_width = require_encodable(&central_upper - &central_lower)?;
+        if interval_width > parameters.content.maximum_interval_width {
+            DerivedReliability::Abstained {
+                reasons: [ReliabilityAbstentionReason::CredibleIntervalTooWide]
+                    .into_iter()
+                    .collect(),
+            }
+        } else {
+            DerivedReliability::Published {
+                estimate: Box::new(PublishedReliability {
+                    posterior_mean: posterior_mean.clone(),
+                    baseline_distance_from_prior: require_encodable(
+                        (&posterior_mean - &parameters.content.context_baseline).abs(),
+                    )?,
+                    conservative_lower_quantile: lower,
+                    central_interval_lower: central_lower,
+                    central_interval_upper: central_upper,
+                }),
+            }
         }
     } else {
         DerivedReliability::Abstained {
@@ -809,22 +644,39 @@ fn derive_from_cut(
         }
     };
 
-    let stewardship =
-        stewardship_summary(&input.stewardship, &record_index, &reliability_outcomes)?;
+    // Stewardship scoring has no authenticated evidence-to-outcome linkage contract yet.
+    // While its governed ceiling remains zero, emit an explicit no-affirmative-eligibility
+    // disposition rather than interpreting caller assertions as proof.
+    let stewardship = StewardshipSummary {
+        eligible_records: Vec::new(),
+        bonus: Rational::zero(),
+    };
     let wilson = wilson_lower_bound(
         raw_favorable,
         raw_unfavorable,
         &parameters.content.wilson_z_squared,
         parameters.content.quantile_decimal_places,
     )?;
-    let local_mean = Rational::new((raw_favorable + 1) as i64, (resolved + 2) as i64);
+    let local_mean = require_encodable(Rational::new(
+        (raw_favorable + 1) as i64,
+        (resolved + 2) as i64,
+    ))?;
     let continuity_roster_digest = digest_value(roster)?;
-    let dependency_cluster_digests = clusters
-        .keys()
-        .map(|(control, dependency)| {
-            digest_value(&(control, dependency, input.key.calculation_epoch))
+    let mut dependency_cluster_digests = units
+        .iter()
+        .map(|unit| {
+            digest_value(&(
+                &unit.source_control,
+                &unit.representative_facts,
+                input.key.calculation_epoch,
+            ))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    dependency_cluster_digests.sort();
+    let unscaled = resolved > 0
+        && independent_clusters == resolved
+        && effective_favorable == Rational::new(raw_favorable as i64, 1)
+        && effective_unfavorable == Rational::new(raw_unfavorable as i64, 1);
     let content = ReliabilitySnapshotContent {
         method_identifier: RELIABILITY_METHOD_ID.to_owned(),
         parameter_set_digest: parameters.content_digest.clone(),
@@ -838,15 +690,14 @@ fn derive_from_cut(
         dependency_cluster_digests,
         calculation_cutoff_unix_seconds: input.calculation_cutoff_unix_seconds,
         calculation_epoch: input.key.calculation_epoch,
-        code_build_identity: derivation_build_identity(),
         key: input.key.clone(),
         counts: ReliabilityCounts {
             raw_favorable,
             raw_unfavorable,
-            effective_favorable,
-            effective_unfavorable,
-            effective_independent_clusters: clusters.len() as u64,
-            distinct_control_groups: source_control_groups.len() as u64,
+            effective_favorable: require_encodable(effective_favorable)?,
+            effective_unfavorable: require_encodable(effective_unfavorable)?,
+            effective_independent_clusters: independent_clusters,
+            distinct_control_groups: known_controls.len() as u64,
             maximum_control_group_share,
             mature_resolution_rate,
             mature_unresolved_count,
@@ -857,9 +708,7 @@ fn derive_from_cut(
             direct_only_resolved_count: resolved,
             local_unpooled_beta_mean: local_mean,
             wilson_lower_bound: wilson,
-            wilson_only_available: resolved > 0
-                && clusters.len() == resolved as usize
-                && scale == Rational::one(),
+            wilson_only_available: unscaled,
         },
         stewardship,
         adverse_material: AdverseMaterialSummary {
@@ -869,11 +718,610 @@ fn derive_from_cut(
         replay_input: input,
     };
     let content_digest = digest_value(&content)?;
-    Ok(ReliabilitySnapshot {
+    let snapshot = ReliabilitySnapshot {
         schema_version: RELIABILITY_SNAPSHOT_SCHEMA.to_owned(),
         content,
         content_digest,
-    })
+    };
+    ensure_snapshot_wire_closed(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn declaration_matches_key(
+    declaration: &TrialEligibilityDeclarationContent,
+    key: &ReliabilityKey,
+) -> bool {
+    declaration.protocol_id == key.protocol_id
+        && declaration.source_continuity == key.source_continuity
+        && declaration.assessment_meaning == key.assessment_meaning
+        && declaration.direction == key.direction
+        && declaration.context.context_id == key.context_id
+        && declaration.context.vocabulary_pack_id == key.vocabulary_pack_id
+        && declaration.context.vocabulary_pack_version == key.vocabulary_pack_version
+        && declaration.mapping_set_id == key.mapping_set_id
+        && declaration.mapping_set_version == key.mapping_set_version
+        && declaration.outcome_type == key.outcome_type
+}
+
+fn collect_declared_trial(
+    declaration: &TrialEligibilityDeclaration,
+    record_index: &BTreeMap<EvidenceRecordRef, &DerivationLedgerRecord>,
+    roster: &CanonicalContinuityRosterWire,
+    input: &ReliabilityDerivationInput,
+    source_control_group: Option<&str>,
+    applicable_reasons: &mut BTreeSet<ReliabilityAbstentionReason>,
+    lineages: &mut BTreeSet<SnapshotRecordLineage>,
+) -> Result<Option<DeclaredTrial>, ReliabilityDerivationError> {
+    let content = &declaration.content;
+    let bound = trial_is_bound(content);
+    let assessment_ref = EvidenceRecordRef::Assessment(content.assessment_id.clone());
+    let assessment_record = record_index
+        .get(&assessment_ref)
+        .ok_or(ReliabilityDerivationError::LedgerEvidenceMismatch)?;
+    let PersistedRecord::Assessment { wire: assessment } = &assessment_record.record else {
+        return Err(ReliabilityDerivationError::LedgerEvidenceMismatch);
+    };
+    if assessment.content_digest != content.assessment_digest {
+        return Err(ReliabilityDerivationError::LedgerEvidenceMismatch);
+    }
+    lineages.insert(SnapshotRecordLineage {
+        record: assessment_ref,
+        content_digest: content.assessment_digest.clone(),
+    });
+
+    let mut outcome_record = None;
+    let mut resolution_record = None;
+    let mut outcome = None;
+    let mut resolution = None;
+    if bound {
+        let outcome_ref = EvidenceRecordRef::Outcome(content.outcome_id.clone());
+        let resolution_ref = EvidenceRecordRef::Resolution(content.resolution_id.clone());
+        let loaded_outcome = record_index
+            .get(&outcome_ref)
+            .ok_or(ReliabilityDerivationError::LedgerEvidenceMismatch)?;
+        let loaded_resolution = record_index
+            .get(&resolution_ref)
+            .ok_or(ReliabilityDerivationError::LedgerEvidenceMismatch)?;
+        let (
+            PersistedRecord::Outcome { wire: outcome_wire },
+            PersistedRecord::Resolution {
+                wire: resolution_wire,
+            },
+        ) = (&loaded_outcome.record, &loaded_resolution.record)
+        else {
+            return Err(ReliabilityDerivationError::LedgerEvidenceMismatch);
+        };
+        if outcome_wire.content_digest != content.outcome_digest
+            || resolution_wire.content_digest != content.resolution_digest
+            || outcome_wire.content.assessed_record.as_ref() != Some(&content.assessment_id)
+            || resolution_wire.content.assessment_id != content.assessment_id
+            || resolution_wire.content.outcome_id != content.outcome_id
+        {
+            return Err(ReliabilityDerivationError::LedgerEvidenceMismatch);
+        }
+        lineages.insert(SnapshotRecordLineage {
+            record: outcome_ref,
+            content_digest: content.outcome_digest.clone(),
+        });
+        lineages.insert(SnapshotRecordLineage {
+            record: resolution_ref,
+            content_digest: content.resolution_digest.clone(),
+        });
+        outcome_record = Some(*loaded_outcome);
+        resolution_record = Some(*loaded_resolution);
+        outcome = Some(outcome_wire);
+        resolution = Some(resolution_wire);
+    }
+
+    let mut declaration_precommitted = assessment_record
+        .protected_references
+        .iter()
+        .any(|reference| reference.content_sha256 == declaration.content_digest)
+        && content.declared_at_unix_seconds <= assessment.content.envelope.occurred_at;
+    if let Some(outcome_wire) = outcome {
+        declaration_precommitted &= assessment_record.ingested_at_unix_seconds
+            < outcome_wire.content.envelope.occurred_at
+            && content.declared_at_unix_seconds < outcome_wire.content.envelope.occurred_at
+            && assessment.content.envelope.occurred_at < outcome_wire.content.envelope.occurred_at;
+    }
+    if !declaration_precommitted {
+        applicable_reasons.insert(ReliabilityAbstentionReason::MissingDerivationLineage);
+    }
+    let flags_eligible = apply_trial_refusals(content, applicable_reasons);
+    let mut lifecycle_eligible = assessment_record.status == LifecycleStatus::Active
+        && assessment_record.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds
+        && assessment.content.envelope.occurred_at < input.calculation_cutoff_unix_seconds;
+    if let (Some(outcome_row), Some(resolution_row), Some(outcome_wire), Some(resolution_wire)) =
+        (outcome_record, resolution_record, outcome, resolution)
+    {
+        lifecycle_eligible &= outcome_row.status == LifecycleStatus::Active
+            && resolution_row.status == LifecycleStatus::Active
+            && outcome_wire.content.envelope.occurred_at
+                < resolution_wire.content.envelope.occurred_at
+            && resolution_wire.content.envelope.occurred_at < input.calculation_cutoff_unix_seconds
+            && outcome_row.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds
+            && resolution_row.ingested_at_unix_seconds <= input.calculation_cutoff_unix_seconds;
+    }
+    if !lifecycle_eligible {
+        applicable_reasons.insert(ReliabilityAbstentionReason::MissingLifecycle);
+    }
+    let mut dependency_eligible = assessment.content.upstream_fact == content.canonical_dependency;
+    if let Some(outcome_wire) = outcome {
+        dependency_eligible &= outcome_wire.content.upstream_fact == content.canonical_dependency;
+    }
+    if !dependency_eligible {
+        applicable_reasons.insert(ReliabilityAbstentionReason::DependencyUnbounded);
+    }
+    let mut registration_eligible = assessment.content.meaning == content.assessment_meaning
+        && assessment.content.direction == content.direction
+        && assessment.content.envelope.actor_handle == content.source_continuity
+        && assessment.content.envelope.contexts.len() == 1
+        && assessment
+            .content
+            .envelope
+            .contexts
+            .contains(&content.context);
+    if let (Some(outcome_wire), Some(resolution_wire)) = (outcome, resolution) {
+        registration_eligible &= outcome_wire.content.outcome_type == content.outcome_type
+            && outcome_wire.content.envelope.contexts.len() == 1
+            && outcome_wire
+                .content
+                .envelope
+                .contexts
+                .contains(&content.context)
+            && resolution_wire.content.envelope.contexts.len() == 1
+            && resolution_wire
+                .content
+                .envelope
+                .contexts
+                .contains(&content.context)
+            && assessment.content.subject_handle == outcome_wire.content.subject_handle
+            && assessment.content.envelope.tenant_id == outcome_wire.content.envelope.tenant_id
+            && assessment.content.envelope.tenant_id == resolution_wire.content.envelope.tenant_id;
+    }
+    if !registration_eligible {
+        applicable_reasons.insert(
+            ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange,
+        );
+    }
+    let mut provenance_eligible =
+        assessment_record.provenance.channel != ProvenanceChannel::PropagatedOrInferred;
+    if let (Some(outcome_row), Some(resolution_row)) = (outcome_record, resolution_record) {
+        provenance_eligible &= outcome_row.provenance.channel
+            != ProvenanceChannel::PropagatedOrInferred
+            && resolution_row.provenance.channel != ProvenanceChannel::PropagatedOrInferred;
+    }
+    if !provenance_eligible {
+        applicable_reasons.insert(ReliabilityAbstentionReason::MissingProvenance);
+    }
+    let mut authority_eligible = !assessment_record.authority.purposes.is_empty();
+    if let (Some(outcome_row), Some(resolution_row)) = (outcome_record, resolution_record) {
+        authority_eligible &= !outcome_row.authority.purposes.is_empty()
+            && !resolution_row.authority.purposes.is_empty();
+    }
+    if !authority_eligible {
+        applicable_reasons.insert(
+            ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange,
+        );
+    }
+    let structural_eligible = declaration_precommitted
+        && lifecycle_eligible
+        && dependency_eligible
+        && registration_eligible
+        && provenance_eligible
+        && authority_eligible;
+    if !structural_eligible || !flags_eligible {
+        return Ok(None);
+    }
+    let Some(source_control) = source_control_group else {
+        applicable_reasons.insert(ReliabilityAbstentionReason::CommonControlUnavailable);
+        return Ok(None);
+    };
+
+    let mut facts = BTreeSet::from([content.canonical_dependency.clone()]);
+    facts.extend(
+        assessment_record
+            .authority
+            .independence_dependencies
+            .iter()
+            .cloned(),
+    );
+    let mut resolver_control = None;
+    let mut outcome_control = None;
+    let mut bearing = None;
+    let mut resolution_ref = None;
+    if let (Some(outcome_row), Some(resolution_row), Some(outcome_wire), Some(resolution_wire)) =
+        (outcome_record, resolution_record, outcome, resolution)
+    {
+        facts.extend(
+            outcome_row
+                .authority
+                .independence_dependencies
+                .iter()
+                .cloned(),
+        );
+        facts.extend(
+            resolution_row
+                .authority
+                .independence_dependencies
+                .iter()
+                .cloned(),
+        );
+        resolver_control =
+            optional_control_group(roster, &resolution_wire.content.envelope.actor_handle)?;
+        outcome_control =
+            optional_control_group(roster, &outcome_wire.content.envelope.actor_handle)?;
+        bearing = Some(resolution_wire.content.bearing);
+        resolution_ref = Some(EvidenceRecordRef::Resolution(content.resolution_id.clone()));
+    }
+    let independence_complete = if bound {
+        matches!(
+            (&resolver_control, &outcome_control),
+            (Some(resolver), Some(outcome))
+                if resolver != source_control
+                    && outcome != source_control
+                    && resolver != outcome
+        )
+    } else {
+        true
+    };
+    if !independence_complete {
+        applicable_reasons.insert(ReliabilityAbstentionReason::CommonControlUnavailable);
+    }
+    let matures_at_unix_seconds = assessment
+        .content
+        .envelope
+        .occurred_at
+        .checked_add(content.maturity_horizon_seconds)
+        .ok_or(ReliabilityDerivationError::TrialDeclarationRefused)?;
+
+    Ok(Some(DeclaredTrial {
+        facts,
+        matures_at_unix_seconds,
+        source_control: source_control.to_owned(),
+        resolver_control,
+        outcome_control,
+        independence_complete,
+        bearing,
+        resolution_ref,
+    }))
+}
+
+fn trial_is_bound(content: &TrialEligibilityDeclarationContent) -> bool {
+    // IDs are later-binding slots and may already name rows in this cut. Only authenticated
+    // content digests commit a resolution; empty digests keep the trial unresolved.
+    is_sha256_digest(&content.outcome_digest) && is_sha256_digest(&content.resolution_digest)
+}
+
+fn optional_control_group(
+    roster: &CanonicalContinuityRosterWire,
+    handle: &MembershipHandle,
+) -> Result<Option<String>, ReliabilityDerivationError> {
+    match derivation_control_group_id(roster, handle) {
+        Ok(group) => Ok(Some(group.as_str().to_owned())),
+        Err(EvidencePersistenceError::ContinuityUnavailable) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn collapse_declared_units(
+    declared: &[DeclaredTrial],
+    applicable_reasons: &mut BTreeSet<ReliabilityAbstentionReason>,
+) -> Vec<CollapsedUnit> {
+    let n = declared.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let find = |parent: &mut [usize], mut index: usize| {
+        let mut root = index;
+        while parent[root] != root {
+            root = parent[root];
+        }
+        while parent[index] != root {
+            let next = parent[index];
+            parent[index] = root;
+            index = next;
+        }
+        root
+    };
+    let mut fact_owner: BTreeMap<&UpstreamFactId, usize> = BTreeMap::new();
+    for (index, trial) in declared.iter().enumerate() {
+        for fact in &trial.facts {
+            if let Some(&other) = fact_owner.get(fact) {
+                let left = find(&mut parent, index);
+                let right = find(&mut parent, other);
+                let (root, child) = if left <= right {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                parent[child] = root;
+            } else {
+                fact_owner.insert(fact, index);
+            }
+        }
+    }
+
+    let mut components: BTreeMap<usize, Vec<&DeclaredTrial>> = BTreeMap::new();
+    for (index, trial) in declared.iter().enumerate() {
+        let root = find(&mut parent, index);
+        components.entry(root).or_default().push(trial);
+    }
+    let mut units = Vec::with_capacity(components.len());
+    for trials in components.into_values() {
+        let source_controls: BTreeSet<_> = trials
+            .iter()
+            .map(|trial| trial.source_control.clone())
+            .collect();
+        let resolver_controls: BTreeSet<_> = trials
+            .iter()
+            .filter_map(|trial| trial.resolver_control.clone())
+            .collect();
+        let outcome_controls: BTreeSet<_> = trials
+            .iter()
+            .filter_map(|trial| trial.outcome_control.clone())
+            .collect();
+        let bearings: BTreeSet<_> = trials.iter().filter_map(|trial| trial.bearing).collect();
+        let has_bound_trial = trials.iter().any(|trial| trial.bearing.is_some());
+        let independence_complete = trials.iter().all(|trial| trial.independence_complete)
+            && source_controls.len() == 1
+            && (!has_bound_trial || (resolver_controls.len() == 1 && outcome_controls.len() == 1));
+        if !independence_complete {
+            applicable_reasons.insert(ReliabilityAbstentionReason::CommonControlUnavailable);
+        }
+        if bearings.len() > 1 {
+            applicable_reasons.insert(ReliabilityAbstentionReason::DependencyUnbounded);
+        }
+        let representative_facts = trials
+            .iter()
+            .flat_map(|trial| trial.facts.iter().cloned())
+            .collect();
+        let resolution_refs = trials
+            .iter()
+            .filter_map(|trial| trial.resolution_ref.clone())
+            .collect();
+        units.push(CollapsedUnit {
+            matures_at_unix_seconds: trials
+                .iter()
+                .map(|trial| trial.matures_at_unix_seconds)
+                .max()
+                .unwrap_or(u64::MAX),
+            source_control: source_controls.into_iter().next().unwrap_or_default(),
+            resolver_controls,
+            outcome_controls,
+            independence_complete,
+            bearing: (bearings.len() == 1)
+                .then(|| bearings.iter().next().copied())
+                .flatten(),
+            resolution_refs,
+            representative_facts,
+        });
+    }
+    units.sort_by(|left, right| {
+        left.representative_facts
+            .cmp(&right.representative_facts)
+            .then_with(|| left.resolver_controls.cmp(&right.resolver_controls))
+            .then_with(|| left.outcome_controls.cmp(&right.outcome_controls))
+            .then_with(|| {
+                left.matures_at_unix_seconds
+                    .cmp(&right.matures_at_unix_seconds)
+            })
+    });
+    units
+}
+
+fn partition_capped_weights(
+    units: &[&CollapsedUnit],
+    caps: &DerivationCaps,
+) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    if units.is_empty() {
+        return Ok((Rational::zero(), Rational::zero()));
+    }
+    let mut dependency_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut reciprocal_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut principal_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut control_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let keys: Vec<(String, String, String, String)> = units
+        .iter()
+        .map(|unit| {
+            (
+                dependency_partition_key(unit),
+                reciprocal_partition_key(unit),
+                unit.source_control.clone(),
+                control_partition_key(unit),
+            )
+        })
+        .collect();
+    for (dependency, reciprocal, principal, control) in &keys {
+        *dependency_sizes.entry(dependency.clone()).or_insert(0) += 1;
+        *reciprocal_sizes.entry(reciprocal.clone()).or_insert(0) += 1;
+        *principal_sizes.entry(principal.clone()).or_insert(0) += 1;
+        *control_sizes.entry(control.clone()).or_insert(0) += 1;
+    }
+    let mut effective_favorable = Rational::zero();
+    let mut effective_unfavorable = Rational::zero();
+    for (unit, (dependency, reciprocal, principal, control)) in units.iter().zip(keys) {
+        let Some(bearing) = unit.bearing else {
+            continue;
+        };
+        if bearing == ResolutionBearing::Inconclusive {
+            continue;
+        }
+        let weight = unit_weight(
+            caps,
+            *dependency_sizes.get(&dependency).unwrap_or(&1),
+            *reciprocal_sizes.get(&reciprocal).unwrap_or(&1),
+            *principal_sizes.get(&principal).unwrap_or(&1),
+            *control_sizes.get(&control).unwrap_or(&1),
+        )?;
+        match bearing {
+            ResolutionBearing::Corroborates => {
+                effective_favorable = &effective_favorable + &weight;
+            }
+            ResolutionBearing::Contradicts => {
+                effective_unfavorable = &effective_unfavorable + &weight;
+            }
+            ResolutionBearing::Inconclusive => {}
+        }
+    }
+    Ok((
+        require_encodable(effective_favorable)?,
+        require_encodable(effective_unfavorable)?,
+    ))
+}
+
+fn unit_weight(
+    caps: &DerivationCaps,
+    dependency_n: u64,
+    reciprocal_n: u64,
+    principal_n: u64,
+    control_n: u64,
+) -> Result<Rational, ReliabilityDerivationError> {
+    let share = |cap: &Rational, size: u64| -> Result<Rational, ReliabilityDerivationError> {
+        cap.checked_div(&Rational::new(size as i64, 1))
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)
+    };
+    Ok(Rational::one()
+        .min_ref(&caps.individual)
+        .min_ref(&share(&caps.dependency, dependency_n)?)
+        .min_ref(&share(&caps.reciprocal_group, reciprocal_n)?)
+        .min_ref(&share(&caps.principal, principal_n)?)
+        .min_ref(&share(&caps.control_group, control_n)?))
+}
+
+fn dependency_partition_key(unit: &CollapsedUnit) -> String {
+    unit.representative_facts
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn reciprocal_partition_key(unit: &CollapsedUnit) -> String {
+    unit.resolver_controls
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn control_partition_key(unit: &CollapsedUnit) -> String {
+    unit.outcome_controls
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn independent_support_count(units: &[&CollapsedUnit]) -> u64 {
+    let conclusive: Vec<&&CollapsedUnit> = units
+        .iter()
+        .filter(|unit| {
+            unit.independence_complete
+                && matches!(
+                    unit.bearing,
+                    Some(ResolutionBearing::Corroborates | ResolutionBearing::Contradicts)
+                )
+        })
+        .collect();
+    let n = conclusive.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    let find = |parent: &mut [usize], mut index: usize| {
+        let mut root = index;
+        while parent[root] != root {
+            root = parent[root];
+        }
+        while parent[index] != root {
+            let next = parent[index];
+            parent[index] = root;
+            index = next;
+        }
+        root
+    };
+    for left_index in 0..n {
+        for right_index in (left_index + 1)..n {
+            let left = conclusive[left_index];
+            let right = conclusive[right_index];
+            let shares_terminal_control = left
+                .resolver_controls
+                .iter()
+                .chain(&left.outcome_controls)
+                .any(|control| {
+                    right.resolver_controls.contains(control)
+                        || right.outcome_controls.contains(control)
+                });
+            if shares_terminal_control {
+                let left_root = find(&mut parent, left_index);
+                let right_root = find(&mut parent, right_index);
+                let (root, child) = if left_root <= right_root {
+                    (left_root, right_root)
+                } else {
+                    (right_root, left_root)
+                };
+                parent[child] = root;
+            }
+        }
+    }
+    (0..n)
+        .map(|index| find(&mut parent, index))
+        .collect::<BTreeSet<_>>()
+        .len() as u64
+}
+
+fn coverage_from_units(
+    units: &[CollapsedUnit],
+    cutoff: u64,
+) -> Result<(Rational, u64), ReliabilityDerivationError> {
+    // Both terms range over this exact deduplicated population. Maturity was frozen in each
+    // prospective declaration; a collapsed dependent unit matures only after every constituent
+    // trial has matured, so order and later parameter changes cannot alter membership.
+    let mature: Vec<&CollapsedUnit> = units
+        .iter()
+        .filter(|unit| unit.matures_at_unix_seconds <= cutoff)
+        .collect();
+    let mature_eligible = mature.len() as u64;
+    let mature_resolved = mature
+        .iter()
+        .filter(|unit| {
+            matches!(
+                unit.bearing,
+                Some(ResolutionBearing::Corroborates | ResolutionBearing::Contradicts)
+            )
+        })
+        .count() as u64;
+    let rate = if mature_eligible == 0 {
+        Rational::zero()
+    } else {
+        Rational::new(mature_resolved as i64, mature_eligible as i64)
+    };
+    Ok((
+        require_encodable(rate)?,
+        mature_eligible.saturating_sub(mature_resolved),
+    ))
+}
+
+fn maximum_terminal_control_share(
+    units: &[&CollapsedUnit],
+    resolved: u64,
+) -> Result<Rational, ReliabilityDerivationError> {
+    if resolved == 0 {
+        return Ok(Rational::zero());
+    }
+    let mut sizes: BTreeMap<&str, u64> = BTreeMap::new();
+    for unit in units {
+        let controls: BTreeSet<&str> = unit
+            .resolver_controls
+            .iter()
+            .chain(&unit.outcome_controls)
+            .map(String::as_str)
+            .collect();
+        for control in controls {
+            *sizes.entry(control).or_insert(0) += 1;
+        }
+    }
+    let maximum = sizes.values().copied().max().unwrap_or(0);
+    require_encodable(Rational::new(maximum as i64, resolved as i64))
 }
 
 fn validate_parameters(
@@ -884,6 +1332,9 @@ fn validate_parameters(
     }
     if value.prior_family != "contextual-beta" {
         return Err(ReliabilityDerivationError::ParameterBound("prior_family"));
+    }
+    if value.baseline_mode == BaselineMode::LeaveOneSourceOut {
+        return Err(ReliabilityDerivationError::ParameterBound("baseline_mode"));
     }
     if ![1, 2, 5, 10]
         .into_iter()
@@ -900,10 +1351,49 @@ fn validate_parameters(
         ));
     }
     for (name, rational) in [
+        ("prior_strength", &value.prior_strength),
+        ("context_baseline", &value.context_baseline),
+        ("lower_tail_probability", &value.lower_tail_probability),
+        (
+            "central_interval_tail_probability",
+            &value.central_interval_tail_probability,
+        ),
+        ("wilson_z_squared", &value.wilson_z_squared),
+        (
+            "minimum_favorable_support",
+            &value.minimum_favorable_support,
+        ),
+        ("minimum_adverse_support", &value.minimum_adverse_support),
+        ("maximum_interval_width", &value.maximum_interval_width),
+        (
+            "minimum_mature_resolution_rate",
+            &value.minimum_mature_resolution_rate,
+        ),
+        ("individual_cap", &value.caps.individual),
+        ("dependency_cap", &value.caps.dependency),
+        ("reciprocal_group_cap", &value.caps.reciprocal_group),
+        ("principal_cap", &value.caps.principal),
+        ("control_group_cap", &value.caps.control_group),
+        (
+            "reliability_bonus_ceiling",
+            &value.reliability_bonus_ceiling,
+        ),
+        (
+            "stewardship_bonus_ceiling",
+            &value.stewardship_bonus_ceiling,
+        ),
+    ] {
+        if !rational.is_encodable() {
+            return Err(ReliabilityDerivationError::ParameterBound(name));
+        }
+    }
+    for (name, rational) in [
         ("context_baseline", &value.context_baseline),
         ("maximum_interval_width", &value.maximum_interval_width),
-        ("resolution_rate", &value.minimum_mature_resolution_rate),
-        ("drift_shutdown_limit", &value.drift_shutdown_limit),
+        (
+            "minimum_mature_resolution_rate",
+            &value.minimum_mature_resolution_rate,
+        ),
     ] {
         if !rational.checked_unit_interval() {
             return Err(ReliabilityDerivationError::ParameterBound(name));
@@ -916,9 +1406,6 @@ fn validate_parameters(
         || value.wilson_z_squared <= Rational::zero()
         || value.minimum_eligible_trials == 0
         || value.minimum_effective_clusters == 0
-        || value.maturity_horizon_seconds == 0
-        || value.maximum_context_count == 0
-        || value.maximum_context_count > MAX_EVIDENCE_CONTEXTS
         || value.maximum_mapping_hops == 0
         || value.maximum_mapping_hops > MAX_CROSS_VOCABULARY_HOPS
     {
@@ -935,19 +1422,13 @@ fn validate_parameters(
             return Err(ReliabilityDerivationError::ParameterBound(name));
         }
     }
-    if !value.transfer_family_strength.is_zero()
-        || !value.stewardship_bonus_ceiling.is_zero()
-        || value.reliability_bonus_ceiling.is_negative()
-    {
-        return Err(ReliabilityDerivationError::ParameterBound(
-            "disabled_successor",
-        ));
+    if !value.stewardship_bonus_ceiling.is_zero() || value.reliability_bonus_ceiling.is_negative() {
+        return Err(ReliabilityDerivationError::ParameterBound("bonus_ceiling"));
     }
     if value.quantile_decimal_places < MIN_QUANTILE_DECIMAL_PLACES
         || value.quantile_decimal_places > MAX_QUANTILE_DECIMAL_PLACES
         || value.quantile_max_iterations < MIN_QUANTILE_ITERATIONS
         || value.quantile_max_iterations > MAX_QUANTILE_ITERATIONS
-        || !value.rollback_on_manifest_mismatch
     {
         return Err(ReliabilityDerivationError::ParameterBound(
             "bounded_precision",
@@ -968,9 +1449,7 @@ fn validate_input(
     input: &ReliabilityDerivationInput,
     parameters: &PassportDerivationParameterSetContent,
 ) -> Result<(), ReliabilityDerivationError> {
-    if input.declarations.len() > MAX_TRIAL_DECLARATIONS
-        || input.stewardship.len() > MAX_STEWARDSHIP_DECLARATIONS
-    {
+    if input.declarations.len() > MAX_TRIAL_DECLARATIONS {
         return Err(ReliabilityDerivationError::CollectionBound);
     }
     if input.key.protocol_id.is_empty()
@@ -1040,55 +1519,21 @@ fn is_sha256_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn derivation_build_identity() -> String {
-    format!(
-        "{RELIABILITY_METHOD_ID};ratahq-service/{};{}-{}",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    )
-}
-
-fn exact_context_matches(contexts: &BTreeSet<EvidenceContextRef>, key: &ReliabilityKey) -> bool {
-    contexts.len() == 1
-        && contexts.iter().next().is_some_and(|context| {
-            context.context_id == key.context_id
-                && context.vocabulary_pack_id == key.vocabulary_pack_id
-                && context.vocabulary_pack_version == key.vocabulary_pack_version
-        })
-}
-
-fn stewardship_summary(
-    declarations: &[StewardshipDeclaration],
-    records: &BTreeMap<EvidenceRecordRef, &DerivationLedgerRecord>,
-    reliability_outcomes: &BTreeSet<OutcomeId>,
-) -> Result<StewardshipSummary, ReliabilityDerivationError> {
-    let mut eligible = BTreeSet::new();
-    for declaration in declarations {
-        if reliability_outcomes.contains(&declaration.outcome_id) {
-            return Err(ReliabilityDerivationError::StewardshipDoubleCount);
-        }
-        let evidence = records
-            .get(&declaration.evidence_record)
-            .ok_or(ReliabilityDerivationError::LedgerEvidenceMismatch)?;
-        let outcome_ref = EvidenceRecordRef::Outcome(declaration.outcome_id.clone());
-        let outcome = records
-            .get(&outcome_ref)
-            .ok_or(ReliabilityDerivationError::LedgerEvidenceMismatch)?;
-        if evidence.record.content_digest() != declaration.evidence_digest
-            || outcome.record.content_digest() != declaration.outcome_digest
-            || evidence.status != LifecycleStatus::Active
-            || outcome.status != LifecycleStatus::Active
-            || !declaration.outcome_supported
-        {
-            continue;
-        }
-        eligible.insert(declaration.evidence_record.clone());
-    }
-    Ok(StewardshipSummary {
-        eligible_records: eligible.into_iter().collect(),
-        bonus: Rational::zero(),
-    })
+fn checked_posterior_shapes(
+    prior_success: &Rational,
+    prior_failure: &Rational,
+    effective_favorable: &Rational,
+    effective_unfavorable: &Rational,
+) -> Result<(Rational, Rational, Rational), ReliabilityDerivationError> {
+    let alpha = require_encodable(prior_success + effective_favorable)?;
+    let beta = require_encodable(prior_failure + effective_unfavorable)?;
+    let total = require_encodable(&alpha + &beta)?;
+    let mean = require_encodable(
+        alpha
+            .checked_div(&total)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?,
+    )?;
+    Ok((alpha, beta, mean))
 }
 
 fn beta_quantile_rounded(
@@ -1099,23 +1544,238 @@ fn beta_quantile_rounded(
     iterations: u16,
     round_up: bool,
 ) -> Result<Rational, ReliabilityDerivationError> {
-    let a = rational_f64(alpha)?;
-    let b = rational_f64(beta)?;
-    let target = rational_f64(probability)?;
-    if !(a > 0.0 && b > 0.0 && target > 0.0 && target < 1.0) {
+    if alpha.is_zero()
+        || alpha.is_negative()
+        || beta.is_zero()
+        || beta.is_negative()
+        || !probability.checked_unit_interval()
+        || probability.is_zero()
+        || probability == &Rational::one()
+    {
         return Err(ReliabilityDerivationError::ArithmeticUnavailable);
     }
-    let mut low = 0.0;
-    let mut high = 1.0;
-    for _ in 0..iterations {
-        let middle = (low + high) / 2.0;
-        if regularized_beta(middle, a, b) < target {
-            low = middle;
+    let (lower, upper) = certified_beta_quantile(alpha, beta, probability, iterations)?;
+    if lower > upper {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+    }
+    decimal_outward_rational(
+        if round_up { &upper } else { &lower },
+        decimal_places,
+        round_up,
+    )
+}
+
+fn shape_is_one(value: &Rational) -> bool {
+    value == &Rational::one()
+}
+
+fn certified_beta_quantile(
+    alpha: &Rational,
+    beta: &Rational,
+    probability: &Rational,
+    terms: u16,
+) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    let one = Rational::one();
+    // Closed forms only: Beta(1,1), Beta(a,1) with CDF x^a, Beta(1,b) with CDF 1-(1-x)^b.
+    // General incomplete-beta is refused unless a remainder bound is actually proven.
+    if shape_is_one(alpha) && shape_is_one(beta) {
+        return Ok((probability.clone(), probability.clone()));
+    }
+    if shape_is_one(beta) {
+        return certified_power(probability, alpha, terms);
+    }
+    if shape_is_one(alpha) {
+        let complement = &one - probability;
+        if complement.is_zero() {
+            return Ok((one.clone(), one.clone()));
+        }
+        if complement.is_negative() {
+            return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+        }
+        let (lo, hi) = certified_power(&complement, beta, terms)?;
+        let lower = if hi >= one {
+            Rational::zero()
         } else {
-            high = middle;
+            &one - &hi
+        };
+        let upper = if lo >= one {
+            Rational::zero()
+        } else {
+            &one - &lo
+        };
+        if lower > upper {
+            return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+        }
+        Ok((lower, upper))
+    } else {
+        Err(ReliabilityDerivationError::ArithmeticUnavailable)
+    }
+}
+
+fn certified_power(
+    base: &Rational,
+    exponent: &Rational,
+    terms: u16,
+) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    if exponent == &Rational::one() {
+        return Ok((base.clone(), base.clone()));
+    }
+    if exponent == &Rational::new(2, 1) {
+        return certified_sqrt_bracket(base, CERTIFIED_SQRT_EXTRA_PLACES);
+    }
+    let (ln_lo, ln_hi) = ln_bound(base, terms)?;
+    let y_lo = ln_lo
+        .checked_div(exponent)
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let y_hi = ln_hi
+        .checked_div(exponent)
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let (exp_lo, _) = exp_bound(&y_lo, terms)?;
+    let (_, exp_hi) = exp_bound(&y_hi, terms)?;
+    let lower = if exp_lo.is_negative() {
+        Rational::zero()
+    } else {
+        exp_lo
+    };
+    let upper = if exp_hi > Rational::one() {
+        Rational::one()
+    } else {
+        exp_hi
+    };
+    Ok((lower, upper))
+}
+
+fn ln_bound(x: &Rational, terms: u16) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    if x.is_zero() || x.is_negative() || x > &Rational::one() {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+    }
+    if x == &Rational::one() {
+        return Ok((Rational::zero(), Rational::zero()));
+    }
+    let half = Rational::new(1, 2);
+    let mut reduced = x.clone();
+    let mut halves = 0_i64;
+    while reduced < half {
+        reduced = &reduced + &reduced;
+        halves += 1;
+        if halves > 10_000 {
+            return Err(ReliabilityDerivationError::ArithmeticUnavailable);
         }
     }
-    decimal_outward(if round_up { high } else { low }, decimal_places, round_up)
+    let (ln2_lo, ln2_hi) = ln2_bound(terms)?;
+    let (m_lo, m_hi) = ln_on_half_to_one(&reduced, terms)?;
+    let k = Rational::new(halves, 1);
+    Ok((&m_lo - &(&k * &ln2_hi), &m_hi - &(&k * &ln2_lo)))
+}
+
+fn ln2_bound(terms: u16) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    let (lo, hi) = atanh_bound(&Rational::new(1, 3), terms)?;
+    Ok((&lo + &lo, &hi + &hi))
+}
+
+fn ln_on_half_to_one(
+    x: &Rational,
+    terms: u16,
+) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    let numerator = x - &Rational::one();
+    let denominator = x + &Rational::one();
+    let u = numerator
+        .checked_div(&denominator)
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let (lo, hi) = atanh_bound(&u, terms)?;
+    Ok((&lo + &lo, &hi + &hi))
+}
+
+fn atanh_bound(
+    u: &Rational,
+    terms: u16,
+) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    if u.abs() >= Rational::one() {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+    }
+    let u2 = u * u;
+    let one_minus_u2 = &Rational::one() - &u2;
+    if one_minus_u2.is_zero() || one_minus_u2.is_negative() {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+    }
+    let mut sum = Rational::zero();
+    let mut odd_power = u.clone();
+    let mut remainder = Rational::one();
+    let threshold = Rational::new(1, 1_000_000_000_000_000_000);
+    for n in 0..terms {
+        let denom = Rational::new(2 * i64::from(n) + 1, 1);
+        let term = odd_power
+            .checked_div(&denom)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        sum = &sum + &term;
+        odd_power = &odd_power * &u2;
+        remainder = odd_power
+            .abs()
+            .checked_div(&(&Rational::new(2 * i64::from(n) + 3, 1) * &one_minus_u2))
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        if remainder < threshold {
+            break;
+        }
+    }
+    if remainder >= Rational::one() {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+    }
+    Ok((&sum - &remainder, &sum + &remainder))
+}
+
+fn exp_bound(y: &Rational, terms: u16) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    if y.is_zero() {
+        return Ok((Rational::one(), Rational::one()));
+    }
+    if y.is_negative() {
+        let (lo, hi) = exp_positive(&(&Rational::zero() - y), terms)?;
+        let inv_hi = Rational::one()
+            .checked_div(&hi)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        let inv_lo = Rational::one()
+            .checked_div(&lo)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        return Ok((inv_hi, inv_lo));
+    }
+    exp_positive(y, terms)
+}
+
+fn exp_positive(
+    t: &Rational,
+    terms: u16,
+) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    let n = i64::from(terms);
+    if t.is_negative() || t >= &Rational::new(n + 1, 1) {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+    }
+    let mut sum = Rational::one();
+    let mut term = Rational::one();
+    let threshold = Rational::new(1, 1_000_000_000_000_000_000);
+    for k in 1..=terms {
+        let k_r = Rational::new(i64::from(k), 1);
+        term = term
+            .checked_div(&k_r)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        term = &term * t;
+        sum = &sum + &term;
+
+        // The Taylor terms need not decrease at the start when t > 1. Wait until the next-term
+        // ratio is below one, then dominate every remaining (smaller-ratio) term geometrically.
+        let ratio = t
+            .checked_div(&Rational::new(i64::from(k) + 1, 1))
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        if ratio >= Rational::one() {
+            continue;
+        }
+        let next_term = &term * &ratio;
+        let remainder = next_term
+            .checked_div(&(&Rational::one() - &ratio))
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        if remainder < threshold {
+            return Ok((sum.clone(), &sum + &remainder));
+        }
+    }
+    Err(ReliabilityDerivationError::ArithmeticUnavailable)
 }
 
 fn wilson_lower_bound(
@@ -1124,140 +1784,259 @@ fn wilson_lower_bound(
     z_squared: &Rational,
     decimal_places: u8,
 ) -> Result<Rational, ReliabilityDerivationError> {
+    // Published value is a lower bound on the exact Wilson expression: square roots are replaced
+    // by certified upper brackets, then floored outward. This is not a binomial coverage proof.
+    // Independent reference for 7/10 successes with z²=2401/625 at 6 places: [0.396770, 0.396773].
     let n = successes + failures;
     if n == 0 {
-        return Ok(Rational::zero());
+        return require_encodable(Rational::zero());
     }
-    let n_f = n as f64;
-    let p = successes as f64 / n_f;
-    let z2 = rational_f64(z_squared)?;
-    let center = p + z2 / (2.0 * n_f);
-    let radius = (z2 * (p * (1.0 - p) / n_f + z2 / (4.0 * n_f * n_f))).sqrt();
-    let value = (center - radius) / (1.0 + z2 / n_f);
-    decimal_outward(value.max(0.0), decimal_places, false)
+    let n_r = Rational::new(n as i64, 1);
+    let one = Rational::one();
+    let two = Rational::new(2, 1);
+    let four = Rational::new(4, 1);
+    let p_hat = Rational::new(successes as i64, 1)
+        .checked_div(&n_r)
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let pq_over_n = (&p_hat * &(&one - &p_hat))
+        .checked_div(&n_r)
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let n_squared = &n_r * &n_r;
+    let z2_over_4n2 = z_squared
+        .checked_div(&(&four * &n_squared))
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let radicand = &pq_over_n + &z2_over_4n2;
+    let extra = decimal_places.saturating_add(4).max(8);
+    let sqrt_r_upper = certified_sqrt_upper(&radicand, extra)?;
+    let z_upper = certified_sqrt_upper(z_squared, extra)?;
+    let radius = &z_upper * &sqrt_r_upper;
+    let half_z2_over_n = z_squared
+        .checked_div(&(&two * &n_r))
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let center_num = &p_hat + &half_z2_over_n;
+    let denom = &one
+        + &z_squared
+            .checked_div(&n_r)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let lower = (&center_num - &radius)
+        .checked_div(&denom)
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    let clipped = if lower.is_negative() {
+        Rational::zero()
+    } else {
+        lower
+    };
+    decimal_outward_rational(&clipped, decimal_places, false)
 }
 
-fn decimal_outward(
-    value: f64,
-    decimal_places: u8,
-    round_up: bool,
-) -> Result<Rational, ReliabilityDerivationError> {
-    let denominator = 10_i64
-        .checked_pow(decimal_places.into())
+fn certified_sqrt_bracket(
+    value: &Rational,
+    extra_places: u8,
+) -> Result<(Rational, Rational), ReliabilityDerivationError> {
+    let upper = certified_sqrt_upper(value, extra_places)?;
+    let denom = pow10(u32::from(extra_places))?;
+    let step = Rational::one()
+        .checked_div(&denom)
         .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
-    let scaled = value * denominator as f64;
-    let numerator = if round_up {
-        scaled.ceil()
+    let lower = if upper > step {
+        &upper - &step
     } else {
-        scaled.floor()
+        Rational::zero()
     };
-    if !numerator.is_finite() || numerator < 0.0 || numerator > denominator as f64 {
+    Ok((lower, upper))
+}
+
+fn certified_sqrt_upper(
+    value: &Rational,
+    extra_places: u8,
+) -> Result<Rational, ReliabilityDerivationError> {
+    if value.is_negative() {
         return Err(ReliabilityDerivationError::ArithmeticUnavailable);
     }
-    Rational::checked_new(numerator as i64, denominator)
+    if value.is_zero() {
+        return Ok(Rational::zero());
+    }
+    let denom = pow10(u32::from(extra_places))?;
+    let mut high = 1_i64;
+    loop {
+        let candidate = Rational::new(high, 1)
+            .checked_div(&denom)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        if &(&candidate * &candidate) >= value {
+            break;
+        }
+        high = high
+            .checked_mul(2)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    }
+    let mut low = 0_i64;
+    while low + 1 < high {
+        let mid = low + (high - low) / 2;
+        let candidate = Rational::new(mid, 1)
+            .checked_div(&denom)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        if &(&candidate * &candidate) >= value {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    Rational::new(high, 1)
+        .checked_div(&denom)
         .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)
 }
 
-fn rational_f64(value: &Rational) -> Result<f64, ReliabilityDerivationError> {
-    let encoded = value.to_string();
-    let (numerator, denominator) = encoded.split_once('/').unwrap_or((&encoded, "1"));
-    let numerator = numerator
-        .parse::<f64>()
-        .map_err(|_| ReliabilityDerivationError::ArithmeticUnavailable)?;
-    let denominator = denominator
-        .parse::<f64>()
-        .map_err(|_| ReliabilityDerivationError::ArithmeticUnavailable)?;
-    Ok(numerator / denominator)
-}
-
-// Deterministic Lanczos log-gamma and continued-fraction incomplete beta. All iteration bounds
-// are constants or frozen parameters; only outward-rounded rationals cross the module boundary.
-fn log_gamma(value: f64) -> f64 {
-    const COEFFICIENTS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if value < 0.5 {
-        return std::f64::consts::PI.ln()
-            - (std::f64::consts::PI * value).sin().ln()
-            - log_gamma(1.0 - value);
+fn decimal_outward_rational(
+    value: &Rational,
+    decimal_places: u8,
+    round_up: bool,
+) -> Result<Rational, ReliabilityDerivationError> {
+    if value.is_negative() {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
     }
-    let shifted = value - 1.0;
-    let mut sum = COEFFICIENTS[0];
-    for (index, coefficient) in COEFFICIENTS.iter().enumerate().skip(1) {
-        sum += coefficient / (shifted + index as f64);
-    }
-    let t = shifted + 7.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (shifted + 0.5) * t.ln() - t + sum.ln()
-}
-
-fn regularized_beta(x: f64, a: f64, b: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    let front =
-        (log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
-    if x < (a + 1.0) / (a + b + 2.0) {
-        front * beta_continued_fraction(x, a, b) / a
+    let scale = pow10(u32::from(decimal_places))?;
+    let scaled = value * &scale;
+    let floor = floor_to_i64(&scaled)?;
+    let floor_r = Rational::new(floor, 1);
+    let ceil = if scaled == floor_r {
+        floor
     } else {
-        1.0 - front * beta_continued_fraction(1.0 - x, b, a) / b
+        floor
+            .checked_add(1)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?
+    };
+    let numerator = if round_up { ceil } else { floor };
+    let result = Rational::new(numerator, 1)
+        .checked_div(&scale)
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    if result > Rational::one() {
+        return require_encodable(Rational::one());
     }
+    require_encodable(result)
 }
 
-fn beta_continued_fraction(x: f64, a: f64, b: f64) -> f64 {
-    const MAX_STEPS: usize = 256;
-    const EPSILON: f64 = 2.220_446_049_250_313e-16;
-    const FLOOR: f64 = 1e-300;
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < FLOOR {
-        d = FLOOR;
+fn floor_to_i64(value: &Rational) -> Result<i64, ReliabilityDerivationError> {
+    if value.is_negative() {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
     }
-    d = 1.0 / d;
-    let mut result = d;
-    for step in 1..=MAX_STEPS {
-        let step_f = step as f64;
-        let even = step_f * (b - step_f) * x / ((qam + 2.0 * step_f) * (a + 2.0 * step_f));
-        d = 1.0 + even * d;
-        if d.abs() < FLOOR {
-            d = FLOOR;
-        }
-        c = 1.0 + even / c;
-        if c.abs() < FLOOR {
-            c = FLOOR;
-        }
-        d = 1.0 / d;
-        result *= d * c;
-        let odd = -(a + step_f) * (qab + step_f) * x / ((a + 2.0 * step_f) * (qap + 2.0 * step_f));
-        d = 1.0 + odd * d;
-        if d.abs() < FLOOR {
-            d = FLOOR;
-        }
-        c = 1.0 + odd / c;
-        if c.abs() < FLOOR {
-            c = FLOOR;
-        }
-        d = 1.0 / d;
-        let delta = d * c;
-        result *= delta;
-        if (delta - 1.0).abs() <= EPSILON {
+    let mut high = 1_i64;
+    loop {
+        if &Rational::new(high, 1) > value {
             break;
         }
+        high = high
+            .checked_mul(2)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+        if high > 1_000_000_000_000 {
+            return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+        }
     }
-    result
+    let mut low = 0_i64;
+    while low + 1 < high {
+        let mid = low + (high - low) / 2;
+        if &Rational::new(mid, 1) <= value {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(low)
+}
+
+fn pow10(exp: u32) -> Result<Rational, ReliabilityDerivationError> {
+    let mut value = 1_i64;
+    for _ in 0..exp {
+        value = value
+            .checked_mul(10)
+            .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    }
+    Ok(Rational::new(value, 1))
+}
+
+fn require_encodable(value: Rational) -> Result<Rational, ReliabilityDerivationError> {
+    if value.is_encodable() {
+        Ok(value)
+    } else {
+        Err(ReliabilityDerivationError::ArithmeticUnavailable)
+    }
+}
+
+fn ensure_snapshot_wire_closed(
+    snapshot: &ReliabilitySnapshot,
+) -> Result<(), ReliabilityDerivationError> {
+    let bytes = serde_json::to_vec(snapshot)
+        .map_err(|error| ReliabilityDerivationError::Serialization(error.to_string()))?;
+    let parsed: ReliabilitySnapshot = serde_json::from_slice(&bytes)
+        .map_err(|_| ReliabilityDerivationError::ArithmeticUnavailable)?;
+    if parsed != *snapshot {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+    }
+    Ok(())
+}
+
+fn registration_digest(
+    content: &TrialEligibilityDeclarationContent,
+) -> Result<String, ReliabilityDerivationError> {
+    #[derive(Serialize)]
+    struct ProspectiveTrialRegistration<'a> {
+        schema: &'static str,
+        protocol_id: &'a str,
+        declared_at_unix_seconds: u64,
+        source_continuity: &'a MembershipHandle,
+        assessment_meaning: AssessmentMeaning,
+        direction: AssessmentDirection,
+        context: &'a EvidenceContextRef,
+        mapping_set_id: &'a MappingSetId,
+        mapping_set_version: u64,
+        outcome_type: &'a OutcomeTypeId,
+        assessment_id: &'a AssessmentId,
+        assessment_digest: &'a str,
+        canonical_dependency: &'a UpstreamFactId,
+        predeclared_binary_interpretation: bool,
+        maturity_horizon_seconds: u64,
+        mature_unresolved_trials_count_toward_coverage: bool,
+        adequate_authority: bool,
+        treatment_recorded: bool,
+        confounding_bounded: bool,
+        censoring_bounded: bool,
+        positivity_adequate: bool,
+        selective_resolution_bounded: bool,
+        contest_stable: bool,
+        context_protocol_authority_stable: bool,
+        passport_output_independent: bool,
+        current_event_independent: bool,
+        sensitivity_stable: bool,
+    }
+    digest_value(&ProspectiveTrialRegistration {
+        schema: TRIAL_ELIGIBILITY_DECLARATION_SCHEMA,
+        protocol_id: &content.protocol_id,
+        declared_at_unix_seconds: content.declared_at_unix_seconds,
+        source_continuity: &content.source_continuity,
+        assessment_meaning: content.assessment_meaning,
+        direction: content.direction,
+        context: &content.context,
+        mapping_set_id: &content.mapping_set_id,
+        mapping_set_version: content.mapping_set_version,
+        outcome_type: &content.outcome_type,
+        assessment_id: &content.assessment_id,
+        assessment_digest: &content.assessment_digest,
+        canonical_dependency: &content.canonical_dependency,
+        predeclared_binary_interpretation: content.predeclared_binary_interpretation,
+        maturity_horizon_seconds: content.maturity_horizon_seconds,
+        mature_unresolved_trials_count_toward_coverage: content
+            .mature_unresolved_trials_count_toward_coverage,
+        adequate_authority: content.adequate_authority,
+        treatment_recorded: content.treatment_recorded,
+        confounding_bounded: content.confounding_bounded,
+        censoring_bounded: content.censoring_bounded,
+        positivity_adequate: content.positivity_adequate,
+        selective_resolution_bounded: content.selective_resolution_bounded,
+        contest_stable: content.contest_stable,
+        context_protocol_authority_stable: content.context_protocol_authority_stable,
+        passport_output_independent: content.passport_output_independent,
+        current_event_independent: content.current_event_independent,
+        sensitivity_stable: content.sensitivity_stable,
+    })
 }
 
 fn digest_value<T: Serialize>(value: &T) -> Result<String, ReliabilityDerivationError> {
@@ -1293,7 +2072,6 @@ mod tests {
             prior_strength: Rational::new(2, 1),
             baseline_mode: BaselineMode::LocalNeutral,
             context_baseline: Rational::new(1, 2),
-            exact_context_fallback: ExactContextFallback::Abstain,
             lower_tail_probability: Rational::new(1, 20),
             central_interval_tail_probability: Rational::new(1, 40),
             wilson_z_squared: Rational::new(2_401, 625),
@@ -1303,11 +2081,6 @@ mod tests {
             minimum_adverse_support: Rational::zero(),
             maximum_interval_width: Rational::one(),
             minimum_mature_resolution_rate: Rational::zero(),
-            maturity_horizon_seconds: 86_400,
-            calibration_rule: CalibrationRule::ReportAgainstDeclaredBaseline,
-            recency_decay: DisabledSuccessor::Disabled,
-            vocabulary_transfer: DisabledSuccessor::Disabled,
-            transfer_family_strength: Rational::zero(),
             caps: DerivationCaps {
                 individual: Rational::new(10, 1),
                 dependency: Rational::one(),
@@ -1317,12 +2090,9 @@ mod tests {
             },
             reliability_bonus_ceiling: Rational::zero(),
             stewardship_bonus_ceiling: Rational::zero(),
-            maximum_context_count: 1,
             maximum_mapping_hops: 1,
             quantile_decimal_places: 6,
             quantile_max_iterations: 128,
-            drift_shutdown_limit: Rational::new(1, 10),
-            rollback_on_manifest_mismatch: true,
         })
         .unwrap()
     }
@@ -1331,6 +2101,13 @@ mod tests {
         TrialEligibilityDeclarationContent {
             protocol_id: "protocol-1".into(),
             declared_at_unix_seconds: 90,
+            source_continuity: MembershipHandle::new("source-1").unwrap(),
+            assessment_meaning: AssessmentMeaning::Observation,
+            direction: AssessmentDirection::Favorable,
+            context: context(),
+            mapping_set_id: MappingSetId::new("mapping-1").unwrap(),
+            mapping_set_version: 1,
+            outcome_type: OutcomeTypeId::new("binary-support").unwrap(),
             assessment_id: AssessmentId::new("assessment-1").unwrap(),
             assessment_digest:
                 "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
@@ -1342,6 +2119,8 @@ mod tests {
                 "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
             canonical_dependency: UpstreamFactId::new("dependency-1").unwrap(),
             predeclared_binary_interpretation: true,
+            maturity_horizon_seconds: 1,
+            mature_unresolved_trials_count_toward_coverage: true,
             adequate_authority: true,
             treatment_recorded: true,
             confounding_bounded: true,
@@ -1466,11 +2245,23 @@ mod tests {
         let roster_content = CanonicalContinuityRosterContent {
             tenant_id: TenantId::new("tenant-1").unwrap(),
             roster_version: 1,
-            entries: vec![ContinuityEntry {
-                membership_handle: MembershipHandle::new("source-1").unwrap(),
-                control_group_id: ControlGroupId::new("control-1").unwrap(),
-                disposition: ContinuityDisposition::Established,
-            }],
+            entries: vec![
+                ContinuityEntry {
+                    membership_handle: MembershipHandle::new("source-1").unwrap(),
+                    control_group_id: ControlGroupId::new("control-1").unwrap(),
+                    disposition: ContinuityDisposition::Established,
+                },
+                ContinuityEntry {
+                    membership_handle: MembershipHandle::new("observer-1").unwrap(),
+                    control_group_id: ControlGroupId::new("control-2").unwrap(),
+                    disposition: ContinuityDisposition::Established,
+                },
+                ContinuityEntry {
+                    membership_handle: MembershipHandle::new("resolver-1").unwrap(),
+                    control_group_id: ControlGroupId::new("control-3").unwrap(),
+                    disposition: ContinuityDisposition::Established,
+                },
+            ],
         };
         let roster = CanonicalContinuityRosterWire {
             schema_version: CANONICAL_CONTINUITY_ROSTER_SCHEMA.into(),
@@ -1478,9 +2269,17 @@ mod tests {
             content: roster_content,
             signature_sha256: digest64('4'),
         };
+        let mapping_set_id = MappingSetId::new("mapping-1").unwrap();
         let declaration = TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
             protocol_id: "protocol-1".into(),
             declared_at_unix_seconds: 90,
+            source_continuity: MembershipHandle::new("source-1").unwrap(),
+            assessment_meaning: AssessmentMeaning::Observation,
+            direction: AssessmentDirection::Favorable,
+            context: context(),
+            mapping_set_id: mapping_set_id.clone(),
+            mapping_set_version: 1,
+            outcome_type: OutcomeTypeId::new("binary-support").unwrap(),
             assessment_id,
             assessment_digest,
             outcome_id,
@@ -1489,6 +2288,8 @@ mod tests {
             resolution_digest,
             canonical_dependency: dependency,
             predeclared_binary_interpretation: true,
+            maturity_horizon_seconds: 1,
+            mature_unresolved_trials_count_toward_coverage: true,
             adequate_authority: true,
             treatment_recorded: true,
             confounding_bounded: true,
@@ -1506,7 +2307,6 @@ mod tests {
             content_sha256: declaration.content_digest.clone(),
             custodian_application_id: ApplicationId::new("application-1").unwrap(),
         }];
-        let mapping_set_id = MappingSetId::new("mapping-1").unwrap();
         let input = ReliabilityDerivationInput {
             key: ReliabilityKey {
                 source_continuity: MembershipHandle::new("source-1").unwrap(),
@@ -1522,7 +2322,6 @@ mod tests {
                 calculation_epoch: 1,
             },
             declarations: vec![declaration],
-            stewardship: Vec::new(),
             mapping_lineage: MappingLineage {
                 mapping_set_id,
                 mapping_set_version: 1,
@@ -1627,6 +2426,13 @@ mod tests {
             TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
                 protocol_id: "protocol-1".into(),
                 declared_at_unix_seconds: 90,
+                source_continuity: MembershipHandle::new(source).unwrap(),
+                assessment_meaning: AssessmentMeaning::Observation,
+                direction: AssessmentDirection::Favorable,
+                context: context(),
+                mapping_set_id: input.key.mapping_set_id.clone(),
+                mapping_set_version: input.key.mapping_set_version,
+                outcome_type: OutcomeTypeId::new("binary-support").unwrap(),
                 assessment_id,
                 assessment_digest: digest64('a'),
                 outcome_id,
@@ -1635,6 +2441,8 @@ mod tests {
                 resolution_digest: digest64('c'),
                 canonical_dependency: dependency,
                 predeclared_binary_interpretation: true,
+                maturity_horizon_seconds: 1,
+                mature_unresolved_trials_count_toward_coverage: true,
                 adequate_authority: true,
                 treatment_recorded: true,
                 confounding_bounded: true,
@@ -1650,20 +2458,17 @@ mod tests {
             .unwrap(),
         );
         refresh_trial_commitment(records, input, input.declarations.len() - 1, start);
-        let handle = MembershipHandle::new(source).unwrap();
-        if !roster
-            .content
-            .entries
-            .iter()
-            .any(|entry| entry.membership_handle == handle)
-        {
-            roster.content.entries.push(ContinuityEntry {
-                membership_handle: handle,
-                control_group_id: ControlGroupId::new("control-1").unwrap(),
-                disposition: ContinuityDisposition::Established,
-            });
-            roster.content_digest = digest_value(&roster.content).unwrap();
-        }
+        ensure_roster(roster, source, "control-1");
+        ensure_roster(
+            roster,
+            &format!("observer-{index}"),
+            &format!("outcome-control-{index}"),
+        );
+        ensure_roster(
+            roster,
+            &format!("resolver-{index}"),
+            &format!("resolver-control-{index}"),
+        );
     }
 
     fn abstention_reasons(
@@ -1706,37 +2511,10 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_bounded_precision_replay_is_bit_identical() {
-        let first = beta_quantile_rounded(
-            &Rational::new(7, 2),
-            &Rational::new(5, 2),
-            &Rational::new(1, 20),
-            6,
-            128,
-            false,
-        )
-        .unwrap();
-        let second = beta_quantile_rounded(
-            &Rational::new(7, 2),
-            &Rational::new(5, 2),
-            &Rational::new(1, 20),
-            6,
-            128,
-            false,
-        )
-        .unwrap();
-        assert_eq!(first, second);
-        assert_eq!(
-            serde_json::to_vec(&first).unwrap(),
-            serde_json::to_vec(&second).unwrap()
-        );
-    }
-
-    #[test]
     fn outward_rounding_is_monotone_conservative() {
         let coarse_lower = beta_quantile_rounded(
-            &Rational::new(7, 2),
-            &Rational::new(5, 2),
+            &Rational::new(2, 1),
+            &Rational::one(),
             &Rational::new(1, 20),
             4,
             128,
@@ -1744,8 +2522,8 @@ mod tests {
         )
         .unwrap();
         let fine_lower = beta_quantile_rounded(
-            &Rational::new(7, 2),
-            &Rational::new(5, 2),
+            &Rational::new(2, 1),
+            &Rational::one(),
             &Rational::new(1, 20),
             8,
             256,
@@ -1753,8 +2531,8 @@ mod tests {
         )
         .unwrap();
         let coarse_upper = beta_quantile_rounded(
-            &Rational::new(7, 2),
-            &Rational::new(5, 2),
+            &Rational::new(2, 1),
+            &Rational::one(),
             &Rational::new(19, 20),
             4,
             128,
@@ -1762,8 +2540,8 @@ mod tests {
         )
         .unwrap();
         let fine_upper = beta_quantile_rounded(
-            &Rational::new(7, 2),
-            &Rational::new(5, 2),
+            &Rational::new(2, 1),
+            &Rational::one(),
             &Rational::new(19, 20),
             8,
             256,
@@ -1835,8 +2613,6 @@ mod tests {
         assert_refused(|value| value.minimum_adverse_support = Rational::new(11, 1));
         assert_refused(|value| value.maximum_interval_width = Rational::new(2, 1));
         assert_refused(|value| value.minimum_mature_resolution_rate = Rational::new(2, 1));
-        assert_refused(|value| value.maturity_horizon_seconds = 0);
-        assert_refused(|value| value.transfer_family_strength = Rational::one());
         assert_refused(|value| value.caps.individual = Rational::zero());
         assert_refused(|value| value.caps.dependency = Rational::zero());
         assert_refused(|value| value.caps.reciprocal_group = Rational::zero());
@@ -1845,16 +2621,20 @@ mod tests {
         assert_refused(|value| value.caps.control_group = Rational::new(1_025, 1));
         assert_refused(|value| value.reliability_bonus_ceiling = Rational::new(-1, 1));
         assert_refused(|value| value.stewardship_bonus_ceiling = Rational::new(1, 10));
-        assert_refused(|value| value.maximum_context_count = 0);
-        assert_refused(|value| value.maximum_context_count = MAX_EVIDENCE_CONTEXTS + 1);
+        assert_refused(|value| {
+            let factor: Rational =
+                "1/9999999999999999999999999999999999999999999999999999999999999999"
+                    .parse()
+                    .unwrap();
+            value.caps.individual = &factor * &factor;
+        });
+        assert_refused(|value| value.baseline_mode = BaselineMode::LeaveOneSourceOut);
         assert_refused(|value| value.maximum_mapping_hops = 0);
         assert_refused(|value| value.maximum_mapping_hops = MAX_CROSS_VOCABULARY_HOPS + 1);
         assert_refused(|value| value.quantile_decimal_places = MIN_QUANTILE_DECIMAL_PLACES - 1);
         assert_refused(|value| value.quantile_decimal_places = MAX_QUANTILE_DECIMAL_PLACES + 1);
         assert_refused(|value| value.quantile_max_iterations = MIN_QUANTILE_ITERATIONS - 1);
         assert_refused(|value| value.quantile_max_iterations = MAX_QUANTILE_ITERATIONS + 1);
-        assert_refused(|value| value.drift_shutdown_limit = Rational::new(2, 1));
-        assert_refused(|value| value.rollback_on_manifest_mismatch = false);
     }
 
     #[test]
@@ -1946,6 +2726,8 @@ mod tests {
             "dependency-1",
             ResolutionBearing::Corroborates,
         );
+        ensure_roster(&mut roster, "observer-2", "control-2");
+        ensure_roster(&mut roster, "resolver-2", "control-3");
         let snapshot =
             derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
         assert_eq!(snapshot.content.counts.effective_independent_clusters, 1);
@@ -1953,7 +2735,7 @@ mod tests {
     }
 
     #[test]
-    fn invariant_8_common_control_cannot_multiply_budget() {
+    fn invariant_8_unrelated_source_population_cannot_multiply_budget() {
         let (mut records, mut roster, mut input) = exact_cut();
         append_trial(
             &mut records,
@@ -1967,38 +2749,10 @@ mod tests {
         let snapshot =
             derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
-        assert!(abstention_reasons(&snapshot).contains(
-            &ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange
+        assert!(matches!(
+            snapshot.content.reliability,
+            DerivedReliability::Published { .. }
         ));
-    }
-
-    #[test]
-    fn invariant_9_favorable_and_adverse_never_cancel() {
-        let summary = AdverseMaterialSummary {
-            corroborated_records: Vec::new(),
-            numeric_score: None,
-        };
-        assert!(summary.numeric_score.is_none());
-    }
-
-    #[test]
-    fn invariant_10_missing_evidence_is_abstention_not_adverse() {
-        let result = DerivedReliability::Abstained {
-            reasons: [ReliabilityAbstentionReason::MissingLifecycle]
-                .into_iter()
-                .collect(),
-        };
-        assert!(matches!(result, DerivedReliability::Abstained { .. }));
-    }
-
-    #[test]
-    fn invariant_11_unapproved_context_transfer_refuses() {
-        let parameter = parameters();
-        assert_eq!(
-            parameter.content.vocabulary_transfer,
-            DisabledSuccessor::Disabled
-        );
-        assert!(parameter.content.transfer_family_strength.is_zero());
     }
 
     #[test]
@@ -2034,9 +2788,10 @@ mod tests {
         let snapshot =
             derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 0);
-        assert!(abstention_reasons(&snapshot).contains(
-            &ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange
-        ));
+        assert!(
+            abstention_reasons(&snapshot)
+                .contains(&ReliabilityAbstentionReason::TooFewEligibleTrials)
+        );
     }
 
     #[test]
@@ -2055,24 +2810,6 @@ mod tests {
             DerivedReliability::Published { .. }
         ));
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
-    }
-
-    #[test]
-    fn stewardship_double_count_refuses() {
-        let outcome = OutcomeId::new("outcome-1").unwrap();
-        let declaration = StewardshipDeclaration {
-            evidence_record: EvidenceRecordRef::Outcome(outcome.clone()),
-            evidence_digest: "sha256:a".into(),
-            outcome_id: outcome.clone(),
-            outcome_digest: "sha256:b".into(),
-            constructive_kind: StewardshipKind::Maintenance,
-            outcome_supported: true,
-        };
-        let records = BTreeMap::new();
-        assert!(matches!(
-            stewardship_summary(&[declaration], &records, &[outcome].into_iter().collect()),
-            Err(ReliabilityDerivationError::StewardshipDoubleCount)
-        ));
     }
 
     #[test]
@@ -2126,8 +2863,9 @@ mod tests {
             derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
         assert_eq!(snapshot.content.counts.raw_favorable, 1);
         assert_eq!(snapshot.content.counts.effective_favorable, Rational::one());
-        assert!(abstention_reasons(&snapshot).contains(
-            &ReliabilityAbstentionReason::MaterialContextProtocolOutcomeContinuityOrAuthorityChange
+        assert!(matches!(
+            snapshot.content.reliability,
+            DerivedReliability::Published { .. }
         ));
     }
 
@@ -2144,6 +2882,10 @@ mod tests {
                 "dependency-1",
                 ResolutionBearing::Corroborates,
             );
+        }
+        for index in 2..=12 {
+            ensure_roster(&mut roster, &format!("observer-{index}"), "control-2");
+            ensure_roster(&mut roster, &format!("resolver-{index}"), "control-3");
         }
         let snapshot =
             derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
@@ -2163,6 +2905,13 @@ mod tests {
                 "source-1",
                 &format!("ring-dependency-{index}"),
                 ResolutionBearing::Corroborates,
+            );
+        }
+        for index in 1..=12 {
+            ensure_roster(
+                &mut roster,
+                &format!("resolver-{index}"),
+                "ring-reciprocal-control",
             );
         }
         let mut capped = parameters().content;
@@ -2208,18 +2957,980 @@ mod tests {
         );
     }
 
+    fn ensure_roster(roster: &mut CanonicalContinuityRosterWire, handle: &str, group: &str) {
+        let membership = MembershipHandle::new(handle).unwrap();
+        let control = ControlGroupId::new(group).unwrap();
+        if let Some(entry) = roster
+            .content
+            .entries
+            .iter_mut()
+            .find(|entry| entry.membership_handle == membership)
+        {
+            entry.control_group_id = control;
+            entry.disposition = ContinuityDisposition::Established;
+        } else {
+            roster.content.entries.push(ContinuityEntry {
+                membership_handle: membership,
+                control_group_id: control,
+                disposition: ContinuityDisposition::Established,
+            });
+        }
+        roster.content_digest = digest_value(&roster.content).unwrap();
+    }
+
+    fn rebind_declaration(
+        input: &mut ReliabilityDerivationInput,
+        records: &[DerivationLedgerRecord],
+    ) {
+        let declaration = &mut input.declarations[0].content;
+        declaration.assessment_digest = records[0].record.content_digest().to_owned();
+        if let PersistedRecord::Outcome { wire } = &records[1].record {
+            declaration.outcome_id = wire.content.outcome_id.clone();
+            declaration.outcome_digest = wire.content_digest.clone();
+        }
+        if let PersistedRecord::Resolution { wire } = &records[2].record {
+            declaration.resolution_id = wire.content.resolution_id.clone();
+            declaration.resolution_digest = wire.content_digest.clone();
+        }
+        input.declarations[0] = TrialEligibilityDeclaration::build(declaration.clone()).unwrap();
+    }
+
     #[test]
-    fn first_class_comparators_are_computable() {
-        let wilson = wilson_lower_bound(7, 3, &Rational::new(2_401, 625), 6).unwrap();
-        let comparators = ReliabilityComparators {
-            no_publication: true,
-            direct_only_resolved_count: 10,
-            local_unpooled_beta_mean: Rational::new(2, 3),
-            wilson_lower_bound: wilson.clone(),
-            wilson_only_available: true,
+    fn remediation_math_02_chronological_register_before_outcome() {
+        let (records, roster, mut input) = exact_cut();
+        let registered = input.declarations[0].content_digest.clone();
+        let protected = records[0].protected_references.clone();
+        input.declarations[0].content.outcome_id = OutcomeId::new("unbound-outcome").unwrap();
+        input.declarations[0].content.resolution_id =
+            ResolutionId::new("unbound-resolution").unwrap();
+        input.declarations[0].content.outcome_digest.clear();
+        input.declarations[0].content.resolution_digest.clear();
+        input.declarations[0] =
+            TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
+        assert_eq!(input.declarations[0].content_digest, registered);
+        assert_eq!(records[0].protected_references, protected);
+        let unresolved = derive_from_cut(
+            &records[..1],
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(unresolved.content.counts.raw_favorable, 0);
+        assert_eq!(unresolved.content.counts.raw_unfavorable, 0);
+        rebind_declaration(&mut input, &records);
+        assert_eq!(input.declarations[0].content_digest, registered);
+        assert_eq!(records[0].protected_references, protected);
+        let snapshot =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert!(matches!(
+            snapshot.content.reliability,
+            DerivedReliability::Published { .. }
+        ));
+        assert_eq!(snapshot.content.counts.raw_favorable, 1);
+    }
+
+    #[test]
+    fn remediation_math_02_registration_binds_every_prospective_coordinate_only() {
+        let original = eligible_content();
+        let registration = TrialEligibilityDeclaration::build(original.clone()).unwrap();
+
+        let mut future_binding = original.clone();
+        future_binding.outcome_id = OutcomeId::new("later-outcome").unwrap();
+        future_binding.outcome_digest = digest64('d');
+        future_binding.resolution_id = ResolutionId::new("later-resolution").unwrap();
+        future_binding.resolution_digest = digest64('e');
+        assert_eq!(
+            TrialEligibilityDeclaration::build(future_binding)
+                .unwrap()
+                .content_digest,
+            registration.content_digest
+        );
+
+        let mutations: [fn(&mut TrialEligibilityDeclarationContent); 16] = [
+            |content| content.protocol_id = "other-protocol".into(),
+            |content| content.source_continuity = MembershipHandle::new("other-source").unwrap(),
+            |content| content.assessment_meaning = AssessmentMeaning::InferredCapability,
+            |content| content.direction = AssessmentDirection::Adverse,
+            |content| content.context.context_id = ContextId::new("other-context").unwrap(),
+            |content| content.context.vocabulary_pack_version += 1,
+            |content| content.mapping_set_id = MappingSetId::new("other-mapping").unwrap(),
+            |content| content.mapping_set_version += 1,
+            |content| content.outcome_type = OutcomeTypeId::new("other-outcome-type").unwrap(),
+            |content| content.assessment_id = AssessmentId::new("other-assessment").unwrap(),
+            |content| content.assessment_digest = digest64('f'),
+            |content| {
+                content.canonical_dependency = UpstreamFactId::new("other-dependency").unwrap()
+            },
+            |content| content.predeclared_binary_interpretation = false,
+            |content| content.maturity_horizon_seconds += 1,
+            |content| content.mature_unresolved_trials_count_toward_coverage = false,
+            |content| content.censoring_bounded = false,
+        ];
+        for mutate in mutations {
+            let mut changed = original.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                TrialEligibilityDeclaration::build(changed)
+                    .unwrap()
+                    .content_digest,
+                registration.content_digest
+            );
+        }
+        let mut missing_horizon = original.clone();
+        missing_horizon.maturity_horizon_seconds = 0;
+        assert!(matches!(
+            TrialEligibilityDeclaration::build(missing_horizon)
+                .unwrap()
+                .validate_digest(),
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
+        let mut ambiguous_censoring = original;
+        ambiguous_censoring.mature_unresolved_trials_count_toward_coverage = false;
+        assert!(matches!(
+            TrialEligibilityDeclaration::build(ambiguous_censoring)
+                .unwrap()
+                .validate_digest(),
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
+    }
+
+    #[test]
+
+    fn remediation_math_02_post_outcome_and_tampered_commitment_refuse() {
+        let (mut records, roster, mut input) = exact_cut();
+        input.declarations[0].content.declared_at_unix_seconds = 250;
+        input.declarations[0] =
+            TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
+        records[0].protected_references = vec![ProtectedContentReference {
+            content_sha256: input.declarations[0].content_digest.clone(),
+            custodian_application_id: ApplicationId::new("application-1").unwrap(),
+        }];
+        let post_outcome = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert!(
+            abstention_reasons(&post_outcome)
+                .contains(&ReliabilityAbstentionReason::MissingDerivationLineage)
+        );
+
+        let (mut records, roster, input) = exact_cut();
+        records[0].ingested_at_unix_seconds = 250;
+        let durably_late =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert!(
+            abstention_reasons(&durably_late)
+                .contains(&ReliabilityAbstentionReason::MissingDerivationLineage)
+        );
+        let (records, roster, mut input) = exact_cut();
+        input.declarations[0]
+            .content
+            .predeclared_binary_interpretation = false;
+        input.declarations[0] =
+            TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
+        let swapped_interpretation =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert!(
+            abstention_reasons(&swapped_interpretation)
+                .contains(&ReliabilityAbstentionReason::MissingDerivationLineage)
+        );
+
+        let (records, roster, mut input) = exact_cut();
+        input.declarations[0].content.resolution_id =
+            ResolutionId::new("other-resolution").unwrap();
+        input.declarations[0] =
+            TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
+        assert!(matches!(
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input),
+            Err(ReliabilityDerivationError::LedgerEvidenceMismatch)
+        ));
+    }
+
+    #[test]
+    fn remediation_math_02_unforeseen_unfavorable_still_derives() {
+        let one = Rational::one();
+        let two = Rational::new(2, 1);
+        for (numerator, denominator, round_up) in [(1, 20, false), (1, 40, false), (39, 40, true)] {
+            beta_quantile_rounded(
+                &one,
+                &two,
+                &Rational::new(numerator, denominator),
+                6,
+                128,
+                round_up,
+            )
+            .unwrap();
+        }
+        let (mut records, roster, mut input) = exact_cut();
+        let registered = input.declarations[0].content_digest.clone();
+        let PersistedRecord::Resolution { wire } = &mut records[2].record else {
+            unreachable!();
         };
-        assert!(wilson > Rational::zero());
-        assert_eq!(comparators.local_unpooled_beta_mean, Rational::new(8, 12));
-        assert!(comparators.no_publication);
+        wire.content.bearing = ResolutionBearing::Contradicts;
+        wire.content_digest = digest_value(&wire.content).unwrap();
+        rebind_declaration(&mut input, &records);
+        assert_eq!(input.declarations[0].content_digest, registered);
+        let snapshot =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert_eq!(snapshot.content.counts.raw_unfavorable, 1);
+        assert_eq!(snapshot.content.counts.raw_favorable, 0);
+        assert!(matches!(
+            snapshot.content.reliability,
+            DerivedReliability::Published { .. }
+        ));
+    }
+
+    #[test]
+    fn remediation_math_03_transitive_declared_dependencies_collapse_permutation_invariant() {
+        let (mut records, mut roster, mut input) = exact_cut();
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            2,
+            "source-1",
+            "dependency-2",
+            ResolutionBearing::Corroborates,
+        );
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            3,
+            "source-1",
+            "dependency-3",
+            ResolutionBearing::Corroborates,
+        );
+        records[3]
+            .authority
+            .independence_dependencies
+            .insert(UpstreamFactId::new("dependency-1").unwrap());
+        records[6]
+            .authority
+            .independence_dependencies
+            .insert(UpstreamFactId::new("dependency-2").unwrap());
+        let first = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        input.declarations.reverse();
+        let permuted =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert_eq!(first.content.counts.raw_favorable, 1);
+        assert_eq!(first.content.counts.effective_independent_clusters, 0);
+        assert!(
+            abstention_reasons(&first)
+                .contains(&ReliabilityAbstentionReason::CommonControlUnavailable)
+        );
+        assert_eq!(first.content.counts, permuted.content.counts);
+        assert_eq!(first.content.reliability, permuted.content.reliability);
+        assert_eq!(
+            first.content.dependency_cluster_digests,
+            permuted.content.dependency_cluster_digests
+        );
+    }
+
+    #[test]
+    fn remediation_math_03_same_controller_adjudication_abstains_even_for_singleton() {
+        let (records, mut roster, input) = exact_cut();
+        ensure_roster(&mut roster, "resolver-1", "control-1");
+        let snapshot =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert_eq!(snapshot.content.counts.raw_favorable, 1);
+        assert_eq!(snapshot.content.counts.effective_independent_clusters, 0);
+        assert!(
+            abstention_reasons(&snapshot)
+                .contains(&ReliabilityAbstentionReason::CommonControlUnavailable)
+        );
+    }
+
+    #[test]
+    fn remediation_math_03_partition_caps_vary_independently() {
+        let (mut records, mut roster, mut input) = exact_cut();
+        for index in 2..=4 {
+            append_trial(
+                &mut records,
+                &mut roster,
+                &mut input,
+                index,
+                "source-1",
+                &format!("partition-dependency-{index}"),
+                ResolutionBearing::Corroborates,
+            );
+        }
+        ensure_roster(&mut roster, "resolver-1", "reciprocal-a");
+        ensure_roster(&mut roster, "resolver-2", "reciprocal-a");
+        ensure_roster(&mut roster, "resolver-3", "reciprocal-b");
+        ensure_roster(&mut roster, "resolver-4", "reciprocal-b");
+        let base = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(base.content.counts.raw_favorable, 4);
+        assert_eq!(base.content.counts.effective_independent_clusters, 2);
+        let mut reciprocal = parameters().content;
+        reciprocal.caps.reciprocal_group = Rational::one();
+        let reciprocal_snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            PassportDerivationParameterSet::build(reciprocal).unwrap(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            reciprocal_snapshot.content.counts.effective_favorable,
+            Rational::new(2, 1)
+        );
+        let mut principal = parameters().content;
+        principal.caps.principal = Rational::one();
+        let principal_snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            PassportDerivationParameterSet::build(principal).unwrap(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            principal_snapshot.content.counts.effective_favorable,
+            Rational::one()
+        );
+        let mut control = parameters().content;
+        control.caps.control_group = Rational::one();
+        let mut control_roster = roster.clone();
+        for index in 1..=4 {
+            ensure_roster(
+                &mut control_roster,
+                &format!("observer-{index}"),
+                "shared-outcome-control",
+            );
+        }
+        let control_snapshot = derive_from_cut(
+            &records,
+            &control_roster,
+            digest64('7'),
+            PassportDerivationParameterSet::build(control).unwrap(),
+            input,
+        )
+        .unwrap();
+        assert_eq!(
+            control_snapshot.content.counts.effective_favorable,
+            Rational::one()
+        );
+        assert_eq!(
+            control_snapshot
+                .content
+                .counts
+                .effective_independent_clusters,
+            1
+        );
+        assert_ne!(
+            reciprocal_snapshot.content.counts.effective_favorable,
+            principal_snapshot.content.counts.effective_favorable
+        );
+    }
+
+    #[test]
+    fn remediation_math_03_unknown_terminal_control_abstains_for_each_singleton_role() {
+        for handle in ["resolver-1", "observer-1"] {
+            let (records, mut roster, input) = exact_cut();
+            let membership = MembershipHandle::new(handle).unwrap();
+            let entry = roster
+                .content
+                .entries
+                .iter_mut()
+                .find(|entry| entry.membership_handle == membership)
+                .unwrap();
+            entry.disposition = ContinuityDisposition::Contested;
+            roster.content_digest = digest_value(&roster.content).unwrap();
+            let snapshot =
+                derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+            assert_eq!(snapshot.content.counts.raw_favorable, 1);
+            assert_eq!(snapshot.content.counts.effective_independent_clusters, 0);
+            assert!(
+                abstention_reasons(&snapshot)
+                    .contains(&ReliabilityAbstentionReason::CommonControlUnavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn remediation_math_04_duplicate_permutation_and_unrelated_population_are_invariant() {
+        let (mut records, mut roster, mut input) = exact_cut();
+        let baseline = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        input.declarations.push(input.declarations[0].clone());
+        let duplicated = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(baseline.content.counts, duplicated.content.counts);
+        assert_eq!(baseline.content.reliability, duplicated.content.reliability);
+        assert_eq!(
+            baseline.content.dependency_cluster_digests,
+            duplicated.content.dependency_cluster_digests
+        );
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            2,
+            "source-1",
+            "dependency-1",
+            ResolutionBearing::Corroborates,
+        );
+        ensure_roster(&mut roster, "observer-2", "control-2");
+        ensure_roster(&mut roster, "resolver-2", "control-3");
+        let first = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(first.content.counts.raw_favorable, 1);
+        assert_eq!(first.content.counts.mature_resolution_rate, Rational::one());
+        assert_eq!(first.content.counts.mature_unresolved_count, 0);
+        input.declarations.reverse();
+        let reversed = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(first.content.counts, reversed.content.counts);
+        assert_eq!(first.content.reliability, reversed.content.reliability);
+        assert_eq!(
+            first.content.dependency_cluster_digests,
+            reversed.content.dependency_cluster_digests
+        );
+
+        let mut extra = records[0].clone();
+        if let PersistedRecord::Assessment { wire } = &mut extra.record {
+            wire.content.assessment_id = AssessmentId::new("assessment-unrelated").unwrap();
+            wire.content.envelope.idempotency_key =
+                IdempotencyKey::new("assessment-unrelated").unwrap();
+            wire.content_digest = digest_value(&wire.content).unwrap();
+        }
+        records.push(extra);
+        let with_unrelated_record = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            with_unrelated_record.content.counts,
+            reversed.content.counts
+        );
+        assert_eq!(
+            with_unrelated_record.content.reliability,
+            reversed.content.reliability
+        );
+
+        let extra_digest = records.last().unwrap().record.content_digest().to_owned();
+        let mut other = input.declarations[0].content.clone();
+        other.protocol_id = "other-protocol".into();
+        other.assessment_id = AssessmentId::new("assessment-unrelated").unwrap();
+        other.assessment_digest = extra_digest;
+        other.outcome_digest.clear();
+        other.resolution_digest.clear();
+        let mut other_declaration = TrialEligibilityDeclaration::build(other).unwrap();
+        other_declaration.schema_version = "unrelated-population-wire/1".into();
+        records.last_mut().unwrap().protected_references = vec![ProtectedContentReference {
+            content_sha256: other_declaration.content_digest.clone(),
+            custodian_application_id: ApplicationId::new("application-1").unwrap(),
+        }];
+        input.declarations.push(other_declaration);
+        let mut other_outcome = input.declarations[0].content.clone();
+        other_outcome.outcome_type = OutcomeTypeId::new("unrelated-outcome-family").unwrap();
+        input
+            .declarations
+            .push(TrialEligibilityDeclaration::build(other_outcome).unwrap());
+        let with_unrelated_declaration =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert_eq!(
+            with_unrelated_declaration.content.counts,
+            reversed.content.counts
+        );
+        assert_eq!(
+            with_unrelated_declaration.content.reliability,
+            reversed.content.reliability
+        );
+        assert_eq!(
+            with_unrelated_declaration
+                .content
+                .dependency_cluster_digests,
+            reversed.content.dependency_cluster_digests
+        );
+    }
+
+    #[test]
+    fn remediation_math_04_unresolved_and_mixed_maturity_are_order_independent() {
+        let (mut records, roster, mut input) = exact_cut();
+        input.declarations[0].content.outcome_digest.clear();
+        input.declarations[0].content.resolution_digest.clear();
+        input.declarations[0] =
+            TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
+        records.truncate(1);
+        let unresolved = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert_eq!(unresolved.content.counts.mature_unresolved_count, 1);
+        assert_eq!(
+            unresolved.content.counts.mature_resolution_rate,
+            Rational::zero()
+        );
+
+        input.declarations.push(input.declarations[0].clone());
+        let duplicated_unresolved =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert_eq!(
+            unresolved.content.counts,
+            duplicated_unresolved.content.counts
+        );
+        let (mut records, mut roster, mut input) = exact_cut();
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            2,
+            "source-1",
+            "dependency-1",
+            ResolutionBearing::Corroborates,
+        );
+        input.declarations[0].content.maturity_horizon_seconds = 2_000;
+        input.declarations[0].content.outcome_digest.clear();
+        input.declarations[0].content.resolution_digest.clear();
+        input.declarations[0] =
+            TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
+        records[0].protected_references = vec![ProtectedContentReference {
+            content_sha256: input.declarations[0].content_digest.clone(),
+            custodian_application_id: ApplicationId::new("application-1").unwrap(),
+        }];
+        let mixed_a = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        input.declarations.reverse();
+        let mixed_b =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert_eq!(mixed_a.content.counts.raw_favorable, 1);
+        assert_eq!(
+            mixed_a.content.counts.mature_resolution_rate,
+            Rational::zero()
+        );
+        assert_eq!(mixed_a.content.counts.mature_unresolved_count, 0);
+        assert_eq!(mixed_a.content.counts, mixed_b.content.counts);
+        assert_eq!(mixed_a.content.reliability, mixed_b.content.reliability);
+    }
+
+    fn rational_power(base: &Rational, exponent: u32) -> Rational {
+        (0..exponent).fold(Rational::one(), |value, _| &value * base)
+    }
+
+    #[test]
+    fn remediation_math_05_tiny_upper_bound_encloses_independent_decimal_oracle() {
+        let alpha: Rational =
+            "4565734503139250752470978910609866684572572942632772757567527/125000000000000000000000000000000000000000000000000000000000000"
+                .parse()
+                .unwrap();
+        let lower = beta_quantile_rounded(
+            &alpha,
+            &Rational::one(),
+            &Rational::new(39, 40),
+            9,
+            128,
+            false,
+        )
+        .unwrap();
+        let upper = beta_quantile_rounded(
+            &alpha,
+            &Rational::one(),
+            &Rational::new(39, 40),
+            9,
+            128,
+            true,
+        )
+        .unwrap();
+        // Python Decimal(110), evaluating p^(1/a) independently of this implementation, gives
+        // 0.500000000000000000000000000000000000000000000000000000000000005389...
+        let denominator = format!("1{}", "0".repeat(63));
+        let oracle_floor: Rational = format!(
+            "{}/{}",
+            "500000000000000000000000000000000000000000000000000000000000005", denominator
+        )
+        .parse()
+        .unwrap();
+        let oracle_ceiling: Rational = format!(
+            "{}/{}",
+            "500000000000000000000000000000000000000000000000000000000000006", denominator
+        )
+        .parse()
+        .unwrap();
+        assert!(lower <= oracle_floor);
+        assert!(oracle_ceiling <= upper);
+        assert_eq!(lower.to_string().parse::<Rational>().unwrap(), lower);
+        assert_eq!(upper.to_string().parse::<Rational>().unwrap(), upper);
+    }
+
+    #[test]
+    fn remediation_math_05_closed_forms_have_independent_algebraic_enclosures() {
+        for shape in [2, 5, 10] {
+            for probability in [Rational::new(1, 40), Rational::new(39, 40)] {
+                let lower = beta_quantile_rounded(
+                    &Rational::new(shape, 1),
+                    &Rational::one(),
+                    &probability,
+                    9,
+                    256,
+                    false,
+                )
+                .unwrap();
+                let upper = beta_quantile_rounded(
+                    &Rational::new(shape, 1),
+                    &Rational::one(),
+                    &probability,
+                    9,
+                    256,
+                    true,
+                )
+                .unwrap();
+                assert!(rational_power(&lower, shape as u32) <= probability);
+                assert!(rational_power(&upper, shape as u32) >= probability);
+
+                let complement = &Rational::one() - &probability;
+                let reflected_lower = beta_quantile_rounded(
+                    &Rational::one(),
+                    &Rational::new(shape, 1),
+                    &probability,
+                    9,
+                    256,
+                    false,
+                )
+                .unwrap();
+                let reflected_upper = beta_quantile_rounded(
+                    &Rational::one(),
+                    &Rational::new(shape, 1),
+                    &probability,
+                    9,
+                    256,
+                    true,
+                )
+                .unwrap();
+                assert!(
+                    rational_power(&(&Rational::one() - &reflected_lower), shape as u32)
+                        >= complement
+                );
+                assert!(
+                    rational_power(&(&Rational::one() - &reflected_upper), shape as u32)
+                        <= complement
+                );
+            }
+        }
+        assert!(matches!(
+            beta_quantile_rounded(
+                &Rational::new(3, 2),
+                &Rational::new(5, 2),
+                &Rational::new(1, 20),
+                9,
+                256,
+                false,
+            ),
+            Err(ReliabilityDerivationError::ArithmeticUnavailable)
+        ));
+        assert!(exp_positive(&Rational::new(3, 1), 64).is_ok());
+        assert!(matches!(
+            exp_positive(&Rational::new(65, 1), 64),
+            Err(ReliabilityDerivationError::ArithmeticUnavailable)
+        ));
+        assert!(matches!(
+            exp_positive(&Rational::new(64, 1), 64),
+            Err(ReliabilityDerivationError::ArithmeticUnavailable)
+        ));
+    }
+
+    #[test]
+    fn remediation_math_05_wilson_lower_bound_matches_independent_references() {
+        let wilson = wilson_lower_bound(7, 3, &Rational::new(2_401, 625), 6).unwrap();
+        assert!(wilson <= Rational::new(396_773, 1_000_000));
+        assert!(wilson >= Rational::new(396_770, 1_000_000));
+        assert_eq!(wilson.to_string().parse::<Rational>().unwrap(), wilson);
+        assert_eq!(
+            wilson_lower_bound(0, 0, &Rational::new(2_401, 625), 6).unwrap(),
+            Rational::zero()
+        );
+        for (successes, z_squared) in [
+            (1, Rational::new(1, 100)),
+            (5, Rational::new(2_401, 625)),
+            (1_024, Rational::new(1_024, 1)),
+        ] {
+            assert_eq!(
+                wilson_lower_bound(0, successes, &z_squared, 6).unwrap(),
+                Rational::zero()
+            );
+            // For all successes Wilson simplifies algebraically to n/(n+z²).
+            let n = Rational::new(successes as i64, 1);
+            let exact = n.checked_div(&(&n + &z_squared)).unwrap();
+            let lower = wilson_lower_bound(successes, 0, &z_squared, 6).unwrap();
+            assert!(lower <= exact);
+            assert!(&exact - &lower <= Rational::new(1, 1_000_000));
+        }
+    }
+
+    #[test]
+    fn remediation_math_06_wire_guard_refuses_exact_65_digit_posterior_before_intervals() {
+        let cap: Rational = "1/9999999999999999999999999999999999999999999999999999999999999999"
+            .parse()
+            .unwrap();
+        let widened_alpha = &Rational::one() + &cap;
+        assert_eq!(
+            widened_alpha.to_string(),
+            "10000000000000000000000000000000000000000000000000000000000000000/9999999999999999999999999999999999999999999999999999999999999999"
+        );
+        assert!(!widened_alpha.is_encodable());
+        assert!(matches!(
+            checked_posterior_shapes(&Rational::one(), &Rational::one(), &cap, &Rational::zero(),),
+            Err(ReliabilityDerivationError::ArithmeticUnavailable)
+        ));
+
+        let (records, roster, input) = exact_cut();
+        let mut content = parameters().content;
+        content.caps.individual = cap;
+        assert!(matches!(
+            derive_from_cut(
+                &records,
+                &roster,
+                digest64('7'),
+                PassportDerivationParameterSet::build(content).unwrap(),
+                input,
+            ),
+            Err(ReliabilityDerivationError::ArithmeticUnavailable)
+        ));
+    }
+
+    #[test]
+    fn remediation_math_06_adjacent_64_digit_posterior_publishes_and_round_trips() {
+        let cap: Rational = "1/999999999999999999999999999999999999999999999999999999999999999"
+            .parse()
+            .unwrap();
+        let (_, _, mean) =
+            checked_posterior_shapes(&Rational::one(), &Rational::one(), &cap, &Rational::zero())
+                .unwrap();
+        assert_eq!(
+            mean.to_string(),
+            "1000000000000000000000000000000000000000000000000000000000000000/1999999999999999999999999999999999999999999999999999999999999999"
+        );
+        assert!(mean.is_encodable());
+
+        let (records, roster, input) = exact_cut();
+        let mut content = parameters().content;
+        content.caps.individual = cap;
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            PassportDerivationParameterSet::build(content).unwrap(),
+            input,
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ReliabilitySnapshot>(&bytes).unwrap(),
+            snapshot
+        );
+    }
+
+    #[test]
+    fn remediation_math_06_published_rationals_round_trip_fromstr() {
+        let (records, roster, input) = exact_cut();
+        let snapshot =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        let DerivedReliability::Published { estimate } = &snapshot.content.reliability else {
+            panic!("expected publication");
+        };
+        for value in [
+            &estimate.posterior_mean,
+            &estimate.baseline_distance_from_prior,
+            &estimate.conservative_lower_quantile,
+            &estimate.central_interval_lower,
+            &estimate.central_interval_upper,
+            &snapshot.content.counts.effective_favorable,
+            &snapshot.content.counts.effective_unfavorable,
+            &snapshot.content.counts.mature_resolution_rate,
+            &snapshot.content.counts.maximum_control_group_share,
+            &snapshot.content.comparators.local_unpooled_beta_mean,
+            &snapshot.content.comparators.wilson_lower_bound,
+        ] {
+            assert!(value.is_encodable());
+            assert_eq!(
+                value.to_string().parse::<Rational>().unwrap(),
+                value.clone()
+            );
+        }
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let parsed: ReliabilitySnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed, snapshot);
+        for encoded in [
+            "1/3",
+            "-1/3",
+            "9999999999999999999999999999999999999999999999999999999999999999/1",
+            "1/9999999999999999999999999999999999999999999999999999999999999999",
+        ] {
+            let value: Rational = encoded.parse().unwrap();
+            assert!(value.is_encodable());
+            assert_eq!(value.to_string().parse::<Rational>().unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn remediation_math_09_zero_bonus_emits_no_affirmative_stewardship_eligibility() {
+        let (records, roster, input) = exact_cut();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert!(snapshot.content.stewardship.eligible_records.is_empty());
+        assert_eq!(snapshot.content.stewardship.bonus, Rational::zero());
+        assert_eq!(snapshot.content.input_records.len(), 3);
+
+        let mut legacy_input = serde_json::to_value(input).unwrap();
+        legacy_input
+            .as_object_mut()
+            .unwrap()
+            .insert("stewardship".into(), serde_json::json!([]));
+        assert!(
+            serde_json::from_value::<ReliabilityDerivationInput>(legacy_input).is_err(),
+            "schema v3 must not accept unauthenticated stewardship assertions"
+        );
+    }
+
+    #[test]
+    fn remediation_math_10_schema_v3_removes_inert_options_and_build_identity_claims() {
+        let parameter_set = parameters();
+        let encoded_parameters = serde_json::to_value(&parameter_set.content).unwrap();
+        let parameter_object = encoded_parameters.as_object().unwrap();
+        for retired in [
+            "exact_context_fallback",
+            "maturity_horizon_seconds",
+            "calibration_rule",
+            "recency_decay",
+            "vocabulary_transfer",
+            "transfer_family_strength",
+            "maximum_context_count",
+            "drift_shutdown_limit",
+            "rollback_on_manifest_mismatch",
+        ] {
+            assert!(!parameter_object.contains_key(retired));
+            let mut with_retired = encoded_parameters.clone();
+            with_retired
+                .as_object_mut()
+                .unwrap()
+                .insert(retired.to_owned(), serde_json::Value::Bool(true));
+            assert!(
+                serde_json::from_value::<PassportDerivationParameterSetContent>(with_retired)
+                    .is_err()
+            );
+        }
+
+        let mut legacy_parameters = parameter_set.clone();
+        legacy_parameters.schema_version = "ratahq-passport-derivation-parameters/2".into();
+        assert!(matches!(
+            PassportDerivationParameterSet::admit(legacy_parameters),
+            Err(ReliabilityDerivationError::ParameterSchemaRefused)
+        ));
+
+        let (records, roster, input) = exact_cut();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameter_set,
+            input.clone(),
+        )
+        .unwrap();
+        let encoded_snapshot = serde_json::to_value(&snapshot).unwrap();
+        assert!(
+            !encoded_snapshot["content"]
+                .as_object()
+                .unwrap()
+                .contains_key("code_build_identity")
+        );
+        let estimate = encoded_snapshot["content"]["reliability"]["estimate"]
+            .as_object()
+            .unwrap();
+        assert!(estimate.contains_key("baseline_distance_from_prior"));
+        assert!(!estimate.contains_key("calibration_delta_from_baseline"));
+
+        let mut legacy_snapshot = snapshot;
+        legacy_snapshot.schema_version = "ratahq-reliability-snapshot/2".into();
+        assert!(matches!(
+            verify_snapshot_from_cut(&records, &roster, digest64('7'), &legacy_snapshot),
+            Err(ReliabilityDerivationError::SnapshotReplayMismatch)
+        ));
+        let mut legacy_declaration = input.declarations[0].clone();
+        legacy_declaration.schema_version = "ratahq-trial-eligibility-declaration/2".into();
+        assert!(matches!(
+            legacy_declaration.validate_digest(),
+            Err(ReliabilityDerivationError::TrialDeclarationRefused)
+        ));
+
+        let mut documented = parameters().content;
+        documented.baseline_mode = BaselineMode::DocumentedContext;
+        documented.context_baseline = Rational::new(1, 10);
+        let documented = PassportDerivationParameterSet::build(documented).unwrap();
+        assert!(matches!(
+            derive_from_cut(&records, &roster, digest64('7'), documented, input),
+            Err(ReliabilityDerivationError::ArithmeticUnavailable)
+        ));
+        let mut local_wrong = parameters().content;
+        local_wrong.context_baseline = Rational::new(1, 10);
+        assert!(PassportDerivationParameterSet::build(local_wrong).is_err());
+        let mut leave_one_out = parameters().content;
+        leave_one_out.baseline_mode = BaselineMode::LeaveOneSourceOut;
+        assert!(PassportDerivationParameterSet::build(leave_one_out).is_err());
     }
 }

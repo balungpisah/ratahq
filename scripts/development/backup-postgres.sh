@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 # Takes one encrypted logical backup of the development PostgreSQL database.
 #
-# Runs on the deployment host next to the Compose stack. The dump is a custom-format `pg_dump`
-# taken while the stack keeps serving, encrypted with age to the recipient in
-# `$BACKUP_DIR/age-recipient.txt`, and described by a sibling manifest. The plaintext dump never
-# outlives this script, and the script refuses to run without a recipient so that no unencrypted
-# backup can exist at rest. The decrypting identity must live off the host; a backup that can be
-# read from the host it protects is not a backup against losing that host.
+# Runs on the deployment host next to the Compose stack. A REPEATABLE READ snapshot is held
+# open so row-count metadata and `pg_dump --snapshot` describe one database state. Dump bytes
+# are streamed through age; no plaintext dump file is published. Incomplete ciphertext uses a
+# `.partial` suffix and is not a usable backup. The decrypting identity must live off the host.
 #
 # Usage (on the host):
 #   scripts/development/backup-postgres.sh [--compose-dir DIR] [--backup-dir DIR] [--retention-days N]
@@ -30,7 +28,7 @@ refuse() {
     exit 1
 }
 
-for tool in docker age jq sha256sum; do
+for tool in docker age jq sha256sum flock; do
     command -v "$tool" >/dev/null || refuse "missing tool: $tool"
 done
 [[ -f $compose_dir/compose.yaml ]] || refuse "no compose.yaml in $compose_dir"
@@ -40,39 +38,146 @@ recipient_file=$backup_dir/age-recipient.txt
 grep -Eq '^age1[0-9a-z]+$' "$recipient_file" || refuse "age-recipient.txt must hold exactly one age public key"
 [[ $retention_days =~ ^[0-9]+$ && $retention_days -ge 1 ]] || refuse "retention days must be a positive integer"
 
-compose() { docker compose --project-directory "$compose_dir" "$@"; }
-psql_source() { compose exec -T postgres psql -U ratahq_migration -d ratahq --no-align --tuples-only -c "$1"; }
+# `9>&-` keeps the exclusive backup lock (fd 9) out of every child; a lingering Compose or psql
+# child must not hold the lock after this script has exited.
+compose() { docker compose --project-directory "$compose_dir" "$@" 9>&-; }
+psql_on_snapshot() {
+    # --quiet suppresses BEGIN/SET/COMMIT command tags so only the query's tuples reach stdout.
+    compose exec -T postgres psql -U ratahq_migration -d ratahq --quiet --no-align --tuples-only --set=ON_ERROR_STOP=1 -c "$1"
+}
 
-started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-backup_id=ratahq-$(date -u +%Y%m%dT%H%M%SZ)
-plain=$backup_dir/$backup_id.dump
-cipher=$backup_dir/$backup_id.dump.age
-manifest=$backup_dir/$backup_id.manifest.json
-trap 'if [[ -f $plain ]]; then shred -u -- "$plain" 2>/dev/null || rm -f -- "$plain"; fi' EXIT
+exec 9>"$backup_dir/.ratahq-backup.lock"
+flock -n 9 || refuse "another backup is running in $backup_dir"
+
+tmp=$(mktemp -d)
+hold_pid=
+cipher_partial=
+manifest_partial=
+cleanup() {
+    local status=$?
+    if declare -F release_holder >/dev/null; then release_holder; fi
+    compose exec -T postgres rm -f /tmp/ratahq-pg-snapshot /tmp/ratahq-pg-snapshot.ready >/dev/null 2>&1 || true
+    rm -f -- ${cipher_partial:+"$cipher_partial"} ${manifest_partial:+"$manifest_partial"}
+    rm -rf -- "$tmp"
+    trap - EXIT
+    exit "$status"
+}
+trap cleanup EXIT
 
 compose ps --status running --format '{{.Service}}' | grep -qx postgres || refuse "postgres service is not running"
 
-# Row counts recorded before the dump; the restore rehearsal compares against these, so the
-# statistics-based estimate is not good enough and exact counts are taken.
-tables=$(psql_source "select relname from pg_stat_user_tables where schemaname = 'public' order by relname")
+unique=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+backup_id=ratahq-$(date -u +%Y%m%dT%H%M%SZ)-$unique
+cipher=$backup_dir/$backup_id.dump.age
+manifest=$backup_dir/$backup_id.manifest.json
+cipher_partial=$cipher.partial
+manifest_partial=$manifest.partial
+set -C
+: >"$cipher_partial" || refuse "refused to clobber $cipher_partial"
+: >"$manifest_partial" || refuse "refused to clobber $manifest_partial"
+set +C
+# Recreate as empty exclusive targets for age/jq.
+rm -f -- "$cipher_partial" "$manifest_partial"
+set -C
+: >"$cipher_partial" || refuse "refused to clobber $cipher_partial"
+set +C
+
+compose exec -T postgres bash -c 'rm -f /tmp/ratahq-pg-snapshot /tmp/ratahq-pg-snapshot.ready'
+holder_name=ratahq-backup-snapshot-holder-$unique
+compose exec -T postgres bash -c "psql -U ratahq_migration -d ratahq -v ON_ERROR_STOP=1 --quiet --no-align --tuples-only <<EOF
+SET application_name = '$holder_name';
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+\\o /tmp/ratahq-pg-snapshot
+SELECT pg_export_snapshot();
+\\o
+\\! touch /tmp/ratahq-pg-snapshot.ready
+SELECT pg_sleep(1800);
+COMMIT;
+EOF" >/dev/null &
+hold_pid=$!
+# Ends the snapshot-holding session server-side (the client is a Compose child that a signal
+# does not reliably reach), then reaps the client.
+release_holder() {
+    compose exec -T postgres psql -U ratahq_migration -d ratahq --quiet --no-align --tuples-only -c \
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '$holder_name' AND pid <> pg_backend_pid()" \
+        >/dev/null 2>&1 || true
+    if [[ -n ${hold_pid:-} ]]; then
+        kill "$hold_pid" 2>/dev/null || true
+        wait "$hold_pid" 2>/dev/null || true
+        hold_pid=
+    fi
+}
+
+snapshot_id=
+for _ in $(seq 1 100); do
+    if compose exec -T postgres test -f /tmp/ratahq-pg-snapshot.ready >/dev/null 2>&1; then
+        snapshot_id=$(compose exec -T postgres cat /tmp/ratahq-pg-snapshot | tr -d '[:space:]')
+        break
+    fi
+    if ! kill -0 "$hold_pid" 2>/dev/null; then
+        refuse "snapshot holder exited before exporting a snapshot"
+    fi
+    sleep 0.1
+done
+[[ $snapshot_id =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{8}-[0-9]+$ ]] || refuse "exported snapshot identifier is malformed: $snapshot_id"
+
+tables=$(psql_on_snapshot "
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET TRANSACTION SNAPSHOT '$snapshot_id';
+SELECT relname FROM pg_stat_user_tables WHERE schemaname = 'public' ORDER BY relname;
+COMMIT;
+")
 [[ -n $tables ]] || refuse "no user tables found"
+
 row_counts=$(jq -n '{}')
 for table in $tables; do
-    count=$(psql_source "select count(*) from public.\"$table\"")
+    [[ $table =~ ^[a-zA-Z0-9_]+$ ]] || refuse "refusing to quote unexpected table name $table"
+    count=$(psql_on_snapshot "
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET TRANSACTION SNAPSHOT '$snapshot_id';
+SELECT count(*) FROM public.\"$table\";
+COMMIT;
+")
+    [[ $count =~ ^[0-9]+$ ]] || refuse "non-integer count for $table"
     row_counts=$(jq --arg t "$table" --argjson c "$count" '. + {($t): $c}' <<<"$row_counts")
 done
-migrations=$(psql_source "select count(*) from public._sqlx_migrations")
-server_version=$(psql_source "show server_version")
+
+migrations=$(psql_on_snapshot "
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET TRANSACTION SNAPSHOT '$snapshot_id';
+SELECT count(*) FROM public._sqlx_migrations;
+COMMIT;
+")
+server_version=$(psql_on_snapshot "show server_version")
 pg_dump_version=$(compose exec -T postgres pg_dump --version | sed -E 's/^pg_dump \(PostgreSQL\) //')
 
-cutoff_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-compose exec -T postgres pg_dump -U ratahq_migration -d ratahq --format=custom --compress=6 >"$plain"
-[[ -s $plain ]] || refuse "pg_dump produced an empty file"
-plain_sha=$(sha256sum "$plain" | cut -d' ' -f1)
-plain_bytes=$(stat -c %s "$plain")
+started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+cutoff_at=$started_at
 
-age --encrypt --recipients-file "$recipient_file" --output "$cipher" "$plain"
-shred -u -- "$plain" 2>/dev/null || rm -f -- "$plain"
+set -o pipefail
+compose exec -T postgres pg_dump -U ratahq_migration -d ratahq --format=custom --compress=6 \
+    --snapshot="$snapshot_id" \
+    | tee >(sha256sum | awk '{print $1}' >"$tmp/plain.sha") >(wc -c >"$tmp/plain.bytes") \
+    | age --encrypt --recipients-file "$recipient_file" --output "$cipher_partial" 9>&-
+set +o pipefail
+
+release_holder
+compose exec -T postgres rm -f /tmp/ratahq-pg-snapshot /tmp/ratahq-pg-snapshot.ready >/dev/null 2>&1 || true
+
+[[ -s $cipher_partial ]] || refuse "age produced an empty ciphertext"
+# The digest and byte-count taps are process substitutions; bash does not wait for them, so give
+# them a bounded moment to flush before reading their single-line outputs.
+for _ in $(seq 1 100); do
+    [[ -s $tmp/plain.sha && -s $tmp/plain.bytes ]] && break
+    sleep 0.1
+done
+plain_sha=$(tr -d '[:space:]' <"$tmp/plain.sha")
+plain_bytes=$(tr -d '[:space:]' <"$tmp/plain.bytes")
+[[ $plain_sha =~ ^[0-9a-f]{64}$ ]] || refuse "plaintext stream hash missing"
+[[ $plain_bytes =~ ^[0-9]+$ && $plain_bytes -ge 1 ]] || refuse "plaintext stream was empty"
+
+mv -f "$cipher_partial" "$cipher"
+cipher_partial=
 cipher_sha=$(sha256sum "$cipher" | cut -d' ' -f1)
 cipher_bytes=$(stat -c %s "$cipher")
 
@@ -84,6 +189,7 @@ finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 jq -n \
     --arg id "$backup_id" \
     --arg started_at "$started_at" --arg cutoff_at "$cutoff_at" --arg finished_at "$finished_at" \
+    --arg snapshot_id "$snapshot_id" \
     --arg database ratahq --arg format pg_dump-custom \
     --arg server_version "$server_version" --arg pg_dump_version "$pg_dump_version" \
     --argjson migrations "$migrations" --argjson row_counts "$row_counts" \
@@ -93,19 +199,22 @@ jq -n \
     --arg recipient "$(cat "$recipient_file")" \
     --arg image_digest "$image_digest" --arg runtime_digest "$runtime_digest" --arg genesis_digest "$genesis_digest" \
     '{
-        schema_version: 1,
+        schema_version: 2,
         backup_id: $id,
         started_at: $started_at,
         data_cutoff_at: $cutoff_at,
         finished_at: $finished_at,
+        snapshot: {postgresql_snapshot_id: $snapshot_id},
         source: {database: $database, format: $format, server_version: $server_version, pg_dump_version: $pg_dump_version, migrations_applied: $migrations, row_counts: $row_counts},
-        plaintext: {sha256: $plain_sha, bytes: $plain_bytes},
+        plaintext: {sha256: $plain_sha, bytes: $plain_bytes, at_rest: false},
         ciphertext: {file: $cipher_file, sha256: $cipher_sha, bytes: $cipher_bytes, scheme: "age-x25519", recipient: $recipient},
         compatible_with: {image_id: $image_digest, runtime_json_sha256: $runtime_digest, genesis_plan_sha256: $genesis_digest}
-    }' >"$manifest"
+    }' >"$manifest_partial"
+mv -f "$manifest_partial" "$manifest"
+manifest_partial=
 
-# Retention: prune ciphertext and manifest pairs older than the window. Never touch anything else.
 find "$backup_dir" -maxdepth 1 -type f \( -name 'ratahq-*.dump.age' -o -name 'ratahq-*.manifest.json' \) \
     -mtime "+$retention_days" -delete
+find "$backup_dir" -maxdepth 1 -type f -name 'ratahq-*.partial' -mmin +60 -delete || true
 
 printf 'DEVELOPMENT_BACKUP_OK %s %s %s\n' "$backup_id" "$cipher_sha" "$manifest"

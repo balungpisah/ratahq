@@ -1,0 +1,87 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
+     Running tests/consumer_pipeline_contract.rs (experiments/standing-propagation-oracle/target/debug/deps/consumer_pipeline_contract-62900ef5c213b8ac)
+
+running 8 tests
+test revocation_removes_attributed_influence_completely ... ok
+test attribution_conserves_exactly_and_names_full_receipts ... ok
+test observations_are_order_invariant_and_conflicting_duplicates_refuse ... ok
+test insider_anchor_injection_is_exactly_attributable ... ok
+test incomplete_roster_refuses_and_display_metadata_cannot_leak ... ok
+test revocation_redistributes_share_to_survivors_and_is_pinned ... ok
+test anchor_relative_scores_are_exactly_revocation_invariant ... ok
+test makeup_snapshot_flows_through_the_whole_chain ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/control_evidence_admission_contract.rs (experiments/standing-propagation-oracle/target/debug/deps/control_evidence_admission_contract-0223ecd03182e7aa)
+
+running 13 tests
+test empty_evidence_remains_unknown_and_the_oracle_refuses ... ok
+test a_configured_threshold_of_one_upgrades_on_one_authority_group ... ok
+test admissible_common_control_assertion_produces_shared_budgeting ... ok
+test alias_self_assertion_is_indistinguishable_from_third_party_evidence ... ok
+test evaluation_only_truth_never_changes_admission_manifest_or_output ... ok
+test conflicting_applicable_evidence_becomes_contested_and_never_independent ... ok
+test duplicate_replayed_and_reordered_receipts_are_deterministic ... ok
+test self_asserted_or_unauthorized_evidence_cannot_upgrade_unknown ... ok
+test wrong_subject_epoch_or_scope_receipts_cannot_upgrade_unknown ... ok
+test two_issuers_in_one_authority_group_cannot_impersonate_two_authorities ... ok
+test hidden_collusion_between_authority_groups_preserves_the_unsafe_positive ... ok
+test admission_is_deterministic_and_quarantine_fields_stay_intact ... ok
+test sufficient_authority_groups_feed_the_existing_control_aware_behavior_exactly ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/experiment_world_contract.rs (experiments/standing-propagation-oracle/target/debug/deps/experiment_world_contract-bd2e66e1b60d3d68)
+
+running 5 tests
+test missingness_remains_explicit_and_never_becomes_evidence_mass ... ok
+test no_leakage_topology_and_cohorts_do_not_change_with_truth_assignment ... ok
+test validation_accepts_exact_specs_and_rejects_bounds_and_noncanonical_seed ... ok
+test deterministic_bytes_and_domain_commitments_are_distinct ... ok
+test families_cover_every_preregistered_family_and_matched_dense_pair ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/first_party_control_roster_contract.rs (experiments/standing-propagation-oracle/target/debug/deps/first_party_control_roster_contract-cf8bcfd058dcaf7c)
+
+running 7 tests
+test canonical_captured_anchor_counterexample_is_reproduced_and_positive ... ok
+test absent_roster_entry_refuses_rather_than_propagating ... ok
+test honest_and_adversarial_controllers_are_indistinguishable_under_an_identical_roster ... ok
+test a_single_declared_insider_still_injects_positive_gain ... ok
+test truthful_roster_bounds_colluding_identities_to_one_budget ... ok
+test without_the_roster_extra_identities_inflate_the_captured_gain ... ok
+test no_roster_configuration_reaches_zero_gain_while_propagating ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/oracle_contract.rs (experiments/standing-propagation-oracle/target/debug/deps/oracle_contract-636f04e81c0e19db)
+
+running 14 tests
+test refuses_person_facing_replay_and_ineligible_inputs ... ok
+test epsilon_stops_at_first_eligible_depth ... ok
+test refuses_duplicate_anchor_designation_for_one_node ... ok
+test canonical_artifact_is_independent_of_input_order ... ok
+test copied_dependency_and_shared_principal_budget_cannot_amplify ... ok
+test refuses_principal_budget_splitting_and_resource_overrun ... ok
+test exact_one_hop_recurrence_and_conservation ... ok
+test rho_one_is_an_anchor_only_comparator ... ok
+test refuses_unknown_control_anchor_cap_conflict_and_unknown_json_fields ... ok
+test multi_hop_requires_explicit_path_continuation_authority ... ok
+test distinct_anchor_nodes_remain_accepted_and_conserved ... ok
+test target_clipping_preserves_depth_positive_lineage ... ok
+test same_principal_does_not_splice_distinct_semantic_rows ... ok
+test successor_epochs_share_one_principal_budget ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/successor_v6_preregistration_contract.rs (experiments/standing-propagation-oracle/target/debug/deps/successor_v6_preregistration_contract-08480fe77c4eb82c)
+
+running 3 tests
+test frozen_v6_fixture_denies_unknown_and_trailing_json ... ok
+test frozen_v6_fixture_is_strict_pre_result_and_carries_no_external_identity ... ok
+test every_load_bearing_v6_section_refuses_mutation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

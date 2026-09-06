@@ -40,9 +40,9 @@ use std::{collections::BTreeSet, marker::PhantomData};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ActionId, ActorId, ApplicationId, ContextEpoch, DelegationId, IdentityCertainty, ObligationId,
-    PolicySetId, PolicyVersion, PurposeId, ResourceClass, ResourceInstance, RevocationEpoch,
-    RuleId, TenantId,
+    ActionId, ActorId, ApplicationId, ContextEpoch, DelegationAuthorityGeneration, DelegationId,
+    IdentityCertainty, ObligationId, PolicySetId, PolicyVersion, PurposeId, ResourceClass,
+    ResourceInstance, RevocationEpoch, RuleId, TenantId,
 };
 
 /// One complete request for one protected action.
@@ -297,6 +297,9 @@ pub struct AuthoritativePermit {
     content_digest: String,
     revocation_epoch: RevocationEpoch,
     context_epoch: ContextEpoch,
+    /// The delegation-authority generation the permit was minted at. A grant or restore that
+    /// moves it (without touching the revocation epoch) still stales the permit.
+    authority_generation: DelegationAuthorityGeneration,
     obligations: BTreeSet<ObligationId>,
     trace: DecisionTrace,
 }
@@ -320,6 +323,12 @@ pub enum PermitStaleness {
     /// Identity certainty, session, root, or lifecycle facts have moved since the permit was
     /// minted.
     ContextEpochMoved,
+    /// A delegation grant, revocation, or restore has moved the delegation-authority generation
+    /// since the permit was minted.
+    DelegationAuthorityMoved,
+    /// A freshness axis the permit was minted at is saturated: it can never again record a
+    /// change, so the permit cannot prove it is still current.
+    FreshnessAxisSaturated,
 }
 
 impl PermitStaleness {
@@ -331,19 +340,25 @@ impl PermitStaleness {
             PermitStaleness::PolicyContentChanged => "policy-content-changed",
             PermitStaleness::RevocationEpochMoved => "revocation-epoch-moved",
             PermitStaleness::ContextEpochMoved => "context-epoch-moved",
+            PermitStaleness::DelegationAuthorityMoved => "delegation-authority-moved",
+            PermitStaleness::FreshnessAxisSaturated => "freshness-axis-saturated",
         }
     }
 }
 
 impl AuthoritativePermit {
     /// The sole constructor, `pub(crate)` so that only this crate's decision point can mint an
-    /// authoritative permit. Outside the crate there is no way to build one.
+    /// authoritative permit. Outside the crate there is no way to build one. Every binding the
+    /// permit records is a separate argument on purpose: a builder or bundle would let a
+    /// future call site omit one, and an omitted binding is exactly a replay window.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn seal(
         application: ApplicationId,
         policy_version: PolicyVersion,
         content_digest: String,
         revocation_epoch: RevocationEpoch,
         context_epoch: ContextEpoch,
+        authority_generation: DelegationAuthorityGeneration,
         obligations: BTreeSet<ObligationId>,
         trace: DecisionTrace,
     ) -> Self {
@@ -353,6 +368,7 @@ impl AuthoritativePermit {
             content_digest,
             revocation_epoch,
             context_epoch,
+            authority_generation,
             obligations,
             trace,
         }
@@ -376,6 +392,11 @@ impl AuthoritativePermit {
     /// The context position the permit was minted at.
     pub fn context_epoch(&self) -> ContextEpoch {
         self.context_epoch
+    }
+
+    /// The delegation-authority generation the permit was minted at.
+    pub fn authority_generation(&self) -> DelegationAuthorityGeneration {
+        self.authority_generation
     }
 
     /// The `sha256:<hex>` content digest of the active policy set this permit is bound to.

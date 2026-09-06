@@ -4,8 +4,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{Future, pending},
-    sync::Arc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
 };
 
@@ -20,9 +20,13 @@ use ratahq_engine::{
 };
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
-    ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
-    LocalGenesisApproval, ManagementOnboardingCommand, PersistedService, RetentionPolicy,
-    ServiceConfig, ServiceError,
+    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
+    ClientLifecycleCommand, ContributionClaimEnvelope, ContributionClaimType,
+    ContributionEvidenceKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
+    ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
+    ManagementOnboardingCommand, OnboardingResult, OwnerPresentedProjectionRequest,
+    PersistedService, RetentionPolicy, ServiceConfig, ServiceError, SubmitTypedClaimCommand,
+    TestimonyVantage, TypedClaimResult, TypedContributionClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, TokenEntropy,
         WorkloadGrant,
@@ -32,8 +36,7 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, InMemoryStore, JournalRecord, OperationKey, OperationRecord,
-    SealedRegistrySnapshot, SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
-    StoredRegistrySnapshot, StoredServiceSnapshot,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -52,12 +55,17 @@ use ratahq_tenancy::{
 
 const OPERATOR: &str = "operator-complete-state";
 const ATTEMPT: &str = "attempt-complete-state";
+const NOW: u64 = 2_000;
 
 #[derive(Clone, Default)]
 struct SharedStore {
     inner: Arc<InMemoryStore>,
     block_service_put: Arc<AtomicBool>,
     fail_after_service_put: Arc<AtomicBool>,
+    fail_reads_after_service_put: Arc<AtomicBool>,
+    fail_service_reads: Arc<AtomicBool>,
+    get_operation_calls: Arc<AtomicUsize>,
+    contribution_records_override: Arc<Mutex<Option<Vec<ratahq_store::StoredContributionRecord>>>>,
 }
 
 impl Store for SharedStore {
@@ -69,22 +77,6 @@ impl Store for SharedStore {
         key: &OperatorPrincipal,
     ) -> Result<Option<FirstPartyControlRoster>, StoreError> {
         self.inner.get_roster(key).await
-    }
-    async fn put_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedRegistrySnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        self.inner
-            .put_registry_snapshot(operator, snapshot, expected)
-            .await
-    }
-    async fn get_registry_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> Result<Option<StoredRegistrySnapshot>, StoreError> {
-        self.inner.get_registry_snapshot(operator).await
     }
     async fn put_service_snapshot(
         &self,
@@ -100,6 +92,12 @@ impl Store for SharedStore {
             .put_service_snapshot(operator, snapshot, expected)
             .await?;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
+            if self
+                .fail_reads_after_service_put
+                .swap(false, Ordering::SeqCst)
+            {
+                self.fail_service_reads.store(true, Ordering::SeqCst);
+            }
             return Err(StoreError::Backend {
                 reason: "injected lost complete-state acknowledgement".to_owned(),
             });
@@ -110,6 +108,11 @@ impl Store for SharedStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+        if self.fail_service_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected unobservable complete-state read".to_owned(),
+            });
+        }
         self.inner.get_service_snapshot(operator).await
     }
     async fn put_service_snapshot_and_operation(
@@ -119,6 +122,8 @@ impl Store for SharedStore {
         expected: SnapshotRevision,
         operation: &OperationRecord,
         prune_before_unix_seconds: u64,
+        records: &[ratahq_store::ContributionRecordWrite],
+        expected_record_count: u64,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         if self.block_service_put.load(Ordering::SeqCst) {
             pending::<()>().await;
@@ -131,21 +136,58 @@ impl Store for SharedStore {
                 expected,
                 operation,
                 prune_before_unix_seconds,
+                records,
+                expected_record_count,
             )
             .await?;
         if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
+            if self
+                .fail_reads_after_service_put
+                .swap(false, Ordering::SeqCst)
+            {
+                self.fail_service_reads.store(true, Ordering::SeqCst);
+            }
             return Err(StoreError::Backend {
                 reason: "injected lost atomic acknowledgement".to_owned(),
             });
         }
         Ok(outcome)
     }
+    async fn list_contribution_records(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
+        if let Some(rows) = self.contribution_records_override.lock().unwrap().as_ref() {
+            return Ok(rows.clone());
+        }
+        self.inner.list_contribution_records(operator).await
+    }
+
     async fn get_operation(
         &self,
         operator: &OperatorPrincipal,
         key: &OperationKey,
     ) -> Result<Option<OperationRecord>, StoreError> {
+        self.get_operation_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_service_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected unobservable operation read".to_owned(),
+            });
+        }
         self.inner.get_operation(operator, key).await
+    }
+    async fn get_operation_by_id(
+        &self,
+        operator: &OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, StoreError> {
+        self.get_operation_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_service_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected unobservable operation read".to_owned(),
+            });
+        }
+        self.inner.get_operation_by_id(operator, operation_id).await
     }
     async fn put_snapshot(&self, value: &ObservationSnapshot) -> Result<(), StoreError> {
         self.inner.put_snapshot(value).await
@@ -449,7 +491,6 @@ fn initial_management_authority() -> InitialManagementAuthority {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_operations: 128,
             max_assertion_replays: 128,
             max_tokens: 128,
         },
@@ -486,10 +527,254 @@ fn management_assertion() -> String {
 async fn initialized(store: SharedStore) -> PersistedService<SharedStore> {
     let mut service = PersistedService::start(config(), store).await.unwrap();
     service
-        .genesis(plan(), AttemptId::new(ATTEMPT).unwrap(), UnixSeconds(2_000))
+        .genesis(plan(), AttemptId::new(ATTEMPT).unwrap(), UnixSeconds(NOW))
         .await
         .unwrap();
     service
+}
+
+fn restart_jwt(client: &str, kid: &str, seed: u8, jti: &str) -> String {
+    let header = format!(r#"{{"alg":"EdDSA","kid":"{kid}","typ":"JWT"}}"#);
+    let claims = format!(
+        r#"{{"iss":"{client}","sub":"{client}","aud":"https://api.ratahq.test/v1/token","iat":{NOW},"exp":{},"jti":"{jti}"}}"#,
+        NOW + 120
+    );
+    let header = base64url(header.as_bytes());
+    let claims = base64url(claims.as_bytes());
+    let input = format!("{header}.{claims}");
+    let signature = signing_key(seed).sign(input.as_bytes());
+    format!("{input}.{}", base64url(&signature.to_bytes()))
+}
+
+async fn restart_token(
+    service: &mut PersistedService<SharedStore>,
+    client: &str,
+    kid: &str,
+    seed: u8,
+    jti: &str,
+    entropy: u8,
+) -> String {
+    let assertion = restart_jwt(client, kid, seed, jti);
+    service
+        .commit(|owner| {
+            owner.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: client,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &assertion,
+                },
+                TokenEntropy::from_csprng([entropy; 32]).unwrap(),
+                NOW,
+            )
+        })
+        .await
+        .unwrap()
+        .access_token
+}
+
+fn persist_02_claim() -> TypedContributionClaim {
+    TypedContributionClaim {
+        claim_id: "claim-poison-operation".to_owned(),
+        signal_type: "test:affirmation/v1".to_owned(),
+        evidence_kind: ContributionEvidenceKind::HumanTestimony,
+        category: ContributionClaimType::Affirmation,
+        origin: ContributionOrigin::Human,
+        envelope: ContributionClaimEnvelope {
+            actor: "actor".to_owned(),
+            subject: "subject".to_owned(),
+            protected_origin_attribution: "origin".to_owned(),
+            activity_context: "context".to_owned(),
+            witness_source: "source".to_owned(),
+            vantage: Some(TestimonyVantage::Direct),
+            authority: "authority".to_owned(),
+            audience_purpose: ContributionPurpose::LivingRecord,
+            evidence_uris: vec!["test://evidence/affirmation".to_owned()],
+            known_gaps: "none".to_owned(),
+            activity_at_unix_seconds: NOW - 10,
+            observed_at_unix_seconds: NOW - 9,
+            claimed_at_unix_seconds: NOW - 8,
+            book_open_at_unix_seconds: NOW - 20,
+            consent_grant_id: "grant".to_owned(),
+            consent_recipient: "recipient".to_owned(),
+            consent_period: ContributionPeriod {
+                starts_at_unix_seconds: NOW - 100,
+                ends_at_unix_seconds: NOW + 100,
+            },
+            contest_path: "contest".to_owned(),
+            sensitivity: ContributionSensitivity::MemberVisible,
+            processing_basis: "basis".to_owned(),
+            jurisdiction: "jurisdiction".to_owned(),
+            affected_parties: AffectedParties::Available(vec![]),
+            accountable_operator: "operator".to_owned(),
+        },
+        domain: None,
+        claim_text: None,
+        basis: None,
+        modifier: None,
+        stake: None,
+        outcome: None,
+        criteria: None,
+        role_label: None,
+        period: None,
+        assisted_by: None,
+        supersedes: None,
+        value: Some(serde_json::json!({"expression": "negative"})),
+        incentive_context: None,
+    }
+}
+
+fn projection_request() -> OwnerPresentedProjectionRequest {
+    OwnerPresentedProjectionRequest {
+        subject: "subject".to_owned(),
+        owner_presentation_grant_id: "grant".to_owned(),
+        purpose: ContributionPurpose::LivingRecord,
+        recipient: "recipient".to_owned(),
+        period: ContributionPeriod {
+            starts_at_unix_seconds: NOW - 100,
+            ends_at_unix_seconds: NOW + 100,
+        },
+        after_claim_id: None,
+        limit: None,
+    }
+}
+
+fn disable_consumer() -> ClientLifecycleCommand {
+    ClientLifecycleCommand {
+        idempotency_key: "restart-disable-consumer-01".to_owned(),
+        created_at_unix_seconds: NOW,
+        client_id: "client-consumer-restart".to_owned(),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        action: ClientLifecycleAction::DisableAuthority,
+    }
+}
+
+struct PoisonedConsumerFixture {
+    service: PersistedService<SharedStore>,
+    manager: String,
+    consumer: String,
+    onboard_operation_id: String,
+    claim_operation_id: String,
+}
+
+async fn poisoned_consumer_fixture(store: SharedStore) -> PoisonedConsumerFixture {
+    consumer_fixture(store, initial_management_authority()).await
+}
+
+async fn consumer_fixture(
+    store: SharedStore,
+    initial_authority: InitialManagementAuthority,
+) -> PoisonedConsumerFixture {
+    let mut service = initialized(store.clone()).await;
+    service
+        .commit(|owner| owner.install_initial_management_authority(initial_authority))
+        .await
+        .unwrap();
+    let manager = restart_token(
+        &mut service,
+        "client-management-restart",
+        "management-restart-key",
+        21,
+        "manager-poison-jti",
+        44,
+    )
+    .await;
+    let onboarded = service
+        .onboard_workload(
+            &manager,
+            ManagementOnboardingCommand {
+                idempotency_key: "restart-onboard-consumer-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: "application-consumer-restart".to_owned(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let consumer = restart_token(
+        &mut service,
+        "client-consumer-restart",
+        "consumer-restart-key",
+        22,
+        "consumer-poison-jti",
+        45,
+    )
+    .await;
+    let admitted = service
+        .submit_typed_claim(
+            &consumer,
+            SubmitTypedClaimCommand {
+                idempotency_key: "restart-typed-claim-key-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                claim: persist_02_claim(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    PoisonedConsumerFixture {
+        service,
+        manager,
+        consumer,
+        onboard_operation_id: onboarded.result.operation_id,
+        claim_operation_id: admitted.result.operation_id,
+    }
+}
+
+async fn assert_poisoned_business_reads(
+    service: &PersistedService<SharedStore>,
+    store: &SharedStore,
+    manager: &str,
+    consumer: &str,
+    onboard_operation_id: &str,
+    claim_operation_id: &str,
+) {
+    assert!(service.is_poisoned());
+    assert!(service.poison_flag().load(Ordering::SeqCst));
+    assert!(service.service().registry().genesis_disposition().is_some());
+    let calls = store.get_operation_calls.load(Ordering::SeqCst);
+    let consumer_operation = service
+        .get_consumer_operation::<TypedClaimResult>(
+            consumer,
+            claim_operation_id,
+            "trust-submit",
+            NOW,
+        )
+        .await;
+    let manager_operation = service
+        .get_consumer_operation::<OnboardingResult>(
+            manager,
+            onboard_operation_id,
+            "management-onboard",
+            NOW,
+        )
+        .await;
+    assert!(
+        matches!(consumer_operation, Err(ServiceError::Poisoned)),
+        "{consumer_operation:?}"
+    );
+    assert!(
+        matches!(manager_operation, Err(ServiceError::Poisoned)),
+        "{manager_operation:?}"
+    );
+    assert_eq!(
+        store.get_operation_calls.load(Ordering::SeqCst),
+        calls,
+        "poisoned GET operation must not read the store"
+    );
+    let projection =
+        service.owner_presented_passport_projection(consumer, projection_request(), NOW);
+    assert!(
+        matches!(projection, Err(ServiceError::Poisoned)),
+        "{projection:?}"
+    );
+    let dispute = service.contribution_dispute_state(consumer, "claim-poison-operation", NOW);
+    assert!(
+        matches!(dispute, Err(ServiceError::Poisoned)),
+        "{dispute:?}"
+    );
 }
 
 #[tokio::test]
@@ -561,24 +846,22 @@ async fn complete_service_state_is_atomic_and_durable() {
     ));
     store.fail_after_service_put.store(true, Ordering::SeqCst);
     restarted
-        .commit(|service| {
-            service.onboard_workload(
-                &token,
-                ManagementOnboardingCommand {
-                    idempotency_key: "restart-onboard-key-0001".to_owned(),
-                    created_at_unix_seconds: 2_000,
-                    application_id: "application-consumer-restart".to_owned(),
-                },
-                2_000,
-            )
-        })
+        .onboard_workload(
+            &token,
+            ManagementOnboardingCommand {
+                idempotency_key: "restart-onboard-key-0001".to_owned(),
+                created_at_unix_seconds: 2_000,
+                application_id: "application-consumer-restart".to_owned(),
+            },
+            2_000,
+        )
         .await
         .unwrap();
     assert_eq!(restarted.service().registry().application_count(), 2);
 }
 
 #[tokio::test]
-async fn concurrent_identical_operation_rehydrates_before_followup_command() {
+async fn overlapping_operation_retry_preserves_its_live_checkpoint() {
     let store = SharedStore::default();
     let mut first = initialized(store.clone()).await;
     first
@@ -606,22 +889,30 @@ async fn concurrent_identical_operation_rehydrates_before_followup_command() {
     let mut overlapping = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
+    let revision = overlapping.revision();
+    let checkpoint = overlapping.seal_state().unwrap().to_bytes().unwrap();
     let command = ManagementOnboardingCommand {
         idempotency_key: "concurrent-onboard-0001".to_owned(),
         created_at_unix_seconds: 2_000,
         application_id: "application-consumer-restart".to_owned(),
     };
     let original = first
-        .commit(|service| service.onboard_workload(&token, command.clone(), 2_000))
+        .onboard_workload(&token, command.clone(), 2_000)
         .await
         .unwrap();
     let replay = overlapping
-        .commit(|service| service.onboard_workload(&token, command, 2_000))
+        .onboard_workload(&token, command, 2_000)
         .await
         .unwrap();
     assert_eq!(original.result_bytes, replay.result_bytes);
-    assert_eq!(overlapping.revision(), first.revision());
-    overlapping.commit(|_| Ok(())).await.unwrap();
+    assert_eq!(overlapping.revision(), revision);
+    assert_eq!(
+        overlapping.seal_state().unwrap().to_bytes().unwrap(),
+        checkpoint
+    );
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.revision(), first.revision());
+    assert_eq!(restarted.service().registry().application_count(), 2);
     assert!(!overlapping.is_poisoned());
 }
 
@@ -678,6 +969,14 @@ async fn restart_revalidates_complete_authority_and_refuses_bad_composites() {
 async fn refused_cancelled_and_ambiguous_commands_preserve_one_lineage() {
     let store = SharedStore::default();
     let mut first = initialized(store.clone()).await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    // Genesis published the complete state at revision 1; that row is the whole lineage.
+    let genesis_row = store
+        .get_service_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(genesis_row.revision, SnapshotRevision(1));
 
     let refusal = first
         .commit(|_| -> Result<(), ServiceError> {
@@ -688,12 +987,14 @@ async fn refused_cancelled_and_ambiguous_commands_preserve_one_lineage() {
         .await;
     assert!(refusal.is_err());
     assert_eq!(first.revision(), Some(SnapshotRevision(1)));
-    assert!(
+    assert_eq!(
         store
-            .get_service_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+            .get_service_snapshot(&operator)
             .await
             .unwrap()
-            .is_none()
+            .unwrap(),
+        genesis_row,
+        "a refused command writes nothing"
     );
 
     store.block_service_put.store(true, Ordering::SeqCst);
@@ -706,12 +1007,14 @@ async fn refused_cancelled_and_ambiguous_commands_preserve_one_lineage() {
     drop(cancelled);
     assert!(first.is_poisoned());
     assert_eq!(first.revision(), Some(SnapshotRevision(1)));
-    assert!(
+    assert_eq!(
         store
-            .get_service_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+            .get_service_snapshot(&operator)
             .await
             .unwrap()
-            .is_none()
+            .unwrap(),
+        genesis_row,
+        "a cancelled command writes nothing"
     );
     store.block_service_put.store(false, Ordering::SeqCst);
 
@@ -730,4 +1033,548 @@ async fn refused_cancelled_and_ambiguous_commands_preserve_one_lineage() {
     assert_eq!(overlapping.revision(), Some(SnapshotRevision(2)));
     let restarted = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(restarted.revision(), Some(SnapshotRevision(2)));
+}
+
+#[tokio::test]
+async fn remediation_persist_02_unobservable_revocation_poisons_before_store_read() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let flag = fixture.service.poison_flag();
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(
+        fixture
+            .service
+            .get_consumer_operation::<TypedClaimResult>(
+                &fixture.consumer,
+                &fixture.claim_operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    store.fail_after_service_put.store(true, Ordering::SeqCst);
+    store
+        .fail_reads_after_service_put
+        .store(true, Ordering::SeqCst);
+    let manager = fixture.manager.clone();
+    let outcome = fixture
+        .service
+        .manage_client_lifecycle(&manager, disable_consumer(), NOW)
+        .await;
+    store.fail_after_service_put.store(false, Ordering::SeqCst);
+    store.fail_service_reads.store(false, Ordering::SeqCst);
+    assert!(
+        matches!(outcome, Err(ServiceError::PersistenceUnobservable { .. })),
+        "{outcome:?}"
+    );
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(Arc::ptr_eq(&flag, &fixture.service.poison_flag()));
+    assert_poisoned_business_reads(
+        &fixture.service,
+        &store,
+        &fixture.manager,
+        &fixture.consumer,
+        &fixture.onboard_operation_id,
+        &fixture.claim_operation_id,
+    )
+    .await;
+
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert!(!restarted.is_poisoned());
+    assert!(!restarted.poison_flag().load(Ordering::SeqCst));
+    assert!(
+        restarted
+            .get_consumer_operation::<OnboardingResult>(
+                &fixture.manager,
+                &fixture.onboard_operation_id,
+                "management-onboard",
+                NOW,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn remediation_persist_02_cancellation_revocation_poisons_before_store_read() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    store.block_service_put.store(true, Ordering::SeqCst);
+    let manager = fixture.manager.clone();
+    let mut cancelled = Box::pin(fixture.service.manage_client_lifecycle(
+        &manager,
+        disable_consumer(),
+        NOW,
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        cancelled.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+    drop(cancelled);
+    store.block_service_put.store(false, Ordering::SeqCst);
+    assert_poisoned_business_reads(
+        &fixture.service,
+        &store,
+        &fixture.manager,
+        &fixture.consumer,
+        &fixture.onboard_operation_id,
+        &fixture.claim_operation_id,
+    )
+    .await;
+
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert!(!restarted.is_poisoned());
+    assert!(
+        restarted
+            .get_consumer_operation::<TypedClaimResult>(
+                &fixture.consumer,
+                &fixture.claim_operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn remediation_persist_02_clean_restart_restores_authoritative_access() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    store.block_service_put.store(true, Ordering::SeqCst);
+    let manager = fixture.manager.clone();
+    let mut cancelled = Box::pin(fixture.service.manage_client_lifecycle(
+        &manager,
+        disable_consumer(),
+        NOW,
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        cancelled.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+    drop(cancelled);
+    assert!(fixture.service.is_poisoned());
+    store.block_service_put.store(false, Ordering::SeqCst);
+
+    let mut restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert!(!restarted.is_poisoned());
+    assert!(
+        restarted
+            .get_consumer_operation::<TypedClaimResult>(
+                &fixture.consumer,
+                &fixture.claim_operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let projection = restarted
+        .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+        .unwrap();
+    assert_eq!(projection.signals.len(), 1);
+    let restored = &projection.signals[0].claim;
+    assert_eq!(restored.signal_type, "test:affirmation/v1");
+    assert_eq!(
+        restored.value,
+        Some(serde_json::json!({"expression": "negative"}))
+    );
+    assert_eq!(
+        restored.envelope.protected_origin_attribution,
+        "tenant:tenant-management/application:application-consumer-restart"
+    );
+    assert_eq!(
+        restored.envelope.witness_source,
+        "application-consumer-restart"
+    );
+    restarted
+        .manage_client_lifecycle(&fixture.manager, disable_consumer(), NOW)
+        .await
+        .unwrap();
+    assert!(
+        restarted
+            .get_consumer_operation::<TypedClaimResult>(
+                &fixture.consumer,
+                &fixture.claim_operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        restarted
+            .get_consumer_operation::<OnboardingResult>(
+                &fixture.manager,
+                &fixture.onboard_operation_id,
+                "management-onboard",
+                NOW,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// SEC-05: a commit awaiting the store is poisoned *and* marked in flight (healthy work); a
+/// cancelled commit and an unobservable commit are poisoned without the marker (terminal); a
+/// successful install clears poison. Readiness distinguishes the two with these two flags.
+#[tokio::test]
+async fn remediation_sec_05_in_flight_marker_separates_pending_work_from_terminal_poison() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let poisoned = fixture.service.poison_flag();
+    let in_flight = fixture.service.commit_in_flight_flag();
+    assert!(!poisoned.load(Ordering::SeqCst));
+    assert!(!in_flight.load(Ordering::SeqCst));
+
+    // Pending: the store has not answered yet.
+    store.block_service_put.store(true, Ordering::SeqCst);
+    let manager = fixture.manager.clone();
+    let mut pending = Box::pin(fixture.service.manage_client_lifecycle(
+        &manager,
+        disable_consumer(),
+        NOW,
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(pending.as_mut().poll(&mut context), Poll::Pending));
+    assert!(
+        poisoned.load(Ordering::SeqCst),
+        "poison guards the await window"
+    );
+    assert!(
+        in_flight.load(Ordering::SeqCst),
+        "a pending durable write is healthy work, not terminal poison"
+    );
+
+    // Cancelled: poison stays, the in-flight marker is released by the guard.
+    drop(pending);
+    store.block_service_put.store(false, Ordering::SeqCst);
+    assert!(poisoned.load(Ordering::SeqCst));
+    assert!(!in_flight.load(Ordering::SeqCst));
+
+    // A clean restart, then an unobservable commit: terminal poison without the marker.
+    let mut restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let poisoned = restarted.poison_flag();
+    let in_flight = restarted.commit_in_flight_flag();
+    store.fail_after_service_put.store(true, Ordering::SeqCst);
+    store
+        .fail_reads_after_service_put
+        .store(true, Ordering::SeqCst);
+    let manager = fixture.manager.clone();
+    let outcome = restarted
+        .manage_client_lifecycle(&manager, disable_consumer(), NOW)
+        .await;
+    store.fail_after_service_put.store(false, Ordering::SeqCst);
+    store.fail_service_reads.store(false, Ordering::SeqCst);
+    assert!(
+        matches!(outcome, Err(ServiceError::PersistenceUnobservable { .. })),
+        "{outcome:?}"
+    );
+    assert!(poisoned.load(Ordering::SeqCst));
+    assert!(!in_flight.load(Ordering::SeqCst));
+
+    // A successful install clears poison and leaves nothing in flight.
+    let mut healthy = PersistedService::start(config(), store).await.unwrap();
+    let poisoned = healthy.poison_flag();
+    let in_flight = healthy.commit_in_flight_flag();
+    let manager = fixture.manager.clone();
+    healthy
+        .manage_client_lifecycle(&manager, disable_consumer(), NOW)
+        .await
+        .unwrap();
+    assert!(!poisoned.load(Ordering::SeqCst));
+    assert!(!in_flight.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn contribution_chain_refuses_altered_missing_or_extra_rows_without_writing() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let sealed = fixture.service.seal_state().unwrap();
+    let snapshot = store.get_service_snapshot(&operator).await.unwrap();
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let direct = ratahq_service::RataHqService::restore_sealed_with_records(
+        config(),
+        &sealed,
+        sealed.revision,
+        rows.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        direct
+            .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+            .unwrap(),
+        fixture
+            .service
+            .owner_presented_passport_projection(&fixture.consumer, projection_request(), NOW)
+            .unwrap()
+    );
+    let mut altered = rows.clone();
+    // Preserve valid JSON and recompute the row checksum: only the sealed chain can catch this.
+    altered[0].record_bytes.push(b' ');
+    altered[0].record_sha256 = ratahq_store::contribution_record_sha256(&altered[0].record_bytes);
+    let mut extra = rows.clone();
+    let mut appended = rows[0].clone();
+    appended.sequence += 1;
+    extra.push(appended);
+
+    for (name, corrupted) in [
+        ("altered", altered),
+        ("missing", Vec::new()),
+        ("extra", extra),
+    ] {
+        *store.contribution_records_override.lock().unwrap() = Some(corrupted.clone());
+        assert!(
+            matches!(
+                PersistedService::start(config(), store.clone()).await,
+                Err(ServiceError::StartRefused { .. })
+            ),
+            "{name} rows must refuse startup"
+        );
+        assert!(
+            matches!(
+                PersistedService::restore_sealed_state(config(), &store, &sealed).await,
+                Err(ServiceError::StartRefused { .. })
+            ),
+            "{name} rows must refuse explicit restore"
+        );
+        assert!(
+            matches!(
+                ratahq_service::RataHqService::restore_sealed_with_records(
+                    config(),
+                    &sealed,
+                    sealed.revision,
+                    corrupted.clone(),
+                ),
+                Err(ServiceError::StartRefused { .. })
+            ),
+            "{name} rows must refuse direct restore"
+        );
+        assert_eq!(
+            store.get_service_snapshot(&operator).await.unwrap(),
+            snapshot
+        );
+        assert_eq!(
+            store.list_contribution_records(&operator).await.unwrap(),
+            corrupted
+        );
+        assert_eq!(
+            store
+                .inner
+                .list_contribution_records(&operator)
+                .await
+                .unwrap(),
+            rows
+        );
+    }
+}
+
+#[tokio::test]
+async fn contribution_rows_without_a_complete_snapshot_refuse_start_and_restore() {
+    let source = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(source.clone()).await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let sealed = fixture.service.seal_state().unwrap();
+    let rows = source.list_contribution_records(&operator).await.unwrap();
+    let orphaned = SharedStore::default();
+    *orphaned.contribution_records_override.lock().unwrap() = Some(rows.clone());
+    assert!(matches!(
+        PersistedService::start(config(), orphaned.clone()).await,
+        Err(ServiceError::StartRefused { .. })
+    ));
+    assert!(matches!(
+        PersistedService::restore_sealed_state(config(), &orphaned, &sealed).await,
+        Err(ServiceError::StartRefused { .. })
+    ));
+    assert_eq!(
+        orphaned.get_service_snapshot(&operator).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        orphaned.list_contribution_records(&operator).await.unwrap(),
+        rows
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_contribution_success_installs_overlay() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    let mut claim = persist_02_claim();
+    claim.claim_id = "claim-after-lost-ack".to_owned();
+    let command = SubmitTypedClaimCommand {
+        idempotency_key: "restart-lost-ack-claim-01".to_owned(),
+        created_at_unix_seconds: NOW,
+        expected_participation_epoch: 1,
+        claim,
+    };
+    let consumer = fixture.consumer.clone();
+    let mut overlapping = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let overlapping_revision = overlapping.revision();
+    let overlapping_checkpoint = overlapping.seal_state().unwrap().to_bytes().unwrap();
+    // Exact readback after a lost acknowledgement must commit the new index, not merely its seal.
+    store.fail_after_service_put.store(true, Ordering::SeqCst);
+    let original = fixture
+        .service
+        .submit_typed_claim(&consumer, command.clone(), NOW)
+        .await
+        .unwrap();
+    // A stored-result retry is read-only, even for an overlapping handle with a stale checkpoint.
+    let replay = overlapping
+        .submit_typed_claim(&consumer, command, NOW)
+        .await
+        .unwrap();
+    assert_eq!(replay.result_bytes, original.result_bytes);
+    assert_eq!(overlapping.revision(), overlapping_revision);
+    assert_eq!(
+        overlapping.seal_state().unwrap().to_bytes().unwrap(),
+        overlapping_checkpoint
+    );
+    assert_eq!(
+        overlapping
+            .owner_presented_passport_projection(&consumer, projection_request(), NOW)
+            .unwrap()
+            .signals
+            .iter()
+            .map(|signal| signal.claim.claim_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["claim-poison-operation"]
+    );
+    let durable_rows = store.list_contribution_records(&operator).await.unwrap();
+    assert_eq!(durable_rows.len(), 2);
+    assert_eq!(durable_rows[0], rows[0]);
+    let restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    for service in [&fixture.service, &restarted] {
+        assert_eq!(
+            service
+                .owner_presented_passport_projection(&consumer, projection_request(), NOW)
+                .unwrap()
+                .signals
+                .iter()
+                .map(|signal| signal.claim.claim_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claim-after-lost-ack", "claim-poison-operation"]
+        );
+    }
+    assert_eq!(
+        store.list_contribution_records(&operator).await.unwrap(),
+        durable_rows
+    );
+}
+
+#[tokio::test]
+async fn sealed_authority_size_is_flat_between_consecutive_admissions() {
+    const ADMISSIONS: usize = 64;
+    let store = SharedStore::default();
+    let mut fixture = consumer_fixture(store.clone(), initial_management_authority()).await;
+    let mut retained = Vec::new();
+    let mut measured_size = None;
+    for index in 0..ADMISSIONS {
+        let mut claim = persist_02_claim();
+        claim.claim_id = format!("sealed-size-claim-{index:02}");
+        claim.envelope.known_gaps = "x".repeat(if index % 2 == 0 { 16 } else { 4_096 });
+        let command = SubmitTypedClaimCommand {
+            idempotency_key: format!("sealed-size-admission-{index:02}"),
+            created_at_unix_seconds: NOW,
+            expected_participation_epoch: 1,
+            claim,
+        };
+        let result = fixture
+            .service
+            .submit_typed_claim(&fixture.consumer, command.clone(), NOW)
+            .await
+            .unwrap();
+        retained.push((command, result));
+        // Compare two-digit chain counts and revisions, avoiding JSON integer-width changes.
+        // All commands share NOW: no operation can age out or be pruned during this journey.
+        if index >= 8 {
+            let seal = fixture.service.seal_state().unwrap();
+            let size = (seal.client_authority.len(), seal.to_bytes().unwrap().len());
+            assert_eq!(*measured_size.get_or_insert(size), size);
+        }
+    }
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let rows = store.list_contribution_records(&operator).await.unwrap();
+    assert_eq!(rows.len(), ADMISSIONS + 1);
+    assert!(rows[2].record_bytes.len() > rows[1].record_bytes.len() + 4_000);
+    let mut restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let revision = restarted.revision();
+    let snapshot = store.get_service_snapshot(&operator).await.unwrap();
+    for (command, original) in retained {
+        let stored = restarted
+            .get_consumer_operation::<TypedClaimResult>(
+                &fixture.consumer,
+                &original.result.operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.result_bytes, original.result_bytes);
+        let replay = restarted
+            .submit_typed_claim(&fixture.consumer, command.clone(), NOW)
+            .await
+            .unwrap();
+        assert_eq!(replay.result_bytes, original.result_bytes);
+        assert_eq!(restarted.revision(), revision);
+        let mut changed = command;
+        changed.claim.envelope.known_gaps = "different valid claim meaning".to_owned();
+        assert!(matches!(
+            restarted
+                .submit_typed_claim(&fixture.consumer, changed, NOW)
+                .await,
+            Err(ServiceError::ConsumerRefused {
+                code: "idempotency-conflict",
+                ..
+            })
+        ));
+    }
+    assert_eq!(
+        store.get_service_snapshot(&operator).await.unwrap(),
+        snapshot
+    );
+    assert_eq!(
+        store.list_contribution_records(&operator).await.unwrap(),
+        rows
+    );
+    let mut request = projection_request();
+    request.limit = Some(u16::try_from(ADMISSIONS + 1).unwrap());
+    let projection = restarted
+        .owner_presented_passport_projection(&fixture.consumer, request, NOW)
+        .unwrap();
+    let expected_claims = std::iter::once("claim-poison-operation".to_owned())
+        .chain((0..ADMISSIONS).map(|index| format!("sealed-size-claim-{index:02}")))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        projection
+            .signals
+            .iter()
+            .map(|signal| signal.claim.claim_id.clone())
+            .collect::<Vec<_>>(),
+        expected_claims
+    );
 }

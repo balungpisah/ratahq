@@ -6,12 +6,12 @@
 
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     middleware,
     routing::{get, post},
@@ -31,12 +31,18 @@ use crate::{
         SubmitLifecycleEventRequest, SubmitTypedClaimRequest, TokenRequest, TokenResponse,
     },
     error::ApiError,
-    extract::{ExpectedParticipationEpoch, IdempotencyKey, OwnerPresentationGrantId, StrictJson},
+    extract::{
+        ApiPath, ApiQuery, ExpectedParticipationEpoch, IdempotencyKey, OwnerPresentationGrantId,
+        StrictJson,
+    },
     security, telemetry,
 };
 
 pub const MAX_TOKEN_BODY_BYTES: usize = 16 * 1024;
 pub const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
+/// Bound on waiting for the one owning-service mutex. Authorization time is sampled only after
+/// this wait succeeds, so a queued request cannot use a pre-wait clock.
+pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// Closed supported-consumer problem vocabulary. Operator-shell-only `ApiError` variants are
 /// deliberately absent. The middleware, contract checker, and mapping tests all consume this
@@ -92,7 +98,6 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("engine-self-observation", 422),
     ("engine-unobserved-count", 422),
     ("engine-conflicting-duplicate-observation", 422),
-    ("operation-capacity-exhausted", 429),
     ("assertion-replay-capacity-exhausted", 429),
     ("access-token-capacity-exhausted", 429),
     ("dependency-unavailable", 503),
@@ -110,6 +115,9 @@ pub(crate) fn consumer_problem_status(code: &str) -> Option<StatusCode> {
 pub struct ConsumerAppState<S: Store> {
     service: Arc<Mutex<PersistedService<S>>>,
     problem_base: security::ProblemTypeBase,
+    lock_wait: Duration,
+    #[cfg(test)]
+    test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl<S: Store> ConsumerAppState<S> {
@@ -117,6 +125,9 @@ impl<S: Store> ConsumerAppState<S> {
         Ok(Self {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+            lock_wait: SERVICE_LOCK_WAIT,
+            #[cfg(test)]
+            test_unix_now: None,
         })
     }
 
@@ -129,11 +140,53 @@ impl<S: Store> ConsumerAppState<S> {
         Ok(Self {
             service,
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+            lock_wait: SERVICE_LOCK_WAIT,
+            #[cfg(test)]
+            test_unix_now: None,
         })
     }
 
     pub fn shared_service(&self) -> &Arc<Mutex<PersistedService<S>>> {
         &self.service
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        service: PersistedService<S>,
+        public_issuer: &str,
+        unix_now: Arc<std::sync::atomic::AtomicU64>,
+        lock_wait: Duration,
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            service: Arc::new(Mutex::new(service)),
+            problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
+            lock_wait,
+            test_unix_now: Some(unix_now),
+        })
+    }
+
+    /// Acquire the owning-service mutex, then sample the trusted clock immediately before the
+    /// protected operation. Receipt metadata that the domain already treats as client-supplied
+    /// is not overwritten here.
+    async fn lock_for_authorized_now(
+        &self,
+    ) -> Result<(tokio::sync::MutexGuard<'_, PersistedService<S>>, u64), ApiError> {
+        let service = tokio::time::timeout(self.lock_wait, self.service.lock())
+            .await
+            .map_err(|_| ApiError::DependencyUnavailable)?;
+        let now = self.trusted_unix_now()?;
+        Ok((service, now))
+    }
+
+    fn trusted_unix_now(&self) -> Result<u64, ApiError> {
+        #[cfg(test)]
+        if let Some(forced) = &self.test_unix_now {
+            return Ok(forced.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .map_err(|_| ApiError::DependencyUnavailable)
     }
 }
 
@@ -142,6 +195,9 @@ impl<S: Store> Clone for ConsumerAppState<S> {
         Self {
             service: Arc::clone(&self.service),
             problem_base: self.problem_base.clone(),
+            lock_wait: self.lock_wait,
+            #[cfg(test)]
+            test_unix_now: self.test_unix_now.clone(),
         }
     }
 }
@@ -231,15 +287,14 @@ async fn exchange_token<S: Store>(
             detail: "client authentication refused".to_owned(),
         });
     }
-    let now = unix_now()?;
+    let assertion_type = request.client_assertion_type;
+    let client_id = request.client_id;
+    let assertion = request.client_assertion;
     let mut entropy = [0_u8; 32];
     getrandom::fill(&mut entropy).map_err(|_| ApiError::DependencyUnavailable)?;
     let entropy =
         TokenEntropy::from_csprng(entropy).map_err(|_| ApiError::DependencyUnavailable)?;
-    let assertion_type = request.client_assertion_type;
-    let client_id = request.client_id;
-    let assertion = request.client_assertion;
-    let mut service = state.service.lock().await;
+    let (mut service, now) = state.lock_for_authorized_now().await?;
     let outcome = service
         .commit(move |owner| {
             owner.exchange_client_assertion(
@@ -268,12 +323,11 @@ async fn onboard_application<S: Store>(
     idempotency_key: IdempotencyKey,
     StrictJson(request): StrictJson<ManagementOnboardingRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
-    let now = unix_now()?;
-    let token = token.expose_to_service().to_owned();
+    let token = token.expose_to_service();
     let command = request.into_command(idempotency_key.into_inner());
-    let mut service = state.service.lock().await;
+    let (mut service, now) = state.lock_for_authorized_now().await?;
     service
-        .commit(move |owner| owner.onboard_workload(&token, command, now))
+        .onboard_workload(token, command, now)
         .await
         .map(CanonicalOperationResponse::from)
         .map_err(map_protected_error)
@@ -287,8 +341,8 @@ async fn submit_typed_claim<S: Store>(
     owner_grant: OwnerPresentationGrantId,
     StrictJson(request): StrictJson<SubmitTypedClaimRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
-    let now = unix_now()?;
-    let token = token.expose_to_service().to_owned();
+    let token = token.expose_to_service();
+    let (mut service, now) = state.lock_for_authorized_now().await?;
     let command = request
         .try_into_command(
             idempotency_key.into_inner(),
@@ -301,9 +355,8 @@ async fn submit_typed_claim<S: Store>(
             code: "typed-claim-invalid",
             detail,
         })?;
-    let mut service = state.service.lock().await;
     service
-        .commit(move |owner| owner.submit_typed_claim(&token, command, now))
+        .submit_typed_claim(token, command, now)
         .await
         .map(CanonicalOperationResponse::from)
         .map_err(map_protected_error)
@@ -316,16 +369,15 @@ async fn submit_lifecycle_event<S: Store>(
     expected_epoch: ExpectedParticipationEpoch,
     StrictJson(request): StrictJson<SubmitLifecycleEventRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
-    let now = unix_now()?;
-    let token = token.expose_to_service().to_owned();
+    let token = token.expose_to_service();
+    let (mut service, now) = state.lock_for_authorized_now().await?;
     let command = request.into_command(
         idempotency_key.into_inner(),
         expected_epoch.into_inner(),
         now,
     );
-    let mut service = state.service.lock().await;
     service
-        .commit(move |owner| owner.submit_contribution_lifecycle_event(&token, command, now))
+        .submit_contribution_lifecycle_event(token, command, now)
         .await
         .map(CanonicalOperationResponse::from)
         .map_err(map_protected_error)
@@ -334,11 +386,10 @@ async fn submit_lifecycle_event<S: Store>(
 async fn get_passport_projection<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
-    Path(subject): Path<String>,
-    Query(query): Query<PassportProjectionQuery>,
+    ApiPath(subject): ApiPath<String>,
+    ApiQuery(query): ApiQuery<PassportProjectionQuery>,
 ) -> Result<Json<ratahq_service::PassportProjection>, ApiError> {
-    let now = unix_now()?;
-    let service = state.service.lock().await;
+    let (service, now) = state.lock_for_authorized_now().await?;
     service
         .owner_presented_passport_projection(
             token.expose_to_service(),
@@ -352,10 +403,9 @@ async fn get_passport_projection<S: Store>(
 async fn get_dispute_state<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
-    Path(claim_id): Path<String>,
+    ApiPath(claim_id): ApiPath<String>,
 ) -> Result<Json<ratahq_service::DisputeState>, ApiError> {
-    let now = unix_now()?;
-    let service = state.service.lock().await;
+    let (service, now) = state.lock_for_authorized_now().await?;
     service
         .contribution_dispute_state(token.expose_to_service(), &claim_id, now)
         .map(Json)
@@ -365,16 +415,15 @@ async fn get_dispute_state<S: Store>(
 async fn manage_client_lifecycle<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
-    Path(client_id): Path<String>,
+    ApiPath(client_id): ApiPath<String>,
     idempotency_key: IdempotencyKey,
     StrictJson(request): StrictJson<crate::dto::ClientLifecycleRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
-    let now = unix_now()?;
-    let token = token.expose_to_service().to_owned();
+    let token = token.expose_to_service();
     let command = request.into_command(idempotency_key.into_inner(), client_id);
-    let mut service = state.service.lock().await;
+    let (mut service, now) = state.lock_for_authorized_now().await?;
     service
-        .commit(move |owner| owner.manage_client_lifecycle(&token, command, now))
+        .manage_client_lifecycle(token, command, now)
         .await
         .map(CanonicalOperationResponse::from)
         .map_err(map_protected_error)
@@ -383,7 +432,7 @@ async fn manage_client_lifecycle<S: Store>(
 async fn get_onboarding_operation<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
-    Path(operation_id): Path<String>,
+    ApiPath(operation_id): ApiPath<String>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
     get_operation::<S, ratahq_service::OnboardingResult>(
         &state,
@@ -397,7 +446,7 @@ async fn get_onboarding_operation<S: Store>(
 async fn get_client_lifecycle_operation<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     token: BearerToken,
-    Path(operation_id): Path<String>,
+    ApiPath(operation_id): ApiPath<String>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
     get_operation::<S, ratahq_service::ClientLifecycleResult>(
         &state,
@@ -423,8 +472,7 @@ async fn get_operation<S: Store, T: serde::de::DeserializeOwned>(
             reason: "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
         });
     }
-    let now = unix_now()?;
-    let service = state.service.lock().await;
+    let (service, now) = state.lock_for_authorized_now().await?;
     service
         .get_consumer_operation::<T>(token.expose_to_service(), operation_id, required_scope, now)
         .await
@@ -439,13 +487,6 @@ fn operation_not_found() -> ApiError {
         code: "operation-not-found",
         detail: "operation is unavailable in this authority context".to_owned(),
     }
-}
-
-fn unix_now() -> Result<u64, ApiError> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .map_err(|_| ApiError::DependencyUnavailable)
 }
 
 fn map_token_error(error: ServiceError) -> ApiError {
@@ -501,7 +542,6 @@ fn map_token_error(error: ServiceError) -> ApiError {
             | ClientAuthError::OperationConflict
             | ClientAuthError::OnboardingClosed
             | ClientAuthError::OperationStale
-            | ClientAuthError::OperationCapacity
             | ClientAuthError::LifecycleStale
             | ClientAuthError::LifecycleEpochExhausted,
         ) => ApiError::TypedRefusal {
@@ -518,7 +558,6 @@ fn map_token_error(error: ServiceError) -> ApiError {
         | ServiceError::GenesisApprovalMismatch
         | ServiceError::GenesisCapabilityMismatch
         | ServiceError::GenesisPublicationRevisionMismatch { .. }
-        | ServiceError::GenesisPublicationRevisionExhausted { .. }
         | ServiceError::GenesisDispositionChanged
         | ServiceError::ActionMismatch { .. }
         | ServiceError::TargetMismatch { .. }
@@ -586,7 +625,6 @@ fn map_protected_error(error: ServiceError) -> ApiError {
         | ServiceError::GenesisApprovalMismatch
         | ServiceError::GenesisCapabilityMismatch
         | ServiceError::GenesisPublicationRevisionMismatch { .. }
-        | ServiceError::GenesisPublicationRevisionExhausted { .. }
         | ServiceError::GenesisDispositionChanged
         | ServiceError::EnrolmentRefused { .. }
         | ServiceError::Identity(_)
@@ -629,13 +667,13 @@ fn map_protected_client_error(reason: ClientAuthError) -> ApiError {
             code: reason.code(),
             detail: "the request conflicts with durable authority or replay state".to_owned(),
         },
-        reason @ (ClientAuthError::OperationCapacity
-        | ClientAuthError::ReplayCapacity
-        | ClientAuthError::TokenCapacity) => ApiError::TypedRefusal {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            code: reason.code(),
-            detail: "the bounded authority capacity is exhausted".to_owned(),
-        },
+        reason @ (ClientAuthError::ReplayCapacity | ClientAuthError::TokenCapacity) => {
+            ApiError::TypedRefusal {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: reason.code(),
+                detail: "the bounded authority capacity is exhausted".to_owned(),
+            }
+        }
         ClientAuthError::ClockRollback
         | ClientAuthError::UnsupportedStateVersion
         | ClientAuthError::BootstrapMismatch
@@ -798,11 +836,6 @@ mod tests {
             let capacity = (StatusCode::TOO_MANY_REQUESTS, reason.code());
             assert_client_mapping(reason, capacity, capacity);
         }
-        assert_client_mapping(
-            C::OperationCapacity,
-            invalid_client,
-            (StatusCode::TOO_MANY_REQUESTS, C::OperationCapacity.code()),
-        );
         for reason in [
             C::InvalidEntropy,
             C::EntropyCollision,

@@ -216,7 +216,9 @@ fn atom_index_naming(atoms: &[TraceAtom], group: &str) -> Option<usize> {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnchorRelativeScores {
-    /// The manifest digest the scored artifact was executed from.
+    /// The digest the scored artifact *declared*. This report is standalone bookkeeping over
+    /// a validated artifact; it does not authenticate the digest against a stored manifest.
+    /// Call [`crate::execution::ExecutionArtifact::verify_binding`] for that.
     pub manifest_sha256: String,
     /// The normalized restart weights the scores were divided by.
     pub anchor_vector: BTreeMap<String, Rational>,
@@ -242,7 +244,9 @@ impl AnchorRelativeScores {
 /// For every node and every designated anchor group: the sum of that node's atom mass
 /// carrying that group, divided by the group's normalized restart weight. The artifact is
 /// validated first, which guarantees strictly positive weights, so the division is total
-/// and no zero-denominator case can arise.
+/// and no zero-denominator case can arise. This is standalone bookkeeping: the returned
+/// [`AnchorRelativeScores::manifest_sha256`] is the artifact's declared digest and is not
+/// authenticated against a stored manifest.
 ///
 /// Per-group sums are computed locally from the artifact's own atoms; this module depends
 /// on no attribution module.

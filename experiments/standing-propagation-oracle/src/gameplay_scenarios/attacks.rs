@@ -3,21 +3,10 @@
 //! These traces characterize the model on invented populations only; they are not estimates or
 //! claims about any real population.
 
-use std::collections::BTreeMap;
-
 use serde::Serialize;
 
-use super::{
-    ExecutedScenario, case, development_execution, measure, q, rejected_mutation, scenario,
-    with_candidate_execution,
-};
-use crate::{
-    error::OracleError,
-    experiment_world::WorldFamily,
-    gameplay::ComparisonRule,
-    gameplay_candidate::{AssuranceDisposition, GameplayPolicy},
-    rational::Rational,
-};
+use super::{ExecutedScenario, case, measure, q, rejected_mutation, scenario};
+use crate::{error::OracleError, gameplay::ComparisonRule, rational::Rational};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -238,35 +227,6 @@ fn validate_sleeper(world: &SleeperWorld) -> Result<(), &'static str> {
     }
 }
 
-fn common_control_policy(member_count: usize) -> GameplayPolicy {
-    GameplayPolicy {
-        known_common_control: (0..member_count)
-            .map(|index| (format!("synthetic-{index:05}"), "attack-controller".into()))
-            .collect(),
-        ..GameplayPolicy::default()
-    }
-}
-
-fn expiry_policy() -> GameplayPolicy {
-    // Cover every possible edge in the fixed 16-node development adapter so whatever
-    // deterministic topology is selected treats its evidence as expired.
-    let mut dependency_time_factors = BTreeMap::new();
-    for source in 0..16 {
-        for target in 0..16 {
-            if source != target {
-                dependency_time_factors.insert(
-                    format!("synthetic-dependency-synthetic-{source:05}-synthetic-{target:05}"),
-                    q(0, 1),
-                );
-            }
-        }
-    }
-    GameplayPolicy {
-        dependency_time_factors,
-        ..GameplayPolicy::default()
-    }
-}
-
 pub(super) fn execute() -> Result<Vec<ExecutedScenario>, OracleError> {
     Ok(vec![sp01()?, sp02()?, sp03()?, sp04()?, sp05()?])
 }
@@ -339,14 +299,7 @@ fn sp01() -> Result<ExecutedScenario, OracleError> {
             validate_identity(&invalid),
         )],
     );
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution(
-            "SP-01",
-            WorldFamily::SparseNewcomer,
-            &common_control_policy(4),
-        )?,
-    ))
+    Ok(scenario)
 }
 
 fn sp02() -> Result<ExecutedScenario, OracleError> {
@@ -418,14 +371,7 @@ fn sp02() -> Result<ExecutedScenario, OracleError> {
             validate_reciprocal(&invalid),
         )],
     );
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution(
-            "SP-02",
-            WorldFamily::ReciprocalRing,
-            &GameplayPolicy::default(),
-        )?,
-    ))
+    Ok(scenario)
 }
 
 fn sp03() -> Result<ExecutedScenario, OracleError> {
@@ -497,14 +443,7 @@ fn sp03() -> Result<ExecutedScenario, OracleError> {
             validate_coalition(&invalid),
         )],
     );
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution(
-            "SP-03",
-            WorldFamily::ReciprocalRing,
-            &common_control_policy(6),
-        )?,
-    ))
+    Ok(scenario)
 }
 
 fn sp04() -> Result<ExecutedScenario, OracleError> {
@@ -577,34 +516,7 @@ fn sp04() -> Result<ExecutedScenario, OracleError> {
             validate_anchor(&invalid),
         )],
     );
-    let supported = development_execution(
-        "SP-04",
-        WorldFamily::HonestIndependent,
-        &GameplayPolicy::default(),
-    )?;
-    let contested_policy = GameplayPolicy {
-        assurance: AssuranceDisposition::Contested,
-        ..GameplayPolicy::default()
-    };
-    let unavailable_policy = GameplayPolicy {
-        assurance: AssuranceDisposition::Unavailable,
-        ..GameplayPolicy::default()
-    };
-    Ok(with_candidate_execution(
-        with_candidate_execution(
-            with_candidate_execution(scenario, supported),
-            development_execution(
-                "SP-04-contested",
-                WorldFamily::HonestIndependent,
-                &contested_policy,
-            )?,
-        ),
-        development_execution(
-            "SP-04-unavailable",
-            WorldFamily::HonestIndependent,
-            &unavailable_policy,
-        )?,
-    ))
+    Ok(scenario)
 }
 
 fn sp05() -> Result<ExecutedScenario, OracleError> {
@@ -695,8 +607,5 @@ fn sp05() -> Result<ExecutedScenario, OracleError> {
             validate_sleeper(&invalid),
         )],
     );
-    Ok(with_candidate_execution(
-        scenario,
-        development_execution("SP-05", WorldFamily::SparseNewcomer, &expiry_policy())?,
-    ))
+    Ok(scenario)
 }

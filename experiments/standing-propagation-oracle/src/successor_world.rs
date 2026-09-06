@@ -948,6 +948,9 @@ pub(crate) fn generate_claimed_campaign_heldout_world(
     if pair.split != SplitIdentity::HeldOut {
         return Err("claimed-campaign constructor accepts only the held-out split".into());
     }
+    claim
+        .ensure_currently_live()
+        .map_err(|error| error.to_string())?;
     let implementation_commit = match &pair.implementation {
         ImplementationIdentity::Frozen(commit) => commit.as_str(),
         ImplementationIdentity::PreFreezePlaceholder => {

@@ -44,7 +44,6 @@
     "lifecycle-transition-invalid",
     "method-not-allowed",
     "not-found",
-    "operation-capacity-exhausted",
     "operation-not-found",
     "owner-presentation-refused",
     "participation-epoch-mismatch",

@@ -15,12 +15,14 @@
 //! authorization. The separation is enforced by types: the fact struct has no field for a
 //! canonical subject, a permission, a role, a score, or a provider attribute; it has no
 //! public constructor; and the only subject identity anywhere in this crate is a
-//! per-application digest that cannot be reversed or correlated across applications.
+//! per-application digest. Unkeyed handles are not dictionary-resistant against known
+//! subject IDs; keyed derivation is available when that property is required. See
+//! [`SubjectBinding`].
 //!
 //! A fact is also **not a standing capability**. It is not `Clone`, it is minted by consuming
 //! a single-use admitted provider assertion, it is spent exactly once against the issuing
-//! [`SessionAuthority`]'s own [`FactConsumptionLedger`], it records the session epoch of its
-//! family at mint time and refuses to issue once that epoch has advanced, it expires against a
+//! [`SessionAuthority`]'s own [`FactConsumptionLedger`], it records both family epochs at
+//! mint time and refuses to issue once either family has advanced, it expires against a
 //! declared maximum age, and its provider route and profile agreement are re-derived from live
 //! configuration at the moment a session is minted. Revoking a subject's sessions therefore
 //! also invalidates the evidence that would mint replacements.
@@ -33,14 +35,15 @@
 //! [`ProviderAssertion`] is a plain struct with public fields: any code in this process can
 //! write `verification_outcome: VerifiedByExternalVerifier` and invent a
 //! `verifier_evidence_digest`. Sibling code **without** the route's configured adapter
-//! verifying key cannot mint a [`VerifiedProviderAssertion`]: [`ProviderRoute::accept`]
-//! requires a domain-separated ed25519 signature. A [`RecoveryFactor`](recovery::RecoveryFactor)
-//! is an enum variant: naming [`recovery::RecoveryFactor::AdditionalPasskey`] without a
-//! consumed [`VerifiedProviderAssertion`] is not expressible through
-//! [`recovery::RecoveryCeremony::challenge_verified`]. **This crate verifies no provider
-//! protocol signature, no token, no PKCE verifier, no `state`/`nonce` challenge, and no
-//! attestation, and it verifies no recovery factor except the passkey path above.** It
-//! bounds and shapes what such an assertion may yield; it does not establish that it is true.
+//! verifying key cannot mint a [`VerifiedProviderAssertion`]:
+//! [`ProviderRoute::accept`] requires a domain-separated ed25519 signature.
+//! [`recovery::RecoveryFactor::AdditionalPasskey`] is accepted only when
+//! [`recovery::RecoveryCeremony::challenge_factors`] consumes an admitted assertion whose
+//! provider-scoped credential was independently enrolled to the exact subject/application/live
+//! epoch pair in [`SessionAuthority`]. **This crate verifies no provider protocol signature,
+//! token, PKCE verifier, `state`/`nonce` challenge, or attestation, and it verifies no recovery
+//! factor except that passkey ownership path.** It bounds and shapes what such an assertion may
+//! yield; it does not establish that the provider report is true.
 //! Closing this requires a real provider verifier and real factor verifiers, owned outside
 //! this crate. They do not exist yet.
 //!
@@ -63,7 +66,7 @@
 //! An opaque 256-bit identifier whose digest indexes an authoritative server-side record.
 //! The record's canonical [`SessionClaim`] carries a domain-separated ed25519 signature over
 //! the subject binding, application, tenant, assurance profile, factor class, issuing fact
-//! digest, issue and absolute expiry, idle bound, session epoch and signing-key identity.
+//! digest, issue and absolute expiry, idle bound, both family epochs and signing-key identity.
 //!
 //! The signature is an integrity binding on the server's own record, **not** a
 //! self-contained authority artifact: [`SessionAuthority::verify`] reads the live
@@ -104,10 +107,10 @@
 //! - It performs **no** provider cryptography. OIDC code exchange, nonce/PKCE/state
 //!   handling, JWKS freshness, mix-up defense, and WebAuthn signature/origin/challenge
 //!   checks live outside this crate and are modelled as an explicit boundary.
-//! - It has **no** persistence. The session store, revocation state and journal are
-//!   deterministic in-memory structures; the selected PostgreSQL session record, the keyed
-//!   HMAC lookup verifier under a rotating key, and the measured revocation-propagation
-//!   bound are a later wave.
+//! - It has **no database persistence**. The owning service can persist and restore a signed
+//!   [`SealedAuthoritySnapshot`], but storage and serialization of live mutation are outside
+//!   this crate. The selected PostgreSQL session record, keyed HMAC lookup verifier under a
+//!   rotating key, and measured revocation-propagation bound remain a later wave.
 //! - It does **not** replace `ratahq-api`'s interim operator token. That gate remains what
 //!   its own author documented it to be: not the selected authentication stack.
 //! - It implements **no** root-transition semantics, membership or participation cuts,
@@ -131,29 +134,31 @@ pub mod session;
 pub use assurance::{AssuranceCatalog, AssuranceCatalogWire, AssuranceProfile, StepUpBoundary};
 pub use authority_snapshot::{
     AuthoritySnapshotSigner, AuthoritySnapshotVerifyingKey,
-    SESSION_AUTHORITY_SNAPSHOT_SIGNING_DOMAIN, SealedAuthoritySnapshot,
+    SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION, SESSION_AUTHORITY_SNAPSHOT_SIGNING_DOMAIN,
+    SealedAuthoritySnapshot,
 };
 pub use domain::{
     ApplicationId, AssuranceProfileId, CeremonyId, CredentialHandle, FactorClass, ProviderIssuerId,
-    ProviderNamespaceId, RecoveryAttemptId, SUBJECT_BINDING_DOMAIN, SessionEpoch, SigningKeyId,
-    SubjectBinding, SubjectBindingHandle, TenantId, UnixSeconds,
+    ProviderNamespaceId, RecoveryAttemptId, SUBJECT_BINDING_DOMAIN, SUBJECT_BINDING_KEYED_DOMAIN,
+    SessionEpoch, SigningKeyId, SubjectBinding, SubjectBindingHandle, SubjectBindingKey, TenantId,
+    UnixSeconds,
 };
 pub use error::AuthnError;
 pub use fact::{
-    AUTHENTICATION_FACT_DIGEST_DOMAIN, AccountControlFact, AuthenticationFact,
-    FactConsumptionLedger, FactOrigin,
+    AUTHENTICATION_FACT_DIGEST_DOMAIN, AUTHENTICATION_FACT_SCHEMA_VERSION, AccountControlFact,
+    AuthenticationFact, FactConsumptionLedger, FactOrigin,
 };
 pub use journal::{
     AUTHN_JOURNAL_DIGEST_DOMAIN, AUTHN_JOURNAL_GENESIS, AuthnEvent, AuthnEventKind, AuthnJournal,
 };
 pub use provider::{
     AdapterSigner, AssertionRejection, PROVIDER_ASSERTION_SCHEMA_VERSION,
-    PROVIDER_ASSERTION_SIGNING_DOMAIN, ProviderAssertion, ProviderRoute, ProviderRouteRegistry,
-    ProviderRouteWire, ProviderVerificationOutcome, VerifiedProviderAssertion,
+    PROVIDER_ASSERTION_SIGNING_DOMAIN, PROVIDER_ROUTE_IDENTITY_DOMAIN, ProviderAssertion,
+    ProviderRoute, ProviderRouteRegistry, ProviderRouteWire, ProviderVerificationOutcome,
+    VerifiedProviderAssertion,
 };
 pub use recovery::{
-    ChallengedRecoveryFactors, RecoveryAttempt, RecoveryCeremony, RecoveryFactor, RecoveryPolicy,
-    RecoveryState,
+    RecoveryAttempt, RecoveryCeremony, RecoveryFactor, RecoveryPolicy, RecoveryState,
 };
 pub use session::{
     IssuedSession, RevocationCause, RevocationState, SESSION_CLAIM_SCHEMA_VERSION,

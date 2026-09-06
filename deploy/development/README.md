@@ -6,6 +6,14 @@ PostgreSQL and observability traffic remain on an internal Docker network. Priva
 generated and retained by each workload; they never enter the repository, bootstrap document,
 server, or proxy.
 
+The host (`cx23`: 2 vCPU, 4 GB, no swap) is small, so every service declares a memory and PID
+ceiling (API 1 GiB, PostgreSQL 1 GiB, Prometheus 512 MiB, Caddy 256 MiB, shell 256 MiB,
+Alertmanager 128 MiB; ~3.1 GB in total) and the API, shell, edge, and observability containers run
+read-only with all capabilities dropped (Caddy keeps only `NET_BIND_SERVICE`). A runaway tenant is
+killed inside its own cgroup rather than by the kernel choosing a victim. Measured steady-state use
+of the release images is an order of magnitude below these ceilings;
+`scripts/production-consumer/check-packaging.sh` asserts them on the rendered configuration.
+
 ## Edge policy
 
 The edge is reachable only from the private cloud network, under a private name such as
@@ -13,14 +21,27 @@ The edge is reachable only from the private cloud network, under a private name 
 
 - `GET /healthz` and `GET /readyz`;
 - `POST /api/v1/token`, authenticated by the registered client's signed assertion;
-- `POST /api/v1/trust/operations`, authenticated by a scoped bearer token and an exact
-  `Idempotency-Key` header;
-- `GET /api/v1/trust/operations/{operation_id}`, authenticated by a scoped bearer token.
+- `POST /api/v1/contribution/typed-claims`, authenticated by a scoped bearer token, an exact
+  `Idempotency-Key`, `Expected-Participation-Epoch`, and `Owner-Presentation-Grant-Id`;
+- `POST /api/v1/contribution/lifecycle-events`, authenticated by a scoped bearer token, an exact
+  `Idempotency-Key`, and `Expected-Participation-Epoch`;
+- `GET /api/v1/passport/subjects/{subject}/projection`, authenticated by a scoped bearer token and
+  bound by grant, purpose, recipient, and period query parameters;
+- `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token.
 
-All management paths, unknown paths, and unsupported methods return an edge-owned `404`. The edge
-accepts at most 1 MiB per request, emits no CORS headers, and does not enable request logging. A web
-browser must call a backend-for-frontend such as Raya or Rakan; it must never hold a workload's
-private key or RataHQ bearer token.
+Subject and claim identifiers are opaque UTF-8, including Raya URIs such as
+`raya://orang/<slug>/amanah/event/<n>`. HTTP clients percent-encode each value as one path segment
+(`:` kept, `/` as `%2F`) without changing the identifier in the JSON body. The edge matcher allows
+that encoded form and the Go-decoded form where `%2F` became `/`. The retired count-based operations
+path is not forwarded.
+
+All management paths, `/metrics`, unknown paths, and unsupported methods return an edge-owned `404`.
+The edge accepts at most 1 MiB per request, emits no CORS headers, and does not enable request
+logging. A web browser must call a backend-for-frontend such as Raya, Rakan, or `ratahq-shell`; it
+must never hold a workload's private key or RataHQ bearer token. The local
+`../../scripts/development/check-edge-route-contract.sh` derives the API allowlist from
+`api/production-consumer-v1/openapi.json` and traverses disposable Caddy handlers with mock
+upstreams (Docker required). Live policy checks run as part of the local smoke stack below.
 
 RataHQ has no host port. An operator can reach management through the Hetzner SSH allowlist without
 making it public. The helper resolves the current private container address and opens only a local
@@ -55,10 +76,44 @@ This is deliberately not self-service registration: generating a key proves key 
 not grant authority. Raya and Rakan should call these commands through their backends; no frontend
 is required for service-to-service integration, and browser code must not receive these credentials.
 
-Required untracked inputs beside `compose.yaml`:
+## Demo shell
 
-- `.env` containing random `RATAHQ_MIGRATION_PASSWORD`, `RATAHQ_RUNTIME_PASSWORD`, and the
-  `DEVELOPMENT_DOMAIN`;
+The `shell` compose service runs `ratahq-shell` in its demo role behind a second Caddy site,
+`shell.<domain>`, on the same private network. It holds one onboarded workload credential
+from `RATAHQ_SHELL_CREDENTIAL`, pinned to the edge root like any workload. It is never the manager
+credential, and the container sets no management variables, so the operator role does not exist
+in the cloud. The shell edge forwards only:
+
+- `GET /`, `/static/*` (the shell serves `app.js` and `app.css`), `/healthz`, and `/readyz`;
+- `POST /demo/contribution/typed-claims`;
+- `POST /demo/contribution/lifecycle-events`;
+- `GET /demo/contribution/claims/{claim_id}/dispute-state`;
+- `GET /demo/passport/subjects/{subject}/projection`.
+
+Subject and claim IDs are percent-encoded as one path segment. Passport queries preserve the
+grant, purpose, recipient, period, and optional cursor/limit bindings. `/operator`, `/operator/*`,
+`/metrics`, `/api/v1/token`, retired `/demo/trust` paths, and unsupported methods remain edge-owned
+404s without CORS. Verify with:
+
+```sh
+DEVELOPMENT_EDGE_CA=runtime/edge-root.crt \
+DEVELOPMENT_RESOLVE=shell.<domain>:443:10.42.1.20 \
+  ../../scripts/development/check-shell-edge-policy.sh https://shell.<domain>
+```
+
+Compose interpolation requires `RATAHQ_MIGRATION_PASSWORD`, `RATAHQ_RUNTIME_PASSWORD`, and
+`DEVELOPMENT_DOMAIN`. Missing values fail `docker compose config` with those names.
+`RATAHQ_SHELL_CREDENTIAL` is optional for config: empty or unset mounts the tracked nonsecret
+fixture `fixtures/shell-credential.compose-config.json` so admission `check-engineering.sh` can
+render the complete stack in an empty operator environment. That fixture is not a credential;
+`ratahq-shell` refuses it at boot. Runtime `up` of the demo shell still needs a real mode-0600
+workload credential path.
+
+Required untracked inputs beside `compose.yaml` for a running stack:
+
+- `.env` containing random `RATAHQ_MIGRATION_PASSWORD`, `RATAHQ_RUNTIME_PASSWORD`,
+  the `DEVELOPMENT_DOMAIN`, and `RATAHQ_SHELL_CREDENTIAL` (host path to the demo
+  shell's workload credential, mode 0600);
 - `runtime/` containing `runtime.json`, `genesis-plan.json`, `custody.json`, and
   `management-bootstrap.json` with matching digests.
 - workload credential files outside the deployment host. `ratahq-consumer key generate` creates a
@@ -67,7 +122,7 @@ Required untracked inputs beside `compose.yaml`:
 Start or update the stack with:
 
 ```sh
-docker compose build migrate
+docker compose build migrate shell
 docker compose up -d
 docker compose ps
 curl --fail --silent --show-error --cacert runtime/edge-root.crt "https://${DEVELOPMENT_DOMAIN}/readyz"
@@ -86,36 +141,146 @@ The first PostgreSQL initialization creates separate migration and runtime roles
 container applies embedded migrations, and the one-shot grant container removes schema creation
 rights and grants only the runtime table contract before RataHQ starts.
 
+### Local smoke
+
+From the repository root:
+
+```sh
+scripts/development/local-stack.sh
+# Leave the authenticated stack running for browser/API journeys:
+LOCAL_STACK_KEEP=1 scripts/development/local-stack.sh
+```
+
+Requires Docker, Compose 2.24.4+ (`!override` port replacement), Python 3, and curl. The script uses
+a unique project and image tags, a scratch deployment mirror, generated random database passwords,
+and fresh `ratahq-api init` material. It migrates/grants PostgreSQL, onboards the demo application
+through the API container's loopback management listener, exports Caddy's local root, starts the
+shell, and runs both live edge-policy checks. It does not read the development `.env` or `runtime/`.
+
+Only Caddy and the shell publish loopback ports; neither the API nor PostgreSQL is host-published.
+The browser URL is **loopback HTTP**; shell → Caddy → API uses TLS to Caddy with the pinned root,
+then the private container network to the API. `DOMAIN` defaults to `ratahq.local.test`;
+`LOCAL_EDGE_PORT` optionally selects an available port in 1024–65535 (otherwise one is selected).
+Prometheus and Alertmanager are disabled in this smoke stack.
+
+Standard output is one summary JSON containing URLs, ports, bootstrap demo coordinates, onboarding
+operation ID, credential/root paths, and the exact teardown command. Logs and both policy OK markers
+go to standard error. Unless `LOCAL_STACK_KEEP=1`, those paths and resources are removed on exit.
+Failures also clean up only this project. Kept stacks print the teardown command and save the
+summary at `<scratch>/development/local-stack-summary.json`.
+
+Bootstrap requires a nonexistent output directory, so initialization mounts a scratch parent.
+Only generated runtime file-reference paths are relocated to Compose's mount paths; pinned digests
+are unchanged. Nonsecret configuration copies are mode 0644 for container readers; manager/demo
+credentials remain mode 0600 owned by UID 65532. Docker must support bind-mount ownership changes
+(including Docker Desktop's file-sharing translation); a refusal never falls back to tracked inputs.
+
+### Local stress
+
+```sh
+LOCAL_STACK_KEEP=1 scripts/development/local-stack.sh > summary.json
+scripts/development/stress-local-stack.py summary.json --workers 32 --write-seconds 60
+```
+
+The stress tool bypasses the shell (its demo limiter is a feature) and drives the API through Caddy
+with pinned TLS: every worker exchanges the demo credential for its own bearer token and then submits
+typed claims, pages the Passport, and replays one idempotency key from many senders at once. It
+samples container memory/CPU and edge readiness during the run and fails if any 5xx appears, if a
+replay produced more than one effect or a divergent replay was not refused, if the Passport does not
+account for every accepted admission, if readiness dropped, if a container restarted, or if the API
+exceeded half its ceiling. Requires the `cryptography` Python package.
+
+Measured 2026-09-06 on an M1 Pro with 32 concurrent writers, after contribution rows and the
+idempotency ledger moved out of the sealed snapshot: token exchange p50 148 ms; admissions 106/s
+flat across 90 s (per-10 s buckets 86–123/s, p50 281 ms, p99 711 ms) reaching 9,675 signals while
+the sealed snapshot stayed at 63 KB (revision 9,712; 9,675 contribution rows and 9,676 operation
+rows live in their own tables). Peak API RSS 33 MiB. Commits are now O(1) in ledger size. The
+next measured limit is per-subject reads: an owner-presented Passport over one subject with 9,675
+signals served 14 req/s (p50 2.2 s under 32-way contention) because each projection decodes every
+claim of that subject; reads and writes still serialize on one service lock.
+
 ## Rolling a new image
 
 The host holds only `deploy/` and `scripts/development/`, not a checkout, and has no swap, so the
-image is built elsewhere for `linux/amd64` and shipped by digest-preserving save/load:
+images are built elsewhere for `linux/amd64` and shipped by digest-preserving save/load. Two
+images roll together: the runtime (`ratahq:development`, default target) and the demo shell
+(`ratahq-shell:development`, target `shell`).
 
 ```sh
 docker buildx build --platform linux/amd64 -t ratahq:development --load .
-docker save ratahq:development | gzip -1 | ssh -i <key> sabrang@<host> 'gunzip | docker load'
+docker buildx build --platform linux/amd64 --target shell -t ratahq-shell:development --load .
+docker save ratahq:development ratahq-shell:development | gzip -1 | ssh -i <key> sabrang@<host> 'gunzip | docker load'
 rsync -a --exclude=runtime/ --exclude=.env --exclude='*.example' \
   deploy/development deploy/observability deploy/sql sabrang@<host>:/opt/sabrang/ratahq/deploy/
 rsync -a scripts/development/ sabrang@<host>:/opt/sabrang/ratahq/scripts/development/
 ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development && docker compose up -d --remove-orphans --no-build'
 ```
 
-Take a backup (below) before the roll, confirm the loaded image id equals the local one, and
+Take a backup (below) before the roll, confirm the loaded image ids equal the local ones, and
 verify afterwards with `docker compose ps`, the `listening` log event, all four
 `ratahq_readiness` gauges at 1 on the internal `/metrics`, Prometheus `/api/v1/targets` reporting
-the `ratahq` job `up`, a public `404` for `/metrics`, and `check-edge-policy.sh`.
+the `ratahq` job `up`, a public `404` for `/metrics`, `check-edge-policy.sh`, and
+`check-shell-edge-policy.sh`.
+
+### Stored-format cutovers start a fresh ledger
+
+When a release changes the sealed record format (2026-09-05: typed claims moved from
+`claim_type` to `signal_type` + `category`, and `finalized` became a required field; 2026-09-06:
+contribution rows and the idempotency ledger left the sealed snapshot for their own tables, the
+migration history was rebaselined to one schema file, and the sealed state format became v7), the
+new build **refuses** a ledger written by the previous build at startup. There is no in-place
+migration and no compatibility decoder. `scripts/development/rehearse-version-compatibility.sh`
+proves that both directions fail closed whenever the base revision (`RATAHQ_VERSION_BASE`, default
+`294c4724`) carries the synthetic fixture generator; a base without it refuses the rehearsal by
+name, and the roll is a ledger reset regardless:
+
+```sh
+ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development \
+  && ../../scripts/development/backup-postgres.sh \
+  && docker compose down \
+  && docker volume rm sabrang-development_postgres-data \
+  && docker compose up -d --remove-orphans --no-build'
+```
+
+The final backup is the record of the retired ledger; keep it off-host with its manifest. The
+`caddy-data` volume is untouched, so the edge root and `runtime/edge-root.crt` stay valid. A fresh
+PostgreSQL volume re-runs genesis and the initial management authority on first start, after
+which every preapproved consumer package (Raya's, and the shell's `client-second-development`) is
+activated again through the SSH tunnel with `ratahq-consumer onboard`; workloads keep their
+existing credentials and audience. Consumers then resubmit under the current wire; a request that
+still carries retired field names is refused as `malformed-request`.
+
+`runtime/` is reused unchanged only while the bootstrap digest did not move. The 2026-09-06
+release also changed `management-bootstrap.json` (the retention policy no longer carries
+`max_operations`; retained operations live in the `operations` table bounded by the retention
+cutoff), so a `runtime/` written by the previous `init` is refused as `configuration is invalid`.
+Before starting the new image, move the old `runtime/` aside, regenerate it with
+`ratahq-api init --directory runtime --public-origin https://<domain> --listen 0.0.0.0:8791` (run
+as the runtime uid, as `scripts/development/local-stack.sh` does), copy `edge-root.crt` back, and
+redistribute the new manager and demo credentials: the shell's `RATAHQ_SHELL_CREDENTIAL` and the operator's
+`onboard` tunnel use the freshly minted files, and each consumer's approved package (Raya's) is
+added back to the new `management-bootstrap.json` with the matching digest in `runtime.json`
+before its `onboard`, exactly as in "Workload onboarding".
 
 ## Backup and restore
 
 `../../scripts/development/backup-postgres.sh` runs on the host from cron (`17 3 * * *` UTC, log
-in `/opt/sabrang/backups/backup.log`) or by hand. It records exact row counts, takes one
-custom-format `pg_dump` while the stack keeps serving, encrypts it with age to the single public
-recipient in `/opt/sabrang/backups/age-recipient.txt`, shreds the plaintext, writes a manifest
-(checksums, data cutoff time, versions, row counts, compatible image and configuration digests),
-and prunes pairs older than fourteen days. It refuses to run without a recipient, so no plaintext
-backup can exist at rest. The decrypting identity is generated and kept off the host
-(`age-keygen -o ~/.config/sabrang/ratahq-backup.agekey`, mode 0600); a backup readable from the
-host it protects does not survive losing that host.
+in `/opt/sabrang/backups/backup.log`) or by hand. It exports one REPEATABLE READ snapshot and
+keeps that transaction open, reads every row count on that snapshot, takes one custom-format
+`pg_dump --snapshot` of the same snapshot while the stack keeps serving, and streams the dump
+bytes straight through age to the single public recipient in
+`/opt/sabrang/backups/age-recipient.txt`. No plaintext dump file is written; the plaintext digest
+is computed from the stream. Ciphertext is written under a `.partial` name and renamed only after
+the whole pipeline succeeds, the manifest (checksums, data cutoff time, versions, row counts,
+compatible image and configuration digests) is published after the ciphertext, backup ids carry
+eight random bytes, and an exclusive lock refuses a second run in the same directory. Pairs older
+than fourteen days are pruned. It refuses to run without a recipient. This is a statement about
+what the script writes, not a guarantee of physical erasure on the host's storage. The
+decrypting identity is generated and kept off the host (`age-keygen -o
+~/.config/sabrang/ratahq-backup.agekey`, mode 0600); a backup readable from the host it protects
+does not survive losing that host. `../../scripts/development/drill-backup-restore.sh` rehearses
+the whole contract against a disposable stack (concurrent writer, killed encryptor, same-second
+runs, injected cleanup failure, changed configuration bytes).
 
 Copy `ratahq-*.dump.age` and `ratahq-*.manifest.json` off the host, then rehearse recovery where
 the identity lives:

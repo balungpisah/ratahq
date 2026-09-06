@@ -5,7 +5,7 @@ use ratahq_standing_propagation_oracle::{
 use sha2::{Digest, Sha256};
 
 #[test]
-fn campaign_executes_matched_training_and_development_populations() {
+fn campaign_executes_unpaired_training_and_development_populations() {
     let envelope = run_population_campaign().unwrap();
     let report = &envelope.report;
     assert_eq!(report.training_cell_count, 20);
