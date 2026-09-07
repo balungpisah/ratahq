@@ -3765,9 +3765,17 @@ mod tests {
 
     #[test]
     fn remediation_math_05_wilson_lower_bound_matches_independent_references() {
+        // Pinned to the exact published value, not a window. The 2026-09-08 independent
+        // review showed the previous `<= 396773/1000000 && >= 396770/1000000` window cannot
+        // see sub-ulp internal error: returning a lower bracket from `certified_sqrt_upper`
+        // falsifies its certified-upper claim outright and still lands inside the window.
+        // 396773/1000000 is the value an independent Python `Decimal`-100 oracle predicts.
         let wilson = wilson_lower_bound(7, 3, &Rational::new(2_401, 625), 6).unwrap();
-        assert!(wilson <= Rational::new(396_773, 1_000_000));
-        assert!(wilson >= Rational::new(396_770, 1_000_000));
+        assert_eq!(
+            wilson,
+            Rational::new(396_773, 1_000_000),
+            "wilson_lower_bound(7, 3, 2401/625, 6) must equal the oracle value exactly"
+        );
         assert_eq!(wilson.to_string().parse::<Rational>().unwrap(), wilson);
         assert_eq!(
             wilson_lower_bound(0, 0, &Rational::new(2_401, 625), 6).unwrap(),

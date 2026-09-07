@@ -154,13 +154,13 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
   EXPECT: REGRESSION_PASSED: MATH-01:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-01: 8 executed`. Residual: CLOSE-01.
   REVIEW: Codex C: WEAK (decisive at execution.rs:876; gap: malformed matrix not driven through both adapters' ingestion, CLI test checks only that a binary exists). Kept closed; gaps recorded.
-- [ ] MATH-02: P1 candidate — Prospective reliability declarations can exist before outcomes are known.
+- [x] MATH-02: P1 candidate — Prospective reliability declarations can exist before outcomes are known.
   OWNER: reliability protocol/evidence schema. DEPENDS: protocol version decision.
   REPAIR: Separate precommitted protocol/assessment identity from later outcome/resolution linkage. Construct chronological success and failure journeys without retrofitting protected references.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-02
   EXPECT: REGRESSION_PASSED: MATH-02:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-02: 3 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN (`CANDIDATE-PROMOTION-DECISION.md`); box stays [ ].
-  REVIEW: OPEN — awaiting a reviewer other than this agent. The invariant now has a test, `remediation_math_02_registered_outcome_type_must_match_the_settled_outcome`, added 2026-09-07 by the agent that closed CLOSE-01. It cannot self-certify its own test, so this box stays open on independence rather than on a known defect. Noted with it: the outcome-type comparison in `registration_eligible` is redundant with upstream record matching, so deleting it changes nothing observable; the behaviour is refused either way. Routed to CLOSE-04.
+  REVIEW: CLOSED 2026-09-08 — VERIFIED by independent review (`audit/2026-09-08/close-04-independent-review-muse-code.md`, Muse Code), which authored none of this code or its tests. The reviewer confirmed the behaviour and mapped the enforcement precisely: neutering the named `outcome_type` comparison alone leaves all five tests green because `declaration_matches_key` prefilters the mismatch, removing both layers fails the test, and inverting the comparison breaks three honest-cut tests. The two layers enforce jointly, there is no third, and the branch is live rather than dead. Retrofit paths beyond the test were checked by reading. Candidate remains quarantined.
 - [x] MATH-03: P1 candidate — Effective samples respect control/dependency independence and reciprocal caps.
   OWNER: reliability grouping/roster. DEPENDS: MATH-02.
   REPAIR: Define the sampling unit; verify source/resolver controls, collapse transitive dependencies, use declared authority dependencies and genuinely grouped caps; unknown independence abstains. Test permutations and control aliases.
@@ -175,13 +175,13 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
   EXPECT: REGRESSION_PASSED: MATH-04:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-04: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
   REVIEW: CLOSED 2026-09-08. `coverage_from_units` derives both terms from one `mature` set, so a mismatch is structurally impossible. Mutation: pointing the denominator at all units instead of the mature ones made `remediation_math_04_unresolved_and_mixed_maturity_are_order_independent` fail. `_duplicate_permutation_and_unrelated_population_are_invariant` covers the unrelated population. Candidate remains quarantined.
-- [ ] MATH-05: P2 candidate — Claimed numerical interval enclosures have an actual error guarantee.
+- [x] MATH-05: P2 candidate — Claimed numerical interval enclosures have an actual error guarantee.
   OWNER: reliability numerical routines. DEPENDS: mathematical domain/guarantee decision.
   REPAIR: Use certified brackets/error bounds or restrict the admitted domain and narrow the guarantee; signal nonconvergence. Challenge Beta/Wilson tails and extremes with an independent high-precision oracle, including the preserved tiny upper-bound violation.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-05
   EXPECT: REGRESSION_PASSED: MATH-05:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-05: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
-  REVIEW: OPEN — not closable by mutation. Two of Codex C's three reasons are answered: `exp_positive` no longer refuses at a first ratio of one, and three independent-oracle tests exist. The enclosure primitives could not be verified this way: returning `low` instead of `high` from `certified_sqrt_upper` — a strict under-estimate that falsifies the certified-upper claim — left every MATH-05 test green, because the binary search ends with `low + 1 == high` and that error is finer than `quantile_decimal_places`. The probe was below the published precision, so it proves nothing either way. Needs a high-precision oracle over the admitted domain, not a mutation. Routed to CLOSE-04; the specific question is written out in `audit/2026-09-07/handoff/CLOSE-04-NUMERICAL-REVIEW-PROMPT.md`.
+  REVIEW: CLOSED 2026-09-08 — VERIFIED over the admitted domain by independent oracle (`audit/2026-09-08/close-04-independent-review-muse-code.md`), the way the handoff asked since mutation could not settle it. A stdlib-only Python oracle at `Decimal` 100 digits checked Wilson lower bounds across 15 count/z-squared cases at three precisions, plus sqrt-upper, outward-rounding and exp/ln enclosure-or-refusal sweeps and the tiny-alpha Beta fixture: ALL-ENCLOSURES-HOLD. Transcription fidelity was verified rather than assumed, by temporary exact-string Rust tests since reverted. Every internal error is one-sided in the safe direction, which is why `extra_places` cannot reach the published digit. The reviewer reproduced the handoff's dead end — a lower bracket from `certified_sqrt_upper` leaves all 42 tests green — so this verdict rests on the oracle, not the committed tests. Their one suggestion is applied: the Wilson fixture now pins `396773/1000000` exactly instead of a window that could not see the probe. Candidate remains quarantined.
 - [x] MATH-06: P1 candidate — Every emitted rational can be parsed and replayed under its declared schema.
   OWNER: reliability/projection numeric wire boundary. DEPENDS: MATH-05 domain decision; coordinate RESEARCH-01.
   REPAIR: Guard all outputs for encodability or version the format; never silently round. Test 64-digit admitted cap producing a 65-digit posterior, all output fields and round trips.
@@ -203,13 +203,13 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
   EXPECT: REGRESSION_PASSED: MATH-08:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-08: 1 executed`. Candidate remains quarantined. Residual: CLOSE-01.
   REVIEW: Codex C: VERIFIED.
-- [ ] MATH-09: P2 candidate — Stewardship summary proves the claimed lineage, context and cutoff.
+- [x] MATH-09: P2 candidate — Stewardship summary proves the claimed lineage, context and cutoff.
   OWNER: room-moderation projection. DEPENDS: MATH-07.
   REPAIR: Check real linkages and include source records in lineage; unrelated active records plus a boolean cannot certify stewardship. Numeric bonus is currently zero; preserve that quarantine.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-09
   EXPECT: REGRESSION_PASSED: MATH-09:
   EVIDENCE: 2026-09-07 replay `REGRESSION_PASSED: MATH-09: 1 executed` (`remediation_math_09_zero_bonus_emits_no_affirmative_stewardship_eligibility`). Corrected from a recorded `2 executed`: only one such test has ever existed, introduced in `e21bb94`. Candidate remains quarantined. 2026-09-07 1.3.1 RETAIN; box stays [ ].
-  REVIEW: OPEN — awaiting a reviewer other than this agent. Codex C's three reasons describe code that no longer exists: the stewardship scoring path was removed rather than repaired, `eligible_records` and `bonus` are constructed empty and zero, and a non-zero `stewardship_bonus_ceiling` is refused at parameter admission. `remediation_math_09_stewardship_stays_quarantined_and_unscorable` locks that and fails when the ceiling guard is removed — but it was added 2026-09-07 by the agent that closed CLOSE-01, which cannot certify its own test. Routed to CLOSE-04.
+  REVIEW: CLOSED 2026-09-08 — VERIFIED by independent review (`audit/2026-09-08/close-04-independent-review-muse-code.md`). Removing the ceiling guard fails the ticket's own test, and a stewardship-removal sweep found only dead `+0` arithmetic and admission refusals: no surviving path computes stewardship influence. Candidate remains quarantined.
 - [x] MATH-10: P2 quality — Accepted method/configuration fields correspond to implemented, honestly named behavior.
   OWNER: reliability method/schema/build provenance. DEPENDS: MATH-02 through MATH-06.
   REPAIR: Implement or reject inert leave-one-source-out/fallback/count/drift options; rename misleading calibration distance, bind source/toolchain build identity. Differential tests must show each supported option's effect.
@@ -229,13 +229,15 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
 
 Full criteria and exposure: [persistence.md](persistence.md). PERSIST-03 through PERSIST-05 concern the internal v2 evidence path, not today's public consumer lifecycle.
 
-- [ ] PERSIST-03: P1 candidate — Concurrent/uncertain evidence writes cannot acknowledge an unreplayable history.
+- [x] PERSIST-03: P1 candidate — Concurrent/uncertain evidence writes cannot acknowledge an unreplayable history.
   OWNER: evidence ledger + both Store adapters. DEPENDS: concurrency contract; coordinate PERSIST-08.
   REPAIR: Fence semantic lifecycle revisions atomically with transition/delivery/journal; coherent snapshot reads and poison/reconcile uncertain commits. Test stale two-writer, commit-then-error, cancellation and read interleavings on both adapters.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service PERSIST-03
   EXPECT: REGRESSION_PASSED: PERSIST-03:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: PERSIST-03: 2 executed`. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ]. In-repo adapters now compare `expected_lifecycle_revision`; that is not independent recertification or a public contract.
-  REVIEW: REOPENED. Codex C: neither adapter performs a lifecycle compare-and-swap (then memory.rs:708, postgres lib.rs:1789). Later code: memory.rs `put_evidence_transition` revision compare; postgres `SELECT … FOR UPDATE`. The cited evidence_contracts.rs:777 line is now a field comment, not a CAS assertion. Ticket remains open because 1.3.1 retains v2 evidence quarantine and CLOSE-01 has not independently re-closed Codex C.
+  REVIEW: CLOSED 2026-09-08. Independent review (`audit/2026-09-08/close-04-independent-review-muse-code.md`) verified the in-memory fence — disabling the memory CAS fails exactly the two CAS-decisive tests — and returned WEAK solely because it had no live PostgreSQL, naming `postgres_semantics.rs` against a real database as the single promoting step.
+  That step was executed here: `bash scripts/production-consumer/postgres-gate.sh` → `PRODUCTION_CONSUMER_POSTGRES_OK`, 38 passed, 0 skipped, including `remediation_persist_03_transition_cas_is_atomic_against_postgres`. Green was not taken as evidence: disabling the PostgreSQL lifecycle compare-and-swap at `ratahq-store-postgres/src/lib.rs:2254` failed exactly that test and nothing else (37 passed, 1 failed), then was reverted. Both adapters enforce the fence and both are mutation-proven.
+  Named residual, from the reviewer: the stale-writer test passes even without the CAS via ledger resync, so it is not CAS-decisive; commit-then-error and cancellation interleavings under real PostgreSQL remain uncovered. Candidate remains quarantined.
 - [x] PERSIST-04: P1 candidate — Effective erasure denies access immediately; retries finish or honestly report cleanup.
   OWNER: evidence erasure/inspection. DEPENDS: coordinate PERSIST-03.
   REPAIR: Separate access revocation from pending physical cleanup; check effective lifecycle at every access. Fault/cancel around tombstones; retry and restart cannot falsely confirm cleanup or retain content in witnesses.
