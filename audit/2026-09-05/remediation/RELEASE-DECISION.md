@@ -4,8 +4,11 @@ This is the accountable owner's input, not the decision. The implementing agent 
 the CLOSE-07 ledger box. It names every residual, every excluded path and every intentionally
 unpromoted candidate after the 2026-09-07 remaining-work sitting.
 
-Tested revision: `ce3b9d9579a5d4b087d2f7f5de0c6d45585cb8e9` (`ce3b9d9`, platform-agnostic public
-examples), plus the uncommitted 1.3.1 retain-quarantine notes in this sitting. Packing stop at
+Tested revision: `98931a346f7d19723f66457868742d924ba961dd` (`98931a3`, 2026-09-07). Supersedes
+`ce3b9d9`, which was named before CLOSE-01 closed and before verification was repaired.
+`98931a3` is the revision GitHub Actions run 34122635488 verified green on Hetzner
+`sabrang-ci-01` across all five jobs, and the revision recorded in
+`/opt/sabrang/ratahq/DEPLOYED-REVISION` on `sabrang-dev-01`. Packing stop at
 `9e5ab07` is unchanged: 17 ancestor `record_key` rows retained.
 
 Later Passport scaling and host CLOSE-05 measurements are in
