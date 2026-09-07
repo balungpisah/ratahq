@@ -42,9 +42,8 @@ or authorize deployment; the original review dispositions and external release g
 | MATH-02, MATH-03, MATH-06 | Phase 4/5 reliability candidate | Registration omits outcome type/maturity; independence abstention gaps; encodability guard masked. Quarantined; consumer path still emits `PropagationNotAuthorized`. |
 
 T08 runner isolation is **closed**: verification is Hetzner `sabrang-ci-01` off the app
-private network; signing stays GitHub-hosted `ubuntu-24.04`. GitHub `release` environment
-protection, rulesets, and an authorized hosted signing run remain CLOSE-05 publication
-admission, not an open T08.
+private network; signing does not share that host. Image publication is out of scope and
+is not an open gate.
 
 ## Open P2/P3 items
 

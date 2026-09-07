@@ -448,11 +448,8 @@ preserved counterexample independently and reports `PROBE_COUNTEREXAMPLES refuse
   measurements. Local Store profiles pass at 100k and 1m current claims; real HTTP evidence is
   at 18,096 read-phase claims. Neither establishes a production SLO or million-claim HTTP capacity.
 - **CI runner isolation** (T08): **closed** 2026-09-07. Hetzner `sabrang-ci-01` runs verification
-  and is not on `10.42.1.0/24`; `release-image.yml` stays GitHub-hosted `ubuntu-24.04`. Host
-  probe `APPLICATION_NETWORK_UNREACHABLE`.
-- **Image publication admission**: GitHub `release` environment protection, `main`/`v*`
-  rulesets, an authorized hosted signing run, and a refused non-`main` release. This was
-  previously bundled into T08; it is CLOSE-05, not runner isolation.
+  and is not on `10.42.1.0/24`; `release-image.yml` does not run on that host. Host probe
+  `APPLICATION_NETWORK_UNREACHABLE`. Image publication is out of scope and is not a residual.
 - **Production backup host**: the drill ran on a developer host against a disposable stack; the
   deployment host's storage snapshots, cron path, and real age identity custody were not exercised.
   A SIGKILLed backup client leaves its snapshot session alive until `pg_sleep(1800)` ends unless

@@ -29,7 +29,7 @@ Owned paths: `audit/2026-09-05/remediation/GATES.md`; T08 evidence/REVIEW paragr
   EXPECT: RELEASE_HOSTED
   EVIDENCE: RELEASE_HOSTED
 
-- [x] G6: T08 isolation ticket is closed, or the leftover is CLOSE-05 publication admission not runner sharing
+- [x] G6: T08 isolation ticket is closed; unused image publication is not a leftover gate
   CHECK: python3 -c "from pathlib import Path; t=Path('../../2026-09-05/REMEDIATION-GATES.md').read_text(); print('T08_CLOSED' if '- [x] T08:' in t else 'T08_STILL_OPEN')"
   EXPECT: T08_CLOSED
-  EVIDENCE: T08_CLOSED — 2026-09-07 Hetzner isolation; GitHub signing is CLOSE-05
+  EVIDENCE: T08_CLOSED — 2026-09-07 Hetzner isolation; owner is not publishing

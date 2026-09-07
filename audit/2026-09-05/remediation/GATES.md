@@ -8,7 +8,7 @@ Scope: Close every REMEDIATION-GATES.md packet that can be closed in-repo; recor
   EVIDENCE: pass 1 parent replays plus pass 2 reruns after review fixes (SEC-02/05/09/12/13, PERSIST-04/07/09, IDTEN-05, CUSTODY-02/03, RESEARCH-05/06/07). P1 packets reopened after independent review with reasons: SEC-03, MATH-02, MATH-03, MATH-06, PERSIST-03 (see REMEDIATION-GATES.md REVIEW lines).
 
 - [x] R2: Every P2/P3 in-repo packet is repaired or has its residual kept open with reason.
-  EVIDENCE: pass 2 repaired T03/T04/T05 (live drill), T06, T09, T10, T11, T01 probe, SEC-08, RESEARCH-05/06/07; reopened with reasons: MATH-04, MATH-05, MATH-09, MATH-10. T08 isolation closed 2026-09-07 (Hetzner verification, hosted signing, NIC detached). GitHub publication admission remains CLOSE-05.
+  EVIDENCE: pass 2 repaired T03/T04/T05 (live drill), T06, T09, T10, T11, T01 probe, SEC-08, RESEARCH-05/06/07; reopened with reasons: MATH-04, MATH-05, MATH-09, MATH-10. T08 isolation closed 2026-09-07 (Hetzner verification off the app network; signing not on that host). Image publication is not a gate.
 
 - [x] R3: CLOSE-02 workspace suite and format/lint pass after repairs.
   CHECK: bash scripts/production-consumer/workspace-gate.sh && printf '\nREMEDIATION_WORKSPACE_OK\n'

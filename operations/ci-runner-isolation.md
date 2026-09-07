@@ -15,8 +15,8 @@ subnet can reach `sabrang-dev-01` at `10.42.1.20`. The verification workflow's
 to that IP on 443/5432. Pull requests check out the isolation script from the base SHA, not
 from the untrusted head.
 
-This repository decision does not by itself prove GitHub `release` environment reviewers or
-a signing ceremony. Those are CLOSE-05 publication admission.
+This repository does not currently publish images. Unused `release-image.yml` is not an
+open T08 or CLOSE-05 gate.
 
 ## Controls enforced by this repository
 
@@ -43,44 +43,25 @@ on `sabrang-ci`, expanding permissions, or unpinning actions is a security-bound
 
 ## Settings administrators must enforce
 
-1. Register the GitHub Actions runner on `sabrang-ci-01` with labels that match verification
-   YAML (`self-hosted`, `Linux`, `X64`, `sabrang-ci`). Do not give that runner a `release`
-   or `ubuntu-24.04` identity. Apply the OpenTofu change that detaches CI from the private
-   network if the live host still has `10.42.1.10`.
-2. Create the `release` environment before enabling publication; a referenced missing environment
-   can otherwise be created without protection. Require an accountable reviewer, prevent
-   self-review, and restrict deployment branches and tags to protected `main` and the governed
-   `v*` release pattern.
-3. Protect `main` and release tags/rules so an unreviewed commit or mutable tag cannot become an
-   admitted ref. Require the verification workflow, including `app-network-isolation`, before merge.
-4. Limit who can dispatch workflows, create release tags, approve fork workflows, alter Actions
-   permissions, manage environments, change repository secrets, and add self-hosted runners.
-5. Keep the default workflow-token permission read-only and disallow Actions from creating or
-   approving pull requests unless a separately reviewed workflow needs that capability.
-6. Restrict allowed Actions to the pinned publishers used here (or an equivalent organization
-   allowlist).
-7. Keep private application services on the application host only. The CI host has ordinary
+These keep verification isolated. They are not a publish-to-GHCR checklist.
+
+1. Keep the GitHub Actions runner on `sabrang-ci-01` labeled `self-hosted`, `Linux`, `X64`,
+   `sabrang-ci`. Do not give that runner a `release` identity or a `release-image.yml` fallback.
+2. Require the verification workflow, including `app-network-isolation`, before merge to `main`.
+3. Limit who can add self-hosted runners and who can change workflow permissions.
+4. Keep the default workflow-token permission read-only.
+5. Keep private application services on the application host only. The CI host has ordinary
    outbound internet for GitHub; that is not a path to `10.42.1.20`.
 
-Do not add a self-hosted fallback to `release-image.yml`.
+If image publication is enabled later, that is a new decision: protect a `release` environment,
+restrict `v*` tags, and run signing on GitHub-hosted `ubuntu-24.04` only. It is not a current gate.
 
-## External evidence
+## Isolation evidence
 
-Repository inspection can establish the trigger, runner selector, permissions, action pins,
-OpenTofu network attachment, and the isolation check. It cannot establish that the live
-`sabrang-ci-01` NIC was actually detached, environment reviewers, branch/tag rules,
-administrator membership, or a successful signing ceremony.
-
-Before treating **image publication** as operationally admitted (CLOSE-05, not T08):
-
-- confirmation a verification workflow run on an admitted ref printed `APPLICATION_NETWORK_UNREACHABLE`;
-- an export or authenticated read-only capture of the `release` environment protection rules and
-  the `main`/`v*` rulesets;
-- an authorized release run from an admitted ref on GitHub-hosted `ubuntu-24.04`, its image
-  digest, attached SBOM/provenance, and independently verified signature identity;
-- an authorized negative attempt showing manual release from a non-`main` ref is skipped/refused
-  before registry login.
+- 2026-09-07 targeted `tofu apply` destroyed `hcloud_server_network.ci`; live host `private_net []`.
+- After reboot, guest had no `10.42.1.` address; on-host probe printed `APPLICATION_NETWORK_UNREACHABLE`.
+- GitHub runner `sabrang-ci-01` online with matching labels.
 
 The 2026-09-05 hosted-runner cut (`runs-on: ubuntu-24.04` for verification) was an interim
-isolation method. It is superseded for verification by this Hetzner-engine contract. Signing
-remains GitHub-hosted on purpose.
+isolation method. It is superseded for verification by this Hetzner-engine contract.
+

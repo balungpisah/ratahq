@@ -24,10 +24,10 @@ Owned paths: T08 block in `REMEDIATION-GATES.md`; `operations/ci-runner-isolatio
   EXPECT: BASE_SHA_ISOLATION
   EVIDENCE: SELF_TEST_OK and BASE_SHA_ISOLATION; live host also printed APPLICATION_NETWORK_UNREACHABLE
 
-- [x] G5: T08 ticket box is checked for runner isolation (publication admission stays on CLOSE-05)
+- [x] G5: T08 ticket box is checked for runner isolation; unused release workflow is not a leftover gate
   CHECK: python3 -c "from pathlib import Path; t=Path('../../2026-09-05/REMEDIATION-GATES.md').read_text(); print('T08_CLOSED' if '- [x] T08:' in t else 'T08_OPEN')"
   EXPECT: T08_CLOSED
-  EVIDENCE: T08_CLOSED — isolation; GitHub signing ceremony is CLOSE-05
+  EVIDENCE: T08_CLOSED — isolation; image publication is out of scope
 
 - [x] G6: operations/ci-runner-isolation.md states Hetzner verification, hosted signing, and no CI on the app subnet
   CHECK: python3 -c "from pathlib import Path; t=Path('../../../operations/ci-runner-isolation.md').read_text(); print('DOC_HETZNER' if 'RataHQ verification engine' in t and 'ubuntu-24.04' in t and 'must not attach' in t else 'DOC_STALE')"
