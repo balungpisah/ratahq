@@ -1,0 +1,149 @@
+# Clean-cut deployment (pre-customer stage)
+
+Owner decision 2026-09-07: **RataHQ has no customers and no data anyone depends on. Until it
+does, a version change is a clean cut, not a migration.**
+
+This supersedes the operational half of the upgrade procedure in
+`audit/2026-09-05/remediation/RELEASE-DECISION.md` for the current stage only. It does not
+change any code, and it does not relax a single refusal the binary performs.
+
+## What did not change, and must not
+
+The binary still refuses durable state it cannot authenticate and interpret. Schema versions
+are compared and mismatches are rejected — reliability parameters and snapshots
+(`reliability_derivation.rs`), evidence entries, transitions, tombstones and manifests
+(`evidence_persistence.rs`), the continuity roster, and the signed authority snapshot.
+
+Keep every one of those. They are what makes a clean cut safe: a wipe cannot half-succeed and
+leave the service reading bytes it does not understand. The refusal is the guard. What changed
+is only what the operator does **when** it refuses.
+
+- Before: restore a verified whole-database backup, keep the old binary, escalate.
+- Now: destroy the state and re-initialise.
+
+## Why the old procedure was wrong for this stage
+
+The written procedure told the operator to quiesce writers, take and verify a whole-database
+backup, restore it to an isolated target, run the new binary against that copy, and on any
+incompatibility abort the deployment and keep the old binary and old database together.
+
+That protects customer data. There is none. The only durable content today is development
+onboarding (`client-development`, `client-second-development`) and throwaway load-test rows —
+6,208 token requests of which 6,169 were rate-limited. Nothing there is worth a migration path,
+and carrying one has a real cost: it is why `sabrang-dev-01` is still running an image that
+predates `/api/v1/contribution/typed-claims` (`51f5de7`, 2026-09-04) and answers 404 to every
+contribution write.
+
+## The two stores must be destroyed together
+
+Durable state lives in two places and they are matched:
+
+1. PostgreSQL, in the `postgres-data` volume — the ledger.
+2. `deploy/development/runtime/` — `custody.json` (signing material), `genesis-plan.json`,
+   `management-bootstrap.json`, `runtime.json`.
+
+Wiping one and keeping the other is the one way to make this go wrong. A fresh ledger under an
+old custody key, or an old ledger under a fresh key, produces signature and genesis failures
+that look like corruption. Destroy both, re-init both.
+
+`ratahq-api init` writes all four files offline. It never reads the database and never opens a
+listener, so it is safe to run before anything is up.
+
+## Procedure
+
+Run on the deployment host, from the deployment directory.
+
+```sh
+# 1. Stop everything and destroy the ledger volume.
+docker compose --profile observability down --timeout 15 --volumes --remove-orphans
+
+# 2. Destroy the matched runtime material.
+rm -rf runtime/
+
+# 3. Rebuild the images from this checkout FIRST. The `ratahq:development` and
+#    `ratahq-shell:development` tags are rebuilt in place from ../.., so whatever was
+#    there before is replaced by the current revision.
+docker compose build
+
+# 4. Confirm the freshly built image is actually current. A build that silently reused a
+#    cached stale layer fails here instead of at step 6.
+docker run --rm --network none --entrypoint /usr/local/bin/ratahq-api ratahq:development --help \
+    | grep -q 'init --directory' || { echo 'ratahq:development is stale; build did not take'; exit 1; }
+
+# 5. Recreate runtime material for this origin, using that verified image.
+#    `init` refuses a directory that already exists, and a bind mount always creates its
+#    target, so mount the PARENT and let init create `runtime` itself.
+#    Do not add --user: the image runs as uid 65532, which is the uid the API container
+#    also runs as, so the 0600 files it writes stay readable by exactly that service.
+docker run --rm --network none -v "$PWD:/out" \
+    --entrypoint /usr/local/bin/ratahq-api ratahq:development \
+    init --directory /out/runtime --public-origin https://ratahq.internal
+
+# 6. Bring it up. `migrate` applies migrations to the fresh database, `grant-runtime`
+#    reapplies least privilege, then the API starts.
+docker compose up -d
+
+# 7. Publish the edge root the consumers pin.
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt runtime/edge-root.crt
+```
+
+Step 4 is not ceremony. On 2026-09-07 the local `ratahq:development` tag was itself stale and
+had no `init` subcommand at all, the same failure as the deployed host. Ordering the build
+before `init`, and checking the built image, is what keeps a clean cut from re-creating the
+problem it exists to fix.
+
+`RATAHQ_MIGRATION_PASSWORD`, `RATAHQ_RUNTIME_PASSWORD` and `DEVELOPMENT_DOMAIN` must be present
+in `.env` before step 1: Compose parses the whole file on every command, not only on `up`.
+`.env` is not in the repository and does not survive a host rebuild.
+
+## Verify before calling it done
+
+```sh
+DEVELOPMENT_EDGE_CA=runtime/edge-root.crt \
+    scripts/development/check-deployed-contract.sh https://ratahq.internal
+```
+
+`DEPLOYED_CONTRACT_OK` means the deployed image really serves the current public contract and
+management stays unreachable. Anything else names which layer is wrong: `API_STALE` is a stale
+image, `EDGE_BLIND` is a drifted Caddyfile. Run this after **every** deployment. The 404 above
+survived precisely because no gate ever asked a live host what it served.
+
+## What `init` gives you back
+
+`init` does more than write config. It bootstraps a management authority and a demo
+application, so a clean cut does not leave you locked out:
+
+| File | What it is |
+| --- | --- |
+| `runtime.json` | Service configuration for this origin |
+| `genesis-plan.json` | The approved genesis the service completes at startup |
+| `custody.json` | Signing material. Secret |
+| `management-bootstrap.json` | The management authority installed durably at startup |
+| `manager-credential.json` | `client_id` / `key_id` / `seed` for the management client. Secret |
+| `demo-credential.json` | Same shape, for the pre-created demo application. Secret |
+| `bootstrap-summary.json` | Every generated id: tenant, application, client, key, demo subject, participation epoch |
+
+The three credential files hold seeds. They are secrets. `deploy/development/runtime/` is
+gitignored; keep it that way and copy credentials out over a private channel.
+
+Use `manager-credential.json` to onboard further clients through
+`POST /api/v1/management/applications`, then redistribute those credentials and the
+`edge-root.crt` from step 7 per `deploy/development/consumer-host-setup.md`.
+
+Every id changes on a clean cut. Any consumer holding an old credential must be re-onboarded,
+and `client-development` / `client-second-development` do not survive the wipe. That is
+intended: matched state or none.
+
+## When this document expires
+
+**The moment RataHQ holds data that anyone other than us would miss, this procedure is void.**
+That means the first real tenant, the first external user, or any claim someone might dispute.
+
+At that point the `RELEASE-DECISION.md` procedure becomes mandatory again, unmodified: quiesce
+writers, take and verify a whole-database backup, restore it to an isolated target, run the new
+binary against that copy, and abort the deployment if it refuses. The backup and restore drill
+already exists and passes (`scripts/development/drill-backup-restore.sh`, T03/T04/T05), so
+re-arming is a decision, not a build.
+
+Whoever onboards that first real tenant is responsible for making that switch in the same
+change. Write the date here when it happens.

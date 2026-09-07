@@ -96,6 +96,31 @@ of scope** (PERSIST-09). Image publication is out of scope.
 | Readiness reads `commit_in_flight` next to poison | none | Process restart applies it. |
 | Actions pinned to commit SHAs | tags | Update pins by reviewed change. |
 
+## Stage scope for the upgrade and rollback procedures below (amended 2026-09-07)
+
+Owner decision 2026-09-07: RataHQ has no customers and no data anyone depends on. The
+procedures in this section were written to protect production data. Until that data exists,
+they are **not** the operating procedure. A version change is a clean cut:
+[`operations/clean-cut-deployment.md`](../../../operations/clean-cut-deployment.md).
+
+Nothing in the code changed. Every schema-version refusal stands, and the binary still
+declines durable state it cannot authenticate and interpret. Only the operator's response to
+a refusal changed: destroy and re-initialise, rather than restore a verified backup and keep
+the old binary.
+
+Retaining an unused migration path had a measurable cost. `sabrang-dev-01` still runs an image
+older than `/api/v1/contribution/typed-claims` (`51f5de7`, 2026-09-04) and answers 404 to every
+contribution write, which is also why PERSIST-07 cannot be measured.
+
+**Re-arm trigger.** The moment RataHQ holds data anyone outside this team would miss — the
+first real tenant, the first external user, the first disputable claim — everything below
+becomes mandatory again, unmodified. The backup and restore drill already exists and passes
+(T03/T04/T05), so re-arming is a decision rather than a build. Record the date in
+`operations/clean-cut-deployment.md` when it happens.
+
+The format and migration table above is unchanged and still accurate. It records what is
+incompatible with what, which a clean cut needs in order to know that a wipe is required.
+
 ## Rollback plan
 
 Source rollback and data rollback are separate operations; neither is a session-only fix. The
@@ -136,3 +161,6 @@ Check the CLOSE-07 ledger box only if you accept this file.
 2. CLOSE-05 host evidence is already recorded; PERSIST-07 remains open.
 3. Treat MATH-02/03/04/05/06/09/10 and PERSIST-03 as accepted retained quarantine, not as
    promoted work, until a replacement promotion decision exists.
+4. Accept the 2026-09-07 stage scope: pre-customer deployment is a clean cut
+   (`operations/clean-cut-deployment.md`), and the upgrade/rollback procedures re-arm in full
+   at the first real tenant.
