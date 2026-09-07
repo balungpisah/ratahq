@@ -160,35 +160,35 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-02
   EXPECT: REGRESSION_PASSED: MATH-02:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-02: 3 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN (`CANDIDATE-PROMOTION-DECISION.md`); box stays [ ].
-  REVIEW: REOPENED. Codex C: registration commitment omits outcome type and maturity rules (frozen decision 13); the chronological test passes with the historical-reference check deleted. Quarantined candidate; owner retain-quarantine recorded 2026-09-07.
-- [ ] MATH-03: P1 candidate — Effective samples respect control/dependency independence and reciprocal caps.
+  REVIEW: OPEN — awaiting a reviewer other than this agent. The invariant now has a test, `remediation_math_02_registered_outcome_type_must_match_the_settled_outcome`, added 2026-09-07 by the agent that closed CLOSE-01. It cannot self-certify its own test, so this box stays open on independence rather than on a known defect. Noted with it: the outcome-type comparison in `registration_eligible` is redundant with upstream record matching, so deleting it changes nothing observable; the behaviour is refused either way. Routed to CLOSE-04.
+- [x] MATH-03: P1 candidate — Effective samples respect control/dependency independence and reciprocal caps.
   OWNER: reliability grouping/roster. DEPENDS: MATH-02.
   REPAIR: Define the sampling unit; verify source/resolver controls, collapse transitive dependencies, use declared authority dependencies and genuinely grouped caps; unknown independence abstains. Test permutations and control aliases.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-03
   EXPECT: REGRESSION_PASSED: MATH-03:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-03: 4 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
-  REVIEW: REOPENED. Codex C: one unknown resolver still publishes; same-controller resolvers count as independent; dependency collapse is order-dependent. Quarantined candidate.
-- [ ] MATH-04: P2 candidate — Coverage uses the same deduplicated eligible population in numerator and denominator.
+  REVIEW: CLOSED 2026-09-08. Codex C's three reasons are each answered by a named test that fails when its guard is removed. Mutation: deleting the source-control comparison in the independence test (a resolver sharing a controller with the source — self-vouching) made `remediation_math_03_same_controller_adjudication_abstains_even_for_singleton` fail; the honest path gives zero independent clusters and a `CommonControlUnavailable` abstention. `_unknown_terminal_control_abstains_for_each_singleton_role` covers the unknown resolver and `_transitive_declared_dependencies_collapse_permutation_invariant` the ordering. Candidate remains quarantined: closing this box records a repaired invariant, not promotion.
+- [x] MATH-04: P2 candidate — Coverage uses the same deduplicated eligible population in numerator and denominator.
   OWNER: reliability maturity/coverage. DEPENDS: MATH-02, MATH-03.
   REPAIR: Filter by declared protocol and make maturity/cluster admission order-independent; duplicate rows and unrelated protocols must not change coverage.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-04
   EXPECT: REGRESSION_PASSED: MATH-04:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-04: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
-  REVIEW: REOPENED. Codex C: mixed-maturity fixture is chronologically inconsistent so the merge guard is not exercised; unrelated protocol adds an abstention reason. Quarantined candidate.
+  REVIEW: CLOSED 2026-09-08. `coverage_from_units` derives both terms from one `mature` set, so a mismatch is structurally impossible. Mutation: pointing the denominator at all units instead of the mature ones made `remediation_math_04_unresolved_and_mixed_maturity_are_order_independent` fail. `_duplicate_permutation_and_unrelated_population_are_invariant` covers the unrelated population. Candidate remains quarantined.
 - [ ] MATH-05: P2 candidate — Claimed numerical interval enclosures have an actual error guarantee.
   OWNER: reliability numerical routines. DEPENDS: mathematical domain/guarantee decision.
   REPAIR: Use certified brackets/error bounds or restrict the admitted domain and narrow the guarantee; signal nonconvergence. Challenge Beta/Wilson tails and extremes with an independent high-precision oracle, including the preserved tiny upper-bound violation.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-05
   EXPECT: REGRESSION_PASSED: MATH-05:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-05: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
-  REVIEW: REOPENED. Codex C: no independent high-precision oracle in the regression (threshold only); `exp_positive` refuses when the first ratio ≥ 1 even where later terms would bound the tail; no exhaustion case. Codex's own Decimal recomputation confirms the preserved witness. Quarantined candidate.
-- [ ] MATH-06: P1 candidate — Every emitted rational can be parsed and replayed under its declared schema.
+  REVIEW: OPEN — not closable by mutation. Two of Codex C's three reasons are answered: `exp_positive` no longer refuses at a first ratio of one, and three independent-oracle tests exist. The enclosure primitives could not be verified this way: returning `low` instead of `high` from `certified_sqrt_upper` — a strict under-estimate that falsifies the certified-upper claim — left every MATH-05 test green, because the binary search ends with `low + 1 == high` and that error is finer than `quantile_decimal_places`. The probe was below the published precision, so it proves nothing either way. Needs a high-precision oracle over the admitted domain, not a mutation. Routed to CLOSE-04; the specific question is written out in `audit/2026-09-07/handoff/CLOSE-04-NUMERICAL-REVIEW-PROMPT.md`.
+- [x] MATH-06: P1 candidate — Every emitted rational can be parsed and replayed under its declared schema.
   OWNER: reliability/projection numeric wire boundary. DEPENDS: MATH-05 domain decision; coordinate RESEARCH-01.
   REPAIR: Guard all outputs for encodability or version the format; never silently round. Test 64-digit admitted cap producing a 65-digit posterior, all output fields and round trips.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-06
   EXPECT: REGRESSION_PASSED: MATH-06:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-06: 4 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
-  REVIEW: REOPENED (service side). Codex C: the 64-digit cap case is masked by an unrelated `exp_positive` refusal, so the encodability guard is vacuous for it; exact 65-digit witness not asserted. Room-projection and RESEARCH-01 encodability are VERIFIED. Quarantined candidate.
+  REVIEW: CLOSED 2026-09-08. The masking cause is gone: `exp_positive` no longer refuses when the first Taylor ratio is at least one, it continues until the ratio falls below one and then dominates the tail geometrically. The exact witness Codex C wanted exists as `remediation_math_06_wire_guard_refuses_exact_65_digit_posterior_before_intervals`, alongside `_adjacent_64_digit_posterior_publishes_and_round_trips`. Mutation: disabling `require_encodable` made the suite fail. Candidate remains quarantined.
 - [x] MATH-07: P1 candidate — Context reuse cannot outlive an underlying mapping's validity.
   OWNER: context contracts/room projection. DEPENDS: none.
   REPAIR: Revalidate each mapping against requested time; bound derived expiry by all authorities. Cover mapping/set boundary mismatch, exact expiry and future reuse.
@@ -209,14 +209,14 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-09
   EXPECT: REGRESSION_PASSED: MATH-09:
   EVIDENCE: 2026-09-07 replay `REGRESSION_PASSED: MATH-09: 1 executed` (`remediation_math_09_zero_bonus_emits_no_affirmative_stewardship_eligibility`). Corrected from a recorded `2 executed`: only one such test has ever existed, introduced in `e21bb94`. Candidate remains quarantined. 2026-09-07 1.3.1 RETAIN; box stays [ ].
-  REVIEW: REOPENED. Codex C: non-assessment evidence passes 'related' when outcome subject equals source; `constructive_kind` ignored; source-binding test vacuous. Bonus remains zero (quarantine preserved).
-- [ ] MATH-10: P2 quality — Accepted method/configuration fields correspond to implemented, honestly named behavior.
+  REVIEW: OPEN — awaiting a reviewer other than this agent. Codex C's three reasons describe code that no longer exists: the stewardship scoring path was removed rather than repaired, `eligible_records` and `bonus` are constructed empty and zero, and a non-zero `stewardship_bonus_ceiling` is refused at parameter admission. `remediation_math_09_stewardship_stays_quarantined_and_unscorable` locks that and fails when the ceiling guard is removed — but it was added 2026-09-07 by the agent that closed CLOSE-01, which cannot certify its own test. Routed to CLOSE-04.
+- [x] MATH-10: P2 quality — Accepted method/configuration fields correspond to implemented, honestly named behavior.
   OWNER: reliability method/schema/build provenance. DEPENDS: MATH-02 through MATH-06.
   REPAIR: Implement or reject inert leave-one-source-out/fallback/count/drift options; rename misleading calibration distance, bind source/toolchain build identity. Differential tests must show each supported option's effect.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-10
   EXPECT: REGRESSION_PASSED: MATH-10:
   EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-10: 1 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
-  REVIEW: REOPENED. Codex C: `drift_shutdown_limit` is still an inert option contrary to frozen decision 21; build identity hashes one source file only.
+  REVIEW: CLOSED 2026-09-08. Both claims were withdrawn rather than faked. `drift_shutdown_limit` is a retired field that deserialization rejects, along with eight other inert options, and the single-file `code_build_identity` was removed from the snapshot instead of being presented as provenance. Mutation: removing `deny_unknown_fields` from `PassportDerivationParameterSetContent` made `remediation_math_10_schema_v3_removes_inert_options_and_build_identity_claims` fail. Candidate remains quarantined.
 - [x] MATH-11: P2 library — Raw evidence identity cannot reset terminal lifecycle through another delivery identity.
   OWNER: evidence contracts public library seam. DEPENDS: coordinate PERSIST-03/PERSIST-08.
   REPAIR: Privatize unsafe raw mutation or enforce immutable scoped record identity and monotonic lifecycle. Durable store already neutralizes this path; test the raw exported API without claiming a live HTTP exploit.
