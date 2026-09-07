@@ -140,7 +140,7 @@ Priority: P1 blocks critical reliance on its affected surface, P2 material corre
 - [x] RT-01: P3 — Policy-version exhaustion and rotation headroom have an accurate explicit contract.
   OWNER: authz policy lifecycle. DEPENDS: exhaustion/migration policy decision; coordinate SEC-09/10.
   REPAIR: Correct the claim that admitting ceiling-minus-one leaves a future legal rotation. Define exhausted-state refusal and any version-namespace migration under preserved forward-only authority; test actual next activation and restore. Lowering the same finite ceiling again is not a solution. [Full challenge](runtime-test-challenge.md).
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: RT-01: 3 executed`. Residual: CLOSE-01.
+  EVIDENCE: 2026-09-07 replay `REGRESSION_PASSED: RT-01: 2 executed` (`remediation_rt_01_exhausted_policy_version_refuses_next_activation`, `remediation_rt_01_exhausted_state_restores_and_still_refuses`). Corrected from a recorded `3 executed`: only two such tests have ever existed, both introduced together in `e21bb94`. CLOSE-01 closed 2026-09-07.
   REVIEW: Codex B: VERIFIED.
 
 ## Mathematical engine and quarantined candidates
@@ -208,7 +208,7 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
   REPAIR: Check real linkages and include source records in lineage; unrelated active records plus a boolean cannot certify stewardship. Numeric bonus is currently zero; preserve that quarantine.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-09
   EXPECT: REGRESSION_PASSED: MATH-09:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-09: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
+  EVIDENCE: 2026-09-07 replay `REGRESSION_PASSED: MATH-09: 1 executed` (`remediation_math_09_zero_bonus_emits_no_affirmative_stewardship_eligibility`). Corrected from a recorded `2 executed`: only one such test has ever existed, introduced in `e21bb94`. Candidate remains quarantined. 2026-09-07 1.3.1 RETAIN; box stays [ ].
   REVIEW: REOPENED. Codex C: non-assessment evidence passes 'related' when outcome subject equals source; `constructive_kind` ignored; source-binding test vacuous. Bonus remains zero (quarantine preserved).
 - [ ] MATH-10: P2 quality — Accepted method/configuration fields correspond to implemented, honestly named behavior.
   OWNER: reliability method/schema/build provenance. DEPENDS: MATH-02 through MATH-06.

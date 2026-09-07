@@ -41,6 +41,27 @@ These controls are reviewable repository state. Moving verification back to GitH
 runners, attaching CI to `10.42.1.0/24`, adding `pull_request_target`, putting release signing
 on `sabrang-ci`, expanding permissions, or unpinning actions is a security-boundary change.
 
+## Named residual: the runner is persistent
+
+`sabrang-ci-01` is a long-lived self-hosted runner, not an ephemeral VM. Verification jobs
+from successive untrusted pull requests share one filesystem and one toolchain. A pull
+request could therefore leave state on disk that a later run reads, including the
+interpreter that runs `check-ci-app-network-isolation.py` from the base SHA. Checking the
+script out from the base SHA protects its *contents*, not the `python3` that executes it.
+
+This is outside T08's stated scope, which is persistence into **signing** and reach into the
+**application network**; both of those hold. It is recorded here so the residual is named
+rather than implied. Recorded 2026-09-07 by the CLOSE-01 independent review
+(`audit/2026-09-05/remediation/evidence/close01-independent-review-2026-09-07.md`).
+
+What bounds it today: verification carries `contents: read` only, references no secrets, has
+no `pull_request_target`, and cannot reach the release workflow or an OIDC signing identity.
+The exposure is verification integrity, not credential or network escape.
+
+If that exposure is later judged unacceptable, the options are ephemeral runners per job, a
+container/VM sandbox per run, or requiring approval before verification runs on a fork pull
+request. Choosing one of those is an owner decision, not an in-repo change.
+
 ## Settings administrators must enforce
 
 These keep verification isolated. They are not a publish-to-GHCR checklist.
