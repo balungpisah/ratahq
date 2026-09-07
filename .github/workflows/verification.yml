@@ -14,9 +14,30 @@ concurrency:
   group: verification-${{ github.ref }}
   cancel-in-progress: true
 
+# Verification is the Hetzner CI engine (`sabrang-ci-01`, label sabrang-ci). Release signing
+# stays on GitHub-hosted ubuntu-24.04 so untrusted PR jobs cannot share that persistent host
+# or its caches. See operations/ci-runner-isolation.md.
+env:
+  RATAHQ_CI_RUNS_ON: sabrang-ci
+
 jobs:
+  app-network-isolation:
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    timeout-minutes: 5
+    steps:
+      - name: Check out admitted isolation script
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
+      - name: Refuse application-network reachability
+        run: python3 scripts/development/check-ci-app-network-isolation.py
+
   static-and-documentation:
-    runs-on: ubuntu-24.04
+    needs: app-network-isolation
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
     timeout-minutes: 30
     steps:
       - name: Install gate runtime dependencies
@@ -27,6 +48,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          clean: true
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
@@ -43,7 +65,8 @@ jobs:
           bash scripts/test_production_docs.sh
 
   contextual-passport:
-    runs-on: ubuntu-24.04
+    needs: app-network-isolation
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
     timeout-minutes: 45
     steps:
       - name: Install gate runtime dependencies
@@ -55,6 +78,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          clean: true
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
@@ -63,7 +87,8 @@ jobs:
         run: python3 scripts/check_contextual_passport_v2_phase5.py --all
 
   production-consumer:
-    runs-on: ubuntu-24.04
+    needs: app-network-isolation
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
     timeout-minutes: 45
     steps:
       - name: Install gate runtime dependencies
@@ -75,6 +100,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          clean: true
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
@@ -90,7 +116,8 @@ jobs:
         run: bash scripts/production-consumer/run-scoped-gates.sh all
 
   readiness:
-    runs-on: ubuntu-24.04
+    needs: app-network-isolation
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
     timeout-minutes: 45
     steps:
       - name: Install gate runtime dependencies
@@ -102,6 +129,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          clean: true
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:

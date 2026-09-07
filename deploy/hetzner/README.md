@@ -6,10 +6,14 @@ secrets, or configure DNS. Those operations happen after the base hosts are reac
 
 The initial profile uses two `cx23` shared x86 VPSs in Helsinki:
 
-- `sabrang-ci-01`: repository runners, sequential builds, persistent Cargo/Docker caches;
+- `sabrang-ci-01`: GitHub Actions verification runner (`sabrang-ci`), sequential builds,
+  persistent Cargo/Docker caches. Public SSH from the administrator CIDR only. **Not** on the
+  application private network (T08: untrusted jobs must not reach `sabrang-dev-01`).
 - `sabrang-dev-01`: Docker Compose development deployments and PostgreSQL.
 
-Both hosts join one private Hetzner network. Only the current administrator CIDR may reach SSH.
+Only `sabrang-dev-01` joins the private Hetzner network (`10.42.1.20`). Hetzner Cloud firewalls
+filter the public interface only, so attaching CI to that subnet would expose the application
+edge to pull-request jobs. Only the current administrator CIDR may reach SSH.
 The development host exposes HTTPS only on the private network; no public HTTP or HTTPS rule
 exists. Password and root SSH login are disabled;
 the `sabrang` user has key-only sudo access. The application host enables Hetzner backups.

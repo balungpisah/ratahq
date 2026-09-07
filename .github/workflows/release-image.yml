@@ -8,6 +8,9 @@ name: Release image
 # names; `deploy/kubernetes/ratahq.yaml` and the Compose stack must reference
 # `ghcr.io/<owner>/ratahq@sha256:...` from `image-digest-record.json`.
 #
+# Signing stays on GitHub-hosted ubuntu-24.04. Do not move this job to sabrang-ci-01: that
+# host runs untrusted verification and keeps persistent Cargo/Docker caches (T08).
+#
 # Sigstore keyless signing writes the signing identity (this repository and workflow) and the
 # image digest to the public Rekor transparency log. That is a governance decision for a private
 # repository; switch to a custody-held key (`cosign sign --key`) if the release owners refuse it.
@@ -42,6 +45,7 @@ jobs:
       id-token: write
     # The environment is a repository-level binding; required reviewers and deployment-branch
     # restrictions are account settings documented in operations/ci-runner-isolation.md.
+    # Signing must not share the persistent Hetzner verification host.
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 90

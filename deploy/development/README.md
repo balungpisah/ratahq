@@ -41,7 +41,8 @@ logging. A web browser must call a backend-for-frontend such as Raya, Rakan, or 
 must never hold a workload's private key or RataHQ bearer token. The local
 `../../scripts/development/check-edge-route-contract.sh` derives the API allowlist from
 `api/production-consumer-v1/openapi.json` and traverses disposable Caddy handlers with mock
-upstreams (Docker required). Live policy checks run as part of the local smoke stack below.
+upstreams (Docker required). That mock sentinel is not T02 acceptance. Live policy checks and
+the real Caddy→API→shell journey run as part of the local smoke and T02 harness below.
 
 RataHQ has no host port. An operator can reach management through the Hetzner SSH allowlist without
 making it public. The helper resolves the current private container address and opens only a local
@@ -156,6 +157,19 @@ a unique project and image tags, a scratch deployment mirror, generated random d
 and fresh `ratahq-api init` material. It migrates/grants PostgreSQL, onboards the demo application
 through the API container's loopback management listener, exports Caddy's local root, starts the
 shell, and runs both live edge-policy checks. It does not read the development `.env` or `runtime/`.
+
+The T02 real-process contract is a separate disposable chain that reuses the already-built
+`ratahq:development` and `ratahq-shell:development` images rather than rebuilding:
+
+```sh
+scripts/development/check-real-edge-journey.sh
+```
+
+It prints `REAL_EDGE_JOURNEY_OK` after token exchange, authenticated claim/lifecycle submission,
+grant-bound projection, dispute query, shell submit and shell dispute query, encoded Raya
+identifiers on both edges, and handler typed refusals. It then prints `EDGE_DENIALS_OK` after the
+live `check-edge-policy.sh` / `check-shell-edge-policy.sh` probes. The mock
+`DEVELOPMENT_EDGE_ROUTE_CONTRACT_OK` check is not that acceptance.
 
 Only Caddy and the shell publish loopback ports; neither the API nor PostgreSQL is host-published.
 The browser URL is **loopback HTTP**; shell → Caddy → API uses TLS to Caddy with the pinned root,

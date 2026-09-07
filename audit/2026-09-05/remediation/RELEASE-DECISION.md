@@ -38,13 +38,13 @@ or authorize deployment; the original review dispositions and external release g
 
 | Ticket | Surface | Why it is still open |
 | --- | --- | --- |
-| SEC-03 | Internal recovery (human authn) | Recovery binds caller-supplied subject/attempt into the marker without proving an independently enrolled credential belongs to that subject; one signed passkey assertion can be re-admitted into another attempt. UV inference is fixed. Not reachable through the public consumer contract; blocks any product that exposes recovery. |
 | PERSIST-03 | Candidate v2 evidence ledger | No atomic lifecycle compare-and-swap in either store adapter; two writers can both acknowledge. Quarantined; must be fixed before v2 evidence promotion. |
 | MATH-02, MATH-03, MATH-06 | Phase 4/5 reliability candidate | Registration omits outcome type/maturity; independence abstention gaps; encodability guard masked. Quarantined; consumer path still emits `PropagationNotAuthorized`. |
 
-Deployment gate T08 is also **open**: custom runner labels route jobs but do not select or
-prove protected runner groups. Restricted access, ephemeral cleanup and network/credential
-separation require enforcement and adversarial verification before release signing is trusted.
+T08 runner isolation is **closed**: verification is Hetzner `sabrang-ci-01` off the app
+private network; signing stays GitHub-hosted `ubuntu-24.04`. GitHub `release` environment
+protection, rulesets, and an authorized hosted signing run remain CLOSE-05 publication
+admission, not an open T08.
 
 ## Open P2/P3 items
 

@@ -98,14 +98,6 @@ resource "hcloud_server" "development" {
   }
 }
 
-resource "hcloud_server_network" "ci" {
-  server_id  = hcloud_server.ci.id
-  network_id = hcloud_network.development.id
-  ip         = "10.42.1.10"
-
-  depends_on = [hcloud_network_subnet.development]
-}
-
 resource "hcloud_server_network" "development" {
   server_id  = hcloud_server.development.id
   network_id = hcloud_network.development.id
@@ -113,3 +105,7 @@ resource "hcloud_server_network" "development" {
 
   depends_on = [hcloud_network_subnet.development]
 }
+
+# CI is intentionally not attached to this private network. Hetzner Cloud firewalls filter
+# only the public interface; a runner on 10.42.1.0/24 can reach the application edge.
+# Verification must fail if a runner still has a 10.42.1.x address (T08).

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Live denial and typed-refusal probe against one HTTPS shell origin. The
+# disposable real Caddy→API→shell journey that closes T02 is check-real-edge-journey.sh.
 set -Eeuo pipefail
 
 base_url=${1:-}

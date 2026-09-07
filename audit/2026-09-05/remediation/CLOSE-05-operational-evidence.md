@@ -447,11 +447,12 @@ preserved counterexample independently and reports `PROBE_COUNTEREXAMPLES refuse
   merges, hot count-node writes and index/ledger storage still need production-host capacity
   measurements. Local Store profiles pass at 100k and 1m current claims; real HTTP evidence is
   at 18,096 read-phase claims. Neither establishes a production SLO or million-claim HTTP capacity.
-- **CI runner isolation** (T08): repo-owned hardening only (distinct runner **labels**, declared
-  `release` environment, SHA-pinned actions). Labels are not protected groups. Read-only inspection
-  found only the legacy `sabrang-ci` runner label and no `release` environment. Protected-group
-  access, ephemeral cleanup, persistence/network/credential denial, and legitimate signing probes
-  were not verified; `operations/ci-runner-isolation.md` names them.
+- **CI runner isolation** (T08): **closed** 2026-09-07. Hetzner `sabrang-ci-01` runs verification
+  and is not on `10.42.1.0/24`; `release-image.yml` stays GitHub-hosted `ubuntu-24.04`. Host
+  probe `APPLICATION_NETWORK_UNREACHABLE`.
+- **Image publication admission**: GitHub `release` environment protection, `main`/`v*`
+  rulesets, an authorized hosted signing run, and a refused non-`main` release. This was
+  previously bundled into T08; it is CLOSE-05, not runner isolation.
 - **Production backup host**: the drill ran on a developer host against a disposable stack; the
   deployment host's storage snapshots, cron path, and real age identity custody were not exercised.
   A SIGKILLed backup client leaves its snapshot session alive until `pg_sleep(1800)` ends unless
