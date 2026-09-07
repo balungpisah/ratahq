@@ -1311,4 +1311,23 @@ mod tests {
             assert_projection_rationals_round_trip(&projection);
         }
     }
+
+    /// The room-moderation projection stays quarantined out of the production consumer
+    /// contract (leaf 1.3.1 RETAIN, `leaf-context-room.md` G5). Restored 2026-09-07 after
+    /// CLOSE-01 independent review found it deleted in `e21bb94` with no replacement, which
+    /// left `check_contextual_passport_v2_phase5.py --service` refusing on a missing
+    /// required test. The reliability parameter-schema pin the original carried is not
+    /// restored: that leaf deliberately dropped it when the schema moved past `/1`.
+    #[test]
+    fn production_contract_remains_outside_projection_module() {
+        let source = include_str!("consumer.rs");
+        assert!(
+            source.contains("ContextualAbstentionReason::PropagationNotAuthorized"),
+            "the public consumer path must keep refusing unauthorized propagation"
+        );
+        assert!(
+            !source.contains(ROOM_MODERATION_PROJECTION_SCHEMA),
+            "room-moderation projection must not enter the production consumer contract"
+        );
+    }
 }
