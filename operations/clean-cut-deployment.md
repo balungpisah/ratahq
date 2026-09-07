@@ -79,12 +79,43 @@ docker run --rm --network none -v "$PWD:/out" \
     --entrypoint /usr/local/bin/ratahq-api ratahq:development \
     init --directory /out/runtime --public-origin https://ratahq.internal
 
-# 6. Bring it up. `migrate` applies migrations to the fresh database, `grant-runtime`
-#    reapplies least privilege, then the API starts.
-docker compose up -d
+# 6. Repoint runtime.json at the CONTAINER paths and bind to all interfaces.
+#    `init` records the paths it was given and defaults to 127.0.0.1, but the service
+#    reads the files where Compose mounts them and Caddy dials it over the bridge
+#    network. Without this the API refuses with "custody bundle could not be read",
+#    and once that is fixed it still answers only on loopback so Caddy returns 502.
+#    Set: custody_bundle.path       = /run/secrets/ratahq/custody.json
+#         genesis_plan.path         = /run/config/ratahq/genesis-plan.json
+#         management_bootstrap.path = /run/secrets/ratahq/management-bootstrap.json
+#         listen_address            = 0.0.0.0:8791
 
-# 7. Publish the edge root the consumers pin.
-docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt runtime/edge-root.crt
+# 7. Ownership: the service user is 65532 and reads the two secrets; the operator owns
+#    the rest. The directory must stay traversable so `compose cp` can publish the cert.
+sudo chown sabrang:sabrang runtime && sudo chmod 0755 runtime
+sudo chown 65532:65532 runtime/custody.json runtime/management-bootstrap.json
+sudo chmod 0400          runtime/custody.json runtime/management-bootstrap.json
+sudo chmod 0600          runtime/demo-credential.json runtime/manager-credential.json runtime/bootstrap-summary.json
+sudo chmod 0444          runtime/genesis-plan.json runtime/runtime.json
+
+# 8. Reissue the shell credential from THIS genesis. The old one names a tenant and
+#    client that no longer exist, and `.env` points at it outside the tree.
+sudo cp runtime/demo-credential.json ../../secrets/ratahq-shell-credential.json
+sudo chown 65532:65532 ../../secrets/ratahq-shell-credential.json
+sudo chmod 0400        ../../secrets/ratahq-shell-credential.json
+
+# 9. Core first, publish the edge root, then the rest. The shell mounts
+#    runtime/edge-root.crt, which does not exist until Caddy has run once; starting
+#    everything at once makes Docker create a directory at that path.
+#    Pass -p explicitly: the project is sabrang-development, not the directory name.
+docker compose -p sabrang-development up -d postgres ratahq caddy
+docker compose -p sabrang-development cp \
+    caddy:/data/caddy/pki/authorities/local/root.crt runtime/edge-root.crt
+sudo chmod 0644 runtime/edge-root.crt
+docker compose -p sabrang-development --profile observability up -d
+
+# 10. Editing runtime.json does not restart a running container. Force it, or the
+#     service keeps the configuration it booted with.
+docker compose -p sabrang-development restart ratahq caddy
 ```
 
 Step 4 is not ceremony. On 2026-09-07 the local `ratahq:development` tag was itself stale and

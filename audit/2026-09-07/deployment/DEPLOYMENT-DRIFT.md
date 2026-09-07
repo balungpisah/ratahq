@@ -78,3 +78,51 @@ the first that look at a running host.
 
 CLOSE-05 recorded "deployed image and Caddyfile do not serve contribution writes" as a
 PERSIST-07 measurement obstacle. It was the visible edge of this.
+
+## Cutover executed 2026-09-07
+
+`sabrang-dev-01` was rebuilt from `4d6132a` under `operations/clean-cut-deployment.md`.
+The old tree is retained at `/opt/sabrang/ratahq-old-20260907T101140Z` for rollback, and
+`/opt/sabrang/ratahq/DEPLOYED-REVISION` now records the revision and time.
+
+Result, verified against the live host over the private network:
+
+```
+POST /api/v1/token                                SERVED (400)
+POST /api/v1/contribution/typed-claims            SERVED (401)
+POST /api/v1/contribution/lifecycle-events        SERVED (401)
+GET  /api/v1/passport/subjects/.../projection     SERVED (401)
+GET  /api/v1/contribution/claims/.../dispute-state SERVED (401)
+POST /api/v1/management/applications              DENIED at the edge
+DEPLOYED_CONTRACT_OK
+```
+
+The retired `/api/v1/trust/operations` and `/demo/trust/operations` now return a bare edge
+404 instead of the API's 401. `FIREWALL_POSTURE_OK`, and `/readyz` times out from the public
+internet while answering on `10.42.1.20`. Raya was untouched throughout: the wipe was scoped
+to the `sabrang-development` Compose project, and `raya-rehearsal` kept its four days of
+uptime and all three volumes.
+
+### Four steps the runbook was missing, found by running it
+
+Each of these broke the cutover and none was written down anywhere. They are now in
+`operations/clean-cut-deployment.md`.
+
+1. **BuildKit.** The Dockerfile uses cache mounts. The host's legacy builder refuses them and
+   the `docker-buildx` package was not installed.
+2. **`init` bakes its own paths.** It records `--directory` verbatim, so `runtime.json`
+   pointed at `/out/runtime/custody.json` while Compose mounts the file at
+   `/run/secrets/ratahq/custody.json`. The service refused with "custody bundle could not be
+   read". The three paths must be rewritten to the container mount points.
+3. **`init` defaults to loopback.** `listen_address` came out as `127.0.0.1:8791`, which
+   passes the container's own healthcheck and still gives Caddy a 502, because Caddy dials
+   across the bridge network. It must be `0.0.0.0:8791`.
+4. **The shell credential is outside the tree.** `.env` points `RATAHQ_SHELL_CREDENTIAL` at
+   `/opt/sabrang/ratahq/secrets/`, and the old file names a tenant and client that a clean cut
+   destroys. `init`'s `demo-credential.json` has the same `{client_id, key_id, seed}` shape and
+   replaces it.
+
+A fifth, smaller trap: editing `runtime.json` does not restart a running container, so the
+first fix appeared not to work until `ratahq` was restarted explicitly. And the Compose
+project is `sabrang-development`, which is not derived from the directory name and is not in
+`.env`, so `-p` must be passed or a second orphaned project is created.
