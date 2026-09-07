@@ -69,10 +69,15 @@ said it could not. Every repository gate passed throughout.
 [`audit/2026-09-07/deployment/DEPLOYMENT-DRIFT.md`](audit/2026-09-07/deployment/DEPLOYMENT-DRIFT.md)
 records it.
 
-## Status
+## Status and license
 
-This is a local release candidate. It has no license file yet, which means default copyright:
-you may read it, but not reuse it, until one is added.
+This is a local release candidate, not a production-readiness claim. The open work is tracked
+in [`audit/2026-09-05/REMEDIATION-GATES.md`](audit/2026-09-05/REMEDIATION-GATES.md).
+
+Licensed under the Apache License 2.0 — see [`LICENSE`](LICENSE). Apache-2.0 permits use,
+modification and redistribution, including commercially, provided the license and any notices
+are preserved; it also grants a patent licence from contributors and withdraws it from anyone
+who brings a patent claim over the work.
 
 ## Build and verification
 
