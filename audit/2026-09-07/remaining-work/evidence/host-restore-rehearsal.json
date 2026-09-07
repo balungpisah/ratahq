@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "outcome": "RESTORE_REHEARSAL_OK",
+  "backup_id": "ratahq-20260907T031701Z",
+  "started_at": "2026-09-07T06:11:19Z",
+  "finished_at": "2026-09-07T06:11:27Z",
+  "data_cutoff_at": "2026-09-07T03:17:07Z",
+  "recovery_time_seconds": 5,
+  "ciphertext_sha256": "f1e5cc90e46ff0c7ae7b3c3d96f98524c1c5d9251cd24c6612b8913fcb9ee6bd",
+  "plaintext_sha256": "75e138a7c3c1999fe0a2ec5222579fa85ca6b1fea23b91b4edaf016e48b0aee5",
+  "image_id": "sha256:3dc0685bc250829195bac7eb484a0750d1aec9e77ca1ae264fa64374d9b31ebb",
+  "postgres_image": "postgres:17-bookworm",
+  "restored_row_counts": {
+    "_sqlx_migrations": 5,
+    "artifacts": 0,
+    "continuity_rosters": 0,
+    "evidence_deliveries": 0,
+    "evidence_records": 0,
+    "evidence_transitions": 0,
+    "journal": 10,
+    "manifests": 0,
+    "operations": 2,
+    "registry_snapshots": 1,
+    "rosters": 0,
+    "service_snapshots": 1,
+    "snapshots": 0
+  },
+  "steps": [
+    {
+      "step": "image-compatibility",
+      "outcome": "identical image id, runtime.json and genesis-plan.json",
+      "at": "2026-09-07T06:11:19Z"
+    },
+    {
+      "step": "ciphertext-checksum",
+      "outcome": "match",
+      "at": "2026-09-07T06:11:19Z"
+    },
+    {
+      "step": "decrypt",
+      "outcome": "plaintext checksum match",
+      "at": "2026-09-07T06:11:19Z"
+    },
+    {
+      "step": "isolated-database",
+      "outcome": "created on private network ratahq-rehearsal-6a2f6c01",
+      "at": "2026-09-07T06:11:21Z"
+    },
+    {
+      "step": "pg-restore",
+      "outcome": "restored in 0s with least-privilege grants re-applied",
+      "at": "2026-09-07T06:11:21Z"
+    },
+    {
+      "step": "row-counts",
+      "outcome": "every table equals the manifest",
+      "at": "2026-09-07T06:11:22Z"
+    },
+    {
+      "step": "readiness",
+      "outcome": "ready 5s after rehearsal start",
+      "at": "2026-09-07T06:11:24Z"
+    },
+    {
+      "step": "readiness-gauges",
+      "outcome": "accepting, database, service and clock all 1",
+      "at": "2026-09-07T06:11:24Z"
+    },
+    {
+      "step": "unauthenticated-read",
+      "outcome": "404 with typed problem not-found",
+      "at": "2026-09-07T06:11:24Z"
+    },
+    {
+      "step": "graceful-stop",
+      "outcome": "exit 0 with shutdown-complete",
+      "at": "2026-09-07T06:11:24Z"
+    },
+    {
+      "step": "restart",
+      "outcome": "ready again; durable tables unchanged, startup appended [{\"table\":\"journal\",\"before\":10,\"after\":12}]",
+      "at": "2026-09-07T06:11:27Z"
+    },
+    {
+      "step": "destroy-target",
+      "outcome": "owned containers and network absent",
+      "at": "2026-09-07T06:11:27Z"
+    }
+  ],
+  "target_destroyed": true,
+  "residue": []
+}

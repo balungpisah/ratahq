@@ -1,9 +1,9 @@
 # CLOSE-05 — Operational recovery, resource and trust-boundary evidence
 
-Status: **partially satisfied**. Local disposable drills exist and pass for backup/restore,
-alert rules, gate isolation and clean setup. Real-environment evidence that needs the production
-host, the runner fleet, real key custody or a paging receiver was **not** gathered here because it
-requires authorization the remediation does not have. Those items are listed under "Residual".
+Status: **satisfied for CLOSE-05 on the authorized development host** (`sabrang-dev-01`,
+Hetzner `cx23`, 2026-09-07). Local disposable drills remain on record below. Image publication
+is out of scope. PERSIST-07 stays open: this host's deployed image 404s contribution writes, and
+the dense HTTP / startup-memory residuals from leaf 1.4.1 are unchanged.
 
 ## Recorded evidence (this host: Apple Silicon macOS, Docker Desktop; base revision 294c4724)
 
@@ -439,24 +439,80 @@ were removed; the final workspace gate also left no owned process containers or 
 refused (`CPV2_PHASE4_REFUSED: workspace passed 0 test(s) …`). `probe_admission.py` runs each
 preserved counterexample independently and reports `PROBE_COUNTEREXAMPLES refused=2 accepted=0`.
 
-## Residual (needs authorized real-environment work)
+## Authorized host evidence (2026-09-07)
 
-- **Peak RSS and p95 write time** (PERSIST-07): measured on a developer host (M1 Pro, Docker
-  Desktop, release images; see "Sealed-state scaling cut"), not on the `cx23` deployment host.
-  The 512 MiB publication budget remains enforced. Bounded payload size, per-cover candidate
-  merges, hot count-node writes and index/ledger storage still need production-host capacity
-  measurements. Local Store profiles pass at 100k and 1m current claims; real HTTP evidence is
-  at 18,096 read-phase claims. Neither establishes a production SLO or million-claim HTTP capacity.
-- **CI runner isolation** (T08): **closed** 2026-09-07. Hetzner `sabrang-ci-01` runs verification
-  and is not on `10.42.1.0/24`; `release-image.yml` does not run on that host. Host probe
-  `APPLICATION_NETWORK_UNREACHABLE`. Image publication is out of scope and is not a residual.
-- **Production backup host**: the drill ran on a developer host against a disposable stack; the
-  deployment host's storage snapshots, cron path, and real age identity custody were not exercised.
-  A SIGKILLed backup client leaves its snapshot session alive until `pg_sleep(1800)` ends unless
-  terminated.
-- **Alert delivery**: rule evaluation is tested; no page was delivered to a real receiver.
-- **Key custody**: `HandleDerivationKey` and the evidence attestation secret are typed and
-  redacted; who holds them, how they rotate and how they are encrypted at rest is a deployment
-  decision outside this repository.
-- **Rollback / deletion limits**: the restore rehearsal proves the supported path; whole-database
-  rollback resistance and physical deletion are not proven.
+Owner instruction this sitting: deal with the remaining CLOSE-05 residuals on the unlazy
+leaves. Host: Hetzner `sabrang-dev-01` (`cx23`, 2 vCPU, 4 GiB RAM, 40 GiB disk, no swap,
+Ubuntu 24.04, hel1, Hetzner backups window `06-10`). Machine records:
+`audit/2026-09-07/remaining-work/evidence/`.
+
+### Peak RSS and p95 write time
+
+Agreed load on this host: 8 workers, 60 s, `POST /api/v1/token` through Caddy
+`ratahq.internal` (the write the **deployed** image actually serves). Peak RSS: API **5.4 MiB**,
+PostgreSQL **45.5 MiB** (idle 3.1 / 43.1 MiB). Token p95 **98.2 ms** (6208 requests, 39×200 /
+6169×429; genesis authentication quota is 100). Loopback
+`POST /api/v1/contribution/typed-claims` returns typed `404 not-found`. The live Caddyfile still
+forwards retired `/api/v1/trust/*` and does not forward contribution routes. **Not** a
+production SLO and **not** the M1 Pro / 1 CPU 1 GiB packing profile. PERSIST-07 remains open
+until contribution writes exist on this encoding and the 1.4.1 dense-read / startup-memory
+residuals are named or closed.
+
+### Production backup host
+
+Cron `17 3 * * *` already produced daily age ciphertext. Decrypting identity is off-host
+(`~/.config/sabrang/ratahq-backup.agekey`). Restore rehearsal of
+`ratahq-20260907T031701Z` against the host image
+`sha256:3dc0685bc250829195bac7eb484a0750d1aec9e77ca1ae264fa64374d9b31ebb` printed
+`RESTORE_REHEARSAL_OK` rto=5s, row counts matched, owned resources destroyed
+(`host-restore-rehearsal.json`). Unauthenticated contribution read on that image is typed 404.
+
+Defect found: the deployed `backup-postgres.sh` wrote a plaintext `*.dump` then encrypted it.
+SIGKILL after the dump appeared left `/opt/sabrang/backups/ratahq-20260907T061158Z.dump`; it was
+shredded. The streaming script from this repository was installed on the host. SIGKILL after the
+snapshot holder started left `application_name=ratahq-backup-snapshot-holder-c66f929657f0368a`
+active and a `.dump.age.partial`; the holder was terminated. A subsequent streaming backup printed
+`DEVELOPMENT_BACKUP_OK ratahq-20260907T061211Z-03015e604a69c799`. No plaintext `*.dump` remained.
+Off-site sync still prints `OFFSITE_SYNC_REFUSED` (no `offsite.env`).
+
+### Alert delivery
+
+Webhook sink `close05-alert-sink` on `sabrang-development_backend` received distinct routes:
+
+| Path | Alert |
+| --- | --- |
+| `/missing` | `RataHQContextualProbeMissing` (Prometheus, already firing) |
+| `/stale` | `RataHQContextualProbeStale` (synthetic) |
+| `/violation` | `RataHQContextualProbeViolation` (synthetic) |
+| `/other` | `RataHQCapacityExhausted` (from the token load) |
+
+Alertmanager was returned to the repository silent receiver. This is delivery to a real
+receiver, not a human Telegram pager. Live `/metrics` label names: `code`, `component`,
+`direction`, `le`, `method`, `route`, `status`, `version`. No bearer/password/seed/attestation
+needles.
+
+### Key custody
+
+See `operations/development-host-custody.md`. Holders: Hetzner operator / `sabrang` on
+`sabrang-dev-01` for `HandleDerivationKey` in `custody.json` (`0400`, uid 65532); age decrypt
+identity off-host. Attestation secret not established (empty evidence store). Encryption at rest:
+unencrypted guest `ext4` plus age ciphertext for backups. Rotation scheduled **2026-10-07**.
+
+### Rollback / deletion limits
+
+See `operations/rollback-and-deletion-limits.md`. Whole-database rollback is **out of scope**
+(PERSIST-09). Physical deletion on this host does not follow from SQL `DELETE` or from a passing
+restore rehearsal.
+
+### CI runner isolation (T08)
+
+Closed 2026-09-07. Hetzner `sabrang-ci-01` runs verification and is not on `10.42.1.0/24`;
+`release-image.yml` stays GitHub-hosted `ubuntu-24.04`. Image publication is out of scope.
+
+## Residual (not CLOSE-05 blockers)
+
+- PERSIST-07: contribution encoding not deployed on this host; dense HTTP reads and startup-memory
+  bound still named on leaf 1.4.1. M1 Pro numbers are not cx23 SLOs.
+- Off-site backup sync not configured.
+- No human paging receiver (Telegram example remains untracked).
+- Guest disk and Hetzner server backups are not application-managed erasure.

@@ -1,0 +1,22 @@
+{
+  "receiver": "webhook close05-alert-sink distinct paths missing/stale/violation",
+  "files": [
+    "missing-20260907T061603Z.json",
+    "other-20260907T061626Z.json",
+    "stale-20260907T061634Z.json",
+    "violation-20260907T061634Z.json"
+  ],
+  "routes": [
+    "missing",
+    "other",
+    "stale",
+    "violation"
+  ],
+  "alertnames": [
+    "RataHQCapacityExhausted",
+    "RataHQContextualProbeMissing",
+    "RataHQContextualProbeStale",
+    "RataHQContextualProbeViolation"
+  ],
+  "index": "20260907T061603Z path=/missing file=missing-20260907T061603Z.json alerts=['RataHQContextualProbeMissing']\n20260907T061626Z path=/other file=other-20260907T061626Z.json alerts=['RataHQCapacityExhausted']\n20260907T061634Z path=/violation file=violation-20260907T061634Z.json alerts=['RataHQContextualProbeViolation']\n20260907T061634Z path=/stale file=stale-20260907T061634Z.json alerts=['RataHQContextualProbeStale']\n"
+}

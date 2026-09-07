@@ -1,0 +1,5 @@
+  pid   |                application_name                | state  
+--------+------------------------------------------------+--------
+ 558418 | ratahq-backup-snapshot-holder-c66f929657f0368a | active
+(1 row)
+

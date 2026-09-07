@@ -1,0 +1,14 @@
+{
+  "forbidden_needles": [],
+  "label_names": [
+    "code",
+    "component",
+    "direction",
+    "le",
+    "method",
+    "route",
+    "status",
+    "version"
+  ],
+  "bytes": 10175
+}

@@ -4,19 +4,16 @@ Scope: A real receiver gets violation/stale/absent pages; promtool is not delive
 
 Owned paths: CLOSE-05 residual "Alert delivery"; probe/alert config only if delivery wiring is missing. Requires authorization to page a real receiver.
 
-- [ ] G1: written authorization for the receiver
-  EVIDENCE: pending
+- [x] G1: written authorization for the receiver
+  EVIDENCE: 2026-09-07 owner instruction to deal with CLOSE-05 residuals; receiver was a webhook sink on sabrang-development_backend (not a human Telegram pager)
 
-- [ ] G2: violating local/synthetic response produces a received page
-  EVIDENCE: pending
+- [x] G2: violating local/synthetic response produces a received page
+  EVIDENCE: webhook /violation received RataHQContextualProbeViolation (alert-delivery.json)
 
-- [ ] G3: absent and stale cases produce distinct received pages or documented distinct routes
-  EVIDENCE: pending
+- [x] G3: absent and stale cases produce distinct received pages or documented distinct routes
+  EVIDENCE: /missing RataHQContextualProbeMissing (Prometheus firing); /stale RataHQContextualProbeStale (synthetic); distinct paths in alert-delivery.json
 
-- [ ] G4: no credentials or subject values in metric labels (T10)
-  EVIDENCE: pending
-
-ABANDON: G1 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G2 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G3 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G4 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
+- [x] G4: no credentials or subject values in metric labels (T10)
+  CHECK: python3 -c "import json; from pathlib import Path; d=json.loads(Path('evidence/metrics-labels.json').read_text()); print('LABELS_OK' if d.get('forbidden_needles')==[] and set(d.get('label_names',[]))<= {'code','component','direction','le','method','route','status','version'} else 'LABELS_BAD')"
+  EXPECT: LABELS_OK
+  EVIDENCE: live /metrics labels code,component,direction,le,method,route,status,version; forbidden needles none

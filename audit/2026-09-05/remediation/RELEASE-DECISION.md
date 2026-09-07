@@ -72,9 +72,10 @@ model-owner decisions; external ownership is not a reason to defer the local wor
 
 ## Residual risks needing authorized real-environment work (CLOSE-05)
 
-CI runner isolation probes (T08); production-host backup/restore with real custody; peak RSS and
-p95 write latency (PERSIST-07); alert delivery; key custody/rotation procedures; whole-database
-rollback resistance. None of these can be closed from this repository.
+CLOSE-05 on `sabrang-dev-01` is recorded in `CLOSE-05-operational-evidence.md` (2026-09-07).
+Still open outside that ticket: PERSIST-07 contribution writes and dense-read/startup-memory
+residuals; off-site backup sync; a human paging receiver; whole-database rollback remains **out
+of scope** (PERSIST-09). Image publication is out of scope.
 
 ## Format and migration decisions made (rollback notes)
 

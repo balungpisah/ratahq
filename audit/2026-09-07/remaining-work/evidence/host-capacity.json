@@ -1,0 +1,40 @@
+{
+  "hardware": {
+    "name": "sabrang-dev-01",
+    "type": "cx23",
+    "vcpus": 2,
+    "ram_gib": 4,
+    "disk_gib": 40,
+    "os": "ubuntu-24.04",
+    "swap": "none"
+  },
+  "agreed_load": {
+    "workers": 8,
+    "seconds": 60,
+    "path": "POST /api/v1/token via Caddy ratahq.internal",
+    "why": "deployed image and Caddyfile do not serve contribution writes"
+  },
+  "idle_rss": {
+    "at": 1788761231.1045873,
+    "api": "3.102MiB",
+    "postgres": "43.14MiB"
+  },
+  "peak_rss_mib": {
+    "api": 5.4,
+    "postgres": 45.5
+  },
+  "token_write": {
+    "wall_s": 60.1,
+    "n": 6208,
+    "rps": 103.3,
+    "status": {
+      "200": 39,
+      "429": 6169
+    },
+    "p50_ms": 75.2,
+    "p95_ms": 98.2,
+    "p99_ms": 119.1
+  },
+  "contribution_loopback": "{\"code\":\"not-found\",\"detail\":\"route not found\",\"request_id\":\"rqh-000000000000186a\",\"status\":404,\"title\":\"Not Found\",\"type\":\"https://ratahq.internal/problems/v1/not-found\"} HTTP 404",
+  "samples": 15
+}

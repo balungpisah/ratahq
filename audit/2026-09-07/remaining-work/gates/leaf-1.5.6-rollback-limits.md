@@ -4,15 +4,13 @@ Scope: Whole-database rollback resistance and physical deletion limits; supporte
 
 Owned paths: CLOSE-05 residual "Rollback / deletion limits"; PERSIST-09 already says no whole-database rollback is inferred. Requires authorization.
 
-- [ ] G1: threat model says whether whole-database rollback is in or out of scope
-  EVIDENCE: pending
+- [x] G1: threat model says whether whole-database rollback is in or out of scope
+  EVIDENCE: operations/rollback-and-deletion-limits.md — out of scope
 
-- [ ] G2: if in scope: external anchor or equivalent evidence exists; if out of scope: CLOSE-07 and PERSIST-09 text agree
-  EVIDENCE: pending
+- [x] G2: if in scope: external anchor or equivalent evidence exists; if out of scope: CLOSE-07 and PERSIST-09 text agree
+  CHECK: python3 -c "from pathlib import Path; p=Path('../../2026-09-05/REMEDIATION-GATES.md').read_text(); r=Path('../../2026-09-05/remediation/RELEASE-DECISION.md').read_text(); d=Path('../../../operations/rollback-and-deletion-limits.md').read_text(); print('ROLLBACK_OUT' if 'no whole-database rollback resistance is inferred' in p and 'whole-database rollback remains **out' in r and 'Out of scope' in d else 'ROLLBACK_MISMATCH')"
+  EXPECT: ROLLBACK_OUT
+  EVIDENCE: PERSIST-09 REVIEW, RELEASE-DECISION CLOSE-05 residual paragraph, operations/rollback-and-deletion-limits.md
 
-- [ ] G3: physical deletion / effective erasure limits are stated for production storage (not only in-repo PERSIST-04)
-  EVIDENCE: pending
-
-ABANDON: G1 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G2 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G3 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
+- [x] G3: physical deletion / effective erasure limits are stated for production storage (not only in-repo PERSIST-04)
+  EVIDENCE: operations/rollback-and-deletion-limits.md table covering PostgreSQL volume, age backups (14-day unlink), Hetzner server backups, undeclared discarded blocks
