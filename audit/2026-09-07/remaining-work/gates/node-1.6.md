@@ -10,9 +10,9 @@ Scope: children 1.6.1 CLOSE-01 and 1.6.2 CLOSE-07 merged
 - [ ] N2: CLOSE-01 and CLOSE-07 ticket boxes are checked
   CHECK: python3 -c "from pathlib import Path; t=Path('../../2026-09-05/REMEDIATION-GATES.md').read_text(); print('BOTH_CLOSED' if '- [x] CLOSE-01:' in t and '- [x] CLOSE-07:' in t else 'OPEN')"
   EXPECT: BOTH_CLOSED
-  EVIDENCE: OPEN — CLOSE-01 and CLOSE-07 remain [ ]; Wave D unauthorized
+  EVIDENCE: OPEN — CLOSE-01 and CLOSE-07 remain [ ]; independent reviewer and owner checkbox still required
 
 - [x] N3: CLOSE-07 names residual risk; no unresolved in-scope P1 is declared safe
-  EVIDENCE: CLOSE-07 box still [ ]; RELEASE-DECISION and CLOSE-05 remain residual; in-repo SEC-03/T02 closed locally only; quarantined MATH/PERSIST-03 not declared production-safe
+  EVIDENCE: CLOSE-07 box still [ ]; RELEASE-DECISION and CANDIDATE-PROMOTION-DECISION.md RETAIN 2026-09-07; public surface not declared production-safe; quarantined MATH/PERSIST-03 not declared production-safe
 
-ABANDON: N2 accountable owner / independent reviewer authorization not granted this sitting; leftovers CLOSE-01 CLOSE-07 named
+ABANDON: N2 independent reviewer and owner CLOSE-07 checkbox not this agent; leftovers CLOSE-01 CLOSE-07 named

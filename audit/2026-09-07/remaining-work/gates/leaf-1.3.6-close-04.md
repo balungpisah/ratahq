@@ -4,8 +4,8 @@ Scope: Mathematical guarantees have independent oracle/property evidence over th
 
 Owned paths: `audit/2026-09-05/remediation/CLOSE-04-mathematical-evidence.md`; CLOSE-04 ledger block. Reviewer ≠ MATH implementer. Arithmetic tests cannot certify RESEARCH-08 model validity.
 
-- [ ] G1: independent reviewer inspects MATH-02/03/04/05/06/09/10 decisive assertions (or records retain-quarantine uncertified)
-  EVIDENCE: pending
+- [x] G1: independent reviewer inspects MATH-02/03/04/05/06/09/10 decisive assertions (or records retain-quarantine uncertified)
+  EVIDENCE: 2026-09-07 retain-quarantine uncertified. `CANDIDATE-PROMOTION-DECISION.md` retains Phase 4/5 and stewardship. This implementing agent is not an independent numerical reviewer. CLOSE-04-mathematical-evidence.md records the candidates as uncertified. Ledger CLOSE-04 stays [ ].
 
 - [ ] G2: enclosure/encodability guards are not masked by unrelated refusals
   EVIDENCE: pending
@@ -15,10 +15,8 @@ Owned paths: `audit/2026-09-05/remediation/CLOSE-04-mathematical-evidence.md`; C
   EXPECT: CLOSE04_CLOSED
   EVIDENCE: pending
 
-- [ ] G4: statistical calibration/independence/sample selection are explicitly not claimed
-  EVIDENCE: pending
+- [x] G4: statistical calibration/independence/sample selection are explicitly not claimed
+  EVIDENCE: CLOSE-04-mathematical-evidence.md section "Not established by this gate" still refuses calibration/independence/sample-selection validity. RESEARCH-08-DECISION.md remains retain-quarantine, not certification. 1.3.1 decision repeats that.
 
-ABANDON: G1 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G2 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G3 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G4 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
+ABANDON: G2 owner retain-quarantine 2026-09-07; MATH-05/06 enclosure/encodability remain uncertified (no independent numerical review this sitting)
+ABANDON: G3 owner retain-quarantine 2026-09-07; CLOSE-04 acceptance is not met; box stays [ ]

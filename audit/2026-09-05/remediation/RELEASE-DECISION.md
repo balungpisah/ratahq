@@ -1,21 +1,24 @@
-# CLOSE-07 — Release decision input (2026-09-05, remediation pass 2)
+# CLOSE-07 — Release decision input (2026-09-07)
 
-This is the accountable owner's input, not the decision. It names every residual, every
-excluded path and every intentionally unpromoted candidate after two remediation passes and one
-independent review. Tested revision: working tree on top of base `294c4724462ac0d54a7b25e5b5a1e112a37dc86b`
-(uncommitted; commit deliberately withheld until asked).
+This is the accountable owner's input, not the decision. The implementing agent will not check
+the CLOSE-07 ledger box. It names every residual, every excluded path and every intentionally
+unpromoted candidate after the 2026-09-07 remaining-work sitting.
 
-Later Passport scaling changes and their current local measurements are recorded separately in
-[CLOSE-05](CLOSE-05-operational-evidence.md). They do not replace the original independent review
-or authorize deployment; the original review dispositions and external release gates remain.
+Tested revision: `ce3b9d9579a5d4b087d2f7f5de0c6d45585cb8e9` (`ce3b9d9`, platform-agnostic public
+examples), plus the uncommitted 1.3.1 retain-quarantine notes in this sitting. Packing stop at
+`9e5ab07` is unchanged: 17 ancestor `record_key` rows retained.
+
+Later Passport scaling and host CLOSE-05 measurements are in
+[CLOSE-05](CLOSE-05-operational-evidence.md). They do not replace independent review
+(CLOSE-01) or authorize deployment.
 
 ## What is safe to say
 
-- The **current public consumer contract** has repository repairs and review evidence for
-  PERSIST-01/02, SEC-04, SEC-01/02/10, MATH-01 and T01. This is not a claim that every repaired
-  invariant is validated. T02 remains open: its Caddy routing evidence uses mock upstreams,
-  not the required real Caddy→API→shell integration. CLOSE-01 remains open under its original
-  acceptance wording; performing and acting on a review does not close missing validation.
+- The **current public consumer contract** has repository repairs for PERSIST-01/02, SEC-04,
+  SEC-01/02/10, MATH-01, T01, in-repo SEC-03, and T02 (`REAL_EDGE_JOURNEY_OK`). This is **not**
+  a claim that every repaired invariant is independently validated. CLOSE-01 remains open.
+  CLOSE-04 remains open: MATH candidates are uncertified. No critical surface is declared
+  production-safe in this file.
 - Readiness no longer flaps under healthy writes (SEC-05), held authorization permits are bound
   to every freshness axis (SEC-09), exhausted session families fail closed (SEC-02), framework
   extractor rejections keep the typed envelope and request id (SEC-12/13), and client refresh
@@ -38,8 +41,8 @@ or authorize deployment; the original review dispositions and external release g
 
 | Ticket | Surface | Why it is still open |
 | --- | --- | --- |
-| PERSIST-03 | Candidate v2 evidence ledger | No atomic lifecycle compare-and-swap in either store adapter; two writers can both acknowledge. Quarantined; must be fixed before v2 evidence promotion. |
-| MATH-02, MATH-03, MATH-06 | Phase 4/5 reliability candidate | Registration omits outcome type/maturity; independence abstention gaps; encodability guard masked. Quarantined; consumer path still emits `PropagationNotAuthorized`. |
+| PERSIST-03 | Candidate v2 evidence ledger | Codex C reopened for missing lifecycle CAS. Later in-repo adapters compare `expected_lifecycle_revision`; that is not CLOSE-01 recertification. 1.3.1 **retains** quarantine. Not public HTTP. |
+| MATH-02, MATH-03, MATH-06 | Phase 4/5 reliability candidate | Codex C reopen reasons remain uncertified. 1.3.1 **retains** quarantine. Consumer path still emits `PropagationNotAuthorized`. |
 
 T08 runner isolation is **closed**: verification is Hetzner `sabrang-ci-01` off the app
 private network; signing does not share that host. Image publication is out of scope and
@@ -57,11 +60,12 @@ against cooperative journal revisions, with post-open tamper and controlled inte
 They remain candidate-only. PERSIST-07 exposes a partial size estimate, never a complete-state
 fit verdict; omitted PDP contents and operational measurements remain open.
 
-CLOSE-04 contains repository-local work: independent numerical oracles, unmasked encodability
-tests, property tests and candidate implementation repairs. Only unresolved semantics require
-model-owner decisions; external ownership is not a reason to defer the local work.
+CLOSE-04 records uncertified candidate MATH work. 1.3.1 retains quarantine; the CLOSE-04
+ledger box stays open. Arithmetic tests cannot certify RESEARCH-08 model validity.
 
 ## Intentionally unpromoted candidates (enforced quarantine)
+
+Written decision: [CANDIDATE-PROMOTION-DECISION.md](CANDIDATE-PROMOTION-DECISION.md) (2026-09-07, **RETAIN**).
 
 - Phase 4/5 reliability derivation and room-moderation projection: `consumer.rs` emits
   `ContextualAbstentionReason::PropagationNotAuthorized`; Phase 5 `check_production_invariants`
@@ -125,7 +129,10 @@ their matching pre-upgrade backup and code/key material.
 
 ## Decision requested from the accountable owner
 
-1. Confirm critical reliance is limited to the public consumer contract listed above, with
-   SEC-03 recovery and every candidate surface excluded.
-2. Authorize or decline the real-environment work listed under CLOSE-05.
-3. Assign owners for the reopened MATH/PERSIST-03/SEC-03 items or record them as accepted risk.
+Check the CLOSE-07 ledger box only if you accept this file.
+
+1. Confirm no critical-use claim is made until CLOSE-01 is an independent review, and that
+   candidate surfaces stay excluded per `CANDIDATE-PROMOTION-DECISION.md`.
+2. CLOSE-05 host evidence is already recorded; PERSIST-07 remains open.
+3. Treat MATH-02/03/04/05/06/09/10 and PERSIST-03 as accepted retained quarantine, not as
+   promoted work, until a replacement promotion decision exists.

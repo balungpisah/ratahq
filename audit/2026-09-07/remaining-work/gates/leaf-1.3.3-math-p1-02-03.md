@@ -27,8 +27,8 @@ Reconfirm current tests against REVIEW: REOPENED before rewriting. `CLOSE-04-mat
   EXPECT: MATH0203_CLOSED
   EVIDENCE: pending
 
-ABANDON: G1 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G2 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G3 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G4 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G5 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
+ABANDON: G1 owner retain-quarantine 2026-09-07; green REGRESSION_PASSED is not Codex C defect closure or CLOSE-04 certification
+ABANDON: G2 owner retain-quarantine 2026-09-07; MATH-02 remains uncertified candidate
+ABANDON: G3 owner retain-quarantine 2026-09-07; MATH-03 remains uncertified candidate
+ABANDON: G4 owner retain-quarantine 2026-09-07; independence/caps not promoted
+ABANDON: G5 owner retain-quarantine 2026-09-07; MATH-02 and MATH-03 ledger boxes stay [ ]

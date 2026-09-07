@@ -24,7 +24,7 @@ Owned paths: reliability maturity/coverage, room-moderation projection, method/s
   EXPECT: MATH_P2_CLOSED
   EVIDENCE: pending
 
-ABANDON: G1 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G2 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G3 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G4 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
+ABANDON: G1 owner retain-quarantine 2026-09-07; MATH-04 coverage not promoted
+ABANDON: G2 owner retain-quarantine 2026-09-07; MATH-09 stewardship not promoted; bonus remains quarantined
+ABANDON: G3 owner retain-quarantine 2026-09-07; MATH-10 method/config honesty not promoted
+ABANDON: G4 owner retain-quarantine 2026-09-07; MATH-04/09/10 ledger boxes stay [ ]

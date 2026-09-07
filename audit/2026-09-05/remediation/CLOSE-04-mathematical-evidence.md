@@ -1,14 +1,14 @@
 # CLOSE-04 — Mathematical guarantees: independent evidence over the admitted domain
 
-Status: **partially satisfied**. Exact-arithmetic, lifecycle and encodability properties have
-executable evidence and an independent reviewer (OpenAI Codex, review C) confirmed the decisive
-assertions for MATH-01, MATH-07, MATH-08 and MATH-11 and for the research arithmetic tickets
-RESEARCH-01/02/04/05. On 2026-09-05 the candidate tickets MATH-02/03/04/05/06/09/10 received
-behavioral regressions (listed below) that passed in the locked real-PostgreSQL workspace run
-(`scripts/production-consumer/workspace-gate.sh`: 40 suites, 1116 passed, 0 failed). Those new
-regressions have **not** yet had an independent review; the statistical candidates (Phase 4/5
-reliability, room projection) remain **quarantined** and their numerical guarantees are **not**
-certified by this gate. Arithmetic tests cannot certify model validity (RESEARCH-08 stays a
+Status: **uncertified candidate (1.3.1 retain, 2026-09-07)**. Exact-arithmetic, lifecycle and
+encodability properties have executable evidence and an independent reviewer (OpenAI Codex,
+review C) confirmed the decisive assertions for MATH-01, MATH-07, MATH-08 and MATH-11 and for
+the research arithmetic tickets RESEARCH-01/02/04/05. On 2026-09-05 the candidate tickets
+MATH-02/03/04/05/06/09/10 received behavioral regressions (listed below) that passed in the
+locked real-PostgreSQL workspace run. Those regressions have **not** had an independent
+numerical review. `CANDIDATE-PROMOTION-DECISION.md` retains Phase 4/5 reliability and
+room-moderation stewardship. This gate records that uncertified state; it does not check the
+CLOSE-04 ledger box. Arithmetic tests cannot certify model validity (RESEARCH-08 stays a
 retain-quarantine decision).
 
 ## Evidence that stands
@@ -31,8 +31,8 @@ retain-quarantine decision).
 
 ## Open under this gate (candidate surfaces, quarantined)
 
-These stay `[ ]` in the ledger until the 2026-09-05 regressions above receive an independent
-review and the model owner decides the admissible-domain policy they encode.
+These stay `[ ]` in the ledger. The 2026-09-07 owner decision retains quarantine rather than
+promoting. Independent review of the 2026-09-05 regressions has still not been performed.
 
 - **MATH-02/03/04/05/06/09/10** — behavioral regressions exist and pass; independent review of
   their decisive assertions has not been performed. Reviewer questions to answer: does the
@@ -42,10 +42,10 @@ review and the model owner decides the admissible-domain policy they encode.
 
 None of these are reachable from the current public consumer contract (`consumer.rs` still emits
 `PropagationNotAuthorized`; Phase 5 checks guard that branch). Quarantine limits exposure but does
-not make this gate complete. Independent numerical oracles, unmasked boundary/encodability tests,
-property tests, and candidate implementation repairs can and should be completed in-repository.
-Only genuinely undecided statistical semantics or admissible-domain policy require the accountable
-model owner; those decisions must precede tests that encode them.
+not make this gate complete. Further in-repo candidate repairs are not a public contract until a
+replacement promotion decision exists. Only genuinely undecided statistical semantics or
+admissible-domain policy require the accountable model owner; those decisions must precede tests
+that encode them.
 
 ## Not established by this gate
 

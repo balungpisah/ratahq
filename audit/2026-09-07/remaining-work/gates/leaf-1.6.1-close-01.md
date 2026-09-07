@@ -20,7 +20,7 @@ Acceptance: inspect failing-before/passing-after assertions; challenge alternate
   EXPECT: CLOSE01_CLOSED
   EVIDENCE: pending
 
-ABANDON: G1 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G2 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G3 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G4 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
+ABANDON: G1 this implementing agent wrote SEC-03/T02/1.3.1 retain work in this tree and cannot be the independent reviewer; handoff at `audit/2026-09-05/remediation/evidence/CLOSE-01-HANDOFF.md`
+ABANDON: G2 no promoted 1.3 candidates; SEC-03 and T02 still need a reviewer other than this agent
+ABANDON: G3 COVERAGE-RESIDUALS.md lists 22 named WEAK gaps; no independent reviewer accepted or retested them this sitting
+ABANDON: G4 CLOSE-01 ledger box stays [ ]; independent reviewer has not signed

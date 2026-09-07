@@ -27,8 +27,8 @@ REVIEW residuals: independent high-precision oracle in the regression; `exp_posi
   EXPECT: MATH0506_CLOSED
   EVIDENCE: pending
 
-ABANDON: G1 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G2 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G3 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G4 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G5 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
+ABANDON: G1 owner retain-quarantine 2026-09-07; MATH-05 enclosure not certified as a public contract
+ABANDON: G2 owner retain-quarantine 2026-09-07; independent oracle certification deferred with CLOSE-04
+ABANDON: G3 owner retain-quarantine 2026-09-07; MATH-06 encodability not promoted
+ABANDON: G4 owner retain-quarantine 2026-09-07; silent-rounding certification deferred
+ABANDON: G5 owner retain-quarantine 2026-09-07; MATH-05 and MATH-06 ledger boxes stay [ ]

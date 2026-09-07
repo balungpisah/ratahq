@@ -17,4 +17,4 @@ Scope: children 1.1–1.6 merged; every open ledger ticket either closed with ev
   EXPECT: 17 ancestor rows and record_key retained
   EVIDENCE: packed partition_no plus skip-stable membership writes; 17 ancestor rows and record_key retained
 
-ABANDON: leftover-open MATH-02 MATH-03 MATH-04 MATH-05 MATH-06 MATH-09 MATH-10 PERSIST-03 PERSIST-07 CLOSE-01 CLOSE-04 CLOSE-05 CLOSE-07 Wave B/C/D and PERSIST-07 host/RSS half; owner/admin authorization not granted this sitting
+ABANDON: leftover-open MATH-02 MATH-03 MATH-04 MATH-05 MATH-06 MATH-09 MATH-10 PERSIST-03 PERSIST-07 CLOSE-01 CLOSE-04 CLOSE-07 1.3.1 retain-quarantine; CLOSE-01 needs independent reviewer; CLOSE-07 needs owner checkbox

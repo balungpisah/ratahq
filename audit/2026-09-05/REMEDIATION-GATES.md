@@ -159,35 +159,35 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
   REPAIR: Separate precommitted protocol/assessment identity from later outcome/resolution linkage. Construct chronological success and failure journeys without retrofitting protected references.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-02
   EXPECT: REGRESSION_PASSED: MATH-02:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-02: 3 executed`. Candidate remains quarantined. Residual: CLOSE-01.
-  REVIEW: REOPENED. Codex C: registration commitment omits outcome type and maturity rules (frozen decision 13); the chronological test passes with the historical-reference check deleted. Quarantined candidate; owner decision required.
+  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-02: 3 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN (`CANDIDATE-PROMOTION-DECISION.md`); box stays [ ].
+  REVIEW: REOPENED. Codex C: registration commitment omits outcome type and maturity rules (frozen decision 13); the chronological test passes with the historical-reference check deleted. Quarantined candidate; owner retain-quarantine recorded 2026-09-07.
 - [ ] MATH-03: P1 candidate — Effective samples respect control/dependency independence and reciprocal caps.
   OWNER: reliability grouping/roster. DEPENDS: MATH-02.
   REPAIR: Define the sampling unit; verify source/resolver controls, collapse transitive dependencies, use declared authority dependencies and genuinely grouped caps; unknown independence abstains. Test permutations and control aliases.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-03
   EXPECT: REGRESSION_PASSED: MATH-03:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-03: 4 executed`. Candidate remains quarantined. Residual: CLOSE-01.
+  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-03: 4 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
   REVIEW: REOPENED. Codex C: one unknown resolver still publishes; same-controller resolvers count as independent; dependency collapse is order-dependent. Quarantined candidate.
 - [ ] MATH-04: P2 candidate — Coverage uses the same deduplicated eligible population in numerator and denominator.
   OWNER: reliability maturity/coverage. DEPENDS: MATH-02, MATH-03.
   REPAIR: Filter by declared protocol and make maturity/cluster admission order-independent; duplicate rows and unrelated protocols must not change coverage.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-04
   EXPECT: REGRESSION_PASSED: MATH-04:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-04: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01.
+  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-04: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
   REVIEW: REOPENED. Codex C: mixed-maturity fixture is chronologically inconsistent so the merge guard is not exercised; unrelated protocol adds an abstention reason. Quarantined candidate.
 - [ ] MATH-05: P2 candidate — Claimed numerical interval enclosures have an actual error guarantee.
   OWNER: reliability numerical routines. DEPENDS: mathematical domain/guarantee decision.
   REPAIR: Use certified brackets/error bounds or restrict the admitted domain and narrow the guarantee; signal nonconvergence. Challenge Beta/Wilson tails and extremes with an independent high-precision oracle, including the preserved tiny upper-bound violation.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-05
   EXPECT: REGRESSION_PASSED: MATH-05:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-05: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01.
+  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-05: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
   REVIEW: REOPENED. Codex C: no independent high-precision oracle in the regression (threshold only); `exp_positive` refuses when the first ratio ≥ 1 even where later terms would bound the tail; no exhaustion case. Codex's own Decimal recomputation confirms the preserved witness. Quarantined candidate.
 - [ ] MATH-06: P1 candidate — Every emitted rational can be parsed and replayed under its declared schema.
   OWNER: reliability/projection numeric wire boundary. DEPENDS: MATH-05 domain decision; coordinate RESEARCH-01.
   REPAIR: Guard all outputs for encodability or version the format; never silently round. Test 64-digit admitted cap producing a 65-digit posterior, all output fields and round trips.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-06
   EXPECT: REGRESSION_PASSED: MATH-06:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-06: 4 executed`. Candidate remains quarantined. Residual: CLOSE-01.
+  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-06: 4 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
   REVIEW: REOPENED (service side). Codex C: the 64-digit cap case is masked by an unrelated `exp_positive` refusal, so the encodability guard is vacuous for it; exact 65-digit witness not asserted. Room-projection and RESEARCH-01 encodability are VERIFIED. Quarantined candidate.
 - [x] MATH-07: P1 candidate — Context reuse cannot outlive an underlying mapping's validity.
   OWNER: context contracts/room projection. DEPENDS: none.
@@ -208,14 +208,14 @@ The exact-arithmetic engine, operator artifact ingestion and Phase 4/5 statistic
   REPAIR: Check real linkages and include source records in lineage; unrelated active records plus a boolean cannot certify stewardship. Numeric bonus is currently zero; preserve that quarantine.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-09
   EXPECT: REGRESSION_PASSED: MATH-09:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-09: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01.
+  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-09: 2 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
   REVIEW: REOPENED. Codex C: non-assessment evidence passes 'related' when outcome subject equals source; `constructive_kind` ignored; source-binding test vacuous. Bonus remains zero (quarantine preserved).
 - [ ] MATH-10: P2 quality — Accepted method/configuration fields correspond to implemented, honestly named behavior.
   OWNER: reliability method/schema/build provenance. DEPENDS: MATH-02 through MATH-06.
   REPAIR: Implement or reject inert leave-one-source-out/fallback/count/drift options; rename misleading calibration distance, bind source/toolchain build identity. Differential tests must show each supported option's effect.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service MATH-10
   EXPECT: REGRESSION_PASSED: MATH-10:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-10: 1 executed`. Candidate remains quarantined. Residual: CLOSE-01.
+  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: MATH-10: 1 executed`. Candidate remains quarantined. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ].
   REVIEW: REOPENED. Codex C: `drift_shutdown_limit` is still an inert option contrary to frozen decision 21; build identity hashes one source file only.
 - [x] MATH-11: P2 library — Raw evidence identity cannot reset terminal lifecycle through another delivery identity.
   OWNER: evidence contracts public library seam. DEPENDS: coordinate PERSIST-03/PERSIST-08.
@@ -234,8 +234,8 @@ Full criteria and exposure: [persistence.md](persistence.md). PERSIST-03 through
   REPAIR: Fence semantic lifecycle revisions atomically with transition/delivery/journal; coherent snapshot reads and poison/reconcile uncertain commits. Test stale two-writer, commit-then-error, cancellation and read interleavings on both adapters.
   CHECK: python3 audit/2026-09-05/check_regression.py engine ratahq-service PERSIST-03
   EXPECT: REGRESSION_PASSED: PERSIST-03:
-  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: PERSIST-03: 2 executed`. Residual: CLOSE-01.
-  REVIEW: REOPENED. Codex C: neither adapter performs a lifecycle compare-and-swap (memory.rs:708, postgres lib.rs:1789 check delivery/identity only); two writers can both acknowledge revision-0 transitions and fail only at replay; the 'cancellation' test injects an error rather than dropping a future. The claim at evidence_contracts.rs:777 is false as written. Requires the atomic revision fence in both adapters plus barrier-controlled races.
+  EVIDENCE: parent replay 2026-09-05 `REGRESSION_PASSED: PERSIST-03: 2 executed`. Residual: CLOSE-01. 2026-09-07 1.3.1 RETAIN; box stays [ ]. In-repo adapters now compare `expected_lifecycle_revision`; that is not independent recertification or a public contract.
+  REVIEW: REOPENED. Codex C: neither adapter performs a lifecycle compare-and-swap (then memory.rs:708, postgres lib.rs:1789). Later code: memory.rs `put_evidence_transition` revision compare; postgres `SELECT … FOR UPDATE`. The cited evidence_contracts.rs:777 line is now a field comment, not a CAS assertion. Ticket remains open because 1.3.1 retains v2 evidence quarantine and CLOSE-01 has not independently re-closed Codex C.
 - [x] PERSIST-04: P1 candidate — Effective erasure denies access immediately; retries finish or honestly report cleanup.
   OWNER: evidence erasure/inspection. DEPENDS: coordinate PERSIST-03.
   REPAIR: Separate access revocation from pending physical cleanup; check effective lifecycle at every access. Fault/cancel around tombstones; retry and restart cannot falsely confirm cleanup or retain content in witnesses.
@@ -474,7 +474,7 @@ Full evidence and acceptance: [research-custody.md](research-custody.md). Use fa
 - [ ] CLOSE-01: An independent reviewer validates every repaired invariant and risk disposition.
   OWNER: reviewer other than implementing author. DEPENDS: every applicable ticket.
   ACCEPTANCE: Inspect meaningful failing-before/passing-after assertions, all required cases and exposure; challenge alternate paths and weakened guards. Resolve all seven bounded assertion gaps in runtime-test-challenge.md by isolated tests or explicit independent coverage and narrower claims; avoid counting recompiled/copied tests as independent evidence. Record explicit version/migration and threat-model decisions. Green named tests, snapshots, file presence or this checker are not semantic proof.
-  EVIDENCE: independent review work was performed: OpenAI Codex produced four area reviews at `remediation/evidence/close01-review-{A,B,C,D}-*.md` (14 VERIFIED / 47 WEAK / 4 MISSING), defects were triaged, many were repaired, and affected named checks were parent-rerun. Seven bounded runtime assertion gaps received tests or narrower wording. Acceptance is nevertheless not met: 2026-09-07 closed in-repo SEC-03 (6 executed), T02 (`REAL_EDGE_JOURNEY_OK`), and T08 runner isolation; SEC-03/T02 still need independent assertion review. Outstanding: PERSIST-03, MATH-02/03/04/05/06/09/10 (quarantined candidates), CLOSE-05 operational evidence, and this independent-reviewer gate.
+  EVIDENCE: independent review work was performed historically: OpenAI Codex produced four area reviews at `remediation/evidence/close01-review-{A,B,C,D}-*.md` (14 VERIFIED / 47 WEAK / 4 MISSING). 2026-09-07 in-repo SEC-03, T02, T08, and CLOSE-05 are closed on the ticket ledger; they still need a reviewer other than the implementing author. Outstanding: PERSIST-03, MATH-02/03/04/05/06/09/10 (1.3.1 retain-quarantine), PERSIST-07, CLOSE-04, and this independent-reviewer gate. Handoff: `remediation/evidence/CLOSE-01-HANDOFF.md`.
 - [x] CLOSE-02: Full current engine suite, PostgreSQL/process paths, strict lints and format checks pass after repairs.
   OWNER: integration. DEPENDS: engine fixes; CLOSE-01 review.
   CHECK: bash scripts/production-consumer/workspace-gate.sh && printf '\nREMEDIATION_WORKSPACE_OK\n'
@@ -488,7 +488,7 @@ Full evidence and acceptance: [research-custody.md](research-custody.md). Use fa
 - [ ] CLOSE-04: Mathematical guarantees have independent oracle/property evidence over the admitted domain.
   OWNER: numerical reviewer. DEPENDS: MATH tickets, RESEARCH arithmetic tickets.
   ACCEPTANCE: Exact conservation/identity/lifecycle properties, bounded encodability, certified interval claims and counterexample regressions. Statistical calibration/independence/sample selection require separate empirical evidence; arithmetic tests cannot certify model validity.
-  EVIDENCE: partial — `remediation/CLOSE-04-mathematical-evidence.md`. Exact engine binding, context validity, evidence lifecycle and research arithmetic/encodability have executed regressions with independent review; the reliability candidate's enclosure/encodability guards are NOT certified (MATH-05/06 reopened: no independent oracle in the regression, guard masked by `exp_positive`). Independent numerical oracles, unmasked encodability tests, property tests, and candidate repairs are in-repo work; only undecided model semantics require model-owner decisions. Box remains open.
+  EVIDENCE: uncertified — `remediation/CLOSE-04-mathematical-evidence.md` plus 2026-09-07 `CANDIDATE-PROMOTION-DECISION.md` RETAIN. Exact engine binding, context validity, evidence lifecycle and research arithmetic have executed regressions with historical independent review; the reliability candidate remains uncertified. Box remains open.
 - [x] CLOSE-05: Operational recovery, load/resource and trust-boundary claims have authorized real-environment evidence.
   OWNER: operations/security. DEPENDS: T03/T04/T05/T08/T10/PERSIST-07; necessary external approvals.
   ACCEPTANCE: Recorded representative capacity/latency/RSS, encrypted backup and restore/cleanup drills, runner isolation, key custody, rollback/deletion limits and alert delivery. Do not substitute local unit results or fabricated receipts for these controls.
@@ -500,4 +500,4 @@ Full evidence and acceptance: [research-custody.md](research-custody.md). Use fa
 - [ ] CLOSE-07: Release decision names all residual risk, excluded paths and intentionally unpromoted candidates.
   OWNER: accountable application owner. DEPENDS: CLOSE-01 through CLOSE-06.
   ACCEPTANCE: No affected critical surface is declared safe with unresolved P1; non-applicable candidate work has enforced quarantine and documented rationale. Preserve open issues instead of deleting boxes; link final evidence, tested revision and rollback/migration plan.
-  EVIDENCE: input prepared — `remediation/RELEASE-DECISION.md` names the open P1s (SEC-03 recovery; PERSIST-03 and MATH-02/03/06 on quarantined candidates), the excluded paths, the enforced quarantines, the real-environment residuals, every format/migration decision and the rollback plan. The decision itself belongs to the accountable owner; box left open.
+  EVIDENCE: input prepared — `remediation/RELEASE-DECISION.md` and `CANDIDATE-PROMOTION-DECISION.md` (RETAIN 2026-09-07) name open P1s on candidate surfaces, excluded paths, enforced quarantines, CLOSE-05 residuals, format/migration decisions, packing exclusion, and rollback. The CLOSE-07 checkbox belongs to the accountable owner; box left open. CLOSE-01 and CLOSE-04 remain [ ].

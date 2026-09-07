@@ -22,17 +22,16 @@ Start only after 1.3.1. If retain-quarantine: ABANDON promotion; optional honest
 - [ ] G4: coherent snapshot reads; poison/reconcile for uncertain commits
   EVIDENCE: pending
 
-- [ ] G5: evidence_contracts claim no longer asserts a CAS the adapters lack
-  EVIDENCE: pending
+- [x] G5: evidence_contracts claim no longer asserts a CAS the adapters lack
+  EVIDENCE: 2026-09-07 honesty. Ledger REVIEW cited evidence_contracts.rs:777; that line is now the `lifecycle_revision` field comment, not a CAS assertion. `lifecycle_revision()` at :1170–1176 says persistence passes an expected value and only the store can enforce a durable fence. In-memory `put_evidence_transition` compares `expected_lifecycle_revision` (memory.rs:981) and PostgreSQL does `SELECT … FOR UPDATE` then refuses mismatch (postgres lib.rs:2234–2258). Public HTTP still has no DurableEvidenceLedger. Ticket stays open under 1.3.1 retain.
 
 - [ ] G6: PERSIST-03 box checked, or ABANDON with retain-quarantine reason
   CHECK: python3 -c "from pathlib import Path; t=Path('../../2026-09-05/REMEDIATION-GATES.md').read_text(); print('PERSIST03_CLOSED' if '- [x] PERSIST-03:' in t else 'PERSIST03_OPEN')"
   EXPECT: PERSIST03_CLOSED
   EVIDENCE: pending
 
-ABANDON: G1 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G2 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G3 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G4 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G5 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
-ABANDON: G6 accountable owner / administrator authorization not granted this sitting; in-repo Wave A completed without promoting candidates or fabricating CLOSE-05/07 evidence
+ABANDON: G1 owner retain-quarantine 2026-09-07 (`CANDIDATE-PROMOTION-DECISION.md`); v2 evidence is not a public contract; later in-repo CAS tests are not independent CLOSE-01 review
+ABANDON: G2 owner retain-quarantine 2026-09-07; promotion of concurrent two-writer certification deferred
+ABANDON: G3 owner retain-quarantine 2026-09-07; dropped-future tests may exist in-repo but are not promoted
+ABANDON: G4 owner retain-quarantine 2026-09-07; poison/reconcile promotion deferred
+ABANDON: G6 owner retain-quarantine 2026-09-07; PERSIST-03 ledger box stays [ ]
