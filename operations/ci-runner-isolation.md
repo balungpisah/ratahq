@@ -41,26 +41,50 @@ These controls are reviewable repository state. Moving verification back to GitH
 runners, attaching CI to `10.42.1.0/24`, adding `pull_request_target`, putting release signing
 on `sabrang-ci`, expanding permissions, or unpinning actions is a security-boundary change.
 
-## Named residual: the runner is persistent
+## Named residual: a job on this runner is root-equivalent
 
-`sabrang-ci-01` is a long-lived self-hosted runner, not an ephemeral VM. Verification jobs
-from successive untrusted pull requests share one filesystem and one toolchain. A pull
-request could therefore leave state on disk that a later run reads, including the
-interpreter that runs `check-ci-app-network-isolation.py` from the base SHA. Checking the
-script out from the base SHA protects its *contents*, not the `python3` that executes it.
+`sabrang-ci-01` is a long-lived self-hosted runner, and the account the runner executes under
+is a member of both `sudo` and `docker`. Docker group membership is root-equivalent on its own:
+a job can bind-mount the host filesystem into a privileged container regardless of any sudo
+policy. Until 2026-09-08 the workflow also invoked `sudo apt-get` directly, which gave a job a
+scripted path to root without needing that reasoning.
 
-This is outside T08's stated scope, which is persistence into **signing** and reach into the
-**application network**; both of those hold. It is recorded here so the residual is named
-rather than implied. Recorded 2026-09-07 by the CLOSE-01 independent review
-(`audit/2026-09-05/remediation/evidence/close01-independent-review-2026-09-07.md`).
+**This cannot be fully closed while Docker-based tests run on a self-hosted runner.** The
+readiness, contextual-passport and production-consumer gates each stand up a disposable
+PostgreSQL, so they genuinely require Docker, and Docker access is root access. Naming it is
+the honest position; claiming isolation would not be.
 
-What bounds it today: verification carries `contents: read` only, references no secrets, has
-no `pull_request_target`, and cannot reach the release workflow or an OIDC signing identity.
-The exposure is verification integrity, not credential or network escape.
+### What bounds it today
 
-If that exposure is later judged unacceptable, the options are ephemeral runners per job, a
-container/VM sandbox per run, or requiring approval before verification runs on a fork pull
-request. Choosing one of those is an owner decision, not an in-repo change.
+The repository is **private with a single contributor**. Nobody without write access can open a
+pull request, so no untrusted code can currently reach the runner. Verification carries
+`contents: read` only, references no secrets, has no `pull_request_target`, and cannot reach
+the release workflow or an OIDC signing identity, so even a compromised job cannot sign or
+publish. What it could reach is the CI host itself.
+
+**The exposure becomes real the moment either of two things changes: a second person gains
+write access, or the repository becomes public.** Whoever makes either change owns this
+residual in the same change.
+
+### What was fixed on 2026-09-08
+
+The four `sudo apt-get update && sudo apt-get install` steps are gone. `jq`, `perl`,
+`python3-venv` and `ripgrep` are provisioned on the host, and each job now runs a fail-closed
+`Verify gate runtime dependencies are provisioned` step that refuses with
+`RUNNER_PROVISIONING_REFUSED` if any is absent. No executable `sudo` remains anywhere in
+`verification.yml`. This removes the scripted path and the footgun; it does not remove Docker
+group membership, and is not claimed to.
+
+### What would actually close it
+
+In rough order of cost: run each job in an ephemeral VM or a fresh cloud runner; move to
+rootless Docker with a per-job daemon; run the runner as a dedicated account that is in
+`docker` but not `sudo`, separate from the human administrator account; or stop running
+Docker-dependent gates on self-hosted hardware and accept slower hosted runners for them.
+
+Registering the runner with `--ephemeral` is a partial measure and carries its own cost: it
+needs a registration token, and a long-lived PAT stored on the very host this residual is
+about is arguably worse than the dirty workspace it fixes.
 
 ## Settings administrators must enforce
 

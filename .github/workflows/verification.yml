@@ -40,10 +40,21 @@ jobs:
     runs-on: [self-hosted, Linux, X64, sabrang-ci]
     timeout-minutes: 30
     steps:
-      - name: Install gate runtime dependencies
+      # No sudo. These are provisioned on the runner host, not installed per job: a step
+      # that runs `sudo apt-get` from a pull request is a scripted path to root on a
+      # self-hosted runner. This step only proves they are present and fails closed.
+      - name: Verify gate runtime dependencies are provisioned
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends jq perl python3-venv ripgrep
+          missing=""
+          for tool in jq perl rg python3; do
+            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+          done
+          python3 -c 'import venv' 2>/dev/null || missing="$missing python3-venv"
+          if [ -n "$missing" ]; then
+            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
+            exit 1
+          fi
+          echo RUNNER_PROVISIONING_OK
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
@@ -69,10 +80,21 @@ jobs:
     runs-on: [self-hosted, Linux, X64, sabrang-ci]
     timeout-minutes: 45
     steps:
-      - name: Install gate runtime dependencies
+      # No sudo. These are provisioned on the runner host, not installed per job: a step
+      # that runs `sudo apt-get` from a pull request is a scripted path to root on a
+      # self-hosted runner. This step only proves they are present and fails closed.
+      - name: Verify gate runtime dependencies are provisioned
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends jq perl python3-venv ripgrep
+          missing=""
+          for tool in jq perl rg python3; do
+            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+          done
+          python3 -c 'import venv' 2>/dev/null || missing="$missing python3-venv"
+          if [ -n "$missing" ]; then
+            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
+            exit 1
+          fi
+          echo RUNNER_PROVISIONING_OK
           docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -91,10 +113,21 @@ jobs:
     runs-on: [self-hosted, Linux, X64, sabrang-ci]
     timeout-minutes: 45
     steps:
-      - name: Install gate runtime dependencies
+      # No sudo. These are provisioned on the runner host, not installed per job: a step
+      # that runs `sudo apt-get` from a pull request is a scripted path to root on a
+      # self-hosted runner. This step only proves they are present and fails closed.
+      - name: Verify gate runtime dependencies are provisioned
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends jq perl python3-venv ripgrep
+          missing=""
+          for tool in jq perl rg python3; do
+            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+          done
+          python3 -c 'import venv' 2>/dev/null || missing="$missing python3-venv"
+          if [ -n "$missing" ]; then
+            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
+            exit 1
+          fi
+          echo RUNNER_PROVISIONING_OK
           docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -120,10 +153,21 @@ jobs:
     runs-on: [self-hosted, Linux, X64, sabrang-ci]
     timeout-minutes: 45
     steps:
-      - name: Install gate runtime dependencies
+      # No sudo. These are provisioned on the runner host, not installed per job: a step
+      # that runs `sudo apt-get` from a pull request is a scripted path to root on a
+      # self-hosted runner. This step only proves they are present and fails closed.
+      - name: Verify gate runtime dependencies are provisioned
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends jq perl python3-venv ripgrep
+          missing=""
+          for tool in jq perl rg python3; do
+            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+          done
+          python3 -c 'import venv' 2>/dev/null || missing="$missing python3-venv"
+          if [ -n "$missing" ]; then
+            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
+            exit 1
+          fi
+          echo RUNNER_PROVISIONING_OK
           docker info >/dev/null
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

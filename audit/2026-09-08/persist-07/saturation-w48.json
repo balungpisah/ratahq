@@ -1,0 +1,198 @@
+{
+  "workers": 48,
+  "subjects": 2,
+  "phases": {
+    "token_exchange": {
+      "requests": 48,
+      "latency": {
+        "p50_ms": 577.3,
+        "p95_ms": 934.1,
+        "p99_ms": 992.3,
+        "max_ms": 992.3
+      }
+    },
+    "write": {
+      "seconds": 62.0,
+      "requests": 1523,
+      "throughput_rps": 24.6,
+      "status": {
+        "200": 1523
+      },
+      "latency": {
+        "p50_ms": 1949.0,
+        "p95_ms": 2116.6,
+        "p99_ms": 2259.8,
+        "max_ms": 2325.8
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 24.5,
+          "p50_ms": 1929.3
+        },
+        {
+          "t": 10,
+          "rps": 23.8,
+          "p50_ms": 1968.7
+        },
+        {
+          "t": 20,
+          "rps": 24.7,
+          "p50_ms": 1958.7
+        },
+        {
+          "t": 30,
+          "rps": 25.3,
+          "p50_ms": 1889.8
+        },
+        {
+          "t": 40,
+          "rps": 25.3,
+          "p50_ms": 1918.1
+        },
+        {
+          "t": 50,
+          "rps": 23.9,
+          "p50_ms": 2015.6
+        },
+        {
+          "t": 60,
+          "rps": 4.8,
+          "p50_ms": 1940.1
+        }
+      ],
+      "flatness": {
+        "full_buckets": 6,
+        "first_third_rps": 24.1,
+        "last_third_rps": 24.6,
+        "ratio": 1.02
+      }
+    },
+    "read": {
+      "seconds": 10.5,
+      "requests": 807,
+      "throughput_rps": 76.6,
+      "status": {
+        "200": 807
+      },
+      "latency": {
+        "p50_ms": 613.6,
+        "p95_ms": 739.4,
+        "p99_ms": 778.7,
+        "max_ms": 814.8
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 75.9,
+          "p50_ms": 614.2
+        },
+        {
+          "t": 10,
+          "rps": 4.8,
+          "p50_ms": 603.7
+        }
+      ]
+    },
+    "mixed": {
+      "seconds": 10.5,
+      "requests": 568,
+      "throughput_rps": 54.2,
+      "status": {
+        "200": 568
+      },
+      "latency": {
+        "p50_ms": 955.8,
+        "p95_ms": 1259.9,
+        "p99_ms": 1317.8,
+        "max_ms": 1530.7
+      },
+      "per_10s": [
+        {
+          "t": 0,
+          "rps": 52.0,
+          "p50_ms": 962.9
+        },
+        {
+          "t": 10,
+          "rps": 4.8,
+          "p50_ms": 768.7
+        }
+      ]
+    },
+    "replay": {
+      "senders": 8,
+      "status": {
+        "200": 8
+      },
+      "distinct_success_bodies": 1,
+      "divergent_replay": {
+        "status": 409,
+        "code": "idempotency-conflict"
+      }
+    }
+  },
+  "verdicts": {
+    "passport_reads_succeeded": true,
+    "passport_read_throughput": true,
+    "passport_read_latency": true,
+    "no_server_errors": true,
+    "replay_one_effect": true,
+    "passport_accounts_for_every_admission": true,
+    "readiness_held": true,
+    "no_restarts": true,
+    "api_within_ceiling": true,
+    "passport_paging": "ok",
+    "write_throughput_flat": true
+  },
+  "read_thresholds": {
+    "min_rps": 32.0,
+    "max_p95_ms": 1000.0
+  },
+  "resources": {
+    "peaks": {
+      "shell": {
+        "mem_mib": 1.1,
+        "cpu_pct": 0.0
+      },
+      "caddy": {
+        "mem_mib": 26.2,
+        "cpu_pct": 15.06
+      },
+      "prometheus": {
+        "mem_mib": 30.1,
+        "cpu_pct": 4.28
+      },
+      "ratahq": {
+        "mem_mib": 28.2,
+        "cpu_pct": 84.25
+      },
+      "postgres": {
+        "mem_mib": 238.1,
+        "cpu_pct": 71.79
+      },
+      "alertmanager": {
+        "mem_mib": 14.0,
+        "cpu_pct": 3.86
+      }
+    },
+    "samples": 12,
+    "readyz": {
+      "200": 12
+    },
+    "restart_counts": {
+      "shell-1": 0,
+      "caddy-1": 0,
+      "prometheus-1": 0,
+      "ratahq-1": 0,
+      "postgres-1": 0,
+      "alertmanager-1": 0
+    }
+  },
+  "ledger": {
+    "accepted_admissions": 1666,
+    "passport_pages": 31,
+    "passport_stress_signals": 5994,
+    "passport_active_total": 5994
+  }
+}

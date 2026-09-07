@@ -84,3 +84,59 @@ Final ledger state: 3,751 accepted admissions, 4,158 active signals, 22 Passport
   but untested near the limit; the aggregate-capacity modelling half of PERSIST-07 — nested
   collection and history expansion against backend limits — is still argument, not measurement.
 - Sustained multi-hour behaviour, restart-under-load, and concurrent backup are unmeasured.
+
+---
+
+# Saturation ramp (2026-09-08, same host and revision)
+
+The section above measured one load shape and named "does not locate the saturation knee" as a
+residual. This ramp locates it. Same host, same method, write phase only varied by worker count.
+
+| workers | rps | p50 | p95 | p99 | max | api CPU% | pg CPU% | pg MiB | status |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 8 | **33.3** | 238 ms | 284 ms | 307 ms | 370 ms | 74.9 | 64.0 | 190 | all 200 |
+| 16 | 30.9 | 514 ms | 598 ms | 627 ms | 670 ms | 77.4 | 72.3 | 206 | all 200 |
+| 32 | 27.1 | 1,179 ms | 1,311 ms | 1,381 ms | 1,426 ms | 87.1 | 67.7 | 235 | all 200 |
+| 48 | 24.6 | 1,949 ms | 2,117 ms | 2,260 ms | 2,326 ms | 84.3 | 71.8 | 238 | all 200 |
+
+## The knee is at or below 8 workers, about 33 rps
+
+Throughput does not rise with concurrency — it **falls**, from 33.3 rps at 8 workers to 24.6 at
+48. Latency meanwhile grows almost linearly with worker count: roughly 240 ms, 514 ms, 1,179 ms,
+1,949 ms at p50. That is congestion past saturation, not headroom. Beyond 8 concurrent writers
+this deployment is not doing more work; it is queueing, and paying about 40 ms of added p50 per
+additional worker.
+
+Anything above 8 concurrent writers on this hardware buys nothing and costs latency.
+
+## It is CPU-bound, not memory-bound
+
+Combined API and PostgreSQL CPU sits between 139% and 155% of the 200% two cores provide, with
+the rest of the host taking the remainder. PostgreSQL memory moves only from 190 MiB to 238 MiB
+across a six-fold increase in concurrency, against a 3.7 GiB host and a 1 GiB container limit.
+
+**More RAM would change nothing here. More cores would.** The earlier residual worried about
+memory pressure near a 3.7 GiB limit with no swap; this ramp shows that limit is nowhere near
+the binding constraint at this shape.
+
+## Degradation is graceful
+
+Every request at every step returned **200**. No 5xx, no timeouts, no rate limiting, and zero
+container restarts across the whole ramp. `/readyz` answered `ready` immediately afterwards, and
+the API settled back to 27 MiB. Past its knee this deployment gets slower and stays correct,
+which is the desired failure mode for a ledger.
+
+## The neighbour was unaffected
+
+`raya-rehearsal` shares this host. Sampled after every ramp step it stayed at 0.1–1.1% CPU and
+60–98 MiB, unchanged from its idle baseline. Saturating RataHQ did not starve it.
+
+## Still not established
+
+- One host, one write shape, four points. Not a capacity model, and still not an SLO.
+- The knee is bracketed at "8 or fewer" rather than located precisely; steps below 8 were not
+  run, so the true optimum could be 4 or 6.
+- Multi-hour sustained load, restart-under-load, concurrent backup, and behaviour with a ledger
+  orders of magnitude larger remain unmeasured.
+- Nested collection and history expansion against backend limits is still derived and fenced
+  in-repo rather than measured at scale.
