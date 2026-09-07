@@ -4,7 +4,7 @@
 
 | Item | Verified value |
 | --- | --- |
-| Repository | the repository root |
+| Repository | `/Users/laptopdp/Developer/sabrang/ratahq` |
 | Immutable target | `d97594f192d2ac641e9eed64a07659074a71fc37` |
 | `HEAD` before substantive reading | `d97594f192d2ac641e9eed64a07659074a71fc37` |
 | Worktree before substantive reading | Clean; `git status --porcelain=v1` produced no output |
@@ -21,8 +21,8 @@
 The immutable precondition was checked before substantive reading with:
 
 ```text
-git -C the repository root rev-parse HEAD
-git -C the repository root status --porcelain=v1
+git -C /Users/laptopdp/Developer/sabrang/ratahq rev-parse HEAD
+git -C /Users/laptopdp/Developer/sabrang/ratahq status --porcelain=v1
 ```
 
 The first command returned the exact target above and the second returned nothing. I then created the required review directory with:
@@ -34,7 +34,7 @@ mktemp -d /tmp/ratahq-cold-review-d97594f.XXXXXX
 It returned `/tmp/ratahq-cold-review-d97594f.dGfEml`. I read an immutable export made with:
 
 ```text
-git -C the repository root archive d97594f192d2ac641e9eed64a07659074a71fc37 | tar -x -C /tmp/ratahq-cold-review-d97594f.dGfEml
+git -C /Users/laptopdp/Developer/sabrang/ratahq archive d97594f192d2ac641e9eed64a07659074a71fc37 | tar -x -C /tmp/ratahq-cold-review-d97594f.dGfEml
 ```
 
 Inventory and validation commands included:

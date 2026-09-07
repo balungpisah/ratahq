@@ -16,7 +16,7 @@ Final verdict: **Ready for technology-selection planning with bounded nonblockin
 
 ## Baseline and evidence integrity
 
-- Repository: the repository root.
+- Repository: `/Users/laptopdp/Developer/sabrang/ratahq`.
 - Required baseline: `de0624890078575a28219bfa054b4ccfa01780cd`.
 - Opening `git rev-parse HEAD`: `de0624890078575a28219bfa054b4ccfa01780cd`.
 - Opening `git status --short`: empty.

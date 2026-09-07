@@ -2,7 +2,7 @@
 
 ## Review identity
 
-- Repository: the repository root
+- Repository: `/Users/laptopdp/Developer/sabrang/ratahq`
 - Reviewed commit: `e79bd4da65a3dfb950bf1e779e2a253b11296cae`
 - Commit subject: `Separate canonical person state from participation`
 - Review mode: fresh, independent, cold, adversarial semantic review

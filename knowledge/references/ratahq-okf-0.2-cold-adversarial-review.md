@@ -4,7 +4,7 @@
 
 | Item | Value |
 | --- | --- |
-| Repository | the repository root |
+| Repository | `/Users/laptopdp/Developer/sabrang/ratahq` |
 | Baseline | `f5567a110333737d70e0dff06fda94c3a75abbd9` — *Establish RataHQ trust-ledger knowledge foundation* |
 | Review date | 2026-08-27 |
 | Starting point | `knowledge/index.md` |

@@ -6,7 +6,7 @@
 - Reviewed commit: `33adfd913478701384a2f7e3e9d29e81c93679de`
 - Review type: fresh independent cold adversarial conceptual review
 - Review checkout: unique detached `--no-hardlinks` clone at `/tmp/ratahq-stage11-coldreview-E7BQEa/audit`
-- Source repository: the repository root, used only to create and verify the isolated clone
+- Source repository: `/Users/laptopdp/Developer/sabrang/ratahq`, used only to create and verify the isolated clone
 - Evidence boundary: conceptual contracts, research records, gate records, consumers, review history, schema/checker logic, mutation specifications, and exact-rational audit probes
 - Explicitly excluded claims: implementation completion, empirical validation, calibrated production thresholds, field utility, attack prevention, fairness proof, privacy proof, deployment, or production readiness
 

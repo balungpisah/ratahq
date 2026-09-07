@@ -4,7 +4,7 @@
 
 | Item | Verified value |
 | --- | --- |
-| Repository | the repository root |
+| Repository | `/Users/laptopdp/Developer/sabrang/ratahq` |
 | Exact commit | `a9919e516bc70a6ba78223fbacfdba48c7b9ed7e` |
 | Commit subject | `Resolve immutable-review trust lifecycle gaps` |
 | Commit time | `2026-08-27T18:04:58+07:00` |

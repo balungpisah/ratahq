@@ -4,7 +4,7 @@
 
 | Item | Result |
 | --- | --- |
-| Repository reviewed | the repository root |
+| Repository reviewed | `/Users/laptopdp/Developer/sabrang/ratahq` |
 | Review date | 2026-08-27 |
 | Decision under review | Whether the knowledge foundation is complete and coherent enough to begin conceptual architecture without architecture inventing product policy at consequential seams |
 | Posture | All repository claims, checkmarks, dispositions, and earlier conclusions treated as untrusted assertions |
