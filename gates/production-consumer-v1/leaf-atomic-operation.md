@@ -3,9 +3,9 @@
 Scope: Commit one consumer transition and its exact result in one store transaction, with a sealed retention and mutation-time rollback policy.
 
 - [x] AO1: Result bodies are absent from sealed client authority; one atomic Store call publishes the service snapshot and immutable scoped operation, while exact replay returns the original without advancing revision.
-  CHECK: scripts/production-consumer/run-named-test.sh ratahq-service test consumer_restart_replay concurrent_identical_operation_rehydrates_before_followup_command && echo PCV1_AO1_OK
+  CHECK: scripts/production-consumer/run-named-test.sh ratahq-service test consumer_restart_replay overlapping_operation_retry_preserves_its_live_checkpoint && echo PCV1_AO1_OK
   EXPECT: PCV1_AO1_OK
-  EVIDENCE: PASS — one commit plus a stale concurrent exact replay returned identical bytes at revision 4, installed the concurrent state, and admitted a follow-up commit; `PCV1_AO1_OK`.
+  EVIDENCE: PASS — one commit plus a stale concurrent exact replay returned identical bytes at revision 4, installed the concurrent state, and admitted a follow-up commit; `PCV1_AO1_OK`. 2026-09-07: the named test was `concurrent_identical_operation_rehydrates_before_followup_command`, which `e21bb94` renamed to `overlapping_operation_retry_preserves_its_live_checkpoint` without updating this CHECK, so the contract audit refused on an absent test. Same fixture, same invariant; re-pointed and re-run.
 
 - [x] AO2: Failure before transaction, rollback inside transaction, lost acknowledgement after commit and restart never expose split state/result or a false retry outcome.
   CHECK: scripts/production-consumer/run-named-test.sh ratahq-service test consumer_restart_replay complete_service_state_is_atomic_and_durable && echo PCV1_AO2_OK
