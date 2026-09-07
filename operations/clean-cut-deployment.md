@@ -96,6 +96,27 @@ problem it exists to fix.
 in `.env` before step 1: Compose parses the whole file on every command, not only on `up`.
 `.env` is not in the repository and does not survive a host rebuild.
 
+## Record what you deployed
+
+The host had no revision marker at all before 2026-09-07: `/opt/sabrang/ratahq` was a
+hand-copied tree, so nothing could say what was running, and it silently drifted five days
+behind the tested revision. Ship the tree from a known commit and leave the marker behind:
+
+```sh
+# From the repository, on your workstation. git archive ships exactly the committed tree,
+# so local scratch files and build output never reach the host.
+git rev-parse HEAD
+git archive --format=tar HEAD | ssh <host> 'tar x -C /opt/sabrang/ratahq-new'
+
+# On the host, next to the deployment.
+git -C <repo> rev-parse HEAD > /opt/sabrang/ratahq/DEPLOYED-REVISION
+date -u +%Y-%m-%dT%H:%M:%SZ >> /opt/sabrang/ratahq/DEPLOYED-REVISION
+```
+
+`.env` is gitignored and host-only, so copy it across before bringing anything up. Building
+needs BuildKit, which needs the `docker-buildx` package; the Dockerfile uses cache mounts and
+the legacy builder refuses them.
+
 ## Verify before calling it done
 
 ```sh
@@ -103,8 +124,15 @@ DEVELOPMENT_EDGE_CA=runtime/edge-root.crt \
     scripts/development/check-deployed-contract.sh https://ratahq.internal
 ```
 
-`DEPLOYED_CONTRACT_OK` means the deployed image really serves the current public contract and
-management stays unreachable. Anything else names which layer is wrong: `API_STALE` is a stale
+Check the firewall in the same pass. The edge is private-only by design, and on 2026-09-07 it
+was open to the internet for five days while four documents said it was not:
+
+```sh
+python3 scripts/development/check-firewall-posture.py --firewall sabrang-development
+```
+
+`FIREWALL_POSTURE_OK` and `DEPLOYED_CONTRACT_OK` together mean the deployed image really
+serves the current public contract, management stays unreachable, and the edge is not exposed. Anything else names which layer is wrong: `API_STALE` is a stale
 image, `EDGE_BLIND` is a drifted Caddyfile. Run this after **every** deployment. The 404 above
 survived precisely because no gate ever asked a live host what it served.
 

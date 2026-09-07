@@ -15,7 +15,10 @@ Only `sabrang-dev-01` joins the private Hetzner network (`10.42.1.20`). Hetzner 
 filter the public interface only, so attaching CI to that subnet would expose the application
 edge to pull-request jobs. Only the current administrator CIDR may reach SSH.
 The development host exposes HTTPS only on the private network; no public HTTP or HTTPS rule
-exists. Password and root SSH login are disabled;
+exists. That is asserted by `scripts/development/check-firewall-posture.py`, which reads the
+live firewall and fails closed on any wildcard source or any port beyond SSH. Run it after any
+firewall change: this file stated the same sentence while tcp/80, tcp/443 and udp/443 stood
+open to `0.0.0.0/0` from 2026-09-02 to 2026-09-07, and nothing in the repository noticed. Password and root SSH login are disabled;
 the `sabrang` user has key-only sudo access. The application host enables Hetzner backups.
 Cloud-init is immutable after server creation, so its `user_data` lifecycle is ignored for existing
 hosts. Template changes apply to replacement hosts; apply equivalent changes explicitly to a live
