@@ -1,5 +1,12 @@
 # Handoff prompt — CLOSE-04 independent numerical review
 
+> **SUPERSEDED 2026-09-08.** Use
+> [`audit/2026-09-08/INDEPENDENT-REVIEW-PROMPT.md`](../../2026-09-08/INDEPENDENT-REVIEW-PROMPT.md)
+> instead. This file was written while seven MATH tickets were open. MATH-03, MATH-04, MATH-06
+> and MATH-10 have since closed against mutations their own regressions caught, and PERSIST-03
+> and PERSIST-07 have moved. The replacement covers the five tickets that are actually open and
+> carries the same MATH-05 dead end forward. Kept for provenance.
+
 Give this whole file to a reviewer who has **not** written any of the code or tests below.
 It is written for a fresh session with no prior context on this repository.
 
