@@ -3,3 +3,7 @@
 jsonschema>=4.26,<5
 referencing>=0.28.4,<1
 packaging>=24,<27
+# Ed25519 client-assertion signing in scripts/development/check-real-edge-journey.py and
+# scripts/development/stress-local-stack.py. Undeclared until 2026-09-07, which failed
+# check_python_dependencies.py --imports in verification.
+cryptography>=44,<50
