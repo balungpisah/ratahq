@@ -148,6 +148,53 @@ date -u +%Y-%m-%dT%H:%M:%SZ >> /opt/sabrang/ratahq/DEPLOYED-REVISION
 needs BuildKit, which needs the `docker-buildx` package; the Dockerfile uses cache mounts and
 the legacy builder refuses them.
 
+## Activate the demo client — it is not usable until you do
+
+`init` creates the demo application and writes `demo-credential.json`, but an approved package
+is **not an active client**. Until a manager onboards it, token exchange answers
+`401 invalid-client` and nothing can drive the API. This is the step whose absence made the
+2026-09-08 PERSIST-07 measurement impossible until it was found.
+
+Building the consumer is a separate stage that a normal deploy never produces, so it is absent
+on a fresh host:
+
+```sh
+# From the deployment directory. BuildKit again; the consumer is its own Dockerfile stage.
+DOCKER_BUILDKIT=1 docker build --target consumer -t ratahq-consumer:development -f ../../Dockerfile ../..
+```
+
+Onboard over the API container's own loopback, so management never touches the edge. The
+container runs as uid 65532 and cannot read the operator-owned credential, so stage a copy it
+can read and delete it immediately afterwards:
+
+```sh
+api=$(docker compose -p sabrang-development ps -q ratahq)
+
+sudo install -d -o 65532 -g 65532 -m 0700 /tmp/onboard
+sudo install -o 65532 -g 65532 -m 0400 runtime/manager-credential.json /tmp/onboard/manager.json
+
+docker run --rm --network "container:$api" --user 65532:65532 \
+    --tmpfs /work:rw,nosuid,nodev,uid=65532,gid=65532,mode=0700 \
+    -v /tmp/onboard/manager.json:/run/secrets/manager.json:ro \
+    ratahq-consumer:development onboard --base-url http://127.0.0.1:8791 \
+    --token-audience "https://ratahq.internal/api/v1/token" \
+    --credential /run/secrets/manager.json \
+    --application-id application-local-demo --prepared-request /work/onboarding.json
+
+sudo rm -rf /tmp/onboard        # do not leave credential copies in /tmp
+```
+
+A successful onboarding echoes the `application_id`, `client_id`, `tenant_id`, `workload_id`
+and a 64-hex `operation_id`. After it, `demo-credential.json` exchanges for a bearer token and
+the write path is usable.
+
+Use `manager-credential.json` the same way to onboard any further client. Every id changes on
+a clean cut, so anyone holding an old credential must be re-onboarded.
+
+**Never leave credential copies behind.** The staging directory above exists only for the
+duration of one command. The same applies to any summary or report you write while testing:
+`bootstrap-summary.json` carries every generated id, and the credential files carry seeds.
+
 ## Verify before calling it done
 
 ```sh
@@ -185,13 +232,12 @@ application, so a clean cut does not leave you locked out:
 The three credential files hold seeds. They are secrets. `deploy/development/runtime/` is
 gitignored; keep it that way and copy credentials out over a private channel.
 
-Use `manager-credential.json` to onboard further clients through
-`POST /api/v1/management/applications`, then redistribute those credentials and the
-`edge-root.crt` from step 7 per `deploy/development/consumer-host-setup.md`.
+Redistribute credentials and the `edge-root.crt` per
+`deploy/development/consumer-host-setup.md`. Activation is covered below: none of these
+credentials work until a manager onboards their application.
 
-Every id changes on a clean cut. Any consumer holding an old credential must be re-onboarded,
-and `client-development` / `client-second-development` do not survive the wipe. That is
-intended: matched state or none.
+`client-development` / `client-second-development` do not survive the wipe. That is intended:
+matched state or none.
 
 ## When this document expires
 
