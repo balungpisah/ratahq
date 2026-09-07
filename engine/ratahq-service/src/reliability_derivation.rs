@@ -3152,6 +3152,80 @@ mod tests {
         ));
     }
 
+    /// MATH-02: a prospective declaration must commit to the *kind* of outcome it will be
+    /// judged by, and that commitment must still hold when the outcome actually lands.
+    ///
+    /// `remediation_math_02_registration_binds_every_prospective_coordinate_only` only proves
+    /// that editing `outcome_type` changes the declaration's own digest. Nothing exercised a
+    /// declaration registering `other-outcome-type` against a real `binary-support` outcome,
+    /// which is the retrofitting this ticket exists to prevent.
+    ///
+    /// What this test locks is the behaviour, not one line. Deleting the `outcome_type`
+    /// comparison in `registration_eligible` does not change the result, because a declaration
+    /// naming another outcome type no longer matches an outcome record at all and the trial is
+    /// dropped before that comparison is reached. Forcing that same branch false does break the
+    /// honest cut, so the branch is live rather than dead; it is redundant with the upstream
+    /// match. Both layers are left in place deliberately.
+    #[test]
+    fn remediation_math_02_registered_outcome_type_must_match_the_settled_outcome() {
+        let (mut records, roster, mut input) = exact_cut();
+        let honest = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            parameters(),
+            input.clone(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                honest.content.reliability,
+                DerivedReliability::Published { .. }
+            ),
+            "control: the unmodified cut publishes, so the abstention below is caused by the \
+             outcome-type mismatch alone"
+        );
+        assert_eq!(honest.content.counts.raw_favorable, 1);
+
+        // Register against a different kind of outcome than the one that actually settles.
+        // The declaration stays internally valid: rebuild it and re-point the protected
+        // reference, so only the registration/outcome mismatch is under test.
+        input.declarations[0].content.outcome_type =
+            OutcomeTypeId::new("other-outcome-type").unwrap();
+        input.declarations[0] =
+            TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
+        records[0].protected_references = vec![ProtectedContentReference {
+            content_sha256: input.declarations[0].content_digest.clone(),
+            custodian_application_id: ApplicationId::new("application-1").unwrap(),
+        }];
+
+        let mismatched =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert!(
+            matches!(
+                mismatched.content.reliability,
+                DerivedReliability::Abstained { .. }
+            ),
+            "a declaration registered against another outcome type must not be settled by this \
+             one; actual = {:?}",
+            mismatched.content.reliability
+        );
+        assert_eq!(
+            mismatched.content.counts.raw_favorable, 0,
+            "the mismatched trial must not be counted at all"
+        );
+        assert_eq!(
+            mismatched.content.counts.effective_independent_clusters, 0,
+            "a mismatched registration must contribute no independent evidence"
+        );
+        // The recorded reasons are the downstream TooFewEligibleTrials /
+        // TooFewIndependentTerminalClusters rather than
+        // MaterialContextProtocolOutcomeContinuityOrAuthorityChange: the ineligible trial is
+        // dropped before its own reason reaches the published set. The refusal is what this
+        // ticket needs; the coarser reason is recorded here so the behaviour is not mistaken
+        // for a bug later.
+    }
+
     #[test]
     fn remediation_math_02_unforeseen_unfavorable_still_derives() {
         let one = Rational::one();
@@ -3820,6 +3894,42 @@ mod tests {
             assert!(value.is_encodable());
             assert_eq!(value.to_string().parse::<Rational>().unwrap(), value);
         }
+    }
+
+    /// MATH-09: stewardship stays quarantined, and the ticket's own regression proves it.
+    ///
+    /// Codex C reopened MATH-09 over related-evidence matching, an ignored `constructive_kind`
+    /// and a vacuous source-binding test. None of that code exists now: the scoring path was
+    /// removed rather than repaired, `eligible_records` and `bonus` are constructed empty and
+    /// zero, and `PassportDerivationParameterSet` refuses any non-zero
+    /// `stewardship_bonus_ceiling`.
+    ///
+    /// That refusal was only covered by `every_governed_parameter_bound_refuses`, which the
+    /// `remediation_math_09` filter does not run, so deleting the ceiling guard left this
+    /// ticket's regression green. This test puts the quarantine under MATH-09's own name.
+    #[test]
+    fn remediation_math_09_stewardship_stays_quarantined_and_unscorable() {
+        // The governed ceiling may not be lifted: enabling stewardship scoring is a parameter
+        // change this schema refuses outright, not a runtime toggle.
+        let mut lifted = parameters().content;
+        lifted.stewardship_bonus_ceiling = Rational::new(1, 10);
+        assert!(
+            PassportDerivationParameterSet::build(lifted).is_err(),
+            "a non-zero stewardship bonus ceiling must be refused at parameter admission"
+        );
+
+        // And a real derivation emits no affirmative stewardship of any kind.
+        let (records, roster, input) = exact_cut();
+        let snapshot =
+            derive_from_cut(&records, &roster, digest64('7'), parameters(), input).unwrap();
+        assert!(
+            snapshot.content.stewardship.eligible_records.is_empty(),
+            "no record may be claimed as stewardship-eligible while the contract is absent"
+        );
+        assert!(
+            snapshot.content.stewardship.bonus.is_zero(),
+            "the stewardship bonus must remain exactly zero"
+        );
     }
 
     #[test]
