@@ -5,7 +5,7 @@ This is not the mock-upstream contract in check-edge-route-contract.py.
 It talks to real ratahq-api and ratahq-shell processes through the committed
 development Caddyfile: token exchange, typed-claim and lifecycle submit,
 grant-bound projection, dispute query, the same operations through the shell
-edge, encoded Raya identifiers on both edges, and handler typed refusals
+edge, encoded opaque identifiers on both edges, and handler typed refusals
 (not proxy 404) for unauthorized calls.
 
 Management onboarding uses the API container loopback (management is not on
@@ -28,9 +28,9 @@ from typing import Any
 from urllib.parse import quote
 
 ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
-RAYA_SUBJECT = "raya://orang/agusrahmat"
-RAYA_CLAIM = "raya://orang/agusrahmat/amanah/event/3"
-RAYA_CLAIM_SHELL = "raya://orang/agusrahmat/amanah/event/4"
+OPAQUE_SUBJECT = "example://member/alex"
+OPAQUE_CLAIM = "example://member/alex/event/3"
+OPAQUE_CLAIM_SHELL = "example://member/alex/event/4"
 UNBOUND_GRANT = "owner-grant-unbound-00001"
 
 
@@ -351,9 +351,9 @@ def parse_origin(origin: str) -> tuple[str, int]:
 
 
 def self_check_encoding() -> None:
-    if encode_id(RAYA_SUBJECT) != "raya:%2F%2Forang%2Fagusrahmat":
+    if encode_id(OPAQUE_SUBJECT) != "example:%2F%2Fmember%2Falex":
         fail("subject encoding drifted from the consumer-client wire form")
-    if encode_id(RAYA_CLAIM) != "raya:%2F%2Forang%2Fagusrahmat%2Famanah%2Fevent%2F3":
+    if encode_id(OPAQUE_CLAIM) != "example:%2F%2Fmember%2Falex%2Fevent%2F3":
         fail("claim encoding drifted from the consumer-client wire form")
 
 
@@ -370,9 +370,9 @@ def main() -> int:
     args = parser.parse_args()
 
     self_check_encoding()
-    encoded_subject = encode_id(RAYA_SUBJECT)
-    encoded_claim = encode_id(RAYA_CLAIM)
-    encoded_shell_claim = encode_id(RAYA_CLAIM_SHELL)
+    encoded_subject = encode_id(OPAQUE_SUBJECT)
+    encoded_claim = encode_id(OPAQUE_CLAIM)
+    encoded_shell_claim = encode_id(OPAQUE_CLAIM_SHELL)
     if "://" in encoded_subject or "://" in encoded_claim:
         fail("encoded identifiers still contain raw slashes")
 
@@ -412,12 +412,12 @@ def main() -> int:
     expect_problem("unauthenticated typed-claim", headers, body, "invalid-token")
     note("T02_TYPED_REFUSAL_OK unauthenticated typed-claim invalid-token")
 
-    status, headers, body = http_json(api, "GET", projection_path(RAYA_SUBJECT, bootstrap))
+    status, headers, body = http_json(api, "GET", projection_path(OPAQUE_SUBJECT, bootstrap))
     expect_not_proxy_404("unauthenticated encoded projection", status, headers, body)
     expect_status("unauthenticated encoded projection", status, 401, body)
     expect_problem("unauthenticated encoded projection", headers, body, "invalid-token")
 
-    status, headers, body = http_json(api, "GET", dispute_path(RAYA_CLAIM))
+    status, headers, body = http_json(api, "GET", dispute_path(OPAQUE_CLAIM))
     expect_not_proxy_404("unauthenticated encoded dispute", status, headers, body)
     expect_status("unauthenticated encoded dispute", status, 401, body)
     expect_problem("unauthenticated encoded dispute", headers, body, "invalid-token")
@@ -444,12 +444,12 @@ def main() -> int:
         api,
         "POST",
         "/api/v1/contribution/typed-claims",
-        typed_claim(bootstrap, RAYA_CLAIM, RAYA_SUBJECT),
+        typed_claim(bootstrap, OPAQUE_CLAIM, OPAQUE_SUBJECT),
         claim_headers(bootstrap, claim_key, token),
     )
     expect_status("claim submit", status, 200, body)
     result = body.get("result") if isinstance(body, dict) else None
-    if not isinstance(result, dict) or result.get("claim_id") != RAYA_CLAIM:
+    if not isinstance(result, dict) or result.get("claim_id") != OPAQUE_CLAIM:
         fail(f"claim submit did not admit encoded receipt as claim_id: {body!r}")
     if result.get("state") != "active":
         fail(f"claim submit state is {result.get('state')!r}, expected active")
@@ -463,7 +463,7 @@ def main() -> int:
         {
             "event": {
                 "event_id": "event-t02-api-dispute-0001",
-                "target_claim_id": RAYA_CLAIM,
+                "target_claim_id": OPAQUE_CLAIM,
                 "kind": "Dispute",
                 "actor": bootstrap["demo_subject"],
                 "reason": "t02 real-edge dispute",
@@ -483,7 +483,7 @@ def main() -> int:
         fail(f"lifecycle submit did not dispute the claim: {body!r}")
     print("T02_LIFECYCLE_SUBMIT_OK", flush=True)
 
-    path = projection_path(RAYA_SUBJECT, bootstrap)
+    path = projection_path(OPAQUE_SUBJECT, bootstrap)
     if encoded_subject not in path.split("?", 1)[0]:
         fail("projection request-target is not the encoded subject wire form")
     status, headers, body = http_json(
@@ -492,7 +492,7 @@ def main() -> int:
     expect_status("grant-bound projection", status, 200, body)
     if not isinstance(body, dict):
         fail(f"projection response is not JSON: {body!r}")
-    if body.get("subject") != RAYA_SUBJECT:
+    if body.get("subject") != OPAQUE_SUBJECT:
         fail(f"projection subject was rewritten: {body.get('subject')!r}")
     if body.get("owner_presentation_grant_id") != bootstrap["owner_presentation_grant_id"]:
         fail("projection is not bound to the presented grant")
@@ -500,14 +500,14 @@ def main() -> int:
     if not isinstance(signals, list) or not any(
         isinstance(item, dict)
         and isinstance(item.get("claim"), dict)
-        and item["claim"].get("claim_id") == RAYA_CLAIM
+        and item["claim"].get("claim_id") == OPAQUE_CLAIM
         and item.get("state") == "disputed"
         for item in signals
     ):
         fail(f"grant-bound projection did not return the admitted encoded claim: {body!r}")
     print("T02_GRANT_BOUND_PROJECTION_OK", flush=True)
 
-    unbound_path = projection_path(RAYA_SUBJECT, bootstrap, UNBOUND_GRANT)
+    unbound_path = projection_path(OPAQUE_SUBJECT, bootstrap, UNBOUND_GRANT)
     status, headers, body = http_json(
         api, "GET", unbound_path, headers={"Authorization": f"Bearer {token}"}
     )
@@ -515,14 +515,14 @@ def main() -> int:
     expect_status("unbound grant projection", status, 422, body)
     expect_problem("unbound grant projection", headers, body, "owner-presentation-refused")
 
-    path = dispute_path(RAYA_CLAIM)
+    path = dispute_path(OPAQUE_CLAIM)
     if encoded_claim not in path:
         fail("dispute request-target is not the encoded claim wire form")
     status, headers, body = http_json(
         api, "GET", path, headers={"Authorization": f"Bearer {token}"}
     )
     expect_status("dispute query", status, 200, body)
-    if not isinstance(body, dict) or body.get("claim_id") != RAYA_CLAIM:
+    if not isinstance(body, dict) or body.get("claim_id") != OPAQUE_CLAIM:
         fail(f"dispute query rewrote the claim id: {body!r}")
     if body.get("state") != "disputed":
         fail(f"dispute query state is {body.get('state')!r}, expected disputed")
@@ -534,7 +534,7 @@ def main() -> int:
         "POST",
         "/demo/contribution/typed-claims",
         {
-            "claim": typed_claim(bootstrap, RAYA_CLAIM_SHELL, RAYA_SUBJECT),
+            "claim": typed_claim(bootstrap, OPAQUE_CLAIM_SHELL, OPAQUE_SUBJECT),
             "expected_participation_epoch": bootstrap["expected_participation_epoch"],
             "owner_presentation_grant_id": bootstrap["owner_presentation_grant_id"],
             "idempotency_key": shell_key,
@@ -542,7 +542,7 @@ def main() -> int:
     )
     expect_status("shell submit", status, 200, body)
     result = body.get("result") if isinstance(body, dict) else None
-    if not isinstance(result, dict) or result.get("claim_id") != RAYA_CLAIM_SHELL:
+    if not isinstance(result, dict) or result.get("claim_id") != OPAQUE_CLAIM_SHELL:
         fail(f"shell submit did not admit the encoded claim: {body!r}")
     print("T02_SHELL_SUBMIT_OK", flush=True)
 
@@ -550,16 +550,16 @@ def main() -> int:
     status, headers, body = http_json(shell, "GET", path)
     expect_not_proxy_404("shell dispute query", status, headers, body)
     expect_status("shell dispute query", status, 200, body)
-    if not isinstance(body, dict) or body.get("claim_id") != RAYA_CLAIM_SHELL:
+    if not isinstance(body, dict) or body.get("claim_id") != OPAQUE_CLAIM_SHELL:
         fail(f"shell dispute query rewrote the claim id: {body!r}")
     print("T02_SHELL_DISPUTE_QUERY_OK", flush=True)
 
-    path = shell_projection_path(RAYA_SUBJECT, bootstrap)
+    path = shell_projection_path(OPAQUE_SUBJECT, bootstrap)
     if encoded_subject not in path.split("?", 1)[0]:
         fail("shell projection request-target is not the encoded subject wire form")
     status, headers, body = http_json(shell, "GET", path)
     expect_status("shell encoded projection", status, 200, body)
-    if not isinstance(body, dict) or body.get("subject") != RAYA_SUBJECT:
+    if not isinstance(body, dict) or body.get("subject") != OPAQUE_SUBJECT:
         fail(f"shell projection subject was rewritten: {body!r}")
     print("T02_ENCODED_IDENTIFIERS_OK", flush=True)
     print("REAL_EDGE_JOURNEY_OK", flush=True)

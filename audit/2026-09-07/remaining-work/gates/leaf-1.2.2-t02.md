@@ -16,7 +16,7 @@ Full matrix: `audit/2026-09-05/tooling.md` T02. Mock edge `DEVELOPMENT_EDGE_ROUT
   EVIDENCE: same run printed `T02_SHELL_SUBMIT_OK` and `T02_SHELL_DISPUTE_QUERY_OK` against `https://shell.ratahq.t02.test:<port>` with pinned Caddy CA.
 
 - [x] G4: encoded claim and subject identifiers traverse both edges
-  EVIDENCE: same run printed `T02_ENCODED_IDENTIFIERS_OK`. Wire form `raya:%2F%2Forang%2Fagusrahmat` / `...%2Famanah%2Fevent%2F3` (and event/4 on the shell) came back as decoded `raya://orang/agusrahmat` claim/subject ids in API projection, API dispute, shell submit, and shell dispute/projection bodies.
+  EVIDENCE: same run printed `T02_ENCODED_IDENTIFIERS_OK`. Wire form `raya:%2F%2Forang%2Fagusrahmat` / `...%2Famanah%2Fevent%2F3` (and event/4 on the shell) came back as decoded `raya://orang/agusrahmat` claim/subject ids in API projection, API dispute, shell submit, and shell dispute/projection bodies. Current probes use opaque `example://member/alex` / `.../event/3` with the same colon-kept / slash-%2F encoding rule; the 2026-09-07 evidence is the `raya://` run.
 
 - [x] G5: unauthorized access returns the handler's typed refusal, not a proxy 404
   EVIDENCE: same run printed `T02_TYPED_REFUSAL_OK`. Unauthenticated POST `/api/v1/contribution/typed-claims` and encoded GET projection/dispute returned 401 `application/problem+json` `invalid-token`, not Caddy catch-all 404.

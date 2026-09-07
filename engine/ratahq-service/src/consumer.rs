@@ -2316,7 +2316,7 @@ mod lifecycle_wire_tests {
                 event_id: "event-static-fixture".to_owned(),
                 target_claim_id: "claim-static-fixture".to_owned(),
                 kind: ContributionLifecycleKind::Dispute,
-                actor: "raya://member/ayu".to_owned(),
+                actor: "example://member/ayu".to_owned(),
                 reason: "subject filed case".to_owned(),
                 occurred_at_unix_seconds: 4,
                 replacement_claim_id: None,

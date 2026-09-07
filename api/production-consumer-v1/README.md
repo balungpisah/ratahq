@@ -59,7 +59,9 @@ header identifies the owner's platform-declared consent grant. It is deliberatel
 
 Contribution claim and subject identifiers are opaque bounded UTF-8 references, not workload
 identifiers. URI-shaped values are valid; HTTP clients must percent-encode each value as one path
-segment without changing the identifier returned by the response.
+segment without changing the identifier returned by the response. OpenAPI examples use opaque
+`example://` identifiers so the published contract is not a preferred-consumer portrait. A named
+consumer mapping lives under `fixtures/raya/`.
 
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and

@@ -705,11 +705,11 @@ fn typed_claim(key: &str, variant: u32) -> Value {
         "context_ref": "kegiatan-process",
         "role": "bendahara",
         "period": {"from": "2026-01-01T00:00:00Z", "to": "2026-12-31T23:59:59Z"},
-        "evidence": ["raya://laporan/process", "raya://pengesahan/process"],
+        "evidence": ["example://report/process", "example://attestation/process"],
         "entitlement": "memegang amanah bendahara",
         "vantage": "witnessed",
         "known_gaps": format!("process variant {variant}"),
-        "contest_path": "raya://orang/alice/amanah/case/process",
+        "contest_path": "example://member/alice/case/process",
         "sensitivity": "member-visible",
         "observed_at": "2026-09-01T10:00:00Z"
     })

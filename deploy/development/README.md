@@ -29,8 +29,8 @@ The edge is reachable only from the private cloud network, under a private name 
   bound by grant, purpose, recipient, and period query parameters;
 - `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token.
 
-Subject and claim identifiers are opaque UTF-8, including Raya URIs such as
-`raya://orang/<slug>/amanah/event/<n>`. HTTP clients percent-encode each value as one path segment
+Subject and claim identifiers are opaque UTF-8, including URI-shaped values such as
+`example://member/<slug>/event/<n>`. HTTP clients percent-encode each value as one path segment
 (`:` kept, `/` as `%2F`) without changing the identifier in the JSON body. The edge matcher allows
 that encoded form and the Go-decoded form where `%2F` became `/`. The retired count-based operations
 path is not forwarded.
@@ -166,7 +166,7 @@ scripts/development/check-real-edge-journey.sh
 ```
 
 It prints `REAL_EDGE_JOURNEY_OK` after token exchange, authenticated claim/lifecycle submission,
-grant-bound projection, dispute query, shell submit and shell dispute query, encoded Raya
+grant-bound projection, dispute query, shell submit and shell dispute query, encoded opaque
 identifiers on both edges, and handler typed refusals. It then prints `EDGE_DENIALS_OK` after the
 live `check-edge-policy.sh` / `check-shell-edge-policy.sh` probes. The mock
 `DEVELOPMENT_EDGE_ROUTE_CONTRACT_OK` check is not that acceptance.

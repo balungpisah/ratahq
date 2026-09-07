@@ -110,12 +110,12 @@ expect_problem_code malformed-request demo_lifecycle
 
 # Encoded claim ids must match the allowlist. A problem+json response proves the
 # shell handler ran; an edge-owned 404 would not carry that content type.
-encoded_claim='raya:%2F%2Forang%2Fagusrahmat%2Famanah%2Fevent%2F3'
+encoded_claim='example:%2F%2Fmember%2Falex%2Fevent%2F3'
 request demo_dispute GET "/demo/contribution/claims/${encoded_claim}/dispute-state" >/dev/null
 expect_reached_handler demo_dispute
 
 # Missing and invalid query bindings must be shell problems, not edge-owned 404s.
-encoded_subject='raya:%2F%2Forang%2Fagusrahmat'
+encoded_subject='example:%2F%2Fmember%2Falex'
 expect_status 400 "$(request demo_passport GET "/demo/passport/subjects/${encoded_subject}/projection")" demo_passport
 expect_problem_code malformed-request demo_passport
 expect_status 400 "$(request demo_passport_query GET "/demo/passport/subjects/${encoded_subject}/projection?period_starts_at_unix_seconds=invalid")" demo_passport_query

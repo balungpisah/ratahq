@@ -1631,7 +1631,7 @@ async fn remediation_sec_12_invalid_path_encoding_uses_the_problem_envelope() {
     for (path, bearer) in [
         ("/api/v1/contribution/claims/%FF/dispute-state", &consumer),
         (
-            "/api/v1/passport/subjects/%FF/projection?owner_presentation_grant_id=owner-grant-raya-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1&period_ends_at_unix_seconds=2",
+            "/api/v1/passport/subjects/%FF/projection?owner_presentation_grant_id=owner-grant-example-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1&period_ends_at_unix_seconds=2",
             &consumer,
         ),
         ("/api/v1/management/operations/%FF", &manager),

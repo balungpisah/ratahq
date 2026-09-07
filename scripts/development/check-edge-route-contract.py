@@ -41,10 +41,10 @@ SHELL_ROUTES = (
 )
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
 
-ENCODED_SUBJECT = "raya:%2F%2Forang%2Fagusrahmat"
-DECODED_SUBJECT = "raya://orang/agusrahmat"
-ENCODED_CLAIM = "raya:%2F%2Forang%2Fagusrahmat%2Famanah%2Fevent%2F3"
-DECODED_CLAIM = "raya://orang/agusrahmat/amanah/event/3"
+ENCODED_SUBJECT = "example:%2F%2Fmember%2Falex"
+DECODED_SUBJECT = "example://member/alex"
+ENCODED_CLAIM = "example:%2F%2Fmember%2Falex%2Fevent%2F3"
+DECODED_CLAIM = "example://member/alex/event/3"
 PROJECTION_QS = (
     "owner_presentation_grant_id=owner-grant-edge-00001"
     "&purpose=living_record&recipient=kegiatan-one"
@@ -434,7 +434,7 @@ def http_caddy_contract() -> None:
         wait_http("127.0.0.1", shell_edge, "/healthz", proc=proc)
 
         # Send the client wire form (colon kept, slashes as %2F). Go/Caddy decode
-        # %2F for matching; do not send a raw `raya://` request-target.
+        # %2F for matching; do not send a raw `scheme://` request-target.
         api_allow = request_cases(api_routes())
         for method, path, body in api_allow:
             api_hits.clear()

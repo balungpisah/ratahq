@@ -87,8 +87,8 @@ expect_problem_code invalid-token lifecycle
 
 # Encoded subject/claim identifiers must match the allowlist, not the catch-all 404.
 # Wire form matches ratahq-consumer-client: colon kept, slashes as %2F.
-encoded_subject='raya:%2F%2Forang%2Fagusrahmat'
-encoded_claim='raya:%2F%2Forang%2Fagusrahmat%2Famanah%2Fevent%2F3'
+encoded_subject='example:%2F%2Fmember%2Falex'
+encoded_claim='example:%2F%2Fmember%2Falex%2Fevent%2F3'
 projection_qs='owner_presentation_grant_id=owner-grant-edge-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1&period_ends_at_unix_seconds=2'
 expect_status 401 "$(request projection GET "/api/v1/passport/subjects/${encoded_subject}/projection?${projection_qs}")" projection
 expect_problem_code invalid-token projection

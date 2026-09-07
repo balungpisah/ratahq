@@ -946,7 +946,7 @@ fn validate_subject_identifier(value: &str) -> Result<(), Error> {
 
 /// Claim and subject references are opaque contribution vocabulary, not workload identifiers.
 /// Mirror the service boundary: bounded, non-empty UTF-8 without control characters. In
-/// particular, Raya URI references are valid and `Url::path_segments_mut().push` safely encodes
+/// particular, URI-shaped values are valid and `Url::path_segments_mut().push` safely encodes
 /// the embedded slashes as one HTTP path segment.
 fn validate_contribution_reference(value: &str, max_bytes: usize) -> Result<(), Error> {
     if value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
@@ -1656,8 +1656,8 @@ mod tests {
 
     #[test]
     fn lifecycle_and_scoped_reads_use_the_contribution_surface() {
-        const CLAIM_ID: &str = "raya://orang/agusrahmat/amanah/event/3";
-        const SUBJECT: &str = "raya://orang/agusrahmat";
+        const CLAIM_ID: &str = "example://member/alex/event/3";
+        const SUBJECT: &str = "example://member/alex";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1680,14 +1680,14 @@ mod tests {
             let (dispute_stream, _) = listener.accept().unwrap();
             let headers = read_head(&dispute_stream);
             assert!(headers.starts_with(
-                    "GET /api/v1/contribution/claims/raya:%2F%2Forang%2Fagusrahmat%2Famanah%2Fevent%2F3/dispute-state HTTP/1.1"
+                    "GET /api/v1/contribution/claims/example:%2F%2Fmember%2Falex%2Fevent%2F3/dispute-state HTTP/1.1"
                 ));
             respond(dispute_stream, "200 OK", json!({"claim_id": CLAIM_ID}));
 
             let (projection_stream, _) = listener.accept().unwrap();
             let headers = read_head(&projection_stream);
             assert!(headers.starts_with(
-                "GET /api/v1/passport/subjects/raya:%2F%2Forang%2Fagusrahmat/projection?"
+                "GET /api/v1/passport/subjects/example:%2F%2Fmember%2Falex/projection?"
             ));
             assert!(headers.contains("owner_presentation_grant_id=memegang+amanah+bendahara"));
             assert!(headers.contains("purpose=living_record"));
