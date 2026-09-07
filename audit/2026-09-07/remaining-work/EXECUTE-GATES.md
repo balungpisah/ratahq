@@ -36,6 +36,6 @@ Scope: Free measurable disk (including Docker unused resources and /tmp cargo ta
   EVIDENCE: ABANDON lines on 1.3.1–1.3.6, 1.5.1–1.5.7, 1.6.1–1.6.2 — owner/admin authorization not granted this sitting
 
 - [x] G10: packing stopping point unchanged (17 ancestor rows / record_key)
-  CHECK: python3 -c "import json; from pathlib import Path; d=json.loads(Path('/Users/laptopdp/Developer/sabrang/ratahq/audit/2026-09-05/remediation/evidence/passport-packed-measurements.json').read_text()); print(d['stopping_point'])"
+  CHECK: python3 -c "import json; from pathlib import Path; d=json.loads(Path('audit/2026-09-05/remediation/evidence/passport-packed-measurements.json').read_text()); print(d['stopping_point'])"
   EXPECT: 17 ancestor rows and record_key retained
   EVIDENCE: packed partition_no plus skip-stable membership writes; 17 ancestor rows and record_key retained

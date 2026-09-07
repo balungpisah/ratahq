@@ -2,7 +2,7 @@
 
 ## Exact baseline and repository-state verification
 
-- Repository: `/Users/laptopdp/Developer/sabrang/ratahq`
+- Repository: the repository root
 - Required baseline: `ec2d3a794d35417aff71ad34f9fbd399637e0db5`
 - Opening `git rev-parse HEAD`: `ec2d3a794d35417aff71ad34f9fbd399637e0db5`
 - Opening `git status --porcelain=v1`: empty

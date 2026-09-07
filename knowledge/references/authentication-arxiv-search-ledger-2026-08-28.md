@@ -17,7 +17,7 @@ evidence_level: sourced
 
 ## Method
 
-Source: arXiv export API through `/Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py`. All screens used `--no-widen`; no search-engine result was silently substituted.
+Source: arXiv export API through `search_arxiv.py`. All screens used `--no-widen`; no search-engine result was silently substituted.
 
 | Screen | Categories | Terms | Window / cap | Result |
 | --- | --- | --- | --- | --- |

@@ -3,7 +3,7 @@
 Scope: children 1.5.1–1.5.7 merged; CLOSE-05 residuals have authorized evidence or ABANDON with reason
 
 - [x] N1: every child leaf's gates file is fully checked
-  CHECK: /Users/laptopdp/.local/share/fnm/node-versions/v24.16.0/installation/bin/node /Users/laptopdp/.cursor/skills/unlazy/scripts/gate-check.mjs --status --timeout 120 gates/leaf-1.5.1-t08.md gates/leaf-1.5.2-host-capacity.md gates/leaf-1.5.3-prod-backup.md gates/leaf-1.5.4-alert-delivery.md gates/leaf-1.5.5-key-custody.md gates/leaf-1.5.6-rollback-limits.md gates/leaf-1.5.7-close-05.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status --timeout 120 gates/leaf-1.5.1-t08.md gates/leaf-1.5.2-host-capacity.md gates/leaf-1.5.3-prod-backup.md gates/leaf-1.5.4-alert-delivery.md gates/leaf-1.5.5-key-custody.md gates/leaf-1.5.6-rollback-limits.md gates/leaf-1.5.7-close-05.md
   EXPECT: ALL MET
   EVIDENCE: ALL MET after 2026-09-07 host sitting
 

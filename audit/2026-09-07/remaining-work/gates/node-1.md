@@ -3,7 +3,7 @@
 Scope: children 1.1–1.6 merged; every open ledger ticket either closed with evidence or honestly abandoned; packing still excluded
 
 - [x] N1: every branch node is fully checked
-  CHECK: /Users/laptopdp/.local/share/fnm/node-versions/v24.16.0/installation/bin/node /Users/laptopdp/.cursor/skills/unlazy/scripts/gate-check.mjs --status --timeout 120 gates/node-1.1.md gates/node-1.2.md gates/node-1.3.md gates/node-1.4.md gates/node-1.5.md gates/node-1.6.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status --timeout 120 gates/node-1.1.md gates/node-1.2.md gates/node-1.3.md gates/node-1.4.md gates/node-1.5.md gates/node-1.6.md
   EXPECT: ALL MET
   EVIDENCE: 2026-09-07 gate-check --status ALL MET (15 met, 2 abandoned N2 on 1.5/1.6)
 

@@ -3,7 +3,7 @@
 Scope: Reconcile all repair leaves, preserve earlier suites and require a fresh exact-commit cold review.
 
 - [x] N1: All four repair leaves pass their own checks with direct evidence.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/integration-protocol-repair/leaf-human-identity.md && node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/integration-protocol-repair/leaf-operation-oauth.md && node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/integration-protocol-repair/leaf-event-evolution.md && node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/integration-protocol-repair/leaf-review-evidence.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/integration-protocol-repair/leaf-human-identity.md && node "$UNLAZY_GATE_CHECK" --status gates/integration-protocol-repair/leaf-operation-oauth.md && node "$UNLAZY_GATE_CHECK" --status gates/integration-protocol-repair/leaf-event-evolution.md && node "$UNLAZY_GATE_CHECK" --status gates/integration-protocol-repair/leaf-review-evidence.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay reports all H1–H5, O1–O5, E1–E5 and R1–R5 met with direct checker/mutation evidence.
 

@@ -28,9 +28,9 @@ This is a bounded, non-exhaustive inventory, not a claim about the complete lite
 Reproduction commands:
 
 ```text
-python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --category cs.SI --category cs.CR --category cs.AI --term "trust propagation" --term "path based trust" --term "Bayesian trust model" --term "reputation aggregation" --max-results 5 --since-years 0 --no-widen
-python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --category cs.AI --category cs.SI --term "Bayesian reputation" --term "subjective logic trust" --term "evidence based subjective logic" --max-results 4 --since-years 0 --no-widen
-python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --category cs.DC --term "Evidence-Based Subjective Logic" --max-results 2 --since-years 0 --no-widen
+python3 search_arxiv.py --category cs.SI --category cs.CR --category cs.AI --term "trust propagation" --term "path based trust" --term "Bayesian trust model" --term "reputation aggregation" --max-results 5 --since-years 0 --no-widen
+python3 search_arxiv.py --category cs.AI --category cs.SI --term "Bayesian reputation" --term "subjective logic trust" --term "evidence based subjective logic" --max-results 4 --since-years 0 --no-widen
+python3 search_arxiv.py --category cs.DC --term "Evidence-Based Subjective Logic" --max-results 2 --since-years 0 --no-widen
 ```
 
 ## Fetched inventory and disposition

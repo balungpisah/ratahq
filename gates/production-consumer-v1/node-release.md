@@ -3,17 +3,17 @@
 Scope: Integrate process evidence, operational packaging, reviews and all repository-wide validation.
 
 - [x] I1: Real process/PostgreSQL leaf is independently replayed with no skips.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/leaf-process.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-process.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 process leaf reported ALL MET after independent real PostgreSQL/process reruns.
 
 - [x] I2: Operational packaging/readiness leaf is independently replayed.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/leaf-operations.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-operations.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 operations leaf reported ALL MET.
 
 - [x] I3: Two fresh adversarial fit-to-close reviews and all accepted repairs are complete.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/leaf-review.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-review.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 review leaf reported ALL MET; two distinct FIT_TO_CLOSE artifacts retain zero blocker/major findings.
 

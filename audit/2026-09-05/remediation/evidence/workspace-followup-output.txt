@@ -1,14 +1,14 @@
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.76s
 {"event":"migrations-complete","level":"info","ts":1788593610.246768}
 ratahq-api migrations complete
-   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
-   Compiling ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
-   Compiling ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
-   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
-   Compiling ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
-   Compiling ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
-   Compiling ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
-   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling ratahq-service v0.1.0 (engine/ratahq-service)
+   Compiling ratahq-authz v0.1.0 (engine/ratahq-authz)
+   Compiling ratahq-consumer-client v0.1.0 (engine/ratahq-consumer-client)
+   Compiling ratahq-api v0.1.0 (engine/ratahq-api)
+   Compiling ratahq-shell v0.1.0 (engine/ratahq-shell)
+   Compiling ratahq-store-postgres v0.1.0 (engine/ratahq-store-postgres)
+   Compiling ratahq-tenancy v0.1.0 (engine/ratahq-tenancy)
+   Compiling ratahq-store v0.1.0 (engine/ratahq-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 22s
      Running unittests src/lib.rs (target/debug/deps/ratahq_api-e5662ab09ef14cbc)
 
@@ -2093,13 +2093,13 @@ test remediation_idten_05_genesis_round_trip ... ok
 
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
 
-    Checking ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
-    Checking ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
-    Checking ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
-    Checking ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
-    Checking ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
-    Checking ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
-    Checking ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
-    Checking ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
+    Checking ratahq-store v0.1.0 (engine/ratahq-store)
+    Checking ratahq-authz v0.1.0 (engine/ratahq-authz)
+    Checking ratahq-tenancy v0.1.0 (engine/ratahq-tenancy)
+    Checking ratahq-store-postgres v0.1.0 (engine/ratahq-store-postgres)
+    Checking ratahq-service v0.1.0 (engine/ratahq-service)
+    Checking ratahq-consumer-client v0.1.0 (engine/ratahq-consumer-client)
+    Checking ratahq-api v0.1.0 (engine/ratahq-api)
+    Checking ratahq-shell v0.1.0 (engine/ratahq-shell)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 16s
 PRODUCTION_CONSUMER_WORKSPACE_OK

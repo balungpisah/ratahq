@@ -25,6 +25,55 @@ python3 scripts/check_review_rectification.py knowledge --check all
 bash scripts/test_rebase_checks.sh
 ```
 
+## Repository map
+
+RataHQ carries an unusually large evidence trail beside its code. This is what each top-level
+directory is, so you can skip what you do not need.
+
+| Path | What it is | Read it when |
+| --- | --- | --- |
+| [`engine/`](engine/) | The Rust 2024 modular monolith. All runtime behaviour lives here. | You are changing how RataHQ works |
+| [`api/`](api/) | The versioned public consumer contract: OpenAPI plus request/response fixtures | You are integrating against RataHQ |
+| [`knowledge/`](knowledge/) | The OKF 0.2 knowledge bundle — the concepts, ontology and prior art the engine implements | You want to know *why* a rule exists |
+| [`scripts/`](scripts/) | Every executable gate and check. The aggregates named above live here | You are running verification |
+| [`deploy/`](deploy/) | Compose, Caddy, Kubernetes and OpenTofu for the development host | You are deploying or changing infrastructure |
+| [`operations/`](operations/) | Runbooks and operating contracts: deployment, CI isolation, custody, admission | You are operating a live instance |
+| [`audit/`](audit/) | Dated independent audits and their remediation ledgers | You are checking what was reviewed and what remains open |
+| [`gates/`](gates/) | Historical readiness ledgers, machine-marked and excluded from current readiness | You are tracing how a past decision was reached |
+| [`experiments/`](experiments/) | Research oracles and falsification pilots. Not shipped | You are working on trust propagation research |
+| [`readiness-evidence/`](readiness-evidence/) | Recorded outputs backing readiness claims | You are verifying an evidence citation |
+
+Start with [`engine/`](engine/) and [`api/`](api/) for the software, [`knowledge/`](knowledge/)
+for the ideas, and [`audit/2026-09-05/REMEDIATION-GATES.md`](audit/2026-09-05/REMEDIATION-GATES.md)
+for the current open-work ledger.
+
+## Deploying
+
+A version change is a clean cut, not a migration: RataHQ has no customers and no data anyone
+depends on, so the operator procedure is to destroy and re-initialise rather than to migrate.
+[`operations/clean-cut-deployment.md`](operations/clean-cut-deployment.md) is the runbook, and
+it carries the trigger that re-arms the full backup-and-restore procedure once real data
+exists.
+
+Two checks look at a running host rather than at this repository, which is what the rest of
+the ledger does. Run both after every deployment:
+
+```sh
+scripts/development/check-deployed-contract.sh https://<origin>
+python3 scripts/development/check-firewall-posture.py --firewall <firewall>
+```
+
+They exist because on 2026-09-07 the deployed host was five days stale, served retired routes,
+served none of the current contract, and answered on the public internet while four documents
+said it could not. Every repository gate passed throughout.
+[`audit/2026-09-07/deployment/DEPLOYMENT-DRIFT.md`](audit/2026-09-07/deployment/DEPLOYMENT-DRIFT.md)
+records it.
+
+## Status
+
+This is a local release candidate. It has no license file yet, which means default copyright:
+you may read it, but not reuse it, until one is added.
+
 ## Build and verification
 
 Prerequisites are Git, Python 3, Rustup, Docker, Bash, `curl`, `jq`, `perl`, and `rg`. Python gate scripts declare third-party packages in [`scripts/requirements.txt`](scripts/requirements.txt) (`jsonschema` 4.26 or newer, plus `referencing`). Check the pinned toolchain, locked Rust graphs, and declared Python packages with:

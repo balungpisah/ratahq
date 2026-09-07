@@ -3,7 +3,7 @@
 Scope: children 1.6.1 CLOSE-01 and 1.6.2 CLOSE-07 merged
 
 - [x] N1: every child leaf's gates file is fully checked
-  CHECK: /Users/laptopdp/Library/Application\ Support/AionUi/aionui/runtime/node/node-v24.11.0-darwin-arm64/bin/node /Users/laptopdp/.cursor/skills/unlazy/scripts/gate-check.mjs --status --timeout 120 gates/leaf-1.6.1-close-01.md gates/leaf-1.6.2-close-07.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status --timeout 120 gates/leaf-1.6.1-close-01.md gates/leaf-1.6.2-close-07.md
   EXPECT: ALL MET
   EVIDENCE: 2026-09-07 1.6.1 and 1.6.2 G* gates ABANDON (independent reviewer and accountable owner not granted)
 

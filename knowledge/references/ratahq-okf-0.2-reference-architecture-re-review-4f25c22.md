@@ -18,7 +18,7 @@ Unresolved Major IDs: `RA-MAJ-03`, `RA-MAJ-04`
 
 ## Baseline and evidence integrity
 
-- Repository: `/Users/laptopdp/Developer/sabrang/ratahq`
+- Repository: the repository root
 - Required immutable baseline: `4f25c22c3ba73307e07abef96fe11fbd701fbf27`
 - Opening `git rev-parse HEAD`: `4f25c22c3ba73307e07abef96fe11fbd701fbf27`
 - Opening `git status --porcelain=v1 -uall`: empty.

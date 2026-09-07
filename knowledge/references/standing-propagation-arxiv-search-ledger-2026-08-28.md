@@ -19,7 +19,7 @@ This is the durable ledger for the Stage 11 NeuroArxiv brownfield search. It com
 
 ## Search contract
 
-- Client: `/Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py`.
+- Client: `search_arxiv.py`.
 - Source: arXiv export API; client user agent `Codex-NeuroArxiv/1.0`.
 - Courtesy policy: categories were requested sequentially with at least three seconds between calls; the client allows one six-second retry on transient failures and one category-only widening when a category returns fewer than two records.
 - Primary window: eight years. Older/foundational follow-ups use no age cutoff.
@@ -33,7 +33,7 @@ This is the durable ledger for the Stage 11 NeuroArxiv brownfield search. It com
 ### Screen 1
 
 ```text
-python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --category cs.SI --category cs.CR --category cs.GT --category cs.IR --category cs.LG --term 'trust propagation reputation systems' --term 'personalized PageRank trust' --term 'sybil-resistant reputation ranking' --term 'bounded influence reputation' --term 'flow-based trust networks' --term 'collusion attack reputation systems' --max-results 4 --since-years 8 --delay 3
+python3 search_arxiv.py --category cs.SI --category cs.CR --category cs.GT --category cs.IR --category cs.LG --term 'trust propagation reputation systems' --term 'personalized PageRank trust' --term 'sybil-resistant reputation ranking' --term 'bounded influence reputation' --term 'flow-based trust networks' --term 'collusion attack reputation systems' --max-results 4 --since-years 8 --delay 3
 ```
 
 - Started UTC: `2026-08-28T01:01:30.677Z`
@@ -53,7 +53,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 ### Screen 2
 
 ```text
-python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --category cs.SI --category cs.CR --category cs.GT --term 'EigenTrust' --term 'MeritRank' --term 'Solidago' --term 'trust transitivity' --term 'SybilRank' --term 'flow-based reputation' --max-results 8 --since-years 0 --delay 3 --no-widen
+python3 search_arxiv.py --category cs.SI --category cs.CR --category cs.GT --term 'EigenTrust' --term 'MeritRank' --term 'Solidago' --term 'trust transitivity' --term 'SybilRank' --term 'flow-based reputation' --max-results 8 --since-years 0 --delay 3 --no-widen
 ```
 
 - Started UTC: `2026-08-28T01:01:59.449Z`
@@ -71,7 +71,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 ### Screen 3
 
 ```text
-python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --category cs.SI --category cs.CR --category cs.GT --category cs.IR --category cs.LG --term 'MeritRank' --term 'flow-based reputation with uncertainty' --term 'excess reciprocity' --term 'SybilSCAR' --term 'reputation whitewashing' --max-results 4 --since-years 0 --delay 3 --no-widen
+python3 search_arxiv.py --category cs.SI --category cs.CR --category cs.GT --category cs.IR --category cs.LG --term 'MeritRank' --term 'flow-based reputation with uncertainty' --term 'excess reciprocity' --term 'SybilSCAR' --term 'reputation whitewashing' --max-results 4 --since-years 0 --delay 3 --no-widen
 ```
 
 - Started UTC: `2026-08-28T01:02:06.267Z`
@@ -91,7 +91,7 @@ python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --categ
 ### Screen 4
 
 ```text
-python3 /Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py --category cs.SI --category cs.GT --category cs.IR --term 'Bayesian reputation system' --term 'direct evidence reputation' --term 'beta reputation' --term 'reputation calibration' --max-results 4 --since-years 0 --delay 3 --no-widen
+python3 search_arxiv.py --category cs.SI --category cs.GT --category cs.IR --term 'Bayesian reputation system' --term 'direct evidence reputation' --term 'beta reputation' --term 'reputation calibration' --max-results 4 --since-years 0 --delay 3 --no-widen
 ```
 
 - Started UTC: `2026-08-28T01:02:19.361Z`

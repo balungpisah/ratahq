@@ -4,7 +4,7 @@ This source record preserves complete candidate accounting for [authoritative pe
 
 ## Client and exact query policy
 
-- Client: `/Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py` against the official arXiv export API, category-sequential, relevance ordered, three-second courtesy delay, deduplicated by unversioned arXiv ID while retaining returned latest-version metadata.
+- Client: `search_arxiv.py` against the official arXiv export API, category-sequential, relevance ordered, three-second courtesy delay, deduplicated by unversioned arXiv ID while retaining returned latest-version metadata.
 - Run date: 2026-08-27, Asia/Jakarta.
 - Screen 1 arguments: `--category cs.DB --category cs.DC --category cs.SE --category cs.CR --term "serializable snapshot isolation" --term "transactional outbox" --term "event sourcing" --term "append-only log" --term "invariant confluence" --term "bitemporal database" --max-results 8 --since-years 0 --no-widen`. Category counts 8/8/8/8; deduplicated result **29**.
 - Screen 2 arguments: `--category cs.DB --category cs.DC --category cs.CR --term "transaction time valid time database" --term "temporal database audit" --term "database erasure immutable log" --term "cryptographic erasure database" --term "change data capture transactional" --term "event sourcing schema evolution" --max-results 8 --since-years 0 --no-widen`. Category counts 0/0/0; result **0**.

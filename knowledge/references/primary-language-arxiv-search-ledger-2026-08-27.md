@@ -4,7 +4,7 @@ This source record preserves the complete candidate accounting used by [primary 
 
 ## Client and query policy
 
-- Client: `/Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py`.
+- Client: `search_arxiv.py`.
 - Endpoint behavior: official arXiv export API, category-sequential requests, relevance ordering, three-second courtesy delay, unversioned-ID deduplication while retaining returned latest version metadata.
 - Run date: 2026-08-27, Asia/Jakarta.
 - Screen 1 command arguments: `--category cs.PL --category cs.SE --category cs.DC --term "ownership type systems" --term "memory safety concurrency" --term "actor fault tolerance" --term "functional programming reliability" --term "programming language defects" --max-results 6 --since-years 12`. `cs.PL` returned two records without widening; `cs.SE` and `cs.DC` each widened once to their unfiltered category because the term query was thin. Deduped result: 13.

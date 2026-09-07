@@ -3,7 +3,7 @@
 Scope: children 1.2.1 SEC-03 and 1.2.2 T02 merged; recovery and edge journey both hold
 
 - [x] N1: every child leaf's gates file is fully checked
-  CHECK: /Users/laptopdp/.local/share/fnm/node-versions/v24.16.0/installation/bin/node /Users/laptopdp/.cursor/skills/unlazy/scripts/gate-check.mjs --status --timeout 120 gates/leaf-1.2.1-sec-03.md gates/leaf-1.2.2-t02.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status --timeout 120 gates/leaf-1.2.1-sec-03.md gates/leaf-1.2.2-t02.md
   EXPECT: ALL MET
   EVIDENCE: 2026-09-07 gate-check --status leaf-1.2.1 and leaf-1.2.2 ALL MET (14 gates)
 

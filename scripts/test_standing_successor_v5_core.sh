@@ -32,8 +32,12 @@ grep -Fq '13fb5c9b48b955334c57e115ce56d3a841ffe10fda7f0378a88069132b044b68' <<<"
 test "$(shasum -a 256 "$fixture" | awk '{print $1}')" = \
   'e04a58b8a471f589bf7e1a7892aa0a85770c96831fc1385de875d2d74508fb5e'
 
-test ! -e /Users/laptopdp/.local/share/ratahq/standing-successor-v5-ledger
-test "$(find /Users/laptopdp/.local/share/ratahq -maxdepth 1 -type f -name 'standing-successor-v5-*' -print 2>/dev/null || true)" = ""
+# The preregistration run must not write outside the repository. Resolve the data directory
+# the way the tool would, so this assertion means something on a machine that is not the one
+# it was written on: a hardcoded home path is simply absent elsewhere and passes vacuously.
+ratahq_data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ratahq"
+test ! -e "$ratahq_data_dir/standing-successor-v5-ledger"
+test "$(find "$ratahq_data_dir" -maxdepth 1 -type f -name 'standing-successor-v5-*' -print 2>/dev/null || true)" = ""
 git diff --check
 
 echo ALL_STANDING_SUCCESSOR_V5_CORE_GATES_OK

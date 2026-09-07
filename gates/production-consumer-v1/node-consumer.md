@@ -3,12 +3,12 @@
 Scope: Integrate the owning-service consumer operation and its versioned HTTP adapter.
 
 - [x] N1: Consumer-service leaf is independently replayed.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/leaf-consumer-service.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-consumer-service.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 leaf gate reported ALL MET.
 
 - [x] N2: HTTP API leaf is independently replayed.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/leaf-api.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-api.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 leaf gate reported ALL MET.
 
@@ -23,16 +23,16 @@ Scope: Integrate the owning-service consumer operation and its versioned HTTP ad
   EVIDENCE: 2026-08-31 surface checker emitted `PRODUCTION_CONSUMER_SURFACE_OK`.
 
 - [x] N5: Authoritative public-contract leaf is independently replayed.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/leaf-public-contract.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-public-contract.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 leaf gate reported ALL MET.
 
 - [x] N6: Complete provenance and typed-refusal leaf is independently replayed.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/leaf-provenance.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-provenance.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 leaf gate reported ALL MET.
 
 - [x] N7: Two-live-tenant isolation leaf is independently replayed.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/leaf-multitenant.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/leaf-multitenant.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 leaf gate reported ALL MET.

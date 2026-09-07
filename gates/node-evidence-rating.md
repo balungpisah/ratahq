@@ -6,7 +6,7 @@ historical: true
 Scope: Evidence semantics support concise rating without collapsing provenance or overstating truth.
 
 - [x] G1: Evidence and rating leaf gates are fully met.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/leaf-evidence.md gates/leaf-rating.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/leaf-evidence.md gates/leaf-rating.md
   EXPECT: /UNMET: 0/
   EVIDENCE: Parent status checks report `ALL MET (5 met)` for `gates/leaf-evidence.md` and `ALL MET (6 met)` for `gates/leaf-rating.md`.
 

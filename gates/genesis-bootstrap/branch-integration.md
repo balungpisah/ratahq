@@ -4,7 +4,7 @@ Scope: Tenancy and service compose into one minimal durable genesis path, with d
 regression, and adversarial evidence aligned to the exact implemented boundary.
 
 - [x] GI1: Both leaf ledgers are fully met with recorded evidence.
-  CHECK: bash -o pipefail -c 'node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/genesis-bootstrap/leaf-tenancy.md && node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/genesis-bootstrap/leaf-service.md && echo GENESIS_LEAVES_ALL_MET'
+  CHECK: bash -o pipefail -c 'node "$UNLAZY_GATE_CHECK" --status gates/genesis-bootstrap/leaf-tenancy.md && node "$UNLAZY_GATE_CHECK" --status gates/genesis-bootstrap/leaf-service.md && echo GENESIS_LEAVES_ALL_MET'
   EXPECT: GENESIS_LEAVES_ALL_MET
   EVIDENCE: tenancy ALL MET (9 met); service ALL MET (10 met); GENESIS_LEAVES_ALL_MET
 

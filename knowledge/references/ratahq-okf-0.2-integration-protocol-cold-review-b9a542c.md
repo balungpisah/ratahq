@@ -1,6 +1,6 @@
 # RataHQ OKF 0.2 — integration protocol cold adversarial review
 
-**Reviewed repository:** `/Users/laptopdp/Developer/sabrang/ratahq`  
+**Reviewed repository:** the repository root  
 **Reviewed commit:** `b9a542c6e27ffdd468ac398b2468b723027e353f`  
 **Review posture:** independent conceptual review of the selected multi-application integration protocol  
 **Repository mutation:** none; the review artifact was created under `/tmp`

@@ -4,7 +4,7 @@
 
 | Item | Verified value |
 | --- | --- |
-| Repository | `/Users/laptopdp/Developer/sabrang/ratahq` |
+| Repository | the repository root |
 | Immutable target | `afed716db2b84404a466b4a267a382c92a981140` |
 | `HEAD` before substantive reading | `afed716db2b84404a466b4a267a382c92a981140` |
 | Worktree before substantive reading | Clean; `git status --porcelain=v1` produced no output |

@@ -3,7 +3,7 @@
 Scope: children 1.1.1 and 1.1.2 merged; parent hygiene and coverage register agree with the ticket ledger
 
 - [x] N1: every child leaf's gates file is fully checked
-  CHECK: /Users/laptopdp/Library/Application\ Support/AionUi/aionui/runtime/node/node-v24.11.0-darwin-arm64/bin/node /Users/laptopdp/.cursor/skills/unlazy/scripts/gate-check.mjs --status --timeout 120 gates/leaf-1.1.1-ledger-drift.md gates/leaf-1.1.2-coverage-residuals.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status --timeout 120 gates/leaf-1.1.1-ledger-drift.md gates/leaf-1.1.2-coverage-residuals.md
   EXPECT: ALL MET
   EVIDENCE: 2026-09-07 gate-check --status both leaves ALL MET (1.1.1 G1–G6, 1.1.2 G1–G4)
 

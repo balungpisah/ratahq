@@ -3,17 +3,17 @@
 Scope: Prove every locally actionable consumer-path outcome without converting external release dependencies into local claims.
 
 - [x] G1: Durable authority branch is complete.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-authority.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/node-authority.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 authority node reported ALL MET (6/6).
 
 - [x] G2: Consumer command/API branch is complete.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-consumer.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/node-consumer.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 consumer node reported ALL MET (7/7).
 
 - [x] G3: Release-candidate integration branch is complete.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-release.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/node-release.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 release node reported ALL MET (6/6).
 

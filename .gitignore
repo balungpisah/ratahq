@@ -5,6 +5,9 @@ __pycache__/
 .unlazy-hook-state.json
 .commandcode/
 .qoder/
+.claude/
+.cursor/
+.agents/
 
 # Local OpenTofu state, plans, and provider data.
 **/.terraform/

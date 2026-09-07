@@ -58,11 +58,11 @@ def refusals(rules: list[dict]) -> list[str]:
 
 def self_test() -> int:
     exposed = [
-        {"direction": "in", "protocol": "tcp", "port": "22", "source_ips": ["187.15.101.209/32"]},
+        {"direction": "in", "protocol": "tcp", "port": "22", "source_ips": ["203.0.113.10/32"]},
         {"direction": "in", "protocol": "tcp", "port": "443", "source_ips": ["0.0.0.0/0", "::/0"]},
     ]
     clean = [
-        {"direction": "in", "protocol": "tcp", "port": "22", "source_ips": ["187.15.101.209/32"]},
+        {"direction": "in", "protocol": "tcp", "port": "22", "source_ips": ["203.0.113.10/32"]},
     ]
     if not refusals(exposed):
         print("SELF_TEST_FAILED: a wildcard 443 rule must be refused", file=sys.stderr)

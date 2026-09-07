@@ -22,7 +22,7 @@ Some P1 findings concern internal or quarantined paths. They are not all publicl
 
 ## Scope and snapshot
 
-Repository: `/Users/laptopdp/Developer/sabrang/ratahq`.
+Repository: the repository root.
 Base HEAD: `294c4724462ac0d54a7b25e5b5a1e112a37dc86b`.
 Snapshot: working-tree contents, including pre-existing dirty deployment work. Inventory: 851 files, of which 203 Rust files contain 140,668 lines. These are physical inventory counts, not executable statements or semantic coverage percentages.
 
@@ -93,6 +93,6 @@ Retain the good deep boundaries: owning service authority, strict workload JWT v
 
 No live deployment/runner/key-custody verification, production penetration test, load/soak/profile run, physical deletion proof, external backup/restore/failover drill, empirical model validation or protected research was performed. A Rust advisory pass excludes neither logic defects nor vulnerable deployed configuration. Correctly signed but incoherent restore cases assume a trusted/buggy producer or privileged signer, not arbitrary unsigned public input.
 
-Use `node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status audit/2026-09-05/REMEDIATION-GATES.md` for a read-only status. Open remediation correctly returns nonzero. For execution after adding regressions, use `--timeout 3000` plus the filename; the installed checker has a positional-argument bug when invoked without a leading option. It also trusts recorded manual evidence, so a checked box is not a rerun. The audit does not modify the installed skill.
+Use `node "$UNLAZY_GATE_CHECK" --status audit/2026-09-05/REMEDIATION-GATES.md` for a read-only status. Open remediation correctly returns nonzero. For execution after adding regressions, use `--timeout 3000` plus the filename; the installed checker has a positional-argument bug when invoked without a leading option. It also trusts recorded manual evidence, so a checked box is not a rerun. The audit does not modify the installed skill.
 
 Do not mark a ticket done from an edit, a zero-test Cargo exit, unrelated green suites, a hash alone or a self-authored approval receipt. CLOSE-01 requires independent assertion review; CLOSE-07 leaves the ultimate critical-use decision with the accountable owner. Source hashes and line anchors must be refreshed if implementation starts from a later revision.

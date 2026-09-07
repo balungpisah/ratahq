@@ -6,7 +6,7 @@ historical: true
 Scope: Source testimony is preserved faithfully and the resulting bundle is mechanically trustworthy.
 
 - [x] G1: Lineage and tooling leaf gates are fully met.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/leaf-lineage.md gates/leaf-tooling.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/leaf-lineage.md gates/leaf-tooling.md
   EXPECT: /UNMET: 0/
   EVIDENCE: Parent status checks report `ALL MET (5 met)` for `gates/leaf-lineage.md` and `ALL MET (4 met)` for `gates/leaf-tooling.md`; isolated harness reports `OKF_LINTER_TESTS_OK`.
 

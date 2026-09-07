@@ -6,6 +6,19 @@ This audit has its own evidence ledger at `audit/2026-09-05/GATES.md` and work c
 
 Scope: A complete, navigable, conformant knowledge foundation for a global typed trust substrate with contextual outputs, person control, semantic containment, attack resistance, edge applications, and prior-art lineage without prematurely choosing production architecture.
 
+## Running these checks
+
+`CHECK:` lines that invoke `"$UNLAZY_GATE_CHECK"` need an external gate-runner that is **not
+part of this repository**: it is a personal tooling skill (`unlazy`) held by the author. Point
+`UNLAZY_GATE_CHECK` at `scripts/gate-check.mjs` inside a checkout of that tool, or read the
+gate files directly — each one states its own `CHECK`, `EXPECT` and `EVIDENCE` in plain text
+and can be evaluated by hand.
+
+Nothing in the repository's own aggregate gates depends on it. Those are listed in the
+[README](README.md) and run under `scripts/`. Historical references to `search_arxiv.py`
+likewise name an external literature-search tool, recorded so the provenance of a citation is
+traceable, not so a reader can re-run it.
+
 ## Gate interpretation
 
 Local development remains open: synthetic/development experiments, implementation, testing and isolated exact-commit review may proceed without external organizations, protected state or a production ceremony. The `ABANDON` dispositions below use the gate checker's explicit honest-exit mechanism: they remove obsolete or deferred requirements from the active local stop condition without marking them complete.
@@ -15,7 +28,7 @@ The **release-only boundary** remains fail-closed. Before protected-state access
 An external dependency never excuses leaving safe local preparation undone inside an active track. Work each track to the local evidence boundary, label the exact remainder as local or external, use isolated subagent review where appropriate, and defer only the irreducibly external proof. A deferred track may resume at any time without waiting for its external provider.
 
 - [x] G1: Every current review-rectification leaf and integration gate is satisfied with evidence; original gates remain historical records rather than current proof.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/review-rectification/leaf-governance-reliance.md gates/review-rectification/leaf-standing-disclosure.md gates/review-rectification/leaf-semantics-propagation.md gates/review-rectification/leaf-integration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/review-rectification/leaf-governance-reliance.md gates/review-rectification/leaf-standing-disclosure.md gates/review-rectification/leaf-semantics-propagation.md gates/review-rectification/leaf-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: `gate-check.mjs --status` reports `ALL MET (28 met)` across the four current rectification leaves after the d97594f repair; original gate files remain machine-labeled historical records.
 
@@ -161,7 +174,7 @@ An external dependency never excuses leaving safe local preparation undone insid
 ## Production-readiness documentation expansion
 
 - [x] G29: The platform shell assigns every major runtime responsibility to a deep module with a small interface, explicit invariants, failure states, ownership, and technology-selection boundary.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-readiness/leaf-platform-identity.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-readiness/leaf-platform-identity.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay verifies all P1–P7 gates across eight architecture cards; the leaf gate checker reports `ALL MET (7 met)`.
 
@@ -171,12 +184,12 @@ An external dependency never excuses leaving safe local preparation undone insid
   EVIDENCE: `check_production_readiness.py --check identity` and its negative fixtures pass. One human has one intended canonical `SubjectId`, many application memberships, one owning tenant per application, no authoritative installation, and governed provisional/duplicate/merge/split repair.
 
 - [x] G31: Security, privacy, data governance, cryptographic custody, compliance evidence, abuse response, and incident handling have owned readiness contracts and fail-closed states.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-readiness/leaf-security-data-governance.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-readiness/leaf-security-data-governance.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay verifies all S1–S6 gates across six operations cards; the leaf gate checker reports `ALL MET (6 met)`.
 
 - [x] G32: Reliability, observability, capacity, deployment, migration, rollback, disaster recovery, support, vendor dependency, and software-supply-chain obligations have measurable evidence gates.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-readiness/leaf-delivery-operations.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-readiness/leaf-delivery-operations.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay verifies all O1–O7 gates across seven operations cards; the leaf gate checker reports `ALL MET (7 met)`.
 
@@ -198,7 +211,7 @@ An external dependency never excuses leaving safe local preparation undone insid
 ## Research-backed reference architecture
 
 - [x] G36: RataHQ has a concise, research-bounded set of architectural principles that preserves every founding law while ruling out graph-first, score-first, credential-first, blockchain-first, and topology-first shortcuts.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/reference-architecture/leaf-foundations-modules.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/reference-architecture/leaf-foundations-modules.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay reports `ALL MET (26 met)`. Foundations now include separated Root Release Authority/record ownership/custody/activation verification, one-use genesis and irreversible handoff, plus the independently verified fixed-purpose control bootstrap and restore contract while retaining all 22 principles and topology-neutral planes.
 
@@ -402,22 +415,22 @@ An external dependency never excuses leaving safe local preparation undone insid
 ## Standing propagation and operational tuning selection
 
 - [x] G74: The bounded fetched prior-art inventory and direct-source additions are completely accounted for, independently read at their retained evidence level, compared across every required algorithm family and converged on one falsifiable experimental or production disposition.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-research-selection.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-propagation/leaf-research-selection.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay reports `ALL MET (6 met)`. The reproducible ledger accounts for 31 unique arXiv records plus six direct primary sources; seven isolated reads retain two full-text and five abstract-only levels. The cards and checker now state only complete accounting of that bounded inventory, keep threat/monitoring evidence separate from algorithm ranking, and mutation-reject literature-completeness overclaim.
 
 - [x] G75: The selected path has an exact deterministic computation contract and a complete typed parameter registry that keeps constitutional invariants outside ordinary tuning.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-computation-parameters.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-propagation/leaf-computation-parameters.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay reports `ALL MET (7 met)`. Raw/computational semantic state, permanent-human principal/control budget and presentation namespaces are disjoint; distinct Claims/Artifacts/Assessments/memberships retain row continuity, certificate-only representation collapse is exhaustive, and the no-splice fixture requires `t=0`. One snapshot-current SubjectId principal budget spans successor participation and historical provenance epochs. All 22 payloads use exactly one global governed-state wrapper; only three experimental starts are selected.
 
 - [x] G76: Immutable method/parameter release lifecycle, safe live activation, rollback, kill switch, multi-instance consistency and separated constitutional governance are explicit.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-release-governance.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-propagation/leaf-release-governance.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay reports `ALL MET (7 met)`. Signed immutable releases activate atomically only at run boundaries, stale instances refuse, rollback creates an approved successor, emergency action can only narrow/disable, and separated roles, dual control, public manifests and anti-targeting rules forbid covert boosts or widened authority.
 
 - [x] G77: Observability, balance/attack monitoring, simulator, calibration, falsification, shadow evaluation and no-propagation reversion criteria cover every named honest and adversarial obligation.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-propagation/leaf-monitoring-simulation.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-propagation/leaf-monitoring-simulation.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay reports `ALL MET (7 met)`. Every terminal ledger declares disjoint exact `F_L=A_L+D_L`: anchor measures use anchor-origin `A_L`; source/principal/control/dependency/path/edge measures use depth-positive `D_L`; full conservation uses `F_L`. SP-22 covers anchor-only, one-hop, clipped node/sink and denominator/attribution mutations without inventing an anchor principal. The simulator now contains 22 scenarios.
 
@@ -439,17 +452,17 @@ An external dependency never excuses leaving safe local preparation undone insid
 ## Standing propagation offline oracle
 
 - [x] G81: The first executable artifact is an isolated synthetic-only Internal-experiment oracle with no production-serving integration.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-oracle/leaf-executable-boundary.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-oracle/leaf-executable-boundary.md
   EXPECT: /ALL MET (5 met)/
   EVIDENCE: The boundary leaf passes five gates covering mode/data refusal, release pins, explicit control, resource refusal and absence of service/persistence/runtime surfaces.
 
 - [x] G82: The exact rational dependency, budget, matrix, recurrence, sink, trace and ledger-partition contract is executable and mutation-tested.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-oracle/leaf-exact-computation.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-oracle/leaf-exact-computation.md
   EXPECT: /ALL MET (7 met)/
   EVIDENCE: Seven computation gates cover arbitrary precision, dependency collapse, shared budgets, semantic no-splice, exact clipped restart, path authority and atomic `F_L=A_L+D_L` lineage.
 
 - [x] G83: The structural harness accounts for all 22 scenarios while keeping behavioral completion and production authorization at zero.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-oracle/leaf-structural-simulator.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-oracle/leaf-structural-simulator.md
   EXPECT: /ALL MET (5 met)/
   EVIDENCE: Seven scenarios have bounded structural fixtures, all 22 retain missing-evidence records, and the canonical report says zero behaviorally complete.
 
@@ -466,12 +479,12 @@ An external dependency never excuses leaving safe local preparation undone insid
 ## Standing falsification pilot 1
 
 - [x] G86: A complete canonical preregistration is frozen in Git before held-out execution.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-falsification-pilot/leaf-preregistration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-falsification-pilot/leaf-preregistration.md
   EXPECT: /ALL MET (5 met)/
   EVIDENCE: Five gates bind exact commit `1abcf18328d352ade6d94e62a4ed211da25aee0e`, 22 scenarios, nine comparators, four measures, fixed seeds and strict no-propagation missing/tie/change rules.
 
 - [x] G87: The held-out synthetic mechanism cells execute deterministically against the frozen pair and retain every exact result.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-falsification-pilot/leaf-execution.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-falsification-pilot/leaf-execution.md
   EXPECT: /ALL MET (6 met)/
   EVIDENCE: Six execution gates cover repeatability, four identity budgets, captured-anchor candidate/baseline effects, semantic refusal, determinism and quarantine.
 
@@ -493,132 +506,132 @@ An external dependency never excuses leaving safe local preparation undone insid
 ## Standing comparator readiness and successor preregistration
 
 - [x] G91: A bounded prior-art refresh and brownfield decision packet fix one evidence-grounded comparator/world integration path.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-research-contract.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-comparator-readiness/leaf-research-contract.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay passes all five research gates. Three deterministic no-widen searches produced a bounded 17 category-record/14 unique-paper inventory; three isolated full-text reads ground exact evidence/Bayesian, bounded-path and topology-sensitive comparator choices without claiming exhaustive coverage.
 
 - [x] G92: All seven previously unavailable comparators execute deterministically through one typed exact-rational interface without changing pilot 1.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-comparators.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-comparator-readiness/leaf-comparators.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay passes six comparator gates and five contract tests. Seven methods share canonical exact inputs, dependency/missingness rules, hard resource caps, same-world enforcement, ordered quarantined outputs and adversarial coverage.
 
 - [x] G93: Honest-world construction separates latent outcomes from observed evidence and deterministically covers matched utility, sparse/newcomer and cohort cases.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-worlds-outcomes.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-comparator-readiness/leaf-worlds-outcomes.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay passes six world gates and five contract tests. Truth/utility, topology/cohorts, observations and evaluation are one-way; splits genuinely differ; dense pairs are matched; newcomers are sparse/reachable; marginalized missingness is targeted; canonical artifacts are regeneration-validated.
 
 - [x] G94: The unchanged rejected candidate has one exact, deterministic, synthetic-only world adapter with no semantic leakage or production surface.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-candidate-adapter.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-comparator-readiness/leaf-candidate-adapter.md
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay passes all six adapter gates and five focused tests. Stable adapter version `standing-candidate-world-adapter-v1` binds exact pilot-1 parameters, positive-only semantic mapping, canonical path authority, exclusion counts, evaluator-label noninterference and quarantine.
 
 - [x] G95: A successor preregistration freezes exact generators, splits, metrics, comparator formulas, missingness, multiplicity and fail-closed decision rules before held-out execution.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/leaf-successor-preregistration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-comparator-readiness/leaf-successor-preregistration.md
   EXPECT: /ALL MET/
   EVIDENCE: All six preregistration gates pass. Exact pre-result commit `89658b3797c4587da0fc0e6294c0e92ecfff7ab2` binds the nine methods, five families, 60 base cells/20 held-out cells, ten fail-closed metrics and unchanged rejected candidate before any preregistered successor held-out execution. Canonical SHA-256 is `ae55ae1c60dc3be65a42bc57e65fec80bf3cb95115d88135eb3c9a9decb691ff`; raw fixture SHA-256 is `c17fb8b096b85900123d710525da441b8ab359bfb6188bc3d441e2650f8c9f67`.
 
 - [x] G96: Focused and complete historical gates pass and the exact comparator-readiness baseline closes from a clean tree without running held-out evaluation.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-comparator-readiness/node-integration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-comparator-readiness/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: All six integration gates close. Focused aggregate `ALL_STANDING_COMPARATOR_READINESS_GATES_OK` and historical aggregate `ALL_STANDING_PROPAGATION_GATES_OK` pass. Pre-result freeze `89658b3797c4587da0fc0e6294c0e92ecfff7ab2` and readiness-evidence baseline `b290be1539e4bee138703095a7b873a59ab51a60` preserve exact chronology, digests, no-result scans, 41 tests and the no-production boundary.
 
 ## Standing successor independent cold review
 
 - [x] G97: A bounded prior-art audit rechecks the load-bearing comparator and trust-propagation assumptions without widening the frozen experiment.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/leaf-prior-art-audit.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-cold-review/leaf-prior-art-audit.md
   EXPECT: /ALL MET/
   EVIDENCE: Four prior-art gates close after 13 unique screened records and three isolated finalists (one abstract, two full text). The selected disposition preserves comparison roles but rejects algorithm-validity, expected-winner and production claims.
 
 - [x] G98: An independent code audit of exact baseline `ea527fcf2f92b37ceb5d5f130da2df97138fd276` examines generator, comparator, adapter, determinism and quarantine correctness.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/leaf-code-audit.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-cold-review/leaf-code-audit.md
   EXPECT: /ALL MET/
   EVIDENCE: All five code-audit gates close from an isolated archive. Component formula/quarantine strengths survive, but execution is rejected for missing runner/NoPropagation, unfrozen population/abstention, scale mismatch, dense-pair defects, public held-out material and canonical lineage gaps.
 
 - [x] G99: An independent protocol audit examines cell accounting, metric validity, multiplicity, missingness, leakage, predecessor immutability and decision authority.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/leaf-protocol-audit.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-cold-review/leaf-protocol-audit.md
   EXPECT: /ALL MET/
   EVIDENCE: All five protocol gates close. Independent recomputation confirms declared top-level counts/hashes and predecessor immutability while finding target-level counts and multiple metric/control semantics noncanonical. Verdict is `Not ready for held-out execution`.
 
 - [x] G100: The complete cold-review report is preserved, every finding is dispositioned, and the review either authorizes the exact held-out runner or keeps execution blocked.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-cold-review/node-integration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-cold-review/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: All six integration gates pass. The immutable 195-line report has SHA-256 `eec08c1089037060b8b140e3aecdea6085271a9c95ce771e9bc88f6cf5545bf7` and verdict `Not ready for held-out execution`; its 6 Blockers, 6 Majors, 1 Minor and 4 Notes are dispositioned in order. Ten verifier mutations plus focused and historical aggregates pass. Execution and production remain unauthorized.
 
 ## Standing successor replacement design and runner
 
 - [x] G101: A bounded prior-art/design contract selects one common-estimand and selective-prediction repair without claiming external validity.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-research-semantics.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-replacement/leaf-research-semantics.md
   EXPECT: /ALL MET/
   EVIDENCE: all four research/semantics gates pass. Ten unique papers were screened, three isolated reads were synthesized at their actual evidence levels, and the selected fixed-bin Beta mapping is explicitly labelled an unvalidated RataHQ synthesis.
 
 - [x] G102: Analysis units, calibration, abstention, all metric formulas and descriptive-only decision semantics are typed and executable.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-analysis-metrics.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-replacement/leaf-analysis-metrics.md
   EXPECT: /ALL MET/
   EVIDENCE: all five analysis gates pass with 16 focused tests: one common target/focal population, exact training-only calibration, unsupported=`1/2` full-population loss, separate coverage/cohort metrics, typed failures and permanently descriptive/no-authority output.
 
 - [x] G103: Replacement worlds have exact matched counterfactuals, canonical execution views, concealed-seed commitment interfaces and full lineage.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-world-lineage.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-replacement/leaf-world-lineage.md
   EXPECT: /ALL MET/
   EVIDENCE: all six world/lineage gates pass with nine focused tests across all five families. Dense pairs prove identical nontreatment material, the tracked plan contains only a commitment, runtime seed material is redacted/nonserializable/zeroized, and ordinary/control tampering refuses.
 
 - [x] G104: One typed nine-method runner and strict quarantined report execute training/development coordinates only in tests and enforce exact work/resource limits.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/leaf-runner-report.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-replacement/leaf-runner-report.md
   EXPECT: /ALL MET/
   EVIDENCE: all six runner gates and four resource-hardening gates pass. The exact 20 Training + 20 Development census emits 21,600 rows through one nine-method path, report/cell mutations refuse, path work is capped, and public/test held-out execution refuses.
 
 - [x] G105: A replacement preregistration binds the complete implementation before secret reveal, all rejected-review findings are re-audited, and held-out execution stays blocked pending independent custody/review.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-replacement/node-integration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-replacement/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: all six integration gates pass. Exact target `ae3bf0c…` received three isolated reviews; all reject execution. The consolidated 6 Blocker, 4 Major, 1 Minor and 4 Note register expires v3 before reveal, preserves the concealed commitment and orders a new additive repair. No held-out or production authority exists.
 
 ## Standing successor v4 authorization and provenance repair
 
 - [x] G106: Signed, expiring and atomically consumed authority is required at every held-out seam and the complete guarded path exists before freeze.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/leaf-authority-boundary.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-authority-boundary.md
   EXPECT: /ALL MET/
   EVIDENCE: all four authority gates pass: strict Ed25519 claims, system-time expiry, atomic durable single-use nonce consumption, noncloneable permit checks at every held-out seam, unguarded refusal and a capability-typed full path compiled without seed access or held-out instantiation.
 
 - [x] G107: Every execution and report is recomputed from exact world-bearing inputs and exact frozen bindings rather than accepted through self-hashes.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/leaf-provenance-recompute.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-provenance-recompute.md
   EXPECT: /ALL MET/
   EVIDENCE: all four provenance gates pass. Analysis reruns every world/view/method before calibration, the v4 fixture supplies the sole exact binding, report validity rebuilds the entire report from exact bundles, and coordinated world/row/report rehash mutations refuse.
 
 - [x] G108: Canonical match IDs, full-population dense pairing, an applied evaluator control and descriptive-only thresholds remove the remaining protocol ambiguity.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/leaf-protocol-controls.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-protocol-controls.md
   EXPECT: /ALL MET/
   EVIDENCE: all four protocol gates pass: canonical split/replicate IDs, 60-target dense means with unavailable=`1/2` and support asymmetry, typed non-no-op evaluator joins over unchanged method outputs, and zero-field descriptive-only decision semantics.
 
 - [x] G109: Bounded decoding/rational work and immutable v1/v2/v3 evidence close artifact-resource gaps without rewriting history.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/leaf-bounded-artifacts.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/leaf-bounded-artifacts.md
   EXPECT: /ALL MET/
   EVIDENCE: all four bounded/history gates pass: class-specific predecode caps, pre-BigInt rational grammar limits, unchanged historical fixture/review bytes with 21 v3 verifier mutations, and v4-frozen resource/descriptive caps.
 
 - [x] G110: A new additive v4 freeze disposes every rejected-v3 finding and receives a fresh exact-target review before seed access.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v4/node-integration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v4/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: freeze `6b58b7c…` disposes all v3 findings and exact target `41e1694e588b5201e0d8f297f01be4ffdd65eb8e` receives three unanimous refusal reviews. Strongest consolidation is 6 Blocker, 4 Major, 1 Note. V4 expires without seed access, held-out generation, nonce, authorization or result; repair must be additive v5.
 
 ## Standing successor v5 sealed-session repair
 
 - [ ] G111: The authority root, stable ledger and expiring one-use session are sealed rather than caller-selected.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-sealed-authority.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v5/leaf-sealed-authority.md
   EXPECT: /ALL MET/
   EVIDENCE: REFUSED: exact review finds self-derived approval trust, per-nonce rather than campaign-wide single-use, rollbackable ledger custody, macOS path races and finalization expiry.
 ABANDON: G111 Historical refused v5 design; its public executor is permanently fail-closed and additive v6 supersedes it. Retain for audit, never as an active local-development task.
 
 - [x] G112: Exact seed-commitment lineage and capability checks close every held-out world/computation bypass.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-seed-computation.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v5/leaf-seed-computation.md
   EXPECT: /ALL MET/
   EVIDENCE: S1–S4 all close: verified commitment is retained, held-out provenance is opaque and exact, public lower seams refuse, and adversarial mutations pass without external seed access or held-out instantiation.
 
 - [ ] G113: Held-out report validity is session-bound recomputation and evaluator permutation produces a real descriptive control statistic.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/leaf-report-control.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v5/leaf-report-control.md
   EXPECT: /ALL MET/
   EVIDENCE: runtime recomputation/control tests pass, but R1 reopens because the serialized one-shot result cannot be independently authenticated or recomputed post-session.
 ABANDON: G113 Historical refused v5 report design, superseded by v6 publication/audit. Retain for audit; do not repair v5 or block current local work on it.
 
 - [ ] G114: One end-to-end bounded session is frozen in v5 and freshly reviewed before any seed access or held-out execution.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v5/node-integration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v5/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: exact target `f37f13c…` is unanimously refused with 3 Blockers, 5 Majors, 3 Minors and 2 Notes. V5 remains pre-result and unauthorized; additive repair is required.
 ABANDON: G114 Historical v5 integration was conclusively refused and superseded by additive v6. Retain the refusal as evidence; never reactivate v5 execution.
@@ -626,23 +639,23 @@ ABANDON: G114 Historical v5 integration was conclusively refused and superseded 
 ## Standing successor v6 independent custody and durable audit
 
 - [ ] G115: Exact approving review evidence and campaign-global single-use are enforced by independently verifiable custody rather than operator-owned local state.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-approval-custody.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v6/leaf-approval-custody.md
   EXPECT: /ALL MET/
   EVIDENCE: exact target `5a00ba1…` was refused. The execution-boundary, capability-containment and trust-anchor-candidate leaves are each 4/4: external callers cannot construct generic v6 trust/tracker/claim capabilities or legacy seed/held-out capabilities, execution evidence remains explicitly unverified, and a canonical countersigned candidate can prove possession of declared role keys. Candidate identities remain self-asserted and have no bridge to custody or execution. The internal stored-byte replay witness still passes, while no real frozen independent identities, provider verifier, authority, transport or owning execution path exist; C1, C2 and C4 therefore remain open.
 ABANDON: G115 Deferred release dependency, not a local-development blocker. Reopen before integrating independent custody/execution services, accepting real administrative identities or accessing protected state.
 
 - [x] G116: Descriptor-relative publication has a precise expiry-sensitive commit point and the saved result is self-contained, bounded and independently recomputable.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-publication-audit.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v6/leaf-publication-audit.md
   EXPECT: /ALL MET/
   EVIDENCE: the leaf reports ALL MET (5 met) after the deferred owning-path track resumed. `run_claimed_campaign` in `src/successor_v6_run.rs` is now the single frozen constructor path for `PreparedV6AuditPayload`: custody verifies before the seed, the approved lineage supplies every binding, and the full loop run → external payload-digest commit → proof-bearing envelope → bounded parse → exact offline recomputation → local replica passes positively, including the ambiguous-commit recovery branch. This closes the local evidence boundary only: authority is synthetic conformance custody, so independently administered receipts and a real externally committed envelope remain required before held-out execution or production publication.
 
 - [x] G117: A complete frozen interpretation manifest prevents selective descriptive overclaiming while retaining exact scientific semantics.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/leaf-interpretation.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v6/leaf-interpretation.md
   EXPECT: /ALL MET/
   EVIDENCE: the interpretation leaf is 3/3 and its five contracts bind all ten report metrics, exact estimands/denominators/pooling/roles, canonical digest and nine prohibited-claim families.
 
 - [ ] G118: V6 closes every v5 review finding and receives a fresh exact-target review without repository-owned approval/custody or protected-state access.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/standing-successor-v6/node-integration.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v6/node-integration.md
   EXPECT: /ALL MET/
   EVIDENCE: 0/4 met, with real findings recorded in place of `pending`. I1 is partial: V6R-BLK-03/04/05 and every Major and Minor are repaired at the mechanism level; execution-wire, capability-containment and trust-anchor-candidate leaves each pass 4/4, but BLK-01/02 remain at the independent system boundary and the unchanged internal replay witness preserves BLK-02 evidence. I2 is partial: v6 custody 7/7, execution wire 3/3, trust-anchor candidate 3/3, world 12/12 and interpretation 5/5 pass, but no positive end-to-end branch exists. I3 is absent: the candidate schema can bind approver, custodian, executor and witness claims, yet there is no v6 fixture or real pinned independent key. I4 is absent: self-declared distinct organizations plus valid signatures prove key possession, not administrative independence or fresh exact-target approval. Refusal is preserved in the v6 leaf ledgers even when the root workflow defers this release track.
 ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisite. Reopen after a local owning path and fixture exist, run an isolated exact-commit subagent review on-box, and require real external evidence only for the custody/administration claims.
@@ -650,71 +663,71 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
 ## Production Consumer Path v1
 
 - [x] G119: Complete authoritative service and client/replay state survive restart under one signed, revision-fenced durable lineage.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-authority.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/node-authority.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 production-consumer authority node reported ALL MET (6/6) after locked workspace and real PostgreSQL reruns.
 
 - [x] G120: A supported authenticated and authorized consumer command produces only the repository-approved deterministic manifest plus typed fail-closed abstention.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-consumer.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/node-consumer.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 production-consumer command/API node reported ALL MET (7/7), with exact provenance and threshold-refusal tests green.
 
 - [x] G121: A real spawned process and real PostgreSQL prove genesis, onboarding, isolation, bounded admission, retry/conflict and restart recovery without a consumer maintenance bypass.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/node-release.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/node-release.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 release node reported ALL MET (6/6); real PostgreSQL passed 18/18 and all three spawned-process tests passed with success sentinels.
 
 - [x] G122: Every locally actionable Production Consumer Path v1 leaf and integration branch is met with no silent PostgreSQL skip.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/production-consumer-v1/root.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-consumer-v1/root.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-08-31 root reported ALL MET (5/5); every one of 13 leaf ledgers and all three integration nodes report ALL MET.
 
 ## Contextual Passport v2 Phase 3
 
 - [x] G123: The Contextual Passport v2 Phase 3 persistence and authorization leaf is met with no silent PostgreSQL skip; meeting it authorizes no Phase 4, no production activation and no external pilot.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/contextual-passport-v2-phase3/leaf-persistence.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/contextual-passport-v2-phase3/leaf-persistence.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): service 94/94 with 31 named Phase 3 tests, store 20/20 and Postgres library 6/6, least-privilege boundary agreement across four sites, disposable real PostgreSQL 23/23 with zero skips, strict lint and formatting clean. Hardening and evidence only; Phase 4 sign-off is a separate governance act.
 
 ## Contextual Passport v2 Phase 4
 
 - [x] G124: The Contextual Passport v2 Phase 4 reliability and stewardship derivation leaf is met; meeting it authorizes no Phase 5, production activation, external pilot, person-facing output, or relaxation of `propagation-not-authorized`.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/contextual-passport-v2-phase4/leaf-derivation.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/contextual-passport-v2-phase4/leaf-derivation.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): 28 named Phase 4 tests, durable precommit and continuity binding, multi-handle-roster isolation, deterministic conservative arithmetic with closed-form references, twelve invariant and all parameter-bound refusals, workspace strict checks with only the seventeen documented environment failures, all current gates green, and Phase 3 disposable PostgreSQL 23/23 with zero skips. Derivation only; no production authorization.
 
 ## Contextual Passport v2 Phase 5
 
 - [x] G125: The Contextual Passport v2 Phase 5 room-moderation projection leaf is met; meeting it authorizes no Phase 6, production activation, external pilot, person-facing numeric weight, or relaxation of `propagation-not-authorized`.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/contextual-passport-v2-phase5/leaf-room-moderation.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/contextual-passport-v2-phase5/leaf-room-moderation.md
   EXPECT: /ALL MET/
   EVIDENCE: 2026-09-02 leaf reported ALL MET (5/5): service 134/134 with 13 required tests, exact newcomer/control baselines and independently proven individual/control/principal/reciprocal bonus caps, frozen pre-vote epochs, strict policy/Passport separation, governor-authenticated grouping, byte-identical replay, workspace strict checks, all prior gates, and Phase 3 disposable PostgreSQL 23/23. Projection only; no Phase 6 or production authorization.
 
 ## Production admission preparation
 
 - [x] G126: Every repository-owned engineering mechanism and real-environment evidence check needed for admission is executable without treating an unrun mechanism as evidence.
-  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/leaf-engineering.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/leaf-engineering.md
   EXPECT: /ALL MET/
   EVIDENCE: The engineering leaf reports `ALL MET (3 met)`: Compose configuration validates with pinned Prometheus/Alertmanager tools; live private containers became healthy, loaded 5 groups/16 rules and one Alertmanager; the 19-control evidence ledger and fail-closed mutation checks pass. Real host/image/clock/alert/backup evidence remains pending.
 
 - [x] G127: On-call, escalation, communications, access review, rotation, break-glass, and governed key custody have complete operating templates that expose all unassigned human decisions.
-  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/leaf-operations.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/leaf-operations.md
   EXPECT: /ALL MET/
   EVIDENCE: The operations leaf reports `ALL MET (3 met)` for a complete agreement and machine-checked roster. Eleven primary/alternate assignments, real channels, acceptances, inventories and drill receipts are intentionally `UNASSIGNED` and continue to block admission.
 
 - [x] G128: Independent review, custody ceremony, and signed admission have complete governance contracts that cannot self-attest independence or approval.
-  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/leaf-governance.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/leaf-governance.md
   EXPECT: /ALL MET/
   EVIDENCE: The governance leaf reports `ALL MET (3 met)` for separate security/privacy review, three custody-ceremony, and exact-artifact signed-admission contracts. The template is fixed to reject, all prerequisites are false, and no identities or signatures are asserted.
 
 - [x] G129: Production-admission preparation is complete while actual admission remains fail-closed pending external evidence, named operators, independent reviewers, and accountable signatures.
-  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/production-admission/root.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/root.md
   EXPECT: /ALL MET/
   EVIDENCE: The preparation root reports `ALL MET (4 met)` and the aggregate reports `PRODUCTION_ADMISSION_PREPARATION_OK` together with `PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED`. This closes repository preparation only, not any human or real-environment release gate.
 
 ## Raya contribution seam closure
 
 - [x] G130: RataHQ closes its four owned raya contribution-seam gaps and passes all locally applicable F1–F8 handshake fixtures without adding a whole-person number or undocumented response field.
-  CHECK: node /Users/laptopdp/.agents/skills/unlazy/scripts/gate-check.mjs --status gates/raya-contribution/root.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/raya-contribution/root.md
   EXPECT: /ALL MET/
   EVIDENCE: gates/raya-contribution/root.md: 6 gates | ALL MET (6 met)

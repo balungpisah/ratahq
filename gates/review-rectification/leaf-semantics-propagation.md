@@ -25,7 +25,7 @@ Scope: Resolve M1–M7 and MIN5 at the conceptual mechanism boundary while leavi
 - [x] SP5: Direct experience separates local updating from independent validation and controls exposure, observation opportunity, treatment confounding, coercion, censoring, and external assessment.
   CHECK: rg -n 'local update|independent validation|exposure|observation opportunity|confounding|coercion|censor|external assessor' knowledge/trust/direct-experience-transition.md && printf '%s\n' 'Update and validation contracts are distinct.'
   EXPECT: Update and validation contracts are distinct.
-  EVIDENCE: 65:Evaluation follows the [propagation falsification protocol](propagation-falsification-protocol.md): it compares preregistered independent outcomes against zero-start, no-propagation, direct-only, a
+  EVIDENCE: 65:Evaluation follows the [propagation falsification protocol](../../knowledge/trust/propagation-falsification-protocol.md): it compares preregistered independent outcomes against zero-start, no-propagation, direct-only, a
 
 - [x] SP6: Research attribution uses three evidence labels and falsification preregisters outcomes, baselines, graph families, attacker budgets, benefit and rejection thresholds, fairness, leakage, and no-propagation.
   CHECK: rg -n 'Source-supported|RataHQ synthesis|Untested intuition|outcome|baseline|graph famil|attacker budget|minimum useful|rejection|fairness|leakage|no propagation' knowledge/prior-art/trust-propagation-research.md knowledge/trust/propagation-falsification-protocol.md && printf '%s\n' 'Evidence and falsification are precommitted.'

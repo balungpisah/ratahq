@@ -54,7 +54,7 @@ Tokio 1.53.1, Tokio-util 0.7.19, Axum 0.8.9, Tower 0.5.3, and Tower HTTP 0.7.0 a
 
 ## Searched
 
-The deterministic client `/Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py` queried the official arXiv export API category-sequentially with `--no-widen`. The [complete runtime arXiv ledger](../references/runtime-arxiv-search-ledger-2026-08-28.md) records every exact query, identifier, title, screen, and disposition.
+The deterministic client `search_arxiv.py` queried the official arXiv export API category-sequentially with `--no-widen`. The [complete runtime arXiv ledger](../references/runtime-arxiv-search-ledger-2026-08-28.md) records every exact query, identifier, title, screen, and disposition.
 
 1. `cs.DC`, `cs.PL`, `cs.OS`, `cs.SE`; twelve-year window; terms `structured concurrency`, `task cancellation`, `asynchronous runtime`, `cooperative scheduling`, `async await cancellation`; six results per category. Result: **14 unique**.
 2. `cs.DC`, `cs.OS`, `cs.PF`, `cs.NI`; twelve-year window; terms `tail latency overload control`, `load shedding`, `backpressure`, `deadline propagation`, `request admission control`, `graceful shutdown`; eight results per category. Result: **20 unique**.

@@ -4,7 +4,7 @@ This source record preserves complete candidate accounting for [runtime and serv
 
 ## Client and exact query policy
 
-- Client: `/Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py` against the official arXiv export API, category-sequential, relevance ordered, three-second courtesy delay, deduplicated by unversioned arXiv ID while retaining returned latest-version metadata.
+- Client: `search_arxiv.py` against the official arXiv export API, category-sequential, relevance ordered, three-second courtesy delay, deduplicated by unversioned arXiv ID while retaining returned latest-version metadata.
 - Run date: 2026-08-28, Asia/Jakarta.
 - Screen 1: `--category cs.DC --category cs.PL --category cs.OS --category cs.SE --term "structured concurrency" --term "task cancellation" --term "asynchronous runtime" --term "cooperative scheduling" --term "async await cancellation" --max-results 6 --since-years 12 --no-widen`. Category counts 5/5/0/5; **14 unique** after one cross-category duplicate.
 - Screen 2: `--category cs.DC --category cs.OS --category cs.PF --category cs.NI --term "tail latency overload control" --term "load shedding" --term "backpressure" --term "deadline propagation" --term "request admission control" --term "graceful shutdown" --max-results 8 --since-years 12 --no-widen`. Category counts 8/1/6/5; **20 unique** after cross-category deduplication.

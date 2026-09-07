@@ -181,7 +181,7 @@ If 1.3.1 retains quarantine: 1.3.2â€“1.3.5 ABANDON promotion work with reason â€
 3. Work four passes until every gate is met with evidence, or `ABANDON: G<n> <reason>`.
 4. Edit only owned paths. Do not overwrite root `GATES.md`. Do not pack memberships further.
 
-Driver verifies with `node /Users/laptopdp/.cursor/skills/unlazy/scripts/gate-check.mjs --status --timeout 120 <leaf-file>` and re-runs the CHECK commands. Always pass `--timeout` before the file path: without it this `gate-check.mjs` drops argv[0] and scans every `gates/*.md`. Layout-only check: `node /Users/laptopdp/.cursor/skills/unlazy/scripts/gate-check.mjs --timeout 120 GATES.md`.
+Driver verifies with `node "$UNLAZY_GATE_CHECK" --status --timeout 120 <leaf-file>` and re-runs the CHECK commands. Always pass `--timeout` before the file path: without it this `gate-check.mjs` drops argv[0] and scans every `gates/*.md`. Layout-only check: `node "$UNLAZY_GATE_CHECK" --timeout 120 GATES.md`.
 
 ## Status log
 

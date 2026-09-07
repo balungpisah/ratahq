@@ -6,7 +6,7 @@ historical: true
 Scope: Vision and passport form one coherent product definition.
 
 - [x] G1: Vision and passport leaf gates are fully met.
-  CHECK: node /Users/laptopdp/.codex/skills/unlazy/scripts/gate-check.mjs --status gates/leaf-vision.md gates/leaf-passport.md
+  CHECK: node "$UNLAZY_GATE_CHECK" --status gates/leaf-vision.md gates/leaf-passport.md
   EXPECT: /UNMET: 0/
   EVIDENCE: Parent status checks report `ALL MET (4 met)` for both `gates/leaf-vision.md` and `gates/leaf-passport.md`.
 

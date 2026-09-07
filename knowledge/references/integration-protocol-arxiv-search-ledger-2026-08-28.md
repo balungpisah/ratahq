@@ -17,7 +17,7 @@ evidence_level: sourced
 
 ## Reproduction
 
-Client: `/Users/laptopdp/.codex/skills/neuroarxiv/scripts/search_arxiv.py`. Every call used `--no-widen`; category calls were sequential. Date: 2026-08-28.
+Client: `search_arxiv.py`. Every call used `--no-widen`; category calls were sequential. Date: 2026-08-28.
 
 Exact screens:
 

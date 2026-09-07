@@ -178,7 +178,7 @@
    Compiling futures-intrusive v0.5.0
    Compiling rand v0.10.2
    Compiling stringprep v0.1.5
-   Compiling ratahq-engine v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-engine)
+   Compiling ratahq-engine v0.1.0 (engine/ratahq-engine)
    Compiling either v1.18.0
    Compiling md-5 v0.11.0
    Compiling sync_wrapper v1.0.2
@@ -202,42 +202,42 @@
    Compiling sqlx-core v0.9.0
    Compiling serde_urlencoded v0.7.1
    Compiling tokio-rustls v0.26.4
-   Compiling ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
+   Compiling ratahq-authz v0.1.0 (engine/ratahq-authz)
    Compiling tower-http v0.6.11
-   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling ratahq-store v0.1.0 (engine/ratahq-store)
    Compiling hyper-rustls v0.27.9
-   Compiling ratahq-authn v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authn)
-   Compiling ratahq-identity v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-identity)
+   Compiling ratahq-authn v0.1.0 (engine/ratahq-authn)
+   Compiling ratahq-identity v0.1.0 (engine/ratahq-identity)
    Compiling sqlx-postgres v0.9.0
-   Compiling ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
+   Compiling ratahq-tenancy v0.1.0 (engine/ratahq-tenancy)
    Compiling mime v0.3.17
    Compiling axum-core v0.5.6
    Compiling reqwest v0.12.28
    Compiling serde_path_to_error v0.1.20
    Compiling matchit v0.8.4
    Compiling axum v0.8.9
-   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+   Compiling ratahq-service v0.1.0 (engine/ratahq-service)
    Compiling sqlx-macros-core v0.9.0
    Compiling sqlx-macros v0.9.0
    Compiling sqlx v0.9.0
-   Compiling ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
-   Compiling ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
-   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+   Compiling ratahq-store-postgres v0.1.0 (engine/ratahq-store-postgres)
+   Compiling ratahq-consumer-client v0.1.0 (engine/ratahq-consumer-client)
+   Compiling ratahq-api v0.1.0 (engine/ratahq-api)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 56.48s
 {"event":"migrations-complete","level":"info","ts":1788756111.526374}
 ratahq-api migrations complete
-   Compiling ratahq-cli v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-cli)
-   Compiling ratahq-engine v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-engine)
-   Compiling ratahq-identity v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-identity)
-   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
-   Compiling ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
-   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
-   Compiling ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
-   Compiling ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
-   Compiling ratahq-authn v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authn)
-   Compiling ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
-   Compiling ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
-   Compiling ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
+   Compiling ratahq-cli v0.1.0 (engine/ratahq-cli)
+   Compiling ratahq-engine v0.1.0 (engine/ratahq-engine)
+   Compiling ratahq-identity v0.1.0 (engine/ratahq-identity)
+   Compiling ratahq-service v0.1.0 (engine/ratahq-service)
+   Compiling ratahq-shell v0.1.0 (engine/ratahq-shell)
+   Compiling ratahq-api v0.1.0 (engine/ratahq-api)
+   Compiling ratahq-store-postgres v0.1.0 (engine/ratahq-store-postgres)
+   Compiling ratahq-consumer-client v0.1.0 (engine/ratahq-consumer-client)
+   Compiling ratahq-authn v0.1.0 (engine/ratahq-authn)
+   Compiling ratahq-authz v0.1.0 (engine/ratahq-authz)
+   Compiling ratahq-tenancy v0.1.0 (engine/ratahq-tenancy)
+   Compiling ratahq-store v0.1.0 (engine/ratahq-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 44s
      Running unittests src/lib.rs (target/debug/deps/ratahq_api-ac2845d4eea26c8d)
 
@@ -2522,8 +2522,8 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     Checking parking_lot v0.12.5
     Checking ed25519-dalek v3.0.0
     Checking form_urlencoded v1.2.2
-    Checking ratahq-engine v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-engine)
-    Checking ratahq-authz v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authz)
+    Checking ratahq-engine v0.1.0 (engine/ratahq-engine)
+    Checking ratahq-authz v0.1.0 (engine/ratahq-authz)
     Checking futures-channel v0.3.34
     Checking webpki-roots v1.0.9
     Checking idna_adapter v1.2.2
@@ -2535,11 +2535,11 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     Checking http v1.5.0
     Checking bitflags v2.13.1
     Checking getrandom v0.4.3
-    Checking ratahq-tenancy v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-tenancy)
+    Checking ratahq-tenancy v0.1.0 (engine/ratahq-tenancy)
     Checking http-body v1.1.0
-    Checking ratahq-store v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store)
-    Checking ratahq-authn v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-authn)
-    Checking ratahq-identity v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-identity)
+    Checking ratahq-store v0.1.0 (engine/ratahq-store)
+    Checking ratahq-authn v0.1.0 (engine/ratahq-authn)
+    Checking ratahq-identity v0.1.0 (engine/ratahq-identity)
     Checking tower-service v0.3.3
    Compiling equivalent v1.0.2
    Compiling tinyvec_macros v0.1.1
@@ -2564,7 +2564,7 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
    Compiling indexmap v2.14.1
    Compiling crossbeam-queue v0.3.13
    Compiling hashlink v0.11.1
-    Checking ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+    Checking ratahq-service v0.1.0 (engine/ratahq-service)
    Compiling unicode-normalization v0.1.25
    Compiling futures-intrusive v0.5.0
    Compiling chacha20 v0.10.2
@@ -2600,16 +2600,16 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     Checking serde_path_to_error v0.1.20
     Checking matchit v0.8.4
     Checking axum-core v0.5.6
-    Checking ratahq-cli v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-cli)
+    Checking ratahq-cli v0.1.0 (engine/ratahq-cli)
     Checking axum v0.8.9
     Checking sqlx-postgres v0.9.0
-    Checking ratahq-consumer-client v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-consumer-client)
+    Checking ratahq-consumer-client v0.1.0 (engine/ratahq-consumer-client)
    Compiling sqlx-macros-core v0.9.0
-    Checking ratahq-shell v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-shell)
+    Checking ratahq-shell v0.1.0 (engine/ratahq-shell)
    Compiling sqlx-macros v0.9.0
     Checking sqlx v0.9.0
-    Checking ratahq-store-postgres v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres)
-    Checking ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+    Checking ratahq-store-postgres v0.1.0 (engine/ratahq-store-postgres)
+    Checking ratahq-api v0.1.0 (engine/ratahq-api)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 49.61s
 PRODUCTION_CONSUMER_WORKSPACE_OK
 

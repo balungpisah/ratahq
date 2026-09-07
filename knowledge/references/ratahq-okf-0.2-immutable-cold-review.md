@@ -4,7 +4,7 @@
 
 | Item | Result |
 | --- | --- |
-| Repository | `/Users/laptopdp/Developer/sabrang/ratahq` |
+| Repository | the repository root |
 | Exact reviewed commit | `924b99b5d43e63446b0410f455b26caa75ee4960` |
 | Commit subject | `Rectify cold-review blockers and bind conceptual gates` |
 | Review date | 2026-08-27 |
@@ -462,4 +462,4 @@ Blockers: 2. Majors: 1. Minors: 0. Notes: 0.
 
 The repository is structurally clean, historically honest, substantially repaired, and unusually disciplined about semantics and privacy. It is still not safe to enter conceptual architecture because Common standing bypasses consequence/assurance law, the identity policy promises both perfect no-multiplication and admitted residual Sybil gain, and re-entry after exit is undefined. Each would force architecture to invent consequential policy.
 
-No file in `/Users/laptopdp/Developer/sabrang/ratahq` was created, edited, deleted, or moved during this review. All generated files and mutants are under `/tmp/ratahq-immutable-cold-review.X1za9s`.
+No file in the repository root was created, edited, deleted, or moved during this review. All generated files and mutants are under `/tmp/ratahq-immutable-cold-review.X1za9s`.
