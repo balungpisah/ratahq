@@ -79,6 +79,14 @@ jobs:
           cargo fmt --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all -- --check
           cargo clippy --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets -- -D warnings
           cargo check --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets
+      # No recurring supply-chain audit existed; both lockfiles scanned clean
+      # on 2026-09-08. cargo-audit installs from crates.io, the same source
+      # the build already trusts for every dependency.
+      - name: Rust dependency vulnerability audit
+        run: |
+          cargo install --locked cargo-audit
+          cargo audit -f engine/Cargo.lock
+          cargo audit -f experiments/standing-propagation-oracle/Cargo.lock
       - name: Knowledge and production documentation gates
         run: |
           bash scripts/test_all_gates.sh
