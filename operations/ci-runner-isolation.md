@@ -86,6 +86,24 @@ Registering the runner with `--ephemeral` is a partial measure and carries its o
 needs a registration token, and a long-lived PAT stored on the very host this residual is
 about is arguably worse than the dirty workspace it fixes.
 
+## The machine screams now (added 2026-09-08)
+
+Verification was red from 2026-09-03 to 2026-09-07 and nobody was told, and a cancelled job
+can leave the runner idling while work queues behind it. Two guards close that:
+
+- **`.github/workflows/ci-alarm.yml`** sends Telegram messages when a Verification run ends in
+  failure, cancellation or timeout, and every 30 minutes checks for runs queued longer than
+  20 minutes. It runs on GitHub-hosted `ubuntu-24.04` **deliberately** — an alarm that needs
+  the self-hosted runner cannot report that runner's death — and executes no repository code
+  beyond its own file, so hosted execution does not weaken the T08 boundary. It needs two
+  repository secrets, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`; until they exist it logs
+  `CI_ALARM_UNCONFIGURED` and exits 0.
+- **`runner-idle-watchdog.timer`** on `sabrang-ci-01` (script at
+  `/usr/local/sbin/runner-idle-watchdog.sh`) restarts the runner service every 15 minutes
+  **only when it is demonstrably idle** — no `Runner.Worker` process and no job activity in
+  the journal for 20 minutes — so it can never kill a running job, and it clears the
+  post-cancel wedge without any credential on the host.
+
 ## Settings administrators must enforce
 
 These keep verification isolated. They are not a publish-to-GHCR checklist.

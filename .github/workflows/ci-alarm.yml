@@ -1,0 +1,91 @@
+# CI alarm: make failures and stuck queues scream instead of sitting quietly red.
+#
+# Verification was failing from 2026-09-03 to 2026-09-07 and nobody was told; a cancelled
+# job also leaves the self-hosted runner idling while work queues behind it. This workflow
+# is the voice. It deliberately runs on GitHub-hosted ubuntu-24.04, never on sabrang-ci:
+# when the self-hosted runner is the thing that is broken, an alarm that needs it is no
+# alarm at all. It reads CI state with the built-in token and sends Telegram messages with
+# two repository secrets. It runs no repository code beyond this file, so hosted execution
+# does not weaken the T08 boundary: there is nothing here for a pull request to poison.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   TELEGRAM_BOT_TOKEN  — from @BotFather
+#   TELEGRAM_CHAT_ID    — the chat that should be woken up
+# Until both exist, jobs log CI_ALARM_UNCONFIGURED and exit 0 rather than failing silently
+# in the very workflow that exists to end silent failure.
+
+name: CI alarm
+
+on:
+  workflow_run:
+    workflows: ["Verification"]
+    types: [completed]
+  schedule:
+    - cron: "*/30 * * * *"
+
+permissions:
+  actions: read
+
+jobs:
+  scream-on-failure:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      contains(fromJSON('["failure","cancelled","timed_out"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Send the failure to Telegram
+        env:
+          BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          TITLE: ${{ github.event.workflow_run.display_title }}
+          URL: ${{ github.event.workflow_run.html_url }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          if [ -z "$BOT" ] || [ -z "$CHAT" ]; then
+            echo "CI_ALARM_UNCONFIGURED: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+            exit 0
+          fi
+          text="🔴 RataHQ verification ${CONCLUSION} on ${BRANCH}
+          ${TITLE}
+          ${URL}"
+          curl -sS --fail --max-time 20 \
+            "https://api.telegram.org/bot${BOT}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT}" \
+            --data-urlencode "text=${text}" >/dev/null
+          echo "CI_ALARM_SENT: ${CONCLUSION}"
+
+  scream-on-stuck-queue:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Alert when verification has been queued longer than 20 minutes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          stuck=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs?status=queued&per_page=20" \
+            --jq '[.workflow_runs[]
+                   | select(.name == "Verification")
+                   | select((now - (.run_started_at // .created_at | fromdateiso8601)) > 1200)
+                   | {title: .display_title, url: .html_url,
+                      minutes: (((now - (.run_started_at // .created_at | fromdateiso8601)) / 60) | floor)}]')
+          count=$(echo "$stuck" | jq length)
+          echo "queued-over-20-min: $count"
+          [ "$count" -eq 0 ] && exit 0
+          echo "$stuck" | jq .
+          if [ -z "$BOT" ] || [ -z "$CHAT" ]; then
+            echo "CI_ALARM_UNCONFIGURED: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
+            exit 0
+          fi
+          lines=$(echo "$stuck" | jq -r '.[] | "• \(.minutes) min: \(.title)\n  \(.url)"')
+          text="🟠 RataHQ verification stuck in queue (runner likely wedged — the known fix is restarting the runner service on sabrang-ci-01; the on-host watchdog should do this within 15 min)
+          ${lines}"
+          curl -sS --fail --max-time 20 \
+            "https://api.telegram.org/bot${BOT}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT}" \
+            --data-urlencode "text=${text}" >/dev/null
+          echo "CI_ALARM_SENT: stuck queue"
