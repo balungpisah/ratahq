@@ -186,3 +186,31 @@ jobs:
           echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
       - name: Implemented readiness-row gates
         run: bash scripts/test_readiness_gates.sh
+
+  coverage:
+    needs: app-network-isolation
+    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    timeout-minutes: 45
+    steps:
+      - name: Verify gate runtime dependencies are provisioned
+        run: |
+          missing=""
+          for tool in jq perl rg python3; do
+            command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+          done
+          if [ -n "$missing" ]; then
+            echo "RUNNER_PROVISIONING_REFUSED: missing on this runner:$missing" >&2
+            exit 1
+          fi
+          echo RUNNER_PROVISIONING_OK
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          components: rustfmt, clippy
+      - name: Engine lib line-coverage gate
+        run: bash scripts/check_coverage.sh

@@ -88,3 +88,80 @@ where
 
     deserializer.deserialize_map(Entries(PhantomData))
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde::Deserialize;
+
+    use super::*;
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Pairs {
+        #[serde(deserialize_with = "entries")]
+        items: Vec<(String, u32)>,
+    }
+
+    fn body(items_json: &str) -> String {
+        format!(r#"{{"items":{{{items_json}}}}}"#)
+    }
+
+    #[test]
+    fn plain_object_decodes_to_pairs_in_order() {
+        let decoded: Pairs = serde_json::from_str(&body(r#""a":1,"b":2"#)).unwrap();
+        assert_eq!(
+            decoded.items,
+            vec![("a".to_owned(), 1), ("b".to_owned(), 2)]
+        );
+    }
+
+    #[test]
+    fn repeated_keys_survive_decoding_for_the_caller_to_refuse() {
+        let decoded: Pairs = serde_json::from_str(&body(r#""k":1,"k":2"#)).unwrap();
+        assert_eq!(
+            decoded.items,
+            vec![("k".to_owned(), 1), ("k".to_owned(), 2)]
+        );
+    }
+
+    #[test]
+    fn empty_object_decodes_to_no_pairs() {
+        let decoded: Pairs = serde_json::from_str(&body("")).unwrap();
+        assert!(decoded.items.is_empty());
+    }
+
+    #[test]
+    fn non_map_value_is_rejected() {
+        assert!(serde_json::from_str::<Pairs>(r#"{"items":[1,2]}"#).is_err());
+    }
+
+    fn many_entries(count: usize) -> String {
+        let mut items = String::new();
+        for index in 0..count {
+            if index > 0 {
+                items.push(',');
+            }
+            items.push_str(&format!(r#""k-{index:06}":{index}"#));
+        }
+        body(&items)
+    }
+
+    #[test]
+    fn collection_one_over_the_cap_is_refused_not_truncated() {
+        let refused: Result<Pairs, _> =
+            serde_json::from_str(&many_entries(MAX_RESTORED_COLLECTION_ENTRIES + 1));
+        let message = refused.unwrap_err().to_string();
+        assert!(
+            message.contains("declared maximum"),
+            "unexpected refusal: {message}"
+        );
+    }
+
+    #[test]
+    fn collection_at_the_cap_is_accepted() {
+        let decoded: Pairs =
+            serde_json::from_str(&many_entries(MAX_RESTORED_COLLECTION_ENTRIES)).unwrap();
+        assert_eq!(decoded.items.len(), MAX_RESTORED_COLLECTION_ENTRIES);
+    }
+}

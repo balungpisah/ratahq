@@ -58,3 +58,125 @@ where
         Ok(Self(token.to_owned()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use axum::http::Request;
+
+    use super::*;
+
+    async fn extract(headers: Vec<(&'static str, String)>) -> Result<BearerToken, ApiError> {
+        let mut builder = Request::builder();
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let (mut parts, _) = builder.body(()).unwrap().into_parts();
+        BearerToken::from_request_parts(&mut parts, &()).await
+    }
+
+    #[tokio::test]
+    async fn well_formed_bearer_token_is_extracted_opaquely() {
+        let token = extract(vec![(
+            "authorization",
+            "Bearer opaque-token-value".to_owned(),
+        )])
+        .await
+        .unwrap();
+        assert_eq!(token.expose_to_service(), "opaque-token-value");
+        assert_eq!(token.clone().expose_to_service(), token.expose_to_service());
+    }
+
+    #[tokio::test]
+    async fn scheme_match_is_case_insensitive() {
+        let token = extract(vec![(
+            "authorization",
+            "bearer opaque-token-value".to_owned(),
+        )])
+        .await
+        .unwrap();
+        assert_eq!(token.expose_to_service(), "opaque-token-value");
+    }
+
+    #[tokio::test]
+    async fn missing_header_is_refused() {
+        assert_eq!(extract(vec![]).await, Err(ApiError::InvalidAccessToken));
+    }
+
+    #[tokio::test]
+    async fn repeated_authorization_headers_are_refused() {
+        assert_eq!(
+            extract(vec![
+                ("authorization", "Bearer first".to_owned()),
+                ("authorization", "Bearer second".to_owned()),
+            ])
+            .await,
+            Err(ApiError::InvalidAccessToken)
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_scheme_is_refused() {
+        assert_eq!(
+            extract(vec![(
+                "authorization",
+                "Basic opaque-token-value".to_owned()
+            )])
+            .await,
+            Err(ApiError::InvalidAccessToken)
+        );
+    }
+
+    #[tokio::test]
+    async fn header_without_a_token_is_refused() {
+        assert_eq!(
+            extract(vec![("authorization", "Bearer".to_owned())]).await,
+            Err(ApiError::InvalidAccessToken)
+        );
+        assert_eq!(
+            extract(vec![("authorization", "Bearer ".to_owned())]).await,
+            Err(ApiError::InvalidAccessToken)
+        );
+    }
+
+    #[tokio::test]
+    async fn token_with_inner_whitespace_is_refused() {
+        assert_eq!(
+            extract(vec![("authorization", "Bearer first second".to_owned())]).await,
+            Err(ApiError::InvalidAccessToken)
+        );
+        assert_eq!(
+            extract(vec![("authorization", "Bearer trailing\t".to_owned())]).await,
+            Err(ApiError::InvalidAccessToken)
+        );
+    }
+
+    #[tokio::test]
+    async fn token_at_the_bound_is_accepted_and_one_byte_over_is_refused() {
+        let at_bound = format!("Bearer {}", "t".repeat(MAX_BEARER_TOKEN_BYTES));
+        let token = extract(vec![("authorization", at_bound)]).await.unwrap();
+        assert_eq!(token.expose_to_service().len(), MAX_BEARER_TOKEN_BYTES);
+        let over_bound = format!("Bearer {}", "t".repeat(MAX_BEARER_TOKEN_BYTES + 1));
+        assert_eq!(
+            extract(vec![("authorization", over_bound)]).await,
+            Err(ApiError::InvalidAccessToken)
+        );
+    }
+
+    #[tokio::test]
+    async fn non_ascii_header_value_is_refused() {
+        assert_eq!(
+            extract(vec![("authorization", "Bearer t\u{e9}ken".to_owned())]).await,
+            Err(ApiError::InvalidAccessToken)
+        );
+    }
+
+    #[test]
+    fn debug_never_prints_the_token() {
+        let token = BearerToken("opaque-token-value".to_owned());
+        let debug = format!("{token:?}");
+        assert_eq!(debug, "BearerToken([REDACTED])");
+        assert!(!debug.contains("opaque-token-value"));
+    }
+}

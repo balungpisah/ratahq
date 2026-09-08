@@ -153,3 +153,141 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn signer() -> SnapshotSigner {
+        SnapshotSigner::from_custody_secret([0x42; 32])
+    }
+
+    fn verifying() -> SnapshotVerifyingKey {
+        SnapshotVerifyingKey::from_configured_hex(&signer().verification_key_hex()).unwrap()
+    }
+
+    #[test]
+    fn verification_key_hex_is_64_lowercase_hex_characters() {
+        let hex = signer().verification_key_hex();
+        assert_eq!(hex.len(), 64);
+        assert!(
+            hex.bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn custody_secret_determines_the_verification_key() {
+        assert_eq!(
+            SnapshotSigner::from_custody_secret([0x42; 32]).verification_key_hex(),
+            signer().verification_key_hex()
+        );
+        assert_ne!(
+            SnapshotSigner::from_custody_secret([0x43; 32]).verification_key_hex(),
+            signer().verification_key_hex()
+        );
+    }
+
+    #[test]
+    fn configured_key_roundtrips_from_the_signer() {
+        let parsed = SnapshotVerifyingKey::from_configured_hex(&signer().verification_key_hex());
+        assert!(parsed.is_ok());
+    }
+
+    #[test]
+    fn configured_key_refuses_malformed_hex() {
+        let valid = signer().verification_key_hex();
+        assert!(matches!(
+            SnapshotVerifyingKey::from_configured_hex(""),
+            Err(IdentityError::SnapshotAuthorityRefused { .. })
+        ));
+        assert!(matches!(
+            SnapshotVerifyingKey::from_configured_hex(&valid[..63]),
+            Err(IdentityError::SnapshotAuthorityRefused { .. })
+        ));
+        assert!(matches!(
+            SnapshotVerifyingKey::from_configured_hex(&format!("{valid}00")),
+            Err(IdentityError::SnapshotAuthorityRefused { .. })
+        ));
+        assert!(matches!(
+            SnapshotVerifyingKey::from_configured_hex(&"zz".repeat(32)),
+            Err(IdentityError::SnapshotAuthorityRefused { .. })
+        ));
+    }
+
+    #[test]
+    fn configured_key_is_lowercase_hex_only() {
+        let upper = signer().verification_key_hex().to_uppercase();
+        assert!(matches!(
+            SnapshotVerifyingKey::from_configured_hex(&upper),
+            Err(IdentityError::SnapshotAuthorityRefused { .. })
+        ));
+    }
+
+    #[test]
+    fn signature_verifies_for_the_signed_bytes_only() {
+        let snapshot = b"register snapshot bytes";
+        let signature = signer().sign_snapshot(snapshot);
+        assert_eq!(signature.len(), 128);
+        assert!(verifying().verify_snapshot(snapshot, &signature).is_ok());
+        assert!(matches!(
+            verifying().verify_snapshot(b"other bytes", &signature),
+            Err(IdentityError::SnapshotSignatureInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn tampered_or_malformed_signatures_are_refused() {
+        let snapshot = b"register snapshot bytes";
+        let signature = signer().sign_snapshot(snapshot);
+        let mut tampered = signature.clone();
+        tampered.replace_range(0..1, if &signature[..1] == "a" { "b" } else { "a" });
+        assert!(matches!(
+            verifying().verify_snapshot(snapshot, &tampered),
+            Err(IdentityError::SnapshotSignatureInvalid { .. })
+        ));
+        assert!(matches!(
+            verifying().verify_snapshot(snapshot, "zz"),
+            Err(IdentityError::SnapshotSignatureInvalid { .. })
+        ));
+        assert!(matches!(
+            verifying().verify_snapshot(snapshot, &signature[..127]),
+            Err(IdentityError::SnapshotSignatureInvalid { .. })
+        ));
+        assert!(matches!(
+            verifying().verify_snapshot(snapshot, &signature.to_uppercase()),
+            Err(IdentityError::SnapshotSignatureInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn wrong_custody_key_does_not_verify() {
+        let snapshot = b"register snapshot bytes";
+        let signature = signer().sign_snapshot(snapshot);
+        let other = SnapshotVerifyingKey::from_configured_hex(
+            &SnapshotSigner::from_custody_secret([0x99; 32]).verification_key_hex(),
+        )
+        .unwrap();
+        assert!(matches!(
+            other.verify_snapshot(snapshot, &signature),
+            Err(IdentityError::SnapshotSignatureInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn debug_omits_key_material() {
+        let debug = format!("{:?}", signer());
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains(&signer().verification_key_hex()));
+        let sealed = SealedRegisterSnapshot {
+            snapshot: vec![1, 2, 3],
+            signature_hex: "ab".repeat(64),
+        };
+        let debug = format!("{sealed:?}");
+        assert!(debug.contains('3'));
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("abab"));
+    }
+}
