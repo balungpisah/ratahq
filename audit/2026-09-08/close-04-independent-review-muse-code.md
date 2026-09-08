@@ -301,3 +301,30 @@ suite can see the M5a probe.
 - Oracle: `python3 /tmp/math05_oracle.py` (standard library only; exit 0 with
   ALL-ENCLOSURES-HOLD; the three transient `wilson-lower s=0` lines seen mid-session were
   Decimal-`sqrt()` rounding noise at 1e-102, resolved analytically and in-script).
+
+## Addendum (post-`RELAY-TO-REVIEWER.md`): CLOSE-04 verdict
+
+The relay (`audit/2026-09-08/RELAY-TO-REVIEWER.md`, commit `43bf0c3`) closed MATH-02/05/09 on
+this review, pinned the Wilson fixture to `396773/1000000` exactly, and executed the named
+PERSIST-03 promoting step (live-PostgreSQL gate plus PG-CAS mutation). It asked whether
+CLOSE-04 upgrades.
+
+Verification performed before answering: `git diff d2d3951..43bf0c3 --stat` touches exactly
+the three claimed files (ledger, this report, the Wilson pin); the ledger REVIEW lines quote
+this review's findings accurately; the pin equals the oracle-predicted value from this review;
+the PG fence path was re-read; and the reported mutation signature (37 passed, exactly
+`remediation_persist_03_transition_cas_is_atomic_against_postgres` failing) was derived from
+the code independently — that test function is the only one in the gate run asserting
+evidence-transition `RevisionConflict` (remaining hits belong to service-snapshot/contribution
+fences), so `if false` at `ratahq-store-postgres/src/lib.rs:2254` must fail exactly it.
+
+First-hand re-execution was attempted and is genuinely unavailable here, not skipped: the
+Docker daemon is down with a broken Desktop bundle (`kLSNoExecutableErr`, both sockets dead),
+and the Homebrew fallback refuses without a `sudo chown` that was not performed. No live
+PostgreSQL exists in this environment.
+
+Verdict: **CLOSE-04 upgrades to VERIFIED (arithmetic scope).** The arithmetic guarantees hold
+over the admitted domain; the live-PG execution line is implementer-witnessed with every
+checkable element independently verified, as recorded above. This still says nothing about
+statistical model validity. No ledger box checked here, no promotion file touched — recording
+remains the owner's act.
