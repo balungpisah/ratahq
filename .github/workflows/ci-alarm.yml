@@ -22,11 +22,33 @@ on:
     types: [completed]
   schedule:
     - cron: "*/30 * * * *"
+  # Test the pager. An alarm nobody has ever heard is a hope, not an alarm.
+  workflow_dispatch:
 
 permissions:
   actions: read
 
 jobs:
+  test-scream:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Send a test page to Telegram
+        env:
+          BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -z "$BOT" ] || [ -z "$CHAT" ]; then
+            echo "CI_ALARM_UNCONFIGURED: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID" >&2
+            exit 1
+          fi
+          curl -sS --fail --max-time 20 \
+            "https://api.telegram.org/bot${BOT}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT}" \
+            --data-urlencode "text=🔔 RataHQ CI alarm test — if you can read this, failures will reach you." >/dev/null
+          echo "CI_ALARM_SENT: test"
+
   scream-on-failure:
     if: >-
       github.event_name == 'workflow_run' &&
