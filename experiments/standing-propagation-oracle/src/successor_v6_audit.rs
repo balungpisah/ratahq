@@ -205,20 +205,20 @@ impl PreparedV6AuditPayload {
         signed_commit_receipt_json: &[u8],
         commit_checkpoint_json: &[u8],
         policy: &TrustedCustodyPolicy,
-    ) -> Result<(V6AuditEnvelope, VerifiedAuditAuthority), (Self, OracleError)> {
+    ) -> Result<(V6AuditEnvelope, VerifiedAuditAuthority), Box<(Self, OracleError)>> {
         let committed_payload_sha256 = match committed_payload_digest(&self.0) {
             Ok(digest) => digest,
-            Err(error) => return Err((self, error)),
+            Err(error) => return Err(Box::new((self, error))),
         };
         let signed_commit_receipt_json =
             match canonical_utf8(signed_commit_receipt_json, "v6 commit receipt is not UTF-8") {
                 Ok(json) => json,
-                Err(error) => return Err((self, error)),
+                Err(error) => return Err(Box::new((self, error))),
             };
         let commit_checkpoint_json =
             match canonical_utf8(commit_checkpoint_json, "v6 commit checkpoint is not UTF-8") {
                 Ok(json) => json,
-                Err(error) => return Err((self, error)),
+                Err(error) => return Err(Box::new((self, error))),
             };
         let mut wire = WireAuditEnvelope {
             schema_version: V6_AUDIT_ENVELOPE_SCHEMA.to_owned(),
@@ -232,15 +232,15 @@ impl PreparedV6AuditPayload {
         };
         wire.canonical_envelope_sha256 = match canonical_envelope_digest(&wire) {
             Ok(digest) => digest,
-            Err(error) => return Err((Self(wire.payload), error)),
+            Err(error) => return Err(Box::new((Self(wire.payload), error))),
         };
         let envelope = V6AuditEnvelope(wire);
         if let Err(error) = envelope.validate_structural() {
-            return Err((Self(envelope.0.payload), error));
+            return Err(Box::new((Self(envelope.0.payload), error)));
         }
         let authority = match envelope.verify_custody(policy) {
             Ok(authority) => authority,
-            Err(error) => return Err((Self(envelope.0.payload), error)),
+            Err(error) => return Err(Box::new((Self(envelope.0.payload), error))),
         };
         Ok((envelope, authority))
     }

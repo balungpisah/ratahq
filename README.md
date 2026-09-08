@@ -45,7 +45,10 @@ directory is, so you can skip what you do not need.
 
 Start with [`engine/`](engine/) and [`api/`](api/) for the software, [`knowledge/`](knowledge/)
 for the ideas, and [`audit/2026-09-05/REMEDIATION-GATES.md`](audit/2026-09-05/REMEDIATION-GATES.md)
-for the current open-work ledger.
+for the current open-work ledger. The loose `*.md` files at the repository root
+(`GATES.md`, `PLAN.md`, `CONTEXTUAL-PASSPORT-V2-*.md`, `CONSUMER-BOUNDARY-FINDINGS.md`,
+`INTERNAL-SOCIAL-RELEASE-PLAN.md`) are phase records, not the current ledger: check each
+file's header for its status, and treat the audit ledger above as authoritative for open work.
 
 ## Deploying
 
@@ -94,6 +97,13 @@ Run the engine's static checks from the repository root:
 cargo fmt --manifest-path engine/Cargo.toml --all -- --check
 cargo clippy --manifest-path engine/Cargo.toml --workspace --all-targets --all-features -- -D warnings
 cargo check --manifest-path engine/Cargo.toml --workspace --all-targets
+```
+
+One command runs the static checks plus the two documentation aggregates above
+(same steps as CI's `static-and-documentation` job):
+
+```sh
+bash scripts/verify.sh
 ```
 
 The executable aggregate gates are:

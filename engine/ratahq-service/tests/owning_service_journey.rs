@@ -8,6 +8,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
+use common::quota_with;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1233,17 +1236,17 @@ mod tenancy {
         domain::{
             ApplicationId as TenantAppId, ApplicationLifecycleState, AssuranceTierId, AttemptId,
             ConsequenceClass, CredentialReference, DeclaredEndpoint, Environment,
-            IntegrationCapabilityId, OperatorReference, QuotaClass, QuotaProfileId, RegistryRole,
-            ResidencyProfileId, TenantId as TenancyTenantId, TenantKind, TransitionReason,
+            IntegrationCapabilityId, OperatorReference, RegistryRole, ResidencyProfileId,
+            TenantId as TenancyTenantId, TenantKind, TransitionReason,
             UnixSeconds as TenancySeconds,
         },
         record::{
             ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
-            QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+            QuotaProfile, TenantRecord, TenantRecordWire,
         },
         registry::RegisterApplication,
     };
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     pub(super) const REGISTRY_TENANT: &str = "tenant-registry-one";
     pub(super) const REGISTRY_APP: &str = "app-registry-one";
@@ -1258,15 +1261,7 @@ mod tenancy {
     }
 
     fn quota() -> QuotaProfile {
-        let mut ceilings = BTreeMap::new();
-        for class in QuotaClass::ALL {
-            ceilings.insert(class, 100);
-        }
-        QuotaProfile::new(QuotaProfileWire {
-            profile: QuotaProfileId::new("standard").unwrap(),
-            ceilings,
-        })
-        .unwrap()
+        quota_with("standard", 100)
     }
 
     pub(super) fn tenant_record() -> TenantRecord {

@@ -7,9 +7,11 @@ import argparse
 import hashlib
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
+
+from _gate_common import git_succeeds as git_ok
+from _gate_common import repo_root
 
 
 EXPECTED_KEYS = {
@@ -19,13 +21,6 @@ EXPECTED_KEYS = {
 }
 EXPECTED_VERDICT = "Ready with bounded nonblocking corrections"
 EXPECTED_IDS = ("E79-m1", "E79-m2", "E79-N1", "E79-N2", "E79-N3", "E79-N4", "E79-N5")
-
-
-def git_ok(repo: Path, *args: str) -> bool:
-    return subprocess.run(
-        ["git", *args], cwd=repo, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, check=False,
-    ).returncode == 0
 
 
 def repository_file(repo: Path, value: object, label: str, errors: list[str]) -> Path | None:
@@ -51,7 +46,7 @@ def main() -> int:
     parser.add_argument("evidence", type=Path)
     args = parser.parse_args()
     evidence_path = args.evidence.resolve()
-    repo = Path(__file__).resolve().parent.parent
+    repo = repo_root()
     errors: list[str] = []
 
     try:

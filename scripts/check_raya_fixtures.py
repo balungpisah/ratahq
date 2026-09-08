@@ -8,6 +8,8 @@ import json
 import sys
 from collections import Counter
 from pathlib import Path
+
+from _gate_common import repo_root
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -15,7 +17,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
 
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = repo_root()
 FIXTURES = ROOT / "api/production-consumer-v1/fixtures/raya"
 SCHEMAS = ROOT / "api/production-consumer-v1/schemas"
 OPENAPI = ROOT / "api/production-consumer-v1/openapi.json"

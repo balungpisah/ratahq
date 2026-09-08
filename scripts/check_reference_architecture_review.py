@@ -7,9 +7,10 @@ import argparse
 import hashlib
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
+
+from _gate_common import git_succeeds, repo_root
 
 
 ALLOWED_VERDICTS = {
@@ -216,7 +217,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("evidence", type=Path)
     args = parser.parse_args()
-    repo = Path(__file__).resolve().parent.parent
+    repo = repo_root()
     errors: list[str] = []
     try:
         data = json.loads(args.evidence.read_text(encoding="utf-8"))
@@ -237,16 +238,9 @@ def main() -> int:
     if not re.fullmatch(r"[0-9a-f]{40}", baseline):
         errors.append("baseline_commit must be a full lowercase Git object id")
     else:
-        exists = subprocess.run(
-            ["git", "cat-file", "-e", f"{baseline}^{{commit}}"], cwd=repo,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        )
-        if exists.returncode:
+        if not git_succeeds(repo, "cat-file", "-e", f"{baseline}^{{commit}}"):
             errors.append("baseline_commit does not resolve to a commit")
-        elif subprocess.run(
-            ["git", "merge-base", "--is-ancestor", baseline, "HEAD"], cwd=repo,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        ).returncode:
+        elif not git_succeeds(repo, "merge-base", "--is-ancestor", baseline, "HEAD"):
             errors.append("baseline_commit is not an ancestor of current HEAD")
 
     report_value = str(data.get("report_path", ""))
@@ -268,10 +262,7 @@ def main() -> int:
             errors.append("review report SHA-256 does not match evidence")
         if len(report_text.splitlines()) != data.get("report_line_count"):
             errors.append("review report line count does not match evidence")
-        if subprocess.run(
-            ["git", "ls-files", "--error-unmatch", report_value], cwd=repo,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        ).returncode:
+        if not git_succeeds(repo, "ls-files", "--error-unmatch", report_value):
             errors.append("review report is not tracked")
 
     errors.extend(validate_review_semantics(data, report_text, baseline))

@@ -7,10 +7,14 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+
+use common::quota_with;
 
 use ratahq_authn::{
     AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
@@ -36,13 +40,13 @@ use ratahq_tenancy::{
     domain::{
         ApplicationId, ApplicationLifecycleState, AssuranceTierId, AttemptId, ConsequenceClass,
         CredentialReference, Environment, IntegrationCapabilityId, OperatorReference,
-        PolicyVersion, QuotaClass, QuotaProfileId, RegistryRole, ResidencyProfileId, TenantId,
-        TenantKind, TransitionReason, UnixSeconds as TenancySeconds,
+        PolicyVersion, RegistryRole, ResidencyProfileId, TenantId, TenantKind, TransitionReason,
+        UnixSeconds as TenancySeconds,
     },
     lifecycle::RecordedApprovals,
     record::{
         ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
-        QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+        QuotaProfile, TenantRecord, TenantRecordWire,
     },
     registry::TransitionApplication,
 };
@@ -116,15 +120,7 @@ fn display() -> DisplayMetadata {
 }
 
 fn quota() -> QuotaProfile {
-    let mut ceilings = BTreeMap::new();
-    for class in QuotaClass::ALL {
-        ceilings.insert(class, 100);
-    }
-    QuotaProfile::new(QuotaProfileWire {
-        profile: QuotaProfileId::new("standard").unwrap(),
-        ceilings,
-    })
-    .unwrap()
+    quota_with("standard", 100)
 }
 
 fn tenant_record() -> TenantRecord {

@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::pending,
@@ -8,6 +10,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+use common::quota_with;
 
 use ratahq_authn::{
     AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
@@ -32,12 +36,11 @@ use ratahq_tenancy::{
     domain::{
         ApplicationId, ApplicationLifecycleState, AssuranceTierId, AttemptId, ConsequenceClass,
         CredentialReference, Environment, IntegrationCapabilityId, OperatorReference,
-        PolicyVersion, QuotaClass, QuotaProfileId, RegistryRole, ResidencyProfileId, TenantId,
-        TenantKind, UnixSeconds,
+        PolicyVersion, RegistryRole, ResidencyProfileId, TenantId, TenantKind, UnixSeconds,
     },
     record::{
         ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
-        QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+        QuotaProfile, TenantRecord, TenantRecordWire,
     },
 };
 const OPERATOR: &str = "operator-genesis";
@@ -105,14 +108,7 @@ fn display(name: &str) -> DisplayMetadata {
 }
 
 fn quota() -> QuotaProfile {
-    QuotaProfile::new(QuotaProfileWire {
-        profile: QuotaProfileId::new("quota-standard").unwrap(),
-        ceilings: QuotaClass::ALL
-            .into_iter()
-            .map(|class| (class, 100))
-            .collect(),
-    })
-    .unwrap()
+    quota_with("quota-standard", 100)
 }
 
 fn plan_named(

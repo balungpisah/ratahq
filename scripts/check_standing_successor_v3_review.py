@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from _gate_common import repo_root, run_git
+
 
 REVIEWED_COMMIT = "ae3bf0ca9a9f2b7a60446cf5d5b486b0a09c5a4d"
 FREEZE_COMMIT = "ec289b7fe082b2b0951083683e5a2427776bd190"
@@ -66,10 +68,7 @@ REPORT_KEYS = {"role", "path", "sha256", "line_count"}
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        check=False,
-    )
+    return run_git(repo, *args)
 
 
 def repository_file(repo: Path, value: Any, label: str, errors: list[str]) -> tuple[Path | None, str]:
@@ -260,7 +259,7 @@ def validate_evidence(repo: Path, evidence_path: Path) -> list[str]:
 
 
 def main() -> int:
-    default_repo = Path(__file__).resolve().parent.parent
+    default_repo = repo_root()
     evidence_path = Path(sys.argv[1]).resolve() if len(sys.argv) >= 2 else default_repo / "standing-successor-v3-review-evidence.json"
     repo = Path(sys.argv[2]).resolve() if len(sys.argv) >= 3 else default_repo
     if len(sys.argv) > 3:

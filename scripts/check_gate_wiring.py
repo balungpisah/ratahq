@@ -12,6 +12,8 @@ import re
 import sys
 from pathlib import Path
 
+from _gate_common import repo_root
+
 
 SUBSTANTIVE_ROOT_GATES = {
     2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
@@ -27,7 +29,7 @@ def main() -> int:
     if args.wiring_only == args.current_status:
         parser.error("choose exactly one of --wiring-only or --current-status")
 
-    repo = Path(__file__).resolve().parent.parent
+    repo = repo_root()
     errors: list[str] = []
     root_text = (repo / "GATES.md").read_text(encoding="utf-8")
     integration = (repo / "gates/review-rectification/leaf-integration.md").read_text(encoding="utf-8")

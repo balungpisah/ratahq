@@ -15,6 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _gate_common import key_diff, repo_root, run_git
+
 
 EXPECTED_KEYS = {
     "reviewed_commit", "reconciliation_commit", "temporary_report_path",
@@ -38,10 +40,7 @@ ID_SEVERITY = {
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", *args], cwd=repo, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, check=False,
-    )
+    return run_git(repo, *args, quiet_stderr=True)
 
 
 def tracked_repo_file(
@@ -185,7 +184,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("evidence", type=Path)
     args = parser.parse_args()
-    repo = Path(__file__).resolve().parent.parent
+    repo = repo_root()
     errors: list[str] = []
 
     evidence_path = args.evidence.resolve()
@@ -198,8 +197,7 @@ def main() -> int:
         print("ERROR: review evidence root must be an object", file=sys.stderr)
         return 1
     if set(data) != EXPECTED_KEYS:
-        missing = sorted(EXPECTED_KEYS - set(data))
-        extra = sorted(set(data) - EXPECTED_KEYS)
+        missing, extra = key_diff(EXPECTED_KEYS, set(data))
         if missing:
             errors.append("evidence lacks keys: " + ", ".join(missing))
         if extra:

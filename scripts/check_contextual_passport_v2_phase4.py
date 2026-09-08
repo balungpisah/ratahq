@@ -17,7 +17,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+from _gate_common import repo_root
+
+REPO = repo_root()
 ENGINE = REPO / "engine"
 WORKSPACE_GATE = REPO / "scripts" / "production-consumer" / "workspace-gate.sh"
 

@@ -17,6 +17,8 @@ import re
 import sys
 from pathlib import Path
 
+from _gate_common import repo_root
+
 try:
     from packaging.specifiers import SpecifierSet
 except ModuleNotFoundError:
@@ -25,7 +27,7 @@ except ModuleNotFoundError:
         "install: python3 -m pip install -r scripts/requirements.txt"
     ) from None
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = repo_root()
 REQUIREMENTS = REPO / "scripts" / "requirements.txt"
 SCRIPTS = REPO / "scripts"
 

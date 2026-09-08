@@ -71,6 +71,14 @@ jobs:
           cargo clippy --workspace --all-targets --all-features -- -D warnings
           cargo check --workspace --all-targets
         working-directory: engine
+      # The experiments oracle is a separate Cargo workspace, so the engine
+      # step above never linted it; a result_large_err denial sat broken and
+      # unwired until the 2026-09-08 sweep. Keep it under the same static gate.
+      - name: Research oracle formatting, lint, and check
+        run: |
+          cargo fmt --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all -- --check
+          cargo clippy --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets -- -D warnings
+          cargo check --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets
       - name: Knowledge and production documentation gates
         run: |
           bash scripts/test_all_gates.sh

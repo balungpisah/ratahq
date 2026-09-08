@@ -2,7 +2,7 @@
 
 ## Review identity
 
-- **Repository:** the repository root
+- **Repository:** `/Users/laptopdp/Developer/sabrang/ratahq`
 - **Exact reviewed commit:** `635630f331de07b38fe492926183dacef6ed3715`
 - **Review mode:** independent, cold, adversarial, read-only semantic review
 - **Repository mutation:** none

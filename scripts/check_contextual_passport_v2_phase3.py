@@ -30,7 +30,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+from _gate_common import repo_root
+
+REPO = repo_root()
 ENGINE = REPO / "engine"
 
 SERVICE_REQUIRED_TESTS = (

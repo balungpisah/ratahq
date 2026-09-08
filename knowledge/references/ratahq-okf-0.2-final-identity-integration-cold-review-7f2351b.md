@@ -2,7 +2,7 @@
 
 ## Review identity
 
-- **Repository:** the repository root
+- **Repository:** `/Users/laptopdp/Developer/sabrang/ratahq`
 - **Reviewed commit:** `7f2351bbbef5028b0c7a2d5f62111573f28aa3e1`
 - **Branch observed:** `main`
 - **Review posture:** fresh, independent, cold, adversarial, read-only

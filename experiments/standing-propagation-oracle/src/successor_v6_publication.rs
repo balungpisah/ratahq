@@ -353,7 +353,7 @@ fn finalize_committed_payload(
                 authority,
             }))
         }
-        Err((prepared, _)) => pending(prepared),
+        Err(boxed) => pending(boxed.0),
     }
 }
 

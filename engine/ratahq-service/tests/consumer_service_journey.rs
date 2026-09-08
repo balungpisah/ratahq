@@ -1,8 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use common::{quota_with, signing_key};
+use ed25519_dalek::{Signer, VerifyingKey};
 use ratahq_authn::{
     AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
     ProviderRouteRegistry, StepUpBoundary,
@@ -37,13 +40,13 @@ use ratahq_tenancy::{
     domain::{
         ApplicationId, ApplicationLifecycleState, ApprovalReference, AssuranceTierId, AttemptId,
         ConsequenceClass, CredentialReference, Environment, IntegrationCapabilityId,
-        OperatorReference, PolicyVersion, QuotaClass, QuotaProfileId, ResidencyProfileId, TenantId,
-        TenantKind, TransitionReason, UnixSeconds,
+        OperatorReference, PolicyVersion, ResidencyProfileId, TenantId, TenantKind,
+        TransitionReason, UnixSeconds,
     },
     lifecycle::RecordedApprovals,
     record::{
         ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
-        QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+        QuotaProfile, TenantRecord, TenantRecordWire,
     },
 };
 use sha2::{Digest, Sha256};
@@ -56,19 +59,8 @@ const MANAGEMENT_CLIENT: &str = "client-management";
 const CONSUMER_CLIENT: &str = "client-consumer";
 const CONSUMER_APPLICATION: &str = "application-consumer";
 
-fn signing_key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
-}
-
 fn quota() -> QuotaProfile {
-    QuotaProfile::new(QuotaProfileWire {
-        profile: QuotaProfileId::new("quota-consumer-v1").unwrap(),
-        ceilings: QuotaClass::ALL
-            .into_iter()
-            .map(|class| (class, 100))
-            .collect(),
-    })
-    .unwrap()
+    quota_with("quota-consumer-v1", 100)
 }
 
 fn application_wire(application: &str, tenant: &str, credential: &str) -> ApplicationRecordWire {

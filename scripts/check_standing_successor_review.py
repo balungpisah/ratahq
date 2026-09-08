@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _gate_common import repo_root, run_git
+
 
 EXPECTED_KEYS = {
     "reviewed_commit", "freeze_commit", "review_artifact_commit",
@@ -25,10 +27,7 @@ SEVERITY_FIELD = {"BLK": "blockers", "MAJ": "majors", "MIN": "minors", "NOTE": "
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", *args], cwd=repo, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, check=False,
-    )
+    return run_git(repo, *args)
 
 
 def repo_file(repo: Path, value: object, label: str, errors: list[str]) -> tuple[Path | None, str]:
@@ -48,7 +47,7 @@ def repo_file(repo: Path, value: object, label: str, errors: list[str]) -> tuple
 
 
 def main() -> int:
-    repo = Path(__file__).resolve().parent.parent
+    repo = repo_root()
     evidence_path = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else repo / "standing-successor-review-evidence.json"
     errors: list[str] = []
     try:

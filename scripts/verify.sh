@@ -1,0 +1,24 @@
+#!/bin/sh
+# Single local entrypoint mirroring the CI `static-and-documentation` job
+# (.github/workflows/verification.yml): Rust fmt/clippy/check plus the
+# knowledge and production documentation gates. Run from anywhere:
+#   bash scripts/verify.sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+cd "$REPO"
+
+cargo fmt --manifest-path engine/Cargo.toml --all -- --check
+cargo clippy --manifest-path engine/Cargo.toml --workspace --all-targets --all-features -- -D warnings
+cargo check --manifest-path engine/Cargo.toml --workspace --all-targets
+
+cargo fmt --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all -- --check
+cargo clippy --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets -- -D warnings
+cargo check --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets
+
+bash scripts/test_all_gates.sh
+bash scripts/test_production_docs.sh
+
+echo 'VERIFY_OK: static checks and documentation gates passed'

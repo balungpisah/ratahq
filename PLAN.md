@@ -1,5 +1,8 @@
 # Plan: RataHQ OKF 0.2 trust-ledger foundation
 
+> Reading pointer: this plan covers the OKF 0.2 conceptual-foundation phase. For current
+> open work, see [`audit/2026-09-05/REMEDIATION-GATES.md`](audit/2026-09-05/REMEDIATION-GATES.md).
+
 Depth: conceptual repair tree 4   Mode: orchestrated
 
 ## Contract

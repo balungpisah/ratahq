@@ -27,7 +27,7 @@
   },
   "authority": {
     "ed25519_verification_key_hex": "d259f7c07ec6aa1c622ac986758d91e1c83fe4f93f1fc889e2cef18a19f5c166",
-    "ledger_canonical_path": "${XDG_DATA_HOME:-$HOME/.local/share}/ratahq/standing-successor-v5-ledger",
+    "ledger_canonical_path": "/Users/laptopdp/.local/share/ratahq/standing-successor-v5-ledger",
     "ledger_namespace_sha256": "0af8e06a0117db5fb670141113b6b4a9cd85f577ac53daeb5f67fad7ca264272",
     "authority_policy": "ratahq/standing-successor/v5/policy|key=d259f7c07ec6aa1c622ac986758d91e1c83fe4f93f1fc889e2cef18a19f5c166|ledger=0af8e06a0117db5fb670141113b6b4a9cd85f577ac53daeb5f67fad7ca264272|max-window=3600|max-entries=64|max-runs=1|consume-before-seed|signed-review-evidence|descriptive-only|no-production",
     "authority_policy_sha256": "875dc542d1bf1335443a1bdbca966d075de2ea5c9f160d28dba962acf4157f7d",

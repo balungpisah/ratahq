@@ -12,7 +12,9 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from _gate_common import repo_root
+
+ROOT = repo_root()
 ENGINE = ROOT / "engine"
 FORBIDDEN = (
     (re.compile(r"\.iter\(\)\s*\.zip\([^)]*\)\s*\.fold\(0u?8?,\s*\|[^|]*\|\s*[^)]*\^"), "XOR-fold secret comparison; use subtle::ConstantTimeEq"),

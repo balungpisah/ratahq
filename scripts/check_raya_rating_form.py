@@ -13,8 +13,10 @@ import sys
 import time
 from pathlib import Path
 
+from _gate_common import repo_root
 
-REPO = Path(__file__).resolve().parent.parent
+
+REPO = repo_root()
 CARD = REPO / "knowledge" / "rating" / "raya-rating-form-evaluation.md"
 INDEX = REPO / "knowledge" / "index.md"
 

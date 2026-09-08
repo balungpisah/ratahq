@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
-use ed25519_dalek::{Signer, SigningKey};
+mod common;
+
+use common::{quota_with, signing_key};
+use ed25519_dalek::Signer;
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,13 +49,13 @@ use ratahq_tenancy::{
     domain::{
         ApplicationId, ApplicationLifecycleState, ApprovalReference, AssuranceTierId, AttemptId,
         ConsequenceClass, CredentialReference, Environment, IntegrationCapabilityId,
-        OperatorReference, PolicyVersion, QuotaClass, QuotaProfileId, ResidencyProfileId, TenantId,
-        TenantKind, TransitionReason, UnixSeconds,
+        OperatorReference, PolicyVersion, ResidencyProfileId, TenantId, TenantKind,
+        TransitionReason, UnixSeconds,
     },
     lifecycle::RecordedApprovals,
     record::{
         ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
-        QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
+        TenantRecord, TenantRecordWire,
     },
 };
 
@@ -413,14 +416,7 @@ fn plan() -> GenesisRegistryPlan {
         created_at: UnixSeconds(1_000),
     })
     .unwrap();
-    let quota = QuotaProfile::new(QuotaProfileWire {
-        profile: QuotaProfileId::new("quota-standard").unwrap(),
-        ceilings: QuotaClass::ALL
-            .into_iter()
-            .map(|class| (class, 100))
-            .collect(),
-    })
-    .unwrap();
+    let quota = quota_with("quota-standard", 100);
     let application = ApplicationRecord::new(ApplicationRecordWire {
         application: ApplicationId::new("application-management").unwrap(),
         owning_tenant: TenantId::new("tenant-management").unwrap(),
@@ -505,10 +501,6 @@ fn config() -> ServiceConfig {
     }
 }
 
-fn signing_key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
-}
-
 fn initial_management_authority() -> InitialManagementAuthority {
     let subject = SubjectId::new("subject-restart").unwrap();
     let issuer = IssuerId::new("issuer-restart").unwrap();
@@ -536,14 +528,7 @@ fn initial_management_authority() -> InitialManagementAuthority {
         .unwrap(),
     )]))
     .unwrap();
-    let quota = QuotaProfile::new(QuotaProfileWire {
-        profile: QuotaProfileId::new("quota-consumer").unwrap(),
-        ceilings: QuotaClass::ALL
-            .into_iter()
-            .map(|class| (class, 50))
-            .collect(),
-    })
-    .unwrap();
+    let quota = quota_with("quota-consumer", 50);
     let template = ApplicationRecordWire {
         application: ApplicationId::new("application-consumer-restart").unwrap(),
         owning_tenant: TenantId::new("tenant-management").unwrap(),

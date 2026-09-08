@@ -6,8 +6,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from _gate_common import repo_root
 
-ROOT = Path(__file__).resolve().parent.parent
+
+ROOT = repo_root()
 SOURCE = ROOT / "experiments" / "standing-propagation-oracle" / "src"
 CUSTODY_PATH = SOURCE / "successor_v6_custody.rs"
 AUTHORITY_PATH = SOURCE / "successor_authority.rs"
