@@ -18,6 +18,9 @@ cargo fmt --manifest-path experiments/standing-propagation-oracle/Cargo.toml --a
 cargo clippy --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets -- -D warnings
 cargo check --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets
 
+RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path engine/Cargo.toml --no-deps --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path experiments/standing-propagation-oracle/Cargo.toml
+
 bash scripts/test_all_gates.sh
 bash scripts/test_production_docs.sh
 

@@ -218,7 +218,7 @@ impl DelegationLedger {
 
     /// Structural validation of a proposed grant, returning the derived chain depth.
     ///
-    /// Separate from [`Self::grant`] so the decision point can run it *before* checking the
+    /// Separate from `Self::grant` so the decision point can run it *before* checking the
     /// delegator's own authority: a widening re-delegation should be reported as widening,
     /// which is the actionable fact, rather than as a missing permission, which is only its
     /// consequence.

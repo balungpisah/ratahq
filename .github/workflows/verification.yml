@@ -87,6 +87,15 @@ jobs:
           cargo install --locked cargo-audit
           cargo audit -f engine/Cargo.lock
           cargo audit -f experiments/standing-propagation-oracle/Cargo.lock
+      # Intra-doc links rotted silently (15 warnings, none denied) until the
+      # 2026-09-08 sweep fixed them. Deny them here so stale links fail loudly.
+      - name: Rust documentation links
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+        working-directory: engine
+      - name: Research oracle documentation links
+        run: |
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path experiments/standing-propagation-oracle/Cargo.toml
       - name: Knowledge and production documentation gates
         run: |
           bash scripts/test_all_gates.sh

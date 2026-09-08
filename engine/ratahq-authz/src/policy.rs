@@ -18,7 +18,7 @@
 //! decodes into private wire structs and then re-checks every invariant the live constructors
 //! enforce before anything becomes usable:
 //!
-//! - keyed collections decode through [`crate::wire::entries`], so a repeated rule identifier,
+//! - keyed collections decode through `crate::wire::entries`, so a repeated rule identifier,
 //!   version, or application survives decoding instead of silently collapsing to its last
 //!   occurrence (see that module for why decoding straight into a `BTreeMap` is unsafe here);
 //! - a repeated or misfiled rule identifier refuses the set, exactly as [`PolicySet::new`] does;

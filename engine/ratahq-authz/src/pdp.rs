@@ -272,7 +272,7 @@ impl PolicyDecisionPoint {
     /// what make the revocation subtree meaningful. What it skips is only the part that asks
     /// whether the grant could be *issued now*: the delegator's current authority under the
     /// active policy. It is then marked revoked by
-    /// [`DelegationLedger::restore_revocations`], which additionally refuses a revocation set
+    /// `DelegationLedger::restore_revocations`, which additionally refuses a revocation set
     /// that is not subtree-closed — so no live grant can descend from one of these.
     ///
     /// The cache and the event log deliberately start empty (see above), and revocation state is

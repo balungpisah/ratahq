@@ -77,7 +77,7 @@ impl ServiceCustody {
     ///
     /// `instance_id` names the running instance, not the key authority. Two services started
     /// from the same secrets are the same authority but distinct instances; folding the id
-    /// into [`Self::instance_binding`] is what keeps their maintenance tokens apart. The id
+    /// into `Self::instance_binding` is what keeps their maintenance tokens apart. The id
     /// must be unique per running instance — that uniqueness is deployment-held, and this
     /// type cannot check it.
     pub fn establish(
@@ -251,7 +251,7 @@ impl ServiceCustody {
     ///
     /// This identifies the authority, not a running instance, and is no longer what a
     /// maintenance token binds to: services that share an authority still hold distinct
-    /// tokens when their instance ids differ — see [`Self::instance_binding`]. Two services
+    /// tokens when their instance ids differ — see `Self::instance_binding`. Two services
     /// sharing both secrets and instance id still share a token; that half is deployment-held.
     pub fn authority_id(&self) -> String {
         authority_digest(&self.published_verification_keys())

@@ -1044,7 +1044,7 @@ impl SessionAuthority {
     /// Verifies the domain-separated ed25519 signature, then rebuilds routes, catalog, and
     /// verification key from wire form so registry fingerprints are re-derived and malformed
     /// configuration is refused. Public callers must use this path; unsealed bytes are accepted
-    /// only through the crate-private [`restore`] helper used in tests.
+    /// only through the crate-private `restore` helper used in tests.
     pub fn restore_sealed(
         sealed: &SealedAuthoritySnapshot,
         verifying_key: &AuthoritySnapshotVerifyingKey,
@@ -1589,7 +1589,7 @@ impl SessionAuthority {
     /// Verify a presented session identifier.
     ///
     /// The live [`SessionStore`] and [`RevocationState`] this reads are the authority's own,
-    /// and [`check`](Self::check) — the whole of the decision — takes the live revocation
+    /// and `check` — the whole of the decision — takes the live revocation
     /// state as a required parameter. There is no path, and no overload, by which a
     /// well-signed but revoked or epoch-displaced claim is accepted.
     ///

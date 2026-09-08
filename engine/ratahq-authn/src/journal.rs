@@ -17,7 +17,7 @@
 //!
 //! Raw session identifiers, signing keys, recovery secrets, and provider payloads are not
 //! representable in an entry: the append surface accepts a
-//! [`SubjectBindingHandle`](crate::domain::SubjectBindingHandle) (a digest), a session-id
+//! [`SubjectBindingHandle`] (a digest), a session-id
 //! *verifier* (a digest), and a `BTreeMap<String, String>` of detail written by this crate
 //! only. There is no code path that puts a [`SessionId`](crate::session::SessionId) into an
 //! entry, because `SessionId` is neither `Serialize` nor `Display`.

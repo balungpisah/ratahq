@@ -55,7 +55,7 @@
 //!   influence budgets a set of handles occupies — never which handle shares with which, never
 //!   a group identity. Unknown, contested, or insufficient continuity evidence fails closed as
 //!   unavailable and never becomes suspicion or adverse evidence.
-//! - **Inspection authorization.** [`authorize_inspection`] enforces the Phase 1 visibility
+//! - **Inspection authorization.** `authorize_inspection` enforces the Phase 1 visibility
 //!   defaults as a fail-closed matrix, and [`verify_protected_content`] grants protected
 //!   reference access only to bytes that re-derive the declared digest. Raw consumer content
 //!   remains external by default: no schema in this module can carry it.

@@ -15,9 +15,9 @@
 //!   `is_unique_human`, no `permissions`, no `roles`, no `trust_score`, and no provider
 //!   attribute (email, name, phone, groups) anywhere in it;
 //! - the only subject identity it carries is the per-application
-//!   [`SubjectBindingHandle`](crate::domain::SubjectBindingHandle), which is a per-application
+//!   [`SubjectBindingHandle`], which is a per-application
 //!   digest and does not retain the canonical subject (unkeyed handles are not
-//!   dictionary-resistant; see [`SubjectBinding`](crate::domain::SubjectBinding));
+//!   dictionary-resistant; see [`SubjectBinding`]);
 //! - there is no public constructor. A fact exists only via
 //!   [`AuthenticationFact::from_verified_assertion`], which requires a
 //!   [`VerifiedProviderAssertion`] that a registered route already admitted, or via the

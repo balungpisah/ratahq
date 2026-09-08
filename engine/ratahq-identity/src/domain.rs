@@ -34,7 +34,7 @@
 //!   `pub(crate)` and are reachable only through
 //!   [`crate::register::IdentityRegister::authenticate_provider_assertion`] and
 //!   [`crate::register::IdentityRegister::authenticate_account_login`].
-//! - [`ExternalPrincipalRef`] is minted only by [`ProviderAdapter::principal`], which is
+//! - [`ExternalPrincipalRef`] is minted only by `ProviderAdapter::principal`, which is
 //!   `pub(crate)`, and a [`ProviderAdapter`] itself has no public constructor and no
 //!   `Deserialize`. The only way to hold one is to read it back out of a register where a
 //!   tenant administrator or the constitutional policy authority registered it from a
@@ -365,11 +365,11 @@ impl NamespaceScopeKind {
 /// The versioned canonical external key.
 ///
 /// Its fields are private, it has no public constructor, and it deliberately does not derive
-/// `Deserialize`: the only in-process way to obtain one is [`ProviderAdapter::principal`], so
+/// `Deserialize`: the only in-process way to obtain one is `ProviderAdapter::principal`, so
 /// the namespace tag and value are always the adapter's choice and a caller can neither build
 /// a struct literal nor parse one out of JSON. It keeps `Serialize` so a store adapter can
 /// journal what this crate wrote; rehydration goes back through the crate-private
-/// [`StoredExternalPrincipalRef`], which is not reachable outside this crate.
+/// `StoredExternalPrincipalRef`, which is not reachable outside this crate.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ExternalPrincipalRef {
     provider_kind: ProviderKind,
@@ -482,7 +482,7 @@ impl ApplicationAccountRef {
 /// It does not derive `Deserialize`: its `ExternalPrincipal` variant carries the unforgeable
 /// [`ExternalPrincipalRef`], and deriving `Deserialize` here would reopen exactly the forgery
 /// that removing it from `ExternalPrincipalRef` closed. Rehydration goes through the
-/// crate-private [`StoredBindingKey`]. `ApplicationAccount` keys stay caller-constructible by
+/// crate-private `StoredBindingKey`. `ApplicationAccount` keys stay caller-constructible by
 /// design — direct signup binds one — so the enum variants remain public; only the external
 /// payload is gated.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -564,7 +564,7 @@ pub struct ProviderAdapterConfig {
 /// [`crate::register::IdentityRegister`] that a privileged actor registered it into, so a
 /// caller can neither declare its own namespace scope nor parse an adapter into a mint
 /// position. It keeps `Serialize` so a store adapter can journal the register; rehydration
-/// goes through the crate-private [`StoredProviderAdapter`].
+/// goes through the crate-private `StoredProviderAdapter`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ProviderAdapter {
     provider_kind: ProviderKind,

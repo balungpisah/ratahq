@@ -35,7 +35,7 @@
 //!   checked. "Verified operator" in the contract means a human verified them; this records the
 //!   claim.
 //! - **Approvals are counted, not authenticated.** Two distinct references are two strings.
-//! - **Only this owner's genesis transition is here.** [`Self::stage_genesis_registry`] installs
+//! - **Only this owner's genesis transition is here.** [`ApplicationRegistry::stage_genesis_registry`] installs
 //!   and dispositions the exact tenancy plan. The owning service still owes private capability
 //!   validation, cross-owner quarantine/visibility, handoff, and durable persistence.
 //! - **No persistence, no revision race, no concurrency.** One process's memory. The

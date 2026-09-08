@@ -382,7 +382,7 @@ impl IdentityRegister {
     /// Rehydrate a register from a signed snapshot.
     ///
     /// Verifies the domain-separated ed25519 signature, then runs the same structural
-    /// revalidation as [`Self::restore`]. Public callers must use this path; unsealed bytes are
+    /// revalidation as `Self::restore`. Public callers must use this path; unsealed bytes are
     /// accepted only through the crate-private restore helper used in tests.
     pub fn restore_sealed(
         sealed: &SealedRegisterSnapshot,

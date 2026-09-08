@@ -25,9 +25,9 @@
 //!
 //! So the record is gated too. [`PersonRecord`]'s authority-bearing fields are `pub(crate)`,
 //! it has no public constructor, and it does not derive `Deserialize` — store rehydration goes
-//! through the crate-private [`StoredPersonRecord`], which only
+//! through the crate-private `StoredPersonRecord`, which only
 //! [`crate::register::IdentityRegister::restore_sealed`] can reach and which is revalidated there.
-//! [`PersonRecord::influence_eligibility`] is itself `pub(crate)`. The single public mint is
+//! `PersonRecord::influence_eligibility` is itself `pub(crate)`. The single public mint is
 //! [`crate::register::IdentityRegister::influence_eligibility`], which looks the subject up in
 //! the register's own map and refuses for every uncertain, non-canonical, uncontrolled, or
 //! non-active-epoch person, and for an unknown subject.
@@ -201,7 +201,7 @@ impl ParticipationEpochRecord {
 /// Every field is `pub(crate)` and there is no public constructor, because this record is the
 /// sole input to the portable-influence mint: a publicly constructible record is a forgeable
 /// eligibility token wearing a different hat. It does not derive `Deserialize` for the same
-/// reason; store rehydration goes through the crate-private [`StoredPersonRecord`], reachable
+/// reason; store rehydration goes through the crate-private `StoredPersonRecord`, reachable
 /// only from [`crate::register::IdentityRegister::restore_sealed`] (via its crate-private
 /// unsealed path), which revalidates it. `Serialize`
 /// is retained so a store adapter can journal what this crate wrote — a one-way projection,
@@ -359,7 +359,7 @@ impl PersonRecord {
 ///
 /// The fields are private, there is no public constructor, and it deliberately does not derive
 /// `Deserialize`: the only way to obtain one is by-value from
-/// [`PersonRecord::influence_eligibility`], so a trust-side caller can neither build a struct
+/// `PersonRecord::influence_eligibility`, so a trust-side caller can neither build a struct
 /// literal nor parse one out of JSON. Holding one is evidence that the predicate passed for the
 /// exact person epoch it names. It keeps `Serialize` for audit and downstream fencing only;
 /// that is a one-way projection and is never a construction path back into this type.

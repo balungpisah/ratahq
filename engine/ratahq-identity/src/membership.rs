@@ -378,7 +378,7 @@ impl BindingCause {
 ///
 /// It does not derive `Deserialize`: its `key` carries the unforgeable [`BindingKey`], so a
 /// caller-facing parse path would reopen the external-key forgery. It keeps `Serialize` for
-/// journalling; store rehydration goes through the crate-private [`StoredBindingRecord`].
+/// journalling; store rehydration goes through the crate-private `StoredBindingRecord`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BindingRecord {
     pub binding_id: BindingId,
