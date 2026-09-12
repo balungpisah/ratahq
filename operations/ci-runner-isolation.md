@@ -20,8 +20,7 @@ open T08 or CLOSE-05 gate.
 
 ## Controls enforced by this repository
 
-- Verification is triggered by `pull_request`, ordinary pushes, or manual verification only.
-  Jobs run on the `sabrang-ci` self-hosted runner with workflow permissions limited to
+- Verification is triggered by `pull_request`, pushes to `main`, or manual verification only; feature-branch pushes rely on the pull-request run to avoid duplicate work. Jobs run on the `sabrang-ci` self-hosted runner with workflow permissions limited to
   `contents: read`; `packages`, `id-token`, and every other unspecified permission are
   unavailable.
 - Verification does not reference repository or environment secrets. Checkout is SHA-pinned and
