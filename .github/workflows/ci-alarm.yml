@@ -78,36 +78,43 @@ jobs:
             --data-urlencode "text=${text}" >/dev/null
           echo "CI_ALARM_SENT: ${CONCLUSION}"
 
-  scream-on-stuck-queue:
+  alarm-on-stuck-queue:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Alert when verification has been queued longer than 20 minutes
+      - name: Alert on queued or long-running verification
         env:
           GH_TOKEN: ${{ github.token }}
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          stuck=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs?status=queued&per_page=20" \
-            --jq '[.workflow_runs[]
-                   | select(.name == "Verification")
-                   | select((now - (.run_started_at // .created_at | fromdateiso8601)) > 1200)
-                   | {title: .display_title, url: .html_url,
-                      minutes: (((now - (.run_started_at // .created_at | fromdateiso8601)) / 60) | floor)}]')
-          count=$(echo "$stuck" | jq length)
-          echo "queued-over-20-min: $count"
-          [ "$count" -eq 0 ] && exit 0
-          echo "$stuck" | jq .
-          if [ -z "$BOT" ] || [ -z "$CHAT" ]; then
+          set -euo pipefail
+          runs=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs?per_page=50")
+          stuck=$(jq -c '
+            [.workflow_runs[]
+             | select(.name == "Verification")
+             | select(.status == "queued" or .status == "in_progress")
+             | . as $run
+             | (($run.run_started_at // $run.created_at) | fromdateiso8601) as $start
+             | (now - $start) as $age
+             | select((.status == "queued" and $age > 1200) or
+                      (.status == "in_progress" and $age > 6300))
+             | {status, title: .display_title, url: .html_url,
+                minutes: (($age / 60) | floor)}]' <<<"$runs")
+          count=$(jq 'length' <<<"$stuck")
+          echo "verification-overdue-runs: $count"
+          [[ "$count" == 0 ]] && exit 0
+          jq . <<<"$stuck"
+          if [[ -z "$BOT" || -z "$CHAT" ]]; then
             echo "CI_ALARM_UNCONFIGURED: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
             exit 0
           fi
-          lines=$(echo "$stuck" | jq -r '.[] | "• \(.minutes) min: \(.title)\n  \(.url)"')
-          text="🟠 RataHQ verification stuck in queue (runner likely wedged — the known fix is restarting the runner service on sabrang-ci-01; the on-host watchdog should do this within 15 min)
+          lines=$(jq -r '.[] | "- \(.status) \(.minutes)m: \(.title)\n  \(.url)"' <<<"$stuck")
+          text="RataHQ verification overdue run(s) (runner or job likely wedged)
           ${lines}"
           curl -sS --fail --max-time 20 \
             "https://api.telegram.org/bot${BOT}/sendMessage" \
             --data-urlencode "chat_id=${CHAT}" \
             --data-urlencode "text=${text}" >/dev/null
-          echo "CI_ALARM_SENT: stuck queue"
+          echo "CI_ALARM_SENT: overdue verification"

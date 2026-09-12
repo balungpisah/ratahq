@@ -8,6 +8,14 @@ Release signing does not run on that host.
 job cannot retain files, Docker layers, or processes into a signing job and cannot inherit
 `packages: write` / `id-token: write`. Labels are routing, not GitHub runner groups.
 
+The same physical host is also observed as a separate repository-scoped runner for
+`sabrang-mdp/rakan`, with the same generic `sabrang-ci` labels. This is a transitional
+shared-capacity arrangement, not an organization runner-group boundary. It is limited to
+private repositories; the public `sabrang-mdp/tulangpunggung` repository is not attached.
+The target is an allowlisted disposable verification pool for pull requests, followed by
+removal of the duplicate generic registrations only after concurrent two-repository cleanup
+evidence.
+
 `deploy/hetzner` must not attach `sabrang-ci-01` to the application private network
 (`10.42.1.0/24`). Hetzner Cloud firewalls filter only the public interface; a runner on that
 subnet can reach `sabrang-dev-01` at `10.42.1.20`. The verification workflow's
@@ -20,8 +28,7 @@ open T08 or CLOSE-05 gate.
 
 ## Controls enforced by this repository
 
-- Verification is triggered by `pull_request`, ordinary pushes, or manual verification only.
-  Jobs run on the `sabrang-ci` self-hosted runner with workflow permissions limited to
+- Verification is triggered by `pull_request`, pushes to `main`, or manual verification only; feature-branch pushes rely on the pull-request run to avoid duplicate work. Jobs run on the `sabrang-ci` self-hosted runner with workflow permissions limited to
   `contents: read`; `packages`, `id-token`, and every other unspecified permission are
   unavailable.
 - Verification does not reference repository or environment secrets. Checkout is SHA-pinned and
