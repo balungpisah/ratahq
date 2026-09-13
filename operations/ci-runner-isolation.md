@@ -1,12 +1,13 @@
 # CI runner isolation (T08)
 
-Owner decision 2026-09-07: **Hetzner `sabrang-ci-01` is the RataHQ verification engine.**
-Release signing does not run on that host.
+Owner decision 2026-09-07: **Hetzner `sabrang-ci-01` is the legacy RataHQ verification engine.**
+It remains a private transitional fallback; active verification is routed to one-job disposable
+VMs. Release signing does not run on either verification path.
 
-`.github/workflows/verification.yml` selects `[self-hosted, Linux, X64, sabrang-ci]`.
-`.github/workflows/release-image.yml` stays on GitHub-hosted `ubuntu-24.04` so a pull-request
-job cannot retain files, Docker layers, or processes into a signing job and cannot inherit
-`packages: write` / `id-token: write`. Labels are routing, not GitHub runner groups.
+`.github/workflows/verification.yml` selects `[self-hosted, Linux, X64, sabrang-ci-ephemeral]`.
+The release workflow stays on GitHub-hosted `ubuntu-24.04` so a pull-request job cannot retain
+files, Docker layers, or processes into a signing job and cannot inherit `packages: write` /
+`id-token: write`. Labels are routing, not GitHub runner groups.
 
 The same physical host is also observed as a separate repository-scoped runner for
 `sabrang-mdp/rakan`, with the same generic `sabrang-ci` labels. This is a transitional
@@ -28,7 +29,7 @@ open T08 or CLOSE-05 gate.
 
 ## Controls enforced by this repository
 
-- Verification is triggered by `pull_request`, pushes to `main`, or manual verification only; feature-branch pushes rely on the pull-request run to avoid duplicate work. Jobs run on the `sabrang-ci` self-hosted runner with workflow permissions limited to
+- Verification is triggered by `pull_request`, pushes to `main`, or manual verification only; feature-branch pushes rely on the pull-request run to avoid duplicate work. Jobs run on repository-scoped disposable runners carrying `sabrang-ci-ephemeral`, with workflow permissions limited to
   `contents: read`; `packages`, `id-token`, and every other unspecified permission are
   unavailable.
 - Verification does not reference repository or environment secrets. Checkout is SHA-pinned and
@@ -44,17 +45,18 @@ open T08 or CLOSE-05 gate.
 - OpenTofu does not place the CI server on the application private network. The isolation job
   is the in-repo test of that invariant on the live runner.
 
-These controls are reviewable repository state. Moving verification back to GitHub-hosted
-runners, attaching CI to `10.42.1.0/24`, adding `pull_request_target`, putting release signing
-on `sabrang-ci`, expanding permissions, or unpinning actions is a security-boundary change.
+These controls are reviewable repository state. Moving verification back to a shared persistent
+runner, attaching CI to `10.42.1.0/24`, adding `pull_request_target`, putting release signing
+on any verification label, expanding permissions, or unpinning actions is a security-boundary
+change.
 
-## Named residual: a job on this runner is root-equivalent
+## Named residual: legacy shared host remains root-equivalent
 
-`sabrang-ci-01` is a long-lived self-hosted runner, and the account the runner executes under
+`sabrang-ci-01` remains a long-lived self-hosted runner, and the account the runner executes under
 is a member of both `sudo` and `docker`. Docker group membership is root-equivalent on its own:
 a job can bind-mount the host filesystem into a privileged container regardless of any sudo
-policy. Until 2026-09-08 the workflow also invoked `sudo apt-get` directly, which gave a job a
-scripted path to root without needing that reasoning.
+policy. The active workflow no longer selects this generic runner, but its duplicate repository
+registrations remain until concurrent disposable-pool acceptance is complete.
 
 **This cannot be fully closed while Docker-based tests run on a self-hosted runner.** The
 readiness, contextual-passport and production-consumer gates each stand up a disposable
@@ -82,16 +84,16 @@ The four `sudo apt-get update && sudo apt-get install` steps are gone. `jq`, `pe
 `verification.yml`. This removes the scripted path and the footgun; it does not remove Docker
 group membership, and is not claimed to.
 
-### What would actually close it
+### What would actually close the residual
 
-In rough order of cost: run each job in an ephemeral VM or a fresh cloud runner; move to
-rootless Docker with a per-job daemon; run the runner as a dedicated account that is in
-`docker` but not `sudo`, separate from the human administrator account; or stop running
-Docker-dependent gates on self-hosted hardware and accept slower hosted runners for them.
+The active private verification path now uses one-job `--ephemeral` runners on fresh VMs. The
+external controller must destroy each VM after its runner deregisters and retain evidence that
+no job containers, volumes, processes, or private-network attachment survived. The persistent
+`sabrang-ci-01` registrations can then be removed.
 
-Registering the runner with `--ephemeral` is a partial measure and carries its own cost: it
-needs a registration token, and a long-lived PAT stored on the very host this residual is
-about is arguably worse than the dirty workspace it fixes.
+Rootless Docker with a per-job daemon or GitHub-hosted Docker-dependent gates remain alternatives
+if VM capacity is not available. Registration tokens are short-lived and are never stored in
+repository artifacts or on the persistent verification host.
 
 ## The machine screams now (added 2026-09-08)
 
@@ -115,13 +117,14 @@ can leave the runner idling while work queues behind it. Two guards close that:
 
 These keep verification isolated. They are not a publish-to-GHCR checklist.
 
-1. Keep the GitHub Actions runner on `sabrang-ci-01` labeled `self-hosted`, `Linux`, `X64`,
-   `sabrang-ci`. Do not give that runner a `release` identity or a `release-image.yml` fallback.
+1. Keep the legacy `sabrang-ci-01` registration private-only with generic `sabrang-ci` labels,
+   and do not route active verification or release signing to it. Disposable runners carry
+   `self-hosted`, `Linux`, `X64`, `sabrang-ci-ephemeral`.
 2. Require the verification workflow, including `app-network-isolation`, before merge to `main`.
 3. Limit who can add self-hosted runners and who can change workflow permissions.
 4. Keep the default workflow-token permission read-only.
-5. Keep private application services on the application host only. The CI host has ordinary
-   outbound internet for GitHub; that is not a path to `10.42.1.20`.
+5. Keep private application services on the application host only. A disposable CI VM has
+   ordinary outbound internet for GitHub but no application private-network attachment.
 
 If image publication is enabled later, that is a new decision: protect a `release` environment,
 restrict `v*` tags, and run signing on GitHub-hosted `ubuntu-24.04` only. It is not a current gate.

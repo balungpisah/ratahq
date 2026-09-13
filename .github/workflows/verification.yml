@@ -15,15 +15,15 @@ concurrency:
   group: verification-${{ github.ref }}
   cancel-in-progress: true
 
-# Verification is the Hetzner CI engine (`sabrang-ci-01`, label sabrang-ci). Release signing
-# stays on GitHub-hosted ubuntu-24.04 so untrusted PR jobs cannot share that persistent host
-# or its caches. See operations/ci-runner-isolation.md.
+# Verification runs on one-job disposable Hetzner CI VMs from the approved pool
+# (`sabrang-ci-ephemeral`) with no application-private-network attachment. Release
+# signing stays on GitHub-hosted ubuntu-24.04 and never targets the verification pool.
 env:
-  RATAHQ_CI_RUNS_ON: sabrang-ci
+  RATAHQ_CI_RUNS_ON: sabrang-ci-ephemeral
 
 jobs:
   app-network-isolation:
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
     timeout-minutes: 5
     steps:
       - name: Check out admitted isolation script
@@ -38,7 +38,7 @@ jobs:
 
   static-and-documentation:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
     timeout-minutes: 30
     steps:
       # No sudo. These are provisioned on the runner host, not installed per job: a step
@@ -78,7 +78,7 @@ jobs:
 
   contextual-passport:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
     timeout-minutes: 45
     steps:
       # No sudo. These are provisioned on the runner host, not installed per job: a step
@@ -111,7 +111,7 @@ jobs:
 
   production-consumer:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
     timeout-minutes: 45
     steps:
       # No sudo. These are provisioned on the runner host, not installed per job: a step
@@ -151,7 +151,7 @@ jobs:
 
   readiness:
     needs: app-network-isolation
-    runs-on: [self-hosted, Linux, X64, sabrang-ci]
+    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
     timeout-minutes: 45
     steps:
       # No sudo. These are provisioned on the runner host, not installed per job: a step
