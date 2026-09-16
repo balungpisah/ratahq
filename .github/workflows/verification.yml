@@ -65,6 +65,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
+          toolchain: 1.97.1
       - name: Rust formatting, lint, and check
         run: |
           cargo fmt --all -- --check
@@ -131,6 +132,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
+          toolchain: 1.97.1
       - name: Contextual Passport Phase 5 aggregate
         run: python3 scripts/check_contextual_passport_v2_phase5.py --all
 
@@ -164,6 +166,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
+          toolchain: 1.97.1
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
@@ -204,6 +207,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
+          toolchain: 1.97.1
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
@@ -237,5 +241,6 @@ jobs:
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           components: rustfmt, clippy
+          toolchain: 1.97.1
       - name: Engine lib line-coverage gate
         run: bash scripts/check_coverage.sh
