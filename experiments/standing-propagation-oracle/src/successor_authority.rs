@@ -208,7 +208,7 @@ impl LedgerDirectory {
     fn operation_path(&self) -> PathBuf {
         #[cfg(target_os = "linux")]
         {
-            return PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()));
+            PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()))
         }
         #[cfg(not(target_os = "linux"))]
         self.canonical_path.clone()
