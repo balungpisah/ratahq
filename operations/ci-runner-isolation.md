@@ -9,6 +9,13 @@ VMs. Release signing does not run on either verification path.
 with the whole Hetzner stack and its registration removed; `deploy/hetzner` is gone,
 so a future apply cannot recreate it.
 
+Contabo pool operations: six fixed directories (`/opt/actions-runner-ratahq`,
+`/opt/ephemeral-2` … `/opt/ephemeral-6`, user `ci-runner`) are reused, which caps
+disk use. Provision with a fresh registration token, `./config.sh --ephemeral`,
+then launch via `nohup /opt/run-ephemeral.sh <dir>` — the wrapper wipes `_work`
+after the job but keeps `_diag` logs for debugging. A Sunday cron prunes unused
+Docker objects older than 7 days and worker/run logs older than 14 days.
+
 `.github/workflows/verification.yml` selects `[self-hosted, Linux, X64, sabrang-ci-ephemeral]`.
 The release workflow stays on GitHub-hosted `ubuntu-24.04` so a pull-request job cannot retain
 files, Docker layers, or processes into a signing job and cannot inherit `packages: write` /
