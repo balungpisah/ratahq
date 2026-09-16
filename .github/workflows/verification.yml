@@ -15,7 +15,7 @@ concurrency:
   group: verification-${{ github.ref }}
   cancel-in-progress: true
 
-# Verification runs on one-job disposable Hetzner CI VMs from the approved pool
+# Verification runs on one-job disposable Contabo CI VMs from the approved pool
 # (`sabrang-ci-ephemeral`) with no application-private-network attachment. Release
 # signing stays on GitHub-hosted ubuntu-24.04 and never targets the verification pool.
 env:

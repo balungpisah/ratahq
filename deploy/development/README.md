@@ -44,7 +44,7 @@ must never hold a workload's private key or RataHQ bearer token. The local
 upstreams (Docker required). That mock sentinel is not T02 acceptance. Live policy checks and
 the real Caddy→API→shell journey run as part of the local smoke and T02 harness below.
 
-RataHQ has no host port. An operator can reach management through the Hetzner SSH allowlist without
+RataHQ has no host port. An operator can reach management through an SSH tunnel without
 making it public. The helper resolves the current private container address and opens only a local
 listener:
 
@@ -98,7 +98,7 @@ grant, purpose, recipient, period, and optional cursor/limit bindings. `/operato
 
 ```sh
 DEVELOPMENT_EDGE_CA=runtime/edge-root.crt \
-DEVELOPMENT_RESOLVE=shell.<domain>:443:10.42.1.20 \
+DEVELOPMENT_RESOLVE=shell.<domain>:443:154.26.135.242 \
   ../../scripts/development/check-shell-edge-policy.sh https://shell.<domain>
 ```
 
@@ -439,8 +439,9 @@ and the receipt retained in the evidence packet.
 
 ## Private name and pinned root
 
-The edge answers on a private name, for example `ratahq.internal`, resolvable only inside the
-Hetzner network (`10.42.1.20`). Caddy's `tls internal` issues the certificate from a local CA that
+The edge answers on a private name, for example `ratahq.internal`, resolvable only where the
+operator puts it (a workload `/etc/hosts` entry pointing at the Contabo host). The cloud
+firewall drops the edge ports for everyone else. Caddy's `tls internal` issues the certificate from a local CA that
 lives in the `caddy-data` volume, so the root survives image rolls and is regenerated only if that
 volume is deleted. The name is not only an edge setting: `runtime.json` carries `public_issuer`,
 the process refuses to start unless the management bootstrap's `token_endpoint_audience` equals
@@ -453,7 +454,7 @@ again through the tunnel. Do this only on a trial host whose ledger may be disca
 
 Each workload host (Raya, Rakan) then needs three things and nothing else:
 
-1. `<name>` resolving to `10.42.1.20`, via `/etc/hosts` or the private DNS zone;
+1. `<name>` resolving to the Contabo host (`154.26.135.242`), via `/etc/hosts` or a private DNS zone;
 2. `runtime/edge-root.crt` installed as the only trusted issuer for that origin — pin the file in
    the HTTP client, never disable certificate validation;
 3. `--token-audience https://<name>/api/v1/token` for every consumer credential; the old name
@@ -466,7 +467,9 @@ DEVELOPMENT_EDGE_CA=edge-root.crt ../../scripts/development/check-edge-policy.sh
 openssl s_client -connect <name>:443 -servername <name> -CAfile edge-root.crt </dev/null
 ```
 
-Admission evidence for "resolve from two networks" is satisfied by two distinct workload hosts on
-the private network; a public resolver must fail to resolve the name. Leaving the single cloud
-later means one swap: replace `tls internal` with a public issuer, point a public record at the
-edge, reopen 443 in `deploy/hetzner/main.tf`, and drop the pinned root from the workloads.
+Admission evidence for "resolve from two networks" is satisfied by two distinct workload hosts
+with operator-managed resolution (`/etc/hosts` or a private zone) while public resolvers fail
+to resolve the name; the cloud firewall must show the edge ports closed to the world. Moving
+the edge behind a public issuer later means one swap: replace `tls internal` with the public
+issuer, point a public record at the edge, open 443 in the cloud firewall, and drop the pinned
+root from the workloads.

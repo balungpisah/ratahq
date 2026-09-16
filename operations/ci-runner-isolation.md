@@ -4,6 +4,11 @@ Owner decision 2026-09-07: **Hetzner `sabrang-ci-01` is the legacy RataHQ verifi
 It remains a private transitional fallback; active verification is routed to one-job disposable
 VMs. Release signing does not run on either verification path.
 
+2026-09-16: the disposable pool moved Hetzner → Contabo (ephemeral installs on
+`vmi2852974`, same pattern as the 2026-09-13 runs). `sabrang-ci-01` was deleted
+with the whole Hetzner stack and its registration removed; `deploy/hetzner` is gone,
+so a future apply cannot recreate it.
+
 `.github/workflows/verification.yml` selects `[self-hosted, Linux, X64, sabrang-ci-ephemeral]`.
 The release workflow stays on GitHub-hosted `ubuntu-24.04` so a pull-request job cannot retain
 files, Docker layers, or processes into a signing job and cannot inherit `packages: write` /
