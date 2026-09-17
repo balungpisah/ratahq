@@ -150,3 +150,24 @@ restrict `v*` tags, and run signing on GitHub-hosted `ubuntu-24.04` only. It is 
 The 2026-09-05 hosted-runner cut (`runs-on: ubuntu-24.04` for verification) was an interim
 isolation method. It is superseded for verification by this Hetzner-engine contract.
 
+
+## Hot tool cache on the shared host (added 2026-09-18)
+
+Expensive immutable tool inputs survive between disposable runs as root-owned,
+read-only snapshots under `/var/cache/sabrang-ci/ratahq/`. The cache program is
+owned by `sabrang-mdp/rakan` (`ops/ci/tool_cache.py`, installed as
+`/usr/local/sbin/sabrang-ci-tool-cache`); RataHQ owns its namespace, its pins
+(`operations/ci/hot-cache-pins.json`: runner 2.337.0 and the five Rust 1.97.1
+component archives whose digests come from the signed `channel-rust-1.97.1.toml`)
+and its consumer `operations/ci/seed-runner-hot-cache.sh`. The consumer verifies
+every pin fail-closed (owner, mode, symlinks, manifest, digest, owning repository)
+and copies into a fresh runner dir and a fresh `RUSTUP_HOME`; it refuses Rakan's
+paths and the cache itself as destinations. `scripts/test_ci_hot_cache_contract.sh`
+is the contract test; the 2026-09-18 host dry run (network namespace with no routes)
+seeded a runner dir and all five components in 10.4 s.
+
+Named residual: the current pool still reuses the persistent `ci-runner` home
+(`~/.cargo`, `~/.rustup`, `~/.npm`, `~/.mix`) across RataHQ runs. The seed script is
+the path to a per-run user/home; until that migration, RataHQ shares writable caches
+between its own runs. Operator runbook, invalidation, retention and rollback:
+`rakan/ops/ci/hot-tool-cache-runbook.md`.

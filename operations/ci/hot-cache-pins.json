@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "repository": "ratahq",
+  "cache_root": "/var/cache/sabrang-ci",
+  "purpose": "Repository-owned pin map for RataHQ's namespace of the shared-host hot immutable tool cache (/var/cache/sabrang-ci/ratahq). Resolved fail-closed by the sabrang-ci tool cache program (source of truth: sabrang-mdp/rakan ops/ci/tool_cache.py, installed on the host as /usr/local/sbin/sabrang-ci-tool-cache) from operations/ci/seed-runner-hot-cache.sh. Versions must match .github/workflows/verification.yml (scripts/test_ci_hot_cache_contract.sh enforces it).",
+  "rust_channel_manifest": {
+    "url": "https://static.rust-lang.org/dist/channel-rust-1.97.1.toml",
+    "sha256": "03569b1886ceb5c05276b50c8431ab111de944cd6140fe1fa7d821dd8e0f29cf",
+    "date": "2026-07-16",
+    "release_key_fingerprint": "108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE",
+    "verified": "gpg VALIDSIG on 2026-09-18 against rust-key.gpg.ascii; component xz_hash values below are copied from this manifest"
+  },
+  "entries": [
+    {
+      "name": "actions-runner",
+      "version": "2.337.0",
+      "kind": "file",
+      "sha256": "70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613",
+      "source": "https://github.com/actions/runner/releases/download/v2.337.0/actions-runner-linux-x64-2.337.0.tar.gz",
+      "export_as": "RATAHQ_RUNNER_ARCHIVE_SOURCE"
+    },
+    {
+      "name": "rust-toolchain-downloads",
+      "version": "1.97.1",
+      "kind": "tree",
+      "source": "https://static.rust-lang.org/dist/2026-07-16/",
+      "components": {
+        "rustc": "9819d0a32d56bd339585319c80260e332779f5541fd66838ab7e016d6c814819",
+        "cargo": "e1be5f5ff7f7f80ca506fb65770b759edbdc6d303781ed71c5de8ec8a8394779",
+        "rust-std": "1c1e704ae80126b7de34f72ea2825f7fd01736dec20732faed47374b95282fba",
+        "clippy-preview": "3441df8fb54db985f8c8a3e8356b8874a3f92cc8cca8565cfe36f1dc15935e72",
+        "rustfmt-preview": "907fe97d6afbde1eca1b34c992c76e1406d422e2e6f137813d382acec7eb4d14"
+      },
+      "expected_files": [
+        "9819d0a32d56bd339585319c80260e332779f5541fd66838ab7e016d6c814819",
+        "e1be5f5ff7f7f80ca506fb65770b759edbdc6d303781ed71c5de8ec8a8394779",
+        "1c1e704ae80126b7de34f72ea2825f7fd01736dec20732faed47374b95282fba",
+        "3441df8fb54db985f8c8a3e8356b8874a3f92cc8cca8565cfe36f1dc15935e72",
+        "907fe97d6afbde1eca1b34c992c76e1406d422e2e6f137813d382acec7eb4d14"
+      ],
+      "export_as": "RATAHQ_RUST_TOOLCHAIN_CACHE_SOURCE",
+      "description": "rustup download cache: component archives named by SHA-256, verified against the signed channel manifest above"
+    }
+  ]
+}
