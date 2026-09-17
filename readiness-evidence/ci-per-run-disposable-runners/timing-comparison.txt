@@ -1,0 +1,9 @@
+proof run 35259329715 (per-run disposable runners, cold homes, hot cache) vs baseline 35088508450 (old pool, warm shared home)
+
+job                               proof   baseline  steps(Install toolchain / audit)
+app-network-isolation               22s        18s  success
+static-and-documentation           420s       188s  success  Install-toolchain 17s (base 3s), audit 185s (base 3s)
+production-consumer                473s       598s  success  Install-toolchain 18s (base 1s)
+contextual-passport                976s      1154s  success  Install-toolchain 18s (base 1s)
+coverage                           289s      3938s  success  Install-toolchain 18s
+readiness                          788s       872s  success  Install-toolchain 20s (base 2s)

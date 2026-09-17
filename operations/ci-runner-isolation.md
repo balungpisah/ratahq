@@ -171,3 +171,43 @@ Named residual: the current pool still reuses the persistent `ci-runner` home
 the path to a per-run user/home; until that migration, RataHQ shares writable caches
 between its own runs. Operator runbook, invalidation, retention and rollback:
 `rakan/ops/ci/hot-tool-cache-runbook.md`.
+
+## Per-run disposable runners (added 2026-09-18)
+
+Each run now gets one throwaway user (`ratahq-ci-<stamp>`, `--system`, docker
+group, never sudo) with a private home, one runner dir
+(`/opt/actions-runner-ratahq-<stamp>`) seeded from the hot cache by
+`operations/ci/seed-runner-hot-cache.sh --strict`, one private `RUSTUP_HOME`
+seeded from the cache, rustup installed `--default-toolchain none` from the
+pinned rustup-init 1.29.1, one `--ephemeral` registration carrying
+`sabrang-ci-ephemeral`, a svc unit with a hardening drop-in, and full cleanup
+after the job. Lifecycle scripts:
+`operations/ci/bootstrap-ratahq-ephemeral-runner.sh` (`DRYRUN=1` stops before
+`config.sh` and removes everything it created) and
+`operations/ci/cleanup-ratahq-ephemeral-runner.sh`. Both refuse the Rakan
+runner, the old pool paths, and the cache itself as targets.
+`scripts/test_ci_ephemeral_runner_contract.sh` pins the model (protected-path
+refusal, wrong-`RUNNER_URL` refusal, strict cache resolution, no Rakan paths)
+and runs in the `static-and-documentation` job next to the hot-cache contract.
+
+Proof (2026-09-18, host `ratahq-ci-contabo-01`): Verification run
+35259329715, dispatched on `main` at `b23b6fc`, went green with all six jobs
+success, each on its own throwaway runner, each runner self-deregistering
+after its one job (`total_count` 0 in every gap and at the end), each cleanup
+printing `RATAHQ_EPHEMERAL_CLEANUP_OK` with unchanged cache identity. The
+network-free dry run (`unshare --net`) showed 3/3 hot hits, zero routes, an
+unreachable probe, and complete cleanup. Evidence:
+`readiness-evidence/ci-per-run-disposable-runners/` (job timings for the
+proof run and the 2026-09-16 old-pool baseline, dry-run transcript, contract
+transcripts, host after-state, SHA256SUMS).
+
+The persistent-`ci-runner` residual above is closed for the new path: a job
+on a per-run runner shares no writable home, cargo/rustup/npm caches, or
+Docker state with any other run. (systemd journal lines from the per-run
+units remain on the host; the runner masks tokens.)
+
+Pending removal by owner decision — the old pool stays in place untouched:
+`/opt/actions-runner-ratahq`, `/opt/ephemeral-2` … `/opt/ephemeral-6`,
+`/opt/run-ephemeral.sh`, user `ci-runner`, the weekly cron line tagged
+`ratahq-ci-weekly-prune`, and the dead unit file
+`actions.runner.sabrang-mdp-ratahq.sabrang-ci-ephemeral-ratahq-v98.service`.

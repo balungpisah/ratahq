@@ -1,0 +1,108 @@
+{
+  "evidence_object_version": "1.0.0",
+  "ledger_row": "CI runner isolation (T08) — per-run disposable migration",
+  "canonical_card": "operations/ci-runner-isolation.md",
+  "lifecycle_state_claimed": "implemented",
+  "lifecycle_states_not_claimed": [
+    "integrated",
+    "production-validated"
+  ],
+
+  "claim": "On 2026-09-18 the RataHQ verification runners on ratahq-ci-contabo-01 moved to the per-run disposable model: one throwaway user, private home, cache-seeded runner dir and RUSTUP_HOME, one --ephemeral registration, and full cleanup per job. Verification run 35259329715 (dispatched on main at b23b6fc1518e319d86fc11b2204db6df5b1539ce) completed success with all six jobs, each on its own throwaway runner; every runner self-deregistered after its one job and every cleanup removed its user, home, root, unit and staging while proving the hot cache identity unchanged. The network-free dry run seeded 3/3 pins with zero routes and cleaned up completely. The old pool and the Rakan runner were untouched. This is a claim about one proof run plus retained transcripts on the named host. It is NOT a claim that every future run will behave identically, that concurrent per-run runners were exercised (the proof ran strictly one runner at a time), or that the old pool has been removed.",
+
+  "owner": {
+    "role": "Verification owner",
+    "holder": "operator (single-person project)",
+    "separation_of_duties": "none available; the author of the scripts, the author of this evidence, and its only reviewer are the same person"
+  },
+
+  "source_identity": {
+    "repository": "ratahq",
+    "git_commit": "UNCOMMITTED AT CAPTURE — see branch ci/hot-tool-cache; scripts are operations/ci/bootstrap-ratahq-ephemeral-runner.sh, operations/ci/cleanup-ratahq-ephemeral-runner.sh, operations/ci/seed-runner-hot-cache.sh, operations/ci/hot-cache-pins.json (rustup-init 1.29.1 added), scripts/test_ci_ephemeral_runner_contract.sh",
+    "branch": "ci/hot-tool-cache",
+    "host_control_dir": "/root/ratahq-ephemeral-control/ (bootstrap, cleanup, seed, pins; host shasums in dryrun/host captures)"
+  },
+
+  "method": {
+    "contract_tests": [
+      "sh scripts/test_ci_hot_cache_contract.sh  -> RATAHQ_HOT_CACHE_CONTRACT_OK, exit 0",
+      "sh scripts/test_ci_ephemeral_runner_contract.sh  -> RATAHQ_EPHEMERAL_RUNNER_CONTRACT_OK, exit 0"
+    ],
+    "dry_run": "unshare --net env DRYRUN=1 STAMP=dryrun2 RUNNER_URL=https://github.com/sabrang-mdp/ratahq /root/ratahq-ephemeral-control/bootstrap-ratahq-ephemeral-runner.sh  -> RATAHQ_EPHEMERAL_DRYRUN_NETWORK_OK routes=0 probe=unreachable, hits=3, RATAHQ_EPHEMERAL_DRYRUN_OK, RATAHQ_EPHEMERAL_DRYRUN_CLEANUP_OK, exit 0",
+    "proof_run": [
+      "gh api repos/sabrang-mdp/ratahq/actions/runners --jq .total_count  -> 0 before and after",
+      "STAMP=<stamp> RUNNER_URL=https://github.com/sabrang-mdp/ratahq RUNNER_TOKEN=<short-lived> /root/ratahq-ephemeral-control/bootstrap-ratahq-ephemeral-runner.sh  -> RATAHQ_EPHEMERAL_RUNNER_OK hot_cache_hits=3, exit 0 (six times, one runner per job)",
+      "gh api -X POST repos/sabrang-mdp/ratahq/actions/workflows/verification.yml/dispatches -f ref=main  -> run 35259329715",
+      "STAMP=<same stamp> /root/ratahq-ephemeral-control/cleanup-ratahq-ephemeral-runner.sh  -> RATAHQ_EPHEMERAL_CLEANUP_OK, exit 0 (six times)"
+    ],
+    "per_run_stamps": [
+      {"stamp": "20260917183037", "job": "app-network-isolation"},
+      {"stamp": "20260917183750", "job": "static-and-documentation"},
+      {"stamp": "20260917184740", "job": "production-consumer"},
+      {"stamp": "20260917185644", "job": "contextual-passport"},
+      {"stamp": "20260917191501", "job": "coverage"},
+      {"stamp": "20260917192116", "job": "readiness"}
+    ]
+  },
+
+  "results": {
+    "proof_run_conclusion": "success (6/6 jobs)",
+    "job_seconds_proof_vs_baseline_35088508450": {
+      "app-network-isolation": {"proof": 22, "baseline": 18},
+      "static-and-documentation": {"proof": 420, "baseline": 188},
+      "production-consumer": {"proof": 473, "baseline": 598},
+      "contextual-passport": {"proof": 976, "baseline": 1154},
+      "coverage": {"proof": 289, "baseline": "not comparable — baseline job was cancelled after 3938s"},
+      "readiness": {"proof": 788, "baseline": 872}
+    },
+    "named_step_seconds_proof_vs_baseline": {
+      "Install pinned Rust toolchain (static-and-documentation)": {"proof": 17, "baseline": 3},
+      "Rust dependency vulnerability audit (static-and-documentation)": {"proof": 185, "baseline": 3},
+      "Install pinned Rust toolchain (other jobs, proof)": "18-20s each against 1-2s warm baselines"
+    },
+    "step_reading": "Cold disposable homes pay a one-time cargo-audit compile (185s vs 3s warm) while the seeded rustup download cache keeps toolchain installs at 17-20s. Whole-job durations stayed comparable or better except static-and-documentation, which is dominated by that cold compile.",
+    "host_after": "no ratahq-ci-* users, no /opt/actions-runner-ratahq-* roots, no per-run units, no /var/tmp staging, no RataHQ-named containers/volumes/networks; old pool paths and ci-runner user untouched (same Sep-16 mtimes); Rakan root and home present; cache list --deep verified all 3 entries (376948363 bytes); runners total_count 0"
+  },
+
+  "raw_result_location": {
+    "job_timings_proof": "readiness-evidence/ci-per-run-disposable-runners/jobs-proof-run.json (gh api runs/35259329715/jobs)",
+    "job_timings_baseline": "readiness-evidence/ci-per-run-disposable-runners/jobs-baseline.json (gh api runs/35088508450/jobs)",
+    "timing_comparison": "readiness-evidence/ci-per-run-disposable-runners/timing-comparison.txt (derived by the python3 one-liner recorded in the operator session; inputs are the two files above)",
+    "dry_run_transcript": "readiness-evidence/ci-per-run-disposable-runners/dryrun.txt (verbatim ssh capture, DRYRUN=1 under unshare --net)",
+    "contract_transcripts": "readiness-evidence/ci-per-run-disposable-runners/contract-tests.txt (verbatim local re-run)",
+    "host_after_state": "readiness-evidence/ci-per-run-disposable-runners/host-after.txt (verbatim ssh capture plus total_count)",
+    "integrity": "readiness-evidence/ci-per-run-disposable-runners/SHA256SUMS",
+    "not_retained_verbatim": "The six real-run bootstrap/cleanup transcripts were observed live (every RATAHQ_EPHEMERAL_RUNNER_OK with hot_cache_hits=3 and every RATAHQ_EPHEMERAL_CLEANUP_OK) but not redirected to files; only the dry-run transcript is verbatim. Re-running a real bootstrap solely to capture bytes would register a live runner, which is not free."
+  },
+
+  "limitations": [
+    "SINGLE-RUNNER-SEQUENTIAL PROOF. The six jobs ran strictly one runner at a time. Concurrent per-run runners (distinct stamps racing on the shared daemon) were not exercised.",
+    "DISPATCHED ON MAIN, NOT ci/hot-tool-cache. The ordered branch exists only locally and pushing is forbidden, so the owner directed the dispatch at main (recorded in the session). The proof therefore exercises the main workflow, not the uncommitted workflow edits on ci/hot-tool-cache; those edits are evidenced only by the local contract re-runs.",
+    "STALE RESIDUE WAS REMOVED BY OWNER DECISION. Cleanup for the first runner correctly refused on two 32-hour-old RataHQ-named containers and one volume orphaned by the 2026-09-16 old-pool runs; the owner approved their removal (docker rm -f / docker volume rm) before cleanup proceeded. Without that decision the new cleanup cannot print OK, by design.",
+    "BASELINE COVERAGE IS NOT COMPARABLE. Baseline run 35088508450 ended cancelled; its coverage job was cancelled after 3938s, so only the five other jobs compare.",
+    "EXTERNAL RAKAN ACTIVITY MID-SESSION. The Rakan runner root was recreated by outside activity during the proof window (inode changed between two cleanups); every per-run protected-identity check still matched within its own invocation, and no Rakan path was written by these scripts.",
+    "ONE PREFLIGHT FLAKE FOUND AND FIXED. The first real bootstrap refused on a SIGPIPE-under-pipefail race in the ldconfig check (grep -q exits early, ldconfig dies 141); the scripts now capture before grepping. The same latent pattern exists in the mirrored Rakan scripts, which were not touched.",
+    "SINGLE-PERSON REVIEW. The script author, evidence author, and reviewer are one person; no independent reviewer sampled these claims back to raw evidence."
+  ],
+
+  "reviewer": {
+    "status": "pending independent review",
+    "reviewed_by": null,
+    "reviewed_at": null,
+    "note": "No independent reviewer has sampled these claims back to raw evidence."
+  },
+
+  "capture_time": "2026-09-18",
+
+  "expiry": "next material change to the lifecycle scripts, pins, workflow, or host cache",
+
+  "expiry_detail": "This object is bound to the ci/hot-tool-cache tree and the host state captured in host-after.txt. It expires when any file under operations/ci/, scripts/test_ci_*contract.sh, .github/workflows/verification.yml, or any /var/cache/sabrang-ci/ratahq entry changes.",
+
+  "re_review_triggers": [
+    "a lifecycle script, pin, or contract test changes",
+    "verification.yml gains, loses, or renames a job or a compared step",
+    "the old pool is removed or the weekly prune line changes",
+    "concurrent per-run runners are exercised for the first time (this would strengthen the row and must be re-captured, not annotated)",
+    "an independent reviewer becomes available"
+  ]
+}

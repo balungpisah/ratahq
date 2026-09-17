@@ -1,0 +1,28 @@
+captured_at=2026-09-17T19:38:10Z host=vmi2852974
+=== per-run residue ===
+no-per-run-users
+no-per-run-roots
+no-per-run-units
+no-per-run-staging
+=== old pool (must be untouched) ===
+drwxr-x--- 6 ci-runner ci-runner 4096 Sep 16 19:32 /opt/actions-runner-ratahq
+drwxr-xr-x 6 ci-runner ci-runner 4096 Sep 16 18:30 /opt/ephemeral-2
+drwxr-xr-x 6 ci-runner ci-runner 4096 Sep 16 18:26 /opt/ephemeral-3
+drwxr-xr-x 6 ci-runner ci-runner 4096 Sep 16 19:26 /opt/ephemeral-4
+drwxr-xr-x 6 ci-runner ci-runner 4096 Sep 16 19:31 /opt/ephemeral-5
+drwxr-xr-x 6 ci-runner ci-runner 4096 Sep 16 19:13 /opt/ephemeral-6
+-rwxr-xr-x 1 root      root       561 Sep 16 18:02 /opt/run-ephemeral.sh
+uid=999(ci-runner) gid=987(ci-runner) groups=987(ci-runner),988(docker)
+=== rakan (must be present) ===
+drwxr-x--- 7 rakan-ci rakan-ci 4096 Sep 18 02:06 /home/rakan-ci
+drwxr-x--- 6 rakan-ci rakan-ci 4096 Sep 18 02:01 /opt/actions-runner-rakan
+=== cache deep ===
+actions-runner	2.337.0	file	226430031	2026-09-17T17:57:41Z	verified
+rust-toolchain-downloads	1.97.1	tree	129405100	2026-09-17T17:57:56Z	verified
+rustup-init	1.29.1	file	21113232	2026-09-17T18:16:33Z	verified
+TOOL_CACHE_LIST_OK repo=ratahq total_bytes=376948363
+=== docker ratahq-named ===
+no-containers
+no-volumes
+no-networks
+total_count=0
