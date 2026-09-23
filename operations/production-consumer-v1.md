@@ -108,10 +108,12 @@ service state; the staged exchange repeats every check. At most 16 exchanges are
 once; excess exchanges receive 429 `access-token-capacity-exhausted` and should back off.
 
 The listener closes a connection that does not deliver a complete request head within 10
-seconds. The same timer covers the idle wait for the next request on a kept-alive connection,
-so an idle keep-alive connection is closed after 10 seconds: a fronting reverse proxy must use
-an upstream (backend) keep-alive idle timeout below 10 seconds, or it may reuse a connection the
-process is closing. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two
+seconds. HTTP keep-alive is off: every response carries `Connection: close` and each connection
+serves one request. hyper's header-read timer also bounds the idle wait on a kept-alive
+connection and has no separate idle timeout, so with keep-alive on, a proxy that pools backend
+connections longer than 10 seconds (Caddy's default is about 2 minutes) could send a
+non-replayable POST on a connection the process is closing and return 502. The tradeoff is one
+TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two
 30-second service-lock waits) and at most 512 run at once; beyond either bound the request
 receives 503 `dependency-unavailable`. The request body must arrive within 15 seconds of
 admission; a body still arriving then is refused as 400 `malformed-request` and frees its slot.
