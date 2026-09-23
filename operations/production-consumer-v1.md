@@ -364,8 +364,8 @@ score or terminal attribution. Hidden control and collusion remain observational
 indistinguishable under the available inputs. Neither limitation may be hidden by deployment
 configuration, documentation, or monitoring.
 
-The following are actual release-integration requirements. Under the owner-delegated AI policy,
-external assurance is optional; local completion still requires evidence:
+The following are genuine external release-integration dependencies. Under the owner-delegated
+AI policy, external assurance is optional; local completion still requires evidence:
 
 1. Real environment deployment evidence: image registry provenance, target PostgreSQL/TLS,
    ingress, DNS, certificate, non-rollback wall-clock/time-health controls, observability,
@@ -395,8 +395,11 @@ The repository-owned preparation for those dependencies lives under
 evidence to collect, the operations agreement supplies role/rota/escalation/access/rotation/
 break-glass templates, and the governance contract supplies AI-review, custody-ceremony,
 and AI-admission records. `scripts/production-admission/check-all.sh` verifies that these
-mechanisms and templates are complete and that their tracked status remains `NOT_ADMITTED` while
-actual review, operational evidence and assignments are absent. Before applying production
+mechanisms and templates are complete and that the status ledger is consistent. The ledger's
+`ADMITTED` status is bound to the exact pinned candidate it records (source commit, image
+digest, environment); it does not cover current HEAD or any later SDK, shell or documentation
+change. Changes to a release candidate require refreshed candidate-bound evidence before
+admission may be claimed again. Before applying production
 migrations or activating the deployment, run the candidate-bound `--require-admitted` command
 in [the admission procedure](production-admission/governance.md#4-ai-release-admission), compare
 the image/config/migration digests to that evidence, and stop on any refusal or mismatch.

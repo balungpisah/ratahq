@@ -18,7 +18,14 @@ defmodule RatahqConsumer do
           cacertfile: "edge-root.crt"
         )
 
-      {:ok, page} = RatahqConsumer.Session.projection(session, subject)
+      {:ok, page} =
+        RatahqConsumer.Session.projection(session, subject,
+          owner_presentation_grant_id: grant_id,
+          purpose: "living_record",
+          recipient: recipient_id,
+          period_starts_at_unix_seconds: start,
+          period_ends_at_unix_seconds: end_
+        )
 
   See `api/production-consumer-v1/GETTING-STARTED.md` for the full
   credential-to-first-call walkthrough.

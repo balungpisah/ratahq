@@ -75,7 +75,10 @@ async fn run() -> Result<(), &'static str> {
         tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
             .await
             .map_err(|_| "upstream client thread failed")?
-            .map_err(|_| "upstream client failed")?;
+            .map_err(|error| {
+                eprintln!("ratahq-shell startup refused: {error}");
+                "startup is invalid"
+            })?;
     log(
         Level::Info,
         "startup-begin",

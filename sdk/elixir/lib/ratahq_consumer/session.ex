@@ -15,7 +15,10 @@ defmodule RatahqConsumer.Session do
 
   @refresh_skew_seconds 30
   @assertion_type "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+  # HTTP requests allow 30s; calls must outlive that plus minting slack.
+  @call_timeout 45_000
 
+  @derive {Inspect, except: [:token]}
   defstruct [:client, :token, :token_expires_at]
 
   # --- lifecycle ------------------------------------------------------------
@@ -37,7 +40,7 @@ defmodule RatahqConsumer.Session do
 
   @doc "Returns a valid bearer token, minting or refreshing as needed."
   @spec token(GenServer.server()) :: {:ok, String.t()} | {:error, Error.t()}
-  def token(session), do: GenServer.call(session, :token)
+  def token(session), do: GenServer.call(session, :token, @call_timeout)
 
   @impl true
   def handle_call(:token, _from, state) do
@@ -158,20 +161,31 @@ defmodule RatahqConsumer.Session do
   def request(session, method, path, headers \\ [], body \\ nil) do
     encoded = encode_body(body)
     headers = if encoded, do: [{"content-type", "application/json"} | headers], else: headers
-    GenServer.call(session, {:api, method, path, headers, encoded})
+    GenServer.call(session, {:api, method, path, headers, encoded}, @call_timeout)
   end
 
-  @doc "Submits a typed claim. Requires the owner presentation grant id."
-  @spec submit_typed_claim(GenServer.server(), map(), String.t(), keyword()) ::
+  @doc """
+  Submits a typed claim. The contract requires all three headers: an
+  idempotency key, the owner presentation grant id, and the expected
+  participation epoch.
+  """
+  @spec submit_typed_claim(
+          GenServer.server(),
+          map(),
+          String.t(),
+          String.t() | non_neg_integer(),
+          keyword()
+        ) ::
           {:ok, map()} | {:error, Error.t()}
-  def submit_typed_claim(session, claim, owner_presentation_grant_id, opts \\ []) do
+  def submit_typed_claim(session, claim, owner_presentation_grant_id, expected_epoch, opts \\ []) do
     request(
       session,
       :post,
       "/api/v1/contribution/typed-claims",
       [
         {"idempotency-key", Keyword.get(opts, :idempotency_key, idempotency_key())},
-        {"owner-presentation-grant-id", owner_presentation_grant_id}
+        {"owner-presentation-grant-id", owner_presentation_grant_id},
+        {"expected-participation-epoch", to_string(expected_epoch)}
       ],
       claim
     )
@@ -208,18 +222,49 @@ defmodule RatahqConsumer.Session do
     )
   end
 
-  @doc """
-  Reads one page of a subject's passport projection.
+  @purposes ~w(living_record standing_evidence safety)
 
+  @doc """
+  Reads one page of a subject's owner-presented passport projection.
+
+  `bindings` is a map or keyword with the five fields the contract requires:
+  `owner_presentation_grant_id`, `purpose` (`"living_record"`,
+  `"standing_evidence"`, or `"safety"`), `recipient`,
+  `period_starts_at_unix_seconds`, and `period_ends_at_unix_seconds`.
   Options: `:limit` (1..200), `:after_claim_id` (a `next_cursor` from a
-  previous page). Returns the decoded page — the cursor rides in the
-  response body's `next_cursor` field.
+  previous page). Returns the decoded page.
   """
-  @spec projection(GenServer.server(), String.t(), keyword()) ::
+  @spec projection(GenServer.server(), String.t(), map() | keyword(), keyword()) ::
           {:ok, map()} | {:error, Error.t()}
-  def projection(session, subject, opts \\ []) do
-    query =
-      URI.encode_query(
+  def projection(session, subject, bindings, opts \\ []) do
+    with {:ok, query} <- projection_query(bindings, opts) do
+      request(
+        session,
+        :get,
+        "/api/v1/passport/subjects/#{encode_segment(subject)}/projection?#{query}"
+      )
+    end
+  end
+
+  @projection_fields [
+    "owner_presentation_grant_id",
+    "purpose",
+    "recipient",
+    "period_starts_at_unix_seconds",
+    "period_ends_at_unix_seconds"
+  ]
+
+  defp projection_query(bindings, opts) do
+    bindings = Map.new(bindings, fn {k, v} -> {to_string(k), v} end)
+
+    with :ok <- require_fields(bindings, @projection_fields),
+         :ok <- check_purpose(bindings["purpose"]) do
+      params =
+        for field <- @projection_fields do
+          {field, to_string(Map.fetch!(bindings, field))}
+        end
+
+      optional =
         Enum.reject(
           [
             {"limit", opts |> Keyword.get(:limit) |> then(&if(&1, do: to_string(&1)))},
@@ -227,15 +272,24 @@ defmodule RatahqConsumer.Session do
           ],
           fn {_k, v} -> is_nil(v) end
         )
-      )
 
-    suffix = if query == "", do: "", else: "?" <> query
+      {:ok, URI.encode_query(params ++ optional)}
+    end
+  end
 
-    request(
-      session,
-      :get,
-      "/api/v1/passport/subjects/#{encode_segment(subject)}/projection" <> suffix
-    )
+  defp require_fields(bindings, fields) do
+    case Enum.find(fields, fn f -> is_nil(bindings[f]) or bindings[f] == "" end) do
+      nil -> :ok
+      missing -> {:error, Error.local({:missing_binding, missing})}
+    end
+  end
+
+  defp check_purpose(purpose) do
+    if to_string(purpose) in @purposes do
+      :ok
+    else
+      {:error, Error.local({:invalid_purpose, purpose})}
+    end
   end
 
   @doc "Fetches a management operation's current state."

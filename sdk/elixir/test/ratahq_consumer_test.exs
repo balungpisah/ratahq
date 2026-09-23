@@ -186,7 +186,7 @@ defmodule RatahqConsumerTest do
              Session.dispute_state(session, "claim-1")
   end
 
-  test "consequential calls send idempotency and authority headers" do
+  test "typed claims send all required headers" do
     transport = fn
       {:post, url, headers, body} ->
         if String.ends_with?(url, "/api/v1/token") do
@@ -194,6 +194,7 @@ defmodule RatahqConsumerTest do
         else
           assert {_, "key-abc"} = List.keyfind(headers, "idempotency-key", 0)
           assert {_, "grant-9"} = List.keyfind(headers, "owner-presentation-grant-id", 0)
+          assert {_, "7"} = List.keyfind(headers, "expected-participation-epoch", 0)
           assert %{"claim" => true} = :json.decode(body)
           {:ok, {200, [], ~s"{\"ok\":true}"}}
         end
@@ -202,9 +203,119 @@ defmodule RatahqConsumerTest do
     session = session(transport: transport)
 
     assert {:ok, %{"ok" => true}} =
-             Session.submit_typed_claim(session, %{"claim" => true}, "grant-9",
+             Session.submit_typed_claim(session, %{"claim" => true}, "grant-9", 7,
                idempotency_key: "key-abc"
              )
+  end
+
+  test "lifecycle events send idempotency and epoch headers" do
+    transport = fn
+      {:post, url, headers, _body} ->
+        if String.ends_with?(url, "/api/v1/token") do
+          {:ok, {200, [], @token_body}}
+        else
+          assert {_, _} = List.keyfind(headers, "idempotency-key", 0)
+          assert {_, "3"} = List.keyfind(headers, "expected-participation-epoch", 0)
+          {:ok, {200, [], ~s"{}"}}
+        end
+    end
+
+    session = session(transport: transport)
+    assert {:ok, _} = Session.submit_lifecycle_event(session, %{"kind" => "joined"}, 3)
+  end
+
+  test "projection sends all five required bindings" do
+    transport = fn
+      {:post, url, _h, _b} ->
+        if String.ends_with?(url, "/api/v1/token"),
+          do: {:ok, {200, [], @token_body}},
+          else: {:ok, {200, [], ~s"{}"}}
+
+      {:get, url, _h, _b} ->
+        for field <- [
+              "owner_presentation_grant_id=grant-1",
+              "purpose=living_record",
+              "recipient=example%3A%2F%2Froom",
+              "period_starts_at_unix_seconds=10",
+              "period_ends_at_unix_seconds=20",
+              "limit=50"
+            ] do
+          assert String.contains?(url, field), "missing query field: #{field} in #{url}"
+        end
+
+        {:ok, {200, [], ~s"{}"}}
+    end
+
+    session = session(transport: transport)
+
+    assert {:ok, _} =
+             Session.projection(
+               session,
+               "subj",
+               [
+                 owner_presentation_grant_id: "grant-1",
+                 purpose: "living_record",
+                 recipient: "example://room",
+                 period_starts_at_unix_seconds: 10,
+                 period_ends_at_unix_seconds: 20
+               ],
+               limit: 50
+             )
+  end
+
+  test "projection refuses missing or invalid bindings locally" do
+    session = session()
+
+    assert {:error, %Error{reason: {:missing_binding, "recipient"}}} =
+             Session.projection(session, "s",
+               owner_presentation_grant_id: "g",
+               purpose: "living_record",
+               period_starts_at_unix_seconds: 1,
+               period_ends_at_unix_seconds: 2
+             )
+
+    assert {:error, %Error{reason: {:invalid_purpose, "bogus"}}} =
+             Session.projection(session, "s",
+               owner_presentation_grant_id: "g",
+               purpose: "bogus",
+               recipient: "r",
+               period_starts_at_unix_seconds: 1,
+               period_ends_at_unix_seconds: 2
+             )
+  end
+
+  test "credentials and session never inspect secrets" do
+    credentials = credentials()
+    rendered = inspect(credentials)
+    refute rendered =~ Base.url_encode64(@seed, padding: false)
+    refute rendered =~ Base.encode64(@seed)
+
+    {:ok, session} =
+      Session.start_link(
+        origin: "https://x",
+        credentials: credentials,
+        transport: fn _ -> {:ok, {200, [], @token_body}} end
+      )
+
+    {:ok, token} = Session.token(session)
+    assert token =~ "rt1_"
+    refute inspect(:sys.get_state(session)) =~ token
+  end
+
+  test "calls outlive the old five-second GenServer.call default" do
+    transport = fn _ ->
+      Process.sleep(6_000)
+      {:ok, {200, [], @token_body}}
+    end
+
+    session = session(transport: transport)
+    assert {:ok, token} = Session.token(session)
+    assert token =~ "rt1_"
+  end
+
+  test "ssl_opts cannot weaken peer verification" do
+    opts = RatahqConsumer.HTTP.effective_ssl_opts(ssl_opts: [verify: :verify_none])
+    assert opts[:verify] == :verify_peer
   end
 
   test "uri-shaped identifiers encode as one path segment" do

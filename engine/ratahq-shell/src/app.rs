@@ -89,6 +89,9 @@ impl ShellState {
         if management_client.is_some() != config.operator_token.is_some() {
             return Err("management and operator token must agree");
         }
+        if management_client.is_some() && demo_routes.is_enabled() {
+            return Err("demo routes must be disabled when management is configured");
+        }
         let readiness_client = readiness_client(config.http_timeout)?;
         let readiness_url: Arc<str> =
             format!("{}/readyz", config.base_url.trim_end_matches('/')).into();
@@ -522,10 +525,16 @@ mod tests {
             operator_token: with_management.then(|| OPERATOR_TOKEN.as_bytes().to_vec()),
             http_timeout: Duration::from_millis(250),
         };
-        let state = tokio::task::spawn_blocking(move || ShellState::from_config(&config))
-            .await
-            .unwrap()
-            .unwrap();
+        let demo_routes = if with_management {
+            DemoRoutes::Disabled
+        } else {
+            DemoRoutes::Enabled
+        };
+        let state =
+            tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
+                .await
+                .unwrap()
+                .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let serve_state = state.clone();
@@ -542,6 +551,25 @@ mod tests {
             state,
             _task: task,
         }
+    }
+
+    #[test]
+    fn management_with_demo_routes_is_refused() {
+        let credential = Credential::generate("client-one", "key-one").unwrap();
+        let public = credential.public().unwrap();
+        let config = ShellConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
+            credential,
+            client_id: public.client_id,
+            key_id: public.key_id,
+            management_base_url: Some("http://127.0.0.1:1".to_owned()),
+            operator_token: Some(OPERATOR_TOKEN.as_bytes().to_vec()),
+            http_timeout: Duration::from_millis(250),
+        };
+        assert!(ShellState::from_config_with(&config, DemoRoutes::Enabled).is_err());
+        assert!(ShellState::from_config_with(&config, DemoRoutes::Disabled).is_ok());
     }
 
     fn http_client() -> reqwest::Client {
@@ -645,9 +673,10 @@ mod tests {
     #[tokio::test]
     async fn remediation_sec_13_extractor_rejections_share_the_request_id() {
         let live = spawn_shell(true).await;
+        let demo = spawn_shell(false).await;
 
         let oversized = send_problem(
-            &live,
+            &demo,
             reqwest::Method::POST,
             "/demo/contribution/typed-claims",
             |b| {
@@ -661,7 +690,7 @@ mod tests {
         assert_correlated(&oversized, 413, "payload-too-large");
 
         let encoded_path = send_problem(
-            &live,
+            &demo,
             reqwest::Method::GET,
             &format!("/demo/contribution/claims/%FF{BODY_SECRET}/dispute-state"),
             |b| b,
@@ -670,7 +699,7 @@ mod tests {
         assert_correlated(&encoded_path, 400, "malformed-request");
 
         let invalid_query = send_problem(
-            &live,
+            &demo,
             reqwest::Method::GET,
             &format!("/demo/passport/subjects/alice/projection?unexpected={BODY_SECRET}"),
             |b| b,
@@ -706,7 +735,7 @@ mod tests {
         assert_correlated(&method, 405, "method-not-allowed");
 
         let media = send_problem(
-            &live,
+            &disabled,
             reqwest::Method::POST,
             "/demo/contribution/typed-claims",
             |b| b.body(BODY_SECRET),
@@ -715,7 +744,7 @@ mod tests {
         assert_correlated(&media, 415, "unsupported-media-type");
 
         let malformed = send_problem(
-            &live,
+            &disabled,
             reqwest::Method::POST,
             "/demo/contribution/typed-claims",
             |b| {
@@ -727,7 +756,7 @@ mod tests {
         assert_correlated(&malformed, 400, "malformed-request");
 
         let idempotency = send_problem(
-            &live,
+            &disabled,
             reqwest::Method::POST,
             "/demo/contribution/typed-claims",
             |b| {
@@ -743,7 +772,7 @@ mod tests {
         assert_correlated(&idempotency, 422, "idempotency-key-invalid");
 
         let claim = send_problem(
-            &live,
+            &disabled,
             reqwest::Method::GET,
             &format!(
                 "/demo/contribution/claims/{}/dispute-state",

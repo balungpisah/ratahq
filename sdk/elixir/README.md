@@ -30,11 +30,20 @@ closed error registry, `GETTING-STARTED.md` for the onboarding ceremony.
     cacertfile: "edge-root.crt"
   )
 
-{:ok, page} = RatahqConsumer.Session.projection(session, subject, limit: 50)
+{:ok, page} =
+  RatahqConsumer.Session.projection(session, subject,
+    owner_presentation_grant_id: grant_id,
+    purpose: "living_record",
+    recipient: recipient_id,
+    period_starts_at_unix_seconds: start,
+    period_ends_at_unix_seconds: end_,
+    limit: 50
+  )
+
 {:ok, state} = RatahqConsumer.Session.dispute_state(session, claim_id)
 
 {:ok, _} =
-  RatahqConsumer.Session.submit_typed_claim(session, claim, grant_id,
+  RatahqConsumer.Session.submit_typed_claim(session, claim, grant_id, epoch,
     idempotency_key: RatahqConsumer.Session.idempotency_key()
   )
 ```

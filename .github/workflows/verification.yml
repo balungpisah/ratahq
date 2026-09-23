@@ -110,6 +110,26 @@ jobs:
           bash scripts/test_all_gates.sh
           bash scripts/test_production_docs.sh
 
+  sdk-elixir:
+    needs: app-network-isolation
+    runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+      # Digest-pinned image, read-only mount, build artifacts inside the
+      # container — no host installs and no root-owned files in the checkout.
+      - name: Elixir SDK format, compile, and tests
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/sdk/elixir:/app:ro" -w /app \
+            -e MIX_BUILD_PATH=/tmp/sdk-build -e MIX_HOME=/tmp/mix \
+            elixir:1.18@sha256:45cd5b9be69e9bf62920762c732a0b8a09c4efb91ec5c499e9c6e8a3b1de1475 \
+            sh -c 'mix format --check-formatted && mix compile --warnings-as-errors && mix test'
+
   contextual-passport:
     needs: app-network-isolation
     runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
