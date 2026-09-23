@@ -8,9 +8,14 @@ COPY engine/ ./engine/
 
 # Build every shipped binary in one locked release graph. The fixed work directory and disabled
 # incremental state keep artifacts independent of the caller's checkout path and target cache.
+# The target cache is shared by every checkout that builds on this daemon, and Cargo decides
+# freshness of workspace crates by mtime: a checkout whose files are older than another tree's
+# cached build would otherwise ship that other tree's code. Touch every workspace source first so
+# workspace crates always rebuild from this context; registry crates stay cached (hash-keyed).
 ENV CARGO_INCREMENTAL=0
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/build/engine/target,sharing=locked \
+    find engine -path engine/target -prune -o -type f -exec touch {} + && \
     cargo build --manifest-path engine/Cargo.toml --locked --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer && \
     install -D -m 0555 engine/target/release/ratahq-api /out/ratahq-api && \
     install -D -m 0555 engine/target/release/ratahq-shell /out/ratahq-shell && \
