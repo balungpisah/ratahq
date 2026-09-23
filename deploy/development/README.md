@@ -159,8 +159,15 @@ RATAHQ_SHELL_OPERATOR_TOKEN_FILE=/secure/path/operator-token \
 # Browse http://127.0.0.1:18890/operator and paste the token. It stays in that tab's session.
 ```
 
+Persist both paths in `.env` (like `RATAHQ_SHELL_CREDENTIAL`) so later compose invocations do not
+need them inline. The `shell-operator` image builds from the repository root, so sync `Dockerfile`
+and `engine/` to the host before building — the deployment checkout is a file copy, not a clone.
+
 Both files are mode 0600 and readable by uid 65532. Recreate `shell-operator` whenever `ratahq`
-is recreated, because a shared network namespace does not follow a replaced container.
+is recreated, because a shared network namespace does not follow a replaced container. Rotate the
+operator bearer by replacing the token file and recreating `shell-operator`; a restart does not
+re-read it because `.env` paths resolve at creation. To retire the console, `stop`/`rm`
+`shell-operator` — nothing else changes.
 
 Exposure: `shell-operator` listens on `0.0.0.0:8890` inside the RataHQ network namespace so the
 tunnel can reach it, which means any peer on the backend network can reach `:8890` too. Only
