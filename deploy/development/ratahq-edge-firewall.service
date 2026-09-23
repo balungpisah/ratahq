@@ -13,6 +13,14 @@
 # DOCKER-USER; the seconds between Docker publishing 80/443 at boot and this unit are covered only
 # by the provider's cloud firewall. The script runs from a root-owned copy, never from the
 # operator-writable deployment tree.
+#
+# Rollback, in this order (the unit is enabled and WantedBy docker.service, so --remove alone is
+# undone at the next Docker restart or reboot):
+#   sudo systemctl disable --now ratahq-edge-firewall.service
+#   sudo /usr/local/sbin/ratahq-apply-edge-firewall --remove
+# There is deliberately no ExecStop running --remove: PartOf= stops this unit whenever Docker
+# stops or restarts, and containers can keep serving across a Docker restart, so removing the
+# chain on stop would open the edge on every Docker restart.
 [Unit]
 Description=RataHQ development edge allowlist (tcp/80, tcp/443, udp/443)
 After=docker.service

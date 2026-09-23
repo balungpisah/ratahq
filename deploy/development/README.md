@@ -585,28 +585,52 @@ the original conntrack direction and original destination port 80/443: replies t
 (Alertmanager to Telegram, image pulls) and container-to-container traffic are never touched, and
 traffic from the host itself or its containers to the public address does not arrive on the public
 interface. Sources in `/etc/ratahq/edge-allowlist` (format: `edge-allowlist.example`; root-owned,
-not group/world-writable; wildcards refused) are let through; everything else is dropped. A
-missing or invalid allowlist installs the chain with no allowed source and exits 1, so the failure
-mode is a closed edge. The script is idempotent (`iptables-restore --noflush` rebuilds the chain
-atomically; jumps are inserted only when absent), prints `EDGE_FIREWALL_OK` or
-`EDGE_FIREWALL_REFUSED`, has `--dry-run`, and `--remove` for rollback.
+not group/world-writable) are let through; everything else is dropped. Wildcards are refused, and
+so are prefixes wider than `/8` (IPv4) or `/32` (IPv6), since `0.0.0.0/1` plus `128.0.0.0/1` is
+the whole internet, and loopback, link-local and multicast networks. A missing or invalid
+allowlist installs the chain with no allowed source and exits 1, so the failure mode is a closed
+edge. An interface that does not exist (`ip link show dev`) is refused before any rule changes: a
+typo would otherwise exempt every real packet. The script is idempotent (`iptables-restore
+--noflush` rebuilds the chain atomically; jumps are inserted only when absent), prints
+`EDGE_FIREWALL_OK` or `EDGE_FIREWALL_REFUSED`, and has `--dry-run` and `--remove`.
 
 `ratahq-edge-firewall.service` re-applies it at boot and whenever `docker.service` restarts; its
 header carries the install commands. It runs from a root-owned copy in `/usr/local/sbin`, never
 from this operator-writable tree. At boot there are a few seconds between Docker publishing the
 ports and the unit running; the cloud firewall covers that window.
 
-Verify on the host, and from a machine that is not on the allowlist:
+Rollback, in this order (the unit is enabled and `WantedBy=docker.service`, so `--remove` alone is
+undone at the next Docker restart or reboot):
+
+```sh
+sudo systemctl disable --now ratahq-edge-firewall.service
+sudo /usr/local/sbin/ratahq-apply-edge-firewall --remove   # EDGE_FIREWALL_REMOVED
+```
+
+The unit deliberately has no `ExecStop` that removes the chain: through `PartOf=` it is stopped
+whenever Docker stops or restarts, and containers can keep serving while Docker restarts, so a
+removing `ExecStop` would open the edge on every Docker restart.
+
+Verify on the host, and from a machine that is not on the allowlist and has both IPv4 and IPv6
+connectivity (the two families are filtered by different hooks, so probe both public addresses):
 
 ```sh
 sudo python3 ../../scripts/development/check-firewall-posture.py --host   # EDGE_FIREWALL_POSTURE_OK
-python3 scripts/development/check-firewall-posture.py --expect-closed 154.26.135.242   # EDGE_CLOSED_OK
+python3 scripts/development/check-firewall-posture.py \
+    --expect-closed 154.26.135.242 2407:3640:2268:1319::1   # EDGE_CLOSED_OK
 ```
 
+`--expect-closed` exits 2 (`EDGE_FIREWALL_POSTURE_INCONCLUSIVE`) when the probe cannot leave the
+machine (no route for that family); that is not a pass. A vantage point whose IPv6 is silently
+broken upstream looks like a DROP, so confirm it has working IPv6 first (e.g. `curl -6
+https://example.com`).
+
 `--host` refuses unless the chain is the first rule of `INPUT` and `DOCKER-USER` (and
-`DOCKER-USER` first in `FORWARD`), exempts only non-public interfaces, ends every edge port in
-`DROP`, and admits no source outside the allowlist; it also refuses any other Docker port
-published on a non-loopback address. `scripts/development/test-edge-firewall.sh` proves the
+`DOCKER-USER` first in `FORWARD`) and contains exactly the rules the apply script renders: the
+exemption for every interface except the public one (`--interface`, else the IPv4 default-route
+interface), per edge port allow rules for allowlisted sources followed by the `DROP`, then the
+final `RETURN`. Any other rule in the chain, in either family, is refused. It also refuses any
+other Docker port (or port range) published on a non-loopback address. `scripts/development/test-edge-firewall.sh` proves the
 behaviour in a disposable privileged Ubuntu 24.04 network-namespace simulation.
 
 Known limit: IPv6 clients reach Caddy through `docker-proxy`, so Caddy (and the shell's demo rate

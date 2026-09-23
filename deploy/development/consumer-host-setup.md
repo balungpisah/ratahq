@@ -7,7 +7,8 @@ firewall (`ratahq-dev`, SSH accept only), and the host allowlist
 drops 80/443 on the public interface from every source it does not list. A remote workload host
 must be added to that allowlist (and to the cloud firewall) before it can connect. Verify rather
 than assume: an external `curl -k --max-time 10 https://154.26.135.242/readyz` from an unlisted
-address must time out (`check-firewall-posture.py --expect-closed 154.26.135.242`),
+address must time out on both public addresses, IPv4 and IPv6
+(`check-firewall-posture.py --expect-closed 154.26.135.242 2407:3640:2268:1319::1`),
 `check-firewall-posture.py --host` must pass on the host, and `cntb get firewall-rules` on the
 attached firewall must show only the SSH accept rule. This sentence was untrue between 2026-09-02 and
 2026-09-07, when the edge answered `/readyz` to the open internet. The

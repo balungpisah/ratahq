@@ -219,11 +219,12 @@ was open to the internet for five days while four documents said it was not:
 ```sh
 python3 scripts/development/check-firewall-posture.py --firewall sabrang-development   # Hetzner cloud firewall
 sudo python3 scripts/development/check-firewall-posture.py --host                     # on the host: allowlist chain
-python3 scripts/development/check-firewall-posture.py --expect-closed <public-ip>     # from an unlisted machine
+python3 scripts/development/check-firewall-posture.py --expect-closed <public-ipv4> <public-ipv6>  # from an unlisted machine
 ```
 
 The host layer is `apply-edge-firewall.sh` with `ratahq-edge-firewall.service`
-(`deploy/development/README.md`, "Host edge firewall").
+(`deploy/development/README.md`, "Host edge firewall", which also gives the rollback order:
+disable the unit first, then `--remove`).
 
 `FIREWALL_POSTURE_OK` (or, on the Contabo host, `EDGE_FIREWALL_POSTURE_OK` and `EDGE_CLOSED_OK`)
 and `DEPLOYED_CONTRACT_OK` together mean the deployed image really
