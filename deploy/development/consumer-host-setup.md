@@ -1,11 +1,15 @@
 # Consumer host setup for Raya and Rakan
 
 RataHQ answers only under `ratahq.internal`, served from Contabo `154.26.135.242`.
-It has no publicly reachable HTTP or HTTPS port: the Contabo cloud firewall
-(`ratahq-dev`, SSH accept only) drops 80/443 from anywhere else. Verify rather
-than assume: an external `curl -k --max-time 10 https://154.26.135.242/readyz`
-must time out, and `cntb get firewall-rules` on the attached firewall must show
-only the SSH accept rule. This sentence was untrue between 2026-09-02 and
+It has no publicly reachable HTTP or HTTPS port. Two layers enforce that: the Contabo cloud
+firewall (`ratahq-dev`, SSH accept only), and the host allowlist
+(`/etc/ratahq/edge-allowlist`, applied by `scripts/development/apply-edge-firewall.sh`), which
+drops 80/443 on the public interface from every source it does not list. A remote workload host
+must be added to that allowlist (and to the cloud firewall) before it can connect. Verify rather
+than assume: an external `curl -k --max-time 10 https://154.26.135.242/readyz` from an unlisted
+address must time out (`check-firewall-posture.py --expect-closed 154.26.135.242`),
+`check-firewall-posture.py --host` must pass on the host, and `cntb get firewall-rules` on the
+attached firewall must show only the SSH accept rule. This sentence was untrue between 2026-09-02 and
 2026-09-07, when the edge answered `/readyz` to the open internet. The
 certificate comes from Caddy's local CA; the root is
 `runtime/edge-root.crt` beside the deployment (public material, not a secret).
