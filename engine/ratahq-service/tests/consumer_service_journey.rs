@@ -2902,3 +2902,86 @@ async fn lifecycle_history_per_claim_is_bounded() {
         ratahq_service::consumer::MAX_LIFECYCLE_EVENTS_PER_CLAIM
     );
 }
+
+#[tokio::test]
+async fn lifecycle_identifiers_share_the_claim_id_bound() {
+    let (mut service, token) = onboarded().await;
+    admit_claim(&mut service, &token, "claim-identifier-bounds").await;
+    admit_claim(&mut service, &token, "claim-identifier-replacement").await;
+    let long_target = "t".repeat(1100);
+    for (label, event_id, target, kind, replacement) in [
+        (
+            "event-id-129",
+            "e".repeat(129),
+            "claim-identifier-bounds",
+            ContributionLifecycleKind::Dispute,
+            None,
+        ),
+        (
+            "target-1100",
+            "event-long-target".to_owned(),
+            long_target.as_str(),
+            ContributionLifecycleKind::Dispute,
+            None,
+        ),
+        (
+            "replacement-control",
+            "event-control-replacement".to_owned(),
+            "claim-identifier-bounds",
+            ContributionLifecycleKind::Supersession,
+            Some("claim\u{7}replacement".to_owned()),
+        ),
+        (
+            "replacement-129",
+            "event-long-replacement".to_owned(),
+            "claim-identifier-bounds",
+            ContributionLifecycleKind::Supersession,
+            Some("r".repeat(129)),
+        ),
+    ] {
+        let refused = service
+            .submit_contribution_lifecycle_event(
+                &token,
+                SubmitLifecycleEventCommand {
+                    idempotency_key: command_key(label),
+                    created_at_unix_seconds: NOW,
+                    expected_participation_epoch: 1,
+                    event: ContributionLifecycleEvent {
+                        event_id,
+                        target_claim_id: target.to_owned(),
+                        kind,
+                        actor: "actor".to_owned(),
+                        reason: "audit".to_owned(),
+                        occurred_at_unix_seconds: NOW,
+                        replacement_claim_id: replacement,
+                    },
+                },
+                NOW,
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ServiceError::ConsumerRefused {
+                    code: "typed-claim-invalid",
+                    ..
+                })
+            ),
+            "{label}: {refused:?}"
+        );
+    }
+    assert!(!service.is_poisoned());
+    // The 128-byte boundary itself is accepted.
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            &"e".repeat(128),
+            "claim-identifier-bounds",
+            ContributionLifecycleKind::Supersession,
+            Some("claim-identifier-replacement".to_owned()),
+        )
+        .await,
+        ContributionClaimState::Superseded
+    );
+}

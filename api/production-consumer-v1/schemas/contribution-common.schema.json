@@ -7,6 +7,11 @@
       "minLength": 1,
       "maxLength": 2048
     },
+    "claimIdentifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
     "period": {
       "type": "object",
       "additionalProperties": false,
@@ -74,10 +79,10 @@
       ],
       "properties": {
         "event_id": {
-          "$ref": "#/$defs/nonEmpty"
+          "$ref": "#/$defs/claimIdentifier"
         },
         "target_claim_id": {
-          "$ref": "#/$defs/nonEmpty"
+          "$ref": "#/$defs/claimIdentifier"
         },
         "kind": {
           "enum": [
@@ -105,7 +110,8 @@
             "string",
             "null"
           ],
-          "maxLength": 2048
+          "minLength": 1,
+          "maxLength": 128
         }
       }
     }

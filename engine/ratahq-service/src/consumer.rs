@@ -2014,9 +2014,18 @@ impl std::io::Write for BoundedJsonSize {
 }
 
 fn validate_lifecycle_event(event: &ContributionLifecycleEvent) -> Result<(), ServiceError> {
+    // Identifiers become store keys, so they share the admitted claim_id bound rather than the
+    // free-text bound; a longer value would otherwise surface as a store refusal (503).
     for (field, value) in [
         ("event_id", event.event_id.as_str()),
         ("target_claim_id", event.target_claim_id.as_str()),
+    ] {
+        validate_text(field, value, 128)?;
+    }
+    if let Some(replacement_claim_id) = &event.replacement_claim_id {
+        validate_text("replacement_claim_id", replacement_claim_id, 128)?;
+    }
+    for (field, value) in [
         ("actor", event.actor.as_str()),
         ("reason", event.reason.as_str()),
     ] {
