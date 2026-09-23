@@ -27,6 +27,11 @@ use url::Url;
 
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Largest credential or prepared-onboarding file the client reads. Both are a few hundred
+/// bytes; the cap only stops a wrong path (a device, a runaway file) from being read without
+/// end.
+pub const MAX_LOCAL_FILE_BYTES: u64 = 64 * 1024;
+
 /// Refresh the cached bearer token this many seconds before `expires_at`.
 /// Tokens are short-lived workload credentials; cutting over early keeps a
 /// token valid for the whole request it authorizes.
@@ -84,6 +89,8 @@ pub enum Error {
     ResponseJson,
     #[error("RataHQ response exceeded the client limit")]
     ResponseTooLarge,
+    #[error("local file exceeded the client limit of {limit} bytes")]
+    LocalFileTooLarge { limit: u64 },
 }
 
 fn format_optional(prefix: &str, value: Option<&str>) -> String {
@@ -169,7 +176,7 @@ impl Credential {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let bytes = std::fs::read(path)?;
+        let bytes = read_local_file(std::fs::File::open(path)?)?;
         let value: Self = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidCredential)?;
         value.signing_key()?;
         Ok(value)
@@ -206,6 +213,21 @@ impl Credential {
             URL_SAFE_NO_PAD.encode(signature.to_bytes())
         ))
     }
+}
+
+/// Read at most `limit` bytes; `Ok(None)` when the source holds more.
+fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+fn read_local_file(file: std::fs::File) -> Result<Vec<u8>, Error> {
+    read_bounded(file, MAX_LOCAL_FILE_BYTES)?.ok_or(Error::LocalFileTooLarge {
+        limit: MAX_LOCAL_FILE_BYTES,
+    })
 }
 
 fn random_id() -> Result<String, Error> {
@@ -296,7 +318,7 @@ impl PreparedOnboarding {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let bytes = std::fs::read(path)?;
+        let bytes = read_local_file(std::fs::File::open(path)?)?;
         let record: PreparedOnboardingRecord =
             serde_json::from_slice(&bytes).map_err(|_| Error::InvalidPreparedOnboarding)?;
         if record.schema != PREPARED_ONBOARDING_SCHEMA {
@@ -1335,6 +1357,46 @@ mod tests {
                 .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
             "the redirect target received a connection"
         );
+    }
+
+    /// Finding 8: credential and prepared-onboarding reads are bounded; an oversized file is
+    /// a typed refusal rather than an unbounded read.
+    #[test]
+    fn oversized_local_files_are_refused_typed() {
+        let path =
+            std::env::temp_dir().join(format!("ratahq-oversized-{}.json", random_id().unwrap()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).unwrap();
+        file.write_all(&vec![
+            b' ';
+            usize::try_from(MAX_LOCAL_FILE_BYTES).unwrap() + 1
+        ])
+        .unwrap();
+        drop(file);
+        assert!(matches!(
+            Credential::load(&path),
+            Err(Error::LocalFileTooLarge { limit }) if limit == MAX_LOCAL_FILE_BYTES
+        ));
+        assert!(matches!(
+            PreparedOnboarding::load(&path),
+            Err(Error::LocalFileTooLarge { limit }) if limit == MAX_LOCAL_FILE_BYTES
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endless_local_file_is_refused_typed() {
+        assert!(matches!(
+            PreparedOnboarding::load("/dev/zero"),
+            Err(Error::LocalFileTooLarge { .. })
+        ));
     }
 
     /// Finding 5: problem `code`/`detail` are server-controlled and reach the terminal through

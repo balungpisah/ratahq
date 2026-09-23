@@ -8,7 +8,11 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]\n  ratahq-consumer manage-client-lifecycle --base-url <origin> --credential <file> --client-id <id> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get-client-lifecycle-operation --base-url <origin> --credential <file> --operation-id <id>\n  ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]\n  ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>\n  ratahq-consumer get-passport-projection --base-url <origin> --credential <file> --subject <id> --owner-presentation-grant-id <id> --purpose <purpose> --recipient <id> --period-start <unix> --period-end <unix> [--after-claim-id <id>] [--limit <1..200>]\n  ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only this root for the origin (private edge)\n\n--base-url is https://host[:port], or http:// to a loopback host (tunnel or local proxy), written canonically. --token-audience defaults to <base-url>/api/v1/token; with an https base URL it must be that same endpoint, and only a loopback base URL may name the public edge it tunnels to.\n\nOnboard writes <credential>.onboard.<application-id>.json (or --prepared-request) before HTTP so a lost response can be retried after process restart without changing the service fingerprint. Keep that file until the operation is observed.\n";
+/// Largest request body read from --input (file or stdin). The service accepts at most
+/// 1 MiB per command; this generous cap only stops an endless source such as /dev/zero.
+const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+
+const USAGE: &str = "usage:\n  ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>\n  ratahq-consumer key public --credential <file>\n  ratahq-consumer onboard --base-url <origin> --token-audience <https-url> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]\n  ratahq-consumer manage-client-lifecycle --base-url <origin> --credential <file> --client-id <id> --input <file|-> [--idempotency-key <key>]\n  ratahq-consumer get-client-lifecycle-operation --base-url <origin> --credential <file> --operation-id <id>\n  ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]\n  ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]\n  ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>\n  ratahq-consumer get-passport-projection --base-url <origin> --credential <file> --subject <id> --owner-presentation-grant-id <id> --purpose <purpose> --recipient <id> --period-start <unix> --period-end <unix> [--after-claim-id <id>] [--limit <1..200>]\n  ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>\n\nenvironment:\n  RATAHQ_EDGE_ROOT=<pem>  trust only this root for the origin (private edge)\n\n--base-url is https://host[:port], or http:// to a loopback host (tunnel or local proxy), written canonically. --token-audience defaults to <base-url>/api/v1/token; with an https base URL it must be that same endpoint, and only a loopback base URL may name the public edge it tunnels to.\n\n--input (file or - for stdin) is read up to 4 MiB; credential and prepared-request files up to 64 KiB.\n\nOnboard writes <credential>.onboard.<application-id>.json (or --prepared-request) before HTTP so a lost response can be retried after process restart without changing the service fingerprint. Keep that file until the operation is observed.\n";
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run(
@@ -166,15 +170,20 @@ fn read_json_input(
     stdin: &mut impl Read,
 ) -> Result<Value, String> {
     let input = req(flags, "input")?;
-    let mut data = String::new();
-    if input == "-" {
-        stdin
-            .read_to_string(&mut data)
-            .map_err(|_| "input read failed".to_string())?;
+    let mut data = Vec::new();
+    let read = if input == "-" {
+        stdin.take(MAX_INPUT_BYTES + 1).read_to_end(&mut data)
     } else {
-        data = std::fs::read_to_string(input).map_err(|_| "input read failed".to_string())?;
+        std::fs::File::open(input)
+            .and_then(|file| file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut data))
+    };
+    read.map_err(|_| "input read failed".to_string())?;
+    if data.len() as u64 > MAX_INPUT_BYTES {
+        return Err(format!(
+            "input exceeds the client limit of {MAX_INPUT_BYTES} bytes"
+        ));
     }
-    serde_json::from_str(&data).map_err(|_| "input is not valid JSON".to_string())
+    serde_json::from_slice(&data).map_err(|_| "input is not valid JSON".to_string())
 }
 struct FlagContract {
     required: &'static [&'static str],
@@ -431,6 +440,69 @@ mod tests {
         )
         .unwrap();
         stream.write_all(&bytes).unwrap();
+    }
+
+    /// Finding 8: --input is read through a cap from stdin and from files.
+    #[test]
+    fn oversized_input_is_refused_before_credential_or_transport() {
+        let oversized = usize::try_from(MAX_INPUT_BYTES).unwrap() + 1;
+        let args: Vec<String> = [
+            "submit-lifecycle-event",
+            "--base-url",
+            "http://127.0.0.1:1",
+            "--credential",
+            "missing.json",
+            "--input",
+            "-",
+            "--expected-participation-epoch",
+            "1",
+        ]
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect();
+        let mut input = std::io::repeat(b' ').take(u64::try_from(oversized).unwrap() + 1);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(&args, &mut input, &mut out, &mut err), 1);
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("input exceeds the client limit"), "{err}");
+
+        let path =
+            std::env::temp_dir().join(format!("ratahq-cli-oversized-{}.json", std::process::id()));
+        std::fs::write(&path, vec![b' '; oversized]).unwrap();
+        let (code, out, err) = run_args(&[
+            "submit-lifecycle-event",
+            "--base-url",
+            "http://127.0.0.1:1",
+            "--credential",
+            "missing.json",
+            "--input",
+            path.to_str().unwrap(),
+            "--expected-participation-epoch",
+            "1",
+        ]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(code, 1, "{err}");
+        assert!(out.is_empty());
+        assert!(err.contains("input exceeds the client limit"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endless_input_file_is_refused() {
+        let (code, _, err) = run_args(&[
+            "submit-lifecycle-event",
+            "--base-url",
+            "http://127.0.0.1:1",
+            "--credential",
+            "missing.json",
+            "--input",
+            "/dev/zero",
+            "--expected-participation-epoch",
+            "1",
+        ]);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("input exceeds the client limit"), "{err}");
     }
 
     #[test]
