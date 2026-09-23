@@ -12,11 +12,39 @@ name: sabrang-development
 #   credential path in RATAHQ_SHELL_CREDENTIAL. Operator shell env is not required
 #   for `docker compose config`.
 #   ALERTMANAGER_CONFIG remains optional (repository silent receiver by default).
+#   RATAHQ_IMAGE / RATAHQ_SHELL_IMAGE are optional: unset builds and runs the local
+#   ratahq:development / ratahq-shell:development tags. A host that runs a released image sets
+#   them in its .env to the signed digest (for example
+#   RATAHQ_IMAGE=ghcr.io/sabrang-mdp/ratahq@sha256:...), so the deployed compose.yaml stays
+#   byte-identical to this file. Never `docker compose build` with a digest reference set.
+#
+# Third-party images are pinned by the multi-arch index digest their tag resolved to on the date in
+# the comment (`docker buildx imagetools inspect <tag>`). Re-pin deliberately; never float a tag.
 
 services:
   postgres:
-    image: postgres:17-bookworm
+    # postgres:17-bookworm (PG 17.11-1.pgdg12+2), resolved 2026-09-24.
+    image: postgres:17-bookworm@sha256:639ab7ceb90e13123085b741fb31ef493fba25463002f6da665352e7b534b652
     restart: unless-stopped
+    # The entrypoint starts as root, fixes ownership and mode of the data directory and socket
+    # directory, then drops to the postgres user with gosu. Those five capabilities are exactly what
+    # that handoff needs on first init and on every restart of an existing volume (verified with
+    # CHOWN/SETUID/SETGID alone: a restart fails on chmod/find of the 0700 data directory).
+    # DAC_READ_SEARCH is the read-only subset of DAC_OVERRIDE and suffices.
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /var/run/postgresql:rw,nosuid,nodev,size=1m
+      - /tmp:rw,nosuid,nodev,size=16m
     # The host has 4 GB and no swap: every service declares a ceiling so a runaway tenant is
     # killed inside its own cgroup instead of the kernel choosing a victim. Ceilings sum to
     # ~3.1 GB; measured steady-state use is an order of magnitude lower.
@@ -55,8 +83,15 @@ services:
   migrate:
     build:
       context: ../..
-    image: ratahq:development
+    image: ${RATAHQ_IMAGE:-ratahq:development}
     command: ["--migrate-only"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
     environment:
       RATAHQ_DATABASE_URL: postgresql://ratahq_migration:${RATAHQ_MIGRATION_PASSWORD:?set RATAHQ_MIGRATION_PASSWORD}@postgres:5432/ratahq
     depends_on:
@@ -67,7 +102,15 @@ services:
     restart: "no"
 
   grant-runtime:
-    image: postgres:17-bookworm
+    # Same pinned image as postgres; only psql runs here, so it keeps no capability at all.
+    image: postgres:17-bookworm@sha256:639ab7ceb90e13123085b741fb31ef493fba25463002f6da665352e7b534b652
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
     command:
       - sh
       - -ec
@@ -89,7 +132,7 @@ services:
     restart: "no"
 
   ratahq:
-    image: ratahq:development
+    image: ${RATAHQ_IMAGE:-ratahq:development}
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -122,13 +165,15 @@ services:
       - backend
 
   prometheus:
-    image: prom/prometheus:v3.5.0
+    # prom/prometheus:v3.5.0, resolved 2026-09-24.
+    image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
     restart: unless-stopped
+    # No --web.enable-lifecycle: any backend peer could otherwise POST /-/quit or /-/reload.
+    # Reload the rules or configuration with `docker compose restart prometheus`.
     command:
       - --config.file=/etc/prometheus/prometheus.yaml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time=15d
-      - --web.enable-lifecycle
     read_only: true
     cap_drop:
       - ALL
@@ -154,10 +199,13 @@ services:
       retries: 12
       start_period: 5s
     networks:
+      # backend to scrape ratahq:8791; observability to reach Alertmanager.
       - backend
+      - observability
 
   alertmanager:
-    image: prom/alertmanager:v0.28.1
+    # prom/alertmanager:v0.28.1, resolved 2026-09-24.
+    image: prom/alertmanager:v0.28.1@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba
     restart: unless-stopped
     command:
       - --config.file=/etc/alertmanager/alertmanager.yaml
@@ -182,16 +230,48 @@ services:
       timeout: 3s
       retries: 12
       start_period: 5s
+    # Its v2 API (silences, alert injection) is unauthenticated, so only Prometheus may reach it:
+    # `observability` is internal and holds just Prometheus and Alertmanager; `alert-egress` is
+    # Alertmanager's own route to the paging API. Neither Caddy nor the shell nor RataHQ shares a
+    # network with it, and it publishes no port.
     networks:
-      - backend
-      # Egress only, for the paging API; Alertmanager publishes no port and Caddy has no route to it.
-      - edge
+      - observability
+      - alert-egress
+
+  caddy-volumes:
+    # One-shot: hand the two Caddy volumes to the unprivileged Caddy uid. A fresh named volume is
+    # root-owned (it copies the image directory), and volumes written by the earlier root Caddy are
+    # root-owned too; this converges both and is a no-op afterwards. No network, no other capability.
+    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - find /data /config ! -user 65533 -exec chown -h 65533:65533 {} +
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_READ_SEARCH
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: "no"
 
   caddy:
-    image: caddy:2.10-alpine
+    # caddy:2.10-alpine, resolved 2026-09-24.
+    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
     restart: unless-stopped
-    # Caddy runs as root in its image and binds 80/443; that single capability is the only one
-    # it keeps. Certificates and autosave config live on the two named volumes.
+    # Unprivileged: uid 65533 owns only the two named volumes (certificates, local CA, autosave
+    # config). The per-container sysctl is what lets it bind 80/443. NET_BIND_SERVICE stays in the
+    # bounding set only because the image's /usr/bin/caddy carries the file capability
+    # cap_net_bind_service=ep: without it in the bounding set the kernel refuses to exec the binary
+    # ("operation not permitted"). It is the single capability the process holds, as under root.
+    user: "65533:65533"
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
     read_only: true
     cap_drop:
       - ALL
@@ -214,6 +294,8 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     depends_on:
+      caddy-volumes:
+        condition: service_completed_successfully
       ratahq:
         condition: service_healthy
     networks:
@@ -227,7 +309,7 @@ services:
       context: ../..
       dockerfile: Dockerfile
       target: shell
-    image: ratahq-shell:development
+    image: ${RATAHQ_SHELL_IMAGE:-ratahq-shell:development}
     restart: unless-stopped
     read_only: true
     cap_drop:
@@ -266,6 +348,9 @@ networks:
   backend:
     internal: true
   edge:
+  observability:
+    internal: true
+  alert-egress:
 
 volumes:
   postgres-data:
