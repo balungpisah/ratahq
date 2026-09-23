@@ -17,6 +17,10 @@
 # `backup-postgres.sh` is a Linux host script (flock, GNU stat), so it runs inside a small Linux
 # tool container that talks to the host Docker daemon over the socket. `rehearse-restore.sh` runs
 # on this host. Nothing here touches a real backup directory, a real identity, or a real stack.
+# Runtime material (custody key, genesis plan, management bootstrap) is minted fresh by
+# `ratahq-api init` for this run only, as local-stack.sh does; deploy/development/runtime/ is never
+# read. The scratch tree is private to this user (directories 0700, secrets 0600 owned by the
+# service uid), and cleanup removes only the containers and networks this run created.
 #
 # Usage:
 #   scripts/development/drill-backup-restore.sh [--evidence-dir DIR] [--keep]
@@ -70,33 +74,101 @@ cleanup() {
         note "keeping $scratch and project $project (--keep)"
         exit "$status"
     fi
-    docker rm -f "$tools" >/dev/null 2>&1 || true
+    docker rm -f "$tools" "$project-helper" >/dev/null 2>&1 || true
     if [[ -f $compose_dir/compose.yaml ]]; then
         compose down -v --remove-orphans >/dev/null 2>&1 || true
     fi
-    # Anything the injected-cleanup-failure rehearsal deliberately left behind.
-    for container in $(docker ps -aq --filter "name=ratahq-rehearsal-"); do
-        docker rm -f -v "$container" >/dev/null 2>&1 || true
-    done
-    for network in $(docker network ls -q --filter "name=ratahq-rehearsal-"); do
-        docker network rm "$network" >/dev/null 2>&1 || true
-    done
+    # Only what this run's injected-cleanup-failure rehearsal deliberately left behind, by the
+    # exact names its record reports. Other rehearsals on this daemon are not ours to remove.
+    if [[ -s $inject_record ]]; then
+        remove_rehearsal_residue "$(jq -r '.residue[]? // empty' "$inject_record" 2>/dev/null | head -1)"
+    fi
+    # init may have failed with the bootstrap directory still owned by the service uid.
+    if [[ -d $scratch/bootstrap ]]; then
+        docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$scratch/bootstrap:/bootstrap" \
+            ratahq:development -ec 'chown -R "$1:$2" /bootstrap' sh "$(id -u)" "$(id -g)" >/dev/null 2>&1 || true
+    fi
     rm -rf -- "$scratch"
     exit "$status"
 }
+# `injected:ratahq-rehearsal-app-<suffix>` names one rehearsal; remove its app, database and network.
+remove_rehearsal_residue() {
+    local app=${1#injected:} suffix
+    [[ $app == ratahq-rehearsal-app-* ]] || return 0
+    suffix=${app#ratahq-rehearsal-app-}
+    [[ $suffix =~ ^[0-9a-f]{8}$ ]] || return 0
+    docker rm -f -v "ratahq-rehearsal-app-$suffix" "ratahq-rehearsal-pg-$suffix" >/dev/null 2>&1 || true
+    docker network rm "ratahq-rehearsal-$suffix" >/dev/null 2>&1 || true
+}
+inject_record=$scratch/restore-inject.json
 trap cleanup EXIT
 
 # ---------------------------------------------------------------------------------------------
 # Disposable stack: the development compose contract minus edge/observability services.
 # ---------------------------------------------------------------------------------------------
-mkdir -p "$compose_dir/runtime" "$compose_dir/sql" "$backup_dir"
-cp "$repo"/deploy/development/runtime/{runtime.json,genesis-plan.json,custody.json,management-bootstrap.json} "$compose_dir/runtime/"
+mkdir -p "$compose_dir/sql" "$backup_dir" "$scratch/bootstrap"
 cp "$repo/deploy/development/create-runtime-role.sh" "$compose_dir/create-runtime-role.sh"
 cp "$repo/deploy/sql/least-privilege.sql.example" "$compose_dir/sql/least-privilege.sql.example"
-# Containers run as unprivileged users and must read (and, for the init script, execute) these
-# fixture copies; the backup directory and the age identity stay private to this user.
-chmod 755 "$scratch" "$compose_dir" "$compose_dir/runtime" "$compose_dir/sql" "$compose_dir/create-runtime-role.sh"
-chmod 644 "$compose_dir"/runtime/* "$compose_dir/sql/least-privilege.sql.example"
+# Every directory is private to this user. Containers reach files through single-file bind mounts,
+# which do not traverse these directories, so only the files themselves need to be readable by the
+# container uid: the tracked, nonsecret role script (executed by the postgres uid) and grant SQL.
+chmod 700 "$scratch" "$compose_dir" "$compose_dir/sql" "$backup_dir"
+chmod 755 "$compose_dir/create-runtime-role.sh"
+chmod 644 "$compose_dir/sql/least-privilege.sql.example"
+
+# Throwaway runtime material for this run, minted as local-stack.sh does. init refuses an existing
+# output directory, so it writes into a fresh child of a service-owned parent.
+helper() { docker run --rm --name "$project-helper" --network none "$@"; }
+helper --user 0:0 --entrypoint /bin/sh -v "$scratch/bootstrap:/bootstrap" ratahq:development \
+    -ec 'chown 65532:65532 /bootstrap; chmod 700 /bootstrap' >/dev/null
+helper --user 65532:65532 -v "$scratch/bootstrap:/bootstrap" ratahq:development \
+    init --directory /bootstrap/runtime --public-origin https://ratahq-drill.invalid --listen 0.0.0.0:8791 >/dev/null \
+    || refuse "ratahq-api init failed; is ratahq:development current?"
+# Keep only what the stack mounts. The custody key and management bootstrap stay 0600 and owned by
+# the service uid; runtime.json and genesis-plan.json are nonsecret and must be hashed by this user
+# (backup manifest, rehearsal compatibility). The drill never onboards, so the credentials init
+# also wrote are deleted rather than left in /tmp.
+helper --user 0:0 --entrypoint /bin/sh -v "$scratch/bootstrap:/bootstrap" ratahq:development -ec '
+    cd /bootstrap/runtime
+    rm -f manager-credential.json demo-credential.json bootstrap-summary.json
+    chown 65532:65532 custody.json management-bootstrap.json
+    chmod 0600 custody.json management-bootstrap.json
+    chown "$1:$2" /bootstrap /bootstrap/runtime runtime.json genesis-plan.json
+    chmod 0700 /bootstrap /bootstrap/runtime
+    chmod 0644 runtime.json genesis-plan.json
+' sh "$(id -u)" "$(id -g)" >/dev/null
+mv "$scratch/bootstrap/runtime" "$compose_dir/runtime"
+rmdir "$scratch/bootstrap"
+# init embeds absolute paths. Relocate only the three references, never their pinned digests.
+python3 - "$compose_dir/runtime/runtime.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+config = json.loads(path.read_text())
+for field, target in {
+    "custody_bundle": "/run/secrets/ratahq/custody.json",
+    "genesis_plan": "/run/config/ratahq/genesis-plan.json",
+    "management_bootstrap": "/run/secrets/ratahq/management-bootstrap.json",
+}.items():
+    config[field]["path"] = target
+path.write_text(json.dumps(config, indent=2) + "\n")
+PY
+# The scratch tree must stay private: refuse to continue if any directory is wider than 0700, the
+# secrets are wider than 0600, or init left a credential behind.
+python3 - "$scratch" "$compose_dir" <<'PY' || refuse "scratch tree is not private"
+import os, stat, sys
+scratch, compose = sys.argv[1:]
+for directory in (scratch, compose, f"{compose}/runtime", f"{compose}/sql", f"{scratch}/backups"):
+    mode = stat.S_IMODE(os.stat(directory).st_mode)
+    if mode & 0o077:
+        sys.exit(f"{directory} is {mode:04o}")
+for secret in ("custody.json", "management-bootstrap.json"):
+    mode = stat.S_IMODE(os.lstat(f"{compose}/runtime/{secret}").st_mode)
+    if mode & 0o077:
+        sys.exit(f"{secret} is {mode:04o}")
+leftover = {"manager-credential.json", "demo-credential.json", "bootstrap-summary.json"} & set(os.listdir(f"{compose}/runtime"))
+if leftover:
+    sys.exit(f"credentials left in the scratch runtime: {sorted(leftover)}")
+PY
 cat >"$compose_dir/compose.yaml" <<EOF
 name: $project
 services:
@@ -355,7 +427,6 @@ record_text t04_same_second "$outcome"
 # T05: injected cleanup failure and changed configuration bytes.
 # ---------------------------------------------------------------------------------------------
 note "T05: injected cleanup failure"
-inject_record=$scratch/restore-inject.json
 set +e
 RATAHQ_RESTORE_INJECT_CLEANUP_FAILURE=1 "$repo/scripts/development/rehearse-restore.sh" \
     --backup "$t03_cipher" --manifest "$t03_manifest" --identity "$scratch/identity.agekey" \
@@ -372,13 +443,19 @@ leftover_app=${residue#injected:}
 docker inspect "$leftover_app" >/dev/null 2>&1 || refuse "residue names a container that does not exist"
 record t05_injected "$(jq '{outcome, target_destroyed, residue, exit: '"$inject_status"'}' "$inject_record")"
 # Remove what the injected failure deliberately left, using the recorded residue name.
-rehearsal_suffix=${leftover_app#ratahq-rehearsal-app-}
-docker rm -f -v "$leftover_app" "ratahq-rehearsal-pg-$rehearsal_suffix" >/dev/null 2>&1 || true
-docker network rm "ratahq-rehearsal-$rehearsal_suffix" >/dev/null 2>&1 || true
+remove_rehearsal_residue "$residue"
 
 note "T05: changed runtime bytes are refused before launch"
-mkdir -p "$scratch/runtime-changed"
-cp "$compose_dir"/runtime/* "$scratch/runtime-changed/"
+# The changed copies need only the two hashed files. The secrets are symlinked, not copied: they
+# are service-owned 0600, and a compatibility refusal happens before anything would read them.
+stage_changed_runtime() {
+    mkdir -p "$scratch/runtime-changed"
+    cp "$compose_dir/runtime/runtime.json" "$compose_dir/runtime/genesis-plan.json" "$scratch/runtime-changed/"
+    for secret in custody.json management-bootstrap.json; do
+        ln -sfn "$compose_dir/runtime/$secret" "$scratch/runtime-changed/$secret"
+    done
+}
+stage_changed_runtime
 printf '\n' >>"$scratch/runtime-changed/runtime.json"
 containers_before=$(docker ps -aq | sort)
 set +e
@@ -391,7 +468,7 @@ set -e
 grep -q 'RESTORE_REHEARSAL_REFUSED: runtime-compatibility' "$scratch/restore-changed.log" \
     || { cat "$scratch/restore-changed.log" >&2; refuse "changed runtime.json was not refused at compatibility"; }
 [[ $(docker ps -aq | sort) == "$containers_before" ]] || refuse "changed-config rehearsal created a container"
-cp "$compose_dir"/runtime/* "$scratch/runtime-changed/"
+stage_changed_runtime
 printf '\n' >>"$scratch/runtime-changed/genesis-plan.json"
 set +e
 "$repo/scripts/development/rehearse-restore.sh" \
