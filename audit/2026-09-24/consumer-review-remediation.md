@@ -65,3 +65,15 @@ Third round (CI run 35929800767): the `TEMPORARY` readiness refusal forced a `ps
 `production_consumer_process.rs`, which the process gate forbids (no direct SQL in the process
 fixture). `TEMPORARY` grants no write over RataHQ data and every fresh database grants it to
 PUBLIC, so readiness no longer refuses it; the deployment grants still revoke it.
+
+Deployed 2026-09-24 to ratahq-dev-contabo-01 as a clean cut (0001 changed) at
+fae8ad783bf4f57d38a24c273f2043e30e0aa9a3, after Verification run 35933030160 passed all seven
+jobs. Before the cut: encrypted database backup ratahq-20260923T224637Z-bb38bfede0caeb61, full
+tree copy /opt/sabrang/ratahq-pre-20260923T224636Z (with .env, runtime/, iptables-save), and a
+Caddy volume archive. Caddy volumes were kept, so the edge root is unchanged and consumer pins
+stay valid; the operator token was carried over. Evidence: all ten services healthy; Caddy runs
+as uid 65533; DEPLOYED_CONTRACT_OK; Elixir LIVE_SMOKE_OK (demo client re-onboarded); host edge
+firewall EDGE_FIREWALL_OK with an empty allowlist (the cloud firewall already admits only SSH),
+EDGE_FIREWALL_POSTURE_OK on the host, EDGE_CLOSED_OK from an unlisted machine on IPv4 and IPv6;
+DEPLOYMENT_RECORD_MATCHES; a 100 KB unknown JSON key now gets 400 malformed-request (was 500).
+Every client id changed: any holder of an old credential must be re-onboarded.
