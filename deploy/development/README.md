@@ -142,6 +142,33 @@ The first PostgreSQL initialization creates separate migration and runtime roles
 container applies embedded migrations, and the one-shot grant container removes schema creation
 rights and grants only the runtime table contract before RataHQ starts.
 
+### Operator console
+
+The public `shell` keeps no operator role; `check-compose-config.sh` enforces that. The operator
+console (`GET /operator`) runs in a second, opt-in shell process from `compose.operator.yaml`. It
+joins the RataHQ container's network namespace, so management is its loopback origin, and it holds
+the manager credential. Caddy has no route to it; reach it through the same SSH tunnel helper:
+
+```sh
+openssl rand -hex 32 > /secure/path/operator-token && chmod 600 /secure/path/operator-token
+RATAHQ_SHELL_OPERATOR_CREDENTIAL=/secure/path/manager.json \
+RATAHQ_SHELL_OPERATOR_TOKEN_FILE=/secure/path/operator-token \
+  docker compose -f compose.yaml -f compose.operator.yaml up -d shell-operator
+# From the operator workstation:
+../../scripts/development/open-management-tunnel.sh sabrang@<development-host> 18890 8890
+# Browse http://127.0.0.1:18890/operator and paste the token. It stays in that tab's session.
+```
+
+Both files are mode 0600 and readable by uid 65532. Recreate `shell-operator` whenever `ratahq`
+is recreated, because a shared network namespace does not follow a replaced container.
+
+Exposure: `shell-operator` listens on `0.0.0.0:8890` inside the RataHQ network namespace so the
+tunnel can reach it, which means any peer on the backend network can reach `:8890` too. Only
+`/operator/*` (operator bearer required), `/operator`, `/static/*`, `/healthz`, and `/readyz`
+answer there. The overlay sets `RATAHQ_SHELL_DEMO_ROUTES=disabled`, so the unauthenticated `/demo/*`
+routes and the workbench page are absent (`404 not-found`) and the manager credential is used only
+behind the operator bearer. Do not remove that setting.
+
 ### Local smoke
 
 From the repository root:

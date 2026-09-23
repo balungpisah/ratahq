@@ -40,10 +40,17 @@ selection summaries by signal type, not rankings.
 | `RATAHQ_SHELL_MANAGEMENT_BASE_URL` | no | Tunnel origin such as `http://127.0.0.1:18791`; enables operator role |
 | `RATAHQ_SHELL_OPERATOR_TOKEN_FILE` | with management URL | File containing one random secret of at least 16 bytes |
 | `RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS` | no | Upstream timeout; default 10, range 1 through 120 |
+| `RATAHQ_SHELL_DEMO_ROUTES` | no | `enabled` (default when unset) or `disabled`; any other value refuses startup |
 
 Management URL and operator token file must be set together or not at all. Configuration is frozen
 at boot; malformed values refuse startup. The same private CA policy is used for ordinary API calls
 and the unauthenticated upstream readiness probe.
+
+`RATAHQ_SHELL_DEMO_ROUTES=disabled` removes the unauthenticated workbench from the process: every
+`/demo/*` route and the workbench document `GET /` answer `404 not-found` (they are not routed), so
+the process credential is used only behind the operator bearer. `/static/*`, `/operator`,
+`/operator/*`, `/healthz`, and `/readyz` still answer. Set it on any shell that holds a credential
+the public must not drive, such as the operator shell holding the manager credential.
 
 The new local initialization bootstrap emits demo-only, non-secret coordinates; they are generated fixture identities, not real person data:
 
@@ -151,11 +158,57 @@ allowance, or forwarded-IP trust.
 
 ### Operator
 
-- `GET /operator/status`
-- `POST /operator/applications`
-- `GET /operator/operations/{operation_id}`
+- `GET /operator/status`: shell configuration plus `version`, `started_at_unix_seconds`, and
+  `uptime_seconds`.
+- `POST /operator/applications`: onboard an application; every submission that passes local
+  validation is recorded in the in-memory operation history and the activity feed.
+- `GET /operator/operations/{operation_id}`: management operation lookup; a successful lookup
+  stamps `last_checked_at_unix_ms` (and `last_state` when the result carries `state`/`status`) on
+  matching history entries.
+- `GET /operator/operations`: `{"operations":[...], "capacity":100}`, newest first. Each entry:
+  `application_id`, `submitted_at_unix_ms`, `outcome` (`accepted`|`refused`|`unavailable`),
+  `status`, `code`, `request_id`, `operation_id`, `last_state`, `last_checked_at_unix_ms`.
+- `GET /operator/readiness`: `observed_at_unix_ms`, `shell` (`state`, `version`,
+  `started_at_unix_seconds`), `probes` (`edge` and `management` `/readyz`: `state`
+  `ready`|`not-ready`|`unreachable`, `http_status`, `latency_ms`), `process` (from management
+  `/metrics`: `version`, `started_at_unix_seconds`, `components[{name,healthy}]`,
+  `clock_drift_seconds`, `clock_steps{backward,forward}`) or `null` with `process_error`
+  (`code` `unreachable`|`http-status`|`unparseable`, `http_status`).
+- `GET /operator/traffic`: `observed_at_unix_ms`, `available`, `error`, `requests[{route,method,
+  status,count}]` and `problems[{code,count}]` sorted by count descending, and
+  `latency[{route,count,mean_seconds,p95_upper_bound_seconds}]` (the p95 bound is the smallest
+  finite histogram bucket covering 95% of requests, or `null`).
+- `GET /operator/alerts`: `{"observed_at_unix_ms","source":"shell-derived","alerts":[...]}`.
+  Instantaneous evaluation (no `for:` windows) of the gauge rules in
+  `deploy/observability/alerts.yaml` plus `ShellEdgeNotReady`; window-based rules are listed as
+  `not-evaluated`. `RataHQClockStepped` is the one windowed rule the shell evaluates: it fires only
+  when the shell saw `ratahq_clock_steps_total` increase in the last 10 minutes. On the first
+  observation of a process (shell boot, new process start time, or counter reset), a non-zero total
+  fires if `ratahq_process_start_time_seconds` is within the last 10 minutes; otherwise it is
+  `unknown` until the shell has watched the counter for 10 minutes without an increase, then `ok`. Each alert has `id`, `severity`, `state` (`firing`|`ok`|`unknown`|
+  `not-evaluated`), `summary`, `runbook`, and `since_unix_ms`. Ordered firing page, firing warn,
+  unknown, ok, not-evaluated.
+- `GET /operator/activity?after=<seq>&limit=<1..500>`: `{"events":[...], "latest_seq",
+  "capacity":500, "since_unix_ms"}`, newest first, only `seq > after` (default limit 100). Unknown
+  or malformed query parameters are `400 malformed-request`. Events are flat objects with `seq`,
+  `at_unix_ms`, `level` (`info`|`warn`|`error`), and a `kind` discriminant: `request`
+  (`request_id`, `method`, `route` template or `unmatched`, `status`, `duration_ms`), `readiness`
+  (`target`, `from`, `to`), `alert` (`alert`, `from`, `to`), or `operator` (`action`,
+  `application_id`, `outcome`, `status`, `code`, `operation_id`, `request_id`). `method` is one of
+  `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`, or `OTHER` (extension methods are
+  never stored or logged verbatim). Successful GET/HEAD polling of `/`, `/operator`, `/static/*`,
+  `/healthz`, `/readyz`, and `/operator/*` is not recorded; every refusal is. Request activity is
+  recorded only when the operator role is enabled.
 
-All require the operator bearer and return `404 not-found` when management is disabled. The public
+All require the operator bearer and return `404 not-found` when management is disabled.
+`GET /operator` (with `/static/operator.js`) is the operator console document; it holds no secret,
+is served even when the role is disabled, and carries the document CSP while `/operator/*` JSON
+keeps the API CSP. Readiness, traffic, and alerts share one upstream sample cached for two
+seconds, with at most one sample in flight even when callers disconnect mid-sample (the sample
+finishes in the background and is cached); an unauthenticated or wrong-token read never reaches
+upstream. The metrics body is bounded to 1 MiB and only parsed
+numeric and label values reach the browser. Activity and history are in-memory rings (500 and 100
+entries) and reset on restart. The public
 edge never forwards them: `/operator`, `/operator/*`, `/metrics`, `/api/v1/token`, and retired
 `/demo/trust` paths receive edge-owned 404s. The edge forwards the workbench GETs and all four Demo
 BFF routes above, with method restrictions and encoded subject/claim matching.

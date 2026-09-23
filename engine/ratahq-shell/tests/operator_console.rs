@@ -1,0 +1,1202 @@
+//! Operator console endpoints against an in-test upstream serving `/readyz`, `/metrics`, and the
+//! management onboarding routes. The same mock serves as public edge and management origin.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use ratahq_consumer_client::Credential;
+use ratahq_shell::{
+    app::{ShellState, build_router},
+    config::{DemoRoutes, ShellConfig},
+};
+
+const TOKEN: &str = "operator-console-secret-token-1234";
+const OP_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const DOC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+const CONSOLE_ENDPOINTS: [&str; 6] = [
+    "/operator/status",
+    "/operator/readiness",
+    "/operator/traffic",
+    "/operator/alerts",
+    "/operator/activity",
+    "/operator/operations",
+];
+
+#[derive(Clone, Default)]
+struct Upstream {
+    degraded: Arc<AtomicBool>,
+    metrics_hits: Arc<AtomicUsize>,
+    ready_hits: Arc<AtomicUsize>,
+    metrics_delay_ms: Arc<AtomicU64>,
+    metrics_in_flight: Arc<AtomicUsize>,
+    metrics_max_in_flight: Arc<AtomicUsize>,
+    oversized_metrics: Arc<AtomicBool>,
+}
+
+fn metrics_text(degraded: bool) -> String {
+    let database = u8::from(!degraded);
+    format!(
+        "# HELP ratahq_build_info Build identity of the running process.\n\
+# TYPE ratahq_build_info gauge\n\
+ratahq_build_info{{version=\"0.1.1\"}} 1\n\
+# HELP ratahq_process_start_time_seconds Unix time at which the process started.\n\
+# TYPE ratahq_process_start_time_seconds gauge\n\
+ratahq_process_start_time_seconds 1790000000.5\n\
+# HELP ratahq_readiness Readiness component state; 1 is healthy.\n\
+# TYPE ratahq_readiness gauge\n\
+ratahq_readiness{{component=\"accepting\"}} 1\n\
+ratahq_readiness{{component=\"database\"}} {database}\n\
+ratahq_readiness{{component=\"service\"}} 1\n\
+ratahq_readiness{{component=\"clock\"}} 1\n\
+# TYPE ratahq_clock_drift_seconds gauge\n\
+ratahq_clock_drift_seconds 0.003\n\
+# TYPE ratahq_clock_steps_total counter\n\
+ratahq_clock_steps_total{{direction=\"backward\"}} 0\n\
+ratahq_clock_steps_total{{direction=\"forward\"}} 0\n\
+# TYPE ratahq_http_requests_total counter\n\
+ratahq_http_requests_total{{route=\"/api/v1/token\",method=\"POST\",status=\"200\"}} 12\n\
+ratahq_http_requests_total{{route=\"/api/v1/contribution/typed-claims\",method=\"POST\",status=\"200\"}} 30\n\
+ratahq_http_requests_total{{route=\"/api/v1/contribution/typed-claims\",method=\"POST\",status=\"409\"}} 2\n\
+# TYPE ratahq_http_problems_total counter\n\
+ratahq_http_problems_total{{code=\"claim-conflict\"}} 2\n\
+ratahq_http_problems_total{{code=\"invalid-client\"}} 5\n\
+# TYPE ratahq_http_request_duration_seconds histogram\n\
+ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"0.005\"}} 2\n\
+ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"0.01\"}} 10\n\
+ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"0.025\"}} 12\n\
+ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/token\",le=\"+Inf\"}} 12\n\
+ratahq_http_request_duration_seconds_sum{{route=\"/api/v1/token\"}} 0.12\n\
+ratahq_http_request_duration_seconds_count{{route=\"/api/v1/token\"}} 12\n\
+ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/contribution/typed-claims\",le=\"0.1\"}} 31\n\
+ratahq_http_request_duration_seconds_bucket{{route=\"/api/v1/contribution/typed-claims\",le=\"+Inf\"}} 32\n\
+ratahq_http_request_duration_seconds_sum{{route=\"/api/v1/contribution/typed-claims\"}} 1.6\n\
+ratahq_http_request_duration_seconds_count{{route=\"/api/v1/contribution/typed-claims\"}} 32\n"
+    )
+}
+
+async fn upstream_ready(State(upstream): State<Upstream>) -> Response {
+    upstream.ready_hits.fetch_add(1, Ordering::SeqCst);
+    if upstream.degraded.load(Ordering::SeqCst) {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "not-ready"})),
+        )
+            .into_response()
+    } else {
+        (StatusCode::OK, Json(serde_json::json!({"status": "ready"}))).into_response()
+    }
+}
+
+async fn upstream_metrics(State(upstream): State<Upstream>) -> Response {
+    upstream.metrics_hits.fetch_add(1, Ordering::SeqCst);
+    let delay = upstream.metrics_delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        let now = upstream.metrics_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        upstream
+            .metrics_max_in_flight
+            .fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        upstream.metrics_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+    if upstream.oversized_metrics.load(Ordering::SeqCst) {
+        let mut text = metrics_text(false);
+        while text.len() <= 1024 * 1024 {
+            text.push_str("# padding comment line to exceed the one mebibyte metrics cap\n");
+        }
+        return (
+            StatusCode::OK,
+            [("content-type", "text/plain; version=0.0.4")],
+            text,
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4")],
+        metrics_text(upstream.degraded.load(Ordering::SeqCst)),
+    )
+        .into_response()
+}
+
+async fn upstream_token() -> Response {
+    let expires_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        + 600;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "access_token": "upstream-access-token",
+            "token_type": "Bearer",
+            "expires_at": expires_at,
+            "scope": ["management"],
+        })),
+    )
+        .into_response()
+}
+
+async fn upstream_onboard(body: axum::body::Bytes) -> Response {
+    if String::from_utf8_lossy(&body).contains("app-refused") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            [("content-type", "application/problem+json")],
+            Json(serde_json::json!({
+                "code": "application-onboarding-closed",
+                "detail": "onboarding closed"
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"result": {
+            "operation_id": OP_ID,
+            "client_id": "client-new",
+            "workload_id": "workload-new",
+            "application_id": "app-one",
+            "tenant_id": "tenant-one"
+        }})),
+    )
+        .into_response()
+}
+
+async fn upstream_operation(axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"result": {
+            "operation_id": id,
+            "client_id": "client-new",
+            "workload_id": "workload-new",
+            "application_id": "app-one",
+            "tenant_id": "tenant-one"
+        }})),
+    )
+        .into_response()
+}
+
+async fn spawn_upstream(upstream: Upstream) -> String {
+    let app = Router::new()
+        .route("/readyz", get(upstream_ready))
+        .route("/metrics", get(upstream_metrics))
+        .route("/api/v1/token", post(upstream_token))
+        .route("/api/v1/management/applications", post(upstream_onboard))
+        .route(
+            "/api/v1/management/operations/{id}",
+            get(upstream_operation),
+        )
+        .with_state(upstream);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap();
+    });
+    format!("http://{addr}")
+}
+
+async fn spawn_shell(base_url: String, management: Option<String>) -> String {
+    spawn_shell_with(base_url, management, DemoRoutes::Enabled)
+        .await
+        .0
+}
+
+async fn spawn_shell_with(
+    base_url: String,
+    management: Option<String>,
+    demo_routes: DemoRoutes,
+) -> (String, ShellState) {
+    let credential = Credential::generate("client-one", "key-one").unwrap();
+    let public = credential.public().unwrap();
+    let operator_token = management.as_ref().map(|_| TOKEN.as_bytes().to_vec());
+    let config = ShellConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        base_url,
+        token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
+        credential,
+        client_id: public.client_id,
+        key_id: public.key_id,
+        management_base_url: management,
+        operator_token,
+        http_timeout: Duration::from_secs(3),
+    };
+    let state =
+        tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
+            .await
+            .unwrap()
+            .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let serve_state = state.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_router(serve_state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (format!("http://{addr}"), state)
+}
+
+/// Healthy mock used as both public edge and management origin.
+async fn healthy_console() -> (String, Upstream) {
+    let upstream = Upstream::default();
+    let origin = spawn_upstream(upstream.clone()).await;
+    let shell = spawn_shell(origin.clone(), Some(origin)).await;
+    (shell, upstream)
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+
+async fn get_json(shell: &str, path: &str) -> (u16, serde_json::Value) {
+    let response = client()
+        .get(format!("{shell}{path}"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+async fn activity_events(shell: &str) -> Vec<serde_json::Value> {
+    let (status, body) = get_json(shell, "/operator/activity?limit=500").await;
+    assert_eq!(status, 200, "{body}");
+    body["events"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn every_console_endpoint_enforces_the_operator_gate() {
+    let (shell, _upstream) = healthy_console().await;
+    let disabled_origin = spawn_upstream(Upstream::default()).await;
+    let disabled = spawn_shell(disabled_origin, None).await;
+    let http = client();
+    for path in CONSOLE_ENDPOINTS {
+        let ok = http
+            .get(format!("{shell}{path}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200, "{path} with the bearer");
+        assert_eq!(ok.headers()["content-security-policy"], API_CSP, "{path}");
+
+        for (label, auth) in [
+            ("wrong", Some("Bearer wrong-operator-token-value")),
+            ("missing", None),
+        ] {
+            let mut request = http.get(format!("{shell}{path}"));
+            if let Some(auth) = auth {
+                request = request.header("authorization", auth);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 401, "{path} {label} token");
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/problem+json"
+            );
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["code"], "invalid-token", "{path} {label} token");
+        }
+
+        let response = http
+            .get(format!("{disabled}{path}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{path} role disabled");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "not-found", "{path} role disabled");
+    }
+}
+
+#[tokio::test]
+async fn status_reports_shell_start_and_uptime() {
+    let (shell, _upstream) = healthy_console().await;
+    let (status, body) = get_json(&shell, "/operator/status").await;
+    assert_eq!(status, 200);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let started = body["started_at_unix_seconds"].as_u64().unwrap();
+    assert!(started <= now && now - started < 60, "{body}");
+    assert!(body["uptime_seconds"].as_u64().unwrap() < 60);
+    assert_eq!(body["management_enabled"], true);
+    assert_eq!(body["client_id"], "client-one");
+}
+
+#[tokio::test]
+async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
+    let (shell, upstream) = healthy_console().await;
+    let (status, readiness) = get_json(&shell, "/operator/readiness").await;
+    assert_eq!(status, 200, "{readiness}");
+    assert!(readiness["observed_at_unix_ms"].as_u64().unwrap() > 0);
+    assert_eq!(readiness["shell"]["state"], "live");
+    assert_eq!(readiness["shell"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(readiness["shell"]["started_at_unix_seconds"].is_u64());
+    let probes = readiness["probes"].as_array().unwrap();
+    assert_eq!(probes.len(), 2);
+    for (probe, target) in probes.iter().zip(["edge", "management"]) {
+        assert_eq!(probe["target"], target);
+        assert_eq!(probe["state"], "ready");
+        assert_eq!(probe["http_status"], 200);
+        assert!(probe["latency_ms"].is_u64());
+    }
+    let process = &readiness["process"];
+    assert_eq!(process["version"], "0.1.1");
+    assert_eq!(process["started_at_unix_seconds"], 1_790_000_000.5);
+    assert_eq!(process["clock_drift_seconds"], 0.003);
+    assert_eq!(
+        process["clock_steps"],
+        serde_json::json!({"backward": 0, "forward": 0})
+    );
+    let components = process["components"].as_array().unwrap();
+    assert_eq!(components.len(), 4);
+    assert!(components.iter().all(|c| c["healthy"] == true));
+    assert_eq!(components[1]["name"], "database");
+    assert!(readiness["process_error"].is_null());
+
+    let (status, traffic) = get_json(&shell, "/operator/traffic").await;
+    assert_eq!(status, 200);
+    assert_eq!(traffic["available"], true);
+    assert!(traffic["error"].is_null());
+    let requests = traffic["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0],
+        serde_json::json!({"route": "/api/v1/contribution/typed-claims", "method": "POST", "status": 200, "count": 30})
+    );
+    assert_eq!(requests[1]["count"], 12);
+    assert_eq!(requests[2]["status"], 409);
+    assert_eq!(
+        traffic["problems"],
+        serde_json::json!([{"code": "invalid-client", "count": 5}, {"code": "claim-conflict", "count": 2}])
+    );
+    let latency = traffic["latency"].as_array().unwrap();
+    let token = latency
+        .iter()
+        .find(|l| l["route"] == "/api/v1/token")
+        .unwrap();
+    assert_eq!(token["count"], 12);
+    assert_eq!(token["p95_upper_bound_seconds"], 0.025);
+    assert!((token["mean_seconds"].as_f64().unwrap() - 0.01).abs() < 1e-9);
+    let claims = latency
+        .iter()
+        .find(|l| l["route"] == "/api/v1/contribution/typed-claims")
+        .unwrap();
+    assert_eq!(claims["p95_upper_bound_seconds"], 0.1);
+
+    let (status, alerts) = get_json(&shell, "/operator/alerts").await;
+    assert_eq!(status, 200);
+    assert_eq!(alerts["source"], "shell-derived");
+    let list = alerts["alerts"].as_array().unwrap();
+    assert!(
+        list.iter()
+            .all(|a| a["state"] == "ok" || a["state"] == "not-evaluated"),
+        "{alerts}"
+    );
+    let first_not_evaluated = list
+        .iter()
+        .position(|a| a["state"] == "not-evaluated")
+        .unwrap();
+    assert!(
+        list[..first_not_evaluated]
+            .iter()
+            .all(|a| a["state"] == "ok")
+    );
+    assert!(
+        list[first_not_evaluated..]
+            .iter()
+            .all(|a| a["state"] == "not-evaluated" && a["since_unix_ms"].is_null())
+    );
+    for alert in &list[..first_not_evaluated] {
+        assert!(alert["since_unix_ms"].is_u64(), "{alert}");
+        assert!(alert["summary"].is_string());
+        assert!(alert["severity"] == "page" || alert["severity"] == "warn");
+    }
+    let ids: Vec<_> = list.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    for id in [
+        "RataHQTargetDown",
+        "RataHQNotAccepting",
+        "RataHQDatabaseUnhealthy",
+        "RataHQServicePoisoned",
+        "RataHQClockStepped",
+        "RataHQClockDrifting",
+        "ShellEdgeNotReady",
+        "RataHQServerErrors",
+        "RataHQContextualProbeStale",
+    ] {
+        assert!(ids.contains(&id), "{id} listed");
+    }
+    assert_eq!(
+        upstream.metrics_hits.load(Ordering::SeqCst),
+        1,
+        "three reads inside the TTL share one sample"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_console_reads_share_one_upstream_sample() {
+    let (shell, upstream) = healthy_console().await;
+    let (a, b, c, d) = tokio::join!(
+        get_json(&shell, "/operator/readiness"),
+        get_json(&shell, "/operator/traffic"),
+        get_json(&shell, "/operator/alerts"),
+        get_json(&shell, "/operator/readiness"),
+    );
+    for (status, _) in [&a, &b, &c, &d] {
+        assert_eq!(*status, 200);
+    }
+    assert_eq!(upstream.metrics_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(a.1["observed_at_unix_ms"], d.1["observed_at_unix_ms"]);
+}
+
+#[tokio::test]
+async fn degraded_upstream_fires_alerts_and_records_transitions() {
+    let (shell, upstream) = healthy_console().await;
+    let (_, before) = get_json(&shell, "/operator/alerts").await;
+    let before_since = before["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "RataHQDatabaseUnhealthy")
+        .unwrap()["since_unix_ms"]
+        .as_u64()
+        .unwrap();
+
+    upstream.degraded.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+
+    let (_, readiness) = get_json(&shell, "/operator/readiness").await;
+    let probes = readiness["probes"].as_array().unwrap();
+    assert!(
+        probes
+            .iter()
+            .all(|p| p["state"] == "not-ready" && p["http_status"] == 503),
+        "{readiness}"
+    );
+    let database = readiness["process"]["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "database")
+        .unwrap();
+    assert_eq!(database["healthy"], false);
+
+    let (_, alerts) = get_json(&shell, "/operator/alerts").await;
+    let list = alerts["alerts"].as_array().unwrap();
+    let database_alert = list
+        .iter()
+        .find(|a| a["id"] == "RataHQDatabaseUnhealthy")
+        .unwrap();
+    assert_eq!(database_alert["state"], "firing");
+    assert_eq!(database_alert["severity"], "page");
+    assert!(database_alert["since_unix_ms"].as_u64().unwrap() >= before_since);
+    let edge_alert = list
+        .iter()
+        .find(|a| a["id"] == "ShellEdgeNotReady")
+        .unwrap();
+    assert_eq!(edge_alert["state"], "firing");
+    assert_eq!(list[0]["state"], "firing");
+    assert_eq!(list[0]["severity"], "page");
+    assert_eq!(list[1]["state"], "firing");
+
+    let events = activity_events(&shell).await;
+    let has = |predicate: &dyn Fn(&serde_json::Value) -> bool| events.iter().any(predicate);
+    assert!(
+        has(&|e| e["kind"] == "readiness"
+            && e["target"] == "edge"
+            && e["from"] == "ready"
+            && e["to"] == "not-ready"
+            && e["level"] == "warn"),
+        "{events:?}"
+    );
+    assert!(has(&|e| e["kind"] == "readiness"
+        && e["target"] == "management"
+        && e["to"] == "not-ready"));
+    assert!(has(&|e| e["kind"] == "readiness"
+        && e["target"] == "process.database"
+        && e["from"] == "healthy"
+        && e["to"] == "unhealthy"));
+    assert!(
+        has(&|e| e["kind"] == "alert"
+            && e["alert"] == "RataHQDatabaseUnhealthy"
+            && e["from"] == "ok"
+            && e["to"] == "firing"
+            && e["level"] == "error"),
+        "{events:?}"
+    );
+    for event in &events {
+        assert!(event["seq"].is_u64() && event["at_unix_ms"].is_u64());
+    }
+}
+
+#[tokio::test]
+async fn unreachable_management_reports_target_down_and_unknown_gauges() {
+    let upstream = Upstream::default();
+    let edge = spawn_upstream(upstream).await;
+    let shell = spawn_shell(edge, Some("http://127.0.0.1:1".to_owned())).await;
+
+    let (status, readiness) = get_json(&shell, "/operator/readiness").await;
+    assert_eq!(status, 200, "{readiness}");
+    assert!(readiness["process"].is_null());
+    assert_eq!(
+        readiness["process_error"],
+        serde_json::json!({"code": "unreachable", "http_status": null})
+    );
+    let probes = readiness["probes"].as_array().unwrap();
+    assert_eq!(probes[0]["target"], "edge");
+    assert_eq!(probes[0]["state"], "ready");
+    assert_eq!(probes[1]["target"], "management");
+    assert_eq!(probes[1]["state"], "unreachable");
+    assert!(probes[1]["http_status"].is_null());
+    assert!(probes[1]["latency_ms"].is_null());
+
+    let (_, traffic) = get_json(&shell, "/operator/traffic").await;
+    assert_eq!(traffic["available"], false);
+    assert_eq!(traffic["error"]["code"], "unreachable");
+    assert_eq!(traffic["requests"], serde_json::json!([]));
+
+    let (_, alerts) = get_json(&shell, "/operator/alerts").await;
+    let list = alerts["alerts"].as_array().unwrap();
+    let state = |id: &str| {
+        list.iter().find(|a| a["id"] == id).unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(state("RataHQTargetDown"), "firing");
+    assert_eq!(list[0]["id"], "RataHQTargetDown");
+    for id in [
+        "RataHQNotAccepting",
+        "RataHQDatabaseUnhealthy",
+        "RataHQServicePoisoned",
+        "RataHQClockStepped",
+        "RataHQClockDrifting",
+    ] {
+        assert_eq!(state(id), "unknown", "{id}");
+    }
+    assert_eq!(state("ShellEdgeNotReady"), "ok");
+
+    let events = activity_events(&shell).await;
+    assert!(events.iter().any(|e| e["kind"] == "alert"
+        && e["alert"] == "RataHQTargetDown"
+        && e["to"] == "firing"
+        && e["level"] == "error"));
+    assert!(events.iter().any(|e| e["kind"] == "readiness"
+        && e["target"] == "management"
+        && e["to"] == "unreachable"));
+}
+
+#[tokio::test]
+async fn activity_feed_excludes_console_polling_and_keeps_refusals() {
+    let (shell, _upstream) = healthy_console().await;
+    let http = client();
+    for path in [
+        "/",
+        "/operator",
+        "/static/operator.js",
+        "/static/app.css",
+        "/healthz",
+        "/readyz",
+    ] {
+        let response = http.get(format!("{shell}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+    }
+    for path in ["/operator/status", "/operator/traffic"] {
+        assert_eq!(get_json(&shell, path).await.0, 200);
+    }
+    let refused = http
+        .get(format!("{shell}/operator/status"))
+        .header("authorization", "Bearer wrong-operator-token-value")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 401);
+    let refused_id = refused.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let raw = http
+        .get(format!("{shell}/raw-path-secret-marker"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw.status(), 404);
+    let posted = http.post(format!("{shell}/healthz")).send().await.unwrap();
+    assert_eq!(posted.status(), 405);
+
+    let (status, body) = get_json(&shell, "/operator/activity").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["capacity"], 500);
+    assert!(body["since_unix_ms"].as_u64().unwrap() > 0);
+    let text = body.to_string();
+    assert!(!text.contains(TOKEN), "bearer token leaked: {text}");
+    assert!(!text.contains("wrong-operator-token-value"));
+    assert!(!text.contains("raw-path-secret-marker"), "raw path leaked");
+    assert!(!text.contains("Bearer"));
+
+    let events = body["events"].as_array().unwrap();
+    let requests: Vec<_> = events.iter().filter(|e| e["kind"] == "request").collect();
+    assert!(
+        requests
+            .iter()
+            .all(|e| e["status"].as_u64().unwrap() >= 400),
+        "2xx console polling must not be recorded: {requests:?}"
+    );
+    let unauthorized = requests
+        .iter()
+        .find(|e| e["request_id"] == refused_id.as_str())
+        .expect("operator 401 recorded");
+    assert_eq!(unauthorized["route"], "/operator/status");
+    assert_eq!(unauthorized["method"], "GET");
+    assert_eq!(unauthorized["status"], 401);
+    assert_eq!(unauthorized["level"], "warn");
+    assert!(unauthorized["duration_ms"].is_u64());
+    assert!(
+        requests
+            .iter()
+            .any(|e| e["route"] == "unmatched" && e["status"] == 404)
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|e| e["route"] == "/healthz" && e["method"] == "POST" && e["status"] == 405)
+    );
+    let seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[0] > w[1]), "newest first");
+    assert_eq!(body["latest_seq"], seqs[0]);
+}
+
+#[tokio::test]
+async fn activity_after_filter_limit_and_strict_query() {
+    let (shell, _upstream) = healthy_console().await;
+    let http = client();
+    for _ in 0..3 {
+        http.get(format!("{shell}/operator/status"))
+            .send()
+            .await
+            .unwrap();
+    }
+    let (_, first) = get_json(&shell, "/operator/activity").await;
+    let latest = first["latest_seq"].as_u64().unwrap();
+    assert!(latest >= 3);
+
+    let (_, empty) = get_json(&shell, &format!("/operator/activity?after={latest}")).await;
+    assert_eq!(empty["events"], serde_json::json!([]));
+    assert_eq!(empty["latest_seq"], latest);
+
+    let (_, one) = get_json(&shell, "/operator/activity?limit=1").await;
+    assert_eq!(one["events"].as_array().unwrap().len(), 1);
+    assert_eq!(one["events"][0]["seq"], latest);
+
+    let (_, tail) = get_json(&shell, &format!("/operator/activity?after={}", latest - 2)).await;
+    let seqs: Vec<u64> = tail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [latest, latest - 1]);
+
+    for query in [
+        "unknown=1",
+        "limit=0",
+        "limit=501",
+        "after=abc",
+        "after=-1",
+        "limit=1&limit=2",
+    ] {
+        let (status, body) = get_json(&shell, &format!("/operator/activity?{query}")).await;
+        assert_eq!(status, 400, "{query}: {body}");
+        assert_eq!(body["code"], "malformed-request", "{query}");
+    }
+    let unauthenticated = http
+        .get(format!("{shell}/operator/activity?limit=0"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauthenticated.status(),
+        401,
+        "gate runs before query parsing"
+    );
+}
+
+#[tokio::test]
+async fn operations_history_records_onboards_and_lookup_checks() {
+    let (shell, _upstream) = healthy_console().await;
+    let http = client();
+    let (status, empty) = get_json(&shell, "/operator/operations").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        empty,
+        serde_json::json!({"operations": [], "capacity": 100})
+    );
+
+    let accepted = http
+        .post(format!("{shell}/operator/applications"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&serde_json::json!({
+            "application_id": "app-one",
+            "idempotency_key": "abcdefghijklmnopqrstuvwxyz123456",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), 200);
+    let accepted_id = accepted.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let refused = http
+        .post(format!("{shell}/operator/applications"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&serde_json::json!({
+            "application_id": "app-refused",
+            "idempotency_key": "zyxwvutsrqponmlkjihgfedcba654321",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 422);
+    let refused_body: serde_json::Value = refused.json().await.unwrap();
+    assert_eq!(refused_body["code"], "application-onboarding-closed");
+
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let entries = history["operations"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["application_id"], "app-refused");
+    assert_eq!(entries[0]["outcome"], "refused");
+    assert_eq!(entries[0]["status"], 422);
+    assert_eq!(entries[0]["code"], "application-onboarding-closed");
+    assert!(entries[0]["operation_id"].is_null());
+    assert_eq!(entries[1]["application_id"], "app-one");
+    assert_eq!(entries[1]["outcome"], "accepted");
+    assert_eq!(entries[1]["status"], 200);
+    assert!(entries[1]["code"].is_null());
+    assert_eq!(entries[1]["request_id"], accepted_id.as_str());
+    assert_eq!(entries[1]["operation_id"], OP_ID);
+    assert!(entries[1]["last_state"].is_null());
+    assert!(entries[1]["last_checked_at_unix_ms"].is_null());
+    assert!(entries[1]["submitted_at_unix_ms"].as_u64().unwrap() > 0);
+
+    let (status, _) = get_json(&shell, &format!("/operator/operations/{OP_ID}")).await;
+    assert_eq!(status, 200);
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let checked = &history["operations"][1];
+    assert!(checked["last_checked_at_unix_ms"].as_u64().unwrap() > 0);
+    assert!(history["operations"][0]["last_checked_at_unix_ms"].is_null());
+
+    let events = activity_events(&shell).await;
+    let operator: Vec<_> = events.iter().filter(|e| e["kind"] == "operator").collect();
+    assert_eq!(operator.len(), 2);
+    assert_eq!(operator[0]["action"], "onboard");
+    assert_eq!(operator[0]["outcome"], "refused");
+    assert_eq!(operator[0]["level"], "warn");
+    assert_eq!(operator[1]["outcome"], "accepted");
+    assert_eq!(operator[1]["level"], "info");
+    assert_eq!(operator[1]["operation_id"], OP_ID);
+    assert_eq!(operator[1]["request_id"], accepted_id.as_str());
+    assert!(!serde_json::Value::Array(events).to_string().contains(TOKEN));
+}
+
+#[tokio::test]
+async fn operator_page_uses_document_csp_and_json_keeps_api_csp() {
+    let (shell, _upstream) = healthy_console().await;
+    let disabled_origin = spawn_upstream(Upstream::default()).await;
+    let disabled = spawn_shell(disabled_origin, None).await;
+    let http = client();
+    for base in [&shell, &disabled] {
+        let page = http.get(format!("{base}/operator")).send().await.unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.headers()["content-type"], "text/html; charset=utf-8");
+        assert_eq!(page.headers()["content-security-policy"], DOC_CSP);
+        assert_eq!(page.headers()["x-content-type-options"], "nosniff");
+        let html = page.text().await.unwrap();
+        assert!(html.contains("/static/operator.js"));
+
+        let script = http
+            .get(format!("{base}/static/operator.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(script.status(), 200);
+        assert_eq!(
+            script.headers()["content-type"],
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(script.headers()["content-security-policy"], DOC_CSP);
+    }
+    let status = http
+        .get(format!("{shell}/operator/status"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status(), 200);
+    assert_eq!(status.headers()["content-security-policy"], API_CSP);
+    let refused = http.get(format!("{shell}/operator/")).send().await.unwrap();
+    assert_eq!(refused.headers()["content-security-policy"], API_CSP);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review remediation
+// ---------------------------------------------------------------------------------------------
+
+const DEMO_ROUTES: [(&str, &str); 4] = [
+    ("POST", "/demo/contribution/typed-claims"),
+    ("POST", "/demo/contribution/lifecycle-events"),
+    ("GET", "/demo/contribution/claims/claim-one/dispute-state"),
+    (
+        "GET",
+        "/demo/passport/subjects/alice/projection?owner_presentation_grant_id=g&purpose=p&recipient=r&period_starts_at_unix_seconds=1&period_ends_at_unix_seconds=2",
+    ),
+];
+
+/// An arbitrarily long extension method is recorded (and logged) as `OTHER`, never verbatim, so
+/// the activity ring cannot be inflated by unauthenticated callers.
+#[tokio::test]
+async fn long_custom_method_is_recorded_as_other() {
+    let (shell, _upstream) = healthy_console().await;
+    let long = "X".repeat(300 * 1024);
+    let method = reqwest::Method::from_bytes(long.as_bytes()).unwrap();
+    let response = client()
+        .request(method, format!("{shell}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 405, "the request reached the router");
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let activity = client()
+        .get(format!("{shell}/operator/activity?limit=500"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(activity.status(), 200);
+    let bytes = activity.bytes().await.unwrap();
+    assert!(
+        bytes.len() < 16 * 1024,
+        "activity stays small: {} bytes",
+        bytes.len()
+    );
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let event = body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["request_id"] == request_id.as_str())
+        .expect("custom-method request recorded");
+    assert_eq!(event["method"], "OTHER");
+    assert_eq!(event["route"], "/healthz");
+    assert_eq!(event["status"], 405);
+}
+
+/// Without the operator role there is no console consumer, so no request activity is kept.
+#[tokio::test]
+async fn role_disabled_records_no_activity() {
+    let origin = spawn_upstream(Upstream::default()).await;
+    let (shell, state) = spawn_shell_with(origin, None, DemoRoutes::Enabled).await;
+    let http = client();
+    assert_eq!(
+        http.get(format!("{shell}/missing"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        http.post(format!("{shell}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    let method = reqwest::Method::from_bytes("Y".repeat(300 * 1024).as_bytes()).unwrap();
+    assert_eq!(
+        http.request(method, format!("{shell}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        405
+    );
+    assert_eq!(
+        http.get(format!("{shell}/operator/status"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    let (events, latest_seq) = state.console().activity_page(0, 500);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(latest_seq, 0);
+}
+
+/// Unauthenticated or wrong-token reads of the sampled endpoints never reach upstream.
+#[tokio::test]
+async fn refused_console_reads_cause_no_upstream_request() {
+    let (shell, upstream) = healthy_console().await;
+    let http = client();
+    for path in [
+        "/operator/readiness",
+        "/operator/traffic",
+        "/operator/alerts",
+    ] {
+        for auth in [
+            None,
+            Some("Bearer wrong-operator-token-value"),
+            Some("Basic b3BlcmF0b3I6c2VjcmV0"),
+            Some(TOKEN),
+        ] {
+            let mut request = http.get(format!("{shell}{path}"));
+            if let Some(auth) = auth {
+                request = request.header("authorization", auth);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 401, "{path} {auth:?}");
+        }
+    }
+    assert_eq!(upstream.metrics_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.ready_hits.load(Ordering::SeqCst), 0);
+}
+
+/// Role disabled: every operator route is 404 `not-found`, with or without a bearer.
+#[tokio::test]
+async fn role_disabled_without_bearer_is_not_found() {
+    let upstream = Upstream::default();
+    let origin = spawn_upstream(upstream.clone()).await;
+    let disabled = spawn_shell(origin, None).await;
+    let http = client();
+    let mut requests: Vec<(reqwest::Method, String)> = CONSOLE_ENDPOINTS
+        .iter()
+        .map(|path| (reqwest::Method::GET, (*path).to_owned()))
+        .collect();
+    requests.push((reqwest::Method::POST, "/operator/applications".to_owned()));
+    requests.push((
+        reqwest::Method::GET,
+        format!("/operator/operations/{OP_ID}"),
+    ));
+    for (method, path) in requests {
+        let response = http
+            .request(method.clone(), format!("{disabled}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{method} {path}");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json"
+        );
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "not-found", "{method} {path}");
+    }
+    assert_eq!(upstream.metrics_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.ready_hits.load(Ordering::SeqCst), 0);
+}
+
+/// A metrics body over the 1 MiB cap is refused as `unparseable`; the console keeps answering.
+#[tokio::test]
+async fn oversized_metrics_body_is_refused_without_panic() {
+    let (shell, upstream) = healthy_console().await;
+    upstream.oversized_metrics.store(true, Ordering::SeqCst);
+    let (status, readiness) = get_json(&shell, "/operator/readiness").await;
+    assert_eq!(status, 200, "{readiness}");
+    assert!(readiness["process"].is_null(), "{readiness}");
+    assert_eq!(
+        readiness["process_error"],
+        serde_json::json!({"code": "unparseable", "http_status": 200})
+    );
+    let (status, traffic) = get_json(&shell, "/operator/traffic").await;
+    assert_eq!(status, 200);
+    assert_eq!(traffic["available"], false);
+    assert_eq!(traffic["error"]["code"], "unparseable");
+    let (_, alerts) = get_json(&shell, "/operator/alerts").await;
+    let target_down = alerts["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "RataHQTargetDown")
+        .unwrap();
+    assert_eq!(target_down["state"], "firing");
+}
+
+/// Streamed (no content-length) oversized metrics hit the read cap rather than the header check.
+#[tokio::test]
+async fn oversized_chunked_metrics_body_is_refused_without_panic() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let edge = spawn_upstream(Upstream::default()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let management = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let chunk = "ratahq_build_info{version=\"0.1.1\"} 1\n".repeat(1_700);
+                for _ in 0..20 {
+                    let framed = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                    if socket.write_all(framed.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    let shell = spawn_shell(edge, Some(management)).await;
+    let (status, readiness) = get_json(&shell, "/operator/readiness").await;
+    assert_eq!(status, 200, "{readiness}");
+    assert!(readiness["process"].is_null(), "{readiness}");
+    assert_eq!(
+        readiness["process_error"],
+        serde_json::json!({"code": "unparseable", "http_status": 200})
+    );
+}
+
+/// A caller that aborts mid-sample does not let a second upstream sample start: the sample
+/// finishes in the background, is cached, and is shared.
+#[tokio::test]
+async fn aborted_callers_never_put_a_second_sample_in_flight() {
+    let (shell, upstream) = healthy_console().await;
+    upstream.metrics_delay_ms.store(800, Ordering::SeqCst);
+    let impatient = reqwest::Client::builder()
+        .timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let started = std::time::Instant::now();
+    for path in [
+        "/operator/readiness",
+        "/operator/traffic",
+        "/operator/alerts",
+        "/operator/readiness",
+        "/operator/traffic",
+    ] {
+        let result = impatient
+            .get(format!("{shell}{path}"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .send()
+            .await;
+        assert!(result.is_err(), "{path} should time out while sampling");
+    }
+    assert!(started.elapsed() < Duration::from_millis(800));
+    tokio::time::sleep(Duration::from_millis(1_000).saturating_sub(started.elapsed())).await;
+    let (status, readiness) = get_json(&shell, "/operator/readiness").await;
+    assert_eq!(status, 200);
+    assert!(readiness["process"].is_object(), "{readiness}");
+    assert_eq!(
+        upstream.metrics_hits.load(Ordering::SeqCst),
+        1,
+        "aborted callers share the one background sample"
+    );
+    assert_eq!(upstream.metrics_max_in_flight.load(Ordering::SeqCst), 1);
+}
+
+/// `RATAHQ_SHELL_DEMO_ROUTES=disabled`: `/demo/*` and the workbench document are absent;
+/// the operator surface, static assets, and health endpoints still answer.
+#[tokio::test]
+async fn demo_routes_disabled_are_not_found() {
+    let upstream = Upstream::default();
+    let origin = spawn_upstream(upstream.clone()).await;
+    let (shell, _state) =
+        spawn_shell_with(origin.clone(), Some(origin), DemoRoutes::Disabled).await;
+    let http = client();
+    for (method, path) in DEMO_ROUTES.iter().copied().chain([("GET", "/")]) {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let response = http
+            .request(method.clone(), format!("{shell}{path}"))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{method} {path}");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json"
+        );
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "not-found", "{method} {path}");
+    }
+    for path in [
+        "/operator",
+        "/static/operator.js",
+        "/static/app.css",
+        "/static/app.js",
+        "/healthz",
+        "/readyz",
+    ] {
+        let response = http.get(format!("{shell}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+    }
+    assert_eq!(get_json(&shell, "/operator/status").await.0, 200);
+
+    // Default (enabled) keeps the demo routes: they answer with their own refusals, not 404.
+    let (enabled, _) = spawn_shell_with(
+        spawn_upstream(Upstream::default()).await,
+        None,
+        DemoRoutes::Enabled,
+    )
+    .await;
+    let response = http
+        .post(format!("{enabled}/demo/contribution/typed-claims"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 415);
+    assert_eq!(
+        http.get(format!("{enabled}/"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}

@@ -3,8 +3,12 @@ set -Eeuo pipefail
 
 remote=${1-}
 local_port=${2:-18791}
-if [[ -z $remote || ! $local_port =~ ^[0-9]+$ ]] || ((local_port < 1024 || local_port > 65535)); then
-    printf 'usage: %s <user@development-host> [local-port]\n' "$0" >&2
+# 8791 is RataHQ management; 8890 is the opt-in operator console (compose.operator.yaml), which
+# shares the RataHQ container's network namespace and therefore its address.
+remote_port=${3:-8791}
+if [[ -z $remote || ! $local_port =~ ^[0-9]+$ ]] || ((local_port < 1024 || local_port > 65535)) ||
+    [[ $remote_port != 8791 && $remote_port != 8890 ]]; then
+    printf 'usage: %s <user@development-host> [local-port] [8791|8890]\n' "$0" >&2
     exit 2
 fi
 
@@ -27,6 +31,10 @@ for octet in "$a" "$b" "$c" "$d"; do
     fi
 done
 
-printf 'RataHQ management tunnel: http://127.0.0.1:%s (Ctrl-C to close)\n' "$local_port" >&2
+if [[ $remote_port == 8890 ]]; then
+    printf 'RataHQ operator console tunnel: http://127.0.0.1:%s/operator (Ctrl-C to close)\n' "$local_port" >&2
+else
+    printf 'RataHQ management tunnel: http://127.0.0.1:%s (Ctrl-C to close)\n' "$local_port" >&2
+fi
 exec ssh "${ssh_options[@]}" -N \
-    -L "127.0.0.1:${local_port}:${container_ip}:8791" "$remote"
+    -L "127.0.0.1:${local_port}:${container_ip}:${remote_port}" "$remote"

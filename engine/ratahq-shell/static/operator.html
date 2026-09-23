@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="RataHQ operator console: service health, readiness, alerts, activity, traffic, and onboarding operations for this shell deployment.">
+  <meta name="referrer" content="no-referrer">
+  <title>RataHQ operator console</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="console">
+  <a class="skip-link" href="#console">Skip to console</a>
+
+  <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" hidden>
+    <symbol id="i-mark" viewBox="0 0 20 20"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pulse" viewBox="0 0 24 24"><polyline points="3 12 7 12 10 5 14 19 17 12 21 12"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 16v-5a6 6 0 0 0-12 0v5l-2 2h16z"/><path d="M10 21h4"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-6"/></symbol>
+    <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H15a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h6.5"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2 20h20z"/><path d="M12 9v5"/><path d="M12 17.2v.1"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M21 20c0-2.6-1.7-4.8-4-5.6"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12h15"/><path d="M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v5h-5"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/operator" aria-label="RataHQ operator console home">
+        <svg class="icon brand-mark" aria-hidden="true"><use href="#i-mark"/></svg>
+        <span>RataHQ</span>
+      </a>
+      <nav class="surface-switch" aria-label="Surface">
+        <a href="/">Workbench</a>
+        <a href="/operator" aria-current="page">Operator</a>
+      </nav>
+      <nav class="section-nav" id="section-nav" aria-label="Console sections" hidden>
+        <a href="#overview">Overview</a>
+        <a href="#activity">Activity</a>
+        <a href="#alerts">Alerts</a>
+        <a href="#traffic">Traffic</a>
+        <a href="#operations">Operations</a>
+        <a href="#roster">Roster</a>
+      </nav>
+      <div class="topbar-status" id="topbar-status" hidden>
+        <span id="global-health" class="pill" role="status">Sampling</span>
+        <span id="sample-state" class="console-status" aria-live="off">
+          <span id="sample-label">No sample yet</span>
+        </span>
+        <button id="poll-toggle" class="ghost-action" type="button" aria-pressed="false">
+          <svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg>
+          <span>Pause</span>
+        </button>
+        <button id="lock-button" class="ghost-action" type="button">
+          <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
+          <span>Lock</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="console" tabindex="-1">
+    <section id="gate" class="gate" aria-labelledby="gate-title" hidden>
+      <form id="gate-form" class="gate-panel" autocomplete="off">
+        <h1 id="gate-title"><svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>Operator token required</h1>
+        <p>Enter the operator bearer for this shell. It is kept in this browser tab's session storage only and sent as an <code>Authorization</code> header. It is never put in a URL or saved elsewhere.</p>
+        <div class="field">
+          <label for="gate-token">Operator token</label>
+          <input id="gate-token" type="password" autocomplete="off" spellcheck="false" required minlength="16" aria-describedby="gate-message">
+        </div>
+        <button id="gate-submit" class="primary-action" type="submit">Unlock console</button>
+        <p id="gate-message" class="gate-message" role="alert"></p>
+      </form>
+    </section>
+
+    <section id="absent" class="gate" aria-labelledby="absent-title" hidden>
+      <div class="gate-panel">
+        <h1 id="absent-title"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>Operator role is not enabled</h1>
+        <p>This shell answered <code>404 not-found</code> for the operator routes. The role exists only when both variables below were set when the process started.</p>
+        <ul class="gate-facts">
+          <li>RATAHQ_SHELL_MANAGEMENT_BASE_URL</li>
+          <li>RATAHQ_SHELL_OPERATOR_TOKEN_FILE</li>
+        </ul>
+        <p id="absent-message" class="gate-message is-info"></p>
+      </div>
+    </section>
+
+    <div id="live" class="console-grid" hidden>
+      <section id="overview" class="console-grid" aria-labelledby="overview-title" tabindex="-1">
+        <h1 id="overview-title" class="visually-hidden">Deployment overview</h1>
+
+        <div id="attention" class="attention" role="region" aria-label="Attention">
+          <p class="attention-verdict"><span class="status-dot" id="verdict-dot"></span><span id="verdict-text">Waiting for first sample</span></p>
+          <ul id="attention-items" class="attention-items" aria-live="polite"></ul>
+          <p id="attention-meta" class="attention-meta"></p>
+        </div>
+
+        <div class="health-grid">
+          <article id="tile-shell" class="tile" aria-labelledby="tile-shell-label">
+            <p class="tile-label" id="tile-shell-label">Shell <span class="panel-meta">this process</span></p>
+            <p class="tile-value"><span class="status-dot"></span><span data-slot="value">—</span></p>
+            <dl class="tile-facts" data-slot="facts"></dl>
+          </article>
+          <article id="tile-edge" class="tile" aria-labelledby="tile-edge-label">
+            <p class="tile-label" id="tile-edge-label">Edge readiness <span class="panel-meta">/readyz</span></p>
+            <p class="tile-value"><span class="status-dot"></span><span data-slot="value">—</span></p>
+            <dl class="tile-facts" data-slot="facts"></dl>
+          </article>
+          <article id="tile-management" class="tile" aria-labelledby="tile-management-label">
+            <p class="tile-label" id="tile-management-label">Management origin <span class="panel-meta">/readyz</span></p>
+            <p class="tile-value"><span class="status-dot"></span><span data-slot="value">—</span></p>
+            <dl class="tile-facts" data-slot="facts"></dl>
+          </article>
+          <article id="tile-process" class="tile" aria-labelledby="tile-process-label">
+            <p class="tile-label" id="tile-process-label">RataHQ process <span class="panel-meta">/metrics</span></p>
+            <p class="tile-value"><span class="status-dot"></span><span data-slot="value">—</span></p>
+            <dl class="tile-facts" data-slot="facts"></dl>
+          </article>
+        </div>
+
+        <div id="components" class="component-strip" role="group" aria-label="Readiness components"></div>
+      </section>
+
+      <div class="console-columns">
+        <section id="activity" class="panel" aria-labelledby="activity-title" tabindex="-1">
+          <header class="panel-header">
+            <h2 id="activity-title"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg>Activity</h2>
+            <div class="feed-controls" role="group" aria-label="Filter activity">
+              <button type="button" data-filter="all" aria-pressed="true">All</button>
+              <button type="button" data-filter="problems" aria-pressed="false">Problems</button>
+              <button type="button" data-filter="state" aria-pressed="false">State changes</button>
+              <button type="button" data-filter="operator" aria-pressed="false">Operator</button>
+            </div>
+          </header>
+          <ol id="activity-feed" class="feed" role="log" aria-live="polite" aria-relevant="additions" aria-label="Activity, newest first"></ol>
+          <p id="activity-empty" class="panel-empty" hidden></p>
+          <p class="panel-note" id="activity-note">Newest first. This shell's own requests, readiness and alert transitions, and operator actions since it started. Console polling is not recorded.</p>
+        </section>
+
+        <div class="side-stack">
+          <section id="alerts" class="panel" aria-labelledby="alerts-title" tabindex="-1">
+            <header class="panel-header">
+              <h2 id="alerts-title"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg>Alerts</h2>
+              <span class="panel-meta" id="alerts-meta"></span>
+            </header>
+            <div id="alerts-body"></div>
+            <p class="panel-note">Evaluated by this shell from live gauges on each sample, without <code>for:</code> windows. Rate-based rules run in Prometheus only. Alertmanager routing and silences: not exposed by this build.</p>
+          </section>
+
+          <section id="traffic" class="panel" aria-labelledby="traffic-title" tabindex="-1">
+            <header class="panel-header">
+              <h2 id="traffic-title"><svg class="icon" aria-hidden="true"><use href="#i-route"/></svg>Consumer traffic</h2>
+              <span class="panel-meta" id="traffic-meta"></span>
+            </header>
+            <div id="traffic-body" class="traffic-grid"></div>
+            <p class="panel-note">Counters since the RataHQ process started, read from its <code>/metrics</code>.</p>
+          </section>
+        </div>
+      </div>
+
+      <section id="operations" class="panel" aria-labelledby="operations-title" tabindex="-1">
+        <header class="panel-header">
+          <h2 id="operations-title"><svg class="icon" aria-hidden="true"><use href="#i-send"/></svg>Operations</h2>
+          <span class="panel-meta" id="operations-meta"></span>
+        </header>
+        <div class="ops-grid">
+          <div class="ops-forms">
+            <form id="onboard-form" novalidate>
+              <h3>Onboard a preapproved application</h3>
+              <div class="field">
+                <label for="onboard-app">Application ID</label>
+                <input id="onboard-app" type="text" autocomplete="off" spellcheck="false" required aria-describedby="onboard-app-note">
+                <p id="onboard-app-note" class="field-note">Must already be in the deployed management bootstrap. Onboarding activates it; it does not approve it.</p>
+              </div>
+              <div class="field">
+                <label for="onboard-key">Idempotency key</label>
+                <div class="input-row">
+                  <input id="onboard-key" type="text" autocomplete="off" spellcheck="false" required minlength="22" maxlength="128" pattern="[A-Za-z0-9_\-]{22,128}" aria-describedby="onboard-key-note">
+                  <button id="onboard-key-regen" class="secondary-action" type="button" aria-label="Generate a new idempotency key">
+                    <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+                  </button>
+                </div>
+                <p id="onboard-key-note" class="field-note">Kept after a refusal so a retry is the same request. Replaced after success.</p>
+              </div>
+              <button id="onboard-submit" class="primary-action" type="submit">Review onboarding…</button>
+              <div id="onboard-result" class="result-panel" aria-live="polite"></div>
+            </form>
+
+            <form id="lookup-form" novalidate>
+              <h3>Look up an operation</h3>
+              <div class="field">
+                <label for="lookup-id">Operation ID <span>(64 lowercase hex)</span></label>
+                <input id="lookup-id" type="text" autocomplete="off" spellcheck="false" required pattern="[0-9a-f]{64}" maxlength="64">
+              </div>
+              <button id="lookup-submit" class="secondary-action aligned-action" type="submit">Read operation</button>
+              <div id="lookup-result" class="result-panel" aria-live="polite"></div>
+            </form>
+          </div>
+          <div>
+            <p class="table-caption">Submitted through this shell since it started</p>
+            <div id="operations-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="roster" class="panel" aria-labelledby="roster-title" tabindex="-1">
+        <header class="panel-header">
+          <h2 id="roster-title"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg>Roster</h2>
+          <span class="panel-meta">what this shell knows</span>
+        </header>
+        <div class="roster-grid">
+          <div>
+            <p class="table-caption">Shell workload identity</p>
+            <dl id="roster-identity" class="facts"></dl>
+          </div>
+          <div>
+            <p class="table-caption">Applications seen by this shell</p>
+            <div id="roster-apps"></div>
+            <p class="panel-note"><span class="not-exposed">Full client and application roster: not exposed by this build</span></p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-summary">
+    <form method="dialog">
+      <div class="dialog-body">
+        <h2 id="confirm-title"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>Confirm onboarding</h2>
+        <p id="confirm-summary">This sends one management write to RataHQ. The same idempotency key makes a retry safe.</p>
+        <dl id="confirm-facts" class="result-facts"></dl>
+      </div>
+      <div class="dialog-actions">
+        <button class="secondary-action" value="cancel" type="submit" autofocus>Cancel</button>
+        <button id="confirm-accept" class="primary-action" value="confirm" type="submit">Onboard application</button>
+      </div>
+    </form>
+  </dialog>
+
+  <footer class="site-footer">
+    <p>RataHQ shell · operator console</p>
+    <p>Read-only telemetry comes from this shell and the management origin. Workload credentials never reach the browser.</p>
+  </footer>
+
+  <script src="/static/operator.js"></script>
+</body>
+</html>

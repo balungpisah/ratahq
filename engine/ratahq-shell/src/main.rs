@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use ratahq_shell::{
     app::{ShellState, build_router},
-    config::ShellConfig,
+    config::{DemoRoutes, ShellConfig},
     telemetry::{Level, log},
 };
 use serde_json::Value;
@@ -63,20 +63,26 @@ async fn run() -> Result<(), &'static str> {
         eprintln!("ratahq-shell configuration refused: {error}");
         "configuration is invalid"
     })?;
+    let demo_routes = DemoRoutes::from_env().map_err(|error| {
+        eprintln!("ratahq-shell configuration refused: {error}");
+        "configuration is invalid"
+    })?;
     let listen = config.listen;
     let management_enabled = config.management_base_url.is_some();
     // `ConsumerClient` owns a blocking reqwest client, which spawns its own
     // runtime on construction: build it on a blocking thread, never here.
-    let state = tokio::task::spawn_blocking(move || ShellState::from_config(&config))
-        .await
-        .map_err(|_| "upstream client thread failed")?
-        .map_err(|_| "upstream client failed")?;
+    let state =
+        tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
+            .await
+            .map_err(|_| "upstream client thread failed")?
+            .map_err(|_| "upstream client failed")?;
     log(
         Level::Info,
         "startup-begin",
         &[
             ("version", Value::from(env!("CARGO_PKG_VERSION"))),
             ("management_enabled", Value::from(management_enabled)),
+            ("demo_routes_enabled", Value::from(demo_routes.is_enabled())),
         ],
     );
     let app = build_router(state);

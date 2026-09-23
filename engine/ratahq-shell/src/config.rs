@@ -194,6 +194,45 @@ impl ShellConfig {
     }
 }
 
+/// Whether the unauthenticated `/demo/*` workbench routes (and the workbench document `GET /`)
+/// exist in this process. Read from `RATAHQ_SHELL_DEMO_ROUTES`, separately from
+/// [`ShellConfig`] so existing constructions of that struct stay valid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DemoRoutes {
+    /// Default when the variable is unset: the public workbench role.
+    #[default]
+    Enabled,
+    /// The routes are absent (`404 not-found`). Required whenever the process holds a
+    /// credential that must only be used behind the operator bearer.
+    Disabled,
+}
+
+impl DemoRoutes {
+    pub const ENV: &'static str = "RATAHQ_SHELL_DEMO_ROUTES";
+
+    /// Fail closed: unset means `enabled`; only the exact values `enabled` and `disabled` are
+    /// accepted. Anything else (including empty or non-Unicode) refuses boot.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        match std::env::var(Self::ENV) {
+            Err(std::env::VarError::NotPresent) => Self::parse(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(Self::ENV)),
+            Ok(value) => Self::parse(Some(&value)),
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Result<Self, ConfigError> {
+        match raw {
+            None | Some("enabled") => Ok(Self::Enabled),
+            Some("disabled") => Ok(Self::Disabled),
+            Some(_) => Err(ConfigError::Invalid(Self::ENV)),
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self == Self::Enabled
+    }
+}
+
 fn read_operator_token(path: &str) -> Result<Vec<u8>, ConfigError> {
     const NAME: &str = "RATAHQ_SHELL_OPERATOR_TOKEN_FILE";
     let bytes = std::fs::read(PathBuf::from(path)).map_err(|_| ConfigError::Invalid(NAME))?;
@@ -441,5 +480,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn demo_routes_parsing_fails_closed() {
+        assert_eq!(DemoRoutes::parse(None), Ok(DemoRoutes::Enabled), "unset");
+        assert_eq!(DemoRoutes::parse(Some("enabled")), Ok(DemoRoutes::Enabled));
+        assert_eq!(
+            DemoRoutes::parse(Some("disabled")),
+            Ok(DemoRoutes::Disabled)
+        );
+        for invalid in [
+            "",
+            "Disabled",
+            "DISABLED",
+            "off",
+            "false",
+            "0",
+            " disabled",
+            "disabled\n",
+            "enable",
+        ] {
+            assert_eq!(
+                DemoRoutes::parse(Some(invalid)),
+                Err(ConfigError::Invalid("RATAHQ_SHELL_DEMO_ROUTES")),
+                "{invalid:?}"
+            );
+        }
+        assert!(DemoRoutes::Enabled.is_enabled());
+        assert!(!DemoRoutes::Disabled.is_enabled());
+        assert_eq!(DemoRoutes::default(), DemoRoutes::Enabled);
     }
 }

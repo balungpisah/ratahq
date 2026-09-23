@@ -1,0 +1,1204 @@
+"use strict";
+
+// RataHQ operator console. Same-origin only. The operator bearer lives in this tab's
+// sessionStorage and is sent per request as an Authorization header; it never enters a URL,
+// the DOM, localStorage, or a log. Every server value is rendered with textContent.
+
+const TOKEN_KEY = "ratahq.operator.token";
+const POLL_MS = 5_000;
+const OPERATIONS_EVERY = 3; // ticks
+const STATUS_EVERY = 12; // ticks
+const MAX_BACKOFF_MS = 60_000;
+const MAX_EVENTS = 500;
+
+const $ = (id) => document.getElementById(id);
+
+const el = {
+  gate: $("gate"),
+  gateForm: $("gate-form"),
+  gateToken: $("gate-token"),
+  gateSubmit: $("gate-submit"),
+  gateMessage: $("gate-message"),
+  absent: $("absent"),
+  absentMessage: $("absent-message"),
+  live: $("live"),
+  sectionNav: $("section-nav"),
+  topbarStatus: $("topbar-status"),
+  globalHealth: $("global-health"),
+  sampleState: $("sample-state"),
+  sampleLabel: $("sample-label"),
+  pollToggle: $("poll-toggle"),
+  lockButton: $("lock-button"),
+  attention: $("attention"),
+  verdictDot: $("verdict-dot"),
+  verdictText: $("verdict-text"),
+  attentionItems: $("attention-items"),
+  attentionMeta: $("attention-meta"),
+  tileShell: $("tile-shell"),
+  tileEdge: $("tile-edge"),
+  tileManagement: $("tile-management"),
+  tileProcess: $("tile-process"),
+  components: $("components"),
+  feed: $("activity-feed"),
+  feedEmpty: $("activity-empty"),
+  feedFilters: document.querySelectorAll("[data-filter]"),
+  alertsBody: $("alerts-body"),
+  alertsMeta: $("alerts-meta"),
+  trafficBody: $("traffic-body"),
+  trafficMeta: $("traffic-meta"),
+  operationsBody: $("operations-body"),
+  operationsMeta: $("operations-meta"),
+  onboardForm: $("onboard-form"),
+  onboardApp: $("onboard-app"),
+  onboardKey: $("onboard-key"),
+  onboardKeyRegen: $("onboard-key-regen"),
+  onboardSubmit: $("onboard-submit"),
+  onboardResult: $("onboard-result"),
+  lookupForm: $("lookup-form"),
+  lookupId: $("lookup-id"),
+  lookupSubmit: $("lookup-submit"),
+  lookupResult: $("lookup-result"),
+  rosterIdentity: $("roster-identity"),
+  rosterApps: $("roster-apps"),
+  confirmDialog: $("confirm-dialog"),
+  confirmFacts: $("confirm-facts"),
+};
+
+const state = {
+  view: "boot",
+  status: null,
+  readiness: null,
+  alerts: null,
+  traffic: null,
+  operations: null,
+  events: new Map(),
+  latestSeq: 0,
+  activitySince: null,
+  filter: "all",
+  paused: false,
+  tick: 0,
+  timer: null,
+  backoffMs: 0,
+  lastGoodAt: null,
+  lastProblem: null,
+  inFlight: false,
+  pendingOnboard: null,
+  attentionSignature: null,
+  feedRestarted: false,
+};
+
+// ---------------------------------------------------------------- Token custody
+
+function readToken() {
+  try {
+    return window.sessionStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function storeToken(token) {
+  try {
+    window.sessionStorage.setItem(TOKEN_KEY, token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function forgetToken() {
+  try {
+    window.sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Storage unavailable: nothing was stored.
+  }
+}
+
+// ---------------------------------------------------------------- Transport
+
+// Every call returns a typed outcome. Problem bodies are read only as problem+json fields.
+async function api(path, { method = "GET", body, token = readToken() } = {}) {
+  const headers = { accept: "application/json" };
+  if (token) {
+    headers.authorization = `Bearer ${token}`;
+  }
+  const init = { method, headers, cache: "no-store", credentials: "same-origin", redirect: "error" };
+  if (body !== undefined) {
+    headers["content-type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(path, init);
+  } catch {
+    return { ok: false, kind: "network", status: 0, requestId: null };
+  }
+  const requestId = response.headers.get("x-request-id");
+  const contentType = response.headers.get("content-type") || "";
+  let data = null;
+  try {
+    const text = await response.text();
+    data = text === "" ? null : JSON.parse(text);
+  } catch {
+    return { ok: false, kind: "protocol", status: response.status, requestId };
+  }
+  if (response.ok) {
+    if (data === null || typeof data !== "object") {
+      return { ok: false, kind: "protocol", status: response.status, requestId };
+    }
+    return { ok: true, status: response.status, data, requestId };
+  }
+  const problem = contentType.startsWith("application/problem+json") && data && typeof data === "object"
+    ? {
+      code: typeof data.code === "string" ? data.code : "unknown",
+      detail: typeof data.detail === "string" ? data.detail : "",
+      requestId: typeof data.request_id === "string" ? data.request_id : requestId,
+    }
+    : { code: "non-problem-response", detail: `HTTP ${response.status} without problem+json`, requestId };
+  return { ok: false, kind: "http", status: response.status, problem, requestId };
+}
+
+// Route-independent reactions to the typed problem contract.
+function classify(result) {
+  if (result.ok) return "ok";
+  if (result.kind === "network") return "unreachable";
+  if (result.kind === "protocol") return "protocol";
+  if (result.status === 401) return "unauthorized";
+  if (result.status === 404 && result.problem && result.problem.code === "not-found") return "absent";
+  if (result.status === 429 || result.status === 503) return "backoff";
+  return "refused";
+}
+
+// Upstream management refusals reuse the gate's codes (401 invalid-token, 404 not-found). Before
+// locking or declaring the role absent, ask the gate itself whether this token still opens it.
+async function gateReaction(result) {
+  const reaction = classify(result);
+  if (reaction !== "unauthorized" && reaction !== "absent") return reaction;
+  const probe = await api("/operator/status");
+  return probe.ok ? "upstream" : classify(probe);
+}
+
+// ---------------------------------------------------------------- Small DOM helpers
+
+function node(tag, { className, text, attrs } = {}, children = []) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined && text !== null) element.textContent = String(text);
+  if (attrs) {
+    for (const [name, value] of Object.entries(attrs)) {
+      if (value !== undefined && value !== null) element.setAttribute(name, String(value));
+    }
+  }
+  for (const child of children) {
+    if (child) element.appendChild(child);
+  }
+  return element;
+}
+
+function dot(tone) {
+  return node("span", { className: `status-dot${tone ? ` is-${tone}` : ""}`, attrs: { "aria-hidden": "true" } });
+}
+
+function factList(target, rows) {
+  target.replaceChildren();
+  for (const [label, value, title] of rows) {
+    target.appendChild(node("dt", { text: label }));
+    const dd = node("dd", { text: value === null || value === undefined || value === "" ? "—" : value });
+    if (title) dd.title = title;
+    target.appendChild(dd);
+  }
+}
+
+function setTone(element, tone, prefix = "") {
+  for (const candidate of ["ok", "degraded", "refused", "muted"]) {
+    element.classList.remove(`is-${candidate}`);
+  }
+  if (tone) element.classList.add(`is-${tone}`);
+  if (prefix) element.className = `${prefix} ${tone ? `is-${tone}` : ""}`.trim();
+}
+
+function table(columns, rows, { rowClass } = {}) {
+  const head = node("thead", {}, [node("tr", {}, columns.map((column) => node("th", {
+    text: column.label,
+    className: column.num ? "num" : undefined,
+    attrs: { scope: "col" },
+  })))]);
+  const body = node("tbody");
+  for (const row of rows) {
+    const tr = node("tr", { className: rowClass ? rowClass(row) : undefined });
+    for (const column of columns) {
+      const content = column.render(row);
+      const td = node("td", { className: [column.num ? "num" : "", column.mono ? "mono" : ""].join(" ").trim() || undefined });
+      if (content instanceof Node) td.appendChild(content);
+      else td.textContent = content === null || content === undefined ? "—" : String(content);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+  return node("table", { className: "data-table" }, [head, body]);
+}
+
+// ---------------------------------------------------------------- Formatting
+
+function utcTime(ms) {
+  if (!Number.isFinite(ms)) return "—";
+  return `${new Date(ms).toISOString().slice(11, 19)}Z`;
+}
+
+function utcStamp(ms) {
+  if (!Number.isFinite(ms)) return "—";
+  return `${new Date(ms).toISOString().slice(0, 19).replace("T", " ")}Z`;
+}
+
+function duration(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "—";
+  const s = Math.floor(seconds);
+  const d = Math.floor(s / 86_400);
+  const h = Math.floor((s % 86_400) / 3_600);
+  const m = Math.floor((s % 3_600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
+function ago(ms) {
+  if (!Number.isFinite(ms)) return "—";
+  return `${duration((Date.now() - ms) / 1000)} ago`;
+}
+
+function seconds(value) {
+  if (!Number.isFinite(value)) return "—";
+  if (value < 0.001) return `${(value * 1_000_000).toFixed(0)} µs`;
+  if (value < 1) return `${(value * 1000).toFixed(value < 0.01 ? 2 : 1)} ms`;
+  return `${value.toFixed(2)} s`;
+}
+
+function count(value) {
+  return Number.isFinite(value) ? value.toLocaleString("en-US") : "—";
+}
+
+function shortId(value) {
+  return typeof value === "string" && value.length > 16 ? `${value.slice(0, 12)}…` : value;
+}
+
+function randomKey() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+const PROBE_LABEL = { ready: "Ready", "not-ready": "Not ready", unreachable: "Unreachable" };
+const PROBE_TONE = { ready: "ok", "not-ready": "refused", unreachable: "refused" };
+const ALERT_TONE = { firing: null, ok: "ok", unknown: "degraded", "not-evaluated": "muted" };
+
+function alertTone(alert) {
+  if (alert.state === "firing") return alert.severity === "page" ? "refused" : "degraded";
+  return ALERT_TONE[alert.state] || "muted";
+}
+
+// ---------------------------------------------------------------- Views
+
+function showView(view, message) {
+  state.view = view;
+  el.gate.hidden = view !== "locked";
+  el.absent.hidden = view !== "absent";
+  el.live.hidden = view !== "live";
+  el.sectionNav.hidden = view !== "live";
+  el.topbarStatus.hidden = view !== "live";
+  el.gateToken.value = "";
+  if (view === "locked") {
+    el.gateMessage.textContent = message || "";
+    el.gateToken.value = "";
+    el.gateSubmit.disabled = false;
+    el.gateToken.focus();
+  }
+  if (view === "absent") {
+    el.absentMessage.textContent = message || "";
+  }
+}
+
+function lock(message) {
+  stopPolling();
+  forgetToken();
+  resetData();
+  showView("locked", message);
+}
+
+function resetData() {
+  state.status = null;
+  state.readiness = null;
+  state.alerts = null;
+  state.traffic = null;
+  state.operations = null;
+  state.events.clear();
+  state.latestSeq = 0;
+  state.activitySince = null;
+  state.lastGoodAt = null;
+  state.lastProblem = null;
+  state.backoffMs = 0;
+  state.tick = 0;
+  state.attentionSignature = null;
+  el.feed.replaceChildren();
+  el.onboardResult.replaceChildren();
+  el.lookupResult.replaceChildren();
+}
+
+// ---------------------------------------------------------------- Overview
+
+function overallVerdict() {
+  const alerts = state.alerts && Array.isArray(state.alerts.alerts) ? state.alerts.alerts : null;
+  if (!alerts) return { tone: null, text: "Waiting for first sample", pill: "Sampling" };
+  const firingPage = alerts.filter((a) => a.state === "firing" && a.severity === "page");
+  const firingWarn = alerts.filter((a) => a.state === "firing" && a.severity !== "page");
+  const unknown = alerts.filter((a) => a.state === "unknown");
+  if (firingPage.length > 0) {
+    return { tone: "refused", text: `Action needed · ${firingPage.length} paging alert${firingPage.length === 1 ? "" : "s"} firing`, pill: "Action needed" };
+  }
+  if (firingWarn.length > 0) {
+    return { tone: "degraded", text: `Degraded · ${firingWarn.length} warning${firingWarn.length === 1 ? "" : "s"} firing`, pill: "Degraded" };
+  }
+  if (unknown.length > 0) {
+    return { tone: "degraded", text: `Partly unknown · ${unknown.length} rule${unknown.length === 1 ? "" : "s"} cannot be evaluated`, pill: "Unknown inputs" };
+  }
+  return { tone: "ok", text: "Healthy · nothing firing", pill: "Healthy" };
+}
+
+function renderAttention() {
+  const verdict = overallVerdict();
+  setTone(el.attention, verdict.tone, "attention");
+  el.verdictDot.className = `status-dot${verdict.tone ? ` is-${verdict.tone}` : ""}`;
+  setTextIfChanged(el.verdictText, verdict.text);
+  el.globalHealth.className = `pill${verdict.tone ? ` is-${verdict.tone}` : ""}`;
+  setTextIfChanged(el.globalHealth, verdict.pill);
+  el.attentionMeta.textContent = state.alerts ? `sampled ${utcTime(state.alerts.observed_at_unix_ms)}` : "";
+
+  const alerts = state.alerts && Array.isArray(state.alerts.alerts) ? state.alerts.alerts : [];
+  const urgent = alerts.filter((a) => a.state === "firing" || a.state === "unknown");
+  // The list is a live region: rebuild it only when its content changes, so a steady state is
+  // not re-announced on every poll.
+  const signature = state.alerts ? urgent.map((a) => `${a.id}:${a.state}`).join("|") || "quiet" : "";
+  if (signature === state.attentionSignature) return;
+  state.attentionSignature = signature;
+  el.attentionItems.replaceChildren();
+  if (state.alerts && urgent.length === 0) {
+    const evaluated = alerts.filter((a) => a.state !== "not-evaluated").length;
+    el.attentionItems.appendChild(node("li", { className: "attention-quiet", text: `${evaluated} rules evaluated, all ok. Nothing needs you right now.` }));
+  }
+  for (const alert of urgent) {
+    const tone = alertTone(alert);
+    const item = node("li", { className: `is-${tone}` }, [
+      dot(tone),
+      node("strong", { text: alert.id }),
+      node("span", { text: alert.state === "unknown" ? "input unavailable" : alert.summary || "" }),
+    ]);
+    if (Number.isFinite(alert.since_unix_ms)) item.title = `Since ${utcStamp(alert.since_unix_ms)}`;
+    el.attentionItems.appendChild(item);
+  }
+}
+
+function setTextIfChanged(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function renderTile(tile, tone, value, facts) {
+  setTone(tile, tone === "ok" ? null : tone);
+  tile.querySelector(".status-dot").className = `status-dot${tone ? ` is-${tone}` : ""}`;
+  tile.querySelector('[data-slot="value"]').textContent = value;
+  factList(tile.querySelector('[data-slot="facts"]'), facts);
+}
+
+function renderOverview() {
+  const readiness = state.readiness;
+  const status = state.status;
+  if (!readiness) return;
+
+  const shell = readiness.shell || {};
+  const startedShell = Number.isFinite(shell.started_at_unix_seconds) ? shell.started_at_unix_seconds * 1000 : null;
+  renderTile(el.tileShell, "ok", "Live", [
+    ["Version", shell.version],
+    ["Up", startedShell ? duration((Date.now() - startedShell) / 1000) : null],
+    ["Started", startedShell ? utcStamp(startedShell) : null],
+  ]);
+
+  const probes = Array.isArray(readiness.probes) ? readiness.probes : [];
+  const probeTile = (tile, target, origin) => {
+    const probe = probes.find((p) => p.target === target);
+    if (!probe) {
+      renderTile(tile, null, "Not exposed", [["Probe", "not exposed by this build"]]);
+      return;
+    }
+    renderTile(tile, PROBE_TONE[probe.state] || "degraded", PROBE_LABEL[probe.state] || String(probe.state), [
+      ["HTTP", Number.isFinite(probe.http_status) ? String(probe.http_status) : "no response"],
+      ["Latency", Number.isFinite(probe.latency_ms) ? `${probe.latency_ms} ms` : null],
+      ["Origin", origin],
+    ]);
+  };
+  probeTile(el.tileEdge, "edge", status ? status.base_url : null);
+  probeTile(el.tileManagement, "management", "tunnel origin (server-side)");
+
+  const process = readiness.process;
+  if (process) {
+    const components = Array.isArray(process.components) ? process.components : [];
+    const unhealthy = components.filter((c) => c.healthy === false);
+    const startedProcess = Number.isFinite(process.started_at_unix_seconds) ? process.started_at_unix_seconds * 1000 : null;
+    renderTile(el.tileProcess, unhealthy.length ? "refused" : "ok", unhealthy.length ? `${unhealthy.length} component${unhealthy.length === 1 ? "" : "s"} down` : "Serving", [
+      ["Version", process.version],
+      ["Up", startedProcess ? duration((Date.now() - startedProcess) / 1000) : null],
+      ["Started", startedProcess ? utcStamp(startedProcess) : null],
+    ]);
+  } else {
+    const error = readiness.process_error || {};
+    renderTile(el.tileProcess, "refused", "Metrics unavailable", [
+      ["Reason", error.code || "unknown"],
+      ["HTTP", Number.isFinite(error.http_status) ? String(error.http_status) : "no response"],
+      ["Gauges", "not shown; no guess"],
+    ]);
+  }
+
+  el.components.replaceChildren();
+  const componentCell = (name, content) => node("div", { className: "component" }, [
+    node("span", { className: "component-name", text: name }),
+    content,
+  ]);
+  if (process) {
+    for (const component of process.components || []) {
+      const tone = component.healthy ? "ok" : "refused";
+      el.components.appendChild(componentCell(component.name, node("span", { className: "component-state" }, [
+        dot(tone),
+        node("span", { text: component.healthy ? "healthy" : "unhealthy" }),
+      ])));
+    }
+    const drift = process.clock_drift_seconds;
+    const driftTone = Number.isFinite(drift) && Math.abs(drift) > 0.5 ? "degraded" : null;
+    const driftValue = node("span", { className: `component-value${driftTone ? " is-degraded" : ""}`, text: Number.isFinite(drift) ? `${drift >= 0 ? "+" : ""}${drift.toFixed(3)} s` : "—" });
+    el.components.appendChild(componentCell("clock drift", driftValue));
+    const steps = process.clock_steps || {};
+    const stepTotal = (steps.backward || 0) + (steps.forward || 0);
+    el.components.appendChild(componentCell("clock steps", node("span", {
+      className: "component-value",
+      text: `${count(steps.backward)} back · ${count(steps.forward)} fwd`,
+      attrs: { title: stepTotal > 0 ? "A step beyond tolerance was detected since start" : "No steps since start" },
+    })));
+  } else {
+    for (const name of ["accepting", "database", "service", "clock"]) {
+      el.components.appendChild(componentCell(name, node("span", { className: "component-state is-muted", text: "unavailable" })));
+    }
+    el.components.appendChild(componentCell("clock drift", node("span", { className: "component-state is-muted", text: "unavailable" })));
+    el.components.appendChild(componentCell("clock steps", node("span", { className: "component-state is-muted", text: "unavailable" })));
+  }
+}
+
+// ---------------------------------------------------------------- Alerts
+
+function renderAlerts() {
+  const payload = state.alerts;
+  if (!payload) return;
+  const alerts = Array.isArray(payload.alerts) ? payload.alerts : [];
+  const firing = alerts.filter((a) => a.state === "firing").length;
+  el.alertsMeta.textContent = `${firing} firing · ${alerts.length} rules`;
+  if (alerts.length === 0) {
+    el.alertsBody.replaceChildren(node("p", { className: "panel-empty", text: "No alert rules are defined in this build." }));
+    return;
+  }
+  const evaluated = alerts.filter((a) => a.state !== "not-evaluated");
+  const prometheusOnly = alerts.filter((a) => a.state === "not-evaluated");
+  const columns = [
+    {
+      label: "State",
+      render: (a) => node("span", { className: "state-cell" }, [dot(alertTone(a) === "muted" ? null : alertTone(a)), node("span", { text: a.state })]),
+    },
+    {
+      label: "Rule",
+      render: (a) => {
+        const cell = node("span", { className: "mono", text: a.id });
+        const wrap = node("span", {}, [cell, node("span", { className: "sub", text: a.summary || "" })]);
+        if (a.runbook) wrap.title = `Runbook: ${a.runbook}`;
+        return wrap;
+      },
+    },
+    { label: "Sev", render: (a) => node("span", { className: "state-cell", text: a.severity || "—" }) },
+    {
+      label: "Since",
+      num: true,
+      render: (a) => {
+        if (!Number.isFinite(a.since_unix_ms)) return "—";
+        return node("time", { text: utcTime(a.since_unix_ms), attrs: { datetime: new Date(a.since_unix_ms).toISOString(), title: ago(a.since_unix_ms) } });
+      },
+    },
+  ];
+  const rowClass = (a) => (a.state === "firing" ? `is-${alertTone(a)}` : a.state === "not-evaluated" ? "is-muted" : undefined);
+  const blocks = [table(columns, evaluated, { rowClass })];
+  if (prometheusOnly.length > 0) {
+    blocks.push(node("details", {}, [
+      node("summary", { text: `${prometheusOnly.length} rate-window rules: evaluated in Prometheus only, not here` }),
+      table(columns, prometheusOnly, { rowClass }),
+    ]));
+  }
+  el.alertsBody.replaceChildren(...blocks);
+}
+
+// ---------------------------------------------------------------- Traffic
+
+function renderTraffic() {
+  const payload = state.traffic;
+  if (!payload) return;
+  el.trafficMeta.textContent = `sampled ${utcTime(payload.observed_at_unix_ms)}`;
+  if (!payload.available) {
+    const error = payload.error || {};
+    el.trafficBody.replaceChildren(node("p", {
+      className: "panel-empty",
+      text: `Unavailable: management metrics ${error.code || "could not be read"}${Number.isFinite(error.http_status) ? ` (HTTP ${error.http_status})` : ""}. No counters are shown rather than stale guesses.`,
+    }));
+    return;
+  }
+  const requests = Array.isArray(payload.requests) ? payload.requests : [];
+  const problems = Array.isArray(payload.problems) ? payload.problems : [];
+  const latency = Array.isArray(payload.latency) ? payload.latency : [];
+  const blocks = [];
+
+  const maxRequests = requests.reduce((max, r) => Math.max(max, r.count || 0), 0);
+  blocks.push(node("div", {}, [
+    node("p", { className: "table-caption", text: "Requests by route" }),
+    requests.length === 0
+      ? node("p", { className: "panel-empty", text: "No consumer requests counted since the process started." })
+      : table([
+        {
+          label: "Route",
+          mono: true,
+          render: (r) => {
+            const bar = node("span", { className: "bar" });
+            bar.style.setProperty("width", `${maxRequests ? Math.max(2, (r.count / maxRequests) * 100) : 0}%`);
+            return node("span", {}, [node("span", { text: `${r.method} ${r.route}` }), bar]);
+          },
+        },
+        {
+          label: "Status",
+          num: true,
+          render: (r) => node("span", { className: r.status >= 500 ? "is-refused" : r.status >= 400 ? "is-degraded" : undefined, text: r.status }),
+        },
+        { label: "Count", num: true, render: (r) => count(r.count) },
+      ], requests.slice(0, 12)),
+  ]));
+
+  blocks.push(node("div", {}, [
+    node("p", { className: "table-caption", text: "Typed problems by code" }),
+    problems.length === 0
+      ? node("p", { className: "panel-empty", text: "No problem responses since the process started." })
+      : table([
+        { label: "Code", mono: true, render: (p) => p.code },
+        { label: "Count", num: true, render: (p) => count(p.count) },
+      ], problems.slice(0, 10)),
+  ]));
+
+  blocks.push(node("div", {}, [
+    node("p", { className: "table-caption", text: "Latency by route" }),
+    latency.length === 0
+      ? node("p", { className: "panel-empty", text: "No latency samples since the process started." })
+      : table([
+        { label: "Route", mono: true, render: (l) => l.route },
+        { label: "n", num: true, render: (l) => count(l.count) },
+        { label: "Mean", num: true, render: (l) => seconds(l.mean_seconds) },
+        { label: "p95 ≤", num: true, render: (l) => (Number.isFinite(l.p95_upper_bound_seconds) ? seconds(l.p95_upper_bound_seconds) : "> top bucket") },
+      ], latency.slice(0, 10)),
+  ]));
+  el.trafficBody.replaceChildren(...blocks);
+}
+
+// ---------------------------------------------------------------- Activity
+
+function eventTone(event) {
+  if (event.level === "error") return "refused";
+  if (event.level === "warn") return "degraded";
+  return "ok";
+}
+
+function eventMatchesFilter(event) {
+  switch (state.filter) {
+    case "problems":
+      return event.level === "warn" || event.level === "error";
+    case "state":
+      return event.kind === "readiness" || event.kind === "alert";
+    case "operator":
+      return event.kind === "operator";
+    default:
+      return true;
+  }
+}
+
+function toneSpan(text, tone) {
+  return node("span", { className: tone ? `is-${tone}` : undefined, text });
+}
+
+function eventMessage(event) {
+  const message = node("span", { className: "feed-message" });
+  switch (event.kind) {
+    case "request": {
+      message.append(node("b", { text: event.method }), ` ${event.route} `,
+        toneSpan(String(event.status), event.status >= 500 ? "refused" : event.status >= 400 ? "degraded" : "ok"));
+      message.title = `${event.method} ${event.route} → ${event.status}`;
+      return { message, meta: `${event.duration_ms} ms · ${event.request_id}` };
+    }
+    case "readiness": {
+      const toTone = event.to === "ready" || event.to === "healthy" ? "ok" : "refused";
+      message.append(node("b", { text: event.target }), ` ${event.from} → `, toneSpan(event.to, toTone));
+      return { message, meta: "" };
+    }
+    case "alert": {
+      const toTone = event.to === "firing" ? (event.level === "error" ? "refused" : "degraded") : event.to === "ok" ? "ok" : "degraded";
+      message.append(node("b", { text: event.alert }), ` ${event.from} → `, toneSpan(event.to, toTone));
+      return { message, meta: "" };
+    }
+    case "operator": {
+      const tone = event.outcome === "accepted" ? "ok" : event.outcome === "refused" ? "refused" : "degraded";
+      message.append(node("b", { text: event.action }), ` ${event.application_id} `, toneSpan(event.outcome, tone));
+      if (event.code) message.append(` ${event.code}`);
+      return { message, meta: event.operation_id ? `op ${shortId(event.operation_id)}` : event.request_id || "" };
+    }
+    default:
+      message.textContent = `unrecognised event kind ${String(event.kind)}`;
+      return { message, meta: "" };
+  }
+}
+
+function eventItem(event, isNew) {
+  const { message, meta } = eventMessage(event);
+  const time = node("time", {
+    text: utcTime(event.at_unix_ms),
+    attrs: { datetime: new Date(event.at_unix_ms).toISOString(), title: utcStamp(event.at_unix_ms) },
+  });
+  const item = node("li", { className: `feed-item${isNew ? " is-new" : ""}`, attrs: { "data-seq": event.seq } }, [
+    time,
+    dot(eventTone(event)),
+    node("span", { className: "feed-kind", text: event.kind }),
+    message,
+    node("span", { className: "feed-meta", text: meta }),
+  ]);
+  return item;
+}
+
+function renderFeedEmpty() {
+  const visible = el.feed.children.length;
+  el.feedEmpty.hidden = visible > 0;
+  if (visible > 0) return;
+  if (state.events.size === 0) {
+    el.feedEmpty.textContent = state.activitySince
+      ? `No activity since the shell started at ${utcStamp(state.activitySince)}.`
+      : "No activity recorded yet.";
+  } else {
+    el.feedEmpty.textContent = "No events match this filter.";
+  }
+}
+
+function rebuildFeed() {
+  const sorted = [...state.events.values()].sort((a, b) => b.seq - a.seq).filter(eventMatchesFilter);
+  el.feed.replaceChildren(...sorted.map((event) => eventItem(event, false)));
+  renderFeedEmpty();
+}
+
+function mergeActivity(payload) {
+  if (!payload || !Array.isArray(payload.events)) return;
+  const restarted = (state.activitySince !== null && payload.since_unix_ms !== state.activitySince)
+    || (Number.isSafeInteger(payload.latest_seq) && payload.latest_seq < state.latestSeq);
+  if (restarted) {
+    // The shell restarted: its sequence began again at 1. Drop the old run and refetch in full.
+    state.events.clear();
+    state.latestSeq = 0;
+    el.feed.replaceChildren();
+    state.activitySince = payload.since_unix_ms;
+    state.feedRestarted = true;
+    return;
+  }
+  state.activitySince = Number.isFinite(payload.since_unix_ms) ? payload.since_unix_ms : state.activitySince;
+  const firstLoad = state.latestSeq === 0;
+  // The server returns newest first; prepend oldest-to-newest so the newest lands on top.
+  const fresh = payload.events.filter((event) => Number.isSafeInteger(event.seq) && !state.events.has(event.seq))
+    .sort((a, b) => a.seq - b.seq);
+  for (const event of fresh) {
+    state.events.set(event.seq, event);
+    if (eventMatchesFilter(event)) {
+      el.feed.prepend(eventItem(event, !firstLoad));
+    }
+  }
+  if (Number.isSafeInteger(payload.latest_seq)) {
+    state.latestSeq = Math.max(state.latestSeq, payload.latest_seq);
+  }
+  if (state.events.size > MAX_EVENTS) {
+    const drop = [...state.events.keys()].sort((a, b) => a - b).slice(0, state.events.size - MAX_EVENTS);
+    for (const seq of drop) {
+      state.events.delete(seq);
+      const stale = el.feed.querySelector(`[data-seq="${seq}"]`);
+      if (stale) stale.remove();
+    }
+  }
+  renderFeedEmpty();
+}
+
+// ---------------------------------------------------------------- Operations and roster
+
+function operationTone(op) {
+  if (op.outcome === "accepted") return "ok";
+  if (op.outcome === "refused") return "refused";
+  return "degraded";
+}
+
+function renderOperations() {
+  const payload = state.operations;
+  if (!payload) return;
+  const operations = Array.isArray(payload.operations) ? payload.operations : [];
+  el.operationsMeta.textContent = `${operations.length} of last ${payload.capacity || "—"}`;
+  if (operations.length === 0) {
+    el.operationsBody.replaceChildren(node("p", {
+      className: "panel-empty",
+      text: "No onboarding has been submitted through this shell since it started.",
+    }));
+  } else {
+    el.operationsBody.replaceChildren(table([
+      {
+        label: "Submitted",
+        render: (op) => node("time", { text: utcTime(op.submitted_at_unix_ms), attrs: { datetime: new Date(op.submitted_at_unix_ms).toISOString(), title: utcStamp(op.submitted_at_unix_ms) } }),
+      },
+      { label: "Application", mono: true, render: (op) => op.application_id },
+      {
+        label: "Outcome",
+        render: (op) => node("span", { className: "state-cell" }, [dot(operationTone(op)), node("span", { text: op.code ? `${op.outcome} · ${op.code}` : op.outcome })]),
+      },
+      { label: "Operation", mono: true, render: (op) => (op.operation_id ? node("span", { text: shortId(op.operation_id), attrs: { title: op.operation_id } }) : "none issued") },
+      {
+        label: "Last state",
+        render: (op) => (op.last_state
+          ? node("span", { text: op.last_state, attrs: { title: Number.isFinite(op.last_checked_at_unix_ms) ? `checked ${utcStamp(op.last_checked_at_unix_ms)}` : "from submission" } })
+          : "—"),
+      },
+      {
+        label: "",
+        render: (op) => {
+          if (!op.operation_id) return "";
+          const button = node("button", { className: "secondary-action small-action", text: "Check", attrs: { type: "button", "aria-label": `Check operation ${op.operation_id}` } });
+          button.addEventListener("click", () => {
+            el.lookupId.value = op.operation_id;
+            void lookupOperation(button);
+          });
+          return button;
+        },
+      },
+    ], operations, { rowClass: (op) => (op.outcome === "refused" ? "is-refused" : undefined) }));
+  }
+  renderRosterApps();
+}
+
+function renderRoster() {
+  const status = state.status;
+  if (!status) {
+    factList(el.rosterIdentity, [["Status", "unavailable"]]);
+    return;
+  }
+  factList(el.rosterIdentity, [
+    ["Client ID", status.client_id],
+    ["Key ID", status.key_id],
+    ["Token audience", status.token_audience],
+    ["Public origin", status.base_url],
+    ["Management", status.management_enabled ? "enabled" : "disabled"],
+    ["Shell version", status.version],
+  ]);
+}
+
+function renderRosterApps() {
+  const operations = state.operations && Array.isArray(state.operations.operations) ? state.operations.operations : [];
+  const byApp = new Map();
+  for (const op of operations) {
+    const entry = byApp.get(op.application_id);
+    if (!entry || op.submitted_at_unix_ms > entry.submitted_at_unix_ms) byApp.set(op.application_id, op);
+  }
+  if (byApp.size === 0) {
+    el.rosterApps.replaceChildren(node("p", { className: "panel-empty", text: "No applications seen by this shell since it started." }));
+    return;
+  }
+  el.rosterApps.replaceChildren(table([
+    { label: "Application", mono: true, render: (op) => op.application_id },
+    { label: "Latest outcome", render: (op) => node("span", { className: "state-cell" }, [dot(operationTone(op)), node("span", { text: op.last_state || op.outcome })]) },
+    { label: "Seen", num: true, render: (op) => utcTime(op.submitted_at_unix_ms) },
+  ], [...byApp.values()]));
+}
+
+function renderResult(target, tone, heading, facts, raw) {
+  target.className = `result-panel is-${tone}`;
+  const list = node("dl", { className: "result-facts" });
+  factList(list, facts);
+  const children = [node("p", { className: "result-head" }, [dot(tone), node("span", { text: heading })]), list];
+  if (raw !== undefined) {
+    children.push(node("details", {}, [node("summary", { text: "Raw response" }), node("pre", { text: JSON.stringify(raw, null, 2), attrs: { tabindex: "0" } })]));
+  }
+  target.replaceChildren(...children);
+}
+
+function renderProblemResult(target, heading, result) {
+  const problem = result.problem || {};
+  const reason = classify(result);
+  const facts = [
+    ["HTTP", result.status ? String(result.status) : "no response"],
+    ["Code", problem.code || (result.kind === "network" ? "shell unreachable" : result.kind)],
+    ["Detail", problem.detail || null],
+    ["Request", problem.requestId || result.requestId],
+  ];
+  if (result.status === 401 || result.status === 404) {
+    facts.push(["Source", "management upstream; the operator token is still valid"]);
+  }
+  renderResult(target, reason === "backoff" ? "degraded" : "refused", heading, facts);
+}
+
+function pickString(value, ...keys) {
+  for (const key of keys) {
+    if (value && typeof value === "object" && typeof value[key] === "string") return value[key];
+  }
+  return null;
+}
+
+async function submitOnboard(applicationId, idempotencyKey) {
+  el.onboardSubmit.disabled = true;
+  el.onboardSubmit.setAttribute("aria-busy", "true");
+  renderResult(el.onboardResult, "degraded", "Submitting…", [["Application", applicationId], ["Key", idempotencyKey]]);
+  try {
+    const result = await api("/operator/applications", {
+      method: "POST",
+      body: { application_id: applicationId, idempotency_key: idempotencyKey },
+    });
+    const reaction = await gateReaction(result);
+    if (reaction === "unauthorized") {
+      lock("The shell refused the operator token. Enter it again.");
+      return;
+    }
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return;
+    }
+    if (result.ok) {
+      const data = result.data;
+      const operationId = pickString(data, "operation_id") || pickString(data && data.result, "operation_id");
+      const opState = pickString(data, "state", "status") || pickString(data && data.result, "state", "status");
+      renderResult(el.onboardResult, "ok", "Onboarding accepted", [
+        ["Application", applicationId],
+        ["Operation", operationId || "not reported"],
+        ["State", opState || "not reported"],
+        ["Request", result.requestId],
+      ], data);
+      el.onboardKey.value = randomKey();
+      if (operationId) el.lookupId.value = operationId;
+    } else {
+      renderProblemResult(el.onboardResult, "Onboarding refused · same key kept for a safe retry", result);
+    }
+    await refreshOperations();
+    await refreshActivity();
+  } finally {
+    el.onboardSubmit.disabled = false;
+    el.onboardSubmit.removeAttribute("aria-busy");
+  }
+}
+
+async function lookupOperation(trigger = el.lookupSubmit) {
+  const operationId = el.lookupId.value.trim();
+  if (!/^[0-9a-f]{64}$/.test(operationId)) {
+    renderResult(el.lookupResult, "refused", "Not sent", [["Reason", "Operation ID must be 64 lowercase hexadecimal characters."]]);
+    el.lookupId.focus();
+    return;
+  }
+  trigger.disabled = true;
+  try {
+    const result = await api(`/operator/operations/${operationId}`);
+    const reaction = await gateReaction(result);
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return;
+    }
+    if (reaction === "unauthorized") {
+      lock("The shell refused the operator token. Enter it again.");
+      return;
+    }
+    if (result.ok) {
+      const data = result.data;
+      renderResult(el.lookupResult, "ok", "Operation found", [
+        ["Operation", pickString(data, "operation_id") || operationId],
+        ["State", pickString(data, "state", "status") || pickString(data && data.result, "state", "status") || "not reported"],
+        ["Request", result.requestId],
+      ], data);
+      await refreshOperations();
+    } else {
+      renderProblemResult(el.lookupResult, "Lookup refused", result);
+    }
+  } finally {
+    trigger.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------- Polling
+
+function setSampleLabel(tone, text) {
+  el.sampleState.className = `console-status${tone ? ` is-${tone}` : ""}`;
+  el.sampleLabel.textContent = text;
+}
+
+function refreshSampleLabel() {
+  if (state.view !== "live") return;
+  if (state.paused) {
+    setSampleLabel("degraded", state.lastGoodAt ? `paused · last ${ago(state.lastGoodAt)}` : "paused");
+    return;
+  }
+  if (state.lastProblem === "backoff") {
+    setSampleLabel("degraded", `backing off ${Math.round(state.backoffMs / 1000)}s · last ${ago(state.lastGoodAt)}`);
+    return;
+  }
+  if (state.lastProblem) {
+    setSampleLabel("refused", `${state.lastProblem} · stale since ${utcTime(state.lastGoodAt)}`);
+    return;
+  }
+  setSampleLabel(null, state.lastGoodAt ? `sampled ${ago(state.lastGoodAt)}` : "sampling…");
+}
+
+async function refreshOperations() {
+  const result = await api("/operator/operations");
+  if (result.ok) {
+    state.operations = result.data;
+    renderOperations();
+  }
+  return result;
+}
+
+async function refreshActivity() {
+  const query = state.latestSeq > 0 ? `?after=${state.latestSeq}&limit=500` : "?limit=500";
+  let result = await api(`/operator/activity${query}`);
+  if (result.ok) {
+    mergeActivity(result.data);
+    if (state.feedRestarted) {
+      state.feedRestarted = false;
+      result = await api("/operator/activity?limit=500");
+      if (result.ok) mergeActivity(result.data);
+    }
+  }
+  return result;
+}
+
+async function refreshStatus() {
+  const result = await api("/operator/status");
+  if (result.ok) {
+    state.status = result.data;
+    renderRoster();
+  }
+  return result;
+}
+
+// One poll: the shell caches upstream samples for two seconds, so these share one probe.
+async function pollOnce() {
+  if (state.inFlight) return;
+  state.inFlight = true;
+  try {
+    const wantStatus = state.status === null || state.tick % STATUS_EVERY === 0;
+    const wantOperations = state.operations === null || state.tick % OPERATIONS_EVERY === 0;
+    const calls = [
+      api("/operator/readiness"),
+      api("/operator/alerts"),
+      api("/operator/traffic"),
+      refreshActivity(),
+      wantStatus ? refreshStatus() : Promise.resolve({ ok: true, skipped: true }),
+      wantOperations ? refreshOperations() : Promise.resolve({ ok: true, skipped: true }),
+    ];
+    const [readiness, alerts, traffic, ...rest] = await Promise.all(calls);
+    const all = [readiness, alerts, traffic, ...rest];
+    const reactions = all.map(classify);
+
+    if (reactions.includes("unauthorized")) {
+      lock("The shell refused the operator token. Enter it again.");
+      return;
+    }
+    if (reactions.includes("absent")) {
+      stopPolling();
+      forgetToken();
+      showView("absent", "The operator routes answered 404: the role is not enabled on this shell.");
+      return;
+    }
+
+    if (readiness.ok) state.readiness = readiness.data;
+    if (alerts.ok) state.alerts = alerts.data;
+    if (traffic.ok) state.traffic = traffic.data;
+
+    const failed = reactions.find((r) => r !== "ok");
+    if (!failed) {
+      state.lastGoodAt = Date.now();
+      state.lastProblem = null;
+      state.backoffMs = 0;
+    } else if (failed === "backoff") {
+      state.lastProblem = "backoff";
+      state.backoffMs = Math.min(MAX_BACKOFF_MS, state.backoffMs ? state.backoffMs * 2 : POLL_MS * 2);
+    } else {
+      state.lastProblem = failed === "unreachable" ? "shell unreachable" : failed === "protocol" ? "unreadable response" : "refused";
+    }
+    el.live.classList.toggle("is-stale", Boolean(state.lastProblem) && state.lastProblem !== "backoff");
+
+    renderAttention();
+    renderOverview();
+    renderAlerts();
+    renderTraffic();
+    refreshSampleLabel();
+    state.tick += 1;
+  } finally {
+    state.inFlight = false;
+  }
+}
+
+function schedule(delay) {
+  clearTimeout(state.timer);
+  if (state.paused || state.view !== "live" || document.hidden) return;
+  state.timer = setTimeout(async () => {
+    await pollOnce();
+    schedule(state.backoffMs || POLL_MS);
+  }, delay);
+}
+
+function stopPolling() {
+  clearTimeout(state.timer);
+  state.timer = null;
+}
+
+function setPaused(paused) {
+  state.paused = paused;
+  el.pollToggle.setAttribute("aria-pressed", String(paused));
+  el.pollToggle.querySelector("use").setAttribute("href", paused ? "#i-play" : "#i-pause");
+  el.pollToggle.querySelector("span").textContent = paused ? "Resume" : "Pause";
+  refreshSampleLabel();
+  if (paused) stopPolling();
+  else schedule(0);
+}
+
+// ---------------------------------------------------------------- Unlock
+
+async function unlock(token, fromStorage) {
+  const result = await api("/operator/status", { token });
+  const reaction = classify(result);
+  if (reaction === "ok") {
+    if (!fromStorage && !storeToken(token)) {
+      showView("locked", "This browser blocks session storage, so the token cannot be held for this tab.");
+      return;
+    }
+    state.status = result.data;
+    showView("live");
+    renderRoster();
+    renderAttention();
+    el.onboardKey.value = el.onboardKey.value || randomKey();
+    await pollOnce();
+    schedule(state.backoffMs || POLL_MS);
+    return;
+  }
+  if (reaction === "absent") {
+    forgetToken();
+    showView("absent", "The operator routes answered 404: the role is not enabled on this shell.");
+    return;
+  }
+  if (fromStorage) forgetToken();
+  const messages = {
+    unauthorized: "The shell refused this token (401 invalid-token).",
+    unreachable: "The shell could not be reached. Check the tunnel or network, then try again.",
+    backoff: "The shell is busy (HTTP 429/503). Wait a few seconds, then try again.",
+    protocol: "The shell sent a response this console cannot read.",
+    refused: `The shell refused the request (HTTP ${result.status}${result.problem ? ` ${result.problem.code}` : ""}).`,
+  };
+  showView("locked", messages[reaction] || "Unlock failed.");
+}
+
+// ---------------------------------------------------------------- Events
+
+el.gateForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const token = el.gateToken.value.trim();
+  if (token.length < 16) {
+    el.gateMessage.textContent = "An operator token is at least 16 bytes.";
+    el.gateToken.focus();
+    return;
+  }
+  el.gateSubmit.disabled = true;
+  el.gateMessage.textContent = "";
+  void unlock(token, false).finally(() => {
+    el.gateSubmit.disabled = false;
+  });
+});
+
+el.lockButton.addEventListener("click", () => {
+  lock("Console locked. The token was removed from this tab.");
+});
+
+el.pollToggle.addEventListener("click", () => setPaused(!state.paused));
+
+for (const button of el.feedFilters) {
+  button.addEventListener("click", () => {
+    state.filter = button.dataset.filter;
+    for (const other of el.feedFilters) {
+      other.setAttribute("aria-pressed", String(other === button));
+    }
+    rebuildFeed();
+  });
+}
+
+el.onboardKeyRegen.addEventListener("click", () => {
+  el.onboardKey.value = randomKey();
+});
+
+el.onboardForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const applicationId = el.onboardApp.value.trim();
+  const key = el.onboardKey.value.trim();
+  if (applicationId === "") {
+    renderResult(el.onboardResult, "refused", "Not sent", [["Reason", "Enter the preapproved application ID."]]);
+    el.onboardApp.focus();
+    return;
+  }
+  if (!/^[A-Za-z0-9_-]{22,128}$/.test(key)) {
+    renderResult(el.onboardResult, "refused", "Not sent", [["Reason", "Idempotency key must be 22–128 characters of A–Z, a–z, 0–9, - or _."]]);
+    el.onboardKey.focus();
+    return;
+  }
+  state.pendingOnboard = { applicationId, key };
+  factList(el.confirmFacts, [
+    ["Action", "POST /operator/applications"],
+    ["Application", applicationId],
+    ["Idempotency key", key],
+    ["Target", "management origin (server-side)"],
+  ]);
+  el.confirmDialog.returnValue = "";
+  el.confirmDialog.showModal();
+});
+
+el.confirmDialog.addEventListener("close", () => {
+  const pending = state.pendingOnboard;
+  state.pendingOnboard = null;
+  if (el.confirmDialog.returnValue === "confirm" && pending) {
+    void submitOnboard(pending.applicationId, pending.key);
+  } else {
+    el.onboardSubmit.focus();
+  }
+});
+
+el.lookupForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void lookupOperation();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (state.view !== "live") return;
+  if (document.hidden) stopPolling();
+  else schedule(0);
+});
+
+// Relative times age in place without refetching.
+setInterval(() => {
+  refreshSampleLabel();
+  if (state.view === "live" && state.readiness) renderOverview();
+}, 1_000);
+
+// ---------------------------------------------------------------- Boot
+
+(function boot() {
+  const token = readToken();
+  if (token) {
+    void unlock(token, true);
+  } else {
+    showView("locked");
+  }
+})();
