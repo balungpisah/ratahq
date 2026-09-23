@@ -39,8 +39,8 @@ use runtime_config::{LoadedRuntime, database_url_from_environment, load_from_env
 /// `RATAHQ_CLOCK_STEP_TOLERANCE_MILLIS`; the value is bounded and never lowered below 100 ms.
 const DEFAULT_CLOCK_STEP_TOLERANCE_MILLIS: i64 = 2_000;
 const CLOCK_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
-/// A client must deliver a complete request head within this time, including the next head on a
-/// kept-alive connection, or the connection is closed. hyper enforces it only with a timer.
+/// A client must deliver a complete request head within this time or the connection is closed.
+/// hyper enforces it only with a timer.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>]\n";
 
@@ -554,7 +554,12 @@ async fn wait_for_stop(
     }
 }
 
-/// Serve HTTP/1.1 like `axum::serve`, but with hyper's header-read timer armed. On shutdown the
+/// Serve HTTP/1.1 like `axum::serve`, but with hyper's header-read timer armed and keep-alive off.
+/// hyper's header-read timer also bounds the idle wait for a next request and hyper has no
+/// separate idle timeout, so a kept-alive connection would be closed after `HEADER_READ_TIMEOUT`
+/// idle; a pooling proxy with a longer idle timeout could then send a non-replayable request on a
+/// connection this side is closing and surface a 502. Every response therefore carries
+/// `Connection: close` and each connection serves exactly one request. On shutdown the
 /// listener stops accepting, every connection is asked to finish its in-flight request and close,
 /// and this returns once all connections are gone (the caller bounds that wait).
 async fn serve_http(
@@ -585,6 +590,7 @@ async fn serve_http(
         tokio::spawn(async move {
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
+                .keep_alive(false)
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(header_read_timeout);
             let connection =
@@ -905,17 +911,23 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert!(response.ends_with("ok"), "{response}");
 
-        // The same timer bounds an idle kept-alive connection waiting for its next head, which
-        // is why a fronting proxy's upstream idle timeout must be shorter (runbook).
-        let (elapsed, response) = tokio::task::spawn_blocking(move || {
-            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        // Keep-alive is off, so no connection is ever reused and none can be closed idle under a
+        // pooling proxy: two pipelined requests get exactly one response, marked close.
+        let (_, response) = tokio::task::spawn_blocking(move || {
+            exchange_raw(
+                address,
+                b"GET / HTTP/1.1\r\nHost: test\r\n\r\nGET / HTTP/1.1\r\nHost: test\r\n\r\n",
+            )
         })
         .await
         .unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert_eq!(response.matches("HTTP/1.1 ").count(), 1, "{response}");
         assert!(
-            elapsed < Duration::from_secs(5),
-            "an idle kept-alive connection stayed open for {elapsed:?}"
+            response
+                .to_ascii_lowercase()
+                .contains("connection: close\r\n"),
+            "{response}"
         );
 
         shutdown.send(()).unwrap();
