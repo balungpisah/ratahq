@@ -2,10 +2,10 @@
   "schema_version": "ratahq.standing-successor-v7.review-evidence.v1",
   "review_policy_sha256": "b52709329b853f1b4d6da05d85a2079271e156a948f9bbe454d0c87663494551",
   "policy_commit": "ab4a44d6c7ebc747d7ebdbb52e827ee3b9ffc61b",
-  "review_target_commit": "ab4a44d6c7ebc747d7ebdbb52e827ee3b9ffc61b",
-  "review_artifact_commit": "2bb43da9cec5ff3c8262d01723e7fa817cd3a3b2",
-  "report_path": "knowledge/references/ratahq-standing-successor-v7-ai-review-ab4a44d.md",
-  "report_sha256": "78d339a36f10119cc07780fc49cb8e787cccf2ffdc1b51edddaac375f83029a1",
+  "review_target_commit": "729b845aa009ba8e10b836099f0f1fee7e7a4afc",
+  "review_artifact_commit": "6171d419d924347b0b329074e599c7ec0d9c111d",
+  "report_path": "knowledge/references/ratahq-standing-successor-v7-ai-review-729b845.md",
+  "report_sha256": "723e4a34319d24d3d2f8739ded9b1939477888438cb578d8ea189820cb87bd74",
   "reviewer": {
     "kind": "ai-agent",
     "identity": "Devin-CLI SWE-2",
@@ -19,11 +19,11 @@
   "findings": [
     {
       "id": "V7R-MIN-01",
-      "status": "unresolved"
+      "status": "resolved"
     },
     {
       "id": "V7R-NOTE-01",
-      "status": "unresolved"
+      "status": "resolved"
     },
     {
       "id": "V7R-NOTE-02",
@@ -35,7 +35,7 @@
     },
     {
       "id": "V7R-NOTE-04",
-      "status": "unresolved"
+      "status": "resolved"
     }
   ],
   "scope": "synthetic-campaign-technical-review-only",
