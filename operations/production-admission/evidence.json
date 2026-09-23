@@ -3,7 +3,7 @@
   "admission_profile": "owner-delegated-ai",
   "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
   "admission_status": "ADMITTED",
-  "updated_at": "2026-09-23T15:17:49Z",
+  "updated_at": "2026-09-23T16:42:37Z",
   "candidate": {
     "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
     "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
@@ -62,7 +62,7 @@
       ],
       "evidence": {
         "artifact_sha256": "1e16918839bd51edd72551af476a4a0bb9195bede6d8332dc5a62992a58aea6e",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -83,7 +83,7 @@
       ],
       "evidence": {
         "artifact_sha256": "4728f2cf49a07286f3cc5525970af4c6b7be8b2ec6526f4592c5a69e4b1a5eff",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -103,7 +103,7 @@
       ],
       "evidence": {
         "artifact_sha256": "88cdd821b04b2019f0eaef9ecf1721db0501f99becf243f265f7722eb35e75d0",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -123,7 +123,7 @@
       ],
       "evidence": {
         "artifact_sha256": "572f5df142825f7f19d43a5d5451dd43b884814731220f9c938e2aa4329c878b",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -143,7 +143,7 @@
       ],
       "evidence": {
         "artifact_sha256": "44495e1b0bee40366269085298e93ea62d72f391cc0cb762cb5e57efbdc8a729",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -173,7 +173,7 @@
       ],
       "evidence": {
         "artifact_sha256": "235b114ef4c58d2c28ac4e9e312d547477e56b77fb83c0ea3bc4a95e3010d274",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -193,7 +193,7 @@
       ],
       "evidence": {
         "artifact_sha256": "cbd252c57cc6a9800871e739bd0a4fe00ecb81471ae33003f7d6e797e24fb647",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -213,7 +213,7 @@
       ],
       "evidence": {
         "artifact_sha256": "0e05c6897abd44ac70278478f63d7774b5c7560c16108a31a07e4b43569c189d",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -233,7 +233,7 @@
       ],
       "evidence": {
         "artifact_sha256": "8a0dfa166f08cb73ef6d21aebdcd02e2fc7d03d40e1f04db8cf39ded0ce2575b",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -286,7 +286,7 @@
       ],
       "evidence": {
         "artifact_sha256": "71fa07d39ceb427630699fd0eb99d27d76c1cfceae35a761e8267b79b0245a37",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -317,8 +317,8 @@
         "scripts/production-admission/check_evidence_packet.py"
       ],
       "evidence": {
-        "artifact_sha256": "df525ab54f9771bda963597c10e15bfb9a6b19239901ccd43723e5d6c36f4cb9",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "artifact_sha256": "22e6ab1098ef86d134627dd3655aa47af884aaf37598c436b3341b9dc84879c9",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -339,8 +339,8 @@
         "scripts/production-admission/check_evidence_packet.py"
       ],
       "evidence": {
-        "artifact_sha256": "c237aaae646b9b6e3dfac464195950557e5d300881bb45af653ae3af92bf3523",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "artifact_sha256": "94b7956a2b1da132ac08e01c3fa016968a030f38684a523926267d8dcfb1f3b4",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",
@@ -361,8 +361,8 @@
         "scripts/production-admission/check_evidence_packet.py"
       ],
       "evidence": {
-        "artifact_sha256": "bb5693a6a80398789dd19834a7c2715e6fa443ca69dc7dc7ba94331183b11be0",
-        "observed_at": "2026-09-23T15:17:49Z",
+        "artifact_sha256": "81342b0981585b89431eaf4856d6b3bcf2b7db8aab64cd918e9c911685bbb364",
+        "observed_at": "2026-09-23T16:42:37Z",
         "expires_at": "2026-12-22T00:00:00Z",
         "environment": "development-contabo-host",
         "issuer": "devin-agent-owner-delegated",

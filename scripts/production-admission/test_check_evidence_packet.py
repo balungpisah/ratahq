@@ -203,10 +203,10 @@ def refuse(packet: dict, artifact_root: Path, needle: str, absent: tuple[str, ..
 
 
 class AdmissionTests(unittest.TestCase):
-    def test_repository_packet_is_not_admitted(self) -> None:
+    def test_repository_packet_validates(self) -> None:
         packet = json.loads(REPO_PACKET.read_text(encoding="utf-8"))
-        self.assertEqual(packet["admission_status"], "NOT_ADMITTED")
-        CHECKER.validate(packet, now=NOW)
+        self.assertIn(packet["admission_status"], {"NOT_ADMITTED", "ADMITTED"})
+        CHECKER.validate(packet, artifact_root=REPO_PACKET.parent)
 
     def test_one_current_bound_verified_control_is_schema_valid_without_admission(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

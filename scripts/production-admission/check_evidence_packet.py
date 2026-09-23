@@ -544,19 +544,28 @@ def self_test() -> None:
     if not MANDATORY_RELEASE_IDS <= REQUIRED_IDS:
         raise SystemExit("self-test failed: frozen mandatory IDs are not in the inventory")
     packet = load(PACKET)
-    validate(packet)
+    validate(packet, artifact_root=PACKET.parent)
     bad_admission = copy.deepcopy(packet)
     bad_admission["admission_status"] = "ADMITTED"
+    unmet = next(
+        control for control in bad_admission["controls"] if control["id"] in MANDATORY_RELEASE_IDS
+    )
+    unmet["status"] = "pending"
+    unmet.pop("evidence", None)
     try:
-        validate(bad_admission)
+        validate(bad_admission, artifact_root=PACKET.parent)
     except InvalidPacket:
         pass
     else:
         raise SystemExit("self-test failed: unsupported admission was accepted")
     bad_evidence = copy.deepcopy(packet)
-    next(control for control in bad_evidence["controls"] if control["id"] in MANDATORY_RELEASE_IDS)["status"] = "verified"
+    stripped = next(
+        control for control in bad_evidence["controls"] if control["id"] in MANDATORY_RELEASE_IDS
+    )
+    stripped["status"] = "verified"
+    stripped.pop("evidence", None)
     try:
-        validate(bad_evidence)
+        validate(bad_evidence, artifact_root=PACKET.parent)
     except InvalidPacket:
         pass
     else:
@@ -564,7 +573,7 @@ def self_test() -> None:
     demoted = copy.deepcopy(packet)
     next(control for control in demoted["controls"] if control["id"] in MANDATORY_RELEASE_IDS)["release_required"] = False
     try:
-        validate(demoted)
+        validate(demoted, artifact_root=PACKET.parent)
     except InvalidPacket as error:
         if "required-control demotion" not in str(error):
             raise SystemExit(f"self-test failed: demotion not diagnosed: {error}")

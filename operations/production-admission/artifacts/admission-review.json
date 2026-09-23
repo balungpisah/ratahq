@@ -16,7 +16,7 @@
     "exclusive_key_custody": "not-claimed",
     "conflicts": "The reviewer produced the evidence being weighed (host probes, custody records, security and privacy reviews). This is self-review under owner delegation; the policy admits it, and this document says so plainly."
   },
-  "observed_at": "2026-09-23T15:17:49Z",
+  "observed_at": "2026-09-23T16:42:37Z",
   "expires_at": "2026-12-22T00:00:00Z",
   "verdict": "APPROVE",
   "unresolved_blockers": 0,
@@ -179,14 +179,14 @@
       "command": "security-review.json verdict/coverage/check digests",
       "outcome": "PASS",
       "immutable_uri": "artifacts/security-review.json",
-      "artifact_sha256": "df525ab54f9771bda963597c10e15bfb9a6b19239901ccd43723e5d6c36f4cb9"
+      "artifact_sha256": "22e6ab1098ef86d134627dd3655aa47af884aaf37598c436b3341b9dc84879c9"
     },
     {
       "id": "chk-privreview",
       "command": "privacy-review.json verdict/coverage/check digests",
       "outcome": "PASS",
       "immutable_uri": "artifacts/privacy-review.json",
-      "artifact_sha256": "c237aaae646b9b6e3dfac464195950557e5d300881bb45af653ae3af92bf3523"
+      "artifact_sha256": "94b7956a2b1da132ac08e01c3fa016968a030f38684a523926267d8dcfb1f3b4"
     },
     {
       "id": "chk-restore",
@@ -225,5 +225,5 @@
     }
   ],
   "limitations": "Owner-delegated AI admission under policy v2 \u2014 self-review, not independent certification. External custodian/witness/reviewer roles remain unfilled and unclaimed. Admission covers this candidate on this environment only; any source/image/environment change renews review.",
-  "evidence_index_sha256": "9657bfbc2b55e23f390c1ff126eb7665957f099cd6ac2b7415280488a2c6539c"
+  "evidence_index_sha256": "b983b0b194121ebcb1290e814ffd64042910c14f3c11d758a0222c711898c239"
 }

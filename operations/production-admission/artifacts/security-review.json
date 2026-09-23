@@ -16,7 +16,7 @@
     "exclusive_key_custody": "not-claimed",
     "conflicts": "The reviewer is the same agent that produced parts of the evidence and earlier repairs (v7 clock fix, Dockerfile upgrade). It reviews its own owner's work under delegation; no independent assurance is claimed."
   },
-  "observed_at": "2026-09-23T15:17:49Z",
+  "observed_at": "2026-09-23T16:42:37Z",
   "expires_at": "2026-12-22T00:00:00Z",
   "verdict": "APPROVE",
   "unresolved_blockers": 0,
@@ -316,5 +316,5 @@
     }
   ],
   "limitations": "Owner-delegated single-agent review; no organizational independence. No independent penetration test, no third-party code audit, no DDoS/abuse testing. Tenant-isolation and management-plane checks rely on code inspection plus unauthenticated probes; an authenticated cross-tenant exercise ran only within the demo bootstrap topology. The contextual-abstention probe is not deployed. Single operator holds all custody.",
-  "evidence_index_sha256": "2d813235af36a22dd745dec84b59666210518e7724ff02b2646483a62eda9bec"
+  "evidence_index_sha256": "2de5828981e3326f51c060daa40487617ce7ec58b78869f270c327ca5e035597"
 }
