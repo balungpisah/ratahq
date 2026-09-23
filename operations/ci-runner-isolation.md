@@ -154,23 +154,27 @@ isolation method. It is superseded for verification by this Hetzner-engine contr
 ## Hot tool cache on the shared host (added 2026-09-18)
 
 Expensive immutable tool inputs survive between disposable runs as root-owned,
-read-only snapshots under `/var/cache/sabrang-ci/ratahq/`. The cache program is
-owned by `sabrang-mdp/rakan` (`ops/ci/tool_cache.py`, installed as
-`/usr/local/sbin/sabrang-ci-tool-cache`); RataHQ owns its namespace, its pins
+read-only snapshots under `/var/cache/sabrang-ci/ratahq/`. RataHQ owns every
+piece: the cache program (`operations/ci/tool_cache.py`, installed on the host
+as `/usr/local/sbin/ratahq-ci-tool-cache`; forked 2026-09-24 from the former
+shared copy so RataHQ CI depends on no other repository, and restricted to the
+`ratahq` namespace), its pins
 (`operations/ci/hot-cache-pins.json`: runner 2.337.0 and the five Rust 1.97.1
 component archives whose digests come from the signed `channel-rust-1.97.1.toml`)
 and its consumer `operations/ci/seed-runner-hot-cache.sh`. The consumer verifies
 every pin fail-closed (owner, mode, symlinks, manifest, digest, owning repository)
-and copies into a fresh runner dir and a fresh `RUSTUP_HOME`; it refuses Rakan's
-paths and the cache itself as destinations. `scripts/test_ci_hot_cache_contract.sh`
-is the contract test; the 2026-09-18 host dry run (network namespace with no routes)
-seeded a runner dir and all five components in 10.4 s.
+and copies into a fresh runner dir and a fresh `RUSTUP_HOME`; it refuses other
+tenants' runner paths and the cache itself as destinations.
+`scripts/test_ci_hot_cache_contract.sh` is the contract test and runs against the
+repository copy of the program; the 2026-09-18 host dry run (network namespace with
+no routes) seeded a runner dir and all five components in 10.4 s.
 
-Named residual: the current pool still reuses the persistent `ci-runner` home
-(`~/.cargo`, `~/.rustup`, `~/.npm`, `~/.mix`) across RataHQ runs. The seed script is
-the path to a per-run user/home; until that migration, RataHQ shares writable caches
-between its own runs. Operator runbook, invalidation, retention and rollback:
-`rakan/ops/ci/hot-tool-cache-runbook.md`.
+Cache operations (root on the CI host):
+
+```sh
+ratahq-ci-tool-cache list --repo ratahq --deep      # verify every entry
+ratahq-ci-tool-cache prune --repo ratahq --max-age-days 180 --max-bytes 3000000000
+```
 
 ## Per-run disposable runners (added 2026-09-18)
 
@@ -184,8 +188,25 @@ pinned rustup-init 1.29.1, one `--ephemeral` registration carrying
 after the job. Lifecycle scripts:
 `operations/ci/bootstrap-ratahq-ephemeral-runner.sh` (`DRYRUN=1` stops before
 `config.sh` and removes everything it created) and
-`operations/ci/cleanup-ratahq-ephemeral-runner.sh`. Both refuse the Rakan
-runner, the old pool paths, and the cache itself as targets.
+`operations/ci/cleanup-ratahq-ephemeral-runner.sh`. Both refuse other tenants'
+runner paths, the old pool paths, and the cache itself as targets. A protected
+root that has been retired from the host is recorded as `absent` and must still
+be absent afterwards.
+
+### Operating the pool
+
+Nothing on the host registers runners by itself: a registration needs a
+GitHub admin credential, which is never stored on the CI host. An operator
+with `gh` admin access runs, from a checkout:
+
+```sh
+operations/ci/pool.sh sync       # install lifecycle scripts + tool cache program on the host
+operations/ci/pool.sh up 7       # one runner per Verification job (7 jobs)
+operations/ci/pool.sh status     # runners registered, per-run units on the host
+operations/ci/pool.sh reap       # clean up every per-run runner whose job finished
+```
+
+The registration token travels over SSH stdin, never in a command line.
 `scripts/test_ci_ephemeral_runner_contract.sh` pins the model (protected-path
 refusal, wrong-`RUNNER_URL` refusal, strict cache resolution, no Rakan paths)
 and runs in the `static-and-documentation` job next to the hot-cache contract.

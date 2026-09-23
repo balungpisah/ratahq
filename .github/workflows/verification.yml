@@ -63,12 +63,8 @@ jobs:
           clean: true
       - name: Hot tool cache contract
         run: sh scripts/test_ci_hot_cache_contract.sh
-        env:
-          SABRANG_CI_TOOL_CACHE: /usr/local/sbin/sabrang-ci-tool-cache
       - name: Ephemeral runner contract
         run: sh scripts/test_ci_ephemeral_runner_contract.sh
-        env:
-          SABRANG_CI_TOOL_CACHE: /usr/local/sbin/sabrang-ci-tool-cache
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:

@@ -19,7 +19,7 @@ umask 077
 
 readonly SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 readonly SABRANG_CI_CACHE_ROOT=${SABRANG_CI_CACHE_ROOT:-/var/cache/sabrang-ci}
-readonly SABRANG_CI_TOOL_CACHE=${SABRANG_CI_TOOL_CACHE:-/usr/local/sbin/sabrang-ci-tool-cache}
+readonly SABRANG_CI_TOOL_CACHE=${SABRANG_CI_TOOL_CACHE:-/usr/local/sbin/ratahq-ci-tool-cache}
 readonly SABRANG_CI_HOT_CACHE_PINS=${SABRANG_CI_HOT_CACHE_PINS:-$SCRIPT_DIR/hot-cache-pins.json}
 readonly PROTECTED_RAKAN_ROOT=/opt/actions-runner-rakan
 

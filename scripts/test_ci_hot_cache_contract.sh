@@ -9,14 +9,9 @@ PINS="$REPO/operations/ci/hot-cache-pins.json"
 SEED="$REPO/operations/ci/seed-runner-hot-cache.sh"
 WORKFLOW="$REPO/.github/workflows/verification.yml"
 
-# The tool cache program is owned by sabrang-mdp/rakan (ops/ci/tool_cache.py)
-# and installed on the shared host as /usr/local/sbin/sabrang-ci-tool-cache.
-TOOL=${SABRANG_CI_TOOL_CACHE:-}
-if [ -z "$TOOL" ]; then
-    for candidate in /usr/local/sbin/sabrang-ci-tool-cache "$REPO/../rakan/ops/ci/tool_cache.py"; do
-        if [ -f "$candidate" ]; then TOOL=$candidate; break; fi
-    done
-fi
+# The tool cache program is repository-owned (operations/ci/tool_cache.py)
+# and installed on the CI host as /usr/local/sbin/ratahq-ci-tool-cache.
+TOOL=${SABRANG_CI_TOOL_CACHE:-$REPO/operations/ci/tool_cache.py}
 [ -n "$TOOL" ] || { echo "RATAHQ_HOT_CACHE_CONTRACT_REFUSED: set SABRANG_CI_TOOL_CACHE to the tool cache program" >&2; exit 1; }
 
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-hot-cache.XXXXXX")
