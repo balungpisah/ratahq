@@ -13,17 +13,38 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use sha2::{Digest, Sha256};
 
-/// Used only if the operating-system CSPRNG is unavailable, so a response still carries a
-/// correlation identifier.
+/// Distinguishes fallback identifiers; used only if the operating-system CSPRNG is unavailable.
 static FALLBACK_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// A random 64-bit correlation identifier. It is random rather than sequential so an
 /// unauthenticated caller cannot read the process's traffic volume from it.
 fn next_request_id() -> String {
-    let value = getrandom::u64()
-        .unwrap_or_else(|_| FALLBACK_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed));
-    format!("rqh-{value:016x}")
+    format!("rqh-{:016x}", request_id_value(getrandom::u64().ok()))
+}
+
+/// The identifier is correlation metadata, not a credential, so an RNG failure does not refuse
+/// the response (token issuance already fails closed on the same failure). The fallback is
+/// never the raw counter: counter and wall-clock nanoseconds are hashed, so identifiers stay
+/// unique and carry no visible sequence. Recovering the count would take a caller who knows
+/// the process clock to the nanosecond.
+fn request_id_value(random: Option<u64>) -> u64 {
+    if let Some(value) = random {
+        return value;
+    }
+    let sequence = FALLBACK_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let digest = Sha256::new()
+        .chain_update(b"ratahq-request-id-fallback-v1")
+        .chain_update(sequence.to_be_bytes())
+        .chain_update(nanos.to_be_bytes())
+        .finalize();
+    let mut value = [0_u8; 8];
+    value.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(value)
 }
 
 /// Validated governed issuer used to construct stable HTTPS problem type identifiers.
@@ -347,6 +368,22 @@ mod tests {
         );
         let distinct = ids.iter().collect::<BTreeSet<_>>();
         assert_eq!(distinct.len(), ids.len());
+    }
+
+    #[test]
+    fn request_id_fallback_without_the_rng_is_not_a_counter() {
+        assert_eq!(request_id_value(Some(7)), 7);
+        let ids = (0..64).map(|_| request_id_value(None)).collect::<Vec<_>>();
+        assert!(
+            ids.windows(2).any(|pair| pair[1] < pair[0]),
+            "fallback ids advance as a counter: {ids:?}"
+        );
+        assert!(
+            ids.windows(2)
+                .all(|pair| pair[1] != pair[0].wrapping_add(1)),
+            "fallback ids expose consecutive values: {ids:?}"
+        );
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
     }
 
     #[tokio::test]
