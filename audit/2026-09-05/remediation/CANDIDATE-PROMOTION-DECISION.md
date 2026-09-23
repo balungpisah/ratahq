@@ -49,3 +49,20 @@ the CLOSE-07 owner release signature.
 Promotion of any row in the table requires a new dated decision that replaces
 this one, plus the schema/migration/refusal note leaf 1.3.1 G4 asked for before
 implementation starts.
+
+## Named residuals that block promotion
+
+Recorded 2026-09-24 from an independent review of `57ff3b4`. Not fixed; tracked here so a
+future promotion decision must clear them first.
+
+- **EVIDENCE-UNBOUNDED-LIST** (DurableEvidenceLedger row). The PostgreSQL adapter's
+  `list_evidence_records` and `list_evidence_transitions`
+  (`engine/ratahq-store-postgres/src/lib.rs`) `fetch_all` the whole `evidence_records` /
+  `evidence_transitions` tables, each row carrying up to 1 MiB of bytes, and
+  `ratahq-service` (`evidence_persistence.rs`, `evidence_continuity.rs`) rebuilds from those
+  complete lists. Memory and latency therefore grow with the entire store-global evidence
+  history. It is candidate-only code with no public HTTP path today (see
+  `audit/2026-09-05/runtime-test-challenge.md`, PERSIST-03–09). The serving pool's
+  `statement_timeout` bounds each such read, so an oversized ledger fails closed rather than
+  hanging, but that is a refusal, not a fix. Promotion needs paged or streamed reads with a
+  stated capacity bound and a measurement at that bound.
