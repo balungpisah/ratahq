@@ -25,7 +25,7 @@ defmodule RatahqConsumer.Credentials do
   """
   @spec load(Path.t()) :: {:ok, t()} | {:error, RatahqConsumer.Error.t()}
   def load(path) do
-    with {:ok, raw} <- File.read(path),
+    with {:ok, raw} <- read_file(path),
          {:ok, decoded} <- decode_json(raw),
          {:ok, seed} <- fetch_seed(decoded) do
       build(decoded["client_id"], decoded["key_id"], seed)
@@ -57,6 +57,13 @@ defmodule RatahqConsumer.Credentials do
 
   defp build(_client_id, _key_id, _seed) do
     {:error, RatahqConsumer.Error.local(:invalid_credential)}
+  end
+
+  defp read_file(path) do
+    case File.read(path) do
+      {:ok, raw} -> {:ok, raw}
+      {:error, reason} -> {:error, RatahqConsumer.Error.local({:credential_file, reason})}
+    end
   end
 
   defp decode_json(raw) do

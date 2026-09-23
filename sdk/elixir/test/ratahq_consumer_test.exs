@@ -344,4 +344,355 @@ defmodule RatahqConsumerTest do
     assert key =~ ~r/^[A-Za-z0-9_-]+$/
     assert length(Enum.uniq(for _ <- 1..16, do: Session.idempotency_key())) == 16
   end
+
+  # --- review findings (2026-09-24) -------------------------------------------
+
+  defp api_transport(get_fun) do
+    fn
+      {:post, url, _h, _b} = request ->
+        if String.ends_with?(url, "/api/v1/token"),
+          do: {:ok, {200, [], @token_body}},
+          else: get_fun.(request)
+
+      request ->
+        get_fun.(request)
+    end
+  end
+
+  defp test_pki do
+    key = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+    san = {:Extension, {2, 5, 29, 17}, false, [dNSName: ~c"localhost"]}
+
+    data =
+      :public_key.pkix_test_data(%{
+        server_chain: %{root: key, intermediates: [], peer: [{:extensions, [san]} | key]},
+        client_chain: %{root: key, intermediates: [], peer: key}
+      })
+
+    {data.server_config, data.client_config[:cacerts]}
+  end
+
+  # One-connection TLS server answering every request with `response`.
+  defp tls_server(server_config, response) do
+    {:ok, listen} = :ssl.listen(0, server_config ++ [active: false, reuseaddr: true])
+    {:ok, {_, port}} = :ssl.sockname(listen)
+
+    spawn_link(fn ->
+      with {:ok, socket} <- :ssl.transport_accept(listen, 10_000),
+           {:ok, socket} <- :ssl.handshake(socket, 10_000),
+           {:ok, _request} <- :ssl.recv(socket, 0, 10_000) do
+        :ssl.send(socket, response)
+        Process.sleep(500)
+      end
+    end)
+
+    port
+  end
+
+  test "a 307 to http:// is not followed and the assertion never reaches it" do
+    {:ok, trap} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, trap_port} = :inet.port(trap)
+    {server_config, cacerts} = test_pki()
+
+    port =
+      tls_server(
+        server_config,
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:#{trap_port}/steal\r\n" <>
+          "content-length: 0\r\n\r\n"
+      )
+
+    {:ok, session} =
+      Session.start_link(
+        origin: "https://localhost:#{port}",
+        credentials: credentials(),
+        cacerts: cacerts
+      )
+
+    assert {:error, %Error{status: 307}} = Session.token(session)
+    assert {:error, :timeout} = :gen_tcp.accept(trap, 500)
+  end
+
+  test "ssl_opts cannot accept an untrusted certificate through verify_fun" do
+    accept_all = {fn _cert, _event, state -> {:valid, state} end, nil}
+
+    assert {:error, %Error{reason: {:unsupported_ssl_opt, :verify_fun}}} =
+             Client.new(
+               origin: "https://x",
+               credentials: credentials(),
+               ssl_opts: [verify_fun: accept_all]
+             )
+
+    for key <- [:verify, :cacerts, :partial_chain, :customize_hostname_check] do
+      assert {:error, %Error{reason: {:unsupported_ssl_opt, ^key}}} =
+               Client.new(origin: "https://x", credentials: credentials(), ssl_opts: [{key, nil}])
+    end
+
+    # Transport level: a server whose CA is not pinned still fails even when
+    # a verify_fun reaches the HTTP layer; the pinned CA succeeds.
+    {server_config, trusted} = test_pki()
+    {_other_config, untrusted} = test_pki()
+    ok = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"
+    request = {:get, nil, [], nil}
+
+    port = tls_server(server_config, ok)
+
+    assert {:error, %Error{reason: {:transport, _}}} =
+             RatahqConsumer.HTTP.request(
+               put_elem(request, 1, "https://localhost:#{port}/"),
+               cacerts: untrusted,
+               ssl_opts: [verify_fun: accept_all]
+             )
+
+    port = tls_server(server_config, ok)
+
+    assert {:ok, 200, _, "{}"} =
+             RatahqConsumer.HTTP.request(put_elem(request, 1, "https://localhost:#{port}/"),
+               cacerts: trusted
+             )
+  end
+
+  test "a slow API request does not block other callers" do
+    transport =
+      api_transport(fn {:get, url, _h, _b} ->
+        if String.contains?(url, "slow"), do: Process.sleep(2_000)
+        {:ok, {200, [], ~s"{}"}}
+      end)
+
+    session = session(transport: transport)
+    assert {:ok, _} = Session.token(session)
+    slow = Task.async(fn -> Session.dispute_state(session, "slow") end)
+    Process.sleep(100)
+
+    {micros, result} = :timer.tc(fn -> Session.dispute_state(session, "fast") end)
+    assert {:ok, _} = result
+    assert micros < 1_000_000
+    assert {:ok, _} = Task.await(slow)
+  end
+
+  test "concurrent callers share one mint, including a failed one" do
+    mints = :counters.new(1, [])
+
+    transport = fn {:post, _url, _h, _b} ->
+      :counters.add(mints, 1, 1)
+      Process.sleep(300)
+      {:ok, {503, [], :json.encode(%{"code" => "dependency-unavailable"})}}
+    end
+
+    session = session(transport: transport)
+    results = 1..5 |> Enum.map(fn _ -> Task.async(fn -> Session.token(session) end) end)
+
+    for result <- Task.await_many(results) do
+      assert {:error, %Error{status: 503, code: "dependency-unavailable"}} = result
+    end
+
+    assert :counters.get(mints, 1) == 1
+  end
+
+  test "a 401 drops the cached token so the next call mints again" do
+    mints = :counters.new(1, [])
+
+    transport = fn
+      {:post, _url, _h, _b} ->
+        :counters.add(mints, 1, 1)
+        {:ok, {200, [], @token_body}}
+
+      {:get, _url, _h, _b} ->
+        {:ok, {401, [], :json.encode(%{"code" => "invalid-token"})}}
+    end
+
+    session = session(transport: transport)
+    assert {:error, %Error{status: 401}} = Session.dispute_state(session, "c")
+    assert {:error, %Error{status: 401}} = Session.dispute_state(session, "c")
+    assert :counters.get(mints, 1) == 2
+  end
+
+  test "header values with CR or LF are refused before anything is sent" do
+    sent = :counters.new(1, [])
+
+    transport =
+      api_transport(fn _request ->
+        :counters.add(sent, 1, 1)
+        {:ok, {200, [], ~s"{}"}}
+      end)
+
+    session = session(transport: transport)
+
+    assert {:error, %Error{reason: {:invalid_header, "owner-presentation-grant-id"}}} =
+             Session.submit_typed_claim(session, %{}, "g\r\nx-injected: 1", 1)
+
+    assert {:error, %Error{reason: {:invalid_header, "idempotency-key"}}} =
+             Session.submit_lifecycle_event(session, %{}, 1, idempotency_key: "k\nx")
+
+    assert :counters.get(sent, 1) == 0
+  end
+
+  test "projection refuses options passed as bindings and out-of-range limits" do
+    session = session()
+
+    bindings = [
+      owner_presentation_grant_id: "g",
+      purpose: "living_record",
+      recipient: "r",
+      period_starts_at_unix_seconds: 1,
+      period_ends_at_unix_seconds: 2
+    ]
+
+    assert {:error, %Error{reason: {:unknown_binding, "limit"}}} =
+             Session.projection(session, "s", bindings ++ [limit: 23])
+
+    for limit <- [0, 201, "50"] do
+      assert {:error, %Error{reason: {:invalid_limit, ^limit}}} =
+               Session.projection(session, "s", bindings, limit: limit)
+    end
+  end
+
+  test "origins and audiences with a query, fragment, userinfo, or no host are refused" do
+    audience = "https://x/api/v1/token"
+
+    for origin <- [
+          "https://x?a=b",
+          "https://x#f",
+          "https://u:p@x",
+          "https://",
+          "https://x?",
+          "https://x ",
+          "https://x\t",
+          "https://x:443:80",
+          "https://x:-1",
+          "https://a\\\\b"
+        ] do
+      assert {:error, %Error{reason: :invalid_origin}} =
+               Client.new(origin: origin, credentials: credentials(), token_audience: audience)
+    end
+
+    for bad <- [audience <> "?a=b", audience <> "#f", "https://u@x/api/v1/token", nil] do
+      assert {:error, %Error{reason: :invalid_token_audience}} =
+               Client.new(origin: "https://x", credentials: credentials(), token_audience: bad)
+    end
+  end
+
+  # Keep-alive TLS server; `route` maps each request line to
+  # `{delay_ms, body}`. Keep-alive matters: :httpc only queues requests
+  # behind busy connections it can reuse.
+  defp tls_router(server_config, route) do
+    {:ok, listen} = :ssl.listen(0, server_config ++ [:binary, active: false, reuseaddr: true])
+    {:ok, {_, port}} = :ssl.sockname(listen)
+
+    spawn_link(fn -> accept_loop(listen, route) end)
+    port
+  end
+
+  defp accept_loop(listen, route) do
+    {:ok, socket} = :ssl.transport_accept(listen)
+
+    pid =
+      spawn(fn ->
+        receive do: (:go -> :ok)
+
+        with {:ok, socket} <- :ssl.handshake(socket, 10_000), do: serve(socket, route)
+      end)
+
+    :ok = :ssl.controlling_process(socket, pid)
+    send(pid, :go)
+    accept_loop(listen, route)
+  end
+
+  defp serve(socket, route) do
+    with {:ok, request} <- :ssl.recv(socket, 0, 30_000) do
+      [line | _] = String.split(request, "\r\n")
+      {delay, body} = route.(line)
+      Process.sleep(delay)
+      :ssl.send(socket, "HTTP/1.1 200 OK\r\ncontent-length: #{byte_size(body)}\r\n\r\n" <> body)
+      serve(socket, route)
+    end
+  end
+
+  test "slow API reads over real TLS neither serialize nor delay a token mint" do
+    {server_config, cacerts} = test_pki()
+    token = IO.iodata_to_binary(:json.encode(%{"access_token" => "rt1_x", "expires_at" => 0}))
+
+    port =
+      tls_router(server_config, fn line ->
+        cond do
+          String.starts_with?(line, "POST /api/v1/token") -> {0, token}
+          String.contains?(line, "slow") -> {3_000, "{}"}
+          true -> {0, "{}"}
+        end
+      end)
+
+    {:ok, session} =
+      Session.start_link(
+        origin: "https://localhost:#{port}",
+        credentials: credentials(),
+        cacerts: cacerts
+      )
+
+    # Warm keep-alive connections, then hold them with slow reads.
+    # expires_at 0 makes every checkout mint, so Session.token below mints
+    # while the slow reads are in flight.
+    warm = for i <- 1..3, do: Task.async(fn -> Session.dispute_state(session, "warm-#{i}") end)
+    assert Enum.all?(Task.await_many(warm), &match?({:ok, _}, &1))
+
+    started = System.monotonic_time(:millisecond)
+    reads = for i <- 1..3, do: Task.async(fn -> Session.dispute_state(session, "slow-#{i}") end)
+    Process.sleep(500)
+
+    {micros, result} = :timer.tc(fn -> Session.token(session) end)
+    assert {:ok, "rt1_x"} = result
+    assert micros < 1_000_000
+
+    assert Enum.all?(Task.await_many(reads, 15_000), &match?({:ok, _}, &1))
+    assert System.monotonic_time(:millisecond) - started < 5_000
+  end
+
+  test "malformed paths and headers are typed errors, not crashes" do
+    session = session()
+
+    assert {:error, %Error{reason: :invalid_path}} =
+             Session.request(session, :get, "/a" <> <<0xFF>>)
+
+    assert {:error, %Error{reason: :invalid_header}} =
+             Session.request(session, :get, "/a", [{"a", "b", "c"}])
+
+    assert {:error, %Error{reason: {:invalid_header, "x"}}} =
+             Session.request(session, :get, "/a", [{"x", <<0xFF>>}])
+
+    assert {:error, %Error{reason: {:invalid_after_claim_id, ""}}} =
+             Session.projection(
+               session,
+               "s",
+               [
+                 owner_presentation_grant_id: "g",
+                 purpose: "living_record",
+                 recipient: "r",
+                 period_starts_at_unix_seconds: 1,
+                 period_ends_at_unix_seconds: 2
+               ],
+               after_claim_id: ""
+             )
+  end
+
+  test "request paths that could leave the origin are refused" do
+    sent = :counters.new(1, [])
+
+    transport =
+      api_transport(fn _request ->
+        :counters.add(sent, 1, 1)
+        {:ok, {200, [], ~s"{}"}}
+      end)
+
+    session = session(transport: transport)
+
+    for path <- ["@evil.example/x", ":8443/api/v1/x", "api/v1/x", "/api/v1/x y", "/a\r\nb: c"] do
+      assert {:error, %Error{reason: :invalid_path}} = Session.request(session, :get, path)
+    end
+
+    assert :counters.get(sent, 1) == 0
+    assert {:ok, _} = Session.request(session, :get, "/api/v1/management/operations/op-1")
+  end
+
+  test "a missing credential file is a typed error" do
+    assert {:error, %Error{reason: {:credential_file, :enoent}}} =
+             Credentials.load(Path.join(System.tmp_dir!(), "no-such-credential.json"))
+  end
 end

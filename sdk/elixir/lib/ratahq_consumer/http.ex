@@ -10,7 +10,45 @@ defmodule RatahqConsumer.HTTP do
   alias RatahqConsumer.Error
 
   @max_response_bytes 4 * 1024 * 1024
+  @connect_timeout 10_000
   @request_timeout 30_000
+
+  # Caller ssl_opts may tune the handshake only. Anything that decides
+  # trust (verify, verify_fun, cacerts, partial_chain,
+  # customize_hostname_check, server_name_indication, ...) is not on
+  # this list, so the pinned CA and hostname check always apply.
+  @allowed_ssl_opts [
+    :versions,
+    :ciphers,
+    :signature_algs,
+    :signature_algs_cert,
+    :supported_groups,
+    :eccs,
+    :log_level
+  ]
+
+  @doc false
+  def allowed_ssl_opts, do: @allowed_ssl_opts
+
+  @doc "Worst-case wall time of one request; the clock includes queueing."
+  def max_request_ms, do: @request_timeout
+
+  # :httpc queues a request behind busy keep-alive connections to the
+  # same host, so the default profile (2 sessions) lets slow reads delay
+  # everything else. Token mints get their own profile so an API read can
+  # never delay (and time out) a mint; API reads get a wider pool.
+  @profiles %{token: {:ratahq_consumer_token, 2}, api: {:ratahq_consumer_api, 32}}
+
+  defp profile(pool) do
+    {name, max_sessions} = Map.fetch!(@profiles, pool)
+
+    case :inets.start(:httpc, profile: name) do
+      {:ok, _pid} -> :ok = :httpc.set_options([max_sessions: max_sessions], name)
+      {:error, {:already_started, _pid}} -> :ok
+    end
+
+    name
+  end
 
   @type request ::
           {method :: atom(), url :: String.t(), headers :: [{String.t(), String.t()}],
@@ -21,10 +59,20 @@ defmodule RatahqConsumer.HTTP do
           | {:error, Error.t()}
   def request({method, url, headers, body}, opts) do
     http_request = build_request(url, headers, body)
-    http_opts = [timeout: @request_timeout, ssl: ssl_opts(opts)]
-    request_opts = [body_format: :binary, full_result: true]
+    # Never follow redirects: :httpc would re-send the body (a client
+    # assertion or bearer-authenticated payload) to the Location target,
+    # even across a downgrade to http://. A 3xx surfaces as a typed error.
+    http_opts = [
+      timeout: @request_timeout,
+      connect_timeout: @connect_timeout,
+      autoredirect: false,
+      ssl: ssl_opts(opts)
+    ]
 
-    case :httpc.request(method, http_request, http_opts, request_opts) do
+    request_opts = [body_format: :binary, full_result: true]
+    profile = profile(Keyword.get(opts, :pool, :api))
+
+    case :httpc.request(method, http_request, http_opts, request_opts, profile) do
       {:ok, {{_version, status, _reason}, resp_headers, resp_body}} ->
         if byte_size(resp_body) > @max_response_bytes do
           {:error, Error.local(:response_too_large)}
@@ -55,11 +103,12 @@ defmodule RatahqConsumer.HTTP do
   end
 
   defp ssl_opts(opts) do
-    # Caller ssl_opts merge under the forced verify_peer — the option exists
-    # for pinning/timeouts, never for disabling verification.
+    # Only allowlisted caller keys survive; verify_peer and the CA are
+    # always set here, never taken from the caller.
     opts
     |> Keyword.get(:ssl_opts, [])
-    |> Keyword.merge(verify: :verify_peer)
+    |> Keyword.take(@allowed_ssl_opts)
+    |> Keyword.put(:verify, :verify_peer)
     |> put_ca(opts)
   end
 

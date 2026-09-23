@@ -16,7 +16,10 @@ closed error registry, `GETTING-STARTED.md` for the onboarding ceremony.
   and refreshed 30 seconds before `expires_at`
 - Typed `problem+json` errors — `code`, `status`, `type`, `request_id`
 - Bounded responses (4 MiB) and contract-valid idempotency keys
-- Pinned-CA TLS (`cacerts`/`cacertfile`); verification is never disabled
+- Pinned-CA TLS (`cacerts`/`cacertfile`); verification is never disabled,
+  and `ssl_opts` accepts handshake tuning only — trust options such as
+  `verify_fun` are refused
+- Redirects are never followed; a 3xx is a typed error
 
 ## Usage
 
@@ -31,14 +34,13 @@ closed error registry, `GETTING-STARTED.md` for the onboarding ceremony.
   )
 
 {:ok, page} =
-  RatahqConsumer.Session.projection(session, subject,
+  RatahqConsumer.Session.projection(session, subject, [
     owner_presentation_grant_id: grant_id,
     purpose: "living_record",
     recipient: recipient_id,
     period_starts_at_unix_seconds: start,
-    period_ends_at_unix_seconds: end_,
-    limit: 50
-  )
+    period_ends_at_unix_seconds: end_
+  ], limit: 50)
 
 {:ok, state} = RatahqConsumer.Session.dispute_state(session, claim_id)
 

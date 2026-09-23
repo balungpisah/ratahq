@@ -11,6 +11,10 @@ defmodule RatahqConsumer.Client do
   - `:cacerts` / `:cacertfile` — the pinned private CA (DER list or PEM
     file). TLS verification is always `verify_peer`; the SDK never
     disables it
+  - `:ssl_opts` — handshake tuning only (`:versions`, `:ciphers`,
+    `:signature_algs`, `:signature_algs_cert`, `:supported_groups`,
+    `:eccs`, `:log_level`). Any other key, including `:verify_fun`, is
+    refused so the pinned CA cannot be bypassed
   - `:transport` — injectable for tests: a function taking
     `{method, url, headers, body}` and returning
     `{:ok, {status, headers, body}}` or `{:error, reason}`
@@ -35,7 +39,8 @@ defmodule RatahqConsumer.Client do
   def new(opts) do
     with {:ok, origin} <- fetch_origin(opts),
          {:ok, credentials} <- fetch_credentials(opts),
-         {:ok, audience} <- token_audience(opts, origin) do
+         {:ok, audience} <- token_audience(opts, origin),
+         :ok <- check_ssl_opts(opts) do
       {:ok,
        %__MODULE__{
          origin: origin,
@@ -51,9 +56,7 @@ defmodule RatahqConsumer.Client do
   defp fetch_origin(opts) do
     case Keyword.get(opts, :origin) do
       origin when is_binary(origin) ->
-        uri = URI.parse(origin)
-
-        if uri.scheme == "https" and is_binary(uri.host) and uri.path in [nil, "", "/"] do
+        if https_base?(origin) and URI.parse(origin).path in [nil, "", "/"] do
           {:ok, String.trim_trailing(origin, "/")}
         else
           {:error, Error.local(:invalid_origin)}
@@ -73,12 +76,40 @@ defmodule RatahqConsumer.Client do
 
   defp token_audience(opts, origin) do
     audience = Keyword.get(opts, :token_audience, origin <> "/api/v1/token")
-    uri = URI.parse(audience)
 
-    if uri.scheme == "https" and uri.path == "/api/v1/token" do
+    with true <- is_binary(audience),
+         true <- https_base?(audience) and URI.parse(audience).path == "/api/v1/token" do
       {:ok, audience}
     else
-      {:error, Error.local(:invalid_token_audience)}
+      _ -> {:error, Error.local(:invalid_token_audience)}
+    end
+  end
+
+  # Paths are appended to the origin by concatenation, so a query,
+  # fragment, or userinfo would swallow or redirect every request path.
+  # :uri_string is what :httpc parses with; checking the raw string with
+  # it too refuses what URI.parse tolerates (whitespace, "host:443:80").
+  defp https_base?(raw) do
+    uri = URI.parse(raw)
+
+    uri.scheme == "https" and is_binary(uri.host) and uri.host != "" and
+      is_nil(uri.query) and is_nil(uri.fragment) and is_nil(uri.userinfo) and
+      is_map(:uri_string.parse(raw)) and not String.match?(raw, ~r/[\s\\]/)
+  end
+
+  defp check_ssl_opts(opts) do
+    ssl_opts = Keyword.get(opts, :ssl_opts, [])
+    allowed = RatahqConsumer.HTTP.allowed_ssl_opts()
+
+    cond do
+      not Keyword.keyword?(ssl_opts) ->
+        {:error, Error.local(:invalid_ssl_opts)}
+
+      key = Enum.find(Keyword.keys(ssl_opts), &(&1 not in allowed)) ->
+        {:error, Error.local({:unsupported_ssl_opt, key})}
+
+      true ->
+        :ok
     end
   end
 end
