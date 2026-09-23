@@ -2,6 +2,9 @@ name: sabrang-development
 
 # Config interpolation (docker compose config / admission check-engineering.sh):
 #   RATAHQ_MIGRATION_PASSWORD, RATAHQ_RUNTIME_PASSWORD, DEVELOPMENT_DOMAIN are required.
+#   RATAHQ_POSTGRES_SUPERUSER_PASSWORD is optional: empty/unset gives the `postgres` bootstrap
+#   superuser a random, unrecorded password (local-socket access only). It is read only when
+#   the postgres-data volume is first initialised.
 #   RATAHQ_SHELL_CREDENTIAL is optional for config: empty/unset mounts the tracked
 #   nonsecret fixture at ./fixtures/shell-credential.compose-config.json so a fresh
 #   checkout can render the complete stack. That fixture is not a workload credential;
@@ -19,10 +22,24 @@ services:
     # ~3.1 GB; measured steady-state use is an order of magnitude lower.
     mem_limit: 1g
     pids_limit: 256
+    # The bootstrap superuser is `postgres`, not the migration role. Operators reach it over the
+    # container's local socket (`docker compose exec postgres psql -U postgres`). Its network
+    # password is RATAHQ_POSTGRES_SUPERUSER_PASSWORD when set; otherwise a random value is
+    # generated once, at volume initialisation, and never stored. create-runtime-role.sh then
+    # creates ratahq_migration NOSUPERUSER as owner of the ratahq database and public schema.
+    entrypoint:
+      - sh
+      - -ec
+      - >-
+        if [ -z "$${POSTGRES_PASSWORD}" ]; then
+        POSTGRES_PASSWORD=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n');
+        export POSTGRES_PASSWORD; fi;
+        exec docker-entrypoint.sh postgres
     environment:
       POSTGRES_DB: ratahq
-      POSTGRES_USER: ratahq_migration
-      POSTGRES_PASSWORD: ${RATAHQ_MIGRATION_PASSWORD:?set RATAHQ_MIGRATION_PASSWORD}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${RATAHQ_POSTGRES_SUPERUSER_PASSWORD:-}
+      RATAHQ_MIGRATION_PASSWORD: ${RATAHQ_MIGRATION_PASSWORD:?set RATAHQ_MIGRATION_PASSWORD}
       RATAHQ_RUNTIME_PASSWORD: ${RATAHQ_RUNTIME_PASSWORD:?set RATAHQ_RUNTIME_PASSWORD}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ratahq_migration -d ratahq"]

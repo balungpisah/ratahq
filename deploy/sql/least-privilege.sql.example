@@ -1,6 +1,13 @@
 -- Template only. Run as the database owner after migrations, substituting psql variables.
 -- No password or connection URL belongs in this file.
 \set ON_ERROR_STOP on
+-- Database level: PUBLIC keeps neither CONNECT nor TEMPORARY; the owning migration role keeps
+-- its owner rights and the runtime role may only connect. The database is the one psql is
+-- connected to. Hosts should also revoke PUBLIC CONNECT on `postgres` and `template1`
+-- (deploy/development/create-runtime-role.sh does so for a fresh development volume).
+SELECT current_database() AS ratahq_database \gset
+REVOKE CONNECT, TEMPORARY ON DATABASE :"ratahq_database" FROM PUBLIC;
+GRANT CONNECT ON DATABASE :"ratahq_database" TO :"ratahq_runtime_role";
 REVOKE CREATE ON SCHEMA :"ratahq_schema" FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA :"ratahq_schema" FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA :"ratahq_schema" FROM PUBLIC;
