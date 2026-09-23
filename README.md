@@ -32,6 +32,7 @@ directory is, so you can skip what you do not need.
 
 | Path | What it is | Read it when |
 | --- | --- | --- |
+| [`docs/`](docs/index.md) | The documentation wiki — curated reading paths for operators, integrators, and reviewers | You want the map before the territory |
 | [`engine/`](engine/) | The Rust 2024 modular monolith. All runtime behaviour lives here. | You are changing how RataHQ works |
 | [`api/`](api/) | The versioned public consumer contract: OpenAPI plus request/response fixtures | You are integrating against RataHQ |
 | [`sdk/`](sdk/) | Consumer client libraries (`elixir/` for Wala; the Rust client lives in `engine/ratahq-consumer-client`) | You are writing a consumer integration |
