@@ -55,6 +55,10 @@ struct ClaimedCampaignArtifacts {
 
 /// Execute one complete claimed campaign. The custody chain is verified first, the frozen lineage
 /// supplies every scientific binding, and no seed byte is interpreted before the claim is live.
+///
+/// Wall time is sampled from the trusted clock inside this function: a caller cannot supply a
+/// timestamp, so no caller can shift the signed claim interval or inflate the monotonic deadline
+/// the seam checks enforce. Tests steer the same clock through `FakeUnixClock`.
 #[allow(dead_code)]
 pub(crate) fn run_claimed_campaign(
     signed_approval_receipt_json: &[u8],
@@ -63,7 +67,6 @@ pub(crate) fn run_claimed_campaign(
     claim_checkpoint_json: &[u8],
     policy: &TrustedCustodyPolicy,
     seed_secret: &str,
-    now_unix_seconds: u64,
 ) -> Result<ClaimedCampaignRun, OracleError> {
     run_claimed_campaign_with_after_training(
         signed_approval_receipt_json,
@@ -72,7 +75,6 @@ pub(crate) fn run_claimed_campaign(
         claim_checkpoint_json,
         policy,
         seed_secret,
-        now_unix_seconds,
         &mut || Ok(()),
     )
 }
@@ -88,7 +90,6 @@ pub(crate) fn run_claimed_campaign_with_after_training(
     claim_checkpoint_json: &[u8],
     policy: &TrustedCustodyPolicy,
     seed_secret: &str,
-    now_unix_seconds: u64,
     after_training: &mut dyn FnMut() -> Result<(), OracleError>,
 ) -> Result<ClaimedCampaignRun, OracleError> {
     let approval_receipt =
@@ -105,18 +106,17 @@ pub(crate) fn run_claimed_campaign_with_after_training(
         CustodyReceipt::from_json(signed_claim_receipt_json).map_err(custody_refused)?;
     let claim_checkpoint =
         CheckpointEvidence::from_json(claim_checkpoint_json).map_err(custody_refused)?;
+    let entry_now = fresh_unix_seconds()?;
     let claim = verify_claim(
         &approval,
         &claim_receipt,
         &claim_checkpoint,
         &mut tracker,
         policy,
-        now_unix_seconds,
+        entry_now,
     )
     .map_err(custody_refused)?;
-    claim
-        .ensure_live(now_unix_seconds)
-        .map_err(custody_refused)?;
+    claim.ensure_live(entry_now).map_err(custody_refused)?;
 
     let lineage = approval.lineage();
     // The signed lineage must bind the exact frozen v6 preregistration and implementation this
@@ -559,7 +559,6 @@ mod tests {
             &campaign.claim_checkpoint_json,
             &campaign.policy,
             SEED_SECRET,
-            campaign.now,
         )
         .unwrap();
         let prepared_digest = run.prepared.committed_payload_sha256().unwrap();
@@ -630,7 +629,6 @@ mod tests {
             &campaign.claim_checkpoint_json,
             &campaign.policy,
             SEED_SECRET,
-            campaign.now,
         )
         .unwrap();
         let prepared_digest = run.prepared.committed_payload_sha256().unwrap();
@@ -685,7 +683,6 @@ mod tests {
             &campaign.claim_checkpoint_json,
             &campaign.policy,
             &"9".repeat(64),
-            campaign.now,
         ) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("a non-matching seed must refuse"),
@@ -737,7 +734,6 @@ mod tests {
                 &claim_checkpoint.to_json().unwrap(),
                 &policy,
                 SEED_SECRET,
-                now,
             ) {
                 Err(error) => error.to_string(),
                 Ok(_) => panic!("a foreign preregistration lineage must refuse"),
@@ -745,6 +741,7 @@ mod tests {
         };
         assert!(foreign_preregistration.contains("frozen v6 preregistration"));
 
+        let _expired_clock = FakeUnixClock::install(campaign.now + 3_600);
         let expired = match run_claimed_campaign(
             &campaign.approval_json,
             &campaign.genesis_json,
@@ -752,7 +749,6 @@ mod tests {
             &campaign.claim_checkpoint_json,
             &campaign.policy,
             SEED_SECRET,
-            campaign.now + 3_600,
         ) {
             Err(error) => error.to_string(),
             Ok(_) => panic!("a dead claim window must refuse"),
@@ -1179,7 +1175,6 @@ mod tests {
             &campaign.claim_checkpoint_json,
             &campaign.policy,
             SEED_SECRET,
-            campaign.now,
             &mut || {
                 after_training_calls += 1;
                 if !expired {

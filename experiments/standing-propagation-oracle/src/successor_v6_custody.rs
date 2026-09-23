@@ -712,7 +712,10 @@ impl From<&WitnessSignature> for WitnessSignatureWire {
 /// Process-local view of the latest independently witnessed checkpoint.
 ///
 /// Callers must initialize this from a trusted external checkpoint and retain/update it across
-/// requests. A stale anchor supplied by every witness is outside this protocol's detectable view.
+/// requests. A stale anchor supplied by every witness is outside this protocol's detectable view,
+/// and so is custodian equivocation: two signed roots at the same tree size each look valid to a
+/// tracker shown only one of them. Fork detection across observers relies on the witness quorum
+/// refusing to double-sign — a property of the witness organizations, not of this type.
 pub struct CheckpointTracker {
     campaign_digest_sha256: String,
     tree_size: u64,
@@ -933,6 +936,11 @@ impl VerifiedAuditAuthority {
     }
 }
 
+/// Mint the process-local live-claim capability from signed custody evidence.
+///
+/// Single-use is not established here: the same signed bytes can mint another claim in this
+/// process. Campaign-global uniqueness is the custodian's compare-and-set state machine — an
+/// external deployment requirement this verification cannot create.
 #[allow(dead_code)]
 pub(crate) fn verify_claim(
     approval: &VerifiedApproval,
