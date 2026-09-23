@@ -77,8 +77,8 @@
 //!
 //! [`PostgresStore::check_runtime_readiness`] verifies that the serving role has only SELECT on
 //! the migration ledger and the bounded DML its tables require, at table and column level
-//! (including PostgreSQL 17 MAINTAIN), is a member of no other role, owns no object, holds
-//! neither CREATE nor TEMPORARY on the database, and can execute no function except the two
+//! (including PostgreSQL 17 MAINTAIN), is a member of no other role, owns no object, does not
+//! hold CREATE on the database, and can execute no function except the two
 //! migration-defined SECURITY INVOKER functions in its schema and no SECURITY DEFINER function
 //! outside the system catalog. Deployment must still ensure no
 //! separate role or direct SQL tool writes these rows; the fence protects cooperative writers,
@@ -326,7 +326,10 @@ impl PostgresStore {
                 reason: "runtime readiness refused: role is a member of another role".to_owned(),
             });
         }
-        for privilege in ["CREATE", "TEMPORARY"] {
+        // TEMPORARY is revoked by the deployment grants (least-privilege.sql.example) but not
+        // refused here: it grants no write over RataHQ data, and every fresh database (a restore
+        // target included) grants it to PUBLIC by default.
+        for privilege in ["CREATE"] {
             let granted: bool = sqlx::query_scalar(
                 "SELECT has_database_privilege(current_user, current_database(), $1)",
             )

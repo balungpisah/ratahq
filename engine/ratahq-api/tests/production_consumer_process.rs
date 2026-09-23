@@ -1284,23 +1284,6 @@ fn process_proves_backup_restore_into_isolated_database() {
         ],
         Some(&dump),
     );
-    // A fresh database grants PUBLIC TEMPORARY, which runtime readiness refuses; a restore
-    // re-applies the database-level least-privilege revocation before the runtime connects.
-    docker_output(
-        &container,
-        &[
-            "psql",
-            "--username",
-            "ratahq_process",
-            "--dbname",
-            restore_database,
-            "--set",
-            "ON_ERROR_STOP=1",
-            "--command",
-            "REVOKE TEMPORARY ON DATABASE ratahq_process_restore_j6 FROM PUBLIC",
-        ],
-        None,
-    );
 
     let restored_root = std::env::temp_dir().join(format!(
         "ratahq-process-restored-j6-{}-{}",

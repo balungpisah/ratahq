@@ -77,7 +77,7 @@ the cluster's bootstrap superuser: PostgreSQL cannot later demote that role.
 The exact readiness/privilege verification runs immediately after the migration-free runtime
 connection and before service restore, genesis, or bootstrap publication; the same check then
 runs periodically. It also refuses column-level grants of forbidden privileges (and
-PostgreSQL 17 `MAINTAIN`), database-level `CREATE` or `TEMPORARY`, ownership of any object,
+PostgreSQL 17 `MAINTAIN`), database-level `CREATE`, ownership of any object,
 membership in any other role (reachable through `SET ROLE` even when NOINHERIT), and EXECUTE on
 any function beyond the two named invoker functions, including any SECURITY DEFINER function.
 An owner, superuser, or otherwise overprivileged runtime login refuses startup and must leave
@@ -301,8 +301,8 @@ service/operation publication; operators must not manually delete rows to meet a
 
 Restore into a new isolated database, never over the source. Apply no ad-hoc row edits.
 Re-apply `deploy/sql/least-privilege.sql.example` to the restored database before starting the
-runtime: a database made with `createdb` grants PUBLIC `TEMPORARY`, which runtime readiness
-refuses (`scripts/development/rehearse-restore.sh` already does this). Start
+runtime: a database made with `createdb` grants PUBLIC `CONNECT` and `TEMPORARY`, which the
+deployment grants revoke (`scripts/development/rehearse-restore.sh` already does this). Start
 the exact compatible image with ingress disabled and references whose digests match the
 restored authority. The instance must verify migrations and sealed state before readiness.
 Run deterministic read/retry/conflict/isolation checks, stop it gracefully, restart it, and
