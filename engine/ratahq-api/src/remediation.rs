@@ -352,3 +352,37 @@ async fn remediation_sec_12_valid_query_still_reaches_the_service() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     problem_envelope(status, &headers, &body, "access_token_scope_insufficient");
 }
+
+/// Caller-controlled rejection text (a huge unknown JSON key or query key) must stay a bounded
+/// 400 malformed-request rather than overflowing the problem projection into a 500.
+#[tokio::test]
+async fn huge_unknown_keys_are_bounded_malformed_requests() {
+    let service = initialized_service_at(ORIGIN).await;
+    let app = consumer_router(ConsumerAppState::new(service, PUBLIC_ISSUER).unwrap());
+    let bearer = "dummy-token-for-extractor-only";
+    let huge_key = "k".repeat(100 * 1024);
+    let mut body = serde_json::Map::new();
+    body.insert(huge_key.clone(), json!(1));
+    let json_request = command_request(
+        "/api/v1/management/applications",
+        Value::Object(body),
+        bearer,
+        "huge-unknown-json-key-0001",
+    );
+    let query_key = "q".repeat(40 * 1024);
+    let query_request = request(
+        "GET",
+        &format!("/api/v1/passport/subjects/alice/projection?{VALID_PASSPORT_QUERY}&{query_key}=1"),
+        Body::empty(),
+        Some(bearer),
+    );
+    for (label, request) in [("json", json_request), ("query", query_request)] {
+        let (status, headers, body) = send(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+        problem_envelope(status, &headers, &body, "malformed-request");
+        assert!(
+            body.to_string().len() < 2 * 1024,
+            "{label}: problem body must stay bounded"
+        );
+    }
+}

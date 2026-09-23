@@ -241,12 +241,30 @@ where
     }
 }
 
+/// Longest caller-derived rejection text echoed into a problem detail. Serde and axum rejection
+/// text quotes caller input (an unknown key, a path segment); echoed unbounded, a large key made
+/// the problem body exceed the response projection limit and turned a 400 into a 500.
+const MAX_REJECTION_DETAIL_BYTES: usize = 200;
+
+/// Truncate caller-influenced rejection text on a character boundary.
+fn bounded_detail(mut text: String) -> String {
+    if text.len() > MAX_REJECTION_DETAIL_BYTES {
+        let mut end = MAX_REJECTION_DETAIL_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("...");
+    }
+    text
+}
+
 fn map_json_rejection(rejection: JsonRejection) -> ApiError {
     match rejection.status() {
         StatusCode::UNSUPPORTED_MEDIA_TYPE => ApiError::UnsupportedMediaType,
         StatusCode::PAYLOAD_TOO_LARGE => ApiError::PayloadTooLarge,
         _ => ApiError::MalformedRequest {
-            reason: rejection.body_text(),
+            reason: bounded_detail(rejection.body_text()),
         },
     }
 }
@@ -272,7 +290,7 @@ where
             Query::<T>::from_request_parts(parts, state)
                 .await
                 .map_err(|rejection| ApiError::MalformedRequest {
-                    reason: rejection.body_text(),
+                    reason: bounded_detail(rejection.body_text()),
                 })?;
         Ok(Self(value))
     }
@@ -296,7 +314,7 @@ where
             Path::<T>::from_request_parts(parts, state)
                 .await
                 .map_err(|rejection| ApiError::MalformedRequest {
-                    reason: rejection.body_text(),
+                    reason: bounded_detail(rejection.body_text()),
                 })?;
         Ok(Self(value))
     }
@@ -337,9 +355,9 @@ pub(crate) fn validate_query_string(query: Option<&str>) -> Result<(), ApiError>
             decode_form_component(value)?;
         }
         if !seen.insert(key.clone()) {
-            return Err(malformed_query(format!(
+            return Err(malformed_query(bounded_detail(format!(
                 "query field {key} must appear exactly once"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -423,5 +441,25 @@ mod operator_token_compare_tests {
         assert!(!constant_time_eq(b"short", b"much-longer-value"));
         assert!(constant_time_eq(&[], &[]));
         assert!(!constant_time_eq(&[], b"x"));
+    }
+}
+
+#[cfg(test)]
+mod bounded_detail_tests {
+    use super::{MAX_REJECTION_DETAIL_BYTES, bounded_detail};
+
+    #[test]
+    fn rejection_detail_is_truncated_on_a_character_boundary() {
+        assert_eq!(bounded_detail("short".to_owned()), "short");
+        let exact = "a".repeat(MAX_REJECTION_DETAIL_BYTES);
+        assert_eq!(bounded_detail(exact.clone()), exact);
+        // A three-byte character straddling the limit is dropped whole.
+        let straddling = format!("{}\u{4e2d}tail", "a".repeat(MAX_REJECTION_DETAIL_BYTES - 1));
+        let bounded = bounded_detail(straddling);
+        assert_eq!(
+            bounded,
+            format!("{}...", "a".repeat(MAX_REJECTION_DETAIL_BYTES - 1))
+        );
+        assert!(bounded_detail("x".repeat(100_000)).len() <= MAX_REJECTION_DETAIL_BYTES + 3);
     }
 }
