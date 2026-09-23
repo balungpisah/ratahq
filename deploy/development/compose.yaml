@@ -272,7 +272,9 @@ services:
     # config). The per-container sysctl is what lets it bind 80/443. NET_BIND_SERVICE stays in the
     # bounding set only because the image's /usr/bin/caddy carries the file capability
     # cap_net_bind_service=ep: without it in the bounding set the kernel refuses to exec the binary
-    # ("operation not permitted"). It is the single capability the process holds, as under root.
+    # ("operation not permitted"). Being in the bounding set does not mean the process holds it:
+    # it runs as a non-root uid under no-new-privileges, which stops exec from raising file
+    # capabilities, so the sysctl, not the capability, is what the bind relies on.
     user: "65533:65533"
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "0"
