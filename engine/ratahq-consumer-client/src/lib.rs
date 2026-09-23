@@ -955,9 +955,14 @@ fn validate_subject_identifier(value: &str) -> Result<(), Error> {
 /// Claim and subject references are opaque contribution vocabulary, not workload identifiers.
 /// Mirror the service boundary: bounded, non-empty UTF-8 without control characters. In
 /// particular, URI-shaped values are valid and `Url::path_segments_mut().push` safely encodes
-/// the embedded slashes as one HTTP path segment.
+/// the embedded slashes as one HTTP path segment. The dot segments "." and ".." are the
+/// exception: `push` drops them (it resolves them against the path), so they are refused.
 fn validate_contribution_reference(value: &str, max_bytes: usize) -> Result<(), Error> {
-    if value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
+    if value.is_empty()
+        || value.len() > max_bytes
+        || value.chars().any(char::is_control)
+        || matches!(value, "." | "..")
+    {
         return Err(Error::InvalidContributionIdentifier);
     }
     Ok(())
@@ -1520,9 +1525,26 @@ mod tests {
             client.submit_typed_claim(&json!({}), 0, "owner-grant-client-001", None),
             Err(Error::InvalidExpectedParticipationEpoch)
         ));
-        for claim_id in ["", "line\nbreak"] {
+        // "." and ".." would be dropped by `path_segments_mut().push`, so claim ".." would
+        // request /api/v1/contribution/claims/dispute-state.
+        for claim_id in ["", "line\nbreak", ".", ".."] {
             assert!(matches!(
                 client.get_dispute_state(claim_id),
+                Err(Error::InvalidContributionIdentifier)
+            ));
+        }
+        for subject in [".", ".."] {
+            assert!(matches!(
+                client.get_passport_projection(&PassportQuery {
+                    subject,
+                    owner_presentation_grant_id: "owner-grant-client-001",
+                    purpose: "living_record",
+                    recipient: "community-room-one",
+                    period_starts_at_unix_seconds: 1,
+                    period_ends_at_unix_seconds: 2,
+                    after_claim_id: None,
+                    limit: None,
+                }),
                 Err(Error::InvalidContributionIdentifier)
             ));
         }
