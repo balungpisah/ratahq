@@ -34,6 +34,7 @@ directory is, so you can skip what you do not need.
 | --- | --- | --- |
 | [`engine/`](engine/) | The Rust 2024 modular monolith. All runtime behaviour lives here. | You are changing how RataHQ works |
 | [`api/`](api/) | The versioned public consumer contract: OpenAPI plus request/response fixtures | You are integrating against RataHQ |
+| [`sdk/`](sdk/) | Consumer client libraries (`elixir/` for Wala; the Rust client lives in `engine/ratahq-consumer-client`) | You are writing a consumer integration |
 | [`knowledge/`](knowledge/) | The OKF 0.2 knowledge bundle — the concepts, ontology and prior art the engine implements | You want to know *why* a rule exists |
 | [`scripts/`](scripts/) | Every executable gate and check. The aggregates named above live here | You are running verification |
 | [`deploy/`](deploy/) | Compose, Caddy, Kubernetes and OpenTofu for the development host | You are deploying or changing infrastructure |
