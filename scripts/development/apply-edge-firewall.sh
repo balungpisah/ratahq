@@ -16,8 +16,17 @@
 #
 # Allowlist: one IPv4/IPv6 address or CIDR per line, `#` comments allowed. Default path
 # /etc/ratahq/edge-allowlist (root-owned, not group/world-writable). Wildcards (0.0.0.0/0, ::/0)
-# are refused. Fail closed: if the file is missing or invalid the script still installs the chain
-# with no allowed source (the edge is closed to the public interface) and exits 1.
+# are refused, and so is any prefix wider than /8 for IPv4 or /32 for IPv6 (0.0.0.0/1 plus
+# 128.0.0.0/1 is the whole internet), and loopback, link-local and multicast networks. Fail
+# closed: if the file is missing or invalid the script still installs the chain with no allowed
+# source (the edge is closed to the public interface) and exits 1.
+#
+# The interface must exist (`ip link show dev IFACE`); otherwise the script refuses before
+# changing any rule, since a typo would exempt every real packet and leave the edge open.
+#
+# Rollback: `systemctl disable --now ratahq-edge-firewall.service` FIRST, then `--remove`. The unit
+# is enabled and WantedBy docker.service, so `--remove` alone is undone at the next Docker restart
+# or reboot.
 #
 # Idempotent: the chain is rebuilt atomically with iptables-restore --noflush on every run and the
 # jumps are inserted only when absent. Safe to run twice.
@@ -75,6 +84,9 @@ if [[ $mode == remove ]]; then
         fi
     done
     printf 'EDGE_FIREWALL_REMOVED: %s jumps and chains deleted; the edge is filtered only by the cloud firewall\n' "$CHAIN"
+    if command -v systemctl >/dev/null && systemctl is-enabled --quiet ratahq-edge-firewall.service 2>/dev/null; then
+        printf 'warning: ratahq-edge-firewall.service is still enabled and re-applies the chain at the next Docker restart or boot; run systemctl disable --now ratahq-edge-firewall.service\n' >&2
+    fi
     exit 0
 fi
 
@@ -82,6 +94,17 @@ if [[ -z $interface ]]; then
     interface=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
 fi
 [[ $interface =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || refuse "cannot determine the public interface; pass --interface"
+# A misspelt interface would render `! -i <typo> -j RETURN`: every real packet is exempted, the
+# edge stays open, and the run would still look successful. Refuse before touching any rule. (A
+# dry run on a machine without iproute2, e.g. a workstation, skips the check and says so.)
+if command -v ip >/dev/null; then
+    ip link show dev "$interface" >/dev/null 2>&1 \
+        || refuse "interface $interface does not exist on this host; no rules were changed"
+elif [[ $mode != dry-run ]]; then
+    refuse "missing ip (iproute2); cannot verify interface $interface"
+else
+    printf '# note: ip (iproute2) not found; interface %s was not verified\n' "$interface"
+fi
 
 # Validate the allowlist. Output: "4 <cidr>" / "6 <cidr>" lines, or a reason on failure.
 allow_problem=
@@ -107,6 +130,9 @@ for number, raw in enumerate(open(sys.argv[1], encoding="utf-8"), 1):
         sys.exit(f"line {number}: {line!r} is not an address or CIDR ({error})")
     if network.prefixlen == 0:
         sys.exit(f"line {number}: {line!r} admits every source")
+    minimum = 8 if network.version == 4 else 32
+    if network.prefixlen < minimum:
+        sys.exit(f"line {number}: {line!r} is wider than /{minimum} (IPv{network.version})")
     if network.is_loopback or network.is_link_local or network.is_multicast:
         sys.exit(f"line {number}: {line!r} is not a consumer source address")
     if network not in seen:
