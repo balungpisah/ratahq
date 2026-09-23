@@ -7,8 +7,9 @@
 #     -w /app elixir:1.18 mix run live_smoke.exs
 #
 # Asserts the full ceremony is accepted server-side (signature, audience,
-# jti) and that an authenticated read returns a typed response — not a
-# 401, which would mean the bearer was rejected.
+# jti) and that an authenticated read reaches the claim lookup — only a
+# 200 or the contract's 404 claim-not-found passes. 401/403 (bearer
+# rejected or not authorized), 3xx, 5xx, and untyped bodies all fail.
 
 alias RatahqConsumer.{Credentials, Error, Session}
 
@@ -31,16 +32,15 @@ end
 
 IO.puts("TOKEN_MINT_OK")
 
-# A claim that does not exist: the service must answer 200 (present) or a
-# typed 4xx like claim-not-found. A 401 means the bearer was rejected; a
-# 5xx or malformed body means the read did not actually work — both fail.
+# A claim that does not exist: the claim lookup itself answers 200
+# (present) or 404 claim-not-found. Anything else means the read did not
+# get past authentication/authorization or did not work.
 case Session.dispute_state(session, "smoke-nonexistent-claim") do
   {:ok, body} ->
     IO.puts("AUTH_READ_OK status=200 body_keys=#{inspect(Map.keys(body))}")
 
-  {:error, %Error{status: status, code: code, request_id: rid}}
-  when is_integer(status) and status >= 400 and status < 500 and is_binary(code) ->
-    IO.puts("AUTH_READ_OK status=#{status} code=#{code} request_id=#{rid}")
+  {:error, %Error{status: 404, code: "claim-not-found", request_id: rid}} ->
+    IO.puts("AUTH_READ_OK status=404 code=claim-not-found request_id=#{rid}")
 
   other ->
     raise "AUTH_READ_UNEXPECTED: #{inspect(other)}"

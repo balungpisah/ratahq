@@ -3,10 +3,13 @@ defmodule RatahqConsumer.Session do
   An owned process holding a `%RatahqConsumer.Client{}` plus the cached
   bearer token.
 
-  Tokens are cached until `expires_at - 30s` and refreshed once, in the
-  process, so concurrent callers share one token endpoint round-trip.
-  All API calls go through the session so authentication stays inside
-  this module.
+  Tokens are cached until `expires_at - 30s`. A refresh runs once, in a
+  helper process, and every caller waiting at that moment shares its
+  result — one token endpoint round-trip, success or failure. API
+  requests run in the calling process with the shared token, on an
+  :httpc pool separate from token mints, so a slow read neither blocks
+  the session nor delays a mint. A 401 drops the cached token so the
+  next call mints a fresh one. Authentication stays inside this module.
   """
 
   use GenServer
@@ -15,11 +18,14 @@ defmodule RatahqConsumer.Session do
 
   @refresh_skew_seconds 30
   @assertion_type "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
-  # HTTP requests allow 30s; calls must outlive that plus minting slack.
-  @call_timeout 45_000
+  # A token call waits for at most one mint (callers join an in-flight
+  # mint instead of queueing behind it), and a mint is one request whose
+  # :httpc timeout counts from submission, so one request budget plus
+  # scheduling slack bounds it. API requests are not under this timeout.
+  @token_call_timeout HTTP.max_request_ms() + 5_000
 
   @derive {Inspect, except: [:token]}
-  defstruct [:client, :token, :token_expires_at]
+  defstruct [:client, :token, :token_expires_at, :mint, waiters: []]
 
   # --- lifecycle ------------------------------------------------------------
 
@@ -40,45 +46,70 @@ defmodule RatahqConsumer.Session do
 
   @doc "Returns a valid bearer token, minting or refreshing as needed."
   @spec token(GenServer.server()) :: {:ok, String.t()} | {:error, Error.t()}
-  def token(session), do: GenServer.call(session, :token, @call_timeout)
+  def token(session) do
+    with {:ok, token, _client} <- checkout(session), do: {:ok, token}
+  end
+
+  defp checkout(session), do: GenServer.call(session, :checkout, @token_call_timeout)
 
   @impl true
-  def handle_call(:token, _from, state) do
-    case ensure_token(state) do
-      {:ok, token, state} -> {:reply, {:ok, token}, state}
-      {:error, error} -> {:reply, {:error, error}, state}
-    end
-  end
-
-  def handle_call({:api, method, path, headers, body}, _from, state) do
-    with {:ok, token, state} <- ensure_token(state),
-         {:ok, status, _resp_headers, resp_body} <-
-           dispatch(
-             state.client,
-             method,
-             path,
-             [{"authorization", "Bearer " <> token} | headers],
-             body
-           ) do
-      {:reply, decode_response(status, resp_body), state}
+  def handle_call(:checkout, from, state) do
+    if fresh?(state) do
+      {:reply, {:ok, state.token, state.client}, state}
     else
-      {:error, %Error{} = error} -> {:reply, {:error, error}, state}
+      {:noreply, start_mint(%{state | waiters: [from | state.waiters]})}
     end
   end
 
-  defp ensure_token(%{token: token, token_expires_at: expires_at} = state)
+  @impl true
+  def handle_cast({:invalidate, token}, %{token: token} = state) do
+    {:noreply, %{state | token: nil, token_expires_at: nil}}
+  end
+
+  def handle_cast({:invalidate, _stale}, state), do: {:noreply, state}
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{mint: ref} = state) do
+    result =
+      case reason do
+        {:shutdown, {:minted, result}} -> result
+        # The crash reason may carry the assertion; never surface it.
+        _crash -> {:error, Error.local(:mint_failed)}
+      end
+
+    state = %{state | mint: nil}
+
+    {reply, state} =
+      case result do
+        {:ok, token, expires_at} ->
+          {{:ok, token, state.client}, %{state | token: token, token_expires_at: expires_at}}
+
+        {:error, %Error{} = error} ->
+          {{:error, error}, state}
+      end
+
+    Enum.each(state.waiters, &GenServer.reply(&1, reply))
+    {:noreply, %{state | waiters: []}}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
+  defp fresh?(%{token: token, token_expires_at: expires_at, client: client})
        when is_binary(token) do
-    if now(state.client) + @refresh_skew_seconds < expires_at do
-      {:ok, token, state}
-    else
-      mint(state)
-    end
+    now(client) + @refresh_skew_seconds < expires_at
   end
 
-  defp ensure_token(state), do: mint(state)
+  defp fresh?(_state), do: false
 
-  defp mint(state) do
+  defp start_mint(%{mint: ref} = state) when is_reference(ref), do: state
+
+  defp start_mint(state) do
     client = state.client
+    {_pid, ref} = spawn_monitor(fn -> exit({:shutdown, {:minted, mint(client)}}) end)
+    %{state | mint: ref}
+  end
+
+  defp mint(client) do
     assertion = Assertion.sign(client.credentials, client.token_audience, now(client))
 
     body =
@@ -91,14 +122,14 @@ defmodule RatahqConsumer.Session do
     with {:ok, status, _headers, resp_body} <-
            dispatch(
              client,
+             :token,
              :post,
              "/api/v1/token",
              [{"content-type", "application/json"}],
              IO.iodata_to_binary(body)
            ),
-         {:ok, decoded} <- decode_response(status, resp_body),
-         {:ok, token, expires_at} <- fetch_token_fields(decoded) do
-      {:ok, token, %{state | token: token, token_expires_at: expires_at}}
+         {:ok, decoded} <- decode_response(status, resp_body) do
+      fetch_token_fields(decoded)
     end
   end
 
@@ -113,12 +144,12 @@ defmodule RatahqConsumer.Session do
 
   # --- transport ------------------------------------------------------------
 
-  defp dispatch(client, method, path, headers, body) do
+  defp dispatch(client, pool, method, path, headers, body) do
     url = client.origin <> path
     request = {method, url, headers, body}
 
     case client.transport do
-      nil -> HTTP.request(request, client.http_opts)
+      nil -> HTTP.request(request, [{:pool, pool} | client.http_opts])
       transport when is_function(transport, 1) -> wrap_transport(transport.(request))
     end
   end
@@ -161,8 +192,50 @@ defmodule RatahqConsumer.Session do
   def request(session, method, path, headers \\ [], body \\ nil) do
     encoded = encode_body(body)
     headers = if encoded, do: [{"content-type", "application/json"} | headers], else: headers
-    GenServer.call(session, {:api, method, path, headers, encoded}, @call_timeout)
+
+    with :ok <- check_path(path),
+         :ok <- check_headers(headers),
+         {:ok, token, client} <- checkout(session),
+         {:ok, status, _resp_headers, resp_body} <-
+           dispatch(
+             client,
+             :api,
+             method,
+             path,
+             [{"authorization", "Bearer " <> token} | headers],
+             encoded
+           ) do
+      if status == 401, do: GenServer.cast(session, {:invalidate, token})
+      decode_response(status, resp_body)
+    end
   end
+
+  # The path is appended to the origin as text: without a leading "/", a
+  # path like "@other.host/x" would move the bearer token to another host.
+  defp check_path("/" <> _ = path) do
+    if not String.valid?(path) or String.match?(path, ~r/[\s\x00-\x1f\x7f]/u),
+      do: {:error, Error.local(:invalid_path)},
+      else: :ok
+  end
+
+  defp check_path(_path), do: {:error, Error.local(:invalid_path)}
+
+  # :httpc writes header values to the wire verbatim, so a CR or LF in a
+  # caller-supplied value (a grant id, an idempotency key) would inject
+  # headers. Refuse them before anything is sent.
+  defp check_headers(headers) do
+    case Enum.find(headers, &(not valid_header?(&1))) do
+      nil -> :ok
+      {name, _value} -> {:error, Error.local({:invalid_header, name})}
+      _other -> {:error, Error.local(:invalid_header)}
+    end
+  end
+
+  defp valid_header?({name, value}) when is_binary(name) and is_binary(value) do
+    String.valid?(name <> value) and not String.contains?(name <> value, ["\r", "\n", <<0>>])
+  end
+
+  defp valid_header?(_header), do: false
 
   @doc """
   Submits a typed claim. The contract requires all three headers: an
@@ -257,8 +330,11 @@ defmodule RatahqConsumer.Session do
   defp projection_query(bindings, opts) do
     bindings = Map.new(bindings, fn {k, v} -> {to_string(k), v} end)
 
-    with :ok <- require_fields(bindings, @projection_fields),
-         :ok <- check_purpose(bindings["purpose"]) do
+    with :ok <- reject_unknown(bindings, @projection_fields),
+         :ok <- require_fields(bindings, @projection_fields),
+         :ok <- check_purpose(bindings["purpose"]),
+         :ok <- check_limit(Keyword.get(opts, :limit)),
+         :ok <- check_after_claim_id(Keyword.get(opts, :after_claim_id)) do
       params =
         for field <- @projection_fields do
           {field, to_string(Map.fetch!(bindings, field))}
@@ -276,6 +352,25 @@ defmodule RatahqConsumer.Session do
       {:ok, URI.encode_query(params ++ optional)}
     end
   end
+
+  # Options such as `limit` belong in the fourth argument; one passed in
+  # bindings would otherwise be dropped without a word.
+  defp reject_unknown(bindings, fields) do
+    case Enum.find(Map.keys(bindings), &(&1 not in fields)) do
+      nil -> :ok
+      unknown -> {:error, Error.local({:unknown_binding, unknown})}
+    end
+  end
+
+  defp check_limit(nil), do: :ok
+  defp check_limit(limit) when is_integer(limit) and limit in 1..200, do: :ok
+  defp check_limit(limit), do: {:error, Error.local({:invalid_limit, limit})}
+
+  defp check_after_claim_id(nil), do: :ok
+
+  defp check_after_claim_id(id) when is_binary(id) and byte_size(id) in 1..128, do: :ok
+
+  defp check_after_claim_id(id), do: {:error, Error.local({:invalid_after_claim_id, id})}
 
   defp require_fields(bindings, fields) do
     case Enum.find(fields, fn f -> is_nil(bindings[f]) or bindings[f] == "" end) do
