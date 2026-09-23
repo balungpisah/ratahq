@@ -1,0 +1,48 @@
+{
+  "schema_version": "ratahq.standing-successor-v7.review-evidence.v1",
+  "review_policy_sha256": "b52709329b853f1b4d6da05d85a2079271e156a948f9bbe454d0c87663494551",
+  "policy_commit": "ab4a44d6c7ebc747d7ebdbb52e827ee3b9ffc61b",
+  "review_target_commit": "ab4a44d6c7ebc747d7ebdbb52e827ee3b9ffc61b",
+  "review_artifact_commit": "2bb43da9cec5ff3c8262d01723e7fa817cd3a3b2",
+  "report_path": "knowledge/references/ratahq-standing-successor-v7-ai-review-ab4a44d.md",
+  "report_sha256": "78d339a36f10119cc07780fc49cb8e787cccf2ffdc1b51edddaac375f83029a1",
+  "reviewer": {
+    "kind": "ai-agent",
+    "identity": "Devin-CLI SWE-2",
+    "authority": "repository-owner-delegated",
+    "organizational_independence": "not-claimed",
+    "exclusive_key_custody": "not-claimed"
+  },
+  "verdict": "APPROVE",
+  "unresolved_blockers": 0,
+  "unresolved_majors": 0,
+  "findings": [
+    {
+      "id": "V7R-MIN-01",
+      "status": "unresolved"
+    },
+    {
+      "id": "V7R-NOTE-01",
+      "status": "unresolved"
+    },
+    {
+      "id": "V7R-NOTE-02",
+      "status": "resolved"
+    },
+    {
+      "id": "V7R-NOTE-03",
+      "status": "resolved"
+    },
+    {
+      "id": "V7R-NOTE-04",
+      "status": "unresolved"
+    }
+  ],
+  "scope": "synthetic-campaign-technical-review-only",
+  "authority_from_review_alone": {
+    "seed_access": false,
+    "campaign_execution": false,
+    "candidate_advancement": false,
+    "production": false
+  }
+}
