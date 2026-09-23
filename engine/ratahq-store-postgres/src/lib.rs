@@ -76,8 +76,11 @@
 //!   only cooperative writer.
 //!
 //! [`PostgresStore::check_runtime_readiness`] verifies that the serving role has only SELECT on
-//! the migration ledger and the bounded DML its tables require, at table and column level, is a
-//! member of no other role, and cannot CREATE in the database. Deployment must still ensure no
+//! the migration ledger and the bounded DML its tables require, at table and column level
+//! (including PostgreSQL 17 MAINTAIN), is a member of no other role, owns no object, holds
+//! neither CREATE nor TEMPORARY on the database, and can execute no function except the two
+//! migration-defined SECURITY INVOKER functions in its schema and no SECURITY DEFINER function
+//! outside the system catalog. Deployment must still ensure no
 //! separate role or direct SQL tool writes these rows; the fence protects cooperative writers,
 //! not a database owner that deliberately bypasses it.
 //!
@@ -96,9 +99,10 @@
 //! [`PostgresStore::connect_runtime`] never migrates and verifies exact embedded checksums.
 //! [`PostgresStore::check_runtime_readiness`] additionally proves a writable primary and the
 //! minimal current-schema runtime DML grants while requiring the migration ledger to be
-//! SELECT-only. No default or fallback database is embedded. Serving pools bound every session
-//! (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) and connection
-//! acquisition; a timeout is a non-retryable [`StoreError::Backend`]. Migration pools do not.
+//! SELECT-only. No default or fallback database is embedded. Every pool bounds connection
+//! acquisition. Serving pools also bound every session (`statement_timeout`, `lock_timeout`,
+//! `idle_in_transaction_session_timeout`); migration pools do not. A session timeout (SQLSTATE
+//! 57014, 55P03 or 25P03) is a non-retryable [`StoreError::Backend`].
 
 use std::{
     future::Future,
@@ -322,19 +326,75 @@ impl PostgresStore {
                 reason: "runtime readiness refused: role is a member of another role".to_owned(),
             });
         }
-        let database_create: bool = sqlx::query_scalar(
-            "SELECT has_database_privilege(current_user, current_database(), 'CREATE')",
+        for privilege in ["CREATE", "TEMPORARY"] {
+            let granted: bool = sqlx::query_scalar(
+                "SELECT has_database_privilege(current_user, current_database(), $1)",
+            )
+            .bind(privilege)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(readiness_error)?;
+            if granted {
+                return Err(StoreError::Backend {
+                    reason: format!(
+                        "runtime readiness refused: database must not grant {privilege}"
+                    ),
+                });
+            }
+        }
+        // An owner holds every privilege on what it owns regardless of grants. The owner
+        // dependency catalog covers schemas, tables, functions and every other object in this
+        // database, plus shared objects such as databases.
+        let owns_objects: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_shdepend AS dependency \
+             WHERE dependency.deptype = 'o' \
+               AND dependency.refclassid = 'pg_authid'::regclass \
+               AND dependency.refobjid = (SELECT oid FROM pg_roles WHERE rolname = current_user) \
+               AND dependency.dbid IN (0, (SELECT oid FROM pg_database \
+                                           WHERE datname = current_database())))",
         )
         .fetch_one(&mut *transaction)
         .await
         .map_err(readiness_error)?;
-        if database_create {
+        if owns_objects {
             return Err(StoreError::Backend {
-                reason: "runtime readiness refused: database must not grant CREATE".to_owned(),
+                reason: "runtime readiness refused: role owns database objects".to_owned(),
+            });
+        }
+        // A SECURITY DEFINER function runs with its owner's privileges, so a PUBLIC-executable
+        // one can rewrite the ledger although the runtime's own grants cannot. The migration's
+        // functions are SECURITY INVOKER with PUBLIC execution revoked; the runtime may execute
+        // exactly those two in its schema and no definer function anywhere outside the catalog.
+        let unexpected_function: Option<String> = sqlx::query_scalar(
+            "SELECT procedure.oid::regprocedure::text FROM pg_proc AS procedure \
+             JOIN pg_namespace AS namespace ON namespace.oid = procedure.pronamespace \
+             WHERE has_function_privilege(current_user, procedure.oid, 'EXECUTE') \
+               AND ((procedure.prosecdef \
+                     AND namespace.nspname NOT IN ('pg_catalog', 'information_schema')) \
+                    OR (namespace.nspname = current_schema() \
+                        AND procedure.oid NOT IN ( \
+                            'contribution_partition_id(text,text,text,text,text)'::regprocedure, \
+                            'contribution_projection_apply(text,bigint,bigint)'::regprocedure))) \
+             ORDER BY 1 LIMIT 1",
+        )
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+        if let Some(function) = unexpected_function {
+            return Err(StoreError::Backend {
+                reason: format!(
+                    "runtime readiness refused: role may execute unexpected function {function}"
+                ),
             });
         }
 
-        const TABLE_PRIVILEGES: &[&str] = &[
+        // PostgreSQL 17 added MAINTAIN (VACUUM, ANALYZE, REINDEX, REFRESH, CLUSTER, LOCK TABLE).
+        let server_version: i32 =
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(readiness_error)?;
+        let mut table_privileges = vec![
             "SELECT",
             "INSERT",
             "UPDATE",
@@ -343,6 +403,9 @@ impl PostgresStore {
             "REFERENCES",
             "TRIGGER",
         ];
+        if server_version >= 170_000 {
+            table_privileges.push("MAINTAIN");
+        }
         // Privileges PostgreSQL can also grant per column. `has_table_privilege` ignores column
         // grants, so `UPDATE (record_bytes)` on the ledger would otherwise pass the table check.
         const COLUMN_PRIVILEGES: &[&str] = &["SELECT", "INSERT", "UPDATE", "REFERENCES"];
@@ -375,7 +438,7 @@ impl PostgresStore {
                     reason: format!("runtime readiness refused: required table {table} is absent"),
                 });
             }
-            for privilege in TABLE_PRIVILEGES {
+            for privilege in &table_privileges {
                 let granted: bool =
                     sqlx::query_scalar("SELECT has_table_privilege(current_user, $1, $2)")
                         .bind(*table)
@@ -428,14 +491,11 @@ impl PostgresStore {
         .await
         .map_err(readiness_error)?;
         let mut migrations_extra = false;
-        for privilege in [
-            "INSERT",
-            "UPDATE",
-            "DELETE",
-            "TRUNCATE",
-            "REFERENCES",
-            "TRIGGER",
-        ] {
+        for privilege in table_privileges
+            .iter()
+            .copied()
+            .filter(|privilege| *privilege != "SELECT")
+        {
             let granted: bool = sqlx::query_scalar(
                 "SELECT has_table_privilege(current_user, '_sqlx_migrations', $1)",
             )
@@ -532,7 +592,8 @@ fn readiness_error(error: sqlx::Error) -> StoreError {
 /// A dropped request future does not cancel its statement: SQLx pings the connection before
 /// returning it to the pool, so it stays occupied until the server finishes. Without bounds a
 /// `SELECT ... FOR UPDATE` blocked by another session waits forever while the owning service
-/// holds its mutex. SQLSTATE 57014 (statement/idle timeout) and 55P03 (lock timeout) are not in
+/// holds its mutex. SQLSTATE 57014 (statement timeout), 55P03 (lock timeout) and 25P03
+/// (idle-in-transaction timeout, which also terminates the session) are not in
 /// [`is_retryable_sqlstate`], so each fails the operation closed as [`StoreError::Backend`].
 ///
 /// `statement_timeout` sits far above measured latency: the slowest recorded whole-request
@@ -546,14 +607,16 @@ const SERVING_SESSION_BOUNDS: [(&str, &str); 3] = [
     ("idle_in_transaction_session_timeout", "10s"),
 ];
 
-/// Bound on waiting for a pooled connection (including establishing a new one). Eight
+/// Bound on waiting for a pooled connection (including establishing a new one), applied to
+/// serving and migration pools alike. Eight
 /// connections at measured statement latency drain far faster; exhaustion by stuck sessions
 /// refuses instead of queueing callers behind them.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether a pool serves requests (bounded sessions) or only applies migrations. Migration DDL
 /// runs once under deployment authority with the service stopped, and SQLx serialises migrators
-/// on an advisory lock, so it keeps PostgreSQL's unbounded defaults.
+/// on an advisory lock, so its sessions keep PostgreSQL's unbounded statement, lock and idle
+/// defaults; only connection acquisition is bounded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PoolPurpose {
     Serving,
