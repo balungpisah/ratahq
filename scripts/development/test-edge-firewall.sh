@@ -11,8 +11,10 @@
 #   host  a [::]:443 listener, the IPv6 docker-proxy path that only INPUT sees
 # and proves: baseline open; allowlisted open and unlisted dropped on both paths; container and
 # host egress replies untouched; a second apply is byte-identical; dry run touches nothing;
-# missing, world-writable and wildcard allowlists fail closed; --remove restores the baseline;
-# the host posture check accepts the applied rules and refuses drift.
+# missing, world-writable, wildcard and over-wide (/1) allowlists fail closed; a misspelt
+# interface is refused with no rule changed; --remove restores the baseline; the host posture
+# check accepts the applied rules and refuses drift, including a blanket RETURN or a multiport
+# ACCEPT injected after the interface exemption in either family, and the wrong interface.
 #
 # Requires Docker and network access for apt inside the container.
 # Prints EDGE_FIREWALL_TEST_OK.
@@ -92,6 +94,28 @@ printf '10.99.0.2\n' >/tmp/narrow; python3 "$CHECK" --host --interface pub0 --al
 echo "== posture with ufw-like ACCEPT inserted before the jump"
 iptables -I INPUT 1 -p tcp --dport 443 -j ACCEPT; python3 "$CHECK" --host --interface pub0 >/dev/null 2>&1; [[ $? == 1 ]] && ok "posture refuses a rule ahead of the jump" || bad "posture missed the earlier ACCEPT"
 iptables -D INPUT -p tcp --dport 443 -j ACCEPT
+for cmd in iptables ip6tables; do
+    echo "== posture with a blanket RETURN after the exemption ($cmd)"
+    "$cmd" -I RATAHQ-EDGE 2 -j RETURN; python3 "$CHECK" --host --interface pub0 >/dev/null 2>&1; [[ $? == 1 ]] && ok "posture refuses a blanket RETURN ($cmd)" || bad "posture missed a blanket RETURN ($cmd)"
+    "$cmd" -D RATAHQ-EDGE 2
+    echo "== posture with a multiport ACCEPT after the exemption ($cmd)"
+    "$cmd" -I RATAHQ-EDGE 2 -p tcp -m multiport --dports 80,443 -j ACCEPT; python3 "$CHECK" --host --interface pub0 >/dev/null 2>&1; [[ $? == 1 ]] && ok "posture refuses a multiport ACCEPT ($cmd)" || bad "posture missed a multiport ACCEPT ($cmd)"
+    "$cmd" -D RATAHQ-EDGE 2
+done
+python3 "$CHECK" --host --interface pub0 >/dev/null 2>&1; [[ $? == 0 ]] && ok "posture OK again after removing the injected rules" || bad "injected rules not cleaned up"
+echo "== posture against a different public interface"
+python3 "$CHECK" --host --interface ctr0 >/dev/null 2>&1; [[ $? == 1 ]] && ok "posture refuses a chain filtering another interface" || bad "posture accepted the wrong interface"
+echo "== apply refuses a misspelt interface and changes nothing"
+before=$(iptables-save -t filter | grep -v '^#'; ip6tables-save -t filter | grep -v '^#')
+bash "$APPLY" --interface pub9; typo_exit=$?
+after=$(iptables-save -t filter | grep -v '^#'; ip6tables-save -t filter | grep -v '^#')
+[[ $typo_exit == 1 && $before == "$after" ]] && ok "unknown interface refused, rules unchanged" || bad "unknown interface: exit $typo_exit, rules changed=$([[ $before == "$after" ]] && echo no || echo yes)"
+echo "== apply refuses a /1 allowlist entry"
+cp /etc/ratahq/edge-allowlist /tmp/saved-allowlist-1; printf '0.0.0.0/1\n128.0.0.0/1\n' >>/etc/ratahq/edge-allowlist
+bash "$APPLY" --interface pub0; [[ $? == 1 ]] && ok "/1 entries refused" || bad "/1 entries accepted"
+expect closed "/1 refusal left the edge closed to 10.99.0.3" ip netns exec client curl -s --interface 10.99.0.3 http://10.99.0.1:443/
+cp /tmp/saved-allowlist-1 /etc/ratahq/edge-allowlist; chmod 0644 /etc/ratahq/edge-allowlist
+bash "$APPLY" --interface pub0 >/dev/null
 echo "== apply fails closed without an allowlist"
 mv /etc/ratahq/edge-allowlist /tmp/saved-allowlist
 bash "$APPLY" --interface pub0; missing_exit=$?; echo "missing_allowlist_exit=$missing_exit"
