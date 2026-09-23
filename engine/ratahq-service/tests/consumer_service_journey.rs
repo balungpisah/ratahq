@@ -2985,3 +2985,44 @@ async fn lifecycle_identifiers_share_the_claim_id_bound() {
         ContributionClaimState::Superseded
     );
 }
+
+#[tokio::test]
+async fn operation_read_through_another_kind_is_absent_not_unreadable() {
+    let mut service = initialized().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-wrong-kind",
+        91,
+    )
+    .await;
+    let onboarded = service
+        .onboard_workload(&manager, onboarding("wrong-kind"), NOW)
+        .await
+        .unwrap();
+    let operation_id = &onboarded.result.operation_id;
+    assert!(
+        service
+            .get_consumer_operation::<ratahq_service::OnboardingResult>(
+                &manager,
+                operation_id,
+                ratahq_service::MANAGEMENT_SCOPE,
+                NOW,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let wrong_kind = service
+        .get_consumer_operation::<ratahq_service::ClientLifecycleResult>(
+            &manager,
+            operation_id,
+            ratahq_service::MANAGEMENT_SCOPE,
+            NOW,
+        )
+        .await;
+    assert!(matches!(wrong_kind, Ok(None)), "{wrong_kind:?}");
+    assert!(!service.is_poisoned());
+}

@@ -753,6 +753,32 @@ pub(crate) struct LifecycleEventRows {
     pub replacement_claim: Option<ratahq_store::StoredContributionRecord>,
 }
 
+/// The durable result shape of exactly one consumer operation kind. Receipt reads filter by this
+/// kind, so an operation id presented through another operation's route is simply absent.
+pub trait ConsumerOperationResult: DeserializeOwned {
+    const OPERATION_KIND: &'static str;
+}
+
+impl ConsumerOperationResult for OnboardingResult {
+    const OPERATION_KIND: &'static str = "onboard";
+}
+
+impl ConsumerOperationResult for ClientLifecycleResult {
+    const OPERATION_KIND: &'static str = "client-lifecycle";
+}
+
+impl ConsumerOperationResult for TrustResult {
+    const OPERATION_KIND: &'static str = "submit";
+}
+
+impl ConsumerOperationResult for TypedClaimResult {
+    const OPERATION_KIND: &'static str = "typed-claim";
+}
+
+impl ConsumerOperationResult for LifecycleEventResult {
+    const OPERATION_KIND: &'static str = "lifecycle-event";
+}
+
 struct ConsumerOperationIntent {
     workload: AuthorizedWorkload,
     key: ratahq_store::OperationKey,
@@ -953,7 +979,7 @@ impl RataHqService {
         let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
         let intent = ConsumerOperationIntent::new(
             manager,
-            "onboard",
+            OnboardingResult::OPERATION_KIND,
             &command.idempotency_key,
             fingerprint(&command)?,
         );
@@ -977,7 +1003,7 @@ impl RataHqService {
         }
         let intent = ConsumerOperationIntent::new(
             manager,
-            "client-lifecycle",
+            ClientLifecycleResult::OPERATION_KIND,
             &command.idempotency_key,
             fingerprint(&command)?,
         );
@@ -1003,7 +1029,7 @@ impl RataHqService {
         }
         let intent = ConsumerOperationIntent::new(
             workload,
-            "submit",
+            TrustResult::OPERATION_KIND,
             &command.idempotency_key,
             fingerprint(&command)?,
         );
@@ -1024,7 +1050,7 @@ impl RataHqService {
         let fingerprint = fingerprint(&(command.expected_participation_epoch, &command.claim))?;
         let intent = ConsumerOperationIntent::new(
             workload,
-            "typed-claim",
+            TypedClaimResult::OPERATION_KIND,
             &command.idempotency_key,
             fingerprint,
         );
@@ -1042,7 +1068,7 @@ impl RataHqService {
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
         let intent = ConsumerOperationIntent::new(
             workload,
-            "lifecycle-event",
+            LifecycleEventResult::OPERATION_KIND,
             &command.idempotency_key,
             lifecycle_fingerprint(&command)?,
         );
