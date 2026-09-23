@@ -1,0 +1,6 @@
+POST https://ratahq.internal/api/v1/token (SNI ratahq.internal, pinned edge CA, via Caddy)
+assertion: EdDSA JWT, iss=sub=client-local-demo, kid=key-local-demo, aud=https://ratahq.internal/api/v1/token, exp=+300s
+credential: /opt/sabrang/ratahq/deploy/development/runtime/demo-credential.json (uid 65532, mode 0600, read via sudo)
+result: {"http_status": 200, "request_id": null, "access_token_issued": true, "token_type": "Bearer", "expires_in": null}
+image: sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d
+note: token value never printed or stored

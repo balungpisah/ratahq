@@ -1,0 +1,60 @@
+=== secrets-in-repo scan ===
+deploy/development/credentials/evidence-issuer.json:4:  "seed": "W5_qLciTfMZJsxCgbFc5wcDx6AnQw0K1a9FF0fe6kXc"
+deploy/development/credentials/consumer.json:4:  "seed": "mT11wJM-6LEEvsys1UIld2ZrsBVTkLG3EdREajhjmtk"
+deploy/development/credentials/consumer-second.json:4:  "seed": "ONAyOwbDkhPKoMvQNivQCAYmy7EFYGOx_TUAF_JTjQ0"
+deploy/development/credentials/manager.json:4:  "seed": "1EhGaFL14MoyyHz-r43nNfRDS6SPnUrPOZVNpPCd_t4"
+deploy/kubernetes/ratahq.yaml:138:          secret:
+(empty above = clean)
+
+=== env secrets handling ===
+4:#   RATAHQ_MIGRATION_PASSWORD, RATAHQ_RUNTIME_PASSWORD, DEVELOPMENT_DOMAIN are required.
+25:      POSTGRES_PASSWORD: ${RATAHQ_MIGRATION_PASSWORD:?set RATAHQ_MIGRATION_PASSWORD}
+26:      RATAHQ_RUNTIME_PASSWORD: ${RATAHQ_RUNTIME_PASSWORD:?set RATAHQ_RUNTIME_PASSWORD}
+44:      RATAHQ_DATABASE_URL: postgresql://ratahq_migration:${RATAHQ_MIGRATION_PASSWORD:?set RATAHQ_MIGRATION_PASSWORD}@postgres:5432/ratahq
+58:        psql "postgresql://ratahq_migration:$${RATAHQ_MIGRATION_PASSWORD}@postgres:5432/ratahq"
+64:      RATAHQ_MIGRATION_PASSWORD: ${RATAHQ_MIGRATION_PASSWORD:?set RATAHQ_MIGRATION_PASSWORD}
+89:      RATAHQ_DATABASE_URL: postgresql://ratahq_runtime:${RATAHQ_RUNTIME_PASSWORD:?set RATAHQ_RUNTIME_PASSWORD}@postgres:5432/ratahq
+
+=== non-enumerating collapse (consumer.rs) ===
+52:    ("invalid-client", 401),
+286:            code: "invalid-client",
+523:            | ClientAuthError::UnknownClient
+532:            | ClientAuthError::InvalidSignature
+534:            | ClientAuthError::AudienceMismatch
+536:            | ClientAuthError::AssertionReplay
+552:            code: "invalid-client",
+576:            code: "invalid-client",
+649:        | ClientAuthError::UnknownClient
+702:        | ClientAuthError::InvalidSignature
+704:        | ClientAuthError::AudienceMismatch
+706:        | ClientAuthError::AssertionReplay
+
+=== input bounds ===
+deploy/development/Caddyfile:20:	# Refuse declared-oversized bodies before proxying. Both the edge and RataHQ cap at 1 MiB, so
+=== credentials gitignore status ===
+.gitignore:22:deploy/development/credentials/	deploy/development/credentials/consumer.json
+       0
+
+=== body caps ===
+9:	request_body {
+10-		max_size 1MiB
+11-	}
+12-	header {
+--
+20:	# Refuse declared-oversized bodies before proxying. Both the edge and RataHQ cap at 1 MiB, so
+21-	# a body one byte over otherwise races RataHQ's 413 against Caddy's upstream write and can
+22:	# surface as 502. Bodies without a declared length still hit request_body above.
+23-	@declared_oversized expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 1048576`
+24-	handle @declared_oversized {
+25-		respond 413
+--
+engine/ratahq-api/src/extract.rs:213:/// `DefaultBodyLimit` layers run before this extractor reads the body.
+engine/ratahq-api/src/consumer.rs:14:    extract::{DefaultBodyLimit, State},
+engine/ratahq-api/src/consumer.rs:229:        .layer(DefaultBodyLimit::max(
+engine/ratahq-api/src/consumer.rs:259:        .layer(DefaultBodyLimit::max(max_request_bytes));
+
+=== rate limiting ===
+engine/ratahq-api/src/consumer.rs:101:    ("assertion-replay-capacity-exhausted", 429),
+engine/ratahq-api/src/consumer.rs:102:    ("access-token-capacity-exhausted", 429),
+engine/ratahq-api/src/consumer.rs:101:    ("assertion-replay-capacity-exhausted", 429),
+engine/ratahq-api/src/consumer.rs:102:    ("access-token-capacity-exhausted", 429),

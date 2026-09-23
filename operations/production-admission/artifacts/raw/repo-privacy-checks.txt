@@ -1,0 +1,31 @@
+=== tenancy + authorization wiring ===
+engine/ratahq-tenancy/src/registry.rs:2715:        let foreign = crate::snapshot::RegistrySnapshotSigner::from_custody_secret([8u8; 32]);
+engine/ratahq-tenancy/src/registry.rs:2716:        let error = ApplicationRegistry::restore_sealed(&sealed, &verifying(&foreign)).unwrap_err();
+engine/ratahq-tenancy/src/registry.rs:3605:    fn probe_a_snapshot_signed_by_a_foreign_key_never_becomes_a_registry() {
+engine/ratahq-tenancy/src/registry.rs:3607:        let foreign = crate::snapshot::RegistrySnapshotSigner::from_custody_secret([9u8; 32]);
+engine/ratahq-tenancy/src/registry.rs:3608:        let sealed = registry.seal(&foreign).unwrap();
+
+=== evidence erasure ===
+442-    lifecycle_revision BIGINT NOT NULL DEFAULT 0 CHECK (lifecycle_revision >= 0),
+443-    -- Exactly one payload form holds: content while available, tombstone once erased.
+444:    record_bytes BYTEA NULL
+445-        CHECK (record_bytes IS NULL OR octet_length(record_bytes) BETWEEN 1 AND 1048576),
+446-    tombstone_bytes BYTEA NULL
+447-        CHECK (tombstone_bytes IS NULL OR octet_length(tombstone_bytes) BETWEEN 1 AND 16384),
+448-    -- The tombstone carries its own detached digest witness, exactly like `record_sha256`
+449-    -- does for available content, so a corrupted tombstone is caught on read. It is present
+450-    -- if and only if the tombstone bytes are: a witness with no tombstone, or a tombstone
+451-    -- with no witness, is a corrupt row the CHECK refuses at the schema.
+452-    tombstone_sha256 TEXT NULL CHECK (tombstone_sha256 ~ '^sha256:[0-9a-f]{64}$'),
+
+=== consent windows ===
+94:    projection_purpose TEXT CHECK (projection_purpose IN ('living_record', 'standing_evidence', 'safety')),
+96:    projection_consent_start NUMERIC(20, 0) CHECK (projection_consent_start BETWEEN 0 AND 18446744073709551615),
+97:    projection_consent_end NUMERIC(20, 0) CHECK (projection_consent_end BETWEEN 0 AND 18446744073709551615),
+102:    CHECK (projection_consent_start <= projection_activity_at AND projection_activity_at <= projection_consent_end),
+105:         projection_grant_id IS NOT NULL AND projection_purpose IS NOT NULL AND
+106:         projection_recipient IS NOT NULL AND projection_consent_start IS NOT NULL AND
+107:         projection_consent_end IS NOT NULL AND projection_activity_at IS NOT NULL AND
+112:         projection_grant_id IS NULL AND projection_purpose IS NULL AND
+113:         projection_recipient IS NULL AND projection_consent_start IS NULL AND
+114:         projection_consent_end IS NULL AND projection_activity_at IS NULL AND

@@ -1,0 +1,26 @@
+{
+  "record": "real-host-clock-observation",
+  "observed_at": "2026-09-23T14:45:00Z",
+  "observer": "devin-agent (owner-delegated)",
+  "environment": "development-contabo-host",
+  "note": "Observed against the running v0.1.1 release digest sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d after deploy.",
+  "host": {
+    "ntp_synchronized": true,
+    "source": "timedatectl show: NTPSynchronized=yes",
+    "timezone": "system reports CEST local time; service observes UTC"
+  },
+  "service": {
+    "ratahq_clock_steps_total": {"forward": 0, "backward": 0},
+    "ratahq_readiness": {"accepting": 1, "database": 1, "service": 1, "clock": 1},
+    "scrape": "prometheus job=ratahq healthy, queried via docker exec on internal network only"
+  },
+  "alert_rule": "RataHQClockStepped pages on increase(ratahq_clock_steps_total[10m]) > 0 — armed and evaluating",
+  "post_deploy": {
+    "reobserved_at": "2026-09-23T14:44Z",
+    "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+    "ratahq_readiness": {"accepting": 1, "database": 1, "service": 1, "clock": 1},
+    "ratahq_clock_steps_total": {"forward": 0, "backward": 0},
+    "ntp_synchronized": true,
+    "note": "Post-deploy query on the release container: identical healthy clock posture"
+  }
+}

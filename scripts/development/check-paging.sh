@@ -39,8 +39,8 @@ docker run --rm -v "$config:/etc/alertmanager/alertmanager.yaml:ro" --entrypoint
     prom/alertmanager:v0.28.1 check-config /etc/alertmanager/alertmanager.yaml >/dev/null \
     || refuse "amtool rejected the receiver configuration"
 
-token=$(sed -n "s/^[[:space:]]*bot_token:[[:space:]]*'\{0,1\}\([^']*\)'\{0,1\}[[:space:]]*$/\1/p" "$config" | head -1)
-chat_id=$(sed -n 's/^[[:space:]]*chat_id:[[:space:]]*\(-\{0,1\}[0-9]\{1,\}\)[[:space:]]*$/\1/p' "$config" | head -1)
+token=$(sed -n "s/^[[:space:]-]*bot_token:[[:space:]]*'\{0,1\}\([^']*\)'\{0,1\}[[:space:]]*$/\1/p" "$config" | head -1)
+chat_id=$(sed -n 's/^[[:space:]-]*chat_id:[[:space:]]*\(-\{0,1\}[0-9]\{1,\}\)[[:space:]]*$/\1/p' "$config" | head -1)
 [[ -n $token && -n $chat_id ]] || refuse "could not read bot_token and chat_id from $config_rel"
 me=$(curl --silent --show-error --max-time 10 "https://api.telegram.org/bot$token/getMe")
 jq -e '.ok == true' <<<"$me" >/dev/null || refuse "Telegram rejected the bot token"

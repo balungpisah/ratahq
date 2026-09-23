@@ -1,0 +1,37 @@
+=== release-image.yml key steps ===
+1:name: Release image
+3:# Builds the locked release image, pushes it to GHCR by digest, attaches a BuildKit SBOM and
+4:# SLSA provenance attestation, signs the digest with Sigstore keyless signing, scans it, verifies
+16:# repository; switch to a custody-held key (`cosign sign --key`) if the release owners refuse it.
+39:    if: >-
+55:      - name: Verify hosted release dependencies
+65:      - name: Admit the reviewed release ref
+85:            echo "release tag does not point to a commit on main" >&2
+89:      - name: Set up BuildKit
+92:      - name: Log in to GHCR
+96:          username: ${{ github.actor }}
+99:      - name: Compute image tags
+109:      - name: Build, attest and push by digest
+119:          provenance: mode=max
+120:          sbom: true
+124:      - name: Refuse an unrecorded digest
+132:      - name: Verify SBOM and provenance attestations are attached
+139:      - name: Install cosign
+142:      - name: Sign the image digest (keyless)
+145:        run: cosign sign --recursive "$IMAGE@${{ steps.build.outputs.digest }}"
+147:      - name: Verify the signature independently of the signing step
+149:          cosign verify \
+154:      - name: Scan the pushed image for known vulnerabilities
+155:        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+159:          output: trivy-report.json
+160:          exit-code: "1"
+161:          ignore-unfixed: true
+162:          severity: CRITICAL,HIGH
+165:      - name: Record the release digest packet
+166:        if: always()
+
+=== v0.1.0 scan-failure precedent ===
+run 35867566117: scan_status=failure (3 HIGH libpcre2-8-0, fixed deb12u1) -> job refused release
+
+=== v0.1.1 run ===
+{"conclusion":"success","event":"push","headSha":"0256dab7a8f65e25f5a91fefe445c826ef6ee4e2"}

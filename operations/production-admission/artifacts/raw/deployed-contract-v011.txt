@@ -1,0 +1,11 @@
+deployed public consumer contract at https://ratahq.internal
+  POST   /api/v1/token                                    SERVED (400)
+  POST   /api/v1/contribution/typed-claims                SERVED (401)
+  POST   /api/v1/contribution/lifecycle-events            SERVED (401)
+  GET    /api/v1/passport/subjects/example%3A%2F%2Fmember%2Fprobe/projection SERVED (401)
+  GET    /api/v1/contribution/claims/example%3A%2F%2Fmember%2Fprobe%2Fevent%2F1/dispute-state SERVED (401)
+management routes must not be reachable
+  POST   /api/v1/management/applications                  DENIED at the edge
+DEPLOYED_CONTRACT_OK
+---TOKEN-MINT---
+image=sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d started=2026-09-23T14:32:34.175684057Z health=healthy

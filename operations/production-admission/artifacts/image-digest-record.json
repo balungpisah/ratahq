@@ -1,0 +1,30 @@
+{
+  "image": "ghcr.io/sabrang-mdp/ratahq",
+  "digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+  "pinned_reference": "ghcr.io/sabrang-mdp/ratahq@sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+  "tags": [
+    "ghcr.io/sabrang-mdp/ratahq:v0.1.1",
+    "ghcr.io/sabrang-mdp/ratahq:sha-0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+    "ghcr.io/sabrang-mdp/ratahq:latest"
+  ],
+  "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+  "source_ref": "refs/tags/v0.1.1",
+  "workflow_run": "https://github.com/sabrang-mdp/ratahq/actions/runs/35869061587",
+  "attestations": [
+    "sbom:spdx",
+    "provenance:slsa-mode-max"
+  ],
+  "signature": {
+    "scheme": "sigstore-keyless",
+    "verified": true
+  },
+  "vulnerability_scan": {
+    "tool": "trivy",
+    "severities": [
+      "CRITICAL",
+      "HIGH"
+    ],
+    "ignore_unfixed": true,
+    "job_status": "success"
+  }
+}

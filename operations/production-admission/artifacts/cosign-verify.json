@@ -1,0 +1,2 @@
+
+[{"critical":{"identity":{"docker-reference":"ghcr.io/sabrang-mdp/ratahq@sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"},"image":{"docker-manifest-digest":"sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"},"type":"https://sigstore.dev/cosign/sign/v1"},"optional":{}}]

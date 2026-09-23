@@ -1,0 +1,61 @@
+{
+  "record": "access-review-and-break-glass",
+  "observed_at": "2026-09-23T14:45:00Z",
+  "observer": "devin-agent (owner-delegated)",
+  "environment": "development-contabo-host",
+
+  "access_inventory": [
+    {
+      "principal": "owner workstation -> host",
+      "mechanism": "SSH public-key (alias ratahq-dev-contabo-01) as uid 1000 sabrang",
+      "privilege": "sabrang: docker group (container control) + passwordless sudo (ALL) — full host root",
+      "exercised": "yes — all host evidence in this packet was collected over this path on 2026-09-23",
+      "note": "This is also the break-glass path: SSH reach + sudo + docker exec into any container."
+    },
+    {
+      "principal": "github -> host/registry",
+      "mechanism": "gh OAuth token on owner workstation (repo, workflow, read:packages)",
+      "privilege": "repository write, workflow dispatch, releases, package pull",
+      "exercised": "yes — pushed tag v0.1.1, monitored run 35869061587, pulled the signed digest locally and on the host via docker login ghcr.io"
+    },
+    {
+      "principal": "workload keys (uid 65532 inside containers)",
+      "mechanism": "private keys owned by the service uid, mounted read-only into containers",
+      "privilege": "client assertion signing only — no host or storage access",
+      "exercised": "key integrity verified cryptographically: demo-credential seed derives the registered verifying_key in management-bootstrap.json"
+    },
+    {
+      "principal": "backup identity",
+      "mechanism": "age X25519 identity on owner workstation (~/.config/sabrang/ratahq-backup.agekey)",
+      "privilege": "decrypts all host backups; host cannot decrypt them itself",
+      "exercised": "yes — identity staged transiently to host tmpfs (/dev/shm, mode 400, shredded after) and decrypted the v0.1.1-bound backup in the restore rehearsal (RESTORE_REHEARSAL_OK); host retains no copy"
+    }
+  ],
+
+  "break_glass_drill": {
+    "performed_at": "2026-09-23T13:50-14:00Z",
+    "steps_exercised": [
+      "SSH to host as sabrang: worked (all inspection commands in this packet)",
+      "sudo -n privilege escalation: confirmed (ALL:ALL)",
+      "docker control via sabrang docker group: confirmed (ps/exec/inspect/run used throughout)",
+      "workload credential readability boundary confirmed: runtime private keys are uid-65532/0400-0600; operator account cannot read them without sudo",
+      "public edge authenticated path probed: POST /api/v1/token answered typed 401 invalid-client with request_id — auth guard is live and non-enumerating",
+      "post-deploy on release image: manager loopback reached the API (application-onboarding-closed — demo application already activated), then consumer token mint succeeded: POST /api/v1/token -> HTTP 200, Bearer token issued, token never logged"
+    ],
+    "token_mint_note": "Consumer mint now verified end-to-end on the release digest: EdDSA assertion signed with demo-credential.json (read via sudo, uid-65532 custody) exchanged through the live Caddy edge -> access_token issued. Earlier invalid-client result was the pre-activation state, resolved.",
+    "revocation": "SSH access revocable by removing the authorized key; sudo revocable by removing sabrang from sudoers; workload keys revocable via client_epoch bump in management bootstrap"
+  },
+
+  "findings": [
+    {
+      "severity": "note",
+      "finding": "Single principal (owner) holds host root, repository, registry, and backup-decrypt access. No separation of duties exists; disclosed, not hidden.",
+      "status": "accepted-for-single-operator-stage"
+    },
+    {
+      "severity": "note",
+      "finding": "stale development identities credentials/{consumer,manager,...}.json (client-development etc.) remain on the host beside the live runtime credentials. They are refused by the service (invalid-client) and harmless, but are candidates for removal to keep the inventory clean.",
+      "status": "open-cleanup"
+    }
+  ]
+}

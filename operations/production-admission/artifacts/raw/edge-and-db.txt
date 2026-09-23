@@ -1,0 +1,29 @@
+=== tls-edge-probe ===
+GET /healthz -> 200 tls_verify=0 proto=2
+GET / (unauth) -> 404
+GET /api/v1/operations (unauth) -> 404
+=== http->https redirect ===
+http -> 308 https://ratahq.internal/healthz
+=== cert chain ===
+subject=
+issuer=CN = Caddy Local Authority - ECC Intermediate
+notBefore=Sep 23 13:01:09 2026 GMT
+notAfter=Sep 24 01:01:09 2026 GMT
+=== db-inventory ===
+_sqlx_migrations|1
+artifacts|0
+continuity_rosters|0
+contribution_projection_counts|0
+contribution_projection_current|0
+contribution_projection_members|0
+contribution_projection_partitions|0
+contribution_records|0
+evidence_deliveries|0
+evidence_records|0
+evidence_transitions|0
+journal|6
+manifests|0
+operations|1
+rosters|0
+service_snapshots|1
+snapshots|0

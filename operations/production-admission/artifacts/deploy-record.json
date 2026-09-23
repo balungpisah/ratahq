@@ -1,0 +1,31 @@
+{
+  "record": "candidate-deployment",
+  "observed_at": "2026-09-23T14:45:00Z",
+  "observer": "devin-agent (owner-delegated)",
+  "environment": "development-contabo-host",
+
+  "candidate": {
+    "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+    "tag": "v0.1.1",
+    "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+    "release_workflow_run": "35869061587"
+  },
+
+  "deployment": {
+    "pull": "docker pull ghcr.io/sabrang-mdp/ratahq@sha256:9a16d907… on host after ghcr login (read:packages); digest verified by pull",
+    "compose_pin": "deploy/development/compose.yaml services migrate + ratahq pinned to the signed digest; ratahq:development retagged to the same image so backup-postgres.sh binds the release image_id",
+    "swap": "docker compose up -d ratahq at ~2026-09-23T14:32Z; container recreated, old image sha256:90493a62… retained locally for rollback (revert pin + up -d)",
+    "schema_compatibility": "single migration 20250903000000 last changed 2026-09-07, predates old image build; drop-in upgrade, no data wipe",
+    "result": "running healthy; startup log: database-verified, service-restored, genesis-settled, management-bootstrap-settled, listening :8791 in 1890ms"
+  },
+
+  "post_deploy_checks": {
+    "container_health": "healthy (docker inspect)",
+    "readiness_gauges": {"accepting": 1, "database": 1, "service": 1, "clock": 1},
+    "clock_steps_total": {"forward": 0, "backward": 0},
+    "edge_contract": "DEPLOYED_CONTRACT_OK — raw/deployed-contract-v011.txt",
+    "token_mint": "HTTP 200 Bearer issued via EdDSA client assertion — raw/token-mint.txt",
+    "backup": "fresh backup ratahq-20260923T143928Z-3b1dabdb166dc802 binds image_id sha256:9a16d907…",
+    "restore_rehearsal": "RESTORE_REHEARSAL_OK rto=36s — restore-rehearsal.json"
+  }
+}
