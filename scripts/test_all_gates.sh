@@ -70,6 +70,11 @@ grep -Fq 'STANDING PROPAGATION DECISION: complete' "$TEST_ROOT/propagation-decis
 python3 scripts/check_standing_successor_review.py standing-successor-review-evidence.json >"$TEST_ROOT/successor-review.out"
 grep -Fq 'STANDING SUCCESSOR REVIEW: verified rejection' "$TEST_ROOT/successor-review.out"
 
+# Research-oracle contract suite: the standing-* scripts are opt-in and wired nowhere, so
+# the crate's own tests run here where CI keeps them honest. The two-channel replay already
+# bit-rotted once when the sealed-v7 serialization changed underneath it.
+cargo test --release --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml
+
 if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' "$BUNDLE" --glob '!**/references/**' >"$TEST_ROOT/placeholders.out"; then
     echo 'unfinished placeholder language found' >&2
     cat "$TEST_ROOT/placeholders.out" >&2

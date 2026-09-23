@@ -33,8 +33,14 @@ use crate::{
 pub const TWO_CHANNEL_SCHEMA: &str = "ratahq.two-channel-passport.development.v1";
 pub const SELECTED_DEVELOPMENT_CANDIDATE_ID: &str =
     "social-r1of2-d1-l4-trim2--confidence-n4-delta1of20";
+// Development direct-evidence row digest under the sealed-v7 ledger serialization. The
+// pre-v7 pin `a01c7a4fb60a6ff5c31a0b9bdfa0e3f1706a1af30e3553f136994ecdc9a84b9b` bound the
+// same logical rows before the ledger format changed: every metric-bearing field still
+// replays identically, but the embedded evidence bytes hash differently. The rejected
+// candidate's bound envelope digest remains `87a655351f7d1c90350920c1bc9102ff6f9e29a69fae641e814a2c8dbb963dc3`
+// in the immutable replacement preregistration record.
 const PINNED_DIRECT_DEVELOPMENT_ROWS_SHA256: &str =
-    "a01c7a4fb60a6ff5c31a0b9bdfa0e3f1706a1af30e3553f136994ecdc9a84b9b";
+    "2db19a9f6e5808e90dbfd115ef339d6b869bdc19062e8fdc88fdc6a29756dc1c";
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
