@@ -52,7 +52,8 @@ smaller per-field and per-collection bounds after the transport limit.
 
 Use separate migration and runtime roles. The migration role owns the deployment schema; the
 runtime role receives only schema usage, required DML and named invoker-function execution. Never grant either role superuser,
-`CREATEDB`, `CREATEROLE`, replication, or bypass-RLS privileges.
+`CREATEDB`, `CREATEROLE`, replication, or bypass-RLS privileges. The migration role must not be
+the cluster's bootstrap superuser: PostgreSQL cannot later demote that role.
 
 1. Create an empty deployment database/schema and the two login roles through the platform's
    governed database workflow.
@@ -63,7 +64,9 @@ runtime role receives only schema usage, required DML and named invoker-function
    the release.
 3. As the schema owner, adapt and execute `deploy/sql/least-privilege.sql.example` with
    explicit `ratahq_schema`, `ratahq_runtime_role`, and `ratahq_migration_role` psql
-   variables. Review the resolved statements before execution.
+   variables. Review the resolved statements before execution. It also revokes PUBLIC
+   `CONNECT`/`TEMPORARY` on the connected database and grants the runtime role `CONNECT`;
+   revoke PUBLIC `CONNECT` on `postgres` and `template1` on the host as well.
 4. Replace `RATAHQ_DATABASE_URL` with the runtime-role URL. Normal startup verifies
    migration compatibility, writable-primary posture, and the exact supported-path table and
    function privileges in a rolled-back metadata transaction, but cannot create or alter schema objects.
@@ -73,7 +76,11 @@ runtime role receives only schema usage, required DML and named invoker-function
 
 The exact readiness/privilege verification runs immediately after the migration-free runtime
 connection and before service restore, genesis, or bootstrap publication; the same check then
-runs periodically. An owner, superuser, or otherwise overprivileged runtime login refuses
+runs periodically. It also refuses column-level grants of forbidden privileges, database-level
+`CREATE`, and membership in any other role (reachable through `SET ROLE` even when NOINHERIT).
+Serving sessions run with `statement_timeout=15s`, `lock_timeout=2s` and
+`idle_in_transaction_session_timeout=10s`; a timeout is not retried and fails the operation
+closed. An owner, superuser, or otherwise overprivileged runtime login refuses
 startup and must leave the configured operator's durable state absent.
 
 Immutable contribution rows remain SELECT/INSERT-only. The current projection pointer permits
