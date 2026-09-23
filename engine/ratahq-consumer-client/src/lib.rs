@@ -230,7 +230,6 @@ impl Credential {
     }
 }
 
-/// Read at most `limit` bytes; `Ok(None)` when the source holds more.
 /// Read a `RATAHQ_EDGE_ROOT` PEM bundle: bounded, and holding at least one certificate. Every
 /// HTTP client that talks to the edge (this client, and callers that build their own, such as the
 /// shell's readiness probe) must load the trust anchors the same way.
@@ -246,6 +245,7 @@ pub fn load_edge_roots(path: &Path) -> Result<Vec<reqwest::Certificate>, Error> 
     Ok(roots)
 }
 
+/// Read at most `limit` bytes; `Ok(None)` when the source holds more.
 fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     reader
