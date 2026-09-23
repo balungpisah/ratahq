@@ -32,6 +32,9 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 /// end.
 pub const MAX_LOCAL_FILE_BYTES: u64 = 64 * 1024;
 
+/// Largest RATAHQ_EDGE_ROOT bundle read; a private edge root is a few KiB.
+const MAX_EDGE_ROOT_BYTES: u64 = 1024 * 1024;
+
 /// Refresh the cached bearer token this many seconds before `expires_at`.
 /// Tokens are short-lived workload credentials; cutting over early keeps a
 /// token valid for the whole request it authorizes.
@@ -59,6 +62,8 @@ pub enum Error {
     InvalidIdempotencyKey,
     #[error("invalid prepared onboarding request")]
     InvalidPreparedOnboarding,
+    #[error("prepared onboarding I/O failed: {0}")]
+    PreparedOnboardingIo(std::io::Error),
     #[error("prepared onboarding request does not match application id or idempotency key")]
     PreparedOnboardingMismatch,
     #[error("credential file already exists")]
@@ -77,7 +82,7 @@ pub enum Error {
     Transport,
     #[error("token refresh waited longer than the configured timeout for the refresh in flight")]
     RefreshDeadline,
-    #[error("RATAHQ_EDGE_ROOT is not a readable PEM certificate")]
+    #[error("RATAHQ_EDGE_ROOT is not a readable PEM file with at least one certificate")]
     InvalidEdgeRoot,
     #[error("RataHQ returned HTTP {status}{code}{detail}", code = format_optional(" code=", .code.as_deref()), detail = format_optional(" detail=", .detail.as_deref()))]
     Http {
@@ -176,7 +181,7 @@ impl Credential {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let bytes = read_local_file(std::fs::File::open(path)?)?;
+        let bytes = read_local_file(std::fs::File::open(path)?, Error::Io)?;
         let value: Self = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidCredential)?;
         value.signing_key()?;
         Ok(value)
@@ -185,7 +190,7 @@ impl Credential {
     pub fn save_new(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         self.signing_key()?;
         let data = serde_json::to_vec_pretty(self).map_err(|_| Error::InvalidCredential)?;
-        write_new_private_json(path.as_ref(), &data, Error::InvalidCredential)
+        write_new_private_json(path.as_ref(), &data, Error::InvalidCredential, Error::Io)
     }
 
     pub fn signed_assertion(&self, audience: &str, now: u64) -> Result<String, Error> {
@@ -224,10 +229,15 @@ fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
-fn read_local_file(file: std::fs::File) -> Result<Vec<u8>, Error> {
-    read_bounded(file, MAX_LOCAL_FILE_BYTES)?.ok_or(Error::LocalFileTooLarge {
-        limit: MAX_LOCAL_FILE_BYTES,
-    })
+fn read_local_file(
+    file: std::fs::File,
+    io_error: fn(std::io::Error) -> Error,
+) -> Result<Vec<u8>, Error> {
+    read_bounded(file, MAX_LOCAL_FILE_BYTES)
+        .map_err(io_error)?
+        .ok_or(Error::LocalFileTooLarge {
+            limit: MAX_LOCAL_FILE_BYTES,
+        })
 }
 
 fn random_id() -> Result<String, Error> {
@@ -318,7 +328,8 @@ impl PreparedOnboarding {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let bytes = read_local_file(std::fs::File::open(path)?)?;
+        let file = std::fs::File::open(path).map_err(Error::PreparedOnboardingIo)?;
+        let bytes = read_local_file(file, Error::PreparedOnboardingIo)?;
         let record: PreparedOnboardingRecord =
             serde_json::from_slice(&bytes).map_err(|_| Error::InvalidPreparedOnboarding)?;
         if record.schema != PREPARED_ONBOARDING_SCHEMA {
@@ -343,7 +354,12 @@ impl PreparedOnboarding {
         };
         let data =
             serde_json::to_vec_pretty(&record).map_err(|_| Error::InvalidPreparedOnboarding)?;
-        write_new_private_json(path.as_ref(), &data, Error::InvalidPreparedOnboarding)
+        write_new_private_json(
+            path.as_ref(),
+            &data,
+            Error::InvalidPreparedOnboarding,
+            Error::PreparedOnboardingIo,
+        )
     }
 
     /// Load an existing prepared request, or create and persist one.
@@ -416,7 +432,12 @@ impl PreparedOnboarding {
     }
 }
 
-fn write_new_private_json(path: &Path, data: &[u8], invalid_path: Error) -> Result<(), Error> {
+fn write_new_private_json(
+    path: &Path,
+    data: &[u8],
+    invalid_path: Error,
+    io_error: fn(std::io::Error) -> Error,
+) -> Result<(), Error> {
     if path.exists() {
         return Err(Error::AlreadyExists);
     }
@@ -433,14 +454,14 @@ fn write_new_private_json(path: &Path, data: &[u8], invalid_path: Error) -> Resu
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temporary)?;
+    let mut file = options.open(&temporary).map_err(io_error)?;
     if let Err(error) = file
         .write_all(data)
         .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.sync_all())
     {
         let _ = std::fs::remove_file(&temporary);
-        return Err(Error::Io(error));
+        return Err(io_error(error));
     }
     drop(file);
     if let Err(error) = std::fs::hard_link(&temporary, path) {
@@ -448,10 +469,10 @@ fn write_new_private_json(path: &Path, data: &[u8], invalid_path: Error) -> Resu
         return if error.kind() == std::io::ErrorKind::AlreadyExists {
             Err(Error::AlreadyExists)
         } else {
-            Err(Error::Io(error))
+            Err(io_error(error))
         };
     }
-    std::fs::remove_file(&temporary)?;
+    std::fs::remove_file(&temporary).map_err(io_error)?;
     Ok(())
 }
 
@@ -544,16 +565,33 @@ impl ConsumerClient {
             .timeout(timeout)
             .redirect(Policy::none())
             .no_proxy();
-        // A private edge is signed by its own root. RATAHQ_EDGE_ROOT names that PEM file and
-        // replaces the built-in web roots entirely, so the pin is exact rather than additive.
-        if let Some(path) = std::env::var_os("RATAHQ_EDGE_ROOT") {
-            let pem = std::fs::read(path).map_err(|_| Error::InvalidEdgeRoot)?;
-            let root = reqwest::Certificate::from_pem(&pem).map_err(|_| Error::InvalidEdgeRoot)?;
-            builder = builder
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(root);
+        // A private edge is signed by its own root. RATAHQ_EDGE_ROOT names a PEM bundle of one
+        // or more root certificates that replaces the built-in web roots entirely: the origin
+        // must chain to one of those roots. It is a trust-anchor set, not a pin of one leaf.
+        let edge_root = std::env::var_os("RATAHQ_EDGE_ROOT");
+        if let Some(path) = &edge_root {
+            let file = std::fs::File::open(path).map_err(|_| Error::InvalidEdgeRoot)?;
+            let pem = read_bounded(file, MAX_EDGE_ROOT_BYTES)
+                .map_err(|_| Error::InvalidEdgeRoot)?
+                .ok_or(Error::InvalidEdgeRoot)?;
+            let roots =
+                reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| Error::InvalidEdgeRoot)?;
+            if roots.is_empty() {
+                return Err(Error::InvalidEdgeRoot);
+            }
+            builder = builder.tls_built_in_root_certs(false);
+            for root in roots {
+                builder = builder.add_root_certificate(root);
+            }
         }
-        let http = builder.build().map_err(|_| Error::Transport)?;
+        // With RATAHQ_EDGE_ROOT set, a build failure is the root store refusing a certificate.
+        let http = builder.build().map_err(|_| {
+            if edge_root.is_some() {
+                Error::InvalidEdgeRoot
+            } else {
+                Error::Transport
+            }
+        })?;
         Ok(Self {
             origin,
             token_audience,
@@ -1357,6 +1395,110 @@ mod tests {
                 .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
             "the redirect target received a connection"
         );
+    }
+
+    /// Finding 7: a missing prepared-onboarding file is reported as such, not as credential
+    /// I/O.
+    #[test]
+    fn prepared_onboarding_io_is_not_reported_as_credential_io() {
+        let missing = std::env::temp_dir()
+            .join(format!("ratahq-missing-{}", random_id().unwrap()))
+            .join("prepared.json");
+        let error = PreparedOnboarding::load(&missing).unwrap_err();
+        assert!(
+            matches!(&error, Error::PreparedOnboardingIo(inner) if inner.kind() == ErrorKind::NotFound),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("credential"), "{error}");
+        let prepared = PreparedOnboarding::prepare("application-one", None).unwrap();
+        assert!(matches!(
+            prepared.save_new(&missing),
+            Err(Error::PreparedOnboardingIo(_))
+        ));
+    }
+
+    /// Public self-signed test root (the private key was discarded). Only its parse matters.
+    const TEST_EDGE_ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBtDCCAVugAwIBAgIUHOCJNZxQaUVajvHUOVnr0sf6BCcwCgYIKoZIzj0EAwIw\nMDEuMCwGA1UEAwwlcmF0YWhxLWNvbnN1bWVyLWNsaWVudCB0ZXN0IGVkZ2Ugcm9v\ndDAeFw0yNjA5MjMyMTMwMzZaFw0zNjA5MjAyMTMwMzZaMDAxLjAsBgNVBAMMJXJh\ndGFocS1jb25zdW1lci1jbGllbnQgdGVzdCBlZGdlIHJvb3QwWTATBgcqhkjOPQIB\nBggqhkjOPQMBBwNCAASnY1XoRE2iVMQnfhBBwZy8dGCPJYc+iQzJgjWrj+/aIXpu\nvl8VAKnPk4PXPOrOyqKKdm4vpWPRV92LSD9MhsL1o1MwUTAdBgNVHQ4EFgQUt0G7\nQJBxpMe1+jdYKPGyNzvg58UwHwYDVR0jBBgwFoAUt0G7QJBxpMe1+jdYKPGyNzvg\n58UwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBZwlWDRCkYoFhY\nn1ZaLpTMxRQ770es55Ra9s7cVJp1HwIgUdG5Kdp4dBDKyH9P0nDD9N13/iiO71MF\ntTeR/90sCfw=\n-----END CERTIFICATE-----\n";
+
+    /// Finding 7: RATAHQ_EDGE_ROOT must hold at least one PEM certificate; an empty or garbage
+    /// file is refused at construction. Env vars are process-global, so each case runs in an
+    /// isolated child.
+    #[test]
+    fn edge_root_requires_at_least_one_pem_certificate() {
+        let directory =
+            std::env::temp_dir().join(format!("ratahq-edge-root-{}", random_id().unwrap()));
+        std::fs::create_dir(&directory).unwrap();
+        let cases: [(&str, &[u8], &str); 5] = [
+            ("valid.pem", TEST_EDGE_ROOT_PEM.as_bytes(), "ok"),
+            ("empty.pem", b"", "invalid"),
+            ("garbage.pem", b"this is not a certificate\n", "invalid"),
+            (
+                "not-der.pem",
+                b"-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n",
+                "invalid",
+            ),
+            (
+                "key-only.pem",
+                b"-----BEGIN PRIVATE KEY-----\naGVsbG8gd29ybGQ=\n-----END PRIVATE KEY-----\n",
+                "invalid",
+            ),
+        ];
+        for (name, bytes, expect) in cases {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            run_isolated_child(
+                "tests::isolated_child_edge_root_outcome",
+                &[
+                    ("RATAHQ_EDGE_ROOT", path.to_string_lossy().into_owned()),
+                    ("RATAHQ_TEST_EDGE_ROOT_EXPECT", expect.to_owned()),
+                ],
+            );
+        }
+        run_isolated_child(
+            "tests::isolated_child_edge_root_outcome",
+            &[
+                (
+                    "RATAHQ_EDGE_ROOT",
+                    directory.join("absent.pem").to_string_lossy().into_owned(),
+                ),
+                ("RATAHQ_TEST_EDGE_ROOT_EXPECT", "invalid".to_owned()),
+            ],
+        );
+        #[cfg(unix)]
+        run_isolated_child(
+            "tests::isolated_child_edge_root_outcome",
+            &[
+                ("RATAHQ_EDGE_ROOT", "/dev/zero".to_owned()),
+                ("RATAHQ_TEST_EDGE_ROOT_EXPECT", "invalid".to_owned()),
+            ],
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs only as the isolated child of edge_root_requires_at_least_one_pem_certificate"]
+    fn isolated_child_edge_root_outcome() {
+        if !is_isolated_child() {
+            return;
+        }
+        let outcome = ConsumerClient::new(
+            "https://example.test",
+            None,
+            Credential::generate("client-edge", "key-edge").unwrap(),
+            Duration::from_secs(1),
+        );
+        match std::env::var("RATAHQ_TEST_EDGE_ROOT_EXPECT")
+            .unwrap()
+            .as_str()
+        {
+            "ok" => assert!(outcome.is_ok(), "{:?}", outcome.err()),
+            "invalid" => assert!(
+                matches!(outcome, Err(Error::InvalidEdgeRoot)),
+                "{:?}",
+                outcome.err()
+            ),
+            other => panic!("unknown expectation {other}"),
+        }
     }
 
     /// Finding 8: credential and prepared-onboarding reads are bounded; an oversized file is
