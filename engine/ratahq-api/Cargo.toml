@@ -29,6 +29,8 @@ getrandom = "0.4"
 # Already in the graph through axum; named directly so the process can set a header-read timer.
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
+# Already in the graph through axum; names the frame type for the body-read deadline wrapper.
+http-body = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
