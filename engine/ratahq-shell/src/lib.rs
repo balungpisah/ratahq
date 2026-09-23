@@ -7,6 +7,7 @@
 //! `private_key_jwt` or token exchange.
 
 pub mod app;
+pub mod client_ip;
 pub mod config;
 pub mod console;
 pub mod demo;

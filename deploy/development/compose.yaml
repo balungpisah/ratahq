@@ -327,6 +327,9 @@ services:
       RATAHQ_SHELL_TOKEN_AUDIENCE: https://${DEVELOPMENT_DOMAIN:?set DEVELOPMENT_DOMAIN}/api/v1/token
       RATAHQ_SHELL_CREDENTIAL: /run/secrets/ratahq-shell/credential.json
       RATAHQ_EDGE_ROOT: /run/config/ratahq-shell/edge-root.crt
+      # Caddy is the only proxy whose X-Forwarded-For the demo rate limiter believes. It is named
+      # (re-resolved on the backend network), never inferred from "any private address".
+      RATAHQ_SHELL_TRUSTED_PROXY: caddy
     volumes:
       # Empty/unset interpolates the tracked nonsecret fixture so config validation
       # does not need operator secrets. Credential::load refuses that fixture.

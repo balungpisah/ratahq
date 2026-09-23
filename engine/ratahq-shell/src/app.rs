@@ -19,7 +19,8 @@ use ratahq_consumer_client::ConsumerClient;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    config::{DemoRoutes, ShellConfig},
+    client_ip::{TrustedProxies, client_key},
+    config::{DemoRoutes, ShellConfig, TrustedProxy},
     console::{Console, EventBody, EventLevel, Sample, SampleTargets},
     demo,
     error::problem_response,
@@ -61,6 +62,7 @@ struct StateInner {
     readiness_permit: Arc<Semaphore>,
     upstream_permits: Arc<Semaphore>,
     rate_limiter: RateLimiter,
+    trusted_proxies: Arc<TrustedProxies>,
     console: Console,
     sample_targets: Option<SampleTargets>,
     demo_routes: DemoRoutes,
@@ -75,6 +77,16 @@ impl ShellState {
     pub fn from_config_with(
         config: &ShellConfig,
         demo_routes: DemoRoutes,
+    ) -> Result<Self, &'static str> {
+        Self::from_config_full(config, demo_routes, TrustedProxy::None)
+    }
+
+    /// `trusted_proxy` names the one reverse proxy whose `X-Forwarded-For` keys the demo rate
+    /// limit. A named proxy is resolved here, so call this from a blocking context.
+    pub fn from_config_full(
+        config: &ShellConfig,
+        demo_routes: DemoRoutes,
+        trusted_proxy: TrustedProxy,
     ) -> Result<Self, &'static str> {
         let public_client = Arc::new(
             config
@@ -118,6 +130,7 @@ impl ShellState {
                 readiness_permit: Arc::new(Semaphore::new(1)),
                 upstream_permits: Arc::new(Semaphore::new(MAX_UPSTREAM_BLOCKING_CALLS)),
                 rate_limiter: RateLimiter::new(DEMO_RATE_PER_SECOND, DEMO_RATE_BURST),
+                trusted_proxies: TrustedProxies::new(trusted_proxy),
                 console: Console::new(),
                 sample_targets,
                 demo_routes,
@@ -347,9 +360,10 @@ async fn method_not_allowed(request_id: RequestId) -> Response {
     )
 }
 
-/// Demo rate limit: per client IP from the connection, never from forwarded
-/// headers. In-process callers without connection info are allowed through
-/// (only the real listener enforces).
+/// Demo rate limit: per client IP. The key is the connection peer, except that from the one
+/// configured trusted proxy it is the rightmost `X-Forwarded-For` entry (see `client_ip`).
+/// Forwarded headers from any other peer are ignored. In-process callers without connection
+/// info are allowed through (only the real listener enforces).
 async fn demo_rate_limit(
     State(state): State<ShellState>,
     request: Request,
@@ -359,7 +373,10 @@ async fn demo_rate_limit(
     let allow = request
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .is_none_or(|info| state.inner.rate_limiter.allow(info.0.ip()));
+        .is_none_or(|info| {
+            let key = client_key(info.0.ip(), request.headers(), &state.inner.trusted_proxies);
+            state.inner.rate_limiter.allow(key)
+        });
     if allow {
         next.run(request).await
     } else {
@@ -493,7 +510,10 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::{config::ShellConfig, telemetry::captured_log_lines};
+    use crate::{
+        config::{ShellConfig, TrustedProxy},
+        telemetry::captured_log_lines,
+    };
     use ratahq_consumer_client::Credential;
     use std::{
         collections::HashSet,
@@ -902,6 +922,108 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0]["kind"], "ok");
         assert_no_secrets(&captured_log_lines().join("\n"));
+    }
+
+    async fn spawn_demo_shell(trusted_proxy: TrustedProxy) -> String {
+        let credential = Credential::generate("client-one", "key-one").unwrap();
+        let public = credential.public().unwrap();
+        let config = ShellConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
+            credential,
+            client_id: public.client_id,
+            key_id: public.key_id,
+            management_base_url: None,
+            operator_token: None,
+            http_timeout: Duration::from_millis(250),
+        };
+        let state = tokio::task::spawn_blocking(move || {
+            ShellState::from_config_full(&config, DemoRoutes::Enabled, trusted_proxy)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// Sends demo requests until one is rate limited; returns how many were sent.
+    async fn requests_until_limited(
+        client: &reqwest::Client,
+        base: &str,
+        forwarded_for: impl Fn(usize) -> Option<String>,
+    ) -> Option<usize> {
+        for sent in 1..=80 {
+            let mut request =
+                client.get(format!("{base}/demo/contribution/claims/c1/dispute-state"));
+            if let Some(value) = forwarded_for(sent) {
+                request = request.header("x-forwarded-for", value);
+            }
+            if request.send().await.unwrap().status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Some(sent);
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn demo_limit_is_per_forwarded_client_behind_the_trusted_proxy() {
+        let base = spawn_demo_shell(TrustedProxy::Address(IpAddr::V4(Ipv4Addr::LOCALHOST))).await;
+        let client = http_client();
+        let first = requests_until_limited(&client, &base, |_| Some("198.51.100.7".to_owned()))
+            .await
+            .expect("one forwarded client exhausts its own bucket");
+        assert!(
+            first > DEMO_RATE_BURST as usize / 2,
+            "limited too early: {first}"
+        );
+        // A different client behind the same proxy still has its own full bucket.
+        let second = client
+            .get(format!("{base}/demo/contribution/claims/c1/dispute-state"))
+            .header("x-forwarded-for", "203.0.113.1, 198.51.100.8")
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(second.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        // A client-supplied left entry cannot borrow another bucket: the rightmost entry decides.
+        let spoofed = client
+            .get(format!("{base}/demo/contribution/claims/c1/dispute-state"))
+            .header("x-forwarded-for", "198.51.100.99, 198.51.100.7")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoofed.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn forwarded_for_from_an_untrusted_peer_cannot_escape_the_limit() {
+        // Nothing trusted: the loopback peer is the key whatever it claims.
+        let base = spawn_demo_shell(TrustedProxy::None).await;
+        let client = http_client();
+        let rotating = |n: usize| Some(format!("198.51.100.{n}"));
+        let limited = requests_until_limited(&client, &base, rotating).await;
+        assert!(
+            limited.is_some(),
+            "rotating X-Forwarded-For escaped the peer bucket"
+        );
+
+        // A trusted proxy that is not this peer: the same spoof is still ignored.
+        let base = spawn_demo_shell(TrustedProxy::Address(IpAddr::V4(Ipv4Addr::new(
+            172, 19, 0, 5,
+        ))))
+        .await;
+        let limited = requests_until_limited(&client, &base, rotating).await;
+        assert!(limited.is_some(), "an untrusted peer chose its own bucket");
     }
 
     #[test]

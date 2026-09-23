@@ -233,6 +233,56 @@ impl DemoRoutes {
     }
 }
 
+/// The one reverse proxy whose `X-Forwarded-For` the demo rate limiter believes. Read from
+/// `RATAHQ_SHELL_TRUSTED_PROXY`, separately from [`ShellConfig`] like [`DemoRoutes`].
+///
+/// Explicit, never inferred: unset means no proxy is trusted and every request is keyed on its
+/// connection peer. The value is one IP address, or one DNS name (for example the Compose service
+/// `caddy`) that is re-resolved while the process runs, because a container address changes when
+/// the proxy is recreated. Wildcards, CIDR ranges and lists are refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TrustedProxy {
+    #[default]
+    None,
+    Address(std::net::IpAddr),
+    Host(String),
+}
+
+impl TrustedProxy {
+    pub const ENV: &'static str = "RATAHQ_SHELL_TRUSTED_PROXY";
+
+    pub fn from_env() -> Result<Self, ConfigError> {
+        match std::env::var(Self::ENV) {
+            Err(std::env::VarError::NotPresent) => Ok(Self::None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(Self::ENV)),
+            Ok(value) => Self::parse(&value),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let invalid = ConfigError::Invalid(Self::ENV);
+        if let Ok(address) = raw.parse::<std::net::IpAddr>() {
+            if address.is_unspecified() || address.is_multicast() {
+                return Err(invalid);
+            }
+            return Ok(Self::Address(address.to_canonical()));
+        }
+        let valid_label = |label: &str| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if raw.is_empty() || raw.len() > 253 || !raw.split('.').all(valid_label) {
+            return Err(invalid);
+        }
+        Ok(Self::Host(raw.to_ascii_lowercase()))
+    }
+}
+
 fn read_operator_token(path: &str) -> Result<Vec<u8>, ConfigError> {
     const NAME: &str = "RATAHQ_SHELL_OPERATOR_TOKEN_FILE";
     let bytes = std::fs::read(PathBuf::from(path)).map_err(|_| ConfigError::Invalid(NAME))?;
@@ -339,6 +389,44 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn trusted_proxy_is_one_explicit_address_or_name() {
+        use std::net::{IpAddr, Ipv4Addr};
+        assert_eq!(
+            TrustedProxy::parse("172.19.0.5").unwrap(),
+            TrustedProxy::Address(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 5)))
+        );
+        assert_eq!(
+            TrustedProxy::parse("::ffff:172.19.0.5").unwrap(),
+            TrustedProxy::Address(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 5))),
+            "a v4-mapped address is the v4 peer it names"
+        );
+        assert_eq!(
+            TrustedProxy::parse("Caddy").unwrap(),
+            TrustedProxy::Host("caddy".to_owned())
+        );
+        for refused in [
+            "",
+            "0.0.0.0",
+            "::",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "caddy,shell",
+            "caddy:443",
+            "*",
+            "-caddy",
+            "ca ddy",
+            "caddy.",
+            "224.0.0.1",
+        ] {
+            assert_eq!(
+                TrustedProxy::parse(refused),
+                Err(ConfigError::Invalid(TrustedProxy::ENV)),
+                "{refused:?} must be refused"
+            );
+        }
+    }
 
     #[test]
     fn operation_id_validation_matches_consumer_grammar() {

@@ -1,7 +1,8 @@
 //! Bounded per-IP token bucket for the unauthenticated demo role.
 //!
 //! Fixed capacity with idle eviction so the table cannot grow without bound.
-//! Keys come from `ConnectInfo` only; forwarded headers are never trusted.
+//! Keys are chosen by `client_ip::client_key`: the connection peer, or the rightmost
+//! `X-Forwarded-For` entry only when the peer is the one configured trusted proxy.
 
 use std::{collections::HashMap, net::IpAddr, time::Instant};
 

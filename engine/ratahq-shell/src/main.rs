@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use ratahq_shell::{
     app::{ShellState, build_router},
-    config::{DemoRoutes, ShellConfig},
+    config::{DemoRoutes, ShellConfig, TrustedProxy},
     telemetry::{Level, log},
 };
 use serde_json::Value;
@@ -67,18 +67,24 @@ async fn run() -> Result<(), &'static str> {
         eprintln!("ratahq-shell configuration refused: {error}");
         "configuration is invalid"
     })?;
+    let trusted_proxy = TrustedProxy::from_env().map_err(|error| {
+        eprintln!("ratahq-shell configuration refused: {error}");
+        "configuration is invalid"
+    })?;
+    let trusted_proxy_configured = trusted_proxy != TrustedProxy::None;
     let listen = config.listen;
     let management_enabled = config.management_base_url.is_some();
     // `ConsumerClient` owns a blocking reqwest client, which spawns its own
     // runtime on construction: build it on a blocking thread, never here.
-    let state =
-        tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
-            .await
-            .map_err(|_| "upstream client thread failed")?
-            .map_err(|error| {
-                eprintln!("ratahq-shell startup refused: {error}");
-                "startup is invalid"
-            })?;
+    let state = tokio::task::spawn_blocking(move || {
+        ShellState::from_config_full(&config, demo_routes, trusted_proxy)
+    })
+    .await
+    .map_err(|_| "upstream client thread failed")?
+    .map_err(|error| {
+        eprintln!("ratahq-shell startup refused: {error}");
+        "startup is invalid"
+    })?;
     log(
         Level::Info,
         "startup-begin",
@@ -86,6 +92,10 @@ async fn run() -> Result<(), &'static str> {
             ("version", Value::from(env!("CARGO_PKG_VERSION"))),
             ("management_enabled", Value::from(management_enabled)),
             ("demo_routes_enabled", Value::from(demo_routes.is_enabled())),
+            (
+                "trusted_proxy_configured",
+                Value::from(trusted_proxy_configured),
+            ),
         ],
     );
     let app = build_router(state);
