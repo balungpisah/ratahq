@@ -76,11 +76,21 @@ the cluster's bootstrap superuser: PostgreSQL cannot later demote that role.
 
 The exact readiness/privilege verification runs immediately after the migration-free runtime
 connection and before service restore, genesis, or bootstrap publication; the same check then
-runs periodically. It also refuses column-level grants of forbidden privileges, database-level
-`CREATE`, and membership in any other role (reachable through `SET ROLE` even when NOINHERIT).
+runs periodically. It also refuses column-level grants of forbidden privileges (and
+PostgreSQL 17 `MAINTAIN`), database-level `CREATE` or `TEMPORARY`, ownership of any object,
+membership in any other role (reachable through `SET ROLE` even when NOINHERIT), and EXECUTE on
+any function beyond the two named invoker functions, including any SECURITY DEFINER function.
 Serving sessions run with `statement_timeout=15s`, `lock_timeout=2s` and
-`idle_in_transaction_session_timeout=10s`; a timeout is not retried and fails the operation
-closed. An owner, superuser, or otherwise overprivileged runtime login refuses
+`idle_in_transaction_session_timeout=10s`; a timeout (SQLSTATE 57014, 55P03 or 25P03) is not
+retried and fails the operation closed.
+
+Named residual OPERATIONS-RETENTION-UNBATCHED: each atomic write prunes the operator's expired
+operations with one unbounded, indexed `DELETE` inside the write transaction. After a long idle
+period following a burst, that DELETE could exceed `statement_timeout` and refuse every write
+for the operator until the backlog is removed out of band. A bounded per-write prune is not a
+drop-in fix: the adapter's idempotency-key lookup and operation-id uniqueness see rows
+regardless of age, so lagging deletion would diverge from the in-memory reference contract. Measure the backlog
+bound before relying on this path at volume. An owner, superuser, or otherwise overprivileged runtime login refuses
 startup and must leave the configured operator's durable state absent.
 
 Immutable contribution rows remain SELECT/INSERT-only. The current projection pointer permits

@@ -115,9 +115,12 @@ DEVELOPMENT_RESOLVE=shell.<domain>:443:154.26.135.242 \
 Compose interpolation requires `RATAHQ_MIGRATION_PASSWORD`, `RATAHQ_RUNTIME_PASSWORD`, and
 `DEVELOPMENT_DOMAIN`. Missing values fail `docker compose config` with those names.
 `RATAHQ_POSTGRES_SUPERUSER_PASSWORD` is optional and read only when the data volume is first
-initialised: empty or unset gives the `postgres` bootstrap superuser a random password that is
-never recorded, leaving it reachable only over the container's local socket
-(`docker compose exec postgres psql -U postgres`).
+initialised: empty or unset gives the `postgres` bootstrap superuser a random password that no
+operator file records; it remains in the postmaster's environment inside the container. The
+official image's `pg_hba.conf` trusts the local socket and loopback TCP (`127.0.0.1`, `::1`)
+without any password, so whoever can exec into the container is superuser
+(`docker compose exec postgres psql -U postgres`); the password guards only connections from
+other containers on the backend network.
 `RATAHQ_SHELL_CREDENTIAL` is optional for config: empty or unset mounts the tracked nonsecret
 fixture `fixtures/shell-credential.compose-config.json` so admission `check-engineering.sh` can
 render the complete stack in an empty operator environment. That fixture is not a credential;
@@ -160,7 +163,9 @@ NOCREATEROLE; owner of the `ratahq` database and its `public` schema) and `ratah
 one-shot grant container (also `ratahq_migration`) revokes PUBLIC `CONNECT`/`TEMPORARY` on the
 `ratahq` database, grants the runtime role `CONNECT`, removes schema creation rights and grants
 only the runtime table contract before RataHQ starts. Runtime readiness refuses a login that
-holds any forbidden table or column privilege, database `CREATE`, or membership in any role.
+holds any forbidden table or column privilege (including PostgreSQL 17 `MAINTAIN`), database
+`CREATE` or `TEMPORARY`, membership in any role, ownership of any object, or EXECUTE on any
+function other than the two migration functions (including any SECURITY DEFINER function).
 
 Volumes initialised before 2026-09-24 bootstrapped with `ratahq_migration` as the superuser.
 PostgreSQL refuses to demote a bootstrap superuser (`ALTER ROLE ratahq_migration NOSUPERUSER`
@@ -295,8 +300,10 @@ these bounded indexed probes. This is the runtime session profile, not benchmark
 Serving sessions also start with `statement_timeout=15s`, `lock_timeout=2s` and
 `idle_in_transaction_session_timeout=10s`, and a request waits at most 5 s for a pooled
 connection. The slowest measured whole-request p99 is 628.7 ms (1M-claim Passport read) and the
-worst saturated write 2.3 s, so a timeout is an anomaly; SQLSTATE 57014/55P03 are not retried and
-fail the operation closed. The migration-only process keeps PostgreSQL's unbounded defaults.
+worst saturated write 2.3 s, so a timeout is an anomaly. Statement (SQLSTATE 57014), lock
+(55P03) and idle-in-transaction (25P03) timeouts are not retried and fail the operation closed.
+The migration-only process keeps PostgreSQL's unbounded session defaults; its connection
+acquisition is bounded at 5 s like the serving pool's.
 
 The API holds its service mutex only for preparation and final authorization. SQL and bounded
 payload decoding run outside it. Finalization resamples trusted time, checks current authority
