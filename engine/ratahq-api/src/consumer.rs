@@ -54,6 +54,11 @@ pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
 /// both so it cuts off stalled transfers and handlers, never a healthy one. A handler cancelled
 /// mid-commit leaves the service poisoned (fail-closed), exactly as a client disconnect does.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
+/// for `/token`). Without it a slow-body client would hold an admission slot for the full
+/// `REQUEST_TIMEOUT`, so 512 such clients could starve every caller. A body still arriving at the
+/// deadline fails as 400 `malformed-request`, the registry's code for an unreadable body.
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Consumer requests admitted at once. Each may buffer up to `MAX_COMMAND_BODY_BYTES`, so this
 /// also bounds buffered request bodies (about 512 MiB). Excess requests are shed immediately with
 /// 503 `dependency-unavailable` rather than queued. Probes are routed outside this bound.
@@ -134,6 +139,7 @@ pub struct ConsumerAppState<S: Store> {
     token_exchanges: Arc<Semaphore>,
     in_flight: Arc<Semaphore>,
     request_timeout: Duration,
+    body_read_timeout: Duration,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -147,6 +153,7 @@ impl<S: Store> ConsumerAppState<S> {
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
+            body_read_timeout: BODY_READ_TIMEOUT,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -165,6 +172,7 @@ impl<S: Store> ConsumerAppState<S> {
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
+            body_read_timeout: BODY_READ_TIMEOUT,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -188,6 +196,7 @@ impl<S: Store> ConsumerAppState<S> {
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
+            body_read_timeout: BODY_READ_TIMEOUT,
             test_unix_now: Some(unix_now),
         })
     }
@@ -205,6 +214,12 @@ impl<S: Store> ConsumerAppState<S> {
     #[cfg(test)]
     pub(crate) fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_body_read_timeout(mut self, body_read_timeout: Duration) -> Self {
+        self.body_read_timeout = body_read_timeout;
         self
     }
 
@@ -242,6 +257,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             token_exchanges: Arc::clone(&self.token_exchanges),
             in_flight: Arc::clone(&self.in_flight),
             request_timeout: self.request_timeout,
+            body_read_timeout: self.body_read_timeout,
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -329,7 +345,8 @@ fn build_consumer_router<S: Store + 'static>(
 }
 
 /// Process-wide admission: shed beyond `MAX_IN_FLIGHT_REQUESTS` and bound each request by
-/// `REQUEST_TIMEOUT`, both as 503 `dependency-unavailable`.
+/// `REQUEST_TIMEOUT`, both as 503 `dependency-unavailable`. The body must also arrive within
+/// `BODY_READ_TIMEOUT` of admission, so a slow sender releases its slot early.
 async fn admit_request<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     request: Request,
@@ -338,9 +355,54 @@ async fn admit_request<S: Store>(
     let Ok(_admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
         return ApiError::DependencyUnavailable.into_response();
     };
-    tokio::time::timeout(state.request_timeout, next.run(request))
-        .await
-        .unwrap_or_else(|_| ApiError::DependencyUnavailable.into_response())
+    let (parts, body) = request.into_parts();
+    let body = axum::body::Body::new(DeadlineBody {
+        inner: body,
+        deadline: Box::pin(tokio::time::sleep(state.body_read_timeout)),
+    });
+    tokio::time::timeout(
+        state.request_timeout,
+        next.run(Request::from_parts(parts, body)),
+    )
+    .await
+    .unwrap_or_else(|_| ApiError::DependencyUnavailable.into_response())
+}
+
+/// A request body that fails, instead of waiting, once its read deadline has passed. Extractors
+/// report that failure as an unreadable body (400 `malformed-request`).
+struct DeadlineBody {
+    inner: axum::body::Body,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl http_body::Body for DeadlineBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if let std::task::Poll::Ready(frame) =
+            std::pin::Pin::new(&mut self.inner).poll_frame(context)
+        {
+            return std::task::Poll::Ready(frame);
+        }
+        match self.deadline.as_mut().poll(context) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Some(Err(axum::Error::new(
+                "request body was not received before its read deadline",
+            )))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 async fn exchange_token<S: Store>(

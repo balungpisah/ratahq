@@ -509,3 +509,71 @@ async fn stalled_requests_end_at_the_request_timeout() {
 fn request_timeout_exceeds_the_slowest_healthy_path() {
     assert!(crate::consumer::REQUEST_TIMEOUT > 2 * SERVICE_LOCK_WAIT);
 }
+
+/// A body that delivers one byte and then never completes, like a 1-byte-per-80-s sender.
+struct StalledBody {
+    sent: bool,
+}
+
+impl http_body::Body for StalledBody {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if self.sent {
+            return std::task::Poll::Pending;
+        }
+        self.sent = true;
+        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(
+            axum::body::Bytes::from_static(b"{"),
+        ))))
+    }
+}
+
+/// A slow-body sender is cut off at the body-read deadline with a registered 400 and releases
+/// its admission slot, instead of holding it for the whole request timeout.
+#[tokio::test]
+async fn slow_request_bodies_are_cut_off_at_the_body_read_deadline() {
+    let service = initialized_service_at(ORIGIN).await;
+    let state =
+        ConsumerAppState::for_test(service, PUBLIC_ISSUER, clock(ORIGIN), SERVICE_LOCK_WAIT)
+            .unwrap()
+            .with_body_read_timeout(Duration::from_millis(200));
+    let app = consumer_router(state.clone());
+    for path in ["/api/v1/token", "/api/v1/management/applications"] {
+        let started = std::time::Instant::now();
+        let mut stalled = request(
+            "POST",
+            path,
+            Body::new(StalledBody { sent: false }),
+            Some("dummy-token-for-extractor-only"),
+        );
+        stalled.headers_mut().insert(
+            "idempotency-key",
+            "slow-body-idempotency-0001".parse().unwrap(),
+        );
+        let (status, headers, body) =
+            tokio::time::timeout(Duration::from_secs(15), send(&app, stalled))
+                .await
+                .expect("the body-read deadline did not end the slow request");
+        assert!(started.elapsed() < Duration::from_secs(5), "{path}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        problem_envelope(status, &headers, &body, "malformed-request");
+        assert_eq!(
+            state.in_flight_permits().available_permits(),
+            crate::consumer::MAX_IN_FLIGHT_REQUESTS,
+            "{path}: the slow request kept its admission slot"
+        );
+    }
+    // A complete body within the deadline is unaffected.
+    exchange_token(&app, ORIGIN).await;
+}
+
+#[test]
+fn body_read_deadline_is_well_inside_the_request_timeout() {
+    assert!(crate::consumer::BODY_READ_TIMEOUT <= Duration::from_secs(15));
+    assert!(crate::consumer::BODY_READ_TIMEOUT < crate::consumer::REQUEST_TIMEOUT);
+}
