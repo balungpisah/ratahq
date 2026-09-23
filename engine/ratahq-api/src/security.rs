@@ -14,7 +14,17 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+/// Used only if the operating-system CSPRNG is unavailable, so a response still carries a
+/// correlation identifier.
+static FALLBACK_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// A random 64-bit correlation identifier. It is random rather than sequential so an
+/// unauthenticated caller cannot read the process's traffic volume from it.
+fn next_request_id() -> String {
+    let value = getrandom::u64()
+        .unwrap_or_else(|_| FALLBACK_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+    format!("rqh-{value:016x}")
+}
 
 /// Validated governed issuer used to construct stable HTTPS problem type identifiers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,10 +105,7 @@ fn valid_https_authority(authority: &str) -> bool {
 /// Replace, rather than reflect, any caller-provided request-id value. The identifier is for
 /// local correlation only and intentionally carries no authentication or global-uniqueness claim.
 pub async fn harden_response(request: Request, next: Next) -> Response {
-    let request_id = format!(
-        "rqh-{:016x}",
-        REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
+    let request_id = next_request_id();
     let mut response = next.run(request).await;
     harden_headers(&mut response, &request_id);
     response
@@ -111,10 +118,7 @@ pub async fn harden_consumer_response(
     request: Request,
     next: Next,
 ) -> Response {
-    let request_id = format!(
-        "rqh-{:016x}",
-        REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
+    let request_id = next_request_id();
     let response = next.run(request).await;
     let is_problem = response
         .headers()
@@ -314,6 +318,35 @@ mod tests {
         assert!(value.get("error").is_none());
         assert!(value.get("kind").is_none());
         assert!(!value.to_string().contains("caller.invalid"));
+    }
+
+    #[tokio::test]
+    async fn request_ids_are_random_not_a_traffic_counter() {
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(middleware::from_fn(harden_response));
+        let mut ids = Vec::new();
+        for _ in 0..16 {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let id = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(id.len() == 20 && id.starts_with("rqh-"), "{id}");
+            ids.push(u64::from_str_radix(&id[4..], 16).unwrap());
+        }
+        // A shared counter only ever increases, even when other requests interleave. Sixteen
+        // random draws are all increasing with probability 1/16!.
+        assert!(
+            ids.windows(2).any(|pair| pair[1] < pair[0]),
+            "request ids advance as a counter: {ids:?}"
+        );
+        let distinct = ids.iter().collect::<BTreeSet<_>>();
+        assert_eq!(distinct.len(), ids.len());
     }
 
     #[tokio::test]
