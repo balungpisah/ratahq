@@ -33,7 +33,7 @@ readonly RUNNER_LABELS=sabrang-ci-ephemeral
 readonly RUSTUP_INIT_VERSION=1.29.1
 readonly RUSTUP_INIT_SHA256=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
 readonly SABRANG_CI_CACHE_ROOT=${SABRANG_CI_CACHE_ROOT:-/var/cache/sabrang-ci}
-readonly SABRANG_CI_TOOL_CACHE=${SABRANG_CI_TOOL_CACHE:-/usr/local/sbin/sabrang-ci-tool-cache}
+readonly SABRANG_CI_TOOL_CACHE=${SABRANG_CI_TOOL_CACHE:-/usr/local/sbin/ratahq-ci-tool-cache}
 readonly SABRANG_CI_HOT_CACHE_PINS=${SABRANG_CI_HOT_CACHE_PINS:-$SCRIPT_DIR/hot-cache-pins.json}
 readonly SEED_SCRIPT=${SABRANG_CI_SEED_SCRIPT:-$SCRIPT_DIR/seed-runner-hot-cache.sh}
 readonly DRYRUN=${DRYRUN:-0}
@@ -181,8 +181,18 @@ shared_host_preflight() {
   done
 }
 
+# Identity of the protected roots, "absent" for one that does not exist:
+# Rakan and the old pool may be retired from the host, and a run must then
+# leave them absent, just as it must leave a present root unchanged.
 protected_identity() {
-  stat -c '%d:%i:%U:%G:%a' "$PROTECTED_RAKAN_ROOT" "$PROTECTED_RATAHQ_ROOT" | tr '\n' ' '
+  local path
+  for path in "$PROTECTED_RAKAN_ROOT" "$PROTECTED_RATAHQ_ROOT"; do
+    if [[ -e $path || -L $path ]]; then
+      stat -c '%d:%i:%U:%G:%a' "$path" | tr '\n' ' '
+    else
+      printf 'absent '
+    fi
+  done
 }
 
 create_runner_user() {
@@ -366,8 +376,6 @@ main() {
   shared_host_preflight
 
   local before after
-  [[ -d $PROTECTED_RAKAN_ROOT ]] || fail 'protected Rakan runner root is absent'
-  [[ -d $PROTECTED_RATAHQ_ROOT ]] || fail 'protected old-pool RataHQ runner root is absent'
   before=$(protected_identity)
 
   if [[ $DRYRUN == 1 ]]; then

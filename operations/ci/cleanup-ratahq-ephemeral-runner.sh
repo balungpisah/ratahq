@@ -65,9 +65,20 @@ refuse_protected_path "$RUNNER_HOME"
   fail 'RUNNER_NAME must match sabrang-ci-ephemeral-ratahq-<stamp>'
 
 [[ $(id -u) -eq 0 ]] || fail 'run as root on the shared CI host'
-[[ -d $PROTECTED_RAKAN_ROOT ]] || fail 'protected Rakan runner root is absent'
-[[ -d $PROTECTED_RATAHQ_ROOT ]] || fail 'protected old-pool RataHQ runner root is absent'
-before=$(stat -c '%d:%i:%U:%G:%a' "$PROTECTED_RAKAN_ROOT" "$PROTECTED_RATAHQ_ROOT" | tr '\n' ' ')
+# Identity of the protected roots, "absent" for one that does not exist:
+# Rakan and the old pool may be retired from the host, and cleanup must then
+# leave them absent, just as it must leave a present root unchanged.
+protected_identity() {
+  local path
+  for path in "$PROTECTED_RAKAN_ROOT" "$PROTECTED_RATAHQ_ROOT"; do
+    if [[ -e $path || -L $path ]]; then
+      stat -c '%d:%i:%U:%G:%a' "$path" | tr '\n' ' '
+    else
+      printf 'absent '
+    fi
+  done
+}
+before=$(protected_identity)
 
 # The hot tool cache is root-owned and immutable; cleanup never enters it.
 # Its identity (entry inventory with owner and mode) must be unchanged
@@ -128,7 +139,7 @@ if id "$RUNNER_USER" >/dev/null 2>&1; then
   fail 'RataHQ ephemeral runner user remains'
 fi
 
-after=$(stat -c '%d:%i:%U:%G:%a' "$PROTECTED_RAKAN_ROOT" "$PROTECTED_RATAHQ_ROOT" | tr '\n' ' ')
+after=$(protected_identity)
 [[ $before == "$after" ]] || fail 'protected runner identity changed'
 cache_after=$(cache_identity)
 [[ $cache_before == "$cache_after" ]] || fail 'hot tool cache identity changed during cleanup'

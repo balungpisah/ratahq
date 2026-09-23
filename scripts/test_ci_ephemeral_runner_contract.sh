@@ -10,14 +10,9 @@ CLEAN="$REPO/operations/ci/cleanup-ratahq-ephemeral-runner.sh"
 PINS="$REPO/operations/ci/hot-cache-pins.json"
 URL=https://github.com/sabrang-mdp/ratahq
 
-# The tool cache program is owned by sabrang-mdp/rakan (ops/ci/tool_cache.py)
-# and installed on the shared host as /usr/local/sbin/sabrang-ci-tool-cache.
-TOOL=${SABRANG_CI_TOOL_CACHE:-}
-if [ -z "$TOOL" ]; then
-    for candidate in /usr/local/sbin/sabrang-ci-tool-cache "$REPO/../rakan/ops/ci/tool_cache.py"; do
-        if [ -f "$candidate" ]; then TOOL=$candidate; break; fi
-    done
-fi
+# The tool cache program is repository-owned (operations/ci/tool_cache.py)
+# and installed on the CI host as /usr/local/sbin/ratahq-ci-tool-cache.
+TOOL=${SABRANG_CI_TOOL_CACHE:-$REPO/operations/ci/tool_cache.py}
 [ -n "$TOOL" ] || { echo "RATAHQ_EPHEMERAL_CONTRACT_REFUSED: set SABRANG_CI_TOOL_CACHE to the tool cache program" >&2; exit 1; }
 
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-ephemeral.XXXXXX")
@@ -170,5 +165,18 @@ tool resolve --repo ratahq --pins "$TEST_ROOT/pins.json" --strict > "$TEST_ROOT/
 grep -Fq 'TOOL_CACHE_HIT name=actions-runner' "$TEST_ROOT/strict-hit.out"
 grep -Fq 'TOOL_CACHE_HIT name=rustup-init' "$TEST_ROOT/strict-hit.out"
 echo RATAHQ_EPHEMERAL_STRICT_CACHE_OK
+
+# 7. CI tooling is self-contained: nothing reaches into another repository's
+# checkout or the retired shared tool cache program.
+if grep -RnE '\.\./rakan|sabrang-ci-tool-cache' "$REPO/operations/ci" "$REPO/.github/workflows" \
+    "$REPO/scripts/test_ci_hot_cache_contract.sh" "$REPO/scripts/test_ci_ephemeral_runner_contract.sh" \
+    | grep -v 'scripts/test_ci_ephemeral_runner_contract.sh:.*grep -RnE' > "$TEST_ROOT/foreign.out"; then
+    echo "CI tooling depends on another repository:" >&2
+    cat "$TEST_ROOT/foreign.out" >&2
+    exit 1
+fi
+# The registration token never appears in a command line.
+if grep -nE 'RUNNER_TOKEN=\$|--token[ =]\$' "$REPO/operations/ci/pool.sh"; then exit 1; fi
+echo RATAHQ_EPHEMERAL_SELF_CONTAINED_OK
 
 echo RATAHQ_EPHEMERAL_RUNNER_CONTRACT_OK
