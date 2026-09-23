@@ -560,8 +560,9 @@ async fn slow_request_bodies_are_cut_off_at_the_body_read_deadline() {
                 .await
                 .expect("the body-read deadline did not end the slow request");
         assert!(started.elapsed() < Duration::from_secs(5), "{path}");
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
-        problem_envelope(status, &headers, &body, "malformed-request");
+        // Too slow is not malformed: the refusal is the retryable one the request timeout uses.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        problem_envelope(status, &headers, &body, "dependency-unavailable");
         assert_eq!(
             state.in_flight_permits().available_permits(),
             crate::consumer::MAX_IN_FLIGHT_REQUESTS,

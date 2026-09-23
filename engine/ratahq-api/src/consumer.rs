@@ -57,7 +57,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
 /// for `/token`). Without it a slow-body client would hold an admission slot for the full
 /// `REQUEST_TIMEOUT`, so 512 such clients could starve every caller. A body still arriving at the
-/// deadline fails as 400 `malformed-request`, the registry's code for an unreadable body.
+/// deadline fails as 503 `dependency-unavailable`, like the request timeout: the request was too
+/// slow, not malformed, so the answer stays retryable.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Consumer requests admitted at once. Each may buffer up to `MAX_COMMAND_BODY_BYTES`, so this
 /// also bounds buffered request bodies (about 512 MiB). Excess requests are shed immediately with
@@ -356,23 +357,32 @@ async fn admit_request<S: Store>(
         return ApiError::DependencyUnavailable.into_response();
     };
     let (parts, body) = request.into_parts();
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let body = axum::body::Body::new(DeadlineBody {
         inner: body,
         deadline: Box::pin(tokio::time::sleep(state.body_read_timeout)),
+        expired: Arc::clone(&expired),
     });
-    tokio::time::timeout(
+    let response = tokio::time::timeout(
         state.request_timeout,
         next.run(Request::from_parts(parts, body)),
     )
     .await
-    .unwrap_or_else(|_| ApiError::DependencyUnavailable.into_response())
+    .unwrap_or_else(|_| ApiError::DependencyUnavailable.into_response());
+    // The extractor saw the deadline as an unreadable body; report it as the retryable
+    // slow-request refusal it is.
+    if expired.load(std::sync::atomic::Ordering::Acquire) {
+        return ApiError::DependencyUnavailable.into_response();
+    }
+    response
 }
 
-/// A request body that fails, instead of waiting, once its read deadline has passed. Extractors
-/// report that failure as an unreadable body (400 `malformed-request`).
+/// A request body that fails, instead of waiting, once its read deadline has passed, and records
+/// that it did so `admit_request` can answer 503 rather than the extractor's 400.
 struct DeadlineBody {
     inner: axum::body::Body,
     deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    expired: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl http_body::Body for DeadlineBody {
@@ -389,9 +399,13 @@ impl http_body::Body for DeadlineBody {
             return std::task::Poll::Ready(frame);
         }
         match self.deadline.as_mut().poll(context) {
-            std::task::Poll::Ready(()) => std::task::Poll::Ready(Some(Err(axum::Error::new(
-                "request body was not received before its read deadline",
-            )))),
+            std::task::Poll::Ready(()) => {
+                self.expired
+                    .store(true, std::sync::atomic::Ordering::Release);
+                std::task::Poll::Ready(Some(Err(axum::Error::new(
+                    "request body was not received before its read deadline",
+                ))))
+            }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
