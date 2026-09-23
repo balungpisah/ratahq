@@ -102,10 +102,10 @@ observe the `ratahq-migrate` Job to successful completion before creating the De
 
 ## Genesis and first startup
 
-1. Obtain independently governed custody and management-bootstrap artifacts outside the
-   repository. Verify owner, purpose, validity window, filesystem owner/mode, and recorded
-   SHA-256 values. Local custody merely means the process can read a mounted file; it is not
-   external custody, approval, or production authorization.
+1. Obtain governed custody and management-bootstrap artifacts outside the repository. Internal
+   custodians are permitted under the production AI admission policy. Verify owner, purpose,
+   validity window, filesystem owner/mode, and recorded SHA-256 values. A readable mounted file
+   alone does not establish custody readiness or production approval.
 2. Generate the repository-defined genesis plan from the intended empty deployment state.
    Record its immutable digest and positive attempt in config. `LocalGenesisApproval` is
    deterministically fixed from that plan and attempt; do not create a separate approval
@@ -210,9 +210,9 @@ tokens remain bound to their stored epochs and refuse after rotation or disablem
 old private key can no longer authenticate. Do not extend a token to bridge rotation or use
 direct database intervention.
 
-Management-bootstrap and custody rotation require an independently approved ceremony and an
-implementation-supported sealed-state transition. The v1 local candidate does not establish
-external key custody or authorize such a ceremony. If no repository-supported transition is
+Management-bootstrap and custody rotation require a reviewed ceremony and an
+implementation-supported sealed-state transition. AI review may approve the ceremony under
+the production admission policy; actual operational custody is still required. If no repository-supported transition is
 available, stop the release; do not replace mounted signing material underneath a running
 process and do not edit sealed rows.
 
@@ -235,7 +235,7 @@ after each supported authority transition.
 - For PostgreSQL commit ambiguity, retry only through the supported idempotent operation
   boundary and read the durable operation record. Do not assume an error means no effect.
 - For suspected key exposure, withdraw ingress, revoke at the external provider where
-  available, preserve forensic copies under policy, and require fresh independently approved
+  available, preserve forensic copies under policy, and require freshly reviewed and approved
   custody before recovery.
 
 ## Backup, restore and restart rehearsal
@@ -250,9 +250,9 @@ derived manifest and complete admission provenance. Raw HTTP request inputs and 
 evidence are not separately retained by this flow; pre-existing generic input, manifest, or
 journal tables are not proof that this path wrote them. Back up the database as a complete
 transactionally consistent unit, but describe and restore only the state the supported path
-actually owns. Encrypt backups under external custody, restrict restore rights, record
+actually owns. Encrypt backups under governed custody, restrict restore rights, record
 checksums and retention, and test restoration. Never export raw tokens or protected mounted
-files as application data; custody/bootstrap backup follows its separate external policy.
+files as application data; custody/bootstrap backup follows its recorded custody policy.
 
 Replay and idempotency records are security and correctness state, not disposable cache. The
 service-owned retention policy bounds token/assertion and operation state while keeping replay
@@ -364,8 +364,8 @@ score or terminal attribution. Hidden control and collusion remain observational
 indistinguishable under the available inputs. Neither limitation may be hidden by deployment
 configuration, documentation, or monitoring.
 
-The following are genuine external release-integration dependencies and are not claims of
-local completion:
+The following are actual release-integration requirements. Under the owner-delegated AI policy,
+external assurance is optional; local completion still requires evidence:
 
 1. Real environment deployment evidence: image registry provenance, target PostgreSQL/TLS,
    ingress, DNS, certificate, non-rollback wall-clock/time-health controls, observability,
@@ -375,23 +375,28 @@ local completion:
    has been run against the real host: a signed digest for the exact candidate, a scraping
    Prometheus with the rules loaded and paging someone, a restore of a real encrypted backup
    into an isolated database, and a time-synchronised host observed over time.
-2. Independently governed production custody and approval for the protected custody bundle,
-   genesis intent, management bootstrap and any rotation ceremony.
+2. Governed production custody and reviewed approval for the protected custody bundle,
+   genesis intent, management bootstrap and any rotation ceremony. Internal custodians and
+   AI review are permitted; external custody organizations and witnesses are optional.
 3. Provider/ingress integration that enforces the intended network, certificate and secret
    delivery boundaries without changing application authority semantics.
-4. Independent security and privacy review, including threat model, dependency/image scan,
+4. AI security and privacy review (or optional external review), including threat model, dependency/image scan,
    tenant isolation, retention, audit/redaction and incident handling.
-5. Governed release admission by accountable owners using the complete evidence packet.
+5. Governed release admission by the owner's delegated AI reviewer using the complete evidence
+   packet, with zero unresolved Blockers and Majors. External approval signatures are optional.
 6. A future repository-approved propagation algorithm if scored propagation is desired;
    until then, abstention is the production behavior.
 
-These dependencies prevent a claim of actual production admission. They do not erase locally
-passing engineering evidence, and locally passing tests do not satisfy them.
+Missing evidence for these requirements will prevent a claim of actual production admission.
+Locally passing engineering tests do not establish real deployment observations.
 
 The repository-owned preparation for those dependencies lives under
 `operations/production-admission/`: the engineering procedure names the exact real-environment
 evidence to collect, the operations agreement supplies role/rota/escalation/access/rotation/
-break-glass templates, and the governance contract supplies independent-review, custody-ceremony,
-and signed-admission records. `scripts/production-admission/check-all.sh` verifies that these
+break-glass templates, and the governance contract supplies AI-review, custody-ceremony,
+and AI-admission records. `scripts/production-admission/check-all.sh` verifies that these
 mechanisms and templates are complete and that their tracked status remains `NOT_ADMITTED` while
-external evidence and assignments are absent.
+actual review, operational evidence and assignments are absent. Before applying production
+migrations or activating the deployment, run the candidate-bound `--require-admitted` command
+in [the admission procedure](production-admission/governance.md#4-ai-release-admission), compare
+the image/config/migration digests to that evidence, and stop on any refusal or mismatch.

@@ -1,18 +1,23 @@
 # Gates: production-admission governance preparation
 
-Scope: Supply review, custody, and admission contracts while keeping independent decisions outside repository-owner control.
+Scope: Implement owner-delegated AI production admission with optional external assurance and current, bound operational evidence.
 
-- [x] G1: Independent security and privacy reviews have bounded scopes, required evidence, reviewer-independence declarations, finding dispositions, expiry, and signatures.
+- [x] G1: AI security and privacy reviews have bounded scopes, retained evidence, disclosed common control, finding dispositions, and expiry.
   CHECK: python3 scripts/production-admission/check_documents.py --governance
   EXPECT: PRODUCTION_GOVERNANCE_DOCUMENTS_OK
-  EVIDENCE: The checked governance contract separately bounds security and privacy scope, exact candidate/evidence bindings, reviewer identity/competence/independence, stable findings and residual-risk disposition, expiry, re-review triggers, and external signatures.
+  EVIDENCE: The v2 governance contract permits owner-delegated AI review. The policy digest, scope inventories and unapproved templates pass the document check; organizational independence and exclusive key custody are explicitly not claimed.
 
-- [x] G2: The custody ceremony separates approval, custody, execution, and witness roles and records generation, transfer, backup, activation, revocation, destruction, and abort outcomes.
+- [x] G2: Local custody records identify approval, custody and execution, disclose any absent external witness, and cover the full key lifecycle.
   CHECK: python3 scripts/production-admission/check_documents.py --governance
   EXPECT: PRODUCTION_GOVERNANCE_DOCUMENTS_OK
-  EVIDENCE: The contract and machine-checked decision template define distinct approver, custodian, executor and witness roles plus complete event ledgers for bootstrap authority, manager authority and service custody keys; every ceremony remains `not-run`.
+  EVIDENCE: The v2 contract permits internal custody and AI review with optional external witnesses, retaining actual lifecycle evidence and mechanism-required operational dual control. The stronger external v1 template remains available and unperformed.
 
-- [x] G3: The signed production-admission decision is fail-closed, exact-artifact-bound, expiring, and impossible to satisfy with repository-authored templates alone.
+- [x] G3: The AI admission decision is bound to the candidate and evidence, expiring, and cannot be satisfied by uncompleted templates.
   CHECK: python3 scripts/production-admission/check_documents.py --governance
   EXPECT: PRODUCTION_GOVERNANCE_DOCUMENTS_OK
-  EVIDENCE: The checked template binds source/image/SBOM/provenance/signature/scan/config/migration/deployment/genesis/bootstrap/custody/evidence digests, keeps all prerequisites false, requires four accountable external signatures, and is fixed to `draft-not-admitted`, `admitted: false`, and `decision: reject`; the checker reports `PRODUCTION_GOVERNANCE_DOCUMENTS_OK`.
+  EVIDENCE: Three v2 report templates use REFUSE, null candidate/counts, unexamined scopes and no checks. The actual packet remains NOT_ADMITTED. The legacy external template still rejects and carries no identities or signatures.
+
+- [x] G4: A complete AI-reviewed packet can pass without external signatures, while missing operational evidence, replayed reports, unresolved serious findings, and malformed artifacts refuse.
+  CHECK: python3 scripts/production-admission/test_ai_admission.py
+  EXPECT: /OK/
+  EVIDENCE: Fifteen tests exercise the positive fictional AI admission and adversarial controls, target/policy/evidence mutation, coverage, findings, expiry, byte/depth caps and symlinks. All seventeen legacy admission tests also pass. Both suites are wired into aggregate checks.

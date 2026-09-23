@@ -10,9 +10,9 @@ Scope: Make every repository-owned engineering control executable without claimi
 - [x] E2: A bounded evidence collector verifies a signed image record, public TLS/edge health, host clock health, alert delivery, and isolated encrypted-backup restoration inputs without exposing secrets.
   CHECK: python3 scripts/production-admission/check_evidence_packet.py --self-test
   EXPECT: PRODUCTION_ADMISSION_EVIDENCE_CHECKER_OK
-  EVIDENCE: The engineering procedure defines bounded capture for all five external evidence classes. The checker accepts the complete control inventory and its mutation tests refuse unsupported admission and evidence-free verification before reporting `PRODUCTION_ADMISSION_EVIDENCE_CHECKER_OK`.
+  EVIDENCE: The engineering procedure defines bounded capture for all five real-environment evidence classes. The checker accepts the complete control inventory and its mutation tests refuse unsupported admission and evidence-free verification before reporting `PRODUCTION_ADMISSION_EVIDENCE_CHECKER_OK`.
 
-- [x] E3: Machine-readable admission state distinguishes prepared mechanisms from externally verified evidence and defaults every real-environment gate to pending.
+- [x] E3: Machine-readable admission state distinguishes prepared mechanisms from reviewed evidence and defaults every real-environment gate to pending.
   CHECK: python3 scripts/production-admission/check_evidence_packet.py operations/production-admission/evidence.json
   EXPECT: PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED
-  EVIDENCE: The 19-control ledger records four engineering mechanisms plus the operations/governance packs as prepared and all 13 external release controls as pending; validation reports `PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED`.
+  EVIDENCE: The v2 ledger has 22 controls: six prepared, thirteen required and pending, and three optional external-assurance controls. Validation reports `PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED`.

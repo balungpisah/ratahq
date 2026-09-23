@@ -5,7 +5,13 @@ requirements into records that accountable humans must complete, approve, exerci
 `role-roster.json.example` is deliberately unassigned. **A template, an `UNASSIGNED` value, a
 missing alternate, an unaccepted rota, an unprovisioned channel, or absent drill evidence does
 not satisfy production admission.** Admission remains refused until every required assignment is
-named, accepted, current, independently evidenced, and bound to the exact environment and release.
+named, accepted, current, supported by retained evidence, and bound to the exact environment and release.
+
+The active `owner-delegated-ai` admission policy in `governance.md` permits AI review of these
+records and final release approval. External reviewers, signatures, custody organizations, and
+witnesses are optional. Actual operators and their acceptance, access, paging and custody evidence
+are still required. Internal operational dual control below protects secret handling; it does not
+require recruiting external organizations or giving an AI agent custody of secrets.
 
 This agreement inherits the runtime, redaction, idempotency, recovery, and rollback constraints in
 `operations/production-consumer-v1.md`. Never put credentials, private keys, bearer tokens, client
@@ -18,8 +24,9 @@ where safe, and custody-system references instead.
 Copy `role-roster.json.example` into the governed operations system (not this repository), replace
 every `UNASSIGNED`, and collect timestamped acceptance from each primary and alternate. The
 Operations Owner owns roster completeness and weekly validation; the Release Approver verifies it
-before each admission. No person may approve their own access, break-glass use, key transfer, or
-evidence. Alternates have the same competence and access readiness as primaries but act only when
+before each admission. No person may approve their own access, break-glass use, or key transfer.
+Evidence and release approval may be reviewed by the owner's delegated AI agent. Alternates have
+the same competence and access readiness as primaries but act only when
 the primary hands off or is unavailable.
 
 | Role | Accountable duty | Required alternate |
@@ -34,11 +41,13 @@ the primary hands off or is unavailable.
 | Secret Custodian A | one side of dual-controlled secret/key acts | Alternate Custodian A |
 | Secret Custodian B | independent second side; never shares Custodian A's account | Alternate Custodian B |
 | Security/Privacy Lead | exposure assessment, regulatory/customer escalation | Deputy Security/Privacy Lead |
-| Release Approver | verifies operational evidence and admits/refuses release | Alternate Release Approver |
+| Release Approver | delegated AI reviewer or optional external reviewer; verifies evidence and admits/refuses release | Named replacement reviewer |
 
 Role combinations are forbidden where they defeat dual control or independent approval. Custodian
-A and B, requester and approver, and transfer executor and witness must be different people using
-individual identities. The IC may delegate work but remains accountable.
+A and B, and the requester and approver of secret/access operations, must be different people
+using individual identities. When a witness participates, they must be distinct from the executor.
+The release AI reviewer may share the owner's workspace; it must disclose common control.
+The IC may delegate work but remains accountable.
 
 ## 2. On-call rota, escalation, and handoff
 
@@ -170,15 +179,16 @@ Owner close the record; unresolved effects keep the incident and admission open.
 
 The management bootstrap and manager/private authority are protected artifacts, not files to send
 through chat, tickets, email, source control, logs, or incident records. The source custodian,
-destination Custodian A and B, approving Security/Privacy Lead, executor, and independent witness
-must be assigned and mutually distinct where their duties conflict. The approval binds environment,
+destination Custodian A and B, approving Security/Privacy Lead, and executor must be assigned and
+distinct where their operational duties conflict. An external witness is optional under v2;
+record `not-witnessed` if absent. The approval binds environment,
 purpose, artifact/key ID and safe digest, source/destination custody systems, validity window,
 consumer set, transfer method, activation plan, revocation plan, and rollback/reconciliation plan.
 
 1. **Preflight:** verify identities, approvals, recipient hardware/system attestation, encrypted
    authenticated transport, inventory, safe digests, backup policy, maintenance/ingress state, and
    an implementation-supported sealed-state transition. Take no action if any check is absent.
-2. **Transfer under dual control:** executor initiates while both custodians and witness observe;
+2. **Transfer under dual control:** executor initiates while both custodians observe (and any optional witness);
    destination verifies identity, byte integrity/digest, permissions and custody receipt without
    exposing content. No single person can export, decrypt, activate, or destroy it.
 3. **Activate and prove:** follow the supported transition, verify readiness and intended manager
@@ -186,15 +196,15 @@ consumer set, transfer method, activation plan, revocation plan, and rollback/re
    safe digests, timestamps, receipts, typed outcomes, and individual approvals.
 4. **Reconcile:** compare source/destination inventory, custody and access logs, approved consumers,
    epochs, durable operation results, backups, and revocation state. Revoke source access and remove
-   temporary copies using the custody system's witnessed destruction process.
+   temporary copies using the custody system's recorded destruction process.
 5. **Abort/rollback:** on mismatch, timeout, loss of dual control, unsupported transition, partial
    activation, or validation failure, withdraw ingress/readiness as needed, quarantine both versions,
    revoke temporary access, preserve evidence, and reconcile authority/operations. Restore the prior
    authority only if the implementation explicitly supports it and no irreversible transition
    occurred; otherwise remain unavailable and escalate. Never edit sealed state or mount-replace keys.
 
-The v1 candidate does **not** itself establish external custody or a repository-supported custody/
-management-bootstrap rotation. If a supported transition and independently approved ceremony are
+The runtime candidate does **not** itself establish operational custody or a repository-supported
+custody/management-bootstrap rotation. If a supported transition and reviewed ceremony are
 not available, the mandatory outcome is abort and refusal of release.
 
 ## 8. Drills, evidence, retention, and expiry
@@ -230,6 +240,6 @@ Every operational act records: unique ID/type; environment; exact release/image/
 when applicable; start/end UTC timestamps; requester, executor, accountable owner, approver(s),
 witness and alternates used; ticket/incident/channel references; scope; prechecks; actions and typed
 results; timer measurements; abort/rollback decision; reconciliation method/result; redactions;
-attachments and tamper-evident hashes; exceptions/expiry; follow-ups/owners/dates; and independent
-closure signatures. Empty, self-approved, expired, unverifiable, or repository-authored example
-records are not evidence.
+attachments and tamper-evident hashes; exceptions/expiry; follow-ups/owners/dates; and closure
+review records. V2 permits disclosed AI closure review; external signatures are optional. Empty,
+expired, unverifiable, or repository-authored example records are not evidence.

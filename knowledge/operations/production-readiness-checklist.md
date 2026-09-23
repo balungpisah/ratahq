@@ -81,6 +81,13 @@ An exception records owner, exact scope, residual risk, compensating control, ap
 
 ## Release decision
 
+A core RataHQ release may use the [owner-delegated AI admission policy](production-ai-admission-policy.md).
+The owner has made external review, approval signatures, custody organizations, and witnesses
+optional assurance for that route. AI review can satisfy the release-review requirement, including
+when the reviewer shares the owner's workspace or contributed to implementation, with those
+conflicts disclosed. Evidence sufficiency, real operating readiness, and zero unresolved Blockers
+or Majors remain required. This policy does not activate experimental propagation or rating.
+
 A release is eligible only when:
 
 1. every capability in its transitive scope has an owner-approved applicability disposition;
@@ -93,7 +100,7 @@ The release decision records scope, evidence manifest digest, weakest state, exc
 
 ## Required production evidence
 
-Each row’s evidence is a versioned object containing claim, owner, source/build/configuration/policy/schema/model/environment identity, method, raw result location, limitations, reviewer, capture time, **Expiry**, and **Re-review** triggers. The readiness ledger points to evidence; it does not replace it. An independent release reviewer samples links and reproduces gates before recording `production-validated`.
+Each row’s evidence is a versioned object containing claim, owner, source/build/configuration/policy/schema/model/environment identity, method, raw result location, limitations, reviewer, capture time, **Expiry**, and **Re-review** triggers. The readiness ledger points to evidence; it does not replace it. The delegated AI reviewer (or an optional independent reviewer) samples links and reproduces gates before recording `production-validated`.
 
 ## Release-blocking failures
 

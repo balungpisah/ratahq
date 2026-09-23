@@ -1,0 +1,70 @@
+{
+  "schema_version": "ratahq.production-ai-review.v2",
+  "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
+  "scope": "privacy",
+  "release_scope": "production-ratahq-core",
+  "candidate": {
+    "source_commit": null,
+    "image_digest": null,
+    "environment": null
+  },
+  "reviewer": {
+    "kind": "ai-agent",
+    "identity": "UNASSIGNED",
+    "authority": "repository-owner-delegated",
+    "organizational_independence": "not-claimed",
+    "exclusive_key_custody": "not-claimed",
+    "conflicts": "UNASSIGNED"
+  },
+  "observed_at": null,
+  "expires_at": null,
+  "verdict": "REFUSE",
+  "unresolved_blockers": null,
+  "unresolved_majors": null,
+  "findings": [],
+  "coverage": {
+    "access-and-disclosure": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "data-inventory-and-purpose": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "identifiers-logs-and-metrics": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "minimization-and-tenancy": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "processors-and-regions": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "restore-and-redaction": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "retention-and-deletion": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "rights-and-incidents": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    }
+  },
+  "checks": [],
+  "limitations": "TEMPLATE ONLY: no review has been performed and no admission is granted.",
+  "evidence_index_sha256": null
+}

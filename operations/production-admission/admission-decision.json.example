@@ -1,278 +1,60 @@
 {
-  "document_type": "ratahq-production-admission-decision",
-  "schema_version": 1,
-  "template_notice": "NOT AN ADMISSION: repository authorship, JSON text, typed names, and template completion cannot prove independence, custody, or signature",
-  "decision_id": "UNASSIGNED",
-  "packet_id": "UNASSIGNED",
-  "status": "draft-not-admitted",
-  "admitted": false,
-  "decision": "reject",
-  "target": {
-    "environment_id": "UNASSIGNED",
-    "database_schema_id": "UNASSIGNED",
-    "public_issuer_origin": "https://invalid.example",
-    "change_ticket_id": "UNASSIGNED",
-    "rollout_scope": "UNASSIGNED",
-    "valid_from": null,
-    "expires_at": null,
-    "deployment_window_start": null,
-    "deployment_window_end": null
+  "schema_version": "ratahq.production-ai-review.v2",
+  "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
+  "scope": "admission",
+  "release_scope": "production-ratahq-core",
+  "candidate": {
+    "source_commit": null,
+    "image_digest": null,
+    "environment": null
   },
-  "candidate_binding": {
-    "repository": "https://github.com/sabrang-mdp/ratahq",
-    "source_commit": "UNASSIGNED",
-    "candidate_version": "UNASSIGNED",
-    "workflow_run_id": "UNASSIGNED",
-    "builder_identity": "UNASSIGNED",
-    "oci_image_reference": "UNASSIGNED",
-    "oci_image_digest": "UNASSIGNED",
-    "sbom_sha256": "UNASSIGNED",
-    "provenance_attestation_sha256": "UNASSIGNED",
-    "signature_verification_receipt_sha256": "UNASSIGNED",
-    "vulnerability_report_sha256": "UNASSIGNED",
-    "production_config_sha256": "UNASSIGNED",
-    "ordered_migration_manifest_sha256": "UNASSIGNED",
-    "migrations": [],
-    "deployment_manifest_set_sha256": "UNASSIGNED",
-    "genesis_plan_sha256": "UNASSIGNED",
-    "management_bootstrap_sha256": "UNASSIGNED",
-    "custody_bundle_sha256": "UNASSIGNED",
-    "evidence_index_sha256": "UNASSIGNED",
-    "digest_canonicalization": "UNASSIGNED"
+  "reviewer": {
+    "kind": "ai-agent",
+    "identity": "UNASSIGNED",
+    "authority": "repository-owner-delegated",
+    "organizational_independence": "not-claimed",
+    "exclusive_key_custody": "not-claimed",
+    "conflicts": "UNASSIGNED"
   },
-  "evidence_index": {
-    "immutable_uri": "UNASSIGNED",
-    "receipt_id": "UNASSIGNED",
-    "required_evidence_present": false,
-    "gate_results_bound": false,
-    "real_environment_deployment": false,
-    "postgres_tls_and_least_privilege": false,
-    "ingress_dns_certificate_and_secret_delivery": false,
-    "observability_rules_loaded_and_paging_tested": false,
-    "time_health_observed": false,
-    "encrypted_backup_restore_rehearsed": false,
-    "restart_isolation_and_redaction_verified": false
-  },
-  "reviews": {
-    "security": {
-      "review_id": "UNASSIGNED",
-      "review_version": "UNASSIGNED",
-      "scope_statement": "UNASSIGNED",
-      "scope_topics": [],
-      "evidence_receipt_ids": [],
-      "methods": [],
-      "exclusions_assumptions_and_limits": [],
-      "started_at": null,
-      "completed_at": null,
-      "valid_from": null,
-      "expires_at": null,
-      "status": "unreviewed",
-      "reviewer": {
-        "legal_identity": "UNASSIGNED",
-        "organization": "UNASSIGNED",
-        "role_title": "UNASSIGNED",
-        "contact_reference": "UNASSIGNED",
-        "competence_basis": "UNASSIGNED",
-        "engagement_reference": "UNASSIGNED",
-        "independence_declaration": "UNASSIGNED",
-        "conflicts_disclosed": "UNASSIGNED",
-        "signature": "UNASSIGNED",
-        "signature_receipt_id": "UNASSIGNED"
-      },
-      "review_sponsor": {
-        "legal_identity": "UNASSIGNED",
-        "organization": "UNASSIGNED",
-        "authority_basis": "UNASSIGNED",
-        "signature": "UNASSIGNED"
-      },
-      "findings": []
+  "observed_at": null,
+  "expires_at": null,
+  "verdict": "REFUSE",
+  "unresolved_blockers": null,
+  "unresolved_majors": null,
+  "findings": [],
+  "coverage": {
+    "engineering-evidence": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
     },
-    "privacy": {
-      "review_id": "UNASSIGNED",
-      "review_version": "UNASSIGNED",
-      "scope_statement": "UNASSIGNED",
-      "scope_topics": [],
-      "evidence_receipt_ids": [],
-      "methods": [],
-      "exclusions_assumptions_and_limits": [],
-      "started_at": null,
-      "completed_at": null,
-      "valid_from": null,
-      "expires_at": null,
-      "status": "unreviewed",
-      "reviewer": {
-        "legal_identity": "UNASSIGNED",
-        "organization": "UNASSIGNED",
-        "role_title": "UNASSIGNED",
-        "contact_reference": "UNASSIGNED",
-        "competence_basis": "UNASSIGNED",
-        "engagement_reference": "UNASSIGNED",
-        "independence_declaration": "UNASSIGNED",
-        "conflicts_disclosed": "UNASSIGNED",
-        "signature": "UNASSIGNED",
-        "signature_receipt_id": "UNASSIGNED"
-      },
-      "review_sponsor": {
-        "legal_identity": "UNASSIGNED",
-        "organization": "UNASSIGNED",
-        "authority_basis": "UNASSIGNED",
-        "signature": "UNASSIGNED"
-      },
-      "findings": []
+    "key-custody": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
     },
-    "finding_contract": {
-      "required_fields": [
-        "stable_finding_id",
-        "severity",
-        "affected_scope",
-        "evidence_receipt_ids",
-        "description",
-        "impact",
-        "owner",
-        "required_action",
-        "due_at",
-        "disposition",
-        "retest_evidence_receipt_id",
-        "reviewer_verification_signature",
-        "residual_risk_acceptance"
-      ],
-      "allowed_dispositions": [
-        "remediated-verified",
-        "accepted-residual-risk",
-        "not-applicable",
-        "open-blocking"
-      ],
-      "residual_risk_acceptance_required_fields": [
-        "remaining_risk",
-        "affected_people_and_systems",
-        "likelihood_and_impact",
-        "compensating_controls",
-        "monitoring",
-        "expires_at",
-        "revocation_criteria",
-        "risk_owner_identity",
-        "risk_owner_organization",
-        "authority_basis",
-        "accepted_at",
-        "signature"
-      ]
+    "operational-ownership": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "readiness-applicability": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "rollback-and-rollout": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "security-and-privacy-reviews": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
     }
   },
-  "re_review": {
-    "evaluated_at": null,
-    "evaluator_identity": "UNASSIGNED",
-    "evaluator_organization": "UNASSIGNED",
-    "trigger_evaluation_evidence_receipt_id": "UNASSIGNED",
-    "open_triggers": ["UNASSIGNED"],
-    "all_triggers_closed": false,
-    "triggers": [
-      "candidate-or-evidence-binding-change",
-      "migration-change",
-      "dependency-base-image-or-material-vulnerability-change",
-      "security-or-privacy-incident",
-      "suspected-key-or-bootstrap-exposure",
-      "custody-authority-or-role-change",
-      "data-purpose-category-retention-processor-or-region-change",
-      "ingress-tls-backup-logging-or-identity-provider-change",
-      "threat-model-change",
-      "failed-restore-restart-isolation-or-redaction-control",
-      "finding-evidence-invalidation",
-      "reviewer-independence-or-conflict-challenge"
-    ]
-  },
-  "custody_ceremonies": [
-    {
-      "key_class": "bootstrap-authority",
-      "ceremony_id": "UNASSIGNED",
-      "attempt_id": "UNASSIGNED",
-      "approved_plan_sha256": "UNASSIGNED",
-      "event_ledger_sha256": "UNASSIGNED",
-      "asset_inventory_sha256": "UNASSIGNED",
-      "roles": {
-        "approver": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "custodian": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "executor": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "witness": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"}
-      },
-      "role_separation_verified": false,
-      "quorum_verified": false,
-      "events": {"generation": [], "transfer": [], "backup_recovery": [], "activation": [], "revocation": [], "destruction": [], "abort": []},
-      "inventory_reconciled": false,
-      "outcome": "not-run",
-      "closed_at": null
-    },
-    {
-      "key_class": "manager-authority",
-      "ceremony_id": "UNASSIGNED",
-      "attempt_id": "UNASSIGNED",
-      "approved_plan_sha256": "UNASSIGNED",
-      "event_ledger_sha256": "UNASSIGNED",
-      "asset_inventory_sha256": "UNASSIGNED",
-      "roles": {
-        "approver": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "custodian": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "executor": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "witness": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"}
-      },
-      "role_separation_verified": false,
-      "quorum_verified": false,
-      "events": {"generation": [], "transfer": [], "backup_recovery": [], "activation": [], "revocation": [], "destruction": [], "abort": []},
-      "inventory_reconciled": false,
-      "outcome": "not-run",
-      "closed_at": null
-    },
-    {
-      "key_class": "service-custody-keys",
-      "ceremony_id": "UNASSIGNED",
-      "attempt_id": "UNASSIGNED",
-      "approved_plan_sha256": "UNASSIGNED",
-      "event_ledger_sha256": "UNASSIGNED",
-      "asset_inventory_sha256": "UNASSIGNED",
-      "roles": {
-        "approver": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "custodian": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "executor": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"},
-        "witness": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "independence_declaration": "UNASSIGNED", "signature": "UNASSIGNED"}
-      },
-      "role_separation_verified": false,
-      "quorum_verified": false,
-      "events": {"generation": [], "transfer": [], "backup_recovery": [], "activation": [], "revocation": [], "destruction": [], "abort": []},
-      "inventory_reconciled": false,
-      "outcome": "not-run",
-      "closed_at": null
-    }
-  ],
-  "prerequisites": {
-    "exact_bindings_verified": false,
-    "security_review_current_and_approved": false,
-    "privacy_review_current_and_approved": false,
-    "all_findings_permissibly_disposed": false,
-    "all_residual_risk_acceptances_current": false,
-    "all_ceremonies_successfully_completed": false,
-    "production_integration_evidence_complete": false,
-    "no_open_re_review_trigger": false,
-    "required_role_separation_verified": false
-  },
-  "accountable_signatures": {
-    "security_owner": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "decision": "reject", "signed_at": null, "expires_at": null, "signature": "UNASSIGNED", "receipt_id": "UNASSIGNED"},
-    "privacy_owner": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "decision": "reject", "signed_at": null, "expires_at": null, "signature": "UNASSIGNED", "receipt_id": "UNASSIGNED"},
-    "operations_custody_owner": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "decision": "reject", "signed_at": null, "expires_at": null, "signature": "UNASSIGNED", "receipt_id": "UNASSIGNED"},
-    "release_authority": {"identity": "UNASSIGNED", "organization": "UNASSIGNED", "authority_basis": "UNASSIGNED", "decision": "reject", "signed_at": null, "expires_at": null, "signature": "UNASSIGNED", "receipt_id": "UNASSIGNED"}
-  },
-  "external_signed_decision": {
-    "immutable_uri": "UNASSIGNED",
-    "receipt_id": "UNASSIGNED",
-    "signed_payload_sha256": "UNASSIGNED",
-    "signature_verification_status": "unverified"
-  },
-  "deployment_receipt": {
-    "deployment_id": "UNASSIGNED",
-    "deployed_by_identity": "UNASSIGNED",
-    "deployed_at": null,
-    "verified_decision_receipt_id": "UNASSIGNED",
-    "observed_image_digest": "UNASSIGNED",
-    "observed_config_sha256": "UNASSIGNED",
-    "observed_migration_manifest_sha256": "UNASSIGNED",
-    "result": "not-deployed"
-  }
+  "checks": [],
+  "limitations": "TEMPLATE ONLY: no review has been performed and no admission is granted.",
+  "evidence_index_sha256": null
 }

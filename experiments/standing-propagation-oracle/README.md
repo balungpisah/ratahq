@@ -2,6 +2,8 @@
 
 This crate is an isolated executable oracle for `ContextualTypedLipschiTrust-Exp-1`. It is not a RataHQ service, reusable production library, endpoint, worker, database integration, deployment artifact, or person-facing computation surface.
 
+The [v7 AI technical-review policy](../../knowledge/operations/standing-successor-ai-review-policy.md) permits a disclosed AI reviewer to satisfy the successor technical-review gate. Run `python3 scripts/check_standing_successor_ai_review.py --policy-only` from the repository root to validate that rule, or supply completed review evidence to evaluate the actual review gate. External custody and execution requirements remain separate. The frozen v6 protocol retains its original approval contract.
+
 The executable accepts only visibly synthetic `internal-experiment` manifests. It refuses Common, recipient-relative, lawful-replay, ineligible/adverse, unknown-control, incomplete-path-authority, unpinned, noncontraction, resource-exhausting, or inconsistent inputs. Every successful artifact is marked `quarantined-internal-experiment` and `production_authorized: false`.
 
 Implemented structural semantics:

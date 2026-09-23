@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 from pathlib import Path
+
+import check_evidence_packet as admission
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,14 +50,35 @@ def check_operations() -> None:
 
 def check_governance() -> None:
     document = ROOT / "operations/production-admission/governance.md"
-    decision_path = ROOT / "operations/production-admission/admission-decision.json.example"
     require_text(document, [
-        "cannot prove reviewer independence", "## 2. Independent reviews", "Security minimum scope",
+        "cannot prove reviewer independence", "## 2. AI security and privacy reviews", "Security minimum scope",
         "Privacy minimum scope", "stable finding ledger", "Residual-risk acceptance", "Re-review is immediate",
         "## 3. Bootstrap, manager, and custody-key ceremony", "Approver:", "Custodian:", "Executor:", "Witness:",
         "generation:", "transfer:", "backup/recovery:", "activation:", "revocation:", "destruction:", "abort:",
-        "## 4. Signed release admission", "externally verifiable", "fail-closed",
+        "## 4. AI release admission", "optional assurance", "--require-admitted", "fail-closed",
+        "zero unresolved Blockers and Majors", "owner-controlled", "governance-external-v1.md",
     ])
+    if hashlib.sha256(admission.read_bounded(admission.POLICY, 16 * 1024)).hexdigest() != admission.AI_POLICY_SHA256:
+        raise SystemExit("production AI policy digest mismatch")
+    for scope, topics in admission.AI_SCOPES.values():
+        name = "admission-decision" if scope == "admission" else scope + "-review"
+        report = load_json(ROOT / f"operations/production-admission/{name}.json.example")
+        if report.get("schema_version") != "ratahq.production-ai-review.v2" or report.get("scope") != scope or report.get("policy_sha256") != admission.AI_POLICY_SHA256:
+            raise SystemExit("AI review template policy binding is wrong")
+        if report.get("verdict") != "REFUSE" or report.get("unresolved_blockers") is not None or report.get("unresolved_majors") is not None:
+            raise SystemExit("AI templates must refuse with unknown findings counts")
+        if report.get("candidate") != {"source_commit": None, "image_digest": None, "environment": None} or report.get("checks") != []:
+            raise SystemExit("AI templates must not invent a candidate or check results")
+        if report.get("reviewer", {}).get("identity") != "UNASSIGNED" or report["reviewer"].get("organizational_independence") != "not-claimed" or report["reviewer"].get("exclusive_key_custody") != "not-claimed":
+            raise SystemExit("AI template identity or independence overclaim")
+        if set(report.get("coverage", {})) != topics or any(item != {"status": "not-examined", "rationale": "UNASSIGNED", "check_ids": []} for item in report["coverage"].values()):
+            raise SystemExit("AI template coverage must be complete and unexamined")
+    check_external_template()
+    print("PRODUCTION_GOVERNANCE_DOCUMENTS_OK")
+
+
+def check_external_template() -> None:
+    decision_path = ROOT / "operations/production-admission/admission-decision.external-v1.json.example"
     decision = load_json(decision_path)
     if decision.get("admitted") is not False or decision.get("status") != "draft-not-admitted" or decision.get("decision") != "reject":
         raise SystemExit("repository decision template must reject admission")
@@ -73,7 +97,6 @@ def check_governance() -> None:
         raise SystemExit("admission signature inventory is incomplete")
     if any(item.get("identity") != "UNASSIGNED" or item.get("signature") != "UNASSIGNED" for item in signatures.values()):
         raise SystemExit("repository decision must not contain purported identities or signatures")
-    print("PRODUCTION_GOVERNANCE_DOCUMENTS_OK")
 
 
 parser = argparse.ArgumentParser()

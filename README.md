@@ -2,7 +2,7 @@
 
 RataHQ combines an [OKF 0.2 knowledge bundle](knowledge/index.md) with a Rust 2024 modular-monolith implementation in [`engine/`](engine/). Rust 1.97.1 is pinned in both Cargo roots and in the container build. PostgreSQL is the authoritative persistence implementation, and the supported consumer API is packaged by the root [`Dockerfile`](Dockerfile) with Kubernetes manifests under [`deploy/kubernetes/`](deploy/kubernetes/).
 
-This is an integrated local release candidate, not a production-readiness claim. The readiness ledger still records deployment, monitoring, operational ownership, and external review dependencies that cannot be established by local tests.
+This is an integrated local release candidate, not a production-readiness claim. Production admission accepts owner-delegated AI review; external assurance is optional. Deployment, monitoring, operational ownership, and actual review evidence remain required.
 
 The north star is: **trust earned somewhere should help a person begin somewhere new**. RataHQ explores a global trust substrate within one system—a durable ledger, derived typed graph, and contextual projections—without creating a universal score of human worth. A job-market passport is one edge application.
 
@@ -148,4 +148,11 @@ The repository includes an executable [engineering evidence procedure](operation
 [governance contract](operations/production-admission/governance.md). Their machine-readable
 [status ledger](operations/production-admission/evidence.json) intentionally reports
 `NOT_ADMITTED`: templates and locally passing mechanisms do not establish real-host evidence,
-assigned operators, independent review, governed custody, or accountable signatures.
+assigned operators, governed custody, or a completed release review.
+
+The active [v2 policy](operations/production-admission/review-policy.json) allows disclosed AI
+security, privacy, and production-admission approval. External reviews, approval signatures,
+custodians, and witnesses are optional assurance. The verifier binds approval to the exact source,
+image, environment, and evidence, with zero unresolved Blockers/Majors. Deployment uses
+`check_evidence_packet.py --require-admitted` with the expected target values; see the
+[release procedure](operations/production-admission/governance.md#4-ai-release-admission).

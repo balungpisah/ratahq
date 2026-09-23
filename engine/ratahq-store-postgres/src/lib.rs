@@ -6,8 +6,8 @@
 //! It provides explicit migration/runtime separation, exact migration verification, bounded
 //! runtime-readiness checks, revision fencing, and atomic service-state/operation publication.
 //! Those are on-box guarantees, not production admission: deployment TLS/custody, availability,
-//! performance, independently governed approval, and external review still require real release
-//! evidence.
+//! performance, and review under the production admission policy still require real release
+//! evidence. The owner-delegated AI profile permits review without external assurance.
 //!
 //! # Semantics
 //!

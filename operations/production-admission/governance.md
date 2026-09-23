@@ -1,180 +1,157 @@
-# Production admission governance contract
+# Production admission: owner-delegated AI review
 
-Status: fillable contract; not an approval or evidence of production admission.
+Status: active admission policy; the repository's candidate is **NOT_ADMITTED**.
 
-This contract governs the exact candidate described in
-`admission-decision.json.example`. It must be copied into an external, access-controlled
-decision system, completed with real evidence, and signed by accountable people through the
-organization's approved signature mechanism. Do not put live identities, credentials, private
-keys, recovery shares, bootstrap content, or database URLs in this repository.
+The repository owner has authorized production release through a disclosed AI reviewer.
+Schema 2 of the admission packet selects `owner-delegated-ai`. External reviewers,
+external approval signatures, external custody organizations, and external witnesses are
+**optional assurance**. An AI reviewer can approve security, privacy, and the final production
+admission decision. It may work in the owner's workspace and may have contributed to the code;
+it must disclose that common control and any other conflicts. No separate organization or
+AI-exclusive signing key is required.
 
-**Proof boundary.** Repository authorship, repository history, JSON text, typed names, or
-template completion cannot prove reviewer independence, key custody, a witnessed act, or a
-signature. `UNASSIGNED` is mandatory for every human and signature field in repository
-templates. A production claim requires externally verifiable identities, organizational
-authority, signatures, timestamps, and evidence receipts. A self-review, an unsigned review,
-an expired review, or any unresolved binding mismatch fails closed.
+The exact [policy](review-policy.json) is hash-pinned by the verifier. This policy supersedes
+requirements for independent release reviewers and external admission signatures in the
+production-readiness, deployment, and supply-chain cards for `production-ratahq-core` releases.
+Operational evidence and unresolved defects remain release conditions.
 
-## 1. Common packet and immutable candidate binding
+**Proof boundary.** Repository history and hashes cannot prove reviewer independence, legal
+identity, exclusive key custody, or that an observation actually occurred. V2 is an owner-controlled
+approval system: the owner controls the policy, reports, evidence, and verifier. The checker
+validates bindings, findings, coverage, and evidence availability; the AI reviewer must examine
+the contents and judge their adequacy. Never describe a v2 decision as independent certification.
 
-Open one admission packet ID in the decision system. Before either review begins, freeze and
-record all of the following with lowercase SHA-256 digests (or an immutable OCI digest where
-specified):
+## 1. Candidate and evidence binding
 
-- source repository and commit; candidate/version; workflow run and builder identity;
-- OCI image repository and `sha256` digest, SBOM digest, provenance-attestation digest,
-  signature-verification receipt digest, and vulnerability-report digest;
-- production JSON config digest, with secret references but no secret values;
-- ordered migration manifest digest and each migration identifier/content digest;
-- deployment/ingress/observability manifest-set digest;
-- genesis-plan, management-bootstrap, and custody-bundle digests (never their protected
-  contents); and
-- an evidence-index digest whose immutable entries identify each gate command, result,
-  timestamp, environment, issuer, and artifact digest, plus environment deployment, TLS,
-  time-health, paging, encrypted-backup restore, restart, isolation, and redaction evidence.
+Copy [evidence.json](evidence.json) to an access-controlled release evidence directory. Freeze the
+source commit, OCI `sha256` image digest, and environment. Record the exact policy SHA-256. Keep
+config, ordered migrations, deployment, SBOM, provenance, scan, bootstrap and key-inventory
+digests in the engineering and custody evidence. Changed artifacts or bindings require renewed
+reviews. Actual deployment must compare the packet with its intended target.
 
-The packet must identify the target environment, database/schema, issuer origin, admission
-window, and change ticket. Canonicalization used to compute every file or set digest must be
-stated. A digest mismatch, mutable evidence URL without an immutable receipt, changed migration
-order, image/tag substitution, config change, or evidence-index change invalidates reviews and
-the decision. Tags and filenames are not artifact identities.
+The 22-control inventory contains six preparation controls, thirteen required release controls,
+and three optional external-assurance controls. Required controls include signed-image
+verification, real ingress/TLS and secret-delivery checks, clock observations, alert delivery,
+encrypted backup restore, assigned operators, escalation channels, access/break-glass drills,
+governed key custody, a custody ceremony record, and three AI review reports. Image signing is
+still required; an external approval signer is optional. Custody and observation may be performed
+by the operator's organization. External participants are not required.
 
-## 2. Independent reviews
+Each verified control records `artifact_sha256`, `observed_at`, `expires_at`, `environment`,
+`issuer`, `immutable_uri`, `verification`, `source_commit`, and `image_digest`. Artifacts are local
+regular files inside the supplied evidence root. Download remote evidence before verification.
+Expiry must follow observation; observations cannot be future-dated and evidence cannot be
+expired. A hash alone does not prove an issuer's claim. The review must inspect raw results.
 
-Security and privacy reviews are separate records and separate decisions. For each, record:
+## 2. AI security and privacy reviews
 
-1. a stable review ID, review version, packet ID, exact candidate bindings, start/completion
-   time, `valid_from`, `expires_at`, and status (`approved`, `approved-with-residual-risk`, or
-   `rejected`);
-2. reviewer legal identity, organization, role/title, contact reference, competence basis,
-   engagement reference, and signature; and the reviewer's explicit declarations that they
-   did not author or approve the reviewed implementation, do not report to its delivery owner,
-   have no contingent compensation or material conflict, controlled their own methods and
-   conclusion, and have disclosed every remaining conflict;
-3. accountable review-sponsor identity/signature, evidence supplied and independently
-   obtained, methods used, exclusions, assumptions, sampling limits, and inaccessible evidence;
-4. a bounded scope matrix marking every required topic `examined`, `not-applicable` with
-   rationale, or `not-examined` (which prevents approval); and
-5. every finding and observation in a stable finding ledger.
+Use [security-review.json.example](security-review.json.example) and
+[privacy-review.json.example](privacy-review.json.example). These are structured review reports,
+hashed directly into the evidence packet. They begin at `REFUSE` with unexamined coverage.
+The same AI agent may perform both reviews and the final admission review. Record its actual
+identity/model/session reference, delegated authority, conflicts, and limitations. Set
+organizational independence and exclusive key custody to `not-claimed`.
 
 ### Security minimum scope
 
-Threat model and trust boundaries; authentication/assertion replay; authorization, epochs and
-management lifecycle; tenant/application isolation and non-enumeration; genesis/bootstrap and
-sealed-state integrity; custody and rotation; PostgreSQL least privilege, migrations and
-commit ambiguity; API/input/idempotency bounds; dependency, SBOM, image, provenance and
-signature scans; TLS, ingress and secret delivery; logs/metrics redaction; time health;
-backup/restore and restart; incident containment/revocation; and rollback/refusal behavior.
+Trust boundaries; authentication and replay; authorization and management; tenant isolation;
+cryptographic custody; supply chain and configuration; ingress and input bounds; logging and
+redaction; time health; restore and restart; incident response and rollback. The template contains
+the exact topic IDs checked by the verifier.
 
 ### Privacy minimum scope
 
-Data inventory and classification; purposes and lawful basis; collection/data minimization;
-tenant boundaries; submitted evidence and derived manifests; identifiers, logs, metrics and
-request IDs; retention/deletion for operations, assertions, tokens, backups and protected
-inputs; access and role separation; disclosure/processors and transfer boundaries; data-subject
-request handling where applicable; incident/breach handling; restore copies; redaction; and
-the privacy effect of contextual abstention and non-enumerating refusals.
+Data inventory and purpose; minimization and tenant boundaries; identifiers, logs and metrics;
+retention and deletion; access and disclosure; processors and regions; rights and incidents;
+restore and redaction. Record limitations and unresolved applicable obligations in the findings.
 
-### Findings and residual risk
+Each coverage topic is `examined` or `not-applicable`, with a substantive rationale and references
+to retained check evidence. `not-examined` blocks approval. Each check records `id`, `command`,
+`outcome`, `immutable_uri`, and `artifact_sha256`. Recorded commands are evidence descriptions;
+the verifier never executes commands found in a report. Actual commands and observations must be
+reproduced or inspected by the reviewer. Every registered check must pass.
 
-Finding IDs are immutable and review-prefixed (for example `SEC-2026-001` or
-`PRI-2026-001`); never renumber, delete, or reuse them. Each entry records severity, affected
-binding/scope, evidence, description, exploit/privacy impact, owner, required action, due date,
-and state. Allowed dispositions are `remediated-verified`, `accepted-residual-risk`,
-`not-applicable`, or `open-blocking`. Remediation requires independent retest evidence and the
-reviewer's signed verification. `not-applicable` requires reviewer rationale.
+Maintain a **stable finding ledger**. Each finding has `id`, `severity` (`Blocker`, `Major`, `Minor`,
+or `Note`), `status` (`resolved` or `unresolved`), `description`, `evidence` (including file:line or
+artifact references), and `resolution` (null while unresolved; retest evidence when resolved).
+Do not omit findings to obtain approval. The verifier derives unresolved counts from the ledger.
+`APPROVE` requires zero unresolved Blockers and Majors. Residual-risk acceptance for lesser
+findings belongs to the owner and must be documented; it cannot waive a Blocker or Major.
 
-Residual-risk acceptance is finding-specific and records the remaining risk, affected people
-and systems, likelihood/impact, compensating controls, monitoring, expiry, revocation criteria,
-and an authorized risk owner's identity, authority basis, timestamp, and signature. A reviewer
-cannot accept business risk. Critical/high findings, privacy-law noncompliance, missing
-evidence, `open-blocking` findings, or expired acceptance block admission unless an external
-policy explicitly authorizes that exact exception and its signed exception receipt is bound.
-
-### Expiry and re-review triggers
-
-Each review expires no later than the organization's policy permits. Re-review is immediate,
-regardless of date, after any candidate-binding change; new or reordered migration; dependency
-or base-image change; material vulnerability; security/privacy incident; suspected key or
-bootstrap exposure; authority/custody model or role change; data-purpose/category/retention,
-processor, region, ingress/TLS, backup, logging, identity-provider, or threat-model change;
-failed restore/restart/isolation/redaction control; finding evidence invalidation; or reviewer
-independence/conflict challenge. The admission owner must record trigger evaluation and may not
-self-waive a trigger.
+Re-review is immediate after a source/image/environment, config, migration, evidence, material
+vulnerability, custody, data-purpose, retention, or threat-model change. Every report's observation
+and expiry must match its evidence entry. Extending the entry alone does not extend a review.
 
 ## 3. Bootstrap, manager, and custody-key ceremony
 
-Run a separately authorized ceremony for each key class: bootstrap authority, manager
-authority, and service custody keys (the six domain signing keys, session key, and separate
-handle-derivation key as applicable). One ceremony may share a session only if each class has
-separate records, approvals, inventories, lifecycle outcomes, and abort decisions.
+The operator must retain actual records for bootstrap authority, manager authority, and service
+custody keys. Local custody is permitted. The AI reviewer checks redacted evidence and does not
+claim to hold keys or witness an act it did not observe.
 
-Four roles are mandatory and role assignments must be declared before access:
+- **Approver:** the repository owner's delegated AI reviewer may approve the recorded plan and
+  evaluate completion; a separate external approver is optional.
+- **Custodian:** the named operator controls material, storage, permissions, inventory and backups.
+- **Executor:** a named operator runs supported tooling and records results.
+- **Witness:** an external witness is optional; record `not-witnessed` when absent.
 
-- **Approver:** authorizes purpose, algorithm/policy, participants, environment and activation.
-- **Custodian:** controls key material, shares, storage tokens, sealed packages and backups.
-- **Executor:** operates approved tooling and performs generation/import/activation/revocation.
-- **Witness:** independently observes, reconciles the record, challenges deviations and signs.
+Record role combinations and common control honestly. Operational dual control specified by the
+custody mechanism remains required, but participants may be internal. Keep the event ledger for
+**generation:** mechanism and public fingerprints; **transfer:** encrypted handoff and integrity;
+**backup/recovery:** encrypted inventory and restore; **activation:** candidate binding and readiness;
+**revocation:** authority and old-key refusal; **destruction:** copies and inventory reconciliation;
+and **abort:** failed step, containment and disposition. Record inapplicable lifecycle events with
+rationale. Never include secret values, recovery shares, bootstrap content or private keys.
+Unsupported transitions, exposure, failed recovery, or missing required custody evidence block
+admission. An aborted attempt cannot be edited into success.
 
-No person may fill more than one of these roles in a ceremony. The approver may not handle key
-material; the executor may not approve their own actions; a custodian may not unilaterally
-reconstruct or activate; and the witness may not operate tooling or hold a share. Record
-identity, organization, authority basis, role, independence/conflict declaration, attendance
-times and signature for every participant. Enforce the external policy's quorum and dual
-control. Observers have no authority.
+## 4. AI release admission
 
-The approved plan must state key purpose and identifier, algorithm/parameters, generation
-boundary (HSM/KMS/offline device), non-exportability, owners, quorum, validity/rotation,
-destinations, backup/recovery design, activation preconditions, revocation/destruction method,
-communications, clean-room controls, commands/tool versions, expected public fingerprints,
-rollback limitations, and abort criteria. Never record secret values, seed material, PINs,
-shares, plaintext bootstrap packages, or unredacted command output.
+Use [admission-decision.json.example](admission-decision.json.example) for the final AI review. Its
+coverage must examine engineering evidence, operational ownership, key custody, both technical
+reviews, rollback/rollout, and the production-readiness checklist's applicability and evidence.
+Admission coverage cannot be marked inapplicable. All thirteen required controls must be
+`verified`; changing `release_required` cannot waive one. The decision is fail-closed.
 
-Maintain an append-only event ledger with stable event IDs, sequence, planned/actual time,
-actor role, witness, key class/ID, source/destination asset IDs, safe public fingerprint or
-ciphertext digest, evidence receipt, outcome, deviation and signatures. It must include:
+Security and privacy reports bind the evidence index of the ten operational controls. The final
+admission report also binds both review artifacts (twelve controls). The final report excludes
+itself from its index to avoid circular hashes. Index rows contain the control ID and all nine
+evidence fields, sorted by control ID, serialized as sorted-key minified JSON with ASCII escaping
+(`ensure_ascii=True`), no trailing newline, and UTF-8 encoding, then SHA-256 hashed. This is
+distinct from the v1 signed receipt. To obtain the index after validating the
+available evidence, run the checker with `--print-ai-evidence-index review` or `admission`.
 
-- **generation:** approved mechanism, entropy/attestation receipt, algorithm, public
-  fingerprint, non-exportability result, and destruction of transient material;
-- **transfer:** sender/receiver dual acknowledgement, sealed ciphertext/package digest,
-  channel, source/destination custody, tamper checks, and deletion from staging;
-- **backup/recovery:** encrypted backup asset IDs, independent custody locations, quorum,
-  checksum, access policy, restore test, retention and inventory reconciliation;
-- **activation:** exact candidate/config/bootstrap/custody bindings, preflight and public-key
-  match, activation time/epoch, service readiness result, and previous-key state;
-- **revocation:** trigger/authorization, provider/HSM status, authority epoch, ingress
-  containment if needed, token/assertion consequences, completion evidence and propagation;
-- **destruction:** approved assets and copies, method, HSM/KMS deletion evidence, backup/share
-  reconciliation, executor/custodian attestations and witness verification; and
-- **abort:** trigger, last successful step, material possibly exposed or created, containment,
-  inventory, destruction/quarantine, service state, incident link, restart prohibition and
-  fresh-approval requirement.
+Complete the reports in this order: operational evidence, security/privacy reviews, final
+admission review. Set each report's `evidence_index_sha256`, hash the completed report, and attach
+it as the corresponding verified control. Keep the packet `NOT_ADMITTED` during assembly. Once
+the final review approves, set `admission_status` to `ADMITTED` and use the release gate:
 
-Any unplanned access, missing participant/quorum, fingerprint/digest mismatch, tool/command
-deviation, evidence failure, suspected exposure, failed transfer/backup/activation, or inability
-to account for every copy aborts the ceremony. Abort is a terminal recorded outcome for that
-attempt; do not edit it into success. Reconcile all key/package/backup assets at close and have
-all four roles sign the ceremony outcome externally.
+```sh
+python3 scripts/production-admission/check_evidence_packet.py /release-evidence/evidence.json \
+  --artifact-root /release-evidence --require-admitted \
+  --expected-source-commit "$RELEASE_COMMIT" \
+  --expected-image-digest "$RELEASE_IMAGE_DIGEST" \
+  --expected-environment "$RELEASE_ENVIRONMENT"
+```
 
-## 4. Signed release admission
+The expected values come from the deployment's selected target. Release mode uses the current
+clock and refuses the offline `--now` and `--self-test` options. A preparation-only packet,
+target mismatch, missing/expired evidence, report mutation, unresolved Blocker/Major, incomplete
+coverage, or failed check refuses the release. Ordinary schema validation can succeed for
+`NOT_ADMITTED`; deployment must use `--require-admitted` and check its exit status. The verifier
+does not deploy anything. Preserve the validated packet and report hashes with the deployment
+receipt. The decision covers only the identified core release and environment; it does not enable
+experimental standing propagation, ratify a scientific claim, or replace capability-specific
+runtime authorization.
 
-The admission decision is fail-closed. `admitted` may become true only when both current,
-independent reviews approve the exact bindings; all findings have permitted, current
-dispositions; every residual risk has valid authorized acceptance; all three ceremony records
-completed successfully; production integration evidence is present; no re-review trigger is
-open; and every required signer has verified the evidence-index digest.
+## 5. Optional external assurance and legacy v1
 
-At minimum, distinct accountable security, privacy, operations/custody, and release-authority
-signers attest their domain and the complete binding. Signatures must be externally verifiable
-and bind signer identity/organization/authority, decision ID, decision (`admit` or `reject`),
-exact candidate and evidence-index digests, target environment, signed time, expiry, and
-signature/receipt identifier. The release authority cannot also be the executor or sole
-custodian for this release. Organization policy may require further separation.
+The three `governance.independent-*-review` / `governance.signed-admission` controls are optional
+in v2 and may remain pending. Optional entries promoted to verified must still contain valid,
+current, candidate-bound evidence. Retain outside review or witness receipts when available.
 
-The decision records `valid_from`, `expires_at`, a bounded deployment window, and a one-time or
-bounded rollout scope. Missing/invalid signatures, `UNASSIGNED`, false prerequisites, expired
-inputs, target drift, or contradictory decisions mean **not admitted**. Deployment must verify
-the signed external record before migration and activation, then record the deployment receipt.
-Any expiry or re-review trigger suspends further rollout and requires a new bound decision;
-an incident may additionally require containment or revocation. Never infer admission from a
-repository file, passing local gate, typed name, checked box, or completed example.
+The [external v1 contract](governance-external-v1.md) and
+[v1 decision template](admission-decision.external-v1.json.example) remain available for a release
+that chooses the stronger external route. Schema 1 still requires all its original controls and
+an externally verifiable Ed25519 receipt with an injected trusted public key. V1 signatures are
+not v2 approvals. The standing-propagation v6/v7 campaign policies are separate scientific
+protocols and do not grant production admission.

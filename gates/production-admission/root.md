@@ -1,6 +1,6 @@
 # Gates: production-admission preparation root
 
-Scope: Complete all repository-owned engineering, operations, and governance preparation while preserving external production-admission truth.
+Scope: Complete repository-owned production preparation under the owner-delegated AI policy while preserving the truth of review and operational evidence.
 
 - [x] R1: Engineering mechanisms and evidence collection are executable.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/leaf-engineering.md
@@ -12,12 +12,12 @@ Scope: Complete all repository-owned engineering, operations, and governance pre
   EXPECT: /ALL MET/
   EVIDENCE: Parent replay reports `ALL MET (3 met)` for on-call/escalation/communications and access/rotation/break-glass/custody preparation; all real holders, channels and drill evidence remain visibly unassigned.
 
-- [x] R3: Governance review, custody, and admission contracts are complete templates with independent acts still required.
+- [x] R3: Governance permits AI production approval with optional external assurance and actual review/operating evidence still required.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/leaf-governance.md
   EXPECT: /ALL MET/
-  EVIDENCE: Parent replay reports `ALL MET (3 met)` for independent-review, custody-ceremony, and signed-admission contracts; every review, ceremony, prerequisite and signature remains unperformed or false.
+  EVIDENCE: The governance leaf has four preparation gates covering the v2 policy, honest templates, operational custody and AI-only admission regressions. No actual production review or custody act is asserted.
 
-- [x] R4: The aggregate preparation gate passes and reports NOT_ADMITTED until all external evidence and signatures are independently supplied.
+- [x] R4: The aggregate preparation gate passes and reports NOT_ADMITTED until actual review and operational evidence are supplied.
   CHECK: scripts/production-admission/check-all.sh
   EXPECT: PRODUCTION_ADMISSION_PREPARATION_OK and PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED
-  EVIDENCE: 2026-09-02 aggregate replay reported engineering, operations, governance, evidence mutation, `PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED`, and final `PRODUCTION_ADMISSION_PREPARATION_OK` sentinels.
+  EVIDENCE: The 2026-09-02 aggregate passed configuration validation and preparation. On 2026-09-23 all 32 admission tests, document checks and the full repository aggregate passed; the separate pinned Docker configuration replay was stopped after its Prometheus v3.5.0 image download stalled for twelve minutes, so no new pass is claimed for that replay. The repository template remains NOT_ADMITTED; deployment uses the separate `--require-admitted` gate.

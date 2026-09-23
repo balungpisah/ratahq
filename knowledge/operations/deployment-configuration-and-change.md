@@ -18,7 +18,7 @@ Every executable, configuration, policy, feature flag, vocabulary, schema, data 
 
 ## Change record and separation of duties
 
-Each change record names the accountable change owner, intent, affected contracts and populations, source/build/configuration identities, dependencies, compatibility window, verification evidence, rollout stages, observability, rollback trigger, rollback procedure, data consequence, approver, and expiry/re-review date. The author cannot be the sole approver for a consequential change. Emergency authority is narrow, time-bound, fully audited, and followed by independent review.
+Each change record names the accountable change owner, intent, affected contracts and populations, source/build/configuration identities, dependencies, compatibility window, verification evidence, rollout stages, observability, rollback trigger, rollback procedure, data consequence, approver, and expiry/re-review date. Under the [owner-delegated AI admission policy](production-ai-admission-policy.md), a disclosed AI reviewer may approve a core production release, including after contributing to its implementation. External assurance is optional; actual review and current evidence are required. The external v1 route retains its author/approver separation. Emergency authority is narrow, time-bound, fully audited, and followed by review under the selected policy.
 
 Only immutable artifacts are promoted between environments. Environment-specific values are declared configuration with schema, type, safe default, owner, sensitivity, validation, and history. Secrets are references to governed custody, never copied into source, build output, logs, or general configuration history.
 

@@ -1,7 +1,7 @@
 # Production engineering evidence procedure
 
 Status: executable handoff, not production evidence. Run these checks from the governed target
-environment and store outputs in the external evidence system. Do not commit evidence containing
+environment and store outputs in the governed evidence system. Do not commit evidence containing
 host identifiers, internal addresses, credentials, tokens, database URLs, backup contents, or key
 material. A command existing here proves no real control ran.
 
@@ -66,9 +66,11 @@ and witness/approver receipts. Any mismatch keeps the restore quarantined.
 
 ## Evidence promotion
 
-Copy `operations/production-admission/evidence.json` into the external evidence system. Promote a
+Copy `operations/production-admission/evidence.json` into the governed evidence system. Promote a
 release-required control to `verified` only with an object containing `artifact_sha256`,
-`observed_at`, `expires_at`, `environment`, `issuer`, `immutable_uri`, and `verification`. Run
-`python3 scripts/production-admission/check_evidence_packet.py <external-copy>`. Structural
-validation catches omissions and contradictory admission; it does not authenticate an issuer or
-prove an observation. Independent review and the signed decision in `governance.md` own that step.
+`observed_at`, `expires_at`, `environment`, `issuer`, `immutable_uri`, `verification`, `source_commit`,
+and `image_digest`. The owner-delegated AI reviewer checks the raw observations and exact bindings
+under `governance.md`. External reviewers and external signatures are optional in schema 2.
+Structural validation catches omissions and contradictory admission; it does not authenticate an
+issuer or prove an observation. For production release use `--require-admitted` and supply the
+expected source commit, image digest and environment as described in the governance procedure.

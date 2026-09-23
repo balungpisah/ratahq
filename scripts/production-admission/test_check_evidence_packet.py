@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CHECKER_PATH = Path(__file__).with_name("check_evidence_packet.py")
 PROBE = ROOT / "audit/2026-09-05/probe_admission.py"
 REPO_PACKET = ROOT / "operations/production-admission/evidence.json"
+LEGACY_PACKET = Path(__file__).with_name("fixtures") / "evidence-external-v1.json"
 FIXTURE_ARTIFACT = Path(__file__).with_name("fixtures") / "artifact.txt"
 
 COMMIT = "1" * 40
@@ -66,7 +67,8 @@ SPEC.loader.exec_module(CHECKER)
 
 
 def repo_packet() -> dict:
-    return json.loads(REPO_PACKET.read_text(encoding="utf-8"))
+    # V1 stays a separately tested contract when the active template selects v2.
+    return json.loads(LEGACY_PACKET.read_text(encoding="utf-8"))
 
 
 def independent_artifact_bytes() -> bytes:
@@ -202,7 +204,9 @@ def refuse(packet: dict, artifact_root: Path, needle: str, absent: tuple[str, ..
 
 class AdmissionTests(unittest.TestCase):
     def test_repository_packet_is_not_admitted(self) -> None:
-        CHECKER.validate(repo_packet(), now=NOW)
+        packet = json.loads(REPO_PACKET.read_text(encoding="utf-8"))
+        self.assertEqual(packet["admission_status"], "NOT_ADMITTED")
+        CHECKER.validate(packet, now=NOW)
 
     def test_one_current_bound_verified_control_is_schema_valid_without_admission(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

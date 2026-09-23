@@ -1,12 +1,13 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "admission_profile": "owner-delegated-ai",
+  "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
   "admission_status": "NOT_ADMITTED",
-  "updated_at": "2026-09-02T00:00:00Z",
+  "updated_at": "2026-09-23T00:00:00Z",
   "candidate": {
     "source_commit": null,
     "image_digest": null,
-    "environment": null,
-    "external_decision_receipt": null
+    "environment": null
   },
   "controls": [
     {"id": "engineering.observability-mechanism", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": ["deploy/observability/prometheus.yaml", "deploy/observability/alertmanager.yaml", "deploy/observability/alerts.yaml", "deploy/development/compose.yaml"]},
@@ -23,10 +24,13 @@
     {"id": "operations.channels-and-escalation-live", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
     {"id": "operations.access-secret-breakglass-drills", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
     {"id": "operations.keys-in-governed-custody", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
-    {"id": "governance.templates", "group": "governance", "status": "prepared", "release_required": false, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/admission-decision.json.example"]},
-    {"id": "governance.independent-security-review", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]},
-    {"id": "governance.independent-privacy-review", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]},
+    {"id": "governance.templates", "group": "governance", "status": "prepared", "release_required": false, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/review-policy.json", "operations/production-admission/admission-decision.json.example", "operations/production-admission/security-review.json.example", "operations/production-admission/privacy-review.json.example"]},
+    {"id": "governance.independent-security-review", "group": "governance", "status": "pending", "release_required": false, "repository_artifacts": ["operations/production-admission/governance-external-v1.md", "operations/production-admission/admission-decision.external-v1.json.example"]},
+    {"id": "governance.independent-privacy-review", "group": "governance", "status": "pending", "release_required": false, "repository_artifacts": ["operations/production-admission/governance-external-v1.md", "operations/production-admission/admission-decision.external-v1.json.example"]},
     {"id": "governance.custody-ceremony", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]},
-    {"id": "governance.signed-admission", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]}
+    {"id": "governance.signed-admission", "group": "governance", "status": "pending", "release_required": false, "repository_artifacts": ["operations/production-admission/governance-external-v1.md", "operations/production-admission/admission-decision.external-v1.json.example"]},
+    {"id": "governance.security-review", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/review-policy.json", "scripts/production-admission/check_evidence_packet.py"]},
+    {"id": "governance.privacy-review", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/review-policy.json", "scripts/production-admission/check_evidence_packet.py"]},
+    {"id": "governance.ai-admission", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/review-policy.json", "scripts/production-admission/check_evidence_packet.py"]}
   ]
 }

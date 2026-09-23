@@ -1,5 +1,7 @@
 # Standing successor v6 approval and custody gates
 
+The owner-authorized [v7 AI-review amendment](../../knowledge/operations/standing-successor-ai-review-policy.md) replaces the independent reviewer eligibility requirement for the successor technical review. These rows retain the frozen v6 campaign contract. V7 review approval is checked in `gates/standing-successor-v7/leaf-ai-review.md`; custody setup and single-use execution still need their own evidence.
+
 - [ ] C1: A separately signed approval receipt freezes exact target, review report, verdict, zero unresolved Blockers/Majors and complete campaign lineage outside the run authorization.
   EVIDENCE: receipt verification passes locally, and generic `CampaignLineage::new` plus `TrustedCustodyPolicy::new` are now crate-private, so external callers cannot assemble a trust root. The 4/4 trust-anchor-candidate leaf now defines a bounded canonical countersigned topology and proves possession of every declared role key, but explicitly labels administrative independence `UnverifiedSelfAssertion` and cannot construct a custody policy. C1 remains open because no additive v6 fixture/factory pins real independently administered approver, custodian, executor and witness identities or provides the sole frozen policy constructor.
 

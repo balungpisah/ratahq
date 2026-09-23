@@ -114,6 +114,7 @@ okf_version: "0.2"
 # Production readiness and operations
 
 * [Production-readiness checklist](operations/production-readiness-checklist.md) - Forty owned release rows distinguish documented, implemented, integrated, production-validated, and retired states.
+* [Production AI admission policy](operations/production-ai-admission-policy.md) - Disclosed owner-delegated AI review may approve core production releases; external assurance is optional and operational evidence remains required.
 * [Security and privacy engineering](operations/security-and-privacy-engineering.md) - Threat models, trust zones, isolation, least privilege, verification, and residual-risk decisions protect people and system operation.
 * [Cryptographic key and secret custody](operations/cryptographic-key-and-secret-custody.md) - Keys and secrets have purpose-separated generation, custody, rotation, revocation, recovery, migration, and destruction contracts.
 * [Data governance, residency, and lifecycle](operations/data-governance-residency-and-lifecycle.md) - Data is classified, minimized, provenance-preserving, region-aware, portable, and retired across source and derived stores.
@@ -129,6 +130,7 @@ okf_version: "0.2"
 * [Software supply chain and delivery](operations/software-supply-chain-and-delivery.md) - Reviewed source, isolated builds, provenance, SBOM, signing, scanning, attestations, and controlled promotion bind releases to evidence.
 * [Operational ownership and support](operations/operational-ownership-and-support.md) - Named owners, runbooks, on-call, support, vendor management, access review, maintenance, deprecation, and retirement keep operation accountable.
 * [Standing successor v6 external operator handbook](operations/standing-successor-v6-external-operator-handbook.md) - Approver, custodian, executor and witness roles receive exact schemas, signature domains, single-use lifecycle, returned bytes and offline envelope verification.
+* [Standing successor AI technical review policy](operations/standing-successor-ai-review-policy.md) - The v7 review amendment permits a disclosed AI reviewer with exact Git/report bindings and zero unresolved Blockers or Majors; custody and execution remain separate requirements.
 
 # Semantic containment
 

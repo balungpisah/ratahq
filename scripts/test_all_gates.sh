@@ -18,6 +18,19 @@ done
 python3 scripts/check_gate_wiring.py --wiring-only >"$TEST_ROOT/wiring.out"
 grep -Fq 'GATE WIRING: noncircular' "$TEST_ROOT/wiring.out"
 
+# Validate the successor AI-review rule and refusal cases, without treating test
+# evidence as an actual campaign approval or requiring a review before local development.
+python3 scripts/check_standing_successor_ai_review.py --policy-only >"$TEST_ROOT/ai-review-policy.out"
+grep -Fxq 'STANDING_SUCCESSOR_AI_REVIEW_POLICY_VALID' "$TEST_ROOT/ai-review-policy.out"
+python3 scripts/test_standing_successor_ai_review.py >"$TEST_ROOT/ai-review-tests.out" 2>&1
+
+# Both production admission profiles and the active AI policy are exercised in CI.
+# Preparation success is not a release decision; deployment uses --require-admitted.
+python3 scripts/production-admission/check_documents.py --governance >"$TEST_ROOT/production-policy.out"
+python3 scripts/production-admission/check_evidence_packet.py --self-test >"$TEST_ROOT/production-evidence.out"
+python3 scripts/production-admission/test_check_evidence_packet.py >"$TEST_ROOT/production-v1-tests.out" 2>&1
+python3 scripts/production-admission/test_ai_admission.py >"$TEST_ROOT/production-ai-tests.out" 2>&1
+
 python3 scripts/check_final_review.py review-evidence.json >"$TEST_ROOT/review.out"
 grep -Fq 'FINAL REVIEW ARTIFACT: verified' "$TEST_ROOT/review.out"
 

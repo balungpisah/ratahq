@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "admission_status": "NOT_ADMITTED",
+  "updated_at": "2026-09-02T00:00:00Z",
+  "candidate": {
+    "source_commit": null,
+    "image_digest": null,
+    "environment": null,
+    "external_decision_receipt": null
+  },
+  "controls": [
+    {"id": "engineering.observability-mechanism", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": ["deploy/observability/prometheus.yaml", "deploy/observability/alertmanager.yaml", "deploy/observability/alerts.yaml", "deploy/development/compose.yaml"]},
+    {"id": "engineering.clock-health-mechanism", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": ["engine/ratahq-api/src/main.rs", "engine/ratahq-api/src/telemetry.rs", "scripts/production-consumer/check-observability.sh"]},
+    {"id": "engineering.restore-mechanism", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": ["operations/production-consumer-v1.md", "scripts/production-consumer/process-journey.sh"]},
+    {"id": "engineering.image-provenance-workflow", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": [".github/workflows/release-image.yml"]},
+    {"id": "engineering.signed-image-evidence", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": [".github/workflows/release-image.yml"]},
+    {"id": "engineering.real-host-tls-ingress", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": ["deploy/development/Caddyfile", "operations/production-admission/engineering.md"]},
+    {"id": "engineering.real-host-clock-observation", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/engineering.md"]},
+    {"id": "engineering.real-alert-delivery", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/engineering.md"]},
+    {"id": "engineering.real-encrypted-backup-restore", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/engineering.md"]},
+    {"id": "operations.templates", "group": "operations", "status": "prepared", "release_required": false, "repository_artifacts": ["operations/production-admission/operations.md", "operations/production-admission/role-roster.json.example"]},
+    {"id": "operations.assigned-and-accepted-roles", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
+    {"id": "operations.channels-and-escalation-live", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
+    {"id": "operations.access-secret-breakglass-drills", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
+    {"id": "operations.keys-in-governed-custody", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
+    {"id": "governance.templates", "group": "governance", "status": "prepared", "release_required": false, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/admission-decision.json.example"]},
+    {"id": "governance.independent-security-review", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]},
+    {"id": "governance.independent-privacy-review", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]},
+    {"id": "governance.custody-ceremony", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]},
+    {"id": "governance.signed-admission", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]}
+  ]
+}

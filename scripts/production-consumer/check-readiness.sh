@@ -32,9 +32,12 @@ validate_readiness() {
         'propagation-not-authorized' \
         'Hidden control and collusion remain observationally' \
         'Real environment deployment evidence' \
-        'Independently governed production custody and approval' \
+        'Governed production custody and reviewed approval' \
         'Provider/ingress integration' \
-        'Independent security and privacy review' \
+        'AI security and privacy review' \
+        'external assurance is optional' \
+        'zero unresolved Blockers and Majors' \
+        '\-\-require-admitted' \
         'Governed release admission' \
         'future repository-approved propagation algorithm' \
         'prevent a claim of actual production admission'; do

@@ -1,0 +1,31 @@
+{
+  "schema_version": "ratahq.standing-successor-v7.review-policy.v1",
+  "scope": "synthetic-campaign-technical-review-only",
+  "predecessor_implementation_commit": "5ecf2808450978b48585ba243a54b28df4d13b04",
+  "predecessor_preregistration_sha256": "a17cebfaf05a65e14f620472953c770e76b45129688fb7d1a926d5da7db94d35",
+  "reviewer_kind": "ai-agent",
+  "reviewer_authority": "repository-owner-delegated",
+  "organizational_independence": "not-claimed",
+  "exclusive_reviewer_key_custody": "not-claimed",
+  "reviewer_signature_required": false,
+  "review_evidence_binding": "sha256-and-exact-git-commits",
+  "required_verdict": "APPROVE",
+  "required_unresolved_blockers": 0,
+  "required_unresolved_majors": 0,
+  "policy_must_precede_review": true,
+  "prior_approvals_reusable": false,
+  "retained_campaign_requirements": [
+    "independent-seed-custody-and-execution",
+    "externally-witnessed-checkpoints",
+    "campaign-global-single-use",
+    "complete-signed-campaign-lineage",
+    "concealed-heldout-data-until-authorized-release",
+    "exact-offline-audit-recomputation"
+  ],
+  "authority_from_review_alone": {
+    "seed_access": false,
+    "campaign_execution": false,
+    "candidate_advancement": false,
+    "production": false
+  }
+}

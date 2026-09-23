@@ -1,0 +1,25 @@
+{
+  "schema_version": "ratahq.production-admission-policy.v2",
+  "profile": "owner-delegated-ai",
+  "scope": "production-ratahq-core",
+  "authority": "repository-owner-delegated",
+  "reviewer_kind": "ai-agent",
+  "organizational_independence": "not-claimed",
+  "exclusive_reviewer_key_custody": "not-claimed",
+  "external_review_required": false,
+  "external_approval_signature_required": false,
+  "external_custodian_or_witness_required": false,
+  "required_verdict": "APPROVE",
+  "required_unresolved_blockers": 0,
+  "required_unresolved_majors": 0,
+  "evidence_binding": "sha256-source-image-environment-and-evidence-index",
+  "required_reviews": ["security", "privacy", "admission"],
+  "operational_evidence_required": true,
+  "experimental_propagation_authorized": false,
+  "optional_assurance_controls": [
+    "governance.independent-security-review",
+    "governance.independent-privacy-review",
+    "governance.signed-admission"
+  ],
+  "assurance_limit": "The repository owner controls policy, reports, evidence and the verifier. Hashes bind bytes; they do not prove an independent organization, exclusive AI key custody or the truth of observations."
+}

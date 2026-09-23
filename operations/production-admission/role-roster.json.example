@@ -65,9 +65,9 @@
     "open_corrective_actions_ref": "UNASSIGNED"
   },
   "approval": {
-    "operations_owner_signature_ref": "UNASSIGNED",
-    "security_privacy_lead_signature_ref": "UNASSIGNED",
-    "release_approver_signature_ref": "UNASSIGNED",
+    "operations_owner_acceptance_ref": "UNASSIGNED",
+    "security_privacy_review_ref": "UNASSIGNED",
+    "release_approval_ref": "UNASSIGNED",
     "approved_at": "UNASSIGNED",
     "review_trigger_record_ref": "UNASSIGNED"
   },

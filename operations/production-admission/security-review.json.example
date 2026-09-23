@@ -1,0 +1,85 @@
+{
+  "schema_version": "ratahq.production-ai-review.v2",
+  "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
+  "scope": "security",
+  "release_scope": "production-ratahq-core",
+  "candidate": {
+    "source_commit": null,
+    "image_digest": null,
+    "environment": null
+  },
+  "reviewer": {
+    "kind": "ai-agent",
+    "identity": "UNASSIGNED",
+    "authority": "repository-owner-delegated",
+    "organizational_independence": "not-claimed",
+    "exclusive_key_custody": "not-claimed",
+    "conflicts": "UNASSIGNED"
+  },
+  "observed_at": null,
+  "expires_at": null,
+  "verdict": "REFUSE",
+  "unresolved_blockers": null,
+  "unresolved_majors": null,
+  "findings": [],
+  "coverage": {
+    "authentication-and-replay": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "authorization-and-management": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "cryptographic-custody": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "incident-and-rollback": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "ingress-and-input-bounds": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "logging-and-redaction": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "restore-and-restart": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "supply-chain-and-config": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "tenant-isolation": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "time-health": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    },
+    "trust-boundaries": {
+      "status": "not-examined",
+      "rationale": "UNASSIGNED",
+      "check_ids": []
+    }
+  },
+  "checks": [],
+  "limitations": "TEMPLATE ONLY: no review has been performed and no admission is granted.",
+  "evidence_index_sha256": null
+}

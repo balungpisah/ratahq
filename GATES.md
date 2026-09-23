@@ -638,6 +638,8 @@ ABANDON: G114 Historical v5 integration was conclusively refused and superseded 
 
 ## Standing successor v6 independent custody and durable audit
 
+Successor reviewer eligibility now follows the [v7 AI technical-review policy](knowledge/operations/standing-successor-ai-review-policy.md), which permits a disclosed repository-owner-delegated AI review. G115 and G118 retain the frozen v6 campaign requirements and refusal history. The amended review rule and actual review evidence are tracked separately in G131 and G132.
+
 - [ ] G115: Exact approving review evidence and campaign-global single-use are enforced by independently verifiable custody rather than operator-owned local state.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/standing-successor-v6/leaf-approval-custody.md
   EXPECT: /ALL MET/
@@ -708,19 +710,19 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
 - [x] G126: Every repository-owned engineering mechanism and real-environment evidence check needed for admission is executable without treating an unrun mechanism as evidence.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/leaf-engineering.md
   EXPECT: /ALL MET/
-  EVIDENCE: The engineering leaf reports `ALL MET (3 met)`: Compose configuration validates with pinned Prometheus/Alertmanager tools; live private containers became healthy, loaded 5 groups/16 rules and one Alertmanager; the 19-control evidence ledger and fail-closed mutation checks pass. Real host/image/clock/alert/backup evidence remains pending.
+  EVIDENCE: The engineering leaf reports `ALL MET (3 met)`: Compose configuration validates with pinned Prometheus/Alertmanager tools; prior live private containers became healthy, loaded 5 groups/16 rules and one Alertmanager. The v2 ledger has 22 controls and retains thirteen mandatory release controls with fail-closed mutation checks. Real host/image/clock/alert/backup evidence remains pending.
 
 - [x] G127: On-call, escalation, communications, access review, rotation, break-glass, and governed key custody have complete operating templates that expose all unassigned human decisions.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/leaf-operations.md
   EXPECT: /ALL MET/
   EVIDENCE: The operations leaf reports `ALL MET (3 met)` for a complete agreement and machine-checked roster. Eleven primary/alternate assignments, real channels, acceptances, inventories and drill receipts are intentionally `UNASSIGNED` and continue to block admission.
 
-- [x] G128: Independent review, custody ceremony, and signed admission have complete governance contracts that cannot self-attest independence or approval.
+- [x] G128: Disclosed AI review, operational custody, and production admission have complete contracts with optional external assurance.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/leaf-governance.md
   EXPECT: /ALL MET/
-  EVIDENCE: The governance leaf reports `ALL MET (3 met)` for separate security/privacy review, three custody-ceremony, and exact-artifact signed-admission contracts. The template is fixed to reject, all prerequisites are false, and no identities or signatures are asserted.
+  EVIDENCE: The governance leaf covers the v2 policy, separate security/privacy reports, custody records, final AI approval and fifteen admission regressions. Templates remain unreviewed and refusing. Seventeen v1 regressions retain the optional legacy signature route.
 
-- [x] G129: Production-admission preparation is complete while actual admission remains fail-closed pending external evidence, named operators, independent reviewers, and accountable signatures.
+- [x] G129: Production-admission preparation permits AI approval while actual admission requires bound review evidence, named operators, and demonstrated operating readiness.
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/production-admission/root.md
   EXPECT: /ALL MET/
   EVIDENCE: The preparation root reports `ALL MET (4 met)` and the aggregate reports `PRODUCTION_ADMISSION_PREPARATION_OK` together with `PRODUCTION_ADMISSION_STATUS: NOT_ADMITTED`. This closes repository preparation only, not any human or real-environment release gate.
@@ -731,3 +733,27 @@ ABANDON: G118 Deferred release-integration gate, not a blanket coding prerequisi
   CHECK: node "$UNLAZY_GATE_CHECK" --status gates/raya-contribution/root.md
   EXPECT: /ALL MET/
   EVIDENCE: gates/raya-contribution/root.md: 6 gates | ALL MET (6 met)
+
+## Standing successor v7 AI technical review
+
+- [x] G131: A versioned rule permits disclosed AI reviewers and checks immutable review evidence while retaining zero unresolved Blockers/Majors and separate custody and execution requirements.
+  CHECK: python3 scripts/test_standing_successor_ai_review.py
+  EXPECT: /OK/
+  EVIDENCE: The pinned policy validates and all eight verifier tests pass, including positive AI eligibility and adversarial evidence/authority mutations. `bash scripts/test_all_gates.sh` executes both commands and the full oracle suite, and returns `ALL_CURRENT_GATES_OK`. Existing v6 trust-anchor, capability-containment, and execution-boundary checks pass; actual review acceptance remains separately open in G132.
+
+- [ ] G132: An actual exact-target review under the amended policy approves and its committed report/evidence pass the AI technical-review gate.
+  CHECK: python3 scripts/check_standing_successor_ai_review.py standing-successor-v7-review-evidence.json
+  EXPECT: /STANDING_SUCCESSOR_AI_TECHNICAL_REVIEW_APPROVED/
+  EVIDENCE: No v7 review has been performed. Changing reviewer eligibility and passing verifier tests do not constitute campaign approval.
+
+## Production AI admission
+
+- [x] G133: The owner's production release policy permits disclosed AI approval with external assurance optional, while retaining current evidence and zero unresolved Blockers/Majors.
+  CHECK: python3 scripts/production-admission/test_ai_admission.py
+  EXPECT: /OK/
+  EVIDENCE: Fifteen tests pass, including an admitted fictional packet with no external reviewer or signing key and adversarial policy, report, operational evidence, target, finding and parser mutations. The production preparation and repository aggregate runners execute the tests.
+
+- [ ] G134: The actual production candidate has current AI security/privacy/admission approval and verified operational evidence for the intended deployment target.
+  CHECK: python3 scripts/production-admission/check_evidence_packet.py operations/production-admission/evidence.json --require-admitted --expected-source-commit "$RELEASE_COMMIT" --expected-image-digest "$RELEASE_IMAGE_DIGEST" --expected-environment "$RELEASE_ENVIRONMENT"
+  EXPECT: /PRODUCTION_ADMISSION_STATUS: ADMITTED/
+  EVIDENCE: The actual packet is NOT_ADMITTED: source, image and environment are null; all thirteen release controls are pending. No production approval or deployment is asserted by the policy change.

@@ -18,7 +18,7 @@ RataHQ must be able to answer which reviewed source, dependencies, build process
 
 ## Source and review
 
-Protected branches require authenticated contributors, immutable history, reviewed changes, passing required gates, and separation between author, approver, and production promoter for consequential releases. Reviews cover code, infrastructure, build definitions, migrations, policies, feature flags, schemas, dependencies, generated artifacts, and test changes. Override/break-glass use is least-privileged, logged, expires, and receives independent retrospective review.
+Protected branches require authenticated contributors, immutable history, reviewed changes, and passing required gates. The [owner-delegated AI admission policy](production-ai-admission-policy.md) permits disclosed AI review and release approval within the owner's workspace; external reviewers and admission signatures are optional. The external v1 route retains separation between author, approver, and production promoter. Reviews cover code, infrastructure, build definitions, migrations, policies, feature flags, schemas, dependencies, generated artifacts, and test changes. Override/break-glass use is least-privileged, logged, expires, and receives retrospective review under the selected policy.
 
 The source owner records repository, revision, contributor/approver identities, review decision, required checks, exceptions, and change-ticket linkage. Generated code and vendored material retain their generator/upstream provenance and update procedure. Unreviewable binary inputs require an explicit owner, need, origin, integrity, isolation, replacement/exit plan, and accepted residual risk.
 
@@ -55,7 +55,7 @@ Rollback uses a previously verified artifact and compatible configuration/data s
 | Source owner | Protected-history and review evidence for exact revision | Review/separation policy passes without unexpired high-risk exception | Reject source revision | `documented → implemented → integrated → production-validated → retired` |
 | Build owner | Isolated build record, artifact digest, provenance, reproducibility/independent rebuild result | Independent verification of inputs, builder and output | Quarantine artifact; rebuild in clean trusted path |
 | Dependency owner | Complete SBOM, provenance/risk/license dispositions and exit plan | Policy and scan gates pass with current intelligence | Pin/remove/replace dependency; block release |
-| Release owner | Signed verification/promotion decision and last-known-good rollback target | Production admission independently verifies exact evidence set | Deny deployment or roll back/disable capability |
+| Release owner | Policy-bound AI approval or external v1 signed decision, and last-known-good rollback target | Production admission verifies exact evidence set under the selected policy | Deny deployment or roll back/disable capability |
 
 Production validation requires a deployed digest independently matched to reviewed source, verified provenance, SBOM, gate attestations, configuration, and observed canary result. Documentation or a CI badge alone remains `documented` or `implemented`.
 
