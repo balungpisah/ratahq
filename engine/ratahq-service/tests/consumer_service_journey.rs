@@ -2535,3 +2535,370 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
         checkpoint
     );
 }
+
+async fn try_lifecycle(
+    service: &mut PersistedService<InMemoryStore>,
+    token: &str,
+    event_id: &str,
+    claim_id: &str,
+    kind: ContributionLifecycleKind,
+    replacement_claim_id: Option<String>,
+) -> Result<ContributionClaimState, ServiceError> {
+    service
+        .submit_contribution_lifecycle_event(
+            token,
+            SubmitLifecycleEventCommand {
+                idempotency_key: command_key(event_id),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                event: ContributionLifecycleEvent {
+                    event_id: event_id.to_owned(),
+                    target_claim_id: claim_id.to_owned(),
+                    kind,
+                    actor: "actor".to_owned(),
+                    reason: "audit".to_owned(),
+                    occurred_at_unix_seconds: NOW,
+                    replacement_claim_id,
+                },
+            },
+            NOW,
+        )
+        .await
+        .map(|view| view.result.state)
+}
+
+fn assert_transition_invalid(outcome: Result<ContributionClaimState, ServiceError>) {
+    assert!(
+        matches!(
+            outcome,
+            Err(ServiceError::ConsumerRefused {
+                code: "lifecycle-transition-invalid",
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+}
+
+/// Projection view of one claim (`None` when it is not disclosed) with the active and disputed
+/// counts for the test signal type.
+async fn disclosed_state(
+    service: &PersistedService<InMemoryStore>,
+    token: &str,
+    claim_id: &str,
+) -> (Option<ContributionClaimState>, u32, u32) {
+    let projection = service
+        .owner_presented_passport_projection(token, projection_request(), || NOW)
+        .await
+        .unwrap();
+    let (active, disputed) = projection
+        .counts_by_type
+        .get("test:affirmation/v1")
+        .map_or((0, 0), |counts| (counts.active, counts.disputed));
+    (
+        projection
+            .signals
+            .iter()
+            .find(|signal| signal.claim.claim_id == claim_id)
+            .map(|signal| signal.state),
+        active,
+        disputed,
+    )
+}
+
+#[tokio::test]
+async fn remediation_persist_01_dispute_cannot_resurrect_ineligible_claims() {
+    let (mut service, token) = onboarded().await;
+    for (label, kind, expected_state) in inactive_lifecycle_cases() {
+        if kind == ContributionLifecycleKind::Dispute {
+            continue;
+        }
+        let claim_id = format!("claim-resurrect-{label}");
+        admit_claim(&mut service, &token, &claim_id).await;
+        let replacement = if kind == ContributionLifecycleKind::Supersession {
+            let replacement_id = format!("repl-resurrect-{label}");
+            admit_claim(&mut service, &token, &replacement_id).await;
+            Some(replacement_id)
+        } else {
+            None
+        };
+        assert_eq!(
+            apply_lifecycle(
+                &mut service,
+                &token,
+                &format!("inactive-resurrect-{label}"),
+                &claim_id,
+                kind,
+                replacement,
+            )
+            .await,
+            expected_state
+        );
+        let before = disclosed_state(&service, &token, &claim_id).await;
+        assert_eq!(before.0, None, "{expected_state:?} must not be disclosed");
+        assert_transition_invalid(
+            try_lifecycle(
+                &mut service,
+                &token,
+                &format!("dispute-resurrect-{label}"),
+                &claim_id,
+                ContributionLifecycleKind::Dispute,
+                None,
+            )
+            .await,
+        );
+        assert_eq!(
+            disclosed_state(&service, &token, &claim_id).await,
+            before,
+            "a refused Dispute must not disclose or count {expected_state:?}"
+        );
+        let state = service
+            .contribution_dispute_state(&token, &claim_id, NOW)
+            .await
+            .unwrap();
+        assert_eq!(state.state, expected_state);
+        assert_eq!(state.lifecycle_event_ids.len(), 1);
+    }
+    // A claim finalized while active is terminal, so it cannot be disputed either.
+    admit_claim(&mut service, &token, "claim-resurrect-final").await;
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "final-resurrect",
+        "claim-resurrect-final",
+        ContributionLifecycleKind::Finality,
+        None,
+    )
+    .await;
+    assert_transition_invalid(
+        try_lifecycle(
+            &mut service,
+            &token,
+            "dispute-resurrect-final",
+            "claim-resurrect-final",
+            ContributionLifecycleKind::Dispute,
+            None,
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn remediation_persist_01_repeat_dispute_is_refused() {
+    let (mut service, token) = onboarded().await;
+    admit_claim(&mut service, &token, "claim-repeat-dispute").await;
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            "dispute-once",
+            "claim-repeat-dispute",
+            ContributionLifecycleKind::Dispute,
+            None,
+        )
+        .await,
+        ContributionClaimState::Disputed
+    );
+    assert_transition_invalid(
+        try_lifecycle(
+            &mut service,
+            &token,
+            "dispute-twice",
+            "claim-repeat-dispute",
+            ContributionLifecycleKind::Dispute,
+            None,
+        )
+        .await,
+    );
+    let state = service
+        .contribution_dispute_state(&token, "claim-repeat-dispute", NOW)
+        .await
+        .unwrap();
+    assert_eq!(state.state, ContributionClaimState::Disputed);
+    assert_eq!(state.lifecycle_event_ids, ["dispute-once"]);
+    // A disputed claim can still be resolved out of view.
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            "revoke-after-dispute",
+            "claim-repeat-dispute",
+            ContributionLifecycleKind::Revocation,
+            None,
+        )
+        .await,
+        ContributionClaimState::Revoked
+    );
+}
+
+#[tokio::test]
+async fn remediation_persist_01_supersession_requires_an_eligible_same_subject_replacement() {
+    let (mut service, token) = onboarded().await;
+    for claim_id in [
+        "claim-target",
+        "claim-withdrawn-replacement",
+        "claim-disputed-replacement",
+        "claim-final-replacement",
+        "claim-cycle-a",
+        "claim-cycle-b",
+    ] {
+        admit_claim(&mut service, &token, claim_id).await;
+    }
+    let mut foreign = typed_claim("claim-other-subject");
+    foreign.envelope.subject = "other-subject".to_owned();
+    service
+        .submit_typed_claim(
+            &token,
+            SubmitTypedClaimCommand {
+                idempotency_key: command_key("claim-other-subject-admit"),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                claim: foreign,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "withdraw-replacement",
+        "claim-withdrawn-replacement",
+        ContributionLifecycleKind::Withdrawal,
+        None,
+    )
+    .await;
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "dispute-replacement",
+        "claim-disputed-replacement",
+        ContributionLifecycleKind::Dispute,
+        None,
+    )
+    .await;
+    apply_lifecycle(
+        &mut service,
+        &token,
+        "final-replacement-eligible",
+        "claim-final-replacement",
+        ContributionLifecycleKind::Finality,
+        None,
+    )
+    .await;
+    for (label, replacement) in [
+        ("withdrawn", "claim-withdrawn-replacement"),
+        ("disputed", "claim-disputed-replacement"),
+        ("other-subject", "claim-other-subject"),
+        ("absent", "claim-never-admitted"),
+        ("self", "claim-target"),
+    ] {
+        assert_transition_invalid(
+            try_lifecycle(
+                &mut service,
+                &token,
+                &format!("supersede-by-{label}"),
+                "claim-target",
+                ContributionLifecycleKind::Supersession,
+                Some(replacement.to_owned()),
+            )
+            .await,
+        );
+    }
+    assert_eq!(
+        service
+            .contribution_dispute_state(&token, "claim-target", NOW)
+            .await
+            .unwrap()
+            .state,
+        ContributionClaimState::Active
+    );
+    // Cycle: once B is superseded by A, A cannot be superseded by B.
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            "supersede-b-by-a",
+            "claim-cycle-b",
+            ContributionLifecycleKind::Supersession,
+            Some("claim-cycle-a".to_owned()),
+        )
+        .await,
+        ContributionClaimState::Superseded
+    );
+    assert_transition_invalid(
+        try_lifecycle(
+            &mut service,
+            &token,
+            "supersede-a-by-b",
+            "claim-cycle-a",
+            ContributionLifecycleKind::Supersession,
+            Some("claim-cycle-b".to_owned()),
+        )
+        .await,
+    );
+    assert_eq!(
+        disclosed_state(&service, &token, "claim-cycle-a").await.0,
+        Some(ContributionClaimState::Active)
+    );
+    // A replacement finalized while active remains eligible.
+    assert_eq!(
+        apply_lifecycle(
+            &mut service,
+            &token,
+            "supersede-by-final",
+            "claim-target",
+            ContributionLifecycleKind::Supersession,
+            Some("claim-final-replacement".to_owned()),
+        )
+        .await,
+        ContributionClaimState::Superseded
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_history_per_claim_is_bounded() {
+    let (mut service, token) = onboarded().await;
+    admit_claim(&mut service, &token, "claim-bounded-history").await;
+    for index in 0..ratahq_service::consumer::MAX_LIFECYCLE_EVENTS_PER_CLAIM {
+        assert_eq!(
+            apply_lifecycle(
+                &mut service,
+                &token,
+                &format!("withdraw-bounded-{index:03}"),
+                "claim-bounded-history",
+                ContributionLifecycleKind::Withdrawal,
+                None,
+            )
+            .await,
+            ContributionClaimState::Withdrawn
+        );
+    }
+    let refused = try_lifecycle(
+        &mut service,
+        &token,
+        "withdraw-bounded-overflow",
+        "claim-bounded-history",
+        ContributionLifecycleKind::Withdrawal,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ServiceError::ConsumerRefused {
+                code: "input-bound-exceeded",
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let state = service
+        .contribution_dispute_state(&token, "claim-bounded-history", NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.lifecycle_event_ids.len(),
+        ratahq_service::consumer::MAX_LIFECYCLE_EVENTS_PER_CLAIM
+    );
+}
