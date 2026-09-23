@@ -41,6 +41,7 @@ selection summaries by signal type, not rankings.
 | `RATAHQ_SHELL_OPERATOR_TOKEN_FILE` | with management URL | File containing one random secret of at least 16 bytes |
 | `RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS` | no | Upstream timeout; default 10, range 1 through 120 |
 | `RATAHQ_SHELL_DEMO_ROUTES` | no | `enabled` (default when unset) or `disabled`; any other value refuses startup |
+| `RATAHQ_SHELL_TRUSTED_PROXY` | no | One IP address or DNS name (for example `caddy`) whose `X-Forwarded-For` keys the demo rate limit; unset trusts no proxy |
 
 Management URL and operator token file must be set together or not at all. Configuration is frozen
 at boot; malformed values refuse startup. The same private CA policy is used for ordinary API calls
@@ -153,8 +154,17 @@ limited to 1 MiB and Passport queries to 8 KiB.
 Every successful demo response body is upstream JSON unchanged. Known upstream problems retain
 their canonical code and status. Unknown or untrusted failures collapse to
 `502 upstream-unavailable`. Every shell response gets a newly minted `x-request-id`; caller values
-are ignored. There is no `/demo/token`, demo management route, browser credential input, CORS
-allowance, or forwarded-IP trust.
+are ignored. There is no `/demo/token`, demo management route, browser credential input, or CORS
+allowance.
+
+The demo rate limit (10 requests/s, burst 20, per client) is keyed on the connection peer. Behind
+a reverse proxy every peer is the proxy, which would make that limit global, so
+`RATAHQ_SHELL_TRUSTED_PROXY` names the one proxy whose `X-Forwarded-For` is believed: from that
+peer only, the key is the rightmost entry (the address the proxy itself appended). Entries to its
+left are client-supplied and ignored; a missing or malformed entry falls back to the proxy's shared
+bucket. `X-Forwarded-For` from any other peer is ignored. A DNS name is resolved at boot and again
+(at most every 10 s, off the request path) when an unknown peer arrives, so a recreated proxy
+container is recognized. It is never inferred from "any private address".
 
 ### Operator
 
