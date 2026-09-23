@@ -62,6 +62,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("invalid RataHQ origin")]
     InvalidOrigin,
+    #[error("invalid token audience")]
+    InvalidTokenAudience,
     #[error("system clock is before the Unix epoch")]
     Clock,
     #[error("cryptographic random generation failed")]
@@ -510,7 +512,7 @@ impl ConsumerClient {
             .join("api/v1/token")
             .map_err(|_| Error::InvalidOrigin)?;
         let token_audience = match token_audience {
-            Some(value) => validate_token_audience(value)?,
+            Some(value) => validate_token_audience_for(&origin, value)?,
             None => token_endpoint.as_str().to_owned(),
         };
         // The origin is the only peer: never follow a redirect (the signed assertion and bearer
@@ -986,40 +988,89 @@ fn is_unauthorized(error: &Error) -> bool {
     )
 }
 
+/// `Url::parse` trims surrounding whitespace and control characters and strips embedded
+/// tabs and newlines; refuse such input instead of letting the parser repair it.
+fn has_whitespace_or_control(input: &str) -> bool {
+    input
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Validate a RataHQ origin: `https://host[:port]`, or `http://` to a loopback host (a local
+/// proxy or SSH tunnel). The input must already be canonical — `Url::parse` would otherwise
+/// silently repair it (empty userinfo, `https:host`, dot segments, case, default port) — and
+/// may omit only the trailing `/`.
 pub fn validate_origin(input: &str) -> Result<Url, Error> {
-    let mut url = Url::parse(input).map_err(|_| Error::InvalidOrigin)?;
+    if has_whitespace_or_control(input) {
+        return Err(Error::InvalidOrigin);
+    }
+    let url = Url::parse(input).map_err(|_| Error::InvalidOrigin)?;
     if url.username() != ""
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
         || url.path() != "/"
+        || url.host().is_none()
+        || url.port() == Some(0)
+        || input.strip_suffix('/').unwrap_or(input) != url.as_str().trim_end_matches('/')
     {
         return Err(Error::InvalidOrigin);
     }
-    let host = url.host_str().ok_or(Error::InvalidOrigin)?;
-    let loopback = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback_host(&url)) {
         return Err(Error::InvalidOrigin);
     }
-    url.set_path("/");
     Ok(url)
 }
 
-fn validate_token_audience(input: &str) -> Result<String, Error> {
-    let url = Url::parse(input).map_err(|_| Error::InvalidOrigin)?;
+fn parse_token_audience(input: &str) -> Result<Url, Error> {
+    if has_whitespace_or_control(input) {
+        return Err(Error::InvalidTokenAudience);
+    }
+    let url = Url::parse(input).map_err(|_| Error::InvalidTokenAudience)?;
     if url.scheme() != "https"
         || url.username() != ""
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
         || url.path() != "/api/v1/token"
+        || url.host().is_none()
+        || url.port() == Some(0)
+        || url.as_str() != input
     {
-        return Err(Error::InvalidOrigin);
+        return Err(Error::InvalidTokenAudience);
     }
-    Ok(url.into())
+    Ok(url)
+}
+
+/// Form-only audience check, without the origin binding of [`validate_token_audience_for`].
+#[cfg(test)]
+fn validate_token_audience(input: &str) -> Result<String, Error> {
+    parse_token_audience(input).map(String::from)
+}
+
+/// Bind the audience to the origin. An assertion names the edge that may accept it, so for
+/// an `https` origin the audience must be that origin's own token endpoint; otherwise an
+/// assertion replayable at another edge would be handed to this one. The only supported
+/// split is an `http` loopback origin (SSH tunnel or local proxy to the edge, as the operator
+/// shell's management client uses), whose audience names the public edge it reaches.
+fn validate_token_audience_for(origin: &Url, input: &str) -> Result<String, Error> {
+    let audience = parse_token_audience(input)?;
+    if origin.scheme() == "https"
+        && (audience.host() != origin.host()
+            || audience.port_or_known_default() != origin.port_or_known_default())
+    {
+        return Err(Error::InvalidTokenAudience);
+    }
+    Ok(audience.into())
 }
 
 fn parse(response: Response) -> Result<Value, Error> {
@@ -1275,6 +1326,128 @@ mod tests {
                 .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
             "the redirect target received a connection"
         );
+    }
+
+    /// Finding 6: the origin is refused, not normalized, when the parser would have to repair
+    /// it; IPv6 loopback is an http loopback origin like 127.0.0.1.
+    #[test]
+    fn origin_must_already_be_canonical() {
+        for good in [
+            "https://example.test/",
+            "https://example.test:8443",
+            "http://[::1]:8080",
+            "http://[::1]:8080/",
+        ] {
+            assert!(validate_origin(good).is_ok(), "{good}");
+        }
+        for bad in [
+            " https://example.test",
+            "https://example.test ",
+            "https://example.test\n",
+            "https://example.test/\n",
+            "https://exa\tmple.test",
+            "\u{0}https://example.test",
+            "https://@example.test",
+            "https://:@example.test",
+            "https://example.test:0",
+            "http://127.0.0.1:0",
+            "https:example.test",
+            "https:\\\\example.test",
+            "https://example.test/a/..",
+            "https://example.test/./",
+            "https://example.test//",
+            "https://EXAMPLE.test",
+            "http://[::2]:8080",
+        ] {
+            assert!(validate_origin(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Finding 3: an assertion signed for another edge must not be sent to this origin. The
+    /// audience is refused unless it is canonical and names the origin's own scheme, host, and
+    /// port; the one supported split is an http loopback origin (SSH tunnel or local proxy)
+    /// whose audience names the public edge.
+    #[test]
+    fn token_audience_is_canonical_and_bound_to_the_origin() {
+        let new = |origin: &str, audience: &str| {
+            ConsumerClient::new(
+                origin,
+                Some(audience),
+                Credential::generate("client-audience", "key-audience").unwrap(),
+                Duration::from_secs(1),
+            )
+        };
+        for (origin, audience) in [
+            ("https://example.test", "https://example.test/api/v1/token"),
+            (
+                "https://example.test:443",
+                "https://example.test/api/v1/token",
+            ),
+            (
+                "https://example.test:8443",
+                "https://example.test:8443/api/v1/token",
+            ),
+            (
+                "http://127.0.0.1:9",
+                "https://public.example.test/api/v1/token",
+            ),
+            ("http://[::1]:9", "https://public.example.test/api/v1/token"),
+            (
+                "http://localhost:9",
+                "https://public.example.test/api/v1/token",
+            ),
+        ] {
+            if origin == "https://example.test:443" {
+                // Non-canonical origin (explicit default port) is refused on its own.
+                assert!(matches!(new(origin, audience), Err(Error::InvalidOrigin)));
+                continue;
+            }
+            assert!(new(origin, audience).is_ok(), "{origin} {audience}");
+        }
+        for (origin, audience) in [
+            ("https://example.test", "https://other.test/api/v1/token"),
+            (
+                "https://example.test",
+                "https://example.test:8443/api/v1/token",
+            ),
+            (
+                "https://example.test",
+                "https://example.test:0/api/v1/token",
+            ),
+            ("https://example.test", " https://example.test/api/v1/token"),
+            (
+                "https://example.test",
+                "https://example.test/api/v1/token\n",
+            ),
+            (
+                "https://example.test",
+                "https://example.test/./api/v1/token",
+            ),
+            (
+                "https://example.test",
+                "https://example.test/x/../api/v1/token",
+            ),
+            ("https://example.test", "https://@example.test/api/v1/token"),
+            ("https://example.test", "https:example.test/api/v1/token"),
+            ("https://example.test", "https://EXAMPLE.test/api/v1/token"),
+            (
+                "http://127.0.0.1:9",
+                "https://public.example.test:0/api/v1/token",
+            ),
+            (
+                "http://127.0.0.1:9",
+                "\thttps://public.example.test/api/v1/token",
+            ),
+            (
+                "http://127.0.0.1:9",
+                "https://public.example.test/a/../api/v1/token",
+            ),
+        ] {
+            assert!(
+                matches!(new(origin, audience), Err(Error::InvalidTokenAudience)),
+                "{origin} {audience:?}"
+            );
+        }
     }
 
     #[test]
