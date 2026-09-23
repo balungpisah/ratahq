@@ -1098,11 +1098,15 @@ fn parse(response: Response) -> Result<Value, Error> {
         return serde_json::from_slice(&bytes).map_err(|_| Error::ResponseJson);
     }
     let problem: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    // Server-controlled text reaches terminals and logs through `Display`: drop control
+    // characters so it cannot carry ANSI escapes or forge extra lines.
     let public = |name| {
-        problem
-            .get(name)
-            .and_then(Value::as_str)
-            .map(|s| s.chars().take(512).collect())
+        problem.get(name).and_then(Value::as_str).map(|s| {
+            s.chars()
+                .filter(|character| !character.is_control())
+                .take(512)
+                .collect()
+        })
     };
     Err(Error::Http {
         status,
@@ -1331,6 +1335,37 @@ mod tests {
                 .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
             "the redirect target received a connection"
         );
+    }
+
+    /// Finding 5: problem `code`/`detail` are server-controlled and reach the terminal through
+    /// `Display`; control characters (ANSI escapes, newlines forging extra lines) are removed.
+    #[test]
+    fn problem_code_and_detail_are_stripped_of_control_characters() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = read_request(&stream);
+            respond(
+                stream,
+                "400 Bad Request",
+                json!({
+                    "code": "bad\u{1b}[2Jcode",
+                    "detail": "first\nerror: forged line\r\u{1b}[31mred\u{7}\u{85}end"
+                }),
+            );
+        });
+        let client = cached_test_client(&address);
+        let error = client
+            .get_management_operation(&management_operation_id())
+            .unwrap_err();
+        server.join().unwrap();
+        let Error::Http { code, detail, .. } = &error else {
+            panic!("expected a problem, got {error:?}");
+        };
+        assert_eq!(code.as_deref(), Some("bad[2Jcode"));
+        assert_eq!(detail.as_deref(), Some("firsterror: forged line[31mredend"));
+        assert!(!error.to_string().chars().any(char::is_control), "{error}");
     }
 
     /// Finding 6: the origin is refused, not normalized, when the parser would have to repair
