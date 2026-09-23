@@ -1,0 +1,44 @@
+# Consumer integration
+
+## The contract is the source of truth
+
+[`api/production-consumer-v1/`](../api/production-consumer-v1/) packages the
+public surface: [`openapi.json`](../api/production-consumer-v1/openapi.json)
+(3.1.2), per-request JSON schemas, the closed
+[`problem-types.json`](../api/production-consumer-v1/problem-types.json)
+registry, and positive/negative/boundary fixtures.
+`scripts/production-consumer/check-public-contract.sh` keeps the package
+internally consistent.
+
+## Onboarding ceremony
+
+[GETTING-STARTED](../api/production-consumer-v1/GETTING-STARTED.md) is the
+shortest correct path: credential file (`client_id`, `key_id`, Ed25519
+`seed`) → signed client assertion (`EdDSA` JWT, ≤300s, single-use `jti`) →
+`POST /api/v1/token` → `rt1_…` bearer → authenticated calls with
+`Idempotency-Key` (and `Owner-Presentation-Grant-Id` /
+`Expected-Participation-Epoch` where the contract requires).
+
+## Client libraries
+
+- **Rust** — [`engine/ratahq-consumer-client`](../engine/ratahq-consumer-client/):
+  the reference implementation, library + CLI (`ratahq-consumer`).
+- **Elixir** — [`sdk/elixir`](../sdk/elixir/): zero-dependency
+  (`:crypto`/`:json`/`:httpc`), built for the Wala integration.
+  [`live_smoke.exs`](../sdk/elixir/live_smoke.exs) proves the ceremony against
+  a live deployment.
+- **Anything else** — generate transport from `openapi.json`; the only
+  non-obvious part is ~30 lines of assertion signing.
+
+## Working example
+
+[`fixtures/raya/`](../api/production-consumer-v1/fixtures/raya/) is a
+complete persona walkthrough — request fixtures, expected refusals, response
+fields — and the shell's demo workbench (`https://shell.<domain>`) exercises
+the same flow interactively.
+
+## Error handling
+
+Every non-2xx is `application/problem+json` with a `code` from the closed
+registry and a `request_id` for support. Handle codes, not prose. `429`
+backs off; `401`/`403` mean fix credentials or authority, not retry.

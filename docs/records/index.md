@@ -1,0 +1,21 @@
+# Project records
+
+Frozen, dated working records of RataHQ's own development. Each carries its
+status line; cite them, don't edit them. They were filed here from the
+repository root to keep the top level clean — git history preserves the move.
+
+| Record | Date | What it fixed/decided |
+| --- | --- | --- |
+| [contextual-passport-v2-implementation-plan.md](contextual-passport-v2-implementation-plan.md) | 2026-09-01 | Master plan for contextual Passport v2; phases 0–5 gated, phase 6 unauthorized |
+| [contextual-passport-v2-phase-0-research.md](contextual-passport-v2-phase-0-research.md) | 2026-09-01 | Phase 0 research decision; internal direction only, no release authorization |
+| [contextual-passport-v2-phase-4-design.md](contextual-passport-v2-phase-4-design.md) | 2026-09-02 | Phase 4 reliability/stewardship derivation boundary |
+| [contextual-passport-v2-phase-5-design.md](contextual-passport-v2-phase-5-design.md) | 2026-09-02 | Phase 5 in-memory room-moderation projection; no person-facing score |
+| [internal-social-release-plan.md](internal-social-release-plan.md) | 2026-09 | Program contract for the two-channel Passport candidate |
+| [consumer-boundary-findings.md](consumer-boundary-findings.md) | 2026-09 | Scoped-gate timings and consumer-boundary findings from the contract work |
+
+The root `PLAN.md` and `GATES.md` stay at top level: three checkers resolve
+them by path and dozens of dated records cite them there.
+
+Rename note: on filing, `CONTEXTUAL-PASSPORT-V2-*.md`, `INTERNAL-SOCIAL-RELEASE-PLAN.md`,
+and `CONSUMER-BOUNDARY-FINDINGS.md` became the lowercase-hyphen names above; the records'
+internal prose still cites the old uppercase filenames.

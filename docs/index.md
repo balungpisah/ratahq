@@ -1,0 +1,43 @@
+# RataHQ documentation
+
+RataHQ is a typed trust-ledger service: an Ed25519-keyed consumer API over
+append-only contribution records, backed by PostgreSQL, shipped as a signed
+single-container release. This wiki is the reading map — each page points at
+the authoritative file rather than duplicating it.
+
+## Pick your path
+
+| You are | Start here |
+| --- | --- |
+| Integrating a consumer (like Wala) | [integration](integration.md) → [the quickstart](../api/production-consumer-v1/GETTING-STARTED.md) |
+| Operating a deployment | [operations](operations.md) → [the stack runbook](../deploy/development/README.md) |
+| Changing engine behavior | [architecture](architecture.md) → [`engine/`](../engine/) |
+| Reviewing readiness claims | [governance](governance.md) → [`operations/production-admission/`](../operations/production-admission/) |
+| Tracing why a rule exists | [`knowledge/index.md`](../knowledge/index.md) (the OKF 0.2 bundle) |
+
+## The repository map, once
+
+- [`engine/`](../engine/) — the Rust monolith (api, authn, authz, identity, tenancy, store,
+  shell BFF, consumer client). All runtime behavior.
+- [`api/`](../api/) — the versioned public contract: OpenAPI, schemas, fixtures, problem
+  registry. The single source of truth for integrators.
+- [`sdk/`](../sdk/) — consumer client libraries (`elixir/` for Wala; the Rust client is
+  `engine/ratahq-consumer-client`).
+- [`deploy/`](../deploy/) — compose/Caddy/Kubernetes/OpenTofu for the development host.
+- [`operations/`](../operations/) — runbooks and the production-admission evidence packet.
+- [`knowledge/`](../knowledge/) — the OKF 0.2 knowledge bundle: concepts, ontology, prior art.
+  Structured and index-linted; it is a product artifact, not helper text.
+- [`gates/`](../gates/), [`audit/`](../audit/), [`readiness-evidence/`](../readiness-evidence/) — dated ledgers and evidence.
+  Records: append or reference, do not rewrite.
+- [`docs/records/`](records/index.md) — frozen project decision records (design phases, program
+  contracts, findings). Also records — cite, don't edit.
+- [`scripts/`](../scripts/) — every executable gate; `scripts/verify.sh` is the entry point.
+
+## House rules for docs
+
+- Every claim links to a checkable artifact — a script, a fixture, a gate, or
+  a dated record. Docs that assert without a pointer drift; don't write them.
+- Dated records keep their date and status lines. If a decision evolves, update
+  the current summary and keep the earlier reasoning in place.
+- New top-level directories need a row in the root `README.md` path table and
+  a mention here.
