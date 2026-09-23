@@ -24,7 +24,7 @@ use axum::{
 use ratahq_consumer_client::Credential;
 use ratahq_shell::{
     app::{ShellState, build_router},
-    config::ShellConfig,
+    config::{DemoRoutes, ShellConfig},
 };
 
 const OP_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -368,10 +368,16 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
         operator_token,
         http_timeout: Duration::from_secs(10),
     };
-    let state = tokio::task::spawn_blocking(move || ShellState::from_config(&config))
-        .await
-        .unwrap()
-        .unwrap();
+    let demo_routes = if with_management {
+        DemoRoutes::Disabled
+    } else {
+        DemoRoutes::Enabled
+    };
+    let state =
+        tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))
+            .await
+            .unwrap()
+            .unwrap();
     let shell_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let shell_addr: SocketAddr = shell_listener.local_addr().unwrap();
     let shell_task = tokio::spawn(async move {
@@ -407,7 +413,7 @@ fn client() -> reqwest::Client {
 
 #[tokio::test]
 async fn demo_submit_and_dispute_read_round_trip() {
-    let fx = fixture(false, true).await;
+    let fx = fixture(false, false).await;
     let http = client();
     let response = http
         .post(format!("{}/demo/contribution/typed-claims", fx.shell_base))
@@ -637,7 +643,7 @@ async fn two_demo_submits_exchange_one_token() {
 
 #[tokio::test]
 async fn lifecycle_and_passport_demo_routes_preserve_the_public_contract() {
-    let fx = fixture(false, true).await;
+    let fx = fixture(false, false).await;
     let http = client();
     let upstream_request = serde_json::json!({
         "event": {

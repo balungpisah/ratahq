@@ -222,6 +222,13 @@ async fn spawn_shell_with(
     management: Option<String>,
     demo_routes: DemoRoutes,
 ) -> (String, ShellState) {
+    // Management + demo routes is a refused combination: a shell holding the
+    // operator credential must run with demo routes disabled.
+    let demo_routes = if management.is_some() {
+        DemoRoutes::Disabled
+    } else {
+        demo_routes
+    };
     let credential = Credential::generate("client-one", "key-one").unwrap();
     let public = credential.public().unwrap();
     let operator_token = management.as_ref().map(|_| TOKEN.as_bytes().to_vec());
@@ -617,7 +624,6 @@ async fn activity_feed_excludes_console_polling_and_keeps_refusals() {
     let (shell, _upstream) = healthy_console().await;
     let http = client();
     for path in [
-        "/",
         "/operator",
         "/static/operator.js",
         "/static/app.css",

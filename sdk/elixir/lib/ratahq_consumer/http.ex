@@ -55,11 +55,12 @@ defmodule RatahqConsumer.HTTP do
   end
 
   defp ssl_opts(opts) do
-    base = [verify: :verify_peer]
-
-    base
+    # Caller ssl_opts merge under the forced verify_peer — the option exists
+    # for pinning/timeouts, never for disabling verification.
+    opts
+    |> Keyword.get(:ssl_opts, [])
+    |> Keyword.merge(verify: :verify_peer)
     |> put_ca(opts)
-    |> Keyword.merge(Keyword.get(opts, :ssl_opts, []))
   end
 
   defp put_ca(ssl, opts) do
@@ -74,4 +75,7 @@ defmodule RatahqConsumer.HTTP do
         ssl
     end
   end
+
+  @doc false
+  def effective_ssl_opts(opts), do: ssl_opts(opts)
 end

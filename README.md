@@ -148,9 +148,11 @@ clients: Raya and Rakan must keep RataHQ private keys and bearer tokens in their
 The repository includes an executable [engineering evidence procedure](operations/production-admission/engineering.md),
 [operations agreement](operations/production-admission/operations.md), and
 [governance contract](operations/production-admission/governance.md). Their machine-readable
-[status ledger](operations/production-admission/evidence.json) intentionally reports
-`NOT_ADMITTED`: templates and locally passing mechanisms do not establish real-host evidence,
-assigned operators, governed custody, or a completed release review.
+[status ledger](operations/production-admission/evidence.json) reports `ADMITTED` for the exact
+pinned candidate it records (source commit, image digest, environment) under the owner-delegated
+AI policy — not independent external certification, and not a claim that the current HEAD is
+admitted. Any changed source, image or environment requires refreshed candidate-bound evidence
+before admission may be claimed again.
 
 The active [v2 policy](operations/production-admission/review-policy.json) allows disclosed AI
 security, privacy, and production-admission approval. External reviews, approval signatures,

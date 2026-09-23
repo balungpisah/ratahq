@@ -7,6 +7,7 @@ defmodule RatahqConsumer.Credentials do
   appears on the wire; it only signs client assertions.
   """
 
+  @derive {Inspect, except: [:private_key]}
   @enforce_keys [:client_id, :key_id, :private_key, :public_key]
   defstruct [:client_id, :key_id, :private_key, :public_key]
 

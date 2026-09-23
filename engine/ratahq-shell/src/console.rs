@@ -810,7 +810,7 @@ impl MetricSample {
 }
 
 /// Parse Prometheus text exposition (0.0.4). Comments, blank lines, and malformed lines are
-/// ignored; at most [`MAX_SAMPLES`] samples are kept.
+/// ignored; at most `MAX_SAMPLES` samples are kept.
 pub fn parse_prometheus(text: &str) -> Vec<MetricSample> {
     text.lines()
         .filter_map(parse_line)
@@ -1267,7 +1267,7 @@ fn firing(condition: bool) -> &'static str {
 
 /// Stateless evaluation of one observation. `RataHQClockStepped` here only reports whether any
 /// step has been counted since the process started; [`Console::sample`] replaces it with the
-/// windowed state from [`clock_stepped_state`] before anything reaches a caller.
+/// windowed state from `clock_stepped_state` before anything reaches a caller.
 pub fn evaluate_alerts(
     probes: &[ProbeView],
     process: &Result<ProcessMetrics, ProcessError>,

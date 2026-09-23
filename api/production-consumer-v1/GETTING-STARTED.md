@@ -76,23 +76,31 @@ UUIDv4 or 24 random bytes base64url-encoded qualifies; never a business id or
 timestamp).
 
 ```sh
-# Submit a typed claim
+# Submit a typed claim (idempotency key + grant + epoch headers required)
 curl -sS -X POST "$ORIGIN/api/v1/contribution/typed-claims" \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -H "Idempotency-Key: $(openssl rand -base64 24 | tr '+/' '-_' | tr -d '=')" \
   -H "Owner-Presentation-Grant-Id: <grant id>" \
+  -H "Expected-Participation-Epoch: <epoch>" \
   -d @claim.json        # schema: schemas/typed-claim-request.schema.json
 
-# Submit a lifecycle event (also needs the epoch header)
+# Submit a lifecycle event (same header set)
 curl -sS -X POST "$ORIGIN/api/v1/contribution/lifecycle-events" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Idempotency-Key: <fresh key>" \
   -H "Expected-Participation-Epoch: <epoch>" \
   -d @event.json
 
-# Read a subject's passport projection (paginated)
-curl -sS "$ORIGIN/api/v1/passport/subjects/<url-encoded-subject>/projection?limit=50" \
+# Read a subject's passport projection — the five bindings are required
+# query fields; purpose ∈ living_record | standing_evidence | safety
+curl -sS "$ORIGIN/api/v1/passport/subjects/<url-encoded-subject>/projection\
+?owner_presentation_grant_id=<grant id>\
+&purpose=living_record\
+&recipient=<url-encoded recipient id>\
+&period_starts_at_unix_seconds=<start>\
+&period_ends_at_unix_seconds=<end>\
+&limit=50" \
   -H "Authorization: Bearer $TOKEN"
 # next page: append &after_claim_id=<previous response's next_cursor>
 

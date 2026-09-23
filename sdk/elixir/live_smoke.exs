@@ -31,18 +31,19 @@ end
 
 IO.puts("TOKEN_MINT_OK")
 
-# A claim that does not exist: the service must answer with a typed
-# problem (or an empty-state 200), never a 401 — 401 would mean the
-# bearer token was rejected and the ceremony silently failed.
+# A claim that does not exist: the service must answer 200 (present) or a
+# typed 4xx like claim-not-found. A 401 means the bearer was rejected; a
+# 5xx or malformed body means the read did not actually work — both fail.
 case Session.dispute_state(session, "smoke-nonexistent-claim") do
   {:ok, body} ->
     IO.puts("AUTH_READ_OK status=200 body_keys=#{inspect(Map.keys(body))}")
 
-  {:error, %Error{status: 401} = error} ->
-    raise "AUTH_READ_REJECTED: #{inspect(error)} — bearer was not accepted"
-
-  {:error, %Error{status: status, code: code, request_id: rid}} ->
+  {:error, %Error{status: status, code: code, request_id: rid}}
+  when is_integer(status) and status >= 400 and status < 500 and is_binary(code) ->
     IO.puts("AUTH_READ_OK status=#{status} code=#{code} request_id=#{rid}")
+
+  other ->
+    raise "AUTH_READ_UNEXPECTED: #{inspect(other)}"
 end
 
 IO.puts("LIVE_SMOKE_OK")
