@@ -1046,17 +1046,11 @@ mod tests {
     /// Marks the child process spawned by [`run_isolated_child`]; child tests no-op without it.
     const ISOLATED_CHILD: &str = "RATAHQ_SHELL_ISOLATED_CHILD";
 
-    /// Re-run one `#[ignore]`d test of this binary in a child process with `env` applied, so
+    /// Re-run one child-only test of this binary in a child process with `env` applied, so
     /// process-global variables (proxies, edge root) never leak into sibling tests.
     fn run_isolated_child(test: &str, env: &[(&str, String)]) {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args([
-            "--exact",
-            test,
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ]);
+        command.args(["--exact", test, "--nocapture", "--test-threads=1"]);
         for name in [
             "HTTP_PROXY",
             "http_proxy",
@@ -1112,7 +1106,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "runs only as the isolated child of readiness_probe_ignores_environment_proxies"]
+    // Runs its body only as the isolated child of readiness_probe_ignores_environment_proxies; a
+    // no-op otherwise. (Not #[ignore]: the process-journey gate refuses any ignored test.)
     fn isolated_child_readiness_ignores_proxy() {
         if !is_isolated_child() {
             return;
@@ -1171,7 +1166,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "runs only as the isolated child of readiness_edge_root_is_a_bundle_with_at_least_one_certificate"]
+    // Runs its body only as the isolated child of
+    // readiness_edge_root_is_a_bundle_with_at_least_one_certificate; a no-op otherwise.
+    // (Not #[ignore]: the process-journey gate refuses any ignored test.)
     fn isolated_child_readiness_edge_root() {
         if !is_isolated_child() {
             return;
