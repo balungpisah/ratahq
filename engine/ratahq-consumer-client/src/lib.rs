@@ -231,6 +231,21 @@ impl Credential {
 }
 
 /// Read at most `limit` bytes; `Ok(None)` when the source holds more.
+/// Read a `RATAHQ_EDGE_ROOT` PEM bundle: bounded, and holding at least one certificate. Every
+/// HTTP client that talks to the edge (this client, and callers that build their own, such as the
+/// shell's readiness probe) must load the trust anchors the same way.
+pub fn load_edge_roots(path: &Path) -> Result<Vec<reqwest::Certificate>, Error> {
+    let file = std::fs::File::open(path).map_err(|_| Error::InvalidEdgeRoot)?;
+    let pem = read_bounded(file, MAX_EDGE_ROOT_BYTES)
+        .map_err(|_| Error::InvalidEdgeRoot)?
+        .ok_or(Error::InvalidEdgeRoot)?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| Error::InvalidEdgeRoot)?;
+    if roots.is_empty() {
+        return Err(Error::InvalidEdgeRoot);
+    }
+    Ok(roots)
+}
+
 fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     reader
@@ -598,15 +613,7 @@ impl ConsumerClient {
         // must chain to one of those roots. It is a trust-anchor set, not a pin of one leaf.
         let edge_root = std::env::var_os("RATAHQ_EDGE_ROOT");
         if let Some(path) = &edge_root {
-            let file = std::fs::File::open(path).map_err(|_| Error::InvalidEdgeRoot)?;
-            let pem = read_bounded(file, MAX_EDGE_ROOT_BYTES)
-                .map_err(|_| Error::InvalidEdgeRoot)?
-                .ok_or(Error::InvalidEdgeRoot)?;
-            let roots =
-                reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| Error::InvalidEdgeRoot)?;
-            if roots.is_empty() {
-                return Err(Error::InvalidEdgeRoot);
-            }
+            let roots = load_edge_roots(Path::new(path))?;
             builder = builder.tls_built_in_root_certs(false);
             for root in roots {
                 builder = builder.add_root_certificate(root);
@@ -1155,7 +1162,10 @@ fn validate_token_audience(input: &str) -> Result<String, Error> {
 /// assertion replayable at another edge would be handed to this one. The only supported
 /// split is an `http` loopback origin (SSH tunnel or local proxy to the edge, as the operator
 /// shell's management client uses), whose audience names the public edge it reaches.
-fn validate_token_audience_for(origin: &Url, input: &str) -> Result<String, Error> {
+///
+/// Public so configuration layers (the shell) refuse exactly what [`ConsumerClient::new`] would,
+/// at configuration time, instead of mirroring these rules.
+pub fn validate_token_audience_for(origin: &Url, input: &str) -> Result<String, Error> {
     let audience = parse_token_audience(input)?;
     if origin.scheme() == "https"
         && (audience.host() != origin.host()

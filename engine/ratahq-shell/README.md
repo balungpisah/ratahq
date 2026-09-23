@@ -33,10 +33,10 @@ selection summaries by signal type, not rankings.
 | Variable | Required | Meaning |
 |---|---|---|
 | `RATAHQ_SHELL_LISTEN` | yes | Listener, for example `127.0.0.1:8890` |
-| `RATAHQ_SHELL_BASE_URL` | yes | Public API edge origin; HTTPS except for loopback |
-| `RATAHQ_SHELL_TOKEN_AUDIENCE` | yes | Exact registered token URL, for example `https://ratahq.internal/api/v1/token` |
+| `RATAHQ_SHELL_BASE_URL` | yes | Public API edge origin, canonical form (`https://host[:port]`, `http` only for loopback); validated by `ratahq-consumer-client` itself |
+| `RATAHQ_SHELL_TOKEN_AUDIENCE` | yes | Exact registered token URL, for example `https://ratahq.internal/api/v1/token`; for an `https` base URL it must be that origin's own token endpoint |
 | `RATAHQ_SHELL_CREDENTIAL` | yes | Demo workload credential JSON |
-| `RATAHQ_EDGE_ROOT` | no | PEM for the exact private edge CA |
+| `RATAHQ_EDGE_ROOT` | no | PEM bundle (at least one certificate) of the private edge CA; replaces the web roots for API calls and the readiness probe alike |
 | `RATAHQ_SHELL_MANAGEMENT_BASE_URL` | no | Tunnel origin such as `http://127.0.0.1:18791`; enables operator role |
 | `RATAHQ_SHELL_OPERATOR_TOKEN_FILE` | with management URL | File containing one random secret of at least 16 bytes |
 | `RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS` | no | Upstream timeout; default 10, range 1 through 120 |
@@ -44,8 +44,12 @@ selection summaries by signal type, not rankings.
 | `RATAHQ_SHELL_TRUSTED_PROXY` | no | One IP address or DNS name (for example `caddy`) whose `X-Forwarded-For` keys the demo rate limit; unset trusts no proxy |
 
 Management URL and operator token file must be set together or not at all. Configuration is frozen
-at boot; malformed values refuse startup. The same private CA policy is used for ordinary API calls
-and the unauthenticated upstream readiness probe.
+at boot; malformed values refuse startup, naming the variable. Origins and the token audience are
+checked with the consumer client's own validators, so the shell refuses exactly what the client
+would; the management origin must also accept the configured audience (an `http` loopback tunnel
+may name the public edge; another `https` edge may not). The same private CA policy and transport
+rules (no redirects, no `HTTP(S)_PROXY`/`ALL_PROXY` from the environment) apply to ordinary API
+calls and to the unauthenticated upstream readiness probe.
 
 `RATAHQ_SHELL_DEMO_ROUTES=disabled` removes the unauthenticated workbench from the process: every
 `/demo/*` route and the workbench document `GET /` answer `404 not-found` (they are not routed), so

@@ -15,12 +15,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use ratahq_consumer_client::ConsumerClient;
+use ratahq_consumer_client::{ConsumerClient, load_edge_roots};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     client_ip::{TrustedProxies, client_key},
-    config::{DemoRoutes, ShellConfig, TrustedProxy},
+    config::{ConfigError, DemoRoutes, ShellConfig, TrustedProxy},
     console::{Console, EventBody, EventLevel, Sample, SampleTargets},
     demo,
     error::problem_response,
@@ -88,15 +88,11 @@ impl ShellState {
         demo_routes: DemoRoutes,
         trusted_proxy: TrustedProxy,
     ) -> Result<Self, &'static str> {
-        let public_client = Arc::new(
-            config
-                .public_client()
-                .map_err(|_| "upstream client failed")?,
-        );
+        let public_client = Arc::new(config.public_client().map_err(client_refusal)?);
         let management_client = config
             .management_client()
             .transpose()
-            .map_err(|_| "management client failed")?
+            .map_err(client_refusal)?
             .map(Arc::new);
         if management_client.is_some() != config.operator_token.is_some() {
             return Err("management and operator token must agree");
@@ -197,19 +193,36 @@ impl ShellState {
     }
 }
 
+/// Startup refusal naming the variable a client construction failure is about.
+fn client_refusal(error: ConfigError) -> &'static str {
+    let (ConfigError::Invalid(name) | ConfigError::Missing(name)) = error;
+    match name {
+        "RATAHQ_SHELL_BASE_URL" => "RATAHQ_SHELL_BASE_URL is invalid",
+        "RATAHQ_SHELL_TOKEN_AUDIENCE" => "RATAHQ_SHELL_TOKEN_AUDIENCE is invalid",
+        "RATAHQ_SHELL_MANAGEMENT_BASE_URL" => "RATAHQ_SHELL_MANAGEMENT_BASE_URL is invalid",
+        "RATAHQ_EDGE_ROOT" => "RATAHQ_EDGE_ROOT is invalid",
+        _ => "upstream client failed",
+    }
+}
+
+/// The unauthenticated readiness probe gets the same transport policy as the consumer client:
+/// no redirects, no ambient HTTP(S)_PROXY/ALL_PROXY (a proxy could answer `/readyz` for the
+/// edge), and `RATAHQ_EDGE_ROOT` loaded as a bounded PEM bundle with at least one certificate
+/// that replaces the built-in roots.
 fn readiness_client(
     timeout: std::time::Duration,
 ) -> Result<reqwest::blocking::Client, &'static str> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
     if let Some(path) = std::env::var_os("RATAHQ_EDGE_ROOT") {
-        let pem = std::fs::read(path).map_err(|_| "upstream readiness client failed")?;
-        let root =
-            reqwest::Certificate::from_pem(&pem).map_err(|_| "upstream readiness client failed")?;
-        builder = builder
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(root);
+        let roots = load_edge_roots(std::path::Path::new(&path))
+            .map_err(|_| "RATAHQ_EDGE_ROOT is invalid")?;
+        builder = builder.tls_built_in_root_certs(false);
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
     }
     builder
         .build()
@@ -1024,6 +1037,182 @@ mod tests {
         .await;
         let limited = requests_until_limited(&client, &base, rotating).await;
         assert!(limited.is_some(), "an untrusted peer chose its own bucket");
+    }
+
+    /// Public self-signed test roots (private keys discarded). Only their parse matters.
+    const TEST_ROOT_ONE: &str = "-----BEGIN CERTIFICATE-----\nMIIBtDCCAVugAwIBAgIUHOCJNZxQaUVajvHUOVnr0sf6BCcwCgYIKoZIzj0EAwIw\nMDEuMCwGA1UEAwwlcmF0YWhxLWNvbnN1bWVyLWNsaWVudCB0ZXN0IGVkZ2Ugcm9v\ndDAeFw0yNjA5MjMyMTMwMzZaFw0zNjA5MjAyMTMwMzZaMDAxLjAsBgNVBAMMJXJh\ndGFocS1jb25zdW1lci1jbGllbnQgdGVzdCBlZGdlIHJvb3QwWTATBgcqhkjOPQIB\nBggqhkjOPQMBBwNCAASnY1XoRE2iVMQnfhBBwZy8dGCPJYc+iQzJgjWrj+/aIXpu\nvl8VAKnPk4PXPOrOyqKKdm4vpWPRV92LSD9MhsL1o1MwUTAdBgNVHQ4EFgQUt0G7\nQJBxpMe1+jdYKPGyNzvg58UwHwYDVR0jBBgwFoAUt0G7QJBxpMe1+jdYKPGyNzvg\n58UwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBZwlWDRCkYoFhY\nn1ZaLpTMxRQ770es55Ra9s7cVJp1HwIgUdG5Kdp4dBDKyH9P0nDD9N13/iiO71MF\ntTeR/90sCfw=\n-----END CERTIFICATE-----\n";
+    const TEST_ROOT_TWO: &str = "-----BEGIN CERTIFICATE-----\nMIIBqjCCAU+gAwIBAgIUSjc6nX37YeH+beQHIUyffJ5avGIwCgYIKoZIzj0EAwIw\nKjEoMCYGA1UEAwwfcmF0YWhxLXNoZWxsIHRlc3QgZWRnZSByb290IHR3bzAeFw0y\nNjA5MjMyMTUxMjNaFw0zNjA5MjAyMTUxMjNaMCoxKDAmBgNVBAMMH3JhdGFocS1z\naGVsbCB0ZXN0IGVkZ2Ugcm9vdCB0d28wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAAQ66QJtIKAYO+5WDPYbSIxGU4pev5ucVVyS2y4Or72atZ4SJ2p2rhLVdm5Khl9B\nv7SyVOPt7xzknAtxh7zvX67yo1MwUTAdBgNVHQ4EFgQU67odMry7+6+QqMmMktVO\nuT+THp0wHwYDVR0jBBgwFoAU67odMry7+6+QqMmMktVOuT+THp0wDwYDVR0TAQH/\nBAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA60Mdth6XczJwW6zOgXG9ioMJc0nF\nxfRC7xXxVF6d9BoCIQCr3DZ0RhkzZUWZ4VngtjzR3w96ujrv4vx1G8YRaa2MNQ==\n-----END CERTIFICATE-----\n";
+
+    /// Marks the child process spawned by [`run_isolated_child`]; child tests no-op without it.
+    const ISOLATED_CHILD: &str = "RATAHQ_SHELL_ISOLATED_CHILD";
+
+    /// Re-run one `#[ignore]`d test of this binary in a child process with `env` applied, so
+    /// process-global variables (proxies, edge root) never leak into sibling tests.
+    fn run_isolated_child(test: &str, env: &[(&str, String)]) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            test,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "RATAHQ_EDGE_ROOT",
+        ] {
+            command.env_remove(name);
+        }
+        command.env(ISOLATED_CHILD, "1");
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "isolated child {test} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    fn is_isolated_child() -> bool {
+        std::env::var_os(ISOLATED_CHILD).is_some()
+    }
+
+    /// The readiness probe is unauthenticated, so a proxy from the environment could answer
+    /// `/readyz` for the edge. It must never be consulted.
+    #[test]
+    fn readiness_probe_ignores_environment_proxies() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        run_isolated_child(
+            "app::tests::isolated_child_readiness_ignores_proxy",
+            &[
+                ("HTTP_PROXY", proxy_url.clone()),
+                ("http_proxy", proxy_url.clone()),
+                ("HTTPS_PROXY", proxy_url.clone()),
+                ("https_proxy", proxy_url.clone()),
+                ("ALL_PROXY", proxy_url.clone()),
+                ("all_proxy", proxy_url),
+            ],
+        );
+        match proxy.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("the environment proxy received a connection: {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "runs only as the isolated child of readiness_probe_ignores_environment_proxies"]
+    fn isolated_child_readiness_ignores_proxy() {
+        if !is_isolated_child() {
+            return;
+        }
+        let client = readiness_client(Duration::from_secs(2)).unwrap();
+        // Nothing listens on port 1: without a proxy the probe fails to connect. Through the
+        // proxy it would have reached the parent's listener instead.
+        assert!(client.get("http://127.0.0.1:1/readyz").send().is_err());
+        assert!(client.get("http://example.test/readyz").send().is_err());
+    }
+
+    /// RATAHQ_EDGE_ROOT is loaded exactly as the consumer client loads it: a PEM bundle with at
+    /// least one certificate, so a multi-root bundle works and an empty or garbage file refuses.
+    #[test]
+    fn readiness_edge_root_is_a_bundle_with_at_least_one_certificate() {
+        let directory = std::env::temp_dir().join(format!(
+            "ratahq-shell-edge-root-{}-{}",
+            std::process::id(),
+            crate::config::generate_idempotency_key().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let bundle = format!("{TEST_ROOT_ONE}{TEST_ROOT_TWO}");
+        let cases: [(&str, &[u8], &str); 5] = [
+            ("one.pem", TEST_ROOT_ONE.as_bytes(), "ok"),
+            ("bundle.pem", bundle.as_bytes(), "ok"),
+            ("empty.pem", b"", "invalid"),
+            ("garbage.pem", b"not a certificate\n", "invalid"),
+            (
+                "key-only.pem",
+                b"-----BEGIN PRIVATE KEY-----\naGVsbG8gd29ybGQ=\n-----END PRIVATE KEY-----\n",
+                "invalid",
+            ),
+        ];
+        for (name, bytes, expect) in cases {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            run_isolated_child(
+                "app::tests::isolated_child_readiness_edge_root",
+                &[
+                    ("RATAHQ_EDGE_ROOT", path.to_string_lossy().into_owned()),
+                    ("RATAHQ_TEST_EDGE_ROOT_EXPECT", expect.to_owned()),
+                ],
+            );
+        }
+        run_isolated_child(
+            "app::tests::isolated_child_readiness_edge_root",
+            &[
+                (
+                    "RATAHQ_EDGE_ROOT",
+                    directory.join("absent.pem").to_string_lossy().into_owned(),
+                ),
+                ("RATAHQ_TEST_EDGE_ROOT_EXPECT", "invalid".to_owned()),
+            ],
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs only as the isolated child of readiness_edge_root_is_a_bundle_with_at_least_one_certificate"]
+    fn isolated_child_readiness_edge_root() {
+        if !is_isolated_child() {
+            return;
+        }
+        let outcome = readiness_client(Duration::from_secs(1));
+        match std::env::var("RATAHQ_TEST_EDGE_ROOT_EXPECT")
+            .unwrap()
+            .as_str()
+        {
+            "ok" => assert!(outcome.is_ok(), "{:?}", outcome.err()),
+            "invalid" => assert_eq!(outcome.err(), Some("RATAHQ_EDGE_ROOT is invalid")),
+            other => panic!("unknown expectation {other}"),
+        }
+    }
+
+    #[test]
+    fn client_construction_failures_name_the_wrong_variable() {
+        let credential = Credential::generate("client-one", "key-one").unwrap();
+        let public = credential.public().unwrap();
+        // Built directly (bypassing ShellConfig::build) so the client itself is what refuses.
+        let config = ShellConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            base_url: "https://ratahq.internal".to_owned(),
+            token_audience: "https://elsewhere.internal/api/v1/token".to_owned(),
+            credential,
+            client_id: public.client_id,
+            key_id: public.key_id,
+            management_base_url: None,
+            operator_token: None,
+            http_timeout: Duration::from_millis(250),
+        };
+        assert_eq!(
+            config.public_client().err(),
+            Some(crate::config::ConfigError::Invalid(
+                "RATAHQ_SHELL_TOKEN_AUDIENCE"
+            ))
+        );
+        assert_eq!(
+            ShellState::from_config(&config).err(),
+            Some("RATAHQ_SHELL_TOKEN_AUDIENCE is invalid")
+        );
     }
 
     #[test]

@@ -3,9 +3,10 @@
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-use ratahq_consumer_client::{ConsumerClient, Credential};
+use ratahq_consumer_client::{
+    ConsumerClient, Credential, Error as ClientError, validate_origin, validate_token_audience_for,
+};
 use subtle::ConstantTimeEq;
-use url::Url;
 
 const DEFAULT_HTTP_TIMEOUT_SECONDS: u64 = 10;
 const MAX_HTTP_TIMEOUT_SECONDS: u64 = 120;
@@ -115,9 +116,11 @@ impl ShellConfig {
         let listen: SocketAddr = listen_raw
             .parse()
             .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_LISTEN"))?;
-        validate_origin_like(base_url)
-            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_BASE_URL"))?;
-        validate_token_audience_like(token_audience)
+        // The consumer client's own validators, not a mirror of them: config refuses exactly
+        // what `ConsumerClient::new` would, and names the variable that is wrong.
+        let base_origin =
+            validate_origin(base_url).map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_BASE_URL"))?;
+        validate_token_audience_for(&base_origin, token_audience)
             .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_TOKEN_AUDIENCE"))?;
 
         if management_base_url.is_some() != operator_token_file.is_some() {
@@ -126,7 +129,11 @@ impl ShellConfig {
             ));
         }
         if let Some(url) = management_base_url {
-            validate_origin_like(url)
+            // The management client reuses the public token audience, so the management origin
+            // must accept it too (an http loopback tunnel may; another https edge may not).
+            let management_origin = validate_origin(url)
+                .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_MANAGEMENT_BASE_URL"))?;
+            validate_token_audience_for(&management_origin, token_audience)
                 .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_MANAGEMENT_BASE_URL"))?;
         }
         let operator_token = match operator_token_file {
@@ -174,7 +181,7 @@ impl ShellConfig {
             self.credential.clone(),
             self.http_timeout,
         )
-        .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_BASE_URL"))
+        .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_BASE_URL"))
     }
 
     /// Upstream client for the management origin over the SSH tunnel. The
@@ -189,9 +196,19 @@ impl ShellConfig {
                 self.credential.clone(),
                 self.http_timeout,
             )
-            .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_MANAGEMENT_BASE_URL")),
+            .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_MANAGEMENT_BASE_URL")),
         )
     }
+}
+
+/// Name the variable a `ConsumerClient::new` refusal is about, instead of blaming the origin for
+/// every failure (a bad audience or edge root is not a bad base URL).
+fn client_config_error(error: &ClientError, origin_variable: &'static str) -> ConfigError {
+    ConfigError::Invalid(match error {
+        ClientError::InvalidTokenAudience => "RATAHQ_SHELL_TOKEN_AUDIENCE",
+        ClientError::InvalidEdgeRoot => "RATAHQ_EDGE_ROOT",
+        _ => origin_variable,
+    })
 }
 
 /// Whether the unauthenticated `/demo/*` workbench routes (and the workbench document `GET /`)
@@ -300,44 +317,6 @@ fn read_operator_token(path: &str) -> Result<Vec<u8>, ConfigError> {
     Ok(trimmed.to_vec())
 }
 
-/// Mirror of the consumer client's origin policy (https everywhere, http
-/// only for loopback) so config refuses exactly what the client would.
-fn validate_origin_like(input: &str) -> Result<(), ()> {
-    let mut url = Url::parse(input).map_err(|_| ())?;
-    if url.username() != ""
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-    {
-        return Err(());
-    }
-    let host = url.host_str().ok_or(())?;
-    let loopback = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        return Err(());
-    }
-    url.set_path("/");
-    Ok(())
-}
-
-fn validate_token_audience_like(input: &str) -> Result<(), ()> {
-    let url = Url::parse(input).map_err(|_| ())?;
-    if url.scheme() != "https"
-        || url.username() != ""
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/api/v1/token"
-    {
-        return Err(());
-    }
-    Ok(())
-}
-
 /// Compare two secrets with `subtle::ConstantTimeEq`.
 ///
 /// Length mismatch returns false immediately (length is not a secret here). The selected
@@ -389,6 +368,94 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    fn build_with(
+        base_url: &str,
+        token_audience: &str,
+        management_base_url: Option<&str>,
+    ) -> Result<ShellConfig, ConfigError> {
+        let directory = std::env::temp_dir().join(format!(
+            "ratahq-shell-config-{}-{}",
+            std::process::id(),
+            generate_idempotency_key().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let credential_path = directory.join("credential.json");
+        Credential::generate("client-one", "key-one")
+            .unwrap()
+            .save_new(&credential_path)
+            .unwrap();
+        let token_path = directory.join("operator-token");
+        std::fs::write(&token_path, "operator-token-0123456789").unwrap();
+        let token = token_path.to_string_lossy().into_owned();
+        let outcome = ShellConfig::build(
+            "127.0.0.1:8890",
+            base_url,
+            token_audience,
+            &credential_path.to_string_lossy(),
+            management_base_url,
+            management_base_url.map(|_| token.as_str()),
+            None,
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+        outcome
+    }
+
+    /// Config refuses exactly what the consumer client refuses, at boot, naming the variable.
+    #[test]
+    fn origins_and_audience_use_the_consumer_client_rules() {
+        const AUDIENCE: &str = "https://ratahq.internal/api/v1/token";
+        assert!(build_with("https://ratahq.internal", AUDIENCE, None).is_ok());
+        assert!(build_with("https://ratahq.internal/", AUDIENCE, None).is_ok());
+        // An http loopback origin (tunnel) may name the public edge it reaches.
+        assert!(build_with("http://127.0.0.1:18791", AUDIENCE, None).is_ok());
+        for non_canonical in [
+            "https://RATAHQ.internal",
+            "https://ratahq.internal:443",
+            "https:ratahq.internal",
+            "https://@ratahq.internal",
+            "https://ratahq.internal/./",
+            " https://ratahq.internal",
+            "http://ratahq.internal",
+        ] {
+            assert_eq!(
+                build_with(non_canonical, AUDIENCE, None).err(),
+                Some(ConfigError::Invalid("RATAHQ_SHELL_BASE_URL")),
+                "{non_canonical:?}"
+            );
+        }
+        // An https origin's audience must be that origin's own token endpoint.
+        for foreign in [
+            "https://elsewhere.internal/api/v1/token",
+            "https://ratahq.internal:8443/api/v1/token",
+            "https://RATAHQ.internal/api/v1/token",
+        ] {
+            assert_eq!(
+                build_with("https://ratahq.internal", foreign, None).err(),
+                Some(ConfigError::Invalid("RATAHQ_SHELL_TOKEN_AUDIENCE")),
+                "{foreign:?}"
+            );
+        }
+        // The management client reuses the audience: a loopback tunnel may, another https
+        // edge may not.
+        assert!(
+            build_with(
+                "https://ratahq.internal",
+                AUDIENCE,
+                Some("http://127.0.0.1:18791")
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            build_with(
+                "https://ratahq.internal",
+                AUDIENCE,
+                Some("https://management.internal")
+            )
+            .err(),
+            Some(ConfigError::Invalid("RATAHQ_SHELL_MANAGEMENT_BASE_URL"))
+        );
+    }
 
     #[test]
     fn trusted_proxy_is_one_explicit_address_or_name() {
