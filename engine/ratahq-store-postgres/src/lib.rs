@@ -76,7 +76,8 @@
 //!   only cooperative writer.
 //!
 //! [`PostgresStore::check_runtime_readiness`] verifies that the serving role has only SELECT on
-//! the migration ledger and the bounded DML its tables require. Deployment must still ensure no
+//! the migration ledger and the bounded DML its tables require, at table and column level, is a
+//! member of no other role, and cannot CREATE in the database. Deployment must still ensure no
 //! separate role or direct SQL tool writes these rows; the fence protects cooperative writers,
 //! not a database owner that deliberately bypasses it.
 //!
@@ -305,6 +306,33 @@ impl PostgresStore {
                         .to_owned(),
             });
         }
+        // Privilege functions only see what the login itself holds (or inherits). A NOINHERIT
+        // member can still `SET ROLE` and act with another role's privileges, so any membership
+        // refuses.
+        let member_of_role: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_auth_members AS membership \
+             JOIN pg_roles AS login ON login.oid = membership.member \
+             WHERE login.rolname = current_user)",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+        if member_of_role {
+            return Err(StoreError::Backend {
+                reason: "runtime readiness refused: role is a member of another role".to_owned(),
+            });
+        }
+        let database_create: bool = sqlx::query_scalar(
+            "SELECT has_database_privilege(current_user, current_database(), 'CREATE')",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(readiness_error)?;
+        if database_create {
+            return Err(StoreError::Backend {
+                reason: "runtime readiness refused: database must not grant CREATE".to_owned(),
+            });
+        }
 
         const TABLE_PRIVILEGES: &[&str] = &[
             "SELECT",
@@ -315,6 +343,9 @@ impl PostgresStore {
             "REFERENCES",
             "TRIGGER",
         ];
+        // Privileges PostgreSQL can also grant per column. `has_table_privilege` ignores column
+        // grants, so `UPDATE (record_bytes)` on the ledger would otherwise pass the table check.
+        const COLUMN_PRIVILEGES: &[&str] = &["SELECT", "INSERT", "UPDATE", "REFERENCES"];
         let schema_usage: bool = sqlx::query_scalar(
             "SELECT has_schema_privilege(current_user, current_schema(), 'USAGE')",
         )
@@ -362,6 +393,16 @@ impl PostgresStore {
                         },
                     });
                 }
+                if !required
+                    && COLUMN_PRIVILEGES.contains(privilege)
+                    && has_any_column_privilege(&mut transaction, table, privilege).await?
+                {
+                    return Err(StoreError::Backend {
+                        reason: format!(
+                            "runtime readiness refused: forbidden column {privilege} on {table}"
+                        ),
+                    });
+                }
             }
         }
         for function in [
@@ -403,6 +444,11 @@ impl PostgresStore {
             .await
             .map_err(readiness_error)?;
             migrations_extra |= granted;
+            if COLUMN_PRIVILEGES.contains(&privilege) {
+                migrations_extra |=
+                    has_any_column_privilege(&mut transaction, "_sqlx_migrations", privilege)
+                        .await?;
+            }
         }
         if !migrations_select || migrations_extra {
             return Err(StoreError::Backend {
@@ -459,6 +505,20 @@ impl PostgresStore {
         transaction.commit().await?;
         Ok(value)
     }
+}
+
+/// True when the current role holds `privilege` on `table` or on any of its columns.
+async fn has_any_column_privilege(
+    connection: &mut PgConnection,
+    table: &str,
+    privilege: &str,
+) -> Result<bool, StoreError> {
+    sqlx::query_scalar("SELECT has_any_column_privilege(current_user, $1, $2)")
+        .bind(table)
+        .bind(privilege)
+        .fetch_one(connection)
+        .await
+        .map_err(readiness_error)
 }
 
 fn readiness_error(error: sqlx::Error) -> StoreError {
