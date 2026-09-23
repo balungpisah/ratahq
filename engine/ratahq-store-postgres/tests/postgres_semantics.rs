@@ -1060,12 +1060,19 @@ async fn runtime_readiness_refuses_definer_functions_ownership_temporary_and_mai
             .await
             .unwrap();
     let cases: Vec<(&'static str, Vec<String>, Vec<String>)> = vec![
+        // The definer functions are executable by this test's runtime role only, never PUBLIC:
+        // readiness checks every function in the database, so a PUBLIC-executable one would
+        // refuse readiness in unrelated tests running concurrently against the same database.
         (
-            "PUBLIC-executable SECURITY DEFINER function in the schema",
-            vec![format!(
-                "CREATE FUNCTION \"{schema}\".wipe() RETURNS void LANGUAGE sql \
-                 SECURITY DEFINER AS 'DELETE FROM \"{schema}\".journal'"
-            )],
+            "runtime-executable SECURITY DEFINER function in the schema",
+            vec![
+                format!(
+                    "CREATE FUNCTION \"{schema}\".wipe() RETURNS void LANGUAGE sql \
+                     SECURITY DEFINER AS 'DELETE FROM \"{schema}\".journal'"
+                ),
+                format!("REVOKE ALL ON FUNCTION \"{schema}\".wipe() FROM PUBLIC"),
+                format!("GRANT EXECUTE ON FUNCTION \"{schema}\".wipe() TO \"{role}\""),
+            ],
             vec![format!("DROP FUNCTION \"{schema}\".wipe()")],
         ),
         (
@@ -1077,6 +1084,8 @@ async fn runtime_readiness_refuses_definer_functions_ownership_temporary_and_mai
                     "CREATE FUNCTION \"{other_schema}\".wipe() RETURNS void LANGUAGE sql \
                      SECURITY DEFINER AS 'DELETE FROM \"{schema}\".journal'"
                 ),
+                format!("REVOKE ALL ON FUNCTION \"{other_schema}\".wipe() FROM PUBLIC"),
+                format!("GRANT EXECUTE ON FUNCTION \"{other_schema}\".wipe() TO \"{role}\""),
             ],
             vec![format!("DROP SCHEMA \"{other_schema}\" CASCADE")],
         ),

@@ -80,6 +80,8 @@ runs periodically. It also refuses column-level grants of forbidden privileges (
 PostgreSQL 17 `MAINTAIN`), database-level `CREATE` or `TEMPORARY`, ownership of any object,
 membership in any other role (reachable through `SET ROLE` even when NOINHERIT), and EXECUTE on
 any function beyond the two named invoker functions, including any SECURITY DEFINER function.
+An owner, superuser, or otherwise overprivileged runtime login refuses startup and must leave
+the configured operator's durable state absent.
 Serving sessions run with `statement_timeout=15s`, `lock_timeout=2s` and
 `idle_in_transaction_session_timeout=10s`; a timeout (SQLSTATE 57014, 55P03 or 25P03) is not
 retried and fails the operation closed.
@@ -90,8 +92,7 @@ period following a burst, that DELETE could exceed `statement_timeout` and refus
 for the operator until the backlog is removed out of band. A bounded per-write prune is not a
 drop-in fix: the adapter's idempotency-key lookup and operation-id uniqueness see rows
 regardless of age, so lagging deletion would diverge from the in-memory reference contract. Measure the backlog
-bound before relying on this path at volume. An owner, superuser, or otherwise overprivileged runtime login refuses
-startup and must leave the configured operator's durable state absent.
+bound before relying on this path at volume.
 
 Immutable contribution rows remain SELECT/INSERT-only. The current projection pointer permits
 UPDATE but not DELETE; partitions permit SELECT/INSERT; exact temporal counts and eligible-page
@@ -126,7 +127,8 @@ non-replayable POST on a connection the process is closing and return 502. The t
 TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two
 30-second service-lock waits) and at most 512 run at once; beyond either bound the request
 receives 503 `dependency-unavailable`. The request body must arrive within 15 seconds of
-admission; a body still arriving then is refused as 400 `malformed-request` and frees its slot.
+admission; a body still arriving then is refused as 503 `dependency-unavailable` (too slow, not
+malformed, so retryable) and frees its slot.
 Probes (`/healthz`, `/readyz`, `/metrics`) are outside these bounds.
 A handler cut off during a durable commit leaves the service poisoned and the process exits for
 restart, as any cancellation at that point does.
@@ -297,7 +299,10 @@ service-owned retention policy bounds token/assertion and operation state while 
 horizon at least the complete accepted idempotency window. Cleanup is part of the same atomic
 service/operation publication; operators must not manually delete rows to meet a storage target.
 
-Restore into a new isolated database, never over the source. Apply no ad-hoc row edits. Start
+Restore into a new isolated database, never over the source. Apply no ad-hoc row edits.
+Re-apply `deploy/sql/least-privilege.sql.example` to the restored database before starting the
+runtime: a database made with `createdb` grants PUBLIC `TEMPORARY`, which runtime readiness
+refuses (`scripts/development/rehearse-restore.sh` already does this). Start
 the exact compatible image with ingress disabled and references whose digests match the
 restored authority. The instance must verify migrations and sealed state before readiness.
 Run deterministic read/retry/conflict/isolation checks, stop it gracefully, restart it, and

@@ -32,11 +32,13 @@ Residual risks:
 - JSON Schema `maxLength: 128` counts characters; the runtime bound is 128 bytes, the same
   convention already used for `receipt`.
 
-Follow-up after independent review (CHANGES_REQUESTED on the commits above; logic approved),
-committed on top of `33824d1`:
+Follow-up after independent review (CHANGES_REQUESTED on the commits above; logic approved):
+d3559a7, 7cd6441, 9aa6ed0, 44d46f2, 7366bdd (parent 4cbad46), then a second review round (see
+the end of this record).
 
-- A request body must arrive within 15 s of admission, or it gets 400 `malformed-request` and
-  its admission slot is released. Before this, 512 slow-body clients could hold every slot for
+- A request body must arrive within 15 s of admission, or it gets 503 `dependency-unavailable`
+  (changed from 400 in the second round: too slow is not malformed) and its admission slot is
+  released. Before this, 512 slow-body clients could hold every slot for
   the whole 90 s request timeout. Test: `slow_request_bodies_are_cut_off_at_the_body_read_deadline`.
 - HTTP keep-alive is off on the API listener (`Connection: close`). hyper's header-read timer
   also closes idle kept-alive connections after 10 s, which would race a pooling proxy.
@@ -45,3 +47,16 @@ committed on top of `33824d1`:
 - If the OS RNG fails, request ids fall back to a SHA-256 hash of a counter and the clock,
   never the raw counter. Test: `request_id_fallback_without_the_rng_is_not_a_counter`.
 - The runbook's read-path paragraph now limits the snapshot-revision check to Passport reads.
+
+Store follow-up (same night, separate worker): 1663100 and b427db6 make runtime readiness refuse
+EXECUTE on SECURITY DEFINER or non-migration functions, PostgreSQL 17 `MAINTAIN`, ownership of any
+object or schema, and database `TEMPORARY`; add an end-to-end test of the serving-session bounds;
+correct the superuser-access and timeout wording; and record OPERATIONS-RETENTION-UNBATCHED in
+`operations/production-consumer-v1.md`.
+
+Second review round (CHANGES_REQUESTED, production code approved): the slow-body refusal became
+503; the new definer-function readiness test grants EXECUTE only to its own runtime role, so it
+cannot refuse readiness in concurrently running tests; the runbook's readiness sentence was put
+back in its paragraph and the restore steps now re-apply the least-privilege grants. PostgreSQL-
+backed tests for the store follow-up were not run locally (Docker Desktop failed after the disk
+filled); CI's postgres-backed jobs are the evidence for them.
