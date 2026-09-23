@@ -676,6 +676,37 @@ impl ClientAuthAuthority {
         self.authenticate(request, &registration, now)
     }
 
+    /// Read-only filter run before a token exchange is staged. It performs every check
+    /// `authenticate_registered` does except replay capacity and the replay insert, and mutates
+    /// nothing, so a forged or replayed assertion is refused without sealing service state.
+    /// It is not authority: the staged exchange repeats every check.
+    pub(crate) fn preverify_registered(
+        &self,
+        request: ClientAssertionRequest<'_>,
+        now: u64,
+    ) -> Result<(), ClientAuthError> {
+        if now < self.state.clock_high_water_unix_seconds {
+            return Err(ClientAuthError::ClockRollback);
+        }
+        self.retention_policy()?;
+        let registration = self
+            .state
+            .registrations
+            .get(request.client_id)
+            .ok_or(ClientAuthError::UnknownClient)?;
+        let claims = verify_assertion(&request, registration, now)?;
+        // `authenticate_registered` purges expired replay records before its lookup.
+        if self
+            .state
+            .replay
+            .get(&replay_key(&registration.client_id, &claims.jti))
+            .is_some_and(|replay| replay.expires_at > now)
+        {
+            return Err(ClientAuthError::AssertionReplay);
+        }
+        Ok(())
+    }
+
     fn retention_policy(&self) -> Result<&RetentionPolicy, ClientAuthError> {
         self.state
             .retention_policy
@@ -837,60 +868,7 @@ impl ClientAuthAuthority {
                 .retain(|_, replay| replay.expires_at > now);
             self.state.tokens.retain(|_, token| token.expires_at > now);
         }
-        validate_registration(registered)?;
-        if request.client_assertion_type != CLIENT_ASSERTION_TYPE {
-            return Err(ClientAuthError::UnsupportedAssertionType);
-        }
-        if request.client_id != registered.client_id {
-            return Err(ClientAuthError::UnknownClient);
-        }
-        if !registered.enabled {
-            return Err(ClientAuthError::ClientDisabled);
-        }
-        if request.client_assertion.len() > MAX_ASSERTION_BYTES {
-            return Err(ClientAuthError::MalformedAssertion);
-        }
-
-        let mut segments = request.client_assertion.split('.');
-        let encoded_header = segments.next().ok_or(ClientAuthError::MalformedAssertion)?;
-        let encoded_claims = segments.next().ok_or(ClientAuthError::MalformedAssertion)?;
-        let encoded_signature = segments.next().ok_or(ClientAuthError::MalformedAssertion)?;
-        if segments.next().is_some()
-            || encoded_header.is_empty()
-            || encoded_claims.is_empty()
-            || encoded_signature.is_empty()
-        {
-            return Err(ClientAuthError::MalformedAssertion);
-        }
-
-        let header_bytes = decode_base64url(encoded_header)?;
-        let claims_bytes = decode_base64url(encoded_claims)?;
-        let header: StrictHeader =
-            serde_json::from_slice(&header_bytes).map_err(|_| ClientAuthError::InvalidHeader)?;
-        let claims: StrictClaims =
-            serde_json::from_slice(&claims_bytes).map_err(|_| ClientAuthError::InvalidClaims)?;
-
-        // EdDSA is the only registered profile. The untrusted header may only confirm it.
-        if header.alg != "EdDSA" {
-            return Err(ClientAuthError::AlgorithmMismatch);
-        }
-        if header.kid != registered.key_id {
-            return Err(ClientAuthError::KeyMismatch);
-        }
-        if header.typ.as_deref() != Some("JWT") {
-            return Err(ClientAuthError::InvalidHeader);
-        }
-
-        let key = VerifyingKey::from_bytes(&registered.verifying_key)
-            .map_err(|_| ClientAuthError::InvalidRegisteredKey)?;
-        let signature_bytes = decode_base64url(encoded_signature)?;
-        let signature = Signature::from_slice(&signature_bytes)
-            .map_err(|_| ClientAuthError::InvalidSignature)?;
-        let signing_input = format!("{encoded_header}.{encoded_claims}");
-        key.verify_strict(signing_input.as_bytes(), &signature)
-            .map_err(|_| ClientAuthError::InvalidSignature)?;
-
-        validate_claims(&claims, registered, now)?;
+        let claims = verify_assertion(&request, registered, now)?;
         let replay_key = replay_key(&registered.client_id, &claims.jti);
         if self.state.replay.contains_key(&replay_key) {
             return Err(ClientAuthError::AssertionReplay);
@@ -1291,6 +1269,71 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
             jti: jti.ok_or_else(|| de::Error::missing_field("jti"))?,
         })
     }
+}
+
+/// Every stateless check of one client assertion against its registration: registration shape,
+/// assertion type, client binding, enablement, bounded strict parse, the registered EdDSA key,
+/// `verify_strict`, and iss/sub/aud/jti/iat/exp. Replay state is the caller's concern.
+fn verify_assertion(
+    request: &ClientAssertionRequest<'_>,
+    registered: &RegisteredWorkloadClient,
+    now: u64,
+) -> Result<StrictClaims, ClientAuthError> {
+    validate_registration(registered)?;
+    if request.client_assertion_type != CLIENT_ASSERTION_TYPE {
+        return Err(ClientAuthError::UnsupportedAssertionType);
+    }
+    if request.client_id != registered.client_id {
+        return Err(ClientAuthError::UnknownClient);
+    }
+    if !registered.enabled {
+        return Err(ClientAuthError::ClientDisabled);
+    }
+    if request.client_assertion.len() > MAX_ASSERTION_BYTES {
+        return Err(ClientAuthError::MalformedAssertion);
+    }
+
+    let mut segments = request.client_assertion.split('.');
+    let encoded_header = segments.next().ok_or(ClientAuthError::MalformedAssertion)?;
+    let encoded_claims = segments.next().ok_or(ClientAuthError::MalformedAssertion)?;
+    let encoded_signature = segments.next().ok_or(ClientAuthError::MalformedAssertion)?;
+    if segments.next().is_some()
+        || encoded_header.is_empty()
+        || encoded_claims.is_empty()
+        || encoded_signature.is_empty()
+    {
+        return Err(ClientAuthError::MalformedAssertion);
+    }
+
+    let header_bytes = decode_base64url(encoded_header)?;
+    let claims_bytes = decode_base64url(encoded_claims)?;
+    let header: StrictHeader =
+        serde_json::from_slice(&header_bytes).map_err(|_| ClientAuthError::InvalidHeader)?;
+    let claims: StrictClaims =
+        serde_json::from_slice(&claims_bytes).map_err(|_| ClientAuthError::InvalidClaims)?;
+
+    // EdDSA is the only registered profile. The untrusted header may only confirm it.
+    if header.alg != "EdDSA" {
+        return Err(ClientAuthError::AlgorithmMismatch);
+    }
+    if header.kid != registered.key_id {
+        return Err(ClientAuthError::KeyMismatch);
+    }
+    if header.typ.as_deref() != Some("JWT") {
+        return Err(ClientAuthError::InvalidHeader);
+    }
+
+    let key = VerifyingKey::from_bytes(&registered.verifying_key)
+        .map_err(|_| ClientAuthError::InvalidRegisteredKey)?;
+    let signature_bytes = decode_base64url(encoded_signature)?;
+    let signature =
+        Signature::from_slice(&signature_bytes).map_err(|_| ClientAuthError::InvalidSignature)?;
+    let signing_input = format!("{encoded_header}.{encoded_claims}");
+    key.verify_strict(signing_input.as_bytes(), &signature)
+        .map_err(|_| ClientAuthError::InvalidSignature)?;
+
+    validate_claims(&claims, registered, now)?;
+    Ok(claims)
 }
 
 fn validate_claims(

@@ -22,7 +22,7 @@ use ratahq_service::{
     consumer::MANAGEMENT_SCOPE,
 };
 use ratahq_store::Store;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::{
     auth::BearerToken,
@@ -43,6 +43,10 @@ pub const MAX_COMMAND_BODY_BYTES: usize = 1024 * 1024;
 /// Bound on waiting for the one owning-service mutex. Authorization time is sampled only after
 /// this wait succeeds, so a queued request cannot use a pre-wait clock.
 pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// Unauthenticated token exchanges admitted at once; each queues on the one owning-service mutex.
+/// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
+/// instead of queueing unbounded work ahead of authenticated requests.
+pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
 
 /// Closed supported-consumer problem vocabulary. Operator-shell-only `ApiError` variants are
 /// deliberately absent. The middleware, contract checker, and mapping tests all consume this
@@ -116,6 +120,7 @@ pub struct ConsumerAppState<S: Store> {
     service: Arc<Mutex<PersistedService<S>>>,
     problem_base: security::ProblemTypeBase,
     lock_wait: Duration,
+    token_exchanges: Arc<Semaphore>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -126,6 +131,7 @@ impl<S: Store> ConsumerAppState<S> {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait: SERVICE_LOCK_WAIT,
+            token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -141,6 +147,7 @@ impl<S: Store> ConsumerAppState<S> {
             service,
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait: SERVICE_LOCK_WAIT,
+            token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -161,8 +168,14 @@ impl<S: Store> ConsumerAppState<S> {
             service: Arc::new(Mutex::new(service)),
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait,
+            token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             test_unix_now: Some(unix_now),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token_exchange_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.token_exchanges)
     }
 
     /// Acquire the owning-service mutex, then sample the trusted clock immediately before the
@@ -196,6 +209,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             service: Arc::clone(&self.service),
             problem_base: self.problem_base.clone(),
             lock_wait: self.lock_wait,
+            token_exchanges: Arc::clone(&self.token_exchanges),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -287,6 +301,13 @@ async fn exchange_token<S: Store>(
             detail: "client authentication refused".to_owned(),
         });
     }
+    let _admitted = Arc::clone(&state.token_exchanges)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::TypedRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: ClientAuthError::TokenCapacity.code(),
+            detail: "credential issuance capacity is exhausted".to_owned(),
+        })?;
     let assertion_type = request.client_assertion_type;
     let client_id = request.client_id;
     let assertion = request.client_assertion;
@@ -295,6 +316,19 @@ async fn exchange_token<S: Store>(
     let entropy =
         TokenEntropy::from_csprng(entropy).map_err(|_| ApiError::DependencyUnavailable)?;
     let (mut service, now) = state.lock_for_authorized_now().await?;
+    // Cheap read-only filter: a forged, replayed, or unknown-client assertion is refused here
+    // without sealing and reinstalling the whole service state inside commit. The commit below
+    // remains the authority and repeats every check.
+    service
+        .preverify_client_assertion(
+            ClientAssertionRequest {
+                client_id: &client_id,
+                client_assertion_type: &assertion_type,
+                client_assertion: &assertion,
+            },
+            now,
+        )
+        .map_err(map_token_error)?;
     let outcome = service
         .commit(move |owner| {
             owner.exchange_client_assertion(

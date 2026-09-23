@@ -3026,3 +3026,68 @@ async fn operation_read_through_another_kind_is_absent_not_unreadable() {
     assert!(matches!(wrong_kind, Ok(None)), "{wrong_kind:?}");
     assert!(!service.is_poisoned());
 }
+
+#[tokio::test]
+async fn token_exchange_preverification_is_read_only_and_matches_commit_refusals() {
+    let mut service = initialized().await;
+    fn request<'a>(client: &'a str, assertion: &'a str) -> ClientAssertionRequest<'a> {
+        ClientAssertionRequest {
+            client_id: client,
+            client_assertion_type: CLIENT_ASSERTION_TYPE,
+            client_assertion: assertion,
+        }
+    }
+    let valid = &jwt(MANAGEMENT_CLIENT, "management-key", 11, "preverify-valid");
+    let forged = &jwt(MANAGEMENT_CLIENT, "management-key", 99, "preverify-forged");
+    let wrong_kid = &jwt(MANAGEMENT_CLIENT, "other-key", 11, "preverify-kid");
+    let checkpoint = service.seal_state().unwrap().to_bytes().unwrap();
+    for (label, candidate, at) in [
+        ("forged", request(MANAGEMENT_CLIENT, forged), NOW),
+        ("wrong-kid", request(MANAGEMENT_CLIENT, wrong_kid), NOW),
+        (
+            "unknown-client",
+            request("client-never-registered", valid),
+            NOW,
+        ),
+        ("malformed", request(MANAGEMENT_CLIENT, "not.a.jwt"), NOW),
+        ("expired", request(MANAGEMENT_CLIENT, valid), NOW + 121),
+    ] {
+        let refused = service.preverify_client_assertion(candidate, at);
+        assert!(
+            matches!(refused, Err(ServiceError::ClientAuth(_))),
+            "{label}: {refused:?}"
+        );
+    }
+    service
+        .preverify_client_assertion(request(MANAGEMENT_CLIENT, valid), NOW)
+        .unwrap();
+    // Pre-verification consumed nothing: the sealed state is byte-identical and the same
+    // assertion still exchanges exactly once.
+    assert_eq!(
+        service.seal_state().unwrap().to_bytes().unwrap(),
+        checkpoint
+    );
+    service
+        .commit(|owner| {
+            owner.exchange_client_assertion(
+                request(MANAGEMENT_CLIENT, valid),
+                TokenEntropy::from_csprng([93; 32]).unwrap(),
+                NOW,
+            )
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.preverify_client_assertion(request(MANAGEMENT_CLIENT, valid), NOW),
+        Err(ServiceError::ClientAuth(
+            ratahq_service::client_auth::ClientAuthError::AssertionReplay
+        ))
+    ));
+    // The replay record expires with the assertion, exactly as the committed purge treats it.
+    assert!(matches!(
+        service.preverify_client_assertion(request(MANAGEMENT_CLIENT, valid), NOW + 121),
+        Err(ServiceError::ClientAuth(
+            ratahq_service::client_auth::ClientAuthError::InvalidAssertionTime
+        ))
+    ));
+}
