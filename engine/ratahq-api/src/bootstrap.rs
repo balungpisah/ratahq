@@ -44,6 +44,7 @@ use ratahq_tenancy::{
 };
 use serde::Serialize;
 
+use crate::hex;
 use crate::runtime_config::{
     BootstrapReferences, CustodyBundle, FileReference, GenesisReference, ManagementBootstrap,
     PUBLIC_AUDIENCE, RuntimeConfigFile, canonical_public_origin,
@@ -279,14 +280,14 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         handle_derivation_key,
     ] = random_distinct_secrets::<7>()?;
     let custody = CustodyBundle {
-        identity_snapshot: hex(&identity_snapshot),
-        authn_snapshot: hex(&authn_snapshot),
-        authz_snapshot: hex(&authz_snapshot),
-        session_signing: hex(&session_signing),
-        directory_snapshot: hex(&directory_snapshot),
-        registry_snapshot: hex(&registry_snapshot),
+        identity_snapshot: hex::encode(&identity_snapshot),
+        authn_snapshot: hex::encode(&authn_snapshot),
+        authz_snapshot: hex::encode(&authz_snapshot),
+        session_signing: hex::encode(&session_signing),
+        directory_snapshot: hex::encode(&directory_snapshot),
+        registry_snapshot: hex::encode(&registry_snapshot),
         session_signing_key_id: format!("session-key-{suffix}"),
-        handle_derivation_key: hex(&handle_derivation_key),
+        handle_derivation_key: hex::encode(&handle_derivation_key),
     };
     let genesis_bytes = json_bytes(&genesis_plan)?;
     let management_bytes = json_bytes(&ManagementBootstrap::from(&initial_authority))?;
@@ -531,7 +532,7 @@ fn admission_policies(
         BTreeMap::from([(
             group,
             AuthorityGroup {
-                members: BTreeMap::from([(issuer, hex(verifying_key))]),
+                members: BTreeMap::from([(issuer, hex::encode(verifying_key))]),
             },
         )]),
         1,
@@ -594,7 +595,7 @@ fn random_hex<const N: usize>() -> Result<String, BootstrapError> {
     let mut bytes = [0_u8; N];
     getrandom::fill(&mut bytes)
         .map_err(|_| BootstrapError::new("cryptographic random generation failed"))?;
-    Ok(hex(&bytes))
+    Ok(hex::encode(&bytes))
 }
 
 fn random_distinct_secrets<const N: usize>() -> Result<[[u8; 32]; N], BootstrapError> {
@@ -610,17 +611,6 @@ fn random_distinct_secrets<const N: usize>() -> Result<[[u8; 32]; N], BootstrapE
         }
     }
     Ok(secrets)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(
-        String::with_capacity(bytes.len() * 2),
-        |mut output, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(output, "{byte:02x}");
-            output
-        },
-    )
 }
 
 fn domain<T, E>(result: Result<T, E>) -> Result<T, BootstrapError> {

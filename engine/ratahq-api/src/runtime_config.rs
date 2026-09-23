@@ -585,11 +585,5 @@ fn secret_error(label: &'static str) -> RuntimeConfigError {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut output = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
+    crate::hex::encode(&Sha256::digest(bytes))
 }

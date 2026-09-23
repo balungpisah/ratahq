@@ -7,6 +7,7 @@
 //! becomes ready. No operator token or maintenance capability enters HTTP state.
 
 mod bootstrap;
+mod hex;
 mod runtime_config;
 
 use std::{
