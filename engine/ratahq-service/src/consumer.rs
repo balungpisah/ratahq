@@ -45,6 +45,9 @@ const MAX_EVIDENCE: usize = 4_096;
 const MAX_DISPLAY_LABELS: usize = 2_048;
 const MAX_DISPLAY_BYTES: usize = 256 * 1024;
 const MAX_APPROVED_ONBOARDING_PACKAGES: usize = 256;
+/// Lifecycle events one claim may accumulate. Every event re-appends the whole claim row with its
+/// event-id list, so an unbounded history would grow each row towards the store's row cap.
+pub const MAX_LIFECYCLE_EVENTS_PER_CLAIM: usize = 64;
 
 /// Process-local startup configuration for the first management workload. It is not an HTTP
 /// request and is accepted exactly once, before any workload registration exists.
@@ -1373,7 +1376,7 @@ impl RataHqService {
             .as_ref()
             .map(decode_contribution_claim)
             .transpose()?;
-        let next_state = lifecycle_next_state(&mut stored, &command.event, replacement.is_some())?;
+        let next_state = lifecycle_next_state(&mut stored, &command.event, replacement.as_ref())?;
         stored
             .lifecycle_event_ids
             .push(command.event.event_id.clone());
@@ -2037,12 +2040,18 @@ fn claim_is_terminal(stored: &StoredContributionClaim) -> bool {
 fn lifecycle_next_state(
     stored: &mut StoredContributionClaim,
     event: &ContributionLifecycleEvent,
-    replacement_exists: bool,
+    replacement: Option<&StoredContributionClaim>,
 ) -> Result<ContributionClaimState, ServiceError> {
     if claim_is_terminal(stored) {
         return consumer_refusal(
             "lifecycle-transition-invalid",
             "Finality is terminal and cannot be reopened",
+        );
+    }
+    if stored.lifecycle_event_ids.len() >= MAX_LIFECYCLE_EVENTS_PER_CLAIM {
+        return consumer_refusal(
+            "input-bound-exceeded",
+            "the claim has reached its bounded lifecycle event history",
         );
     }
     match event.kind {
@@ -2053,16 +2062,34 @@ fn lifecycle_next_state(
             stored.state = ContributionClaimState::Corrected;
         }
         ContributionLifecycleKind::Supersession => {
-            let replacement = event.replacement_claim_id.as_deref().unwrap_or_default();
-            if replacement == event.target_claim_id || !replacement_exists {
+            let replacement_id = event.replacement_claim_id.as_deref().unwrap_or_default();
+            // The replacement must itself be currently eligible (Active, or finalized while
+            // Active) for the same subject. An ineligible replacement would silently drop credit;
+            // a replacement already superseded (for example by this target) would form a cycle.
+            let eligible_replacement = replacement.is_some_and(|replacement| {
+                matches!(
+                    replacement.state,
+                    ContributionClaimState::Active | ContributionClaimState::Final
+                ) && replacement.claim.envelope.subject == stored.claim.envelope.subject
+            });
+            if replacement_id == event.target_claim_id || !eligible_replacement {
                 return consumer_refusal(
                     "lifecycle-transition-invalid",
-                    "Supersession requires a distinct admitted replacement claim",
+                    "Supersession requires a distinct eligible replacement claim for the same subject",
                 );
             }
             stored.state = ContributionClaimState::Superseded;
         }
         ContributionLifecycleKind::Dispute => {
+            // Only an eligible claim can be contested. Disputed payloads are disclosed, so a
+            // Dispute must never move a withdrawn, corrected, superseded, revoked, or expired
+            // claim back into view; a repeat Dispute adds nothing but history.
+            if stored.state != ContributionClaimState::Active {
+                return consumer_refusal(
+                    "lifecycle-transition-invalid",
+                    "Dispute applies only to an active claim",
+                );
+            }
             stored.state = ContributionClaimState::Disputed;
         }
         ContributionLifecycleKind::Revocation => {

@@ -41,6 +41,11 @@ semantic event; receipt time is assigned by the service and does not participate
 fingerprint. The former `raya_act` and `rung` fields and public trust-snapshot pair integers are
 retired rather than accepted as aliases.
 
+Dispute applies only to an active claim; a repeat Dispute, or a Dispute of a withdrawn,
+corrected, superseded, revoked, expired, or finalized claim, is `lifecycle-transition-invalid`.
+Supersession requires a distinct replacement that is active (or finalized while active) for the
+same subject. One claim accepts at most 64 lifecycle events; the next is `input-bound-exceeded`.
+
 Passport reads are authenticated platform-local projections bound to one tenant, application,
 owner-presented consent grant, purpose, recipient, and period. A response returns lossless
 `signals`, full-selection `counts_by_type`, and `next_cursor`. Active/final signals count as
