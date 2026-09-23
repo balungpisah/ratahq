@@ -905,6 +905,19 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert!(response.ends_with("ok"), "{response}");
 
+        // The same timer bounds an idle kept-alive connection waiting for its next head, which
+        // is why a fronting proxy's upstream idle timeout must be shorter (runbook).
+        let (elapsed, response) = tokio::task::spawn_blocking(move || {
+            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        })
+        .await
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "an idle kept-alive connection stayed open for {elapsed:?}"
+        );
+
         shutdown.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await

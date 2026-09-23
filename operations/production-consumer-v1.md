@@ -94,11 +94,13 @@ with `Recreate`; change that only after process-level concurrency and deployment
 supports it.
 
 Passport, dispute-state, and operation-receipt reads release the local service mutex during
-SQL and bounded payload decoding, then resample trusted time and reauthorize before returning. Counts and page data share one database
-snapshot, which may precede an overlapping local lifecycle write. A snapshot newer than the
-instance's local authorization revision refuses instead of serving under stale authority.
-This is not automatic multi-replica state synchronization; a stale instance must restore current
-state before serving again.
+SQL and bounded payload decoding, then resample trusted time and reauthorize before returning.
+For Passport reads, counts and page data share one database snapshot, which may precede an
+overlapping local lifecycle write, and a snapshot newer than the instance's local authorization
+revision refuses instead of serving under stale authority. Dispute-state and operation-receipt
+reads fetch one row and carry no snapshot revision, so they have no such check: the row may
+precede or follow an overlapping local write. This is not automatic multi-replica state
+synchronization; a stale instance must restore current state before serving again.
 
 Token exchange runs a read-only assertion pre-check under the service mutex before staging the
 exchange, so a forged or replayed assertion is refused (`invalid-client`) without sealing
@@ -106,9 +108,14 @@ service state; the staged exchange repeats every check. At most 16 exchanges are
 once; excess exchanges receive 429 `access-token-capacity-exhausted` and should back off.
 
 The listener closes a connection that does not deliver a complete request head within 10
-seconds. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two 30-second
-service-lock waits) and at most 512 run at once; beyond either bound the request receives 503
-`dependency-unavailable`. Probes (`/healthz`, `/readyz`, `/metrics`) are outside both bounds.
+seconds. The same timer covers the idle wait for the next request on a kept-alive connection,
+so an idle keep-alive connection is closed after 10 seconds: a fronting reverse proxy must use
+an upstream (backend) keep-alive idle timeout below 10 seconds, or it may reuse a connection the
+process is closing. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two
+30-second service-lock waits) and at most 512 run at once; beyond either bound the request
+receives 503 `dependency-unavailable`. The request body must arrive within 15 seconds of
+admission; a body still arriving then is refused as 400 `malformed-request` and frees its slot.
+Probes (`/healthz`, `/readyz`, `/metrics`) are outside these bounds.
 A handler cut off during a durable commit leaves the service poisoned and the process exits for
 restart, as any cancellation at that point does.
 
