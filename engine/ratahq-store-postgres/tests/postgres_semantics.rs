@@ -1402,6 +1402,68 @@ async fn membership_index_skips_stable_eligibility_and_reads_sequence_from_curre
     harness.teardown().await;
 }
 
+/// Every claim append resolves its authorization partitions. Resolving them by the five identity
+/// columns has no covering index, so each append seq-scanned every partition and, under
+/// SERIALIZABLE, took a relation-level SIRead lock on the whole table. Resolution must probe the
+/// `partition_id` primary key instead. Sequential scans are disabled so a small test table cannot
+/// hide a missing index path behind a cheap seq scan.
+#[tokio::test]
+async fn projection_apply_resolves_partitions_by_primary_key_without_relation_predicate_lock() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("partition-pkey-probe").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    append_projection_batch(
+        &harness.store,
+        &operator,
+        1,
+        0,
+        &[projection_claim("claim-probe", "scope", 100)],
+    )
+    .await;
+
+    let mut transaction = harness.admin.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "SET LOCAL search_path = \"{}\"",
+        harness.schema
+    )))
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    // Re-applying the committed batch is a no-op delta; only the lookups and their locks matter.
+    sqlx::query("SELECT contribution_projection_apply($1, 1, 1)")
+        .bind(operator.to_string())
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let relation_locks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks \
+         WHERE pid = pg_backend_pid() AND mode = 'SIReadLock' AND locktype = 'relation' \
+           AND relation = 'contribution_projection_partitions'::regclass",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .unwrap();
+    transaction.rollback().await.unwrap();
+    assert_eq!(
+        relation_locks, 0,
+        "claim append must not predicate-lock the whole partition table"
+    );
+
+    harness.teardown().await;
+}
+
 async fn partition_rows(admin: &PgPool, schema: &str) -> Vec<(i32, String, String)> {
     sqlx::query(AssertSqlSafe(format!(
         "SELECT partition_no, projection_grant_id, operator_principal \

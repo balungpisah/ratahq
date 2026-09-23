@@ -227,6 +227,9 @@ CREATE FUNCTION contribution_projection_apply(
     operator_key TEXT, first_sequence BIGINT, last_sequence BIGINT
 ) RETURNS VOID LANGUAGE plpgsql AS $$
 BEGIN
+    -- Every partition lookup probes the partition_id primary key and keeps the five-column
+    -- identity as a filter. There is no index on the identity tuple: matching on it alone
+    -- seq-scans every partition and, under SERIALIZABLE, predicate-locks the whole table.
     -- Number only identities that are not already stored. A MAX+1 insert on every append
     -- would propose the same unused integer to concurrent operators whose grants exist,
     -- colliding on partition_no uniqueness even though no new partition is required.
@@ -247,7 +250,11 @@ BEGIN
     ) AS distinct_identities
     WHERE NOT EXISTS (
         SELECT 1 FROM contribution_projection_partitions AS partition
-        WHERE (partition.operator_principal, partition.scope_key, partition.projection_grant_id,
+        WHERE partition.partition_id = contribution_partition_id(
+                  distinct_identities.operator_principal, distinct_identities.scope_key,
+                  distinct_identities.projection_grant_id, distinct_identities.projection_purpose,
+                  distinct_identities.projection_recipient)
+          AND (partition.operator_principal, partition.scope_key, partition.projection_grant_id,
                partition.projection_purpose, partition.projection_recipient) =
               (distinct_identities.operator_principal, distinct_identities.scope_key,
                distinct_identities.projection_grant_id, distinct_identities.projection_purpose,
@@ -286,7 +293,10 @@ BEGIN
               AND kind = 'claim'
         ) AS identity
         JOIN contribution_projection_partitions AS partition
-          ON (partition.operator_principal, partition.scope_key, partition.projection_grant_id,
+          ON partition.partition_id = contribution_partition_id(
+                 identity.operator_principal, identity.scope_key, identity.projection_grant_id,
+                 identity.projection_purpose, identity.projection_recipient)
+         AND (partition.operator_principal, partition.scope_key, partition.projection_grant_id,
               partition.projection_purpose, partition.projection_recipient) =
              (identity.operator_principal, identity.scope_key, identity.projection_grant_id,
               identity.projection_purpose, identity.projection_recipient)
