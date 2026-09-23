@@ -75,9 +75,14 @@ docker run --rm --network none --entrypoint /usr/local/bin/ratahq-api ratahq:dev
 #    target, so mount the PARENT and let init create `runtime` itself.
 #    Do not add --user: the image runs as uid 65532, which is the uid the API container
 #    also runs as, so the 0600 files it writes stay readable by exactly that service.
-docker run --rm --network none -v "$PWD:/out" \
+#    The image runs as uid 65532, which cannot create directories in an operator-owned
+#    deployment directory ("bootstrap directory could not be created", seen 2026-09-24), so
+#    give init a parent that uid owns and move the result into place.
+sudo install -d -o 65532 -g 65532 -m 0700 ../../ratahq-init-tmp
+docker run --rm --network none -v "$(realpath ../../ratahq-init-tmp):/out" \
     --entrypoint /usr/local/bin/ratahq-api ratahq:development \
     init --directory /out/runtime --public-origin https://ratahq.internal
+sudo mv ../../ratahq-init-tmp/runtime ./runtime && sudo rmdir ../../ratahq-init-tmp
 
 # 6. Repoint runtime.json at the CONTAINER paths and bind to all interfaces.
 #    `init` records the paths it was given and defaults to 127.0.0.1, but the service
