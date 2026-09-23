@@ -21,7 +21,10 @@ use axum::http::HeaderMap;
 
 use crate::config::TrustedProxy;
 
-/// A named proxy is re-resolved at most this often, and only when a peer misses the cache.
+/// A named proxy's resolved addresses are trusted for at most this long. After that the entry has
+/// expired: no peer is trusted on its strength, whether or not the peer is still in it, and the
+/// next request schedules one re-resolution. So an address Caddy held before it was recreated
+/// stops being trusted within this TTL even when only that old address keeps sending traffic.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 pub struct TrustedProxies {
@@ -60,16 +63,20 @@ impl TrustedProxies {
                         guard.1.elapsed() >= REFRESH_INTERVAL,
                     )
                 };
-                if !hit && stale {
+                if stale {
+                    // Expired: refresh, and until the refresh lands key this request on its
+                    // peer (the shared bucket), which is stricter, never looser.
                     self.refresh_in_background(host.clone());
+                    return false;
                 }
                 hit
             }
         }
     }
 
-    /// The proxy was recreated with a new address: refresh off the request path. Until the
-    /// refresh lands the new address is keyed as a peer (one shared bucket), which fails closed.
+    /// The cached addresses expired (the proxy may have been recreated with a new address):
+    /// refresh off the request path. Until the refresh lands every peer is keyed as itself (one
+    /// shared bucket for the proxy), which fails closed.
     fn refresh_in_background(self: &Arc<Self>, host: String) {
         if self.refreshing.swap(true, Ordering::AcqRel) {
             return;
@@ -220,5 +227,33 @@ mod tests {
         // A fresh cache does not refresh on a miss.
         assert!(!trusted.is_trusted(OTHER_PEER));
         assert!(!trusted.refreshing.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_stale_proxy_address_expires_even_when_it_is_the_only_peer() {
+        // Caddy used to be OTHER_PEER and was recreated; the name now resolves to loopback. Only
+        // the old address keeps sending traffic, so no unknown peer ever misses the cache.
+        let trusted = TrustedProxies::new(TrustedProxy::Host("localhost".to_owned()));
+        {
+            let mut guard = trusted.resolved.write().unwrap();
+            guard.0 = vec![OTHER_PEER];
+            guard.1 = Instant::now();
+        }
+        assert!(
+            trusted.is_trusted(OTHER_PEER),
+            "within the TTL the cached address is trusted"
+        );
+        trusted.resolved.write().unwrap().1 = Instant::now().checked_sub(REFRESH_INTERVAL).unwrap();
+        assert_eq!(
+            client_key(OTHER_PEER, &xff(&["198.51.100.7"]), &trusted),
+            OTHER_PEER,
+            "an expired entry is not trusted, even for a peer it still lists"
+        );
+        trusted.settle().await;
+        assert!(
+            !trusted.is_trusted(OTHER_PEER),
+            "after the refresh the old address is gone"
+        );
+        assert!(trusted.is_trusted(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 }
