@@ -164,7 +164,7 @@ one-shot grant container (also `ratahq_migration`) revokes PUBLIC `CONNECT`/`TEM
 `ratahq` database, grants the runtime role `CONNECT`, removes schema creation rights and grants
 only the runtime table contract before RataHQ starts. Runtime readiness refuses a login that
 holds any forbidden table or column privilege (including PostgreSQL 17 `MAINTAIN`), database
-`CREATE` or `TEMPORARY`, membership in any role, ownership of any object, or EXECUTE on any
+`CREATE`, membership in any role, ownership of any object, or EXECUTE on any
 function other than the two migration functions (including any SECURITY DEFINER function).
 
 Volumes initialised before 2026-09-24 bootstrapped with `ratahq_migration` as the superuser.

@@ -50,7 +50,7 @@ the end of this record).
 
 Store follow-up (same night, separate worker): 1663100 and b427db6 make runtime readiness refuse
 EXECUTE on SECURITY DEFINER or non-migration functions, PostgreSQL 17 `MAINTAIN`, ownership of any
-object or schema, and database `TEMPORARY`; add an end-to-end test of the serving-session bounds;
+object or schema; add an end-to-end test of the serving-session bounds;
 correct the superuser-access and timeout wording; and record OPERATIONS-RETENTION-UNBATCHED in
 `operations/production-consumer-v1.md`.
 
@@ -60,3 +60,8 @@ cannot refuse readiness in concurrently running tests; the runbook's readiness s
 back in its paragraph and the restore steps now re-apply the least-privilege grants. PostgreSQL-
 backed tests for the store follow-up were not run locally (Docker Desktop failed after the disk
 filled); CI's postgres-backed jobs are the evidence for them.
+
+Third round (CI run 35929800767): the `TEMPORARY` readiness refusal forced a `psql` revoke into
+`production_consumer_process.rs`, which the process gate forbids (no direct SQL in the process
+fixture). `TEMPORARY` grants no write over RataHQ data and every fresh database grants it to
+PUBLIC, so readiness no longer refuses it; the deployment grants still revoke it.

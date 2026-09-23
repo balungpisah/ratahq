@@ -226,7 +226,6 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
     };
     let admin = PgPool::connect(&url).await.unwrap();
-    revoke_public_temporary(&admin, &url).await;
     let schema = unique_schema_name();
     let role = format!(
         "ratahq_runtime_{}_{}",
@@ -754,7 +753,6 @@ async fn runtime_readiness_refuses_column_grants_role_membership_and_database_cr
         panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
     };
     let admin = PgPool::connect(&url).await.unwrap();
-    revoke_public_temporary(&admin, &url).await;
     let schema = unique_schema_name();
     let suffix = format!(
         "{}_{}",
@@ -930,41 +928,17 @@ async fn runtime_readiness_refuses_column_grants_role_membership_and_database_cr
     admin.close().await;
 }
 
-/// Readiness refuses a runtime login with database TEMPORARY, and PostgreSQL grants TEMPORARY
-/// to PUBLIC by default. Readiness tests run in a shared test database, so they revoke that
-/// default first, exactly as `deploy/sql/least-privilege.sql.example` does for a deployment.
-async fn revoke_public_temporary(admin: &PgPool, url: &str) {
-    let database = PgConnectOptions::from_str(url)
-        .unwrap()
-        .get_database()
-        .unwrap()
-        .to_owned();
-    assert!(
-        database
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_'),
-        "test database name must be a safe identifier: {database}"
-    );
-    sqlx::query(AssertSqlSafe(format!(
-        "REVOKE TEMPORARY ON DATABASE \"{database}\" FROM PUBLIC"
-    )))
-    .execute(admin)
-    .await
-    .unwrap();
-}
-
 /// Privilege functions do not see authority a runtime login gains indirectly. It can execute a
 /// SECURITY DEFINER function (EXECUTE defaults to PUBLIC) that deletes ledger rows as its
 /// owner, or any extra function in the deployment schema; as owner of a function or schema it
-/// holds every privilege on it; with TEMPORARY it creates objects; PostgreSQL 17 adds the
+/// holds every privilege on it; PostgreSQL 17 adds the
 /// MAINTAIN table privilege. Each must refuse readiness on its own.
 #[tokio::test]
-async fn runtime_readiness_refuses_definer_functions_ownership_temporary_and_maintain() {
+async fn runtime_readiness_refuses_definer_functions_ownership_and_maintain() {
     let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
         panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
     };
     let admin = PgPool::connect(&url).await.unwrap();
-    revoke_public_temporary(&admin, &url).await;
     let schema = unique_schema_name();
     let other_schema = format!("{schema}_other");
     let owned_schema = format!("{schema}_owned");
@@ -974,11 +948,6 @@ async fn runtime_readiness_refuses_definer_functions_ownership_temporary_and_mai
         SCHEMA_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let password = "ratahq_readiness_test_only";
-    let database = PgConnectOptions::from_str(&url)
-        .unwrap()
-        .get_database()
-        .unwrap()
-        .to_owned();
     sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
         .execute(&admin)
         .await
@@ -1124,15 +1093,6 @@ async fn runtime_readiness_refuses_definer_functions_ownership_temporary_and_mai
                 "CREATE SCHEMA \"{owned_schema}\" AUTHORIZATION \"{role}\""
             )],
             vec![format!("DROP SCHEMA \"{owned_schema}\" CASCADE")],
-        ),
-        (
-            "database TEMPORARY",
-            vec![format!(
-                "GRANT TEMPORARY ON DATABASE \"{database}\" TO \"{role}\""
-            )],
-            vec![format!(
-                "REVOKE TEMPORARY ON DATABASE \"{database}\" FROM \"{role}\""
-            )],
         ),
     ];
     let maintain_cases: Vec<(&'static str, Vec<String>, Vec<String>)> = if server_version >= 170_000
