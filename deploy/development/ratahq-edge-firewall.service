@@ -1,0 +1,30 @@
+# Installs scripts/development/apply-edge-firewall.sh as a boot-time, Docker-bound unit.
+#
+#   sudo install -o root -g root -m 0755 scripts/development/apply-edge-firewall.sh \
+#       /usr/local/sbin/ratahq-apply-edge-firewall
+#   sudo install -o root -g root -m 0644 deploy/development/ratahq-edge-firewall.service \
+#       /etc/systemd/system/ratahq-edge-firewall.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ratahq-edge-firewall.service
+#
+# The host has no firewall persistence of its own: ufw is inactive, nftables.service is disabled
+# and its stock /etc/nftables.conf would `flush ruleset` (Docker's chains included), and
+# netfilter-persistent is not installed. So this unit re-applies the chain on every boot and,
+# through PartOf=, every time docker.service restarts. It runs after Docker has created
+# DOCKER-USER; the seconds between Docker publishing 80/443 at boot and this unit are covered only
+# by the provider's cloud firewall. The script runs from a root-owned copy, never from the
+# operator-writable deployment tree.
+[Unit]
+Description=RataHQ development edge allowlist (tcp/80, tcp/443, udp/443)
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Optional: RATAHQ_EDGE_INTERFACE=eth0 pins the public interface instead of the default route.
+EnvironmentFile=-/etc/ratahq/edge-firewall.env
+ExecStart=/usr/local/sbin/ratahq-apply-edge-firewall --allowlist /etc/ratahq/edge-allowlist
+
+[Install]
+WantedBy=multi-user.target docker.service

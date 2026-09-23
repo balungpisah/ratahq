@@ -1,10 +1,13 @@
 {$DEVELOPMENT_DOMAIN} {
 	# The development edge is intentionally a workload API, not a browser API. Caddy adds no
 	# CORS policy, never exposes management routes, and rejects bodies above the runtime ceiling.
-	# The edge answers only on the private cloud network under a private name (for example
+	# Compose publishes this edge on the host's public address (0.0.0.0/[::] 80 and 443). Who can
+	# reach it is decided by the host allowlist (scripts/development/apply-edge-firewall.sh,
+	# /etc/ratahq/edge-allowlist) behind the provider's cloud firewall, not by this file; verify
+	# with check-firewall-posture.py --host. Workloads use a private name (for example
 	# ratahq.internal). Caddy issues the certificate from its own local CA; every workload pins
 	# that root instead of trusting the public web PKI. Replace `tls internal` with a public
-	# issuer only when the edge leaves the private network.
+	# issuer only when the edge is deliberately opened beyond the allowlist.
 	tls internal
 	request_body {
 		max_size 1MiB
