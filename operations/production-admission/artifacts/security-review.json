@@ -1,0 +1,320 @@
+{
+  "schema_version": "ratahq.production-ai-review.v2",
+  "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
+  "scope": "security",
+  "release_scope": "production-ratahq-core",
+  "candidate": {
+    "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+    "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+    "environment": "development-contabo-host"
+  },
+  "reviewer": {
+    "kind": "ai-agent",
+    "identity": "Devin (SWE-2 Max), Cognition CLI session on owner workstation, 2026-09-23",
+    "authority": "repository-owner-delegated",
+    "organizational_independence": "not-claimed",
+    "exclusive_key_custody": "not-claimed",
+    "conflicts": "The reviewer is the same agent that produced parts of the evidence and earlier repairs (v7 clock fix, Dockerfile upgrade). It reviews its own owner's work under delegation; no independent assurance is claimed."
+  },
+  "observed_at": "2026-09-23T15:17:49Z",
+  "expires_at": "2026-12-22T00:00:00Z",
+  "verdict": "APPROVE",
+  "unresolved_blockers": 0,
+  "unresolved_majors": 0,
+  "findings": [
+    {
+      "id": "SEC-F-01",
+      "severity": "Note",
+      "status": "resolved",
+      "description": "v0.1.0 image failed its own release scan: three unfixed HIGH CVEs in libpcre2-8-0 10.42-1 from the pinned bookworm-slim base.",
+      "evidence": "digest-record-v0.1.0-failed-scan/trivy-report.json (run 35867566117)",
+      "resolution": "Dockerfile now runs apt-get upgrade at image build; v0.1.1 scan reports 0 CRITICAL/HIGH (artifacts/trivy-report.json). Commit 0256dab."
+    },
+    {
+      "id": "SEC-F-02",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "Stale development-stage credentials (client-development et al.) remain in the host credentials/ directory beside live runtime credentials. They are refused by the service and grant nothing, but they broaden the on-host key inventory.",
+      "evidence": "artifacts/access-review.json findings; host listing of credentials/ vs runtime/",
+      "resolution": null
+    },
+    {
+      "id": "SEC-F-03",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "PostgreSQL container lacks the hardening flags the app containers carry (no cap_drop, no read-only rootfs, no no-new-privileges). It is confined to the internal-only backend network, but the asymmetry is worth noting.",
+      "evidence": "artifacts/raw/host-posture.txt container-posture section",
+      "resolution": null
+    },
+    {
+      "id": "SEC-F-04",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "The contextual-abstention synthetic probe is not deployed; RataHQContextualProbeMissing is pending (warn severity). The deferred-feature invariant is unmonitored until the prober is installed.",
+      "evidence": "Prometheus alerts query on host; deploy/observability/alerts.yaml rule definitions",
+      "resolution": null
+    },
+    {
+      "id": "SEC-F-05",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "Keyless (sigstore) signing rather than a custody-held release key. Acceptable under the v2 policy; a custody-held cosign key remains the documented upgrade path in the workflow comment.",
+      "evidence": ".github/workflows/release-image.yml header comment; artifacts/cosign-verify.json",
+      "resolution": null
+    },
+    {
+      "id": "SEC-F-06",
+      "severity": "Minor",
+      "status": "resolved",
+      "description": "Caller-supplied wall-clock could inflate the standing-successor claim deadline (V7R-MIN-01). Not on the released consumer path (oracle is not authorized in this release) but repaired and re-reviewed.",
+      "evidence": "knowledge/references/ratahq-standing-successor-v7-ai-review-729b845.md; commit 729b845",
+      "resolution": "run_claimed_campaign now samples the trusted clock internally; reviewer evidence re-pinned; checker re-approved."
+    }
+  ],
+  "coverage": {
+    "trust-boundaries": {
+      "status": "examined",
+      "rationale": "The only public surface is Caddy on 80/443 answering a private name under a private CA. ratahq/postgres/prometheus/shell sit on an internal:true backend network with no published ports and no egress. Management routes are denied at the edge outright. Verified live via contract probe and network inspection.",
+      "check_ids": [
+        "chk-edge-probe",
+        "chk-contract",
+        "chk-posture"
+      ]
+    },
+    "authentication-and-replay": {
+      "status": "examined",
+      "rationale": "Client auth is EdDSA client-assertion bound to registered verifying keys; all failure classes collapse to one non-enumerating invalid-client/invalid-token code (verified in consumer.rs mappings and live: unknown, stale, and wrong-key clients all return identical 401+request_id). Assertion replay capacity has a bounded 429 code. Unauthenticated probes against every consumer route returned typed refusals.",
+      "check_ids": [
+        "chk-unauth",
+        "chk-nonenum",
+        "chk-token-mint"
+      ]
+    },
+    "authorization-and-management": {
+      "status": "examined",
+      "rationale": "Management plane is not on the public edge at all: POST /api/v1/management/applications is DENIED at Caddy; management token mint and onboarding run on the container loopback only. Postgres roles are split migration vs least-privilege runtime via grant-runtime. Shell BFF uses a separate mounted credential.",
+      "check_ids": [
+        "chk-contract",
+        "chk-posture"
+      ]
+    },
+    "tenant-isolation": {
+      "status": "examined",
+      "rationale": "Tenant/application/client binding is enforced in the authn route identity (namespace/issuer/application/tenant/audience tuple, registry.rs) and sealed snapshots refuse foreign signing keys (restore_sealed foreign-key tests). Tenant-scoped rows are keyed by operator_principal + tenant in the schema. Live cross-tenant probing was not exercised beyond unauthenticated refusals; recorded as a limitation.",
+      "check_ids": [
+        "chk-tenancy",
+        "chk-repo-verify"
+      ]
+    },
+    "cryptographic-custody": {
+      "status": "examined",
+      "rationale": "Workload private keys live as uid-65532 files (0400/0600) mounted read-only into containers; the operator account cannot read them without sudo. Backup decryption identity is off-host by design. Key integrity verified cryptographically: the demo credential seed derives exactly the registered verifying_key. custody.json (signing material) is 0400 uid-65532.",
+      "check_ids": [
+        "chk-custody",
+        "chk-posture",
+        "chk-keyderive"
+      ]
+    },
+    "supply-chain-and-config": {
+      "status": "examined",
+      "rationale": "Base images are digest-pinned; GitHub Actions are SHA-pinned; the workflow refuses tags not on main, builds+attests by digest (SBOM SPDX + SLSA provenance max), signs keyless, verifies the signature independently, and scans before the digest record. v0.1.0's scan failure proved the gate works; v0.1.1 is clean. Remaining note: apt upgrade at build time tracks the Debian repo \u2014 content depends on repo state at build time, same as the existing apt-get install.",
+      "check_ids": [
+        "chk-image-record",
+        "chk-scan",
+        "chk-signature",
+        "chk-workflow"
+      ]
+    },
+    "ingress-and-input-bounds": {
+      "status": "examined",
+      "rationale": "Caddy caps bodies at 1MiB before proxying and pre-refuses declared-oversized Content-Length (avoids a 502 race); the API applies DefaultBodyLimit per route. Problem bodies are typed and bounded. The catch-all answers bare 404 with no body \u2014 no information beyond existence.",
+      "check_ids": [
+        "chk-bounds",
+        "chk-edge-probe",
+        "chk-contract"
+      ]
+    },
+    "logging-and-redaction": {
+      "status": "examined",
+      "rationale": "Request logs carry request_id, route template, method, status, problem code, duration \u2014 no bodies, headers, tokens, subjects, or credentials (observed live). Alert labels are drawn from a closed vocabulary that cannot leak request data (alerts.yaml header invariant). Credential seeds are never logged; invalid-client collapses reason detail server-side too.",
+      "check_ids": [
+        "chk-logshape",
+        "chk-nonenum"
+      ]
+    },
+    "time-health": {
+      "status": "examined",
+      "rationale": "Host is NTP-synchronized; the service exports ratahq_clock_steps_total (0 forward/0 backward at observation) and a clock readiness component (1). RataHQClockStepped pages on any step. The v7 oracle clock-trust flaw was repaired even though it is off the release path.",
+      "check_ids": [
+        "chk-clock"
+      ]
+    },
+    "restore-and-restart": {
+      "status": "examined",
+      "rationale": "Nightly age-encrypted backups run to /opt/sabrang/backups with per-backup manifests (plaintext+ciphertext digests, row counts, compatibility digests); the decrypting identity is off-host. The restore rehearsal artifact records checksum verification, isolated restore, row-count equality, readiness, unauth refusal, restart, and teardown.",
+      "check_ids": [
+        "chk-restore",
+        "chk-backup-manifest"
+      ]
+    },
+    "incident-and-rollback": {
+      "status": "examined",
+      "rationale": "Paging path is Alertmanager->Telegram verified by an injected synthetic alert with delivery receipt (check-paging.sh). Runbook is operations/production-consumer-v1.md; poisoned-service alert fires page severity. Rollback posture: pre-customer clean-cut doctrine (operations/clean-cut-deployment.md) \u2014 restore-from-backup or destroy+reinit, both rehearsed.",
+      "check_ids": [
+        "chk-paging",
+        "chk-posture"
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "chk-edge-probe",
+      "command": "curl --cacert edge-root.crt https://ratahq.internal/healthz + http->https redirect + s_client chain (via backend-net container)",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/edge-and-db.txt",
+      "artifact_sha256": "c3ce0f079bc02e9198f29a9afc445a8aae9298c7f67199b58b6063c3f3d05a56"
+    },
+    {
+      "id": "chk-contract",
+      "command": "DEVELOPMENT_RESOLVE=ratahq.internal:443:127.0.0.1 check-deployed-contract.sh https://ratahq.internal",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/deployed-contract-pre-release.txt",
+      "artifact_sha256": "19c55b7d73a02d205703defb3301d8531ba150fd3b5eae22597386fe683917a4"
+    },
+    {
+      "id": "chk-unauth",
+      "command": "unauthenticated POST /api/v1/token and GET probes -> typed 400/401 with request_id",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/edge-and-db.txt",
+      "artifact_sha256": "c3ce0f079bc02e9198f29a9afc445a8aae9298c7f67199b58b6063c3f3d05a56"
+    },
+    {
+      "id": "chk-nonenum",
+      "command": "consumer.rs error-collapse mapping inspection + live identical-401 check across unknown/stale credentials",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/repo-security-checks.txt",
+      "artifact_sha256": "eab8c794ad0aab8c23d0321da1be2686cf0b7ca62933a01781a19e886113118a"
+    },
+    {
+      "id": "chk-posture",
+      "command": "docker inspect security opts/networks/limits + docker network inspect internal flags + published ports",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/host-posture.txt",
+      "artifact_sha256": "45f7718ca7628469d10305da91325425cf52913069ad0be3944829d8cc3e241b"
+    },
+    {
+      "id": "chk-custody",
+      "command": "stat/sha256 inventory of credentials+runtime+env files (0600/0400, uid separation)",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/key-custody-inventory.json",
+      "artifact_sha256": "8a0dfa166f08cb73ef6d21aebdcd02e2fc7d03d40e1f04db8cf39ded0ce2575b"
+    },
+    {
+      "id": "chk-keyderive",
+      "command": "Ed25519 public key derived from demo-credential seed == verifying_key in management-bootstrap.json",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/access-review.json",
+      "artifact_sha256": "0e05c6897abd44ac70278478f63d7774b5c7560c16108a31a07e4b43569c189d"
+    },
+    {
+      "id": "chk-tenancy",
+      "command": "registry foreign-signer restore refusal tests + schema tenant keying inspection",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/repo-privacy-checks.txt",
+      "artifact_sha256": "2c37145fcdc04720be3bd9748873a6b116e089e4b431a15cca4f855627648e88"
+    },
+    {
+      "id": "chk-bounds",
+      "command": "Caddyfile request_body 1MiB + declared-oversized 413 + API DefaultBodyLimit layers",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/repo-security-checks.txt",
+      "artifact_sha256": "eab8c794ad0aab8c23d0321da1be2686cf0b7ca62933a01781a19e886113118a"
+    },
+    {
+      "id": "chk-logshape",
+      "command": "docker logs ratahq --since 2h: request_id/route/code/status only",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/host-posture.txt",
+      "artifact_sha256": "45f7718ca7628469d10305da91325425cf52913069ad0be3944829d8cc3e241b"
+    },
+    {
+      "id": "chk-secrets",
+      "command": "secrets-pattern grep over deploy/operations/.github + git check-ignore for credentials/",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/repo-security-checks.txt",
+      "artifact_sha256": "eab8c794ad0aab8c23d0321da1be2686cf0b7ca62933a01781a19e886113118a"
+    },
+    {
+      "id": "chk-image-record",
+      "command": "workflow digest record: tags, commit, ref, attestations, run URL",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/image-digest-record.json",
+      "artifact_sha256": "1e16918839bd51edd72551af476a4a0bb9195bede6d8332dc5a62992a58aea6e"
+    },
+    {
+      "id": "chk-scan",
+      "command": "trivy CRITICAL,HIGH ignore-unfixed on the pushed digest: 0 findings, job_status success",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/trivy-report.json",
+      "artifact_sha256": "51bc6e0d6edcfd4aa952f34c673362e1c4cf2ae1b45b1485fe7ebe830e6ddec0"
+    },
+    {
+      "id": "chk-signature",
+      "command": "cosign verify (keyless, independent of signing step): 1 verified entry",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/cosign-verify.json",
+      "artifact_sha256": "60fd9e7b82d87febfde3b15af4ba823479379717522cb9b05606bdc61c351ea1"
+    },
+    {
+      "id": "chk-workflow",
+      "command": "release-image.yml step order and tag-on-main admission check inspection",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/workflow-checks.txt",
+      "artifact_sha256": "9796c8e891da47cfccf392a2e0849240dc4dd19c7300df8dbf68525670bd3297"
+    },
+    {
+      "id": "chk-clock",
+      "command": "timedatectl NTPSynchronized + prometheus ratahq_clock_steps_total/readiness queries",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/clock-observation.json",
+      "artifact_sha256": "88cdd821b04b2019f0eaef9ecf1721db0501f99becf243f265f7722eb35e75d0"
+    },
+    {
+      "id": "chk-repo-verify",
+      "command": "bash scripts/verify.sh at 0256dab (aggregate gates + full suites)",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/verify-0256dab.log",
+      "artifact_sha256": "4d65afc16c6e993f8a533ada9caee43ec8402ed93208e8e6fa7b498571e533ff"
+    },
+    {
+      "id": "chk-restore",
+      "command": "rehearse-restore.sh --record against release image",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/restore-rehearsal.json",
+      "artifact_sha256": "44495e1b0bee40366269085298e93ea62d72f391cc0cb762cb5e57efbdc8a729"
+    },
+    {
+      "id": "chk-paging",
+      "command": "check-paging.sh synthetic alert -> Telegram delivery + receipt",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/alert-delivery.json",
+      "artifact_sha256": "572f5df142825f7f19d43a5d5451dd43b884814731220f9c938e2aa4329c878b"
+    },
+    {
+      "id": "chk-backup-manifest",
+      "command": "manifest schema/digests/row-counts + ciphertext sha256 match",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/backup-manifest.json",
+      "artifact_sha256": "3901c70e08aa184ac9a060af4b40f7349a74cc066c38fe54bee35af1bd7852df"
+    },
+    {
+      "id": "chk-token-mint",
+      "command": "EdDSA client-assertion token mint through edge (post-deploy full journey incl. manager loopback onboarding)",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/token-mint.txt",
+      "artifact_sha256": "ab1c6d81ef9cfcc88092b3bfdecd9d096efdfb4032f4c698dda868a3dcf4bd3a"
+    }
+  ],
+  "limitations": "Owner-delegated single-agent review; no organizational independence. No independent penetration test, no third-party code audit, no DDoS/abuse testing. Tenant-isolation and management-plane checks rely on code inspection plus unauthenticated probes; an authenticated cross-tenant exercise ran only within the demo bootstrap topology. The contextual-abstention probe is not deployed. Single operator holds all custody.",
+  "evidence_index_sha256": "2d813235af36a22dd745dec84b59666210518e7724ff02b2646483a62eda9bec"
+}

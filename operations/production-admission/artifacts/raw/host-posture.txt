@@ -1,0 +1,31 @@
+=== container-posture ===
+ratahq security=["no-new-privileges:true"] capdrop=["ALL"] ro_rootfs=true mem=1073741824 pids=256 user=65532:65532 nets=sabrang-development_backend,
+postgres security=null capdrop=null ro_rootfs=false mem=1073741824 pids=256 user= nets=sabrang-development_backend,
+caddy security=["no-new-privileges:true"] capdrop=["ALL"] ro_rootfs=true mem=268435456 pids=128 user= nets=sabrang-development_backend,sabrang-development_edge,
+prometheus security=["no-new-privileges:true"] capdrop=["ALL"] ro_rootfs=true mem=536870912 pids=128 user=nobody nets=sabrang-development_backend,
+alertmanager security=["no-new-privileges:true"] capdrop=["ALL"] ro_rootfs=true mem=134217728 pids=64 user=nobody nets=sabrang-development_backend,sabrang-development_edge,
+shell security=["no-new-privileges:true"] capdrop=["ALL"] ro_rootfs=true mem=268435456 pids=128 user=65532:65532 nets=sabrang-development_backend,
+=== network-internal ===
+backend internal=true
+edge internal=false
+=== published-ports ===
+sabrang-development-prometheus-1 9090/tcp
+sabrang-development-alertmanager-1 9093/tcp
+sabrang-development-shell-1 8890/tcp
+sabrang-development-caddy-1 0.0.0.0:80->80/tcp, [::]:80->80/tcp, 0.0.0.0:443->443/tcp, [::]:443->443/tcp, 0.0.0.0:443->443/udp, [::]:443->443/udp, 2019/tcp
+sabrang-development-ratahq-1 8791/tcp
+sabrang-development-postgres-1 5432/tcp
+=== api-log-shape ===
+{"code":"malformed-request","duration_ms":119,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-0000000000000001","route":"/api/v1/token","status":400,"ts":1790171617.6013236}
+{"code":"invalid-client","duration_ms":48,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-0000000000000002","route":"/api/v1/token","status":401,"ts":1790171725.3476763}
+{"code":"invalid-client","duration_ms":8,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-0000000000000003","route":"/api/v1/token","status":401,"ts":1790171737.101754}
+{"code":"invalid-client","duration_ms":4,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-0000000000000004","route":"/api/v1/token","status":401,"ts":1790171782.2862842}
+{"code":"invalid-client","duration_ms":5,"event":"http-request","level":"warn","method":"POST","request_id":"rqh-0000000000000005","route":"/api/v1/token","status":401,"ts":1790171853.9565551}
+=== creds-perms ===
+=== backups ===
+-rw------- 1 sabrang sabrang 69933 Sep 21 03:17 ratahq-20260921T011711Z-b8e1061568de58ae.dump.age
+-rw------- 1 sabrang sabrang  1806 Sep 21 03:17 ratahq-20260921T011711Z-b8e1061568de58ae.manifest.json
+-rw------- 1 sabrang sabrang 69933 Sep 22 03:17 ratahq-20260922T011708Z-2ea8a1a35a19da4c.dump.age
+-rw------- 1 sabrang sabrang  1806 Sep 22 03:17 ratahq-20260922T011708Z-2ea8a1a35a19da4c.manifest.json
+-rw------- 1 sabrang sabrang 69933 Sep 23 03:17 ratahq-20260923T011708Z-9aef09d95032ef78.dump.age
+-rw------- 1 sabrang sabrang  1806 Sep 23 03:17 ratahq-20260923T011708Z-9aef09d95032ef78.manifest.json

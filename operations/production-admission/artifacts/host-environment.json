@@ -1,0 +1,32 @@
+{
+  "record": "host-environment-inventory",
+  "observed_at": "2026-09-23T13:45:10Z",
+  "observer": "devin-agent (owner-delegated, read-only SSH)",
+  "environment": "development-contabo-host",
+  "host": {
+    "provider": "Contabo VPS",
+    "hostname": "vmi2681319",
+    "os": "Ubuntu 24.04.3 LTS",
+    "docker_version": "29.2.0",
+    "compose_version": "5.0.2",
+    "clock": "UTC, systemd-timesyncd active (timedatectl synchronized)",
+    "disk_root_free": "129G of 145G",
+    "memory": "7.8Gi total, ~7.0Gi available"
+  },
+  "deployment": {
+    "root": "/opt/sabrang/ratahq/deploy/development",
+    "compose_project": "sabrang-development",
+    "services": ["postgres", "migrate", "grant-runtime", "ratahq", "caddy", "prometheus", "alertmanager", "shell"],
+    "public_origin": "https://ratahq.internal",
+    "network_segmentation": "backend network is internal:true; edge published via Caddy only",
+    "monitoring_ports": "prometheus 9090 and alertmanager 9093 are container-internal only (not published to host)"
+  },
+  "custody_files": {
+    "runtime_dir": "runtime/ (0600 files, sabrang-owned)",
+    "credentials_dir": "credentials/ (0700 dir, 0600 files, sabrang-owned)",
+    "backup_dir": "/opt/sabrang/backups (age-encrypted dumps + manifests)",
+    "backup_schedule": "cron 17 3 * * * backup-postgres.sh (daily 03:17 UTC)",
+    "decrypt_identity": "off-host at ~/.config/sabrang/ratahq-backup.agekey on owner workstation"
+  },
+  "topology_note": "Management/demo identities are *-local-* (bootstrap_authority: local-operator-configuration, independent_governance_approval: false). This is a single-operator deployment; organizational separation is not claimed."
+}

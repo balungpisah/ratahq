@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "outcome": "RESTORE_REHEARSAL_OK",
+  "backup_id": "ratahq-20260923T143928Z-3b1dabdb166dc802",
+  "started_at": "2026-09-23T14:40:37Z",
+  "finished_at": "2026-09-23T14:41:26Z",
+  "data_cutoff_at": "2026-09-23T14:39:47Z",
+  "recovery_time_seconds": 36,
+  "ciphertext_sha256": "2811e01aeb7650b18a94fefc565717df8286b67829f7d36d62822df423143814",
+  "plaintext_sha256": "947abf371c6c560280197dda23c519b1f7d6e345a3ae453ff960785a31bcf7b0",
+  "image_id": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+  "postgres_image": "postgres:17-bookworm",
+  "restored_row_counts": {
+    "_sqlx_migrations": 1,
+    "artifacts": 0,
+    "continuity_rosters": 0,
+    "contribution_projection_counts": 0,
+    "contribution_projection_current": 0,
+    "contribution_projection_members": 0,
+    "contribution_projection_partitions": 0,
+    "contribution_records": 0,
+    "evidence_deliveries": 0,
+    "evidence_records": 0,
+    "evidence_transitions": 0,
+    "journal": 9,
+    "manifests": 0,
+    "operations": 1,
+    "rosters": 0,
+    "service_snapshots": 1,
+    "snapshots": 0
+  },
+  "steps": [
+    {
+      "step": "image-compatibility",
+      "outcome": "identical image id, runtime.json and genesis-plan.json",
+      "at": "2026-09-23T14:40:37Z"
+    },
+    {
+      "step": "ciphertext-checksum",
+      "outcome": "match",
+      "at": "2026-09-23T14:40:37Z"
+    },
+    {
+      "step": "decrypt",
+      "outcome": "plaintext checksum match",
+      "at": "2026-09-23T14:40:38Z"
+    },
+    {
+      "step": "isolated-database",
+      "outcome": "created on private network ratahq-rehearsal-b87653f9",
+      "at": "2026-09-23T14:40:51Z"
+    },
+    {
+      "step": "pg-restore",
+      "outcome": "restored in 4s with least-privilege grants re-applied",
+      "at": "2026-09-23T14:40:55Z"
+    },
+    {
+      "step": "row-counts",
+      "outcome": "every table equals the manifest",
+      "at": "2026-09-23T14:41:06Z"
+    },
+    {
+      "step": "readiness",
+      "outcome": "ready 36s after rehearsal start",
+      "at": "2026-09-23T14:41:13Z"
+    },
+    {
+      "step": "readiness-gauges",
+      "outcome": "accepting, database, service and clock all 1",
+      "at": "2026-09-23T14:41:14Z"
+    },
+    {
+      "step": "unauthenticated-read",
+      "outcome": "401 with typed problem invalid-token",
+      "at": "2026-09-23T14:41:14Z"
+    },
+    {
+      "step": "graceful-stop",
+      "outcome": "exit 0 with shutdown-complete",
+      "at": "2026-09-23T14:41:16Z"
+    },
+    {
+      "step": "restart",
+      "outcome": "ready again; durable tables unchanged, startup appended [{\"table\":\"journal\",\"before\":9,\"after\":11}]",
+      "at": "2026-09-23T14:41:26Z"
+    },
+    {
+      "step": "destroy-target",
+      "outcome": "owned containers and network absent",
+      "at": "2026-09-23T14:41:29Z"
+    }
+  ],
+  "target_destroyed": true,
+  "residue": []
+}

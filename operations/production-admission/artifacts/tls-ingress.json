@@ -1,0 +1,34 @@
+{
+  "record": "real-host-tls-ingress",
+  "observed_at": "2026-09-23T14:45:00Z",
+  "observer": "devin-agent (owner-delegated)",
+  "environment": "development-contabo-host",
+  "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+  "tls_certificate": {
+    "observed_via": "openssl s_client 127.0.0.1:443 SNI=ratahq.internal, verified against pinned edge-root.crt",
+    "issuer": "CN = Caddy Local Authority - ECC Intermediate",
+    "not_before": "2026-09-23T13:01:09Z",
+    "not_after": "2026-09-24T01:01:09Z",
+    "sha256_fingerprint": "8A:27:DA:5A:0A:FC:BD:D1:C7:18:A7:FC:CD:17:5D:F9:55:BA:B0:96:0E:73:EE:84:FB:B8:9D:39:8E:B8:B2:8F",
+    "note": "Caddy `tls internal` issues 12h auto-rotating certificates from the stack private CA; workloads pin the root, never the public web PKI. This cert was issued after the v0.1.1 deploy."
+  },
+  "edge_probes": {
+    "healthz": "GET https://ratahq.internal/healthz -> 200 over HTTP/2, CA-verified",
+    "readyz": "GET https://ratahq.internal/readyz -> 200",
+    "http_redirect": "HTTP :80 -> 308 to HTTPS (observed earlier this session)",
+    "public_reachability": "443/tcp is published on the host but accepts only the private name ratahq.internal; unreachable from arbitrary origins without the private CA"
+  },
+  "route_contract": {
+    "tool": "scripts/development/check-deployed-contract.sh (run on host, DEVELOPMENT_RESOLVE=ratahq.internal:443:127.0.0.1)",
+    "result": "DEPLOYED_CONTRACT_OK",
+    "detail": [
+      "POST /api/v1/token -> SERVED (400 typed problem on empty body)",
+      "POST /api/v1/contribution/typed-claims -> SERVED (401)",
+      "POST /api/v1/contribution/lifecycle-events -> SERVED (401)",
+      "GET /api/v1/passport/subjects/{encoded}/projection -> SERVED (401)",
+      "GET /api/v1/contribution/claims/{encoded}/dispute-state -> SERVED (401)",
+      "POST /api/v1/management/applications -> DENIED at the edge (no management routes exposed)"
+    ]
+  },
+  "authenticated_path": "EdDSA client assertion (demo-credential.json, uid-65532 custody) exchanged at /api/v1/token -> HTTP 200 Bearer token issued; see access-review.json"
+}

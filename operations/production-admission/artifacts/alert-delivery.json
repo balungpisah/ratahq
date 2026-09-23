@@ -1,0 +1,32 @@
+{
+  "record": "real-alert-delivery",
+  "observed_at": "2026-09-23T15:10:00Z",
+  "observer": "devin-agent (owner-delegated)",
+  "environment": "development-contabo-host",
+
+  "channel": {
+    "type": "alertmanager -> telegram bot -> owner device",
+    "bot": "@Ratahq_bot",
+    "chat_id": "447030104",
+    "config_file": "deploy/development/alertmanager.yaml (host-untracked, mode 0600, owner nobody: uid 65534 — the alertmanager container user; host accounts cannot read it without root)",
+    "config_validation": "amtool check-config clean; Telegram getMe + getChat both ok"
+  },
+
+  "rehearsal": {
+    "tool": "scripts/development/check-paging.sh (run on host)",
+    "rehearsal_id": "c6b0d2104370",
+    "sent_at": "2026-09-23T15:06:36Z",
+    "severity": "page",
+    "delivery": "synthetic alert accepted by Alertmanager, remained active at +45s, zero notification failures in alertmanager logs, routed to Telegram receiver",
+    "human_receipt": "owner confirmed receipt on device: firing alert and the 'Alerts Resolved' notification both arrived (send_resolved verified)",
+    "self_resolved": "alert endedAt +2m and resolved without manual action"
+  },
+
+  "independent_paths_exercised": [
+    "wire-telegram-paging.sh live API test message — delivered",
+    "ci-alarm.yml test-scream dispatch (run 35878405537) — succeeded, message delivered",
+    "check-paging.sh synthetic page through Alertmanager -> Telegram — delivered and resolved"
+  ],
+
+  "note": "The placeholder webhook sink was replaced by this receiver at 2026-09-23T15:04Z (container recreated to pick up ALERTMANAGER_CONFIG). Page-severity rules now reach a human."
+}

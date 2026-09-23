@@ -1,0 +1,68 @@
+{
+  "record": "key-custody-inventory",
+  "observed_at": "2026-09-23T13:45:10Z",
+  "observer": "devin-agent (owner-delegated)",
+  "environment": "development-contabo-host",
+  "scope": "runtime credentials, management authority, backup decryption identity, host access",
+  "entries": [
+    {
+      "id": "manager-private",
+      "path": "/opt/sabrang/ratahq/deploy/development/credentials/manager.json",
+      "sha256": "3063f7bcaf6b7781a52af980093dfe607fbf44449a0a7b71c86dda5085705802",
+      "mode": "0600", "owner": "sabrang", "custody_system": "host filesystem, sabrang account",
+      "purpose": "management-plane private key (manager identity)"
+    },
+    {
+      "id": "manager-public",
+      "path": "/opt/sabrang/ratahq/deploy/development/credentials/manager-public.json",
+      "sha256": "0156469f0b601cec9a92d414428bfff403c5441e2ae7415227a024cd07a7dd65",
+      "mode": "0600", "owner": "sabrang", "custody_system": "host filesystem",
+      "purpose": "manager public key"
+    },
+    {
+      "id": "consumer-private",
+      "path": "/opt/sabrang/ratahq/deploy/development/credentials/consumer.json",
+      "sha256": "8a98983de5d6e0e855b53a3cd9f7d758d7cdd24ef4303183030b5d4ccdfd1a8c",
+      "mode": "0600", "owner": "sabrang", "purpose": "consumer workload private key (primary)"
+    },
+    {
+      "id": "consumer-second-private",
+      "path": "/opt/sabrang/ratahq/deploy/development/credentials/consumer-second.json",
+      "sha256": "07cb7f29b6b015e8c08755c6c209c103a4e5593a219890f2c331a5daa3c388fc",
+      "mode": "0600", "owner": "sabrang", "purpose": "consumer workload private key (secondary)"
+    },
+    {
+      "id": "evidence-issuer-private",
+      "path": "/opt/sabrang/ratahq/deploy/development/credentials/evidence-issuer.json",
+      "sha256": "cd2281eee2f843ca46c2ef56685d5b9922f09f404cf468c3c1140b710edf60ce",
+      "mode": "0600", "owner": "sabrang", "purpose": "evidence-issuer workload private key"
+    },
+    {
+      "id": "shell-operator-credential",
+      "path": "/opt/sabrang/ratahq/deploy/development/runtime/demo-credential.json",
+      "mounted_as": "RATAHQ_SHELL_CREDENTIAL -> /run/secrets/ratahq-shell/credential.json (ro)",
+      "custody_system": "host filesystem + read-only bind into shell container",
+      "purpose": "operator shell (BFF) upstream credential"
+    },
+    {
+      "id": "backup-decrypt-identity",
+      "path": "~/.config/sabrang/ratahq-backup.agekey",
+      "location": "owner workstation (off-host by design)",
+      "recipient": "age1uv24m38fl4h7gq3shg28meje7cpd6y2ptr9f6j2gsklj0cdg7yasys9k3j",
+      "purpose": "age X25519 identity decrypting nightly host backups; intentionally not present on the host"
+    },
+    {
+      "id": "env-secrets",
+      "path": "/opt/sabrang/ratahq/deploy/development/.env",
+      "mode": "0600", "owner": "sabrang",
+      "contains": ["POSTGRES_PASSWORD", "DEVELOPMENT_DOMAIN", "RATAHQ_SHELL_CREDENTIAL", "ALERTMANAGER_CONFIG (pending)"]
+    },
+    {
+      "id": "host-access",
+      "mechanism": "SSH public-key auth (alias ratahq-dev-contabo-01), sabrang account, root via sudo on owner workstation path",
+      "github_token": "gh OAuth on owner workstation (repo+workflow scopes; read:packages refresh pending at observation time)"
+    }
+  ],
+  "separation_disclosure": "All custody systems are operated by the repository owner. There is no second custodian, no HSM, and no external key ceremony. Dual-control requirements in operations.md section 7 are recorded as single-operator executions with typed outcomes; that limitation is part of this record.",
+  "verification": "sha256 digests and permission bits read live over read-only SSH on 2026-09-23; no secret material was copied into this record or the repository."
+}

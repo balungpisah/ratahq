@@ -1,0 +1,229 @@
+{
+  "schema_version": "ratahq.production-ai-review.v2",
+  "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
+  "scope": "admission",
+  "release_scope": "production-ratahq-core",
+  "candidate": {
+    "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+    "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+    "environment": "development-contabo-host"
+  },
+  "reviewer": {
+    "kind": "ai-agent",
+    "identity": "Devin (SWE-2 Max), Cognition CLI session on owner workstation, 2026-09-23",
+    "authority": "repository-owner-delegated",
+    "organizational_independence": "not-claimed",
+    "exclusive_key_custody": "not-claimed",
+    "conflicts": "The reviewer produced the evidence being weighed (host probes, custody records, security and privacy reviews). This is self-review under owner delegation; the policy admits it, and this document says so plainly."
+  },
+  "observed_at": "2026-09-23T15:17:49Z",
+  "expires_at": "2026-12-22T00:00:00Z",
+  "verdict": "APPROVE",
+  "unresolved_blockers": 0,
+  "unresolved_majors": 0,
+  "findings": [
+    {
+      "id": "ADM-F-01",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "Every accountable role, custody system, and review is held by the repository owner; the AI reviews are self-review in substance. The packet discloses this everywhere it matters (roster, custody, reviewer blocks); it is the accepted posture for this stage, not a defect.",
+      "evidence": "artifacts/role-roster.json single_operator_disclosure; reviewer.conflicts in each review",
+      "resolution": null
+    },
+    {
+      "id": "ADM-F-02",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "The standing-propagation oracle (experiments/) is NOT authorized in this release; it remains quarantined research code requiring external custodian+witnesses for any certifying campaign. Release scope is the consumer API only.",
+      "evidence": "release_scope=production-ratahq-core; experiments gated separately under standing-successor-v7",
+      "resolution": null
+    },
+    {
+      "id": "ADM-F-03",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "Environment is a single Contabo VPS with demo tenants and no customer data. 'Production' here means the production-shaped consumer path on real infrastructure, not a customer-serving production tier.",
+      "evidence": "artifacts/host-environment.json; operations/clean-cut-deployment.md",
+      "resolution": null
+    },
+    {
+      "id": "ADM-F-04",
+      "severity": "Note",
+      "status": "resolved",
+      "description": "v0.1.0 release candidate failed its own vulnerability scan (3 HIGH libpcre2). The gate refused the image; the fix (apt upgrade pass) produced a clean v0.1.1.",
+      "evidence": "artifacts/raw/workflow-checks.txt; artifacts/trivy-report.json",
+      "resolution": "Dockerfile upgrade pass committed in 0256dab; v0.1.1 scan clean, signed, provenance-attested."
+    }
+  ],
+  "coverage": {
+    "engineering-evidence": {
+      "status": "examined",
+      "rationale": "Source commit 0256dab binds exactly to the pushed, signed, scan-clean digest sha256:9a16d907 via the workflow digest record; the chain tag->main-admission->build->attest->sign->verify->scan->record ran once and passed. Local verification of the same commit passed the aggregate suite.",
+      "check_ids": [
+        "chk-image-record",
+        "chk-scan",
+        "chk-signature",
+        "chk-repo-verify"
+      ]
+    },
+    "operational-ownership": {
+      "status": "examined",
+      "rationale": "Roles are honestly assigned to a single operator with explicit disclosure and no fabricated alternates; paging reaches a real receiver; access paths are inventoried and the break-glass path is exercised.",
+      "check_ids": [
+        "chk-roster",
+        "chk-channels",
+        "chk-access"
+      ]
+    },
+    "key-custody": {
+      "status": "examined",
+      "rationale": "Custody is inventoried with digests and permission bits; workload keys are uid-separated from the operator account; the backup identity is off-host. Single-operator limitations are disclosed in the ceremony record rather than simulated.",
+      "check_ids": [
+        "chk-custody",
+        "chk-ceremony",
+        "chk-access"
+      ]
+    },
+    "security-and-privacy-reviews": {
+      "status": "examined",
+      "rationale": "Both reviews are committed artifacts with real check registers binding live observations; both approve with zero unresolved Blockers/Majors and honest Notes. Their limitations sections are part of the record.",
+      "check_ids": [
+        "chk-secreview",
+        "chk-privreview"
+      ]
+    },
+    "rollback-and-rollout": {
+      "status": "examined",
+      "rationale": "Deploy is a drop-in image swap (single migration already applied); rollback is the prior image tag or clean-cut reinit per the owner-decided doctrine; restore rehearsal proves the backup path end-to-end.",
+      "check_ids": [
+        "chk-restore",
+        "chk-deploy-record"
+      ]
+    },
+    "readiness-applicability": {
+      "status": "examined",
+      "rationale": "The packet binds this exact environment. Deferred features (contextual orientation) stay deferred and unmonitored-by-probe as documented; experimental propagation is unauthorized; the packet makes no claim beyond production-ratahq-core on this host.",
+      "check_ids": [
+        "chk-clock",
+        "chk-contract",
+        "chk-posture"
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "chk-image-record",
+      "command": "image-digest-record.json from run 35869061587",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/image-digest-record.json",
+      "artifact_sha256": "1e16918839bd51edd72551af476a4a0bb9195bede6d8332dc5a62992a58aea6e"
+    },
+    {
+      "id": "chk-scan",
+      "command": "trivy-report.json: 0 CRITICAL/HIGH",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/trivy-report.json",
+      "artifact_sha256": "51bc6e0d6edcfd4aa952f34c673362e1c4cf2ae1b45b1485fe7ebe830e6ddec0"
+    },
+    {
+      "id": "chk-signature",
+      "command": "cosign-verify.json: verified keyless signature",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/cosign-verify.json",
+      "artifact_sha256": "60fd9e7b82d87febfde3b15af4ba823479379717522cb9b05606bdc61c351ea1"
+    },
+    {
+      "id": "chk-repo-verify",
+      "command": "verify.sh at candidate commit",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/verify-0256dab.log",
+      "artifact_sha256": "4d65afc16c6e993f8a533ada9caee43ec8402ed93208e8e6fa7b498571e533ff"
+    },
+    {
+      "id": "chk-roster",
+      "command": "role-roster.json single-operator assignments",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/role-roster.json",
+      "artifact_sha256": "235b114ef4c58d2c28ac4e9e312d547477e56b77fb83c0ea3bc4a95e3010d274"
+    },
+    {
+      "id": "chk-channels",
+      "command": "escalation-channels.json + delivered test page",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/escalation-channels.json",
+      "artifact_sha256": "cbd252c57cc6a9800871e739bd0a4fe00ecb81471ae33003f7d6e797e24fb647"
+    },
+    {
+      "id": "chk-access",
+      "command": "access-review.json exercised paths",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/access-review.json",
+      "artifact_sha256": "0e05c6897abd44ac70278478f63d7774b5c7560c16108a31a07e4b43569c189d"
+    },
+    {
+      "id": "chk-custody",
+      "command": "key-custody-inventory.json digests+perms",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/key-custody-inventory.json",
+      "artifact_sha256": "8a0dfa166f08cb73ef6d21aebdcd02e2fc7d03d40e1f04db8cf39ded0ce2575b"
+    },
+    {
+      "id": "chk-ceremony",
+      "command": "custody-ceremony.json documented placement",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/custody-ceremony.json",
+      "artifact_sha256": "71fa07d39ceb427630699fd0eb99d27d76c1cfceae35a761e8267b79b0245a37"
+    },
+    {
+      "id": "chk-secreview",
+      "command": "security-review.json verdict/coverage/check digests",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/security-review.json",
+      "artifact_sha256": "df525ab54f9771bda963597c10e15bfb9a6b19239901ccd43723e5d6c36f4cb9"
+    },
+    {
+      "id": "chk-privreview",
+      "command": "privacy-review.json verdict/coverage/check digests",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/privacy-review.json",
+      "artifact_sha256": "c237aaae646b9b6e3dfac464195950557e5d300881bb45af653ae3af92bf3523"
+    },
+    {
+      "id": "chk-restore",
+      "command": "restore-rehearsal.json",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/restore-rehearsal.json",
+      "artifact_sha256": "44495e1b0bee40366269085298e93ea62d72f391cc0cb762cb5e57efbdc8a729"
+    },
+    {
+      "id": "chk-deploy-record",
+      "command": "deploy-record.json image digest + contract + health",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/deploy-record.json",
+      "artifact_sha256": "0173248d316a721858468d8021bfac40563f02747f2acae89afa118fddfc66ec"
+    },
+    {
+      "id": "chk-clock",
+      "command": "clock-observation.json",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/clock-observation.json",
+      "artifact_sha256": "88cdd821b04b2019f0eaef9ecf1721db0501f99becf243f265f7722eb35e75d0"
+    },
+    {
+      "id": "chk-contract",
+      "command": "deployed-contract check against release image",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/deployed-contract-v011.txt",
+      "artifact_sha256": "d3bbf98aea3dc24b8ffc06d003950a692fc3aaf62208b91e4ca570c689cb3c91"
+    },
+    {
+      "id": "chk-posture",
+      "command": "host-posture.txt network/container isolation",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/host-posture.txt",
+      "artifact_sha256": "45f7718ca7628469d10305da91325425cf52913069ad0be3944829d8cc3e241b"
+    }
+  ],
+  "limitations": "Owner-delegated AI admission under policy v2 \u2014 self-review, not independent certification. External custodian/witness/reviewer roles remain unfilled and unclaimed. Admission covers this candidate on this environment only; any source/image/environment change renews review.",
+  "evidence_index_sha256": "9657bfbc2b55e23f390c1ff126eb7665957f099cd6ac2b7415280488a2c6539c"
+}

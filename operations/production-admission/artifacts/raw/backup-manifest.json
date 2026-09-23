@@ -1,0 +1,53 @@
+{
+  "schema_version": 2,
+  "backup_id": "ratahq-20260923T011708Z-9aef09d95032ef78",
+  "started_at": "2026-09-23T01:17:23Z",
+  "data_cutoff_at": "2026-09-23T01:17:23Z",
+  "finished_at": "2026-09-23T01:17:24Z",
+  "snapshot": {
+    "postgresql_snapshot_id": "00000040-00003CB9-1"
+  },
+  "source": {
+    "database": "ratahq",
+    "format": "pg_dump-custom",
+    "server_version": "17.11 (Debian 17.11-1.pgdg12+2)",
+    "pg_dump_version": "17.11 (Debian 17.11-1.pgdg12+2)",
+    "migrations_applied": 1,
+    "row_counts": {
+      "_sqlx_migrations": 1,
+      "artifacts": 0,
+      "continuity_rosters": 0,
+      "contribution_projection_counts": 0,
+      "contribution_projection_current": 0,
+      "contribution_projection_members": 0,
+      "contribution_projection_partitions": 0,
+      "contribution_records": 0,
+      "evidence_deliveries": 0,
+      "evidence_records": 0,
+      "evidence_transitions": 0,
+      "journal": 6,
+      "manifests": 0,
+      "operations": 1,
+      "rosters": 0,
+      "service_snapshots": 1,
+      "snapshots": 0
+    }
+  },
+  "plaintext": {
+    "sha256": "ab539661ef66c8bcf1a02337e7b95e7d5452ab1ad24eecce33dd994ba020dbdc",
+    "bytes": 69717,
+    "at_rest": false
+  },
+  "ciphertext": {
+    "file": "ratahq-20260923T011708Z-9aef09d95032ef78.dump.age",
+    "sha256": "d8933a50eb742c1d1d96de4f5d4e1507b7d363a4f0b95f5238ccfb0ba06516da",
+    "bytes": 69933,
+    "scheme": "age-x25519",
+    "recipient": "age1uv24m38fl4h7gq3shg28meje7cpd6y2ptr9f6j2gsklj0cdg7yasys9k3j"
+  },
+  "compatible_with": {
+    "image_id": "sha256:90493a62293ac1d63024ba596549680bb24d2b48211d60f76e6407b3528e0820",
+    "runtime_json_sha256": "85dca71468a50f356ebbd6c80c838ccee195ac7f4355532f616834ebccff24a9",
+    "genesis_plan_sha256": "2fc7ad08600d4062b05f28cea278962b2e2c192ce885fd5bf4489512079c5daa"
+  }
+}

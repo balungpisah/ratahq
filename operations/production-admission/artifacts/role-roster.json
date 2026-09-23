@@ -1,0 +1,83 @@
+{
+  "document_status": "ADMISSION_EVIDENCE",
+  "admission_status": "CANDIDATE",
+  "environment": "development-contabo-host",
+  "service": "ratahq-production-consumer-v1",
+  "effective_at": "2026-09-23T13:50:00Z",
+  "expires_at": "2026-12-22T00:00:00Z",
+  "timezone": "UTC",
+  "operations_agreement_version": "operations.md v2 (single-operator execution)",
+
+  "single_operator_disclosure": {
+    "statement": "Every accountable role is held by the repository owner. There are no alternates and no second human. Alternates are recorded as 'none-solo-operator' rather than fabricated.",
+    "compensating_controls": [
+      "paging receiver reaches the owner's phone via Telegram",
+      "break-glass = direct SSH access from owner workstation, documented and exercised",
+      "all role conflicts (authorizer vs executor, custodian vs operator) are disclosed, not hidden"
+    ],
+    "accepted_limitations": [
+      "no coverage when the owner is unreachable",
+      "no independent check on owner error or misuse",
+      "drills that require two people (dual-control transfers) cannot be honestly performed"
+    ]
+  },
+
+  "accountable_roles": {
+    "operations_owner": { "primary": "owner (sabrang-mdp)", "alternate": "none-solo-operator" },
+    "on_call": { "primary": "owner via Telegram paging", "alternate": "none-solo-operator" },
+    "incident_commander": { "primary": "owner", "alternate": "none-solo-operator" },
+    "technical_lead": { "primary": "owner", "alternate": "none-solo-operator" },
+    "communications_lead": { "primary": "owner", "alternate": "none-solo-operator" },
+    "scribe": { "primary": "owner", "alternate": "none-solo-operator" },
+    "access_owner": { "primary": "owner", "alternate": "none-solo-operator" },
+    "secret_custodian_a": { "primary": "owner", "alternate": "none-solo-operator" },
+    "secret_custodian_b": { "primary": "owner", "alternate": "none-solo-operator" },
+    "security_privacy_lead": { "primary": "owner (delegated AI reviews disclosed in governance/*-review artifacts)", "alternate": "none-solo-operator" },
+    "release_approver": { "primary": "owner", "alternate": "none-solo-operator" }
+  },
+
+  "on_call_rota": {
+    "coverage_window": "best-effort; owner's phone receives pages via Telegram",
+    "schedule_system_ref": "alertmanager telegram receiver (artifacts/alert-delivery.json)",
+    "primary_schedule_ref": "owner",
+    "secondary_schedule_ref": "none",
+    "escalation_policy_ref": "artifacts/escalation-channels.json",
+    "next_review_at": "2026-12-22"
+  },
+
+  "communications": {
+    "paging_receiver_ref": "alertmanager telegram receiver (see artifacts/alert-delivery.json)",
+    "private_incident_channel_ref": "same Telegram chat (single-operator)",
+    "public_status_channel_ref": "none — no public status surface exists",
+    "provider_escalation_ref": "Contabo support ticket (provider), GitHub support (registry/CI)"
+  },
+
+  "control_records": {
+    "access_inventory_ref": "artifacts/access-review.json",
+    "secret_inventory_ref": "artifacts/key-custody-inventory.json",
+    "break_glass_capability_ref": "SSH to host as sabrang + manager.json credential (artifacts/access-review.json)",
+    "bootstrap_manager_transfer_procedure_ref": "artifacts/custody-ceremony.json",
+    "evidence_store_ref": "this repository under operations/production-admission/artifacts (private repo, git-immutable history)",
+    "retention_policy_ref": "operations.md section 8: 24 months; key-ceremony evidence for credential lifetime + 24 months"
+  },
+
+  "drills": {
+    "paging_escalation_last_evidence_ref": "artifacts/alert-delivery.json (pending at authoring time)",
+    "backup_restore_reconciliation_last_evidence_ref": "artifacts/restore-rehearsal.json (pending at authoring time)",
+    "break_glass_last_evidence_ref": "artifacts/access-review.json",
+    "secret_rotation_last_evidence_ref": "not-yet-performed — scheduled",
+    "incident_command_handoff_last_evidence_ref": "not-applicable-solo — no second commander exists",
+    "communications_redaction_last_evidence_ref": "not-yet-performed — scheduled",
+    "access_revocation_last_evidence_ref": "not-yet-performed — scheduled",
+    "next_due_at": "2026-12-22",
+    "open_corrective_actions_ref": "single-operator gaps disclosed in single_operator_disclosure"
+  },
+
+  "approval": {
+    "operations_owner_acceptance_ref": "owner attestation via this committed record",
+    "approved_at": "2026-09-23",
+    "note": "AI reviews under governance.* scope attest separately; this roster is owner-authored operational truth"
+  },
+
+  "admission_rule": "This record claims a single-operator deployment honestly. It does not simulate multi-party coverage; the admission review must weigh that limitation explicitly."
+}

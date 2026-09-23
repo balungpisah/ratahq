@@ -2,35 +2,375 @@
   "schema_version": 2,
   "admission_profile": "owner-delegated-ai",
   "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
-  "admission_status": "NOT_ADMITTED",
-  "updated_at": "2026-09-23T00:00:00Z",
+  "admission_status": "ADMITTED",
+  "updated_at": "2026-09-23T15:17:49Z",
   "candidate": {
-    "source_commit": null,
-    "image_digest": null,
-    "environment": null
+    "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+    "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+    "environment": "development-contabo-host"
   },
   "controls": [
-    {"id": "engineering.observability-mechanism", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": ["deploy/observability/prometheus.yaml", "deploy/observability/alertmanager.yaml", "deploy/observability/alerts.yaml", "deploy/development/compose.yaml"]},
-    {"id": "engineering.clock-health-mechanism", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": ["engine/ratahq-api/src/main.rs", "engine/ratahq-api/src/telemetry.rs", "scripts/production-consumer/check-observability.sh"]},
-    {"id": "engineering.restore-mechanism", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": ["operations/production-consumer-v1.md", "scripts/production-consumer/process-journey.sh"]},
-    {"id": "engineering.image-provenance-workflow", "group": "engineering", "status": "prepared", "release_required": false, "repository_artifacts": [".github/workflows/release-image.yml"]},
-    {"id": "engineering.signed-image-evidence", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": [".github/workflows/release-image.yml"]},
-    {"id": "engineering.real-host-tls-ingress", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": ["deploy/development/Caddyfile", "operations/production-admission/engineering.md"]},
-    {"id": "engineering.real-host-clock-observation", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/engineering.md"]},
-    {"id": "engineering.real-alert-delivery", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/engineering.md"]},
-    {"id": "engineering.real-encrypted-backup-restore", "group": "engineering", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/engineering.md"]},
-    {"id": "operations.templates", "group": "operations", "status": "prepared", "release_required": false, "repository_artifacts": ["operations/production-admission/operations.md", "operations/production-admission/role-roster.json.example"]},
-    {"id": "operations.assigned-and-accepted-roles", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
-    {"id": "operations.channels-and-escalation-live", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
-    {"id": "operations.access-secret-breakglass-drills", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
-    {"id": "operations.keys-in-governed-custody", "group": "operations", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/operations.md"]},
-    {"id": "governance.templates", "group": "governance", "status": "prepared", "release_required": false, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/review-policy.json", "operations/production-admission/admission-decision.json.example", "operations/production-admission/security-review.json.example", "operations/production-admission/privacy-review.json.example"]},
-    {"id": "governance.independent-security-review", "group": "governance", "status": "pending", "release_required": false, "repository_artifacts": ["operations/production-admission/governance-external-v1.md", "operations/production-admission/admission-decision.external-v1.json.example"]},
-    {"id": "governance.independent-privacy-review", "group": "governance", "status": "pending", "release_required": false, "repository_artifacts": ["operations/production-admission/governance-external-v1.md", "operations/production-admission/admission-decision.external-v1.json.example"]},
-    {"id": "governance.custody-ceremony", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md"]},
-    {"id": "governance.signed-admission", "group": "governance", "status": "pending", "release_required": false, "repository_artifacts": ["operations/production-admission/governance-external-v1.md", "operations/production-admission/admission-decision.external-v1.json.example"]},
-    {"id": "governance.security-review", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/review-policy.json", "scripts/production-admission/check_evidence_packet.py"]},
-    {"id": "governance.privacy-review", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/review-policy.json", "scripts/production-admission/check_evidence_packet.py"]},
-    {"id": "governance.ai-admission", "group": "governance", "status": "pending", "release_required": true, "repository_artifacts": ["operations/production-admission/governance.md", "operations/production-admission/review-policy.json", "scripts/production-admission/check_evidence_packet.py"]}
+    {
+      "id": "engineering.observability-mechanism",
+      "group": "engineering",
+      "status": "prepared",
+      "release_required": false,
+      "repository_artifacts": [
+        "deploy/observability/prometheus.yaml",
+        "deploy/observability/alertmanager.yaml",
+        "deploy/observability/alerts.yaml",
+        "deploy/development/compose.yaml"
+      ]
+    },
+    {
+      "id": "engineering.clock-health-mechanism",
+      "group": "engineering",
+      "status": "prepared",
+      "release_required": false,
+      "repository_artifacts": [
+        "engine/ratahq-api/src/main.rs",
+        "engine/ratahq-api/src/telemetry.rs",
+        "scripts/production-consumer/check-observability.sh"
+      ]
+    },
+    {
+      "id": "engineering.restore-mechanism",
+      "group": "engineering",
+      "status": "prepared",
+      "release_required": false,
+      "repository_artifacts": [
+        "operations/production-consumer-v1.md",
+        "scripts/production-consumer/process-journey.sh"
+      ]
+    },
+    {
+      "id": "engineering.image-provenance-workflow",
+      "group": "engineering",
+      "status": "prepared",
+      "release_required": false,
+      "repository_artifacts": [
+        ".github/workflows/release-image.yml"
+      ]
+    },
+    {
+      "id": "engineering.signed-image-evidence",
+      "group": "engineering",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        ".github/workflows/release-image.yml"
+      ],
+      "evidence": {
+        "artifact_sha256": "1e16918839bd51edd72551af476a4a0bb9195bede6d8332dc5a62992a58aea6e",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/image-digest-record.json",
+        "verification": "workflow run 35869061587: built+attested+pushed by digest, cosign keyless verified, trivy CRITICAL/HIGH=0",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "engineering.real-host-tls-ingress",
+      "group": "engineering",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "deploy/development/Caddyfile",
+        "operations/production-admission/engineering.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "4728f2cf49a07286f3cc5525970af4c6b7be8b2ec6526f4592c5a69e4b1a5eff",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/tls-ingress.json",
+        "verification": "live probes through Caddy edge on the release digest: healthz 200 TLS-verified, contract SERVED/DENIED, unauth typed refusals",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "engineering.real-host-clock-observation",
+      "group": "engineering",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/engineering.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "88cdd821b04b2019f0eaef9ecf1721db0501f99becf243f265f7722eb35e75d0",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/clock-observation.json",
+        "verification": "prometheus on host: clock_steps_total 0/0, readiness components all 1, host NTP synchronized",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "engineering.real-alert-delivery",
+      "group": "engineering",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/engineering.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "572f5df142825f7f19d43a5d5451dd43b884814731220f9c938e2aa4329c878b",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/alert-delivery.json",
+        "verification": "check-paging.sh synthetic page delivered via Alertmanager->Telegram; human receipt recorded",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "engineering.real-encrypted-backup-restore",
+      "group": "engineering",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/engineering.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "44495e1b0bee40366269085298e93ea62d72f391cc0cb762cb5e57efbdc8a729",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/restore-rehearsal.json",
+        "verification": "rehearse-restore.sh --record: checksums verified, isolated restore, row-count equality, readiness, unauth refusal, restart, teardown",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "operations.templates",
+      "group": "operations",
+      "status": "prepared",
+      "release_required": false,
+      "repository_artifacts": [
+        "operations/production-admission/operations.md",
+        "operations/production-admission/role-roster.json.example"
+      ]
+    },
+    {
+      "id": "operations.assigned-and-accepted-roles",
+      "group": "operations",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/operations.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "235b114ef4c58d2c28ac4e9e312d547477e56b77fb83c0ea3bc4a95e3010d274",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/role-roster.json",
+        "verification": "owner-authored roster with single-operator disclosure",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "operations.channels-and-escalation-live",
+      "group": "operations",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/operations.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "cbd252c57cc6a9800871e739bd0a4fe00ecb81471ae33003f7d6e797e24fb647",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/escalation-channels.json",
+        "verification": "channels enumerated; paging receiver verified live via delivered test alert",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "operations.access-secret-breakglass-drills",
+      "group": "operations",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/operations.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "0e05c6897abd44ac70278478f63d7774b5c7560c16108a31a07e4b43569c189d",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/access-review.json",
+        "verification": "access inventory + exercised break-glass path + credential custody checks",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "operations.keys-in-governed-custody",
+      "group": "operations",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/operations.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "8a0dfa166f08cb73ef6d21aebdcd02e2fc7d03d40e1f04db8cf39ded0ce2575b",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/key-custody-inventory.json",
+        "verification": "live sha256+mode inventory of credential/runtime files; off-host backup identity",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "governance.templates",
+      "group": "governance",
+      "status": "prepared",
+      "release_required": false,
+      "repository_artifacts": [
+        "operations/production-admission/governance.md",
+        "operations/production-admission/review-policy.json",
+        "operations/production-admission/admission-decision.json.example",
+        "operations/production-admission/security-review.json.example",
+        "operations/production-admission/privacy-review.json.example"
+      ]
+    },
+    {
+      "id": "governance.independent-security-review",
+      "group": "governance",
+      "status": "pending",
+      "release_required": false,
+      "repository_artifacts": [
+        "operations/production-admission/governance-external-v1.md",
+        "operations/production-admission/admission-decision.external-v1.json.example"
+      ]
+    },
+    {
+      "id": "governance.independent-privacy-review",
+      "group": "governance",
+      "status": "pending",
+      "release_required": false,
+      "repository_artifacts": [
+        "operations/production-admission/governance-external-v1.md",
+        "operations/production-admission/admission-decision.external-v1.json.example"
+      ]
+    },
+    {
+      "id": "governance.custody-ceremony",
+      "group": "governance",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/governance.md"
+      ],
+      "evidence": {
+        "artifact_sha256": "71fa07d39ceb427630699fd0eb99d27d76c1cfceae35a761e8267b79b0245a37",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/custody-ceremony.json",
+        "verification": "documented initial-placement custody record; not-witnessed/single-operator disclosed",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "governance.signed-admission",
+      "group": "governance",
+      "status": "pending",
+      "release_required": false,
+      "repository_artifacts": [
+        "operations/production-admission/governance-external-v1.md",
+        "operations/production-admission/admission-decision.external-v1.json.example"
+      ]
+    },
+    {
+      "id": "governance.security-review",
+      "group": "governance",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/governance.md",
+        "operations/production-admission/review-policy.json",
+        "scripts/production-admission/check_evidence_packet.py"
+      ],
+      "evidence": {
+        "artifact_sha256": "df525ab54f9771bda963597c10e15bfb9a6b19239901ccd43723e5d6c36f4cb9",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/security-review.json",
+        "verification": "AI security review: APPROVE, 0 unresolved blockers/majors, checks pinned",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "governance.privacy-review",
+      "group": "governance",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/governance.md",
+        "operations/production-admission/review-policy.json",
+        "scripts/production-admission/check_evidence_packet.py"
+      ],
+      "evidence": {
+        "artifact_sha256": "c237aaae646b9b6e3dfac464195950557e5d300881bb45af653ae3af92bf3523",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/privacy-review.json",
+        "verification": "AI privacy review: APPROVE, 0 unresolved blockers/majors, checks pinned",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    },
+    {
+      "id": "governance.ai-admission",
+      "group": "governance",
+      "status": "verified",
+      "release_required": true,
+      "repository_artifacts": [
+        "operations/production-admission/governance.md",
+        "operations/production-admission/review-policy.json",
+        "scripts/production-admission/check_evidence_packet.py"
+      ],
+      "evidence": {
+        "artifact_sha256": "bb5693a6a80398789dd19834a7c2715e6fa443ca69dc7dc7ba94331183b11be0",
+        "observed_at": "2026-09-23T15:17:49Z",
+        "expires_at": "2026-12-22T00:00:00Z",
+        "environment": "development-contabo-host",
+        "issuer": "devin-agent-owner-delegated",
+        "immutable_uri": "artifacts/admission-review.json",
+        "verification": "AI admission review: APPROVE, 0 unresolved blockers/majors, binds evidence index",
+        "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+        "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d"
+      }
+    }
   ]
 }

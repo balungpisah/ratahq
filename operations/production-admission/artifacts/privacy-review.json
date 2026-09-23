@@ -1,0 +1,207 @@
+{
+  "schema_version": "ratahq.production-ai-review.v2",
+  "policy_sha256": "b5bc8b3112306191253a02e87eff417f54be28bcc72751c4929a6242b753eb1d",
+  "scope": "privacy",
+  "release_scope": "production-ratahq-core",
+  "candidate": {
+    "source_commit": "0256dab7a8f65e25f5a91fefe445c826ef6ee4e2",
+    "image_digest": "sha256:9a16d907a369f9155df3a894737cf4b7c8418a9f23ecd0b9510c5870bc2d299d",
+    "environment": "development-contabo-host"
+  },
+  "reviewer": {
+    "kind": "ai-agent",
+    "identity": "Devin (SWE-2 Max), Cognition CLI session on owner workstation, 2026-09-23",
+    "authority": "repository-owner-delegated",
+    "organizational_independence": "not-claimed",
+    "exclusive_key_custody": "not-claimed",
+    "conflicts": "Same agent authored parts of the evidence; owner-delegated, no independence claimed."
+  },
+  "observed_at": "2026-09-23T15:17:49Z",
+  "expires_at": "2026-12-22T00:00:00Z",
+  "verdict": "APPROVE",
+  "unresolved_blockers": 0,
+  "unresolved_majors": 0,
+  "findings": [
+    {
+      "id": "PRIV-F-01",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "The deployment currently stores only synthetic demo data (subject-demo-alex, 9 total rows). No real personal data exists today, so privacy properties are reviewed as design+deployment facts, not as exercised data handling. When real subjects' records are admitted, purpose/consent/retention obligations activate and this review must be revisited.",
+      "evidence": "artifacts/raw/edge-and-db.txt db-inventory; runtime/bootstrap-summary.json demo subjects",
+      "resolution": null
+    },
+    {
+      "id": "PRIV-F-02",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "Nightly backups hold full database copies including any personal data; they are age-encrypted with an off-host identity. Retention/deletion of backup copies is governed by operator practice (ops.md section 8, 24 months default) rather than an enforced mechanism.",
+      "evidence": "artifacts/raw/backup-manifest.json; artifacts/host-environment.json backup schedule",
+      "resolution": null
+    },
+    {
+      "id": "PRIV-F-03",
+      "severity": "Note",
+      "status": "unresolved",
+      "description": "Telegram (alert delivery) and GitHub (CI/registry) are third-party processors that see limited metadata (alert summaries contain no user data by label-vocabulary design; GitHub sees code/CI telemetry). No data-processing agreements are in place.",
+      "evidence": "deploy/observability/alerts.yaml label-vocabulary comment; deployment topology",
+      "resolution": null
+    }
+  ],
+  "coverage": {
+    "data-inventory-and-purpose": {
+      "status": "examined",
+      "rationale": "Inventory is fully enumerated: 18 tables; live rows are 6 journal + 1 operations + 1 service_snapshots + 1 migration, all synthetic demo state. Record payloads are opaque bytea with digest witnesses; contribution records carry declared purpose (living_record/standing_evidence/safety) and consent windows at the schema level.",
+      "check_ids": [
+        "chk-dbinventory",
+        "chk-schema-purpose"
+      ]
+    },
+    "minimization-and-tenancy": {
+      "status": "examined",
+      "rationale": "Subjects are opaque identifier strings (no name/email columns anywhere in the schema); per-record consent bounds and projection state bound usage at write time via CHECK constraints; tenant+principal keying partitions every row. The edge exposes nothing without a token and collapses refusals to non-enumerating codes.",
+      "check_ids": [
+        "chk-schema-purpose",
+        "chk-tenancy",
+        "chk-unauth"
+      ]
+    },
+    "identifiers-logs-and-metrics": {
+      "status": "examined",
+      "rationale": "Request logs carry request_id/route-template/method/status/code/duration only \u2014 observed live, no subjects or bodies. Prometheus alert labels are restricted to a closed vocabulary explicitly designed so no request data can leak (alerts.yaml invariant comment). Metrics are internal-network only.",
+      "check_ids": [
+        "chk-logshape",
+        "chk-alertsvocab"
+      ]
+    },
+    "retention-and-deletion": {
+      "status": "examined",
+      "rationale": "Erasure is a schema-enforced state, not a promise: evidence_records enforce payload-XOR-tombstone via CHECK, the tombstone is non-reconstructing, and digest witnesses survive for invalidation safety. Backup retention is 24 months per ops.md; no automated backup expiry exists (finding PRIV-F-02).",
+      "check_ids": [
+        "chk-schema-purpose",
+        "chk-backup-manifest"
+      ]
+    },
+    "access-and-disclosure": {
+      "status": "examined",
+      "rationale": "Data access requires EdDSA client assertions against registered keys; management plane is not exposed on the edge at all. Host root and backup decryption are single-operator capabilities; disclosed in the custody inventory. No bulk-export surface exists on the public edge.",
+      "check_ids": [
+        "chk-unauth",
+        "chk-contract",
+        "chk-custody"
+      ]
+    },
+    "processors-and-regions": {
+      "status": "examined",
+      "rationale": "Single region: Contabo VPS (one host, one postgres volume). Third parties: GitHub/GHCR (code+CI), Telegram (alert summaries, closed label vocabulary), Debian/Docker Hub (image pulls). No analytics, no trackers, no third-party data ingestion. No DPAs \u2014 noted in PRIV-F-03.",
+      "check_ids": [
+        "chk-topology",
+        "chk-alertsvocab"
+      ]
+    },
+    "rights-and-incidents": {
+      "status": "examined",
+      "rationale": "Rights handling (access/erasure/correction) has no dedicated endpoint; erasure is supported structurally (tombstones) and would be operator-executed via management surfaces. Acceptable for the current no-real-subjects stage; documented as a limitation for when real data arrives. Incident handling: runbook + paging path verified.",
+      "check_ids": [
+        "chk-schema-purpose",
+        "chk-paging"
+      ]
+    },
+    "restore-and-redaction": {
+      "status": "examined",
+      "rationale": "Backups are age-encrypted ciphertext on the host; the decrypting identity never touches the host. Restore rehearsal verifies checksums and row-count equality into an isolated database and destroys it. Redaction/erasure in restored copies follows the same tombstone mechanism; restored drill data is destroyed on teardown.",
+      "check_ids": [
+        "chk-restore",
+        "chk-backup-manifest",
+        "chk-custody"
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "chk-dbinventory",
+      "command": "pg_stat_user_tables row counts + backup manifest row_counts",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/edge-and-db.txt",
+      "artifact_sha256": "c3ce0f079bc02e9198f29a9afc445a8aae9298c7f67199b58b6063c3f3d05a56"
+    },
+    {
+      "id": "chk-schema-purpose",
+      "command": "migrations/0001_schema.sql: consent window CHECKs, purpose enum, payload-XOR-tombstone erasure",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/repo-privacy-checks.txt",
+      "artifact_sha256": "2c37145fcdc04720be3bd9748873a6b116e089e4b431a15cca4f855627648e88"
+    },
+    {
+      "id": "chk-tenancy",
+      "command": "tenant/principal keying in schema + foreign-signer refusal tests",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/repo-privacy-checks.txt",
+      "artifact_sha256": "2c37145fcdc04720be3bd9748873a6b116e089e4b431a15cca4f855627648e88"
+    },
+    {
+      "id": "chk-unauth",
+      "command": "unauthenticated edge probes return typed 401/404 without data",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/edge-and-db.txt",
+      "artifact_sha256": "c3ce0f079bc02e9198f29a9afc445a8aae9298c7f67199b58b6063c3f3d05a56"
+    },
+    {
+      "id": "chk-contract",
+      "command": "check-deployed-contract.sh: consumer routes served, management denied at edge",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/deployed-contract-pre-release.txt",
+      "artifact_sha256": "19c55b7d73a02d205703defb3301d8531ba150fd3b5eae22597386fe683917a4"
+    },
+    {
+      "id": "chk-logshape",
+      "command": "live api log lines: request_id/route/code only",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/host-posture.txt",
+      "artifact_sha256": "45f7718ca7628469d10305da91325425cf52913069ad0be3944829d8cc3e241b"
+    },
+    {
+      "id": "chk-alertsvocab",
+      "command": "alerts.yaml closed-label-vocabulary header + rule label inspection",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/repo-security-checks.txt",
+      "artifact_sha256": "eab8c794ad0aab8c23d0321da1be2686cf0b7ca62933a01781a19e886113118a"
+    },
+    {
+      "id": "chk-custody",
+      "command": "credential/runtime file modes + off-host backup identity",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/key-custody-inventory.json",
+      "artifact_sha256": "8a0dfa166f08cb73ef6d21aebdcd02e2fc7d03d40e1f04db8cf39ded0ce2575b"
+    },
+    {
+      "id": "chk-topology",
+      "command": "host+network inventory: single Contabo host, internal backend, no egress for data services",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/host-environment.json",
+      "artifact_sha256": "f7af995c2d713ad91aef5bef53e6cc2dd156fc6bd6364f2e66b30a65366e09bd"
+    },
+    {
+      "id": "chk-restore",
+      "command": "rehearse-restore.sh record: encrypted restore into isolated DB, teardown",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/restore-rehearsal.json",
+      "artifact_sha256": "44495e1b0bee40366269085298e93ea62d72f391cc0cb762cb5e57efbdc8a729"
+    },
+    {
+      "id": "chk-backup-manifest",
+      "command": "backup manifest ciphertext sha256 matches fetched archive; row counts present",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/raw/backup-manifest.json",
+      "artifact_sha256": "3901c70e08aa184ac9a060af4b40f7349a74cc066c38fe54bee35af1bd7852df"
+    },
+    {
+      "id": "chk-paging",
+      "command": "synthetic page delivered via Telegram receiver",
+      "outcome": "PASS",
+      "immutable_uri": "artifacts/alert-delivery.json",
+      "artifact_sha256": "572f5df142825f7f19d43a5d5451dd43b884814731220f9c938e2aa4329c878b"
+    }
+  ],
+  "limitations": "No real personal data in the deployment today \u2014 the review verifies design and deployment hygiene, not exercised data-subject handling. Single operator holds all access; no DPO, no DPA with processors, no external privacy audit. Findings PRIV-F-01..03 stay open by design until real data or obligations arrive.",
+  "evidence_index_sha256": "2d813235af36a22dd745dec84b59666210518e7724ff02b2646483a62eda9bec"
+}

@@ -1,0 +1,617 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.58s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.25s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.15s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.15s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.15s
+   Generated /Users/laptopdp/Developer/sabrang/ratahq/engine/target/doc/ratahq_api/index.html and 12 other files
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.05s
+   Generated /Users/laptopdp/Developer/sabrang/ratahq/experiments/standing-propagation-oracle/target/doc/ratahq_standing_propagation_oracle/index.html and 11 other files
+    Finished `release` profile [optimized] target(s) in 0.20s
+     Running unittests src/lib.rs (experiments/standing-propagation-oracle/target/release/deps/ratahq_standing_propagation_oracle-db1d179c2b1fa35c)
+
+running 38 tests
+test rational::tests::bounded_canonical_grammar_is_checked_before_big_integer_parsing ... ok
+test rational::tests::remediation_research_01_immediate_65_digit_outputs_refuse_serialization ... ok
+test population_campaign::research_06_tests::remediation_research_06_family_cells_are_labelled_unpaired_not_matched ... ok
+test successor_v6_audit::tests::lexical_preflight_refuses_each_cap_before_typed_decode ... ok
+test successor_v6_audit::tests::bounded_parser_is_strict_and_never_accepts_incomplete_package ... ok
+test successor_v6_audit::tests::public_type_has_no_deserialize_constructor ... ok
+test rational::tests::canonicalizes_and_round_trips ... ok
+test rational::tests::remediation_research_01_encoding_boundary_round_trips_or_refuses ... ok
+test successor_authority::tests::private_clock_rejects_future_expired_and_overlong_authority ... ok
+test successor_v6_audit::tests::exact_wire_preflight_enforces_nested_blob_and_census_caps ... ok
+test successor_v6_custody::conformance_vectors::conformance_vectors_fixture_is_byte_exact ... ok
+test successor_v5_run::tests::invalid_authority_refuses_before_seed_open_or_heldout_construction ... ok
+test successor_v6_publication::tests::atomic_no_clobber_replica_publish_is_exact ... ok
+test successor_v6_publication::tests::replaced_stage_path_cannot_masquerade_as_the_opened_inode ... ok
+test successor_v6_publication::tests::directory_walk_and_final_open_refuse_symlinks ... ok
+test successor_v6_publication::tests::existing_identical_file_is_recovered_but_conflict_and_expiry_refuse ... ok
+test gameplay_scenarios::tests::remediation_research_07_each_report_bound_execution_is_performed_once ... ok
+test successor_v6_run::tests::remediation_custody_02_late_issued_receipt_never_commits_or_drops_ownership ... ok
+test successor_v6_run::tests::remediation_custody_02_clock_failure_after_dispatch_preserves_recoverable_payload ... ok
+test successor_v6_run::tests::remediation_custody_02_unverifiable_delayed_answer_keeps_the_payload_recoverable ... ok
+test successor_v6_run::tests::remediation_custody_03_each_claimed_seam_rejects_expired_retained_handle ... ok
+test successor_v6_run::tests::remediation_custody_03_historical_committed_audit_remains_valid_after_expiry ... ok
+test successor_v6_run::tests::wrong_seed_and_dead_claim_refuse_before_any_bundle_exists ... ok
+test two_channel_synthetic_execution::tests::immutable_rules_fail_positive_credit_and_direct_preservation ... ok
+test two_channel_synthetic_execution::tests::remediation_custody_01_campaign_failure_retains_directory_durable_consumption ... ok
+test two_channel_synthetic_execution::tests::remediation_custody_01_durable_order_is_create_write_file_sync_directory_sync_campaign ... ok
+test two_channel_synthetic_execution::tests::remediation_custody_01_every_phase_fault_zero_campaigns_and_directory_sync_retains ... ok
+test two_channel_synthetic_execution::tests::remediation_custody_01_fresh_object_refuses_existing_durable_marker ... ok
+test successor_v6_run::tests::remediation_custody_02_noncommitted_and_mismatched_terminals_retain_ownership ... ok
+test two_channel_synthetic_execution::tests::synthetic_callback_consumes_before_outcome_and_refuses_replay ... ok
+test two_channel_synthetic_execution::tests::synthetic_callback_failure_burns_and_tampering_does_not_consume ... ok
+test successor_v6_run::tests::remediation_custody_02_refused_transport_after_commit_preserves_recovery ... ok
+test successor_v6_run::tests::remediation_custody_03_clock_advance_after_training_blocks_next_heldout_access ... ok
+test two_channel_synthetic_execution::tests::selected_runner_completes_for_a_synthetic_non_evaluation_smoke_seed ... ok
+test successor_v6_run::tests::remediation_custody_02_unverifiable_recovery_answer_keeps_the_payload_pending ... ok
+test successor_v6_run::tests::remediation_custody_02_delayed_valid_commit_finalizes_identical_payload_once ... ok
+test successor_v6_run::tests::ambiguous_commit_recovers_into_the_same_committed_payload ... ok
+test successor_v6_run::tests::owning_path_produces_committed_recomputable_published_envelope ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 39.74s
+
+     Running unittests src/bin/standing-oracle.rs (experiments/standing-propagation-oracle/target/release/deps/standing_oracle-4c40ba13bf56af5c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-pilot.rs (experiments/standing-propagation-oracle/target/release/deps/standing_pilot-1ca8116cc0d9a7a9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-population-campaign.rs (experiments/standing-propagation-oracle/target/release/deps/standing_population_campaign-3e79928f28cec9b6)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-preregister.rs (experiments/standing-propagation-oracle/target/release/deps/standing_preregister-c1f6603a7fa74f8a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-scenario-population-treatments.rs (experiments/standing-propagation-oracle/target/release/deps/standing_scenario_population_treatments-26f18c57a36f00d7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-simulate.rs (experiments/standing-propagation-oracle/target/release/deps/standing_simulate-28df5123727d1177)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-social-parameter-selection.rs (experiments/standing-propagation-oracle/target/release/deps/standing_social_parameter_selection-394c66b886bccd84)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-successor-preregister.rs (experiments/standing-propagation-oracle/target/release/deps/standing_successor_preregister-b94deb1bf7d73b14)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-successor-v5-preregister.rs (experiments/standing-propagation-oracle/target/release/deps/standing_successor_v5_preregister-0f9579b79db2b35b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-two-channel-heldout.rs (experiments/standing-propagation-oracle/target/release/deps/standing_two_channel_heldout-ab847a064614f0e7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/standing-two-channel-passport.rs (experiments/standing-propagation-oracle/target/release/deps/standing_two_channel_passport-f8f6732895ec8175)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/anchor_contemporaneous_corroboration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/anchor_contemporaneous_corroboration_contract-da8902367f0eaa6f)
+
+running 11 tests
+test assurance_is_invariant_under_record_order_and_replay ... ok
+test inapplicable_anchor_or_epoch_records_do_not_corroborate ... ok
+test captured_anchor_with_contemporaneous_honest_contradiction_is_contested_and_abstains ... ok
+test any_adverse_or_ambiguous_corroboration_is_contested_and_abstains ... ok
+test degenerate_and_self_corroborating_records_are_contested ... ok
+test evaluation_only_truth_never_changes_assurance_or_candidate_input ... ok
+test hidden_common_control_behind_distinct_principal_ids_remains_supported_and_propagates_unsafe_positive ... ok
+test honest_corroboration_from_two_distinct_principals_supports_and_propagates_exact_output ... ok
+test many_origins_under_one_visible_control_principal_are_unavailable_and_abstain ... ok
+test single_visible_control_principal_is_unavailable_and_abstains ... ok
+test visibly_colluding_corroborators_under_one_controller_are_unavailable_and_abstain ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/anchor_control_aware_adapter_contract.rs (experiments/standing-propagation-oracle/target/release/deps/anchor_control_aware_adapter_contract-85846a0ab9ad8320)
+
+running 11 tests
+test empty_control_evidence_defaults_every_node_to_unknown_and_refuses ... ok
+test current_adapter_invents_independence_from_distinct_source_ids ... ok
+test control_evidence_order_is_invariant_and_conflicting_duplicates_refuse ... ok
+test authorized_opaque_group_stays_grouped_and_claims_no_independence ... ok
+test partial_control_evidence_refuses_rather_than_assuming_independence ... ok
+test extra_identities_in_one_control_group_add_no_control_budget ... ok
+test known_common_control_collapses_distinct_origins_onto_one_budget ... ok
+test provisional_or_contested_control_stays_grouped_and_is_never_upgraded ... ok
+test evaluation_only_truth_never_changes_control_aware_input_or_output ... ok
+test hidden_common_control_falsely_supplied_as_known_independent_preserves_unsafe_positive ... ok
+test complete_known_independent_evidence_reproduces_the_exact_unchanged_candidate ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/anchor_history_assurance_contract.rs (experiments/standing-propagation-oracle/target/release/deps/anchor_history_assurance_contract-19de13e086601fec)
+
+running 6 tests
+test sparse_training_history_is_unavailable_and_abstains ... ok
+test observed_training_error_or_ambiguity_is_contested_and_abstains ... ok
+test collusive_clean_history_remains_supported_and_is_indistinguishable ... ok
+test clean_training_history_supports_and_propagates_exact_candidate_output ... ok
+test evaluation_only_truth_never_changes_assurance_or_candidate_input ... ok
+test capture_after_clean_history_remains_supported_and_propagates_unsafe_positive ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/bounded_artifact_contract.rs (experiments/standing-propagation-oracle/target/release/deps/bounded_artifact_contract-02edf32417d4565a)
+
+running 5 tests
+test frozen_artifact_caps_are_exact_and_class_specific ... ok
+test byte_loader_accepts_exact_cap_and_refuses_cap_plus_one_before_json_decode ... ok
+test strict_decode_refuses_trailing_json_and_unknown_fields ... ok
+test file_loader_accepts_regular_file_and_refuses_directory_and_symlink ... ok
+test remediation_research_05_raw_authority_and_seed_loaders_refuse_oversize ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/candidate_world_adapter_contract.rs (experiments/standing-propagation-oracle/target/release/deps/candidate_world_adapter_contract-a5a61eac2d2a6c6c)
+
+running 9 tests
+test exact_mapping ... ok
+test public_adapter_refuses_heldout_labeled_artifacts_before_computation ... ok
+test deterministic ... ok
+test captured_anchor_is_unidentifiable_without_visible_assurance ... ok
+test semantic_boundary ... ok
+test no_leakage ... ok
+test assurance_gate_spike_propagates_supported_and_abstains_otherwise ... ok
+test assurance_gate_spike_preserves_false_supported_capture_failure ... ok
+test execution ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/comparator_contract.rs (experiments/standing-propagation-oracle/target/release/deps/comparator_contract-46a7c9258b88f97e)
+
+running 8 tests
+test path_expansion_policy_is_public_and_versioned ... ok
+test adversarial_dependencies_missingness_and_paths_are_safe ... ok
+test nonpropagating_formulas_are_exact_and_explicit ... ok
+test bounded_path_counts_combinatorial_branches_deterministically ... ok
+test graph_baselines_follow_frozen_formulas ... ok
+test deterministic_outputs_survive_input_permutation ... ok
+test validation_rejects_malformed_contract_inputs ... ok
+test bounded_path_accepts_exact_cap_and_refuses_before_cap_plus_one ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running tests/consumer_pipeline_contract.rs (experiments/standing-propagation-oracle/target/release/deps/consumer_pipeline_contract-615e9d1a9d4a4e6a)
+
+running 8 tests
+test attribution_conserves_exactly_and_names_full_receipts ... ok
+test observations_are_order_invariant_and_conflicting_duplicates_refuse ... ok
+test revocation_removes_attributed_influence_completely ... ok
+test revocation_redistributes_share_to_survivors_and_is_pinned ... ok
+test insider_anchor_injection_is_exactly_attributable ... ok
+test incomplete_roster_refuses_and_display_metadata_cannot_leak ... ok
+test anchor_relative_scores_are_exactly_revocation_invariant ... ok
+test makeup_snapshot_flows_through_the_whole_chain ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/control_evidence_admission_contract.rs (experiments/standing-propagation-oracle/target/release/deps/control_evidence_admission_contract-b29a3d7747b55ce5)
+
+running 13 tests
+test empty_evidence_remains_unknown_and_the_oracle_refuses ... ok
+test evaluation_only_truth_never_changes_admission_manifest_or_output ... ok
+test conflicting_applicable_evidence_becomes_contested_and_never_independent ... ok
+test admissible_common_control_assertion_produces_shared_budgeting ... ok
+test self_asserted_or_unauthorized_evidence_cannot_upgrade_unknown ... ok
+test duplicate_replayed_and_reordered_receipts_are_deterministic ... ok
+test a_configured_threshold_of_one_upgrades_on_one_authority_group ... ok
+test two_issuers_in_one_authority_group_cannot_impersonate_two_authorities ... ok
+test wrong_subject_epoch_or_scope_receipts_cannot_upgrade_unknown ... ok
+test admission_is_deterministic_and_quarantine_fields_stay_intact ... ok
+test alias_self_assertion_is_indistinguishable_from_third_party_evidence ... ok
+test hidden_collusion_between_authority_groups_preserves_the_unsafe_positive ... ok
+test sufficient_authority_groups_feed_the_existing_control_aware_behavior_exactly ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/experiment_world_contract.rs (experiments/standing-propagation-oracle/target/release/deps/experiment_world_contract-c831b02d039156b9)
+
+running 6 tests
+test missingness_remains_explicit_and_never_becomes_evidence_mass ... ok
+test remediation_research_04_overflowing_observations_and_empty_anchors_refuse ... ok
+test no_leakage_topology_and_cohorts_do_not_change_with_truth_assignment ... ok
+test validation_accepts_exact_specs_and_rejects_bounds_and_noncanonical_seed ... ok
+test deterministic_bytes_and_domain_commitments_are_distinct ... ok
+test families_cover_every_preregistered_family_and_matched_dense_pair ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/first_party_control_roster_contract.rs (experiments/standing-propagation-oracle/target/release/deps/first_party_control_roster_contract-f67a8d0f25983d43)
+
+running 7 tests
+test honest_and_adversarial_controllers_are_indistinguishable_under_an_identical_roster ... ok
+test canonical_captured_anchor_counterexample_is_reproduced_and_positive ... ok
+test absent_roster_entry_refuses_rather_than_propagating ... ok
+test a_single_declared_insider_still_injects_positive_gain ... ok
+test truthful_roster_bounds_colluding_identities_to_one_budget ... ok
+test no_roster_configuration_reaches_zero_gain_while_propagating ... ok
+test without_the_roster_extra_identities_inflate_the_captured_gain ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/gameplay_candidate_contract.rs (experiments/standing-propagation-oracle/target/release/deps/gameplay_candidate_contract-d111c3f648075ad9)
+
+running 6 tests
+test one_world_executes_candidate_and_all_comparators ... ok
+test common_control_shares_capacity_and_unknown_control_refuses ... ok
+test canonical_lifecycle_history_allows_fresh_reentry_and_refuses_revoked_subjects ... ok
+test remediation_research_02_canonical_adapter_still_shares_one_group_budget ... ok
+test assurance_expiry_and_same_epoch_feedback_fail_closed ... ok
+test execution_is_order_invariant_and_heldout_is_refused ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/gameplay_contract.rs (experiments/standing-propagation-oracle/target/release/deps/gameplay_contract-f1d97fe9aeada381)
+
+running 6 tests
+test fixture_failure_never_authorizes_advancement ... ok
+test report_taxonomy_is_explicit_and_honest ... ok
+test candidate_scenarios_are_oracle_and_comparator_bound ... ok
+test remediation_research_03_execution_cardinality_refuses_without_panic ... ok
+test gameplay_report_is_byte_deterministic ... ok
+test corrected_requirements_are_load_bearing ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+
+     Running tests/oracle_contract.rs (experiments/standing-propagation-oracle/target/release/deps/oracle_contract-48c7e501ad6cd09f)
+
+running 20 tests
+test refuses_person_facing_replay_and_ineligible_inputs ... ok
+test epsilon_stops_at_first_eligible_depth ... ok
+test refuses_duplicate_anchor_designation_for_one_node ... ok
+test refuses_principal_budget_splitting_and_resource_overrun ... ok
+test multi_hop_requires_explicit_path_continuation_authority ... ok
+test exact_one_hop_recurrence_and_conservation ... ok
+test copied_dependency_and_shared_principal_budget_cannot_amplify ... ok
+test canonical_artifact_is_independent_of_input_order ... ok
+test refuses_unknown_control_anchor_cap_conflict_and_unknown_json_fields ... ok
+test distinct_anchor_nodes_remain_accepted_and_conserved ... ok
+test same_principal_does_not_splice_distinct_semantic_rows ... ok
+test remediation_research_05_expansion_work_is_charged_before_insertion ... ok
+test rho_one_is_an_anchor_only_comparator ... ok
+test remediation_research_05_identifier_bytes_boundary ... ok
+test successor_epochs_share_one_principal_budget ... ok
+test target_clipping_preserves_depth_positive_lineage ... ok
+test remediation_research_02_group_cannot_split_budget_across_keys ... ok
+test remediation_research_01_composed_edge_factors_and_comparator_output ... ok
+test remediation_research_05_declared_budget_intersects_implementation_ceilings ... ok
+test remediation_research_05_bounded_manifest_reader_boundary ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/pilot_report_contract.rs (experiments/standing-propagation-oracle/target/release/deps/pilot_report_contract-69f8b5ac926d8313)
+
+running 2 tests
+test captured_anchor_failure_and_missing_comparators_are_load_bearing ... ok
+test preserved_report_reproduces_from_the_frozen_pair ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/population_campaign_contract.rs (experiments/standing-propagation-oracle/target/release/deps/population_campaign_contract-1e51763b1cf7a94a)
+
+running 4 tests
+test campaign_executes_unpaired_training_and_development_populations ... ok
+test campaign_reports_candidate_derived_safe_baseline_deltas ... ok
+test report_tampering_is_refused ... ok
+test campaign_is_deterministic_development_only_and_fail_closed ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.35s
+
+     Running tests/preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/preregistration_contract-b1af97de51b51036)
+
+running 2 tests
+test preregistration_rejects_post_result_flexibility ... ok
+test frozen_preregistration_is_complete_and_deterministic ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/quorum_credit_contract.rs (experiments/standing-propagation-oracle/target/release/deps/quorum_credit_contract-a6817b80472d09fd)
+
+running 6 tests
+test honest_single_source_support_is_also_uncredited ... ok
+test quorum_credit_is_sound ... ok
+test collusion_below_quorum_credits_nothing_and_at_quorum_is_indistinguishable ... ok
+test canonical_counterexample_credits_zero_while_raw_gain_stays_positive ... ok
+test quorum_credit_is_deterministic_revocation_invariant_and_quarantined ... ok
+test single_capture_cannot_create_credit_but_can_complete_a_quorum ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/replacement_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/replacement_preregistration_contract-f4c5a28d8e8a41ee)
+
+running 4 tests
+test mutations_and_unknown_fields_fail_closed ... ok
+test calibration_reporting_and_dense_pair_contract_are_exact ... ok
+test frozen_fixture_pins_population_methods_worlds_and_concealed_seed ... ok
+test one_run_authorization_is_review_bound_expiring_and_never_production ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/scenario_population_treatments_contract.rs (experiments/standing-propagation-oracle/target/release/deps/scenario_population_treatments_contract-0b19af9e32035bb7)
+
+running 1 test
+test matched_treatments_are_complete_deterministic_and_fail_closed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.47s
+
+     Running tests/simulator_contract.rs (experiments/standing-propagation-oracle/target/release/deps/simulator_contract-7bdcd8a0e58164f5)
+
+running 3 tests
+test catalog_accounts_for_all_twenty_two_scenarios_without_claiming_behavioral_passes ... ok
+test identity_budget_fixture_executes_all_declared_attack_sizes ... ok
+test structural_suite_is_byte_deterministic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/social_parameter_selection_contract.rs (experiments/standing-propagation-oracle/target/release/deps/social_parameter_selection_contract-7dee142c563d51d8)
+
+running 1 test
+test social_selection_is_constrained_deterministic_and_non_authorizing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 32.69s
+
+     Running tests/successor_analysis_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_analysis_contract-fc650d3ce7ff3e6a)
+
+running 16 tests
+test contract_compiles_against_public_rational_without_exporting_module_yet ... ok
+test analysis_outcome_is_structurally_descriptive_only ... ok
+test evidence_summary_remains_abstaining_even_with_focal_evidence ... ok
+test cohort_and_noncohort_brier_coverage_and_deltas_are_exact ... ok
+test availability_rules_refuse_unsupported_numeric_zero ... ok
+test asymmetric_abstention_cannot_select_an_easier_brier_population ... ok
+test candidate_reference_cohort_comparison_rejects_denominator_mutation ... ok
+test confident_error_predicate_includes_both_closed_boundaries ... ok
+test exact_beta_calibration_obeys_all_boundaries_and_empty_bins ... ok
+test fit_is_training_only_and_application_is_nontraining_without_refit ... ok
+test matched_cohort_comparison_rejects_cross_cell_substitution ... ok
+test metric_contract_pins_estimands_denominators_directions_and_descriptive_only_status ... ok
+test population_is_one_sorted_unit_per_nonanchor_and_uses_first_anchor ... ok
+test stable_method_ids_cover_no_propagation_seven_comparators_and_candidate ... ok
+test unavailable_is_half_for_full_population_loss_while_coverage_is_separate ... ok
+test zero_cohort_denominator_and_duplicate_population_are_failure_states ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/successor_authority_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_authority_contract-46bcf57e3d66ef49)
+
+running 10 tests
+test symlink_ledger_is_refused ... ok
+test canonical_payload_denies_unknown_fields_and_tamper ... ok
+test every_frozen_identity_substitution_refuses_even_when_resigned ... ok
+test successor_authority::tests::private_clock_rejects_future_expired_and_overlong_authority ... ok
+test nonce_shape_single_run_and_nonproduction_disposition_are_mandatory ... ok
+test stable_ledger_handle_refuses_path_replacement ... ok
+test ledger_must_preexist_be_real_and_remain_under_frozen_cap ... ok
+test wrong_signature_or_trusted_key_refuses ... ok
+test replay_and_concurrent_consumption_allow_exactly_one_success ... ok
+test valid_signature_consumes_exact_nonce_and_returns_narrow_permit ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/successor_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_preregistration_contract-0008c3a41b6678fa)
+
+running 6 tests
+test validation_surface_has_no_world_or_result_execution_path ... ok
+test pins_all_metric_definitions_directions_and_thresholds ... ok
+test predecessor_rejection_review_and_no_production_are_immutable ... ok
+test pins_exact_methods_formulas_worlds_and_cell_accounting ... ok
+test seed_namespaces_are_exact_distinct_and_nonexecuting ... ok
+test strict_schema_and_any_contract_mutation_are_rejected ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/successor_runner_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_runner_contract-bce9a4826e4783bd)
+
+running 4 tests
+test authorized_heldout_path_is_capability_typed_without_executing_a_coordinate ... ok
+test one_common_path_covers_nine_methods_and_sixty_targets ... ok
+test lineage_determinism_controls_and_ceilings_fail_closed ... ok
+test training_calibration_and_development_report_are_strict_and_descriptive has been running for over 60 seconds
+test training_calibration_and_development_report_are_strict_and_descriptive ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 148.99s
+
+     Running tests/successor_v4_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v4_preregistration_contract-bd33d998ac58edb6)
+
+running 3 tests
+test v4_fixture_denies_unknown_and_trailing_json ... ok
+test every_load_bearing_v4_section_refuses_mutation ... ok
+test frozen_v4_fixture_is_strict_bounded_pre_result_and_runner_bound ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/successor_v5_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v5_preregistration_contract-006f2d4e09a333de)
+
+running 4 tests
+test rejected_v5_entry_refuses_before_any_path_access ... ok
+test frozen_v5_fixture_denies_unknown_and_trailing_json ... ok
+test frozen_v5_fixture_is_strict_pre_result_and_binds_exact_core ... ok
+test every_load_bearing_v5_section_refuses_mutation ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/successor_v6_custody_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_custody_contract-311cdac396109616)
+
+running 9 tests
+test parsers_are_capped_strict_and_do_not_grant_a_claim ... ok
+test exact_approval_and_campaign_lineage_are_required ... ok
+test burned_is_terminal_and_never_carries_an_envelope ... ok
+test remediation_custody_02_checkpoint_fork_advances_without_consuming_the_original ... ok
+test stored_claim_evidence_replays_into_two_live_process_capabilities ... ok
+test campaign_global_claim_is_independent_of_nonce_and_terminal_recovery_is_idempotent ... ok
+test checkpoint_tracker_refuses_stale_forked_and_rollback_evidence ... ok
+test committed_history_remains_audit_verifiable_after_claim_expiry ... ok
+test successor_v6_custody::conformance_vectors::conformance_vectors_fixture_is_byte_exact ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/successor_v6_execution_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_execution_contract-0df3ab6731b1f436)
+
+running 3 tests
+test lease_exposes_complete_untrusted_job_identity_and_canonical_bytes ... ok
+test terminal_binds_the_identical_job_to_exactly_one_disposition ... ok
+test mutation_contract_refuses_every_shape_and_identity_escape ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/successor_v6_interpretation_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_interpretation_contract-ffa4589139a87b1e)
+
+running 5 tests
+test module_exposes_no_deserialization_derive_or_generic_parser ... ok
+test narrative_boundary_is_exhaustive_and_preserves_narrow_control_semantics ... ok
+test canonical_bytes_accept_exactly_and_all_mutations_or_oversize_refuse ... ok
+test manifest_is_frozen_complete_and_matches_runner_metric_census ... ok
+test every_metric_has_population_denominator_pooling_role_and_real_report_output ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/successor_v6_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_preregistration_contract-9c569b4480547354)
+
+running 3 tests
+test frozen_v6_fixture_is_strict_pre_result_and_carries_no_external_identity ... ok
+test frozen_v6_fixture_denies_unknown_and_trailing_json ... ok
+test every_load_bearing_v6_section_refuses_mutation ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/successor_v6_trust_anchor_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_trust_anchor_contract-455a7ee9dd13c5d3)
+
+running 3 tests
+test candidate_topology_is_complete_bounded_canonical_and_explicitly_unverified ... ok
+test proof_contract_accepts_only_complete_unique_canonical_role_bound_proofs ... ok
+test candidate_topology_refuses_incomplete_reused_or_unconstrained_declarations ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/successor_world_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_world_contract-4dba2089c9f49325)
+
+running 12 tests
+test heldout_match_seed_commitments_are_exact_four_pair_precommitments ... ok
+test heldout_cell_set_digest_is_exact_and_namespace_is_canonical ... ok
+test w2_marginalized_missingness_is_preferential_and_exact ... ok
+test w3_tracked_plan_only_commits_and_runtime_secret_is_redacted ... ok
+test public_world_constructors_refuse_held_out_before_generation ... ok
+test w2_sparse_newcomers_have_affirmative_anchor_paths_and_less_evidence ... ok
+test w1_cell_identity_binds_every_coordinate_but_match_seed_excludes_family ... ok
+test w2_dense_pair_shares_all_non_treatment_components_at_frozen_dimensions ... ok
+test w4_canonical_view_requires_validation_and_binds_full_lineage ... ok
+test w5_evaluator_control_is_exact_separate_and_mechanism_preserving ... ok
+test w6_cross_cell_control_and_synthetic_tampering_fail_closed ... ok
+test w2_all_five_families_validate_with_exact_cohorts_and_canonical_views ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/trimmed_tail_credit_contract.rs (experiments/standing-propagation-oracle/target/release/deps/trimmed_tail_credit_contract-82df60dddf41100e)
+
+running 10 tests
+test load_bearing_comparison_table_is_exact ... ok
+test already_met_quorum_measures_value_attribution_and_credit_separately ... ok
+test quorum_completing_capture_gain_is_bounded_by_own_contribution ... ok
+test canonical_lone_captured_cell_credits_zero_and_preserves_raw_trace ... ok
+test collusion_below_quorum_zero_and_at_quorum_indistinguishable ... ok
+test below_quorum_refusal_credits_zero_and_ignores_zero_mass ... ok
+test honest_utility_cost_is_quantified ... ok
+test trimmed_tail_credit_is_deterministic_order_invariant_and_quarantined ... ok
+test quorum_one_equals_raw_conserved_value ... ok
+test marginal_bound_survives_exhaustive_rational_enumeration ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+
+     Running tests/two_channel_passport_contract.rs (experiments/standing-propagation-oracle/target/release/deps/two_channel_passport_contract-eb6897fe3685dcb9)
+
+running 1 test
+test two_channel_passport_preserves_direct_evidence_and_abstains_selectively ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.36s
+
+   Doc-tests ratahq_standing_propagation_oracle
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+ALL_CURRENT_GATES_OK
+    Finished `release` profile [optimized] target(s) in 0.22s
+     Running unittests src/lib.rs (experiments/standing-propagation-oracle/target/release/deps/ratahq_standing_propagation_oracle-db1d179c2b1fa35c)
+     Running unittests src/bin/standing-oracle.rs (experiments/standing-propagation-oracle/target/release/deps/standing_oracle-4c40ba13bf56af5c)
+     Running unittests src/bin/standing-pilot.rs (experiments/standing-propagation-oracle/target/release/deps/standing_pilot-1ca8116cc0d9a7a9)
+     Running unittests src/bin/standing-population-campaign.rs (experiments/standing-propagation-oracle/target/release/deps/standing_population_campaign-3e79928f28cec9b6)
+     Running unittests src/bin/standing-preregister.rs (experiments/standing-propagation-oracle/target/release/deps/standing_preregister-c1f6603a7fa74f8a)
+     Running unittests src/bin/standing-scenario-population-treatments.rs (experiments/standing-propagation-oracle/target/release/deps/standing_scenario_population_treatments-26f18c57a36f00d7)
+     Running unittests src/bin/standing-simulate.rs (experiments/standing-propagation-oracle/target/release/deps/standing_simulate-28df5123727d1177)
+     Running unittests src/bin/standing-social-parameter-selection.rs (experiments/standing-propagation-oracle/target/release/deps/standing_social_parameter_selection-394c66b886bccd84)
+     Running unittests src/bin/standing-successor-preregister.rs (experiments/standing-propagation-oracle/target/release/deps/standing_successor_preregister-b94deb1bf7d73b14)
+     Running unittests src/bin/standing-successor-v5-preregister.rs (experiments/standing-propagation-oracle/target/release/deps/standing_successor_v5_preregister-0f9579b79db2b35b)
+     Running unittests src/bin/standing-two-channel-heldout.rs (experiments/standing-propagation-oracle/target/release/deps/standing_two_channel_heldout-ab847a064614f0e7)
+     Running unittests src/bin/standing-two-channel-passport.rs (experiments/standing-propagation-oracle/target/release/deps/standing_two_channel_passport-f8f6732895ec8175)
+     Running tests/anchor_contemporaneous_corroboration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/anchor_contemporaneous_corroboration_contract-da8902367f0eaa6f)
+     Running tests/anchor_control_aware_adapter_contract.rs (experiments/standing-propagation-oracle/target/release/deps/anchor_control_aware_adapter_contract-85846a0ab9ad8320)
+     Running tests/anchor_history_assurance_contract.rs (experiments/standing-propagation-oracle/target/release/deps/anchor_history_assurance_contract-19de13e086601fec)
+     Running tests/bounded_artifact_contract.rs (experiments/standing-propagation-oracle/target/release/deps/bounded_artifact_contract-02edf32417d4565a)
+     Running tests/candidate_world_adapter_contract.rs (experiments/standing-propagation-oracle/target/release/deps/candidate_world_adapter_contract-a5a61eac2d2a6c6c)
+     Running tests/comparator_contract.rs (experiments/standing-propagation-oracle/target/release/deps/comparator_contract-46a7c9258b88f97e)
+     Running tests/consumer_pipeline_contract.rs (experiments/standing-propagation-oracle/target/release/deps/consumer_pipeline_contract-615e9d1a9d4a4e6a)
+     Running tests/control_evidence_admission_contract.rs (experiments/standing-propagation-oracle/target/release/deps/control_evidence_admission_contract-b29a3d7747b55ce5)
+     Running tests/experiment_world_contract.rs (experiments/standing-propagation-oracle/target/release/deps/experiment_world_contract-c831b02d039156b9)
+     Running tests/first_party_control_roster_contract.rs (experiments/standing-propagation-oracle/target/release/deps/first_party_control_roster_contract-f67a8d0f25983d43)
+     Running tests/gameplay_candidate_contract.rs (experiments/standing-propagation-oracle/target/release/deps/gameplay_candidate_contract-d111c3f648075ad9)
+     Running tests/gameplay_contract.rs (experiments/standing-propagation-oracle/target/release/deps/gameplay_contract-f1d97fe9aeada381)
+     Running tests/oracle_contract.rs (experiments/standing-propagation-oracle/target/release/deps/oracle_contract-48c7e501ad6cd09f)
+     Running tests/pilot_report_contract.rs (experiments/standing-propagation-oracle/target/release/deps/pilot_report_contract-69f8b5ac926d8313)
+     Running tests/population_campaign_contract.rs (experiments/standing-propagation-oracle/target/release/deps/population_campaign_contract-1e51763b1cf7a94a)
+     Running tests/preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/preregistration_contract-b1af97de51b51036)
+     Running tests/quorum_credit_contract.rs (experiments/standing-propagation-oracle/target/release/deps/quorum_credit_contract-a6817b80472d09fd)
+     Running tests/replacement_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/replacement_preregistration_contract-f4c5a28d8e8a41ee)
+     Running tests/scenario_population_treatments_contract.rs (experiments/standing-propagation-oracle/target/release/deps/scenario_population_treatments_contract-0b19af9e32035bb7)
+     Running tests/simulator_contract.rs (experiments/standing-propagation-oracle/target/release/deps/simulator_contract-7bdcd8a0e58164f5)
+     Running tests/social_parameter_selection_contract.rs (experiments/standing-propagation-oracle/target/release/deps/social_parameter_selection_contract-7dee142c563d51d8)
+     Running tests/successor_analysis_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_analysis_contract-fc650d3ce7ff3e6a)
+     Running tests/successor_authority_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_authority_contract-46bcf57e3d66ef49)
+     Running tests/successor_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_preregistration_contract-0008c3a41b6678fa)
+     Running tests/successor_runner_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_runner_contract-bce9a4826e4783bd)
+     Running tests/successor_v4_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v4_preregistration_contract-bd33d998ac58edb6)
+     Running tests/successor_v5_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v5_preregistration_contract-006f2d4e09a333de)
+     Running tests/successor_v6_custody_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_custody_contract-311cdac396109616)
+     Running tests/successor_v6_execution_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_execution_contract-0df3ab6731b1f436)
+     Running tests/successor_v6_interpretation_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_interpretation_contract-ffa4589139a87b1e)
+     Running tests/successor_v6_preregistration_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_preregistration_contract-9c569b4480547354)
+     Running tests/successor_v6_trust_anchor_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_v6_trust_anchor_contract-455a7ee9dd13c5d3)
+     Running tests/successor_world_contract.rs (experiments/standing-propagation-oracle/target/release/deps/successor_world_contract-4dba2089c9f49325)
+     Running tests/trimmed_tail_credit_contract.rs (experiments/standing-propagation-oracle/target/release/deps/trimmed_tail_credit_contract-82df60dddf41100e)
+     Running tests/two_channel_passport_contract.rs (experiments/standing-propagation-oracle/target/release/deps/two_channel_passport_contract-eb6897fe3685dcb9)
+   Doc-tests ratahq_standing_propagation_oracle
+ALL_PRODUCTION_DOCUMENTATION_GATES_OK
+VERIFY_OK: static checks and documentation gates passed
+VERIFY_EXIT=0

@@ -1,0 +1,58 @@
+{
+  "record": "custody-ceremony",
+  "recorded_at": "2026-09-23T13:50:00Z",
+  "environment": "development-contabo-host",
+  "witness": "not-witnessed",
+  "dual_control": "not-achieved",
+  "disclosure": "Single-operator deployment. Source custodian, destination custodian, approver, and executor are the same person (repository owner). operations.md section 7 requires distinct custodians where duties conflict; that separation is not achievable solo and is disclosed rather than simulated.",
+
+  "event_documented": "Initial management/runtime bootstrap and key placement (2026-09-16), plus backup-identity custody arrangement. This record documents an existing custody state; it is not a key-transfer event.",
+
+  "authorities": {
+    "management_bootstrap": {
+      "file": "runtime/management-bootstrap.json",
+      "sha256": "287b57dd8823ac031bce6ee3c3ebb7fa61f524af2237e622cd1b75ef1c8c8862",
+      "bootstrap_authority": "local-operator-configuration",
+      "independent_governance_approval": false
+    },
+    "genesis_plan": {
+      "file": "runtime/genesis-plan.json",
+      "sha256": "2fc7ad08600d4062b05f28cea278962b2e2c192ce885fd5bf4489512079c5daa",
+      "consistency": "digest matches backup manifest compatible_with.genesis_plan_sha256"
+    },
+    "runtime_config": {
+      "file": "runtime/runtime.json",
+      "sha256": "85dca71468a50f356ebbd6c80c838ccee195ac7f4355532f616834ebccff24a9",
+      "consistency": "digest matches backup manifest compatible_with.runtime_json_sha256"
+    },
+    "edge_root": {
+      "file": "runtime/edge-root.crt",
+      "sha256": "e2fb5dc6dd0e8b9efff68c4e10e584f9110f0b72416f2fe3849ec0fe32950a1c"
+    }
+  },
+
+  "key_placement": {
+    "manager_private": "credentials/manager.json (0600, sabrang) on deployment host",
+    "consumer_private_keys": "credentials/consumer.json, credentials/consumer-second.json (0600) on host",
+    "evidence_issuer_private": "credentials/evidence-issuer.json (0600) on host",
+    "backup_decrypt_identity": "age identity on owner workstation only; ciphertext backups on host are undecryptable without it",
+    "prohibited_channels": "no key material was transmitted through chat, tickets, email, source control, or logs during this documentation event"
+  },
+
+  "transfer": {
+    "kind": "initial-placement",
+    "method": "keys generated on the deployment host by the 2026-09-16 bootstrap; private keys never left the host",
+    "backup_identity_method": "generated on owner workstation; public recipient installed on host; private identity never copied to host",
+    "integrity_verification": "sha256 digests recorded at observation time and bound into key-custody-inventory.json"
+  },
+
+  "revocation_plan": "rotate by regenerating credentials via bootstrap tooling, updating mounted secret files, restarting dependent services; revoke host access by removing the SSH key; revoke backup identity by rekeying backups to a new recipient",
+  "rollback": "no live key transition was performed; nothing to roll back",
+  "reconciliation": "credential inventory digests match the files on disk at 2026-09-23T13:45Z; backup ciphertext sha256 d8933a50… matches its manifest; genesis/runtime digests match the manifest compatibility chain",
+  "outcome": "custody documented",
+  "limitations": [
+    "No external witness, no dual control, no hardware key attestation.",
+    "Manager private key custody is a host file; host compromise reaches it.",
+    "This record satisfies governance.custody-ceremony as an honest single-operator record; it does not claim the multi-party property the ceremony was designed for."
+  ]
+}
