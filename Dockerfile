@@ -17,7 +17,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     install -D -m 0555 engine/target/release/ratahq-consumer /out/ratahq-consumer
 
 FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS runtime-base
+# The pinned slim base can lag Debian security updates (the v0.1.0 build shipped libpcre2-8-0
+# 10.42-1 with three unfixed HIGH CVEs). Upgrade all packages to their fixed versions at build
+# time so the release scan does not carry known-vulnerable OS packages.
 RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
     apt-get install --no-install-recommends -y ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --system --gid 65532 ratahq && \
