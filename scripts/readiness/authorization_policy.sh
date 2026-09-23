@@ -163,11 +163,24 @@ echo "all $required_count required test functions exist"
 # would leave the suite green while the guarantee is gone.
 # ---------------------------------------------------------------------------
 echo "--- fail-closed lint declarations ---"
+# The crate either declares each lint itself or inherits the workspace
+# policy (`[lints]` + `workspace = true`) from a root manifest that does.
+workspace_manifest="$repository_root/engine/Cargo.toml"
+inherits_workspace_lints=0
+if awk '/^\[lints\]$/ { in_lints = 1; next } /^\[/ { in_lints = 0 }
+        in_lints && /^workspace[[:space:]]*=[[:space:]]*true$/ { found = 1 }
+        END { exit !found }' "$crate_manifest"; then
+  inherits_workspace_lints=1
+fi
 for lint in 'unsafe_code = "forbid"' 'unwrap_used = "deny"' 'expect_used = "deny"'; do
-  if ! grep -qF "$lint" "$crate_manifest"; then
-    echo "AUTHORIZATION_POLICY_REFUSED: $crate_manifest no longer declares $lint" >&2
-    exit 1
+  if grep -qF "$lint" "$crate_manifest"; then
+    continue
   fi
+  if [ "$inherits_workspace_lints" = 1 ] && grep -qF "$lint" "$workspace_manifest"; then
+    continue
+  fi
+  echo "AUTHORIZATION_POLICY_REFUSED: $crate_manifest no longer declares or inherits $lint" >&2
+  exit 1
 done
 echo "unsafe_code forbidden; unwrap_used and expect_used denied"
 
