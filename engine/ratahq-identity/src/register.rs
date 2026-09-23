@@ -338,6 +338,406 @@ struct RegisterSnapshot {
     events: Vec<IdentityEvent>,
 }
 
+/// A borrowed view over a decoded register snapshot, carrying the structural invariant checks
+/// that must pass before an `IdentityRegister` may be constructed.
+struct RestoredRegisterView<'a> {
+    applications: &'a BTreeMap<ApplicationId, TenantId>,
+    provider_adapters: &'a BTreeMap<String, ProviderAdapter>,
+    persons: &'a BTreeMap<SubjectId, PersonRecord>,
+    memberships: &'a BTreeMap<MembershipId, MembershipRecord>,
+    pair_reservations: &'a BTreeMap<String, MembershipId>,
+    bindings: &'a BTreeMap<BindingId, BindingRecord>,
+    key_reservations: &'a BTreeMap<String, BindingId>,
+    issued_handles: &'a BTreeSet<MembershipHandle>,
+    merges: &'a BTreeMap<ResolutionCaseId, MergeRecord>,
+    next_membership_ordinal: u64,
+    next_binding_ordinal: u64,
+    next_sequence: u64,
+    events: &'a [IdentityEvent],
+    handle_key: &'a HandleDerivationKey,
+}
+
+impl RestoredRegisterView<'_> {
+    /// Recheck every structural invariant a live register maintains. Called by
+    /// [`IdentityRegister::restore`] so that no rehydrated snapshot can smuggle in state the
+    /// command methods would never produce.
+    fn validate_invariants(&self) -> Result<(), IdentityError> {
+        self.check_keyed_map_identities()?;
+        self.check_ordinal_counters()?;
+        self.check_counter_ceilings()?;
+        self.check_provider_adapters()?;
+        self.check_pair_reservations()?;
+        self.check_key_reservations()?;
+        self.check_membership_handles()?;
+        Ok(())
+    }
+
+    fn refuse_restore<T>(detail: String) -> Result<T, IdentityError> {
+        Err(IdentityError::RestoreInvariantViolated { detail })
+    }
+
+    // EVERY keyed map must be filed under the identity the record carries.
+    //
+    // The command methods only ever insert `map[record.id] = record`, so key and record
+    // agree by construction. Nothing re-established that after deserialization: the
+    // validator iterated `values()` and never compared a key to its record's own
+    // identifier, so a snapshot could file `alice`'s person record under the key `mallory`
+    // and every subsequent lookup — `persons.get(&membership.subject)`,
+    // `memberships.get(id)`, `bindings.get(id)`, `merges.get(&case)` — would answer with a
+    // record that names a different subject, membership, binding, or case than the one
+    // asked for. That is a whole class of identity substitution reachable purely from
+    // bytes, so every keyed map is checked here, not only the ones whose keys happen to be
+    // derived strings (`pair_reservations`, `key_reservations`, `provider_adapters`,
+    // checked further down).
+    fn check_keyed_map_identities(&self) -> Result<(), IdentityError> {
+        for (subject, person) in self.persons {
+            if &person.subject != subject {
+                return Self::refuse_restore(format!(
+                    "person filed under {subject} carries subject {}",
+                    person.subject
+                ));
+            }
+        }
+        for (membership_id, membership) in self.memberships {
+            if &membership.membership_id != membership_id {
+                return Self::refuse_restore(format!(
+                    "membership filed under {membership_id} carries membership {}",
+                    membership.membership_id
+                ));
+            }
+        }
+        for (binding_id, binding) in self.bindings {
+            if &binding.binding_id != binding_id {
+                return Self::refuse_restore(format!(
+                    "binding filed under {binding_id} carries binding {}",
+                    binding.binding_id
+                ));
+            }
+        }
+        for (case, merge) in self.merges {
+            if &merge.case != case {
+                return Self::refuse_restore(format!(
+                    "merge record filed under {case} carries case {}",
+                    merge.case
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // Ordinal counters must sit strictly ahead of every value they have handed out, and
+    // below their ceiling, so the next allocation can neither reuse an identifier nor
+    // overflow. `u64::MAX` is refused outright: a counter parked there would panic or wrap
+    // on the next `checked_add`-guarded allocation's predecessor state.
+    fn check_ordinal_counters(&self) -> Result<(), IdentityError> {
+        for (name, counter) in [
+            ("membership", self.next_membership_ordinal),
+            ("binding", self.next_binding_ordinal),
+            ("sequence", self.next_sequence),
+        ] {
+            if counter == u64::MAX {
+                return Self::refuse_restore(format!(
+                    "the {name} ordinal counter is parked at its ceiling"
+                ));
+            }
+        }
+        for membership in self.memberships.values() {
+            let ordinal = membership
+                .membership_id
+                .as_str()
+                .strip_prefix("mem-")
+                .and_then(|digits| digits.parse::<u64>().ok());
+            if let Some(ordinal) = ordinal
+                && ordinal >= self.next_membership_ordinal
+            {
+                return Self::refuse_restore(format!(
+                    "membership {} has ordinal {ordinal} at or beyond next_membership_ordinal {}",
+                    membership.membership_id, self.next_membership_ordinal
+                ));
+            }
+        }
+        for binding in self.bindings.values() {
+            let ordinal = binding
+                .binding_id
+                .as_str()
+                .strip_prefix("bnd-")
+                .and_then(|digits| digits.parse::<u64>().ok());
+            if let Some(ordinal) = ordinal
+                && ordinal >= self.next_binding_ordinal
+            {
+                return Self::refuse_restore(format!(
+                    "binding {} has ordinal {ordinal} at or beyond next_binding_ordinal {}",
+                    binding.binding_id, self.next_binding_ordinal
+                ));
+            }
+        }
+        for event in self.events {
+            if event.sequence >= self.next_sequence {
+                return Self::refuse_restore(format!(
+                    "event sequence {} is at or beyond next_sequence {}",
+                    event.sequence, self.next_sequence
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // EVERY monotonic counter, not only the three allocators. A person epoch, participation
+    // ordinal, membership epoch, binding epoch, binding revision, or rejoin ordinal parked at
+    // `u64::MAX` would make the next advance of that counter overflow. Before this check a
+    // crafted snapshot could park a person epoch at the ceiling and then panic (debug) or
+    // wrap (release) inside `complete_recovery`, after that command had already mutated
+    // control state — a partial mutation reachable purely from bytes.
+    fn check_counter_ceilings(&self) -> Result<(), IdentityError> {
+        for person in self.persons.values() {
+            for (name, counter) in [
+                ("person_epoch", person.person_epoch),
+                ("participation ordinal", person.participation.ordinal),
+            ] {
+                if counter == u64::MAX {
+                    return Self::refuse_restore(format!(
+                        "person {}'s {name} is parked at its ceiling",
+                        person.subject
+                    ));
+                }
+            }
+        }
+        for membership in self.memberships.values() {
+            for (name, counter) in [
+                ("membership_epoch", membership.membership_epoch),
+                ("binding_epoch", membership.binding_epoch),
+                ("rejoin_ordinal", membership.rejoin_ordinal),
+            ] {
+                if counter == u64::MAX {
+                    return Self::refuse_restore(format!(
+                        "membership {}'s {name} is parked at its ceiling",
+                        membership.membership_id
+                    ));
+                }
+            }
+        }
+        for binding in self.bindings.values() {
+            for (name, counter) in [
+                ("binding_revision", binding.binding_revision),
+                ("binding_epoch", binding.binding_epoch),
+            ] {
+                if counter == u64::MAX {
+                    return Self::refuse_restore(format!(
+                        "binding {}'s {name} is parked at its ceiling",
+                        binding.binding_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Every registered adapter must be filed under its own identity, so a snapshot cannot
+    // present an adapter under a key that names a different provider and have a login for
+    // that provider mint keys in this one's namespace.
+    fn check_provider_adapters(&self) -> Result<(), IdentityError> {
+        for (key, adapter) in self.provider_adapters {
+            if &adapter.own_registry_key() != key {
+                return Self::refuse_restore(format!(
+                    "provider adapter filed under {key} identifies itself as {}",
+                    adapter.own_registry_key()
+                ));
+            }
+            // Re-run the registration validator: a snapshot cannot install a declaration the
+            // authorized registration command would have refused.
+            if ProviderAdapter::from_config(ProviderAdapterConfig {
+                provider_kind: adapter.provider_kind().clone(),
+                canonical_issuer: adapter.canonical_issuer().clone(),
+                namespace_scope_kind: adapter.namespace_scope_kind(),
+                namespace_version: adapter.namespace_version().clone(),
+                sector: adapter.sector().cloned(),
+            })
+            .is_err()
+            {
+                return Self::refuse_restore(format!(
+                    "provider adapter {key} would be refused by its own registration validator"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // Every pair reservation must point at an existing, pair-reserving membership whose own
+    // (subject, application) hashes back to the reservation key, and no two reservations may
+    // name the same membership. This rejects a snapshot that installs a duplicate or
+    // mislabelled reservation the command methods could never create.
+    fn check_pair_reservations(&self) -> Result<(), IdentityError> {
+        let mut reserved_memberships: BTreeSet<&MembershipId> = BTreeSet::new();
+        for (key, membership_id) in self.pair_reservations {
+            let membership = self.memberships.get(membership_id).ok_or_else(|| {
+                IdentityError::RestoreInvariantViolated {
+                    detail: format!(
+                        "pair reservation {key} names unknown membership {membership_id}"
+                    ),
+                }
+            })?;
+            if !membership.state.is_pair_reserving() {
+                return Self::refuse_restore(format!(
+                    "pair reservation {key} names {membership_id}, which is {} and holds no reservation",
+                    membership.state.as_token()
+                ));
+            }
+            if &pair_key(&membership.subject, &membership.application) != key {
+                return Self::refuse_restore(format!(
+                    "pair reservation {key} does not match membership {membership_id}'s own pair"
+                ));
+            }
+            if !reserved_memberships.insert(membership_id) {
+                return Self::refuse_restore(format!(
+                    "membership {membership_id} holds more than one pair reservation"
+                ));
+            }
+        }
+        // Conversely, every pair-reserving membership must actually hold its reservation.
+        for membership in self.memberships.values() {
+            if membership.state.is_pair_reserving()
+                && self
+                    .pair_reservations
+                    .get(&pair_key(&membership.subject, &membership.application))
+                    != Some(&membership.membership_id)
+            {
+                return Self::refuse_restore(format!(
+                    "pair-reserving membership {} holds no matching pair reservation",
+                    membership.membership_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    // Every key reservation must point at an existing binding that still holds a reservation
+    // and whose canonical key hashes back to the reservation key; and every reservation-
+    // holding binding must be the one recorded for its key.
+    fn check_key_reservations(&self) -> Result<(), IdentityError> {
+        let mut reserved_bindings: BTreeSet<&BindingId> = BTreeSet::new();
+        for (key, binding_id) in self.key_reservations {
+            let binding = self.bindings.get(binding_id).ok_or_else(|| {
+                IdentityError::RestoreInvariantViolated {
+                    detail: format!("key reservation {key} names unknown binding {binding_id}"),
+                }
+            })?;
+            if !binding.state.holds_reservation() {
+                return Self::refuse_restore(format!(
+                    "key reservation {key} names {binding_id}, which is {} and holds no reservation",
+                    binding.state.as_token()
+                ));
+            }
+            if &binding.key.canonical() != key {
+                return Self::refuse_restore(format!(
+                    "key reservation {key} does not match binding {binding_id}'s canonical key"
+                ));
+            }
+            if !reserved_bindings.insert(binding_id) {
+                return Self::refuse_restore(format!(
+                    "binding {binding_id} holds more than one key reservation"
+                ));
+            }
+        }
+        for binding in self.bindings.values() {
+            if binding.state.holds_reservation() {
+                if !self.memberships.contains_key(&binding.membership_id) {
+                    return Self::refuse_restore(format!(
+                        "binding {} names unknown membership {}",
+                        binding.binding_id, binding.membership_id
+                    ));
+                }
+                if self.key_reservations.get(&binding.key.canonical()) != Some(&binding.binding_id)
+                {
+                    return Self::refuse_restore(format!(
+                        "reservation-holding binding {} is not the recorded holder of its key",
+                        binding.binding_id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Every membership names a known person, its handle is exactly the one the register's
+    // own deriver would produce from its key, that handle is globally unique, and the
+    // issued-handle set is exactly the set of membership handles.
+    //
+    // Re-DERIVING is the load-bearing part. Checking only that a handle appears in
+    // `issued_handles` accepted any hand-crafted 32-hex string as long as the snapshot also
+    // listed it, and two memberships could carry the same one; a handle is supposed to be a
+    // never-reassigned per-application address, so both were non-reassignment defects that
+    // a snapshot could install without the command methods ever agreeing to them.
+    fn check_membership_handles(&self) -> Result<(), IdentityError> {
+        let mut seen_handles: BTreeSet<&MembershipHandle> = BTreeSet::new();
+        for membership in self.memberships.values() {
+            if !self.persons.contains_key(&membership.subject) {
+                return Self::refuse_restore(format!(
+                    "membership {} names unknown subject {}",
+                    membership.membership_id, membership.subject
+                ));
+            }
+            if let Err(error) = revalidate_membership_tenant(self.applications, membership) {
+                return Self::refuse_restore(format!(
+                    "membership {} tenant does not match the registered application: {error}",
+                    membership.membership_id
+                ));
+            }
+            let expected = MembershipHandle::derive(
+                self.handle_key,
+                &membership.application,
+                &membership.membership_id,
+                membership.rejoin_ordinal,
+            );
+            if membership.handle != expected {
+                return Self::refuse_restore(format!(
+                    "membership {}'s handle is not the one derived from its own key",
+                    membership.membership_id
+                ));
+            }
+            if !seen_handles.insert(&membership.handle) {
+                return Self::refuse_restore(format!(
+                    "membership {} shares its handle with another membership",
+                    membership.membership_id
+                ));
+            }
+            if !self.issued_handles.contains(&membership.handle) {
+                return Self::refuse_restore(format!(
+                    "membership {}'s handle is not in the issued-handle set",
+                    membership.membership_id
+                ));
+            }
+        }
+        if self.issued_handles.len() != seen_handles.len() {
+            return Self::refuse_restore(format!(
+                "the issued-handle set holds {} handles but {} memberships exist; a handle was \
+                 issued to no membership or withdrawn from one",
+                self.issued_handles.len(),
+                seen_handles.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn revalidate_membership_tenant(
+    applications: &BTreeMap<ApplicationId, TenantId>,
+    membership: &MembershipRecord,
+) -> Result<(), IdentityError> {
+    let current = applications
+        .get(&membership.application)
+        .cloned()
+        .ok_or_else(|| IdentityError::ApplicationNotRegistered {
+            application: membership.application.to_string(),
+        })?;
+    if current != membership.tenant {
+        return Err(IdentityError::ApplicationTenantImmutable {
+            application: membership.application.to_string(),
+            owning_tenant: current.to_string(),
+            attempted_tenant: membership.tenant.to_string(),
+        });
+    }
+    Ok(())
+}
 impl IdentityRegister {
     pub fn new(
         operator: OperatorPrincipal,
@@ -404,27 +804,49 @@ impl IdentityRegister {
                 reason: error.to_string(),
             }
         })?;
-        let register = Self {
+        let provider_adapters = snapshot
+            .provider_adapters
+            .into_iter()
+            .map(|(key, adapter)| (key, adapter.into_adapter()))
+            .collect();
+        let persons = snapshot
+            .persons
+            .into_iter()
+            .map(|(subject, record)| (subject, record.into_record()))
+            .collect();
+        let bindings = snapshot
+            .bindings
+            .into_iter()
+            .map(|(id, record)| (id, record.into_record()))
+            .collect();
+        // A borrowed view runs every structural check before `Self` exists: bytes that violate
+        // an invariant can never produce even a transiently invalid register.
+        let view = RestoredRegisterView {
+            applications: &snapshot.applications,
+            provider_adapters: &provider_adapters,
+            persons: &persons,
+            memberships: &snapshot.memberships,
+            pair_reservations: &snapshot.pair_reservations,
+            bindings: &bindings,
+            key_reservations: &snapshot.key_reservations,
+            issued_handles: &snapshot.issued_handles,
+            merges: &snapshot.merges,
+            next_membership_ordinal: snapshot.next_membership_ordinal,
+            next_binding_ordinal: snapshot.next_binding_ordinal,
+            next_sequence: snapshot.next_sequence,
+            events: &snapshot.events,
+            handle_key: &snapshot.handle_key,
+        };
+        view.validate_invariants()?;
+        Ok(Self {
             operator: snapshot.operator,
             handle_key: snapshot.handle_key,
             applications: snapshot.applications,
-            provider_adapters: snapshot
-                .provider_adapters
-                .into_iter()
-                .map(|(key, adapter)| (key, adapter.into_adapter()))
-                .collect(),
-            persons: snapshot
-                .persons
-                .into_iter()
-                .map(|(subject, record)| (subject, record.into_record()))
-                .collect(),
+            provider_adapters,
+            persons,
             memberships: snapshot.memberships,
             pair_reservations: snapshot.pair_reservations,
-            bindings: snapshot
-                .bindings
-                .into_iter()
-                .map(|(id, record)| (id, record.into_record()))
-                .collect(),
+            bindings,
             key_reservations: snapshot.key_reservations,
             issued_handles: snapshot.issued_handles,
             merges: snapshot.merges,
@@ -433,339 +855,7 @@ impl IdentityRegister {
             next_binding_ordinal: snapshot.next_binding_ordinal,
             next_sequence: snapshot.next_sequence,
             events: snapshot.events,
-        };
-        register.validate_invariants()?;
-        Ok(register)
-    }
-
-    /// Recheck every structural invariant a live register maintains. Called by [`Self::restore`]
-    /// so that no rehydrated snapshot can smuggle in state the command methods would never
-    /// produce.
-    fn validate_invariants(&self) -> Result<(), IdentityError> {
-        let refuse = |detail: String| Err(IdentityError::RestoreInvariantViolated { detail });
-
-        // EVERY keyed map must be filed under the identity the record carries.
-        //
-        // The command methods only ever insert `map[record.id] = record`, so key and record
-        // agree by construction. Nothing re-established that after deserialization: the
-        // validator iterated `values()` and never compared a key to its record's own
-        // identifier, so a snapshot could file `alice`'s person record under the key `mallory`
-        // and every subsequent lookup — `persons.get(&membership.subject)`,
-        // `memberships.get(id)`, `bindings.get(id)`, `merges.get(&case)` — would answer with a
-        // record that names a different subject, membership, binding, or case than the one
-        // asked for. That is a whole class of identity substitution reachable purely from
-        // bytes, so every keyed map is checked here, not only the ones whose keys happen to be
-        // derived strings (`pair_reservations`, `key_reservations`, `provider_adapters`,
-        // checked further down).
-        for (subject, person) in &self.persons {
-            if &person.subject != subject {
-                return refuse(format!(
-                    "person filed under {subject} carries subject {}",
-                    person.subject
-                ));
-            }
-        }
-        for (membership_id, membership) in &self.memberships {
-            if &membership.membership_id != membership_id {
-                return refuse(format!(
-                    "membership filed under {membership_id} carries membership {}",
-                    membership.membership_id
-                ));
-            }
-        }
-        for (binding_id, binding) in &self.bindings {
-            if &binding.binding_id != binding_id {
-                return refuse(format!(
-                    "binding filed under {binding_id} carries binding {}",
-                    binding.binding_id
-                ));
-            }
-        }
-        for (case, merge) in &self.merges {
-            if &merge.case != case {
-                return refuse(format!(
-                    "merge record filed under {case} carries case {}",
-                    merge.case
-                ));
-            }
-        }
-
-        // Ordinal counters must sit strictly ahead of every value they have handed out, and
-        // below their ceiling, so the next allocation can neither reuse an identifier nor
-        // overflow. `u64::MAX` is refused outright: a counter parked there would panic or wrap
-        // on the next `checked_add`-guarded allocation's predecessor state.
-        for (name, counter) in [
-            ("membership", self.next_membership_ordinal),
-            ("binding", self.next_binding_ordinal),
-            ("sequence", self.next_sequence),
-        ] {
-            if counter == u64::MAX {
-                return refuse(format!(
-                    "the {name} ordinal counter is parked at its ceiling"
-                ));
-            }
-        }
-        for membership in self.memberships.values() {
-            let ordinal = membership
-                .membership_id
-                .as_str()
-                .strip_prefix("mem-")
-                .and_then(|digits| digits.parse::<u64>().ok());
-            if let Some(ordinal) = ordinal
-                && ordinal >= self.next_membership_ordinal
-            {
-                return refuse(format!(
-                    "membership {} has ordinal {ordinal} at or beyond next_membership_ordinal {}",
-                    membership.membership_id, self.next_membership_ordinal
-                ));
-            }
-        }
-        for binding in self.bindings.values() {
-            let ordinal = binding
-                .binding_id
-                .as_str()
-                .strip_prefix("bnd-")
-                .and_then(|digits| digits.parse::<u64>().ok());
-            if let Some(ordinal) = ordinal
-                && ordinal >= self.next_binding_ordinal
-            {
-                return refuse(format!(
-                    "binding {} has ordinal {ordinal} at or beyond next_binding_ordinal {}",
-                    binding.binding_id, self.next_binding_ordinal
-                ));
-            }
-        }
-        for event in &self.events {
-            if event.sequence >= self.next_sequence {
-                return refuse(format!(
-                    "event sequence {} is at or beyond next_sequence {}",
-                    event.sequence, self.next_sequence
-                ));
-            }
-        }
-
-        // EVERY monotonic counter, not only the three allocators. A person epoch, participation
-        // ordinal, membership epoch, binding epoch, binding revision, or rejoin ordinal parked at
-        // `u64::MAX` would make the next advance of that counter overflow. Before this check a
-        // crafted snapshot could park a person epoch at the ceiling and then panic (debug) or
-        // wrap (release) inside `complete_recovery`, after that command had already mutated
-        // control state — a partial mutation reachable purely from bytes.
-        for person in self.persons.values() {
-            for (name, counter) in [
-                ("person_epoch", person.person_epoch),
-                ("participation ordinal", person.participation.ordinal),
-            ] {
-                if counter == u64::MAX {
-                    return refuse(format!(
-                        "person {}'s {name} is parked at its ceiling",
-                        person.subject
-                    ));
-                }
-            }
-        }
-        for membership in self.memberships.values() {
-            for (name, counter) in [
-                ("membership_epoch", membership.membership_epoch),
-                ("binding_epoch", membership.binding_epoch),
-                ("rejoin_ordinal", membership.rejoin_ordinal),
-            ] {
-                if counter == u64::MAX {
-                    return refuse(format!(
-                        "membership {}'s {name} is parked at its ceiling",
-                        membership.membership_id
-                    ));
-                }
-            }
-        }
-        for binding in self.bindings.values() {
-            for (name, counter) in [
-                ("binding_revision", binding.binding_revision),
-                ("binding_epoch", binding.binding_epoch),
-            ] {
-                if counter == u64::MAX {
-                    return refuse(format!(
-                        "binding {}'s {name} is parked at its ceiling",
-                        binding.binding_id
-                    ));
-                }
-            }
-        }
-
-        // Every registered adapter must be filed under its own identity, so a snapshot cannot
-        // present an adapter under a key that names a different provider and have a login for
-        // that provider mint keys in this one's namespace.
-        for (key, adapter) in &self.provider_adapters {
-            if &adapter.own_registry_key() != key {
-                return refuse(format!(
-                    "provider adapter filed under {key} identifies itself as {}",
-                    adapter.own_registry_key()
-                ));
-            }
-            // Re-run the registration validator: a snapshot cannot install a declaration the
-            // authorized registration command would have refused.
-            if ProviderAdapter::from_config(ProviderAdapterConfig {
-                provider_kind: adapter.provider_kind().clone(),
-                canonical_issuer: adapter.canonical_issuer().clone(),
-                namespace_scope_kind: adapter.namespace_scope_kind(),
-                namespace_version: adapter.namespace_version().clone(),
-                sector: adapter.sector().cloned(),
-            })
-            .is_err()
-            {
-                return refuse(format!(
-                    "provider adapter {key} would be refused by its own registration validator"
-                ));
-            }
-        }
-
-        // Every pair reservation must point at an existing, pair-reserving membership whose own
-        // (subject, application) hashes back to the reservation key, and no two reservations may
-        // name the same membership. This rejects a snapshot that installs a duplicate or
-        // mislabelled reservation the command methods could never create.
-        let mut reserved_memberships: BTreeSet<&MembershipId> = BTreeSet::new();
-        for (key, membership_id) in &self.pair_reservations {
-            let membership = self.memberships.get(membership_id).ok_or_else(|| {
-                IdentityError::RestoreInvariantViolated {
-                    detail: format!(
-                        "pair reservation {key} names unknown membership {membership_id}"
-                    ),
-                }
-            })?;
-            if !membership.state.is_pair_reserving() {
-                return refuse(format!(
-                    "pair reservation {key} names {membership_id}, which is {} and holds no reservation",
-                    membership.state.as_token()
-                ));
-            }
-            if &pair_key(&membership.subject, &membership.application) != key {
-                return refuse(format!(
-                    "pair reservation {key} does not match membership {membership_id}'s own pair"
-                ));
-            }
-            if !reserved_memberships.insert(membership_id) {
-                return refuse(format!(
-                    "membership {membership_id} holds more than one pair reservation"
-                ));
-            }
-        }
-        // Conversely, every pair-reserving membership must actually hold its reservation.
-        for membership in self.memberships.values() {
-            if membership.state.is_pair_reserving()
-                && self
-                    .pair_reservations
-                    .get(&pair_key(&membership.subject, &membership.application))
-                    != Some(&membership.membership_id)
-            {
-                return refuse(format!(
-                    "pair-reserving membership {} holds no matching pair reservation",
-                    membership.membership_id
-                ));
-            }
-        }
-
-        // Every key reservation must point at an existing binding that still holds a reservation
-        // and whose canonical key hashes back to the reservation key; and every reservation-
-        // holding binding must be the one recorded for its key.
-        let mut reserved_bindings: BTreeSet<&BindingId> = BTreeSet::new();
-        for (key, binding_id) in &self.key_reservations {
-            let binding = self.bindings.get(binding_id).ok_or_else(|| {
-                IdentityError::RestoreInvariantViolated {
-                    detail: format!("key reservation {key} names unknown binding {binding_id}"),
-                }
-            })?;
-            if !binding.state.holds_reservation() {
-                return refuse(format!(
-                    "key reservation {key} names {binding_id}, which is {} and holds no reservation",
-                    binding.state.as_token()
-                ));
-            }
-            if &binding.key.canonical() != key {
-                return refuse(format!(
-                    "key reservation {key} does not match binding {binding_id}'s canonical key"
-                ));
-            }
-            if !reserved_bindings.insert(binding_id) {
-                return refuse(format!(
-                    "binding {binding_id} holds more than one key reservation"
-                ));
-            }
-        }
-        for binding in self.bindings.values() {
-            if binding.state.holds_reservation() {
-                if !self.memberships.contains_key(&binding.membership_id) {
-                    return refuse(format!(
-                        "binding {} names unknown membership {}",
-                        binding.binding_id, binding.membership_id
-                    ));
-                }
-                if self.key_reservations.get(&binding.key.canonical()) != Some(&binding.binding_id)
-                {
-                    return refuse(format!(
-                        "reservation-holding binding {} is not the recorded holder of its key",
-                        binding.binding_id
-                    ));
-                }
-            }
-        }
-
-        // Every membership names a known person, its handle is exactly the one the register's
-        // own deriver would produce from its key, that handle is globally unique, and the
-        // issued-handle set is exactly the set of membership handles.
-        //
-        // Re-DERIVING is the load-bearing part. Checking only that a handle appears in
-        // `issued_handles` accepted any hand-crafted 32-hex string as long as the snapshot also
-        // listed it, and two memberships could carry the same one; a handle is supposed to be a
-        // never-reassigned per-application address, so both were non-reassignment defects that
-        // a snapshot could install without the command methods ever agreeing to them.
-        let mut seen_handles: BTreeSet<&MembershipHandle> = BTreeSet::new();
-        for membership in self.memberships.values() {
-            if !self.persons.contains_key(&membership.subject) {
-                return refuse(format!(
-                    "membership {} names unknown subject {}",
-                    membership.membership_id, membership.subject
-                ));
-            }
-            if let Err(error) = self.revalidate_tenant(membership) {
-                return refuse(format!(
-                    "membership {} tenant does not match the registered application: {error}",
-                    membership.membership_id
-                ));
-            }
-            let expected = MembershipHandle::derive(
-                &self.handle_key,
-                &membership.application,
-                &membership.membership_id,
-                membership.rejoin_ordinal,
-            );
-            if membership.handle != expected {
-                return refuse(format!(
-                    "membership {}'s handle is not the one derived from its own key",
-                    membership.membership_id
-                ));
-            }
-            if !seen_handles.insert(&membership.handle) {
-                return refuse(format!(
-                    "membership {} shares its handle with another membership",
-                    membership.membership_id
-                ));
-            }
-            if !self.issued_handles.contains(&membership.handle) {
-                return refuse(format!(
-                    "membership {}'s handle is not in the issued-handle set",
-                    membership.membership_id
-                ));
-            }
-        }
-        if self.issued_handles.len() != seen_handles.len() {
-            return refuse(format!(
-                "the issued-handle set holds {} handles but {} memberships exist; a handle was \
-                 issued to no membership or withdrawn from one",
-                self.issued_handles.len(),
-                seen_handles.len()
-            ));
-        }
-
-        Ok(())
+        })
     }
 
     pub fn operator(&self) -> &OperatorPrincipal {
@@ -2198,15 +2288,7 @@ impl IdentityRegister {
     }
 
     fn revalidate_tenant(&self, membership: &MembershipRecord) -> Result<(), IdentityError> {
-        let current = self.owning_tenant(&membership.application)?;
-        if current != membership.tenant {
-            return Err(IdentityError::ApplicationTenantImmutable {
-                application: membership.application.to_string(),
-                owning_tenant: current.to_string(),
-                attempted_tenant: membership.tenant.to_string(),
-            });
-        }
-        Ok(())
+        revalidate_membership_tenant(&self.applications, membership)
     }
 
     /// Advance a membership's epochs without changing its state, and journal the exhaustive

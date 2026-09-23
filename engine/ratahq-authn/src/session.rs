@@ -94,7 +94,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    assurance::AssuranceCatalog,
+    assurance::{AssuranceCatalog, AssuranceProfile},
     authority_snapshot::{
         AuthoritySnapshotSigner, AuthoritySnapshotVerifyingKey, AuthoritySnapshotWire,
         SESSION_AUTHORITY_SNAPSHOT_SCHEMA_VERSION, SealedAuthoritySnapshot,
@@ -1236,266 +1236,16 @@ impl SessionAuthority {
         session_id: SessionId,
         now: UnixSeconds,
     ) -> Result<IssuedSession, AuthnError> {
-        let Self {
-            verification_key,
-            catalog,
-            max_authentication_fact_age_seconds,
-            routes,
-            store,
-            revocations,
-            consumed,
-            recovery_passkey_enrollments: _,
-            consumed_recovery_passkey_ceremonies: _,
-            journal,
-        } = self;
-        // Every refused issue transition appends exactly one journal entry before returning,
-        // so the "complete" journal claim holds across issue as it does across verify,
-        // revoke, and recovery. The fact names the application and subject binding even on a
-        // refusal, so a refused issue is attributed rather than anonymous.
-        let journal_refusal =
-            |journal: &mut AuthnJournal, reason_class: &str, detail: BTreeMap<String, String>| {
-                journal.append(
-                    AuthnEventKind::SessionIssueRefused,
-                    now,
-                    fact.application(),
-                    Some(fact.subject_binding()),
-                    reason_class,
-                    detail,
-                );
-            };
-        if signer.key_id() != verification_key.key_id()
-            || signer.verification_key_hex() != encode_hex(verification_key.key.as_bytes())
-        {
-            let detail = format!(
-                "signer {} does not match the configured verification key {}",
-                signer.key_id(),
-                verification_key.key_id()
-            );
-            journal_refusal(
-                journal,
-                REASON_SESSION_MALFORMED_KEY,
-                BTreeMap::from([("detail".to_owned(), detail.clone())]),
-            );
-            return Err(AuthnError::SessionAuthorityRefused {
-                reason_class: REASON_SESSION_MALFORMED_KEY,
-                detail,
-            });
-        }
-        // The fact must have been validated under this authority's own catalog. A fact
-        // validated under a different catalog — even one that declares a profile of the same
-        // name — is refused, so factor-class/namespace/user-verification agreement cannot be
-        // laundered across catalogs by resolving the profile name in a second catalog here.
-        if fact.catalog_fingerprint() != catalog.fingerprint() {
-            let detail = format!(
-                "fact was validated under catalog {} but this authority uses catalog {}",
-                fact.catalog_fingerprint(),
-                catalog.fingerprint()
-            );
-            journal_refusal(
-                journal,
-                REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
-                BTreeMap::from([("detail".to_owned(), detail.clone())]),
-            );
-            return Err(AuthnError::SessionIssueRefused {
-                reason_class: REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
-                detail,
-            });
-        }
-        let profile = match catalog.resolve(fact.assurance_profile()) {
-            Ok(profile) => profile,
-            Err(error) => {
-                journal_refusal(
-                    journal,
-                    REASON_ASSURANCE_PROFILE_UNKNOWN,
-                    BTreeMap::from([(
-                        "assurance_profile".to_owned(),
-                        fact.assurance_profile().to_string(),
-                    )]),
-                );
-                return Err(error);
-            }
-        };
-        // Fact-versus-profile agreement, re-derived here rather than trusted from the fact.
-        // The fact's own constructor checked these for a provider ceremony; a recovery-origin
-        // fact never went through that constructor at all, so without these three checks a
-        // recovery could bind itself to a profile whose factor class, namespace, or
-        // user-verification requirement it does not satisfy.
-        let refuse_issue = |journal: &mut AuthnJournal,
-                            reason_class: &'static str,
-                            detail: String,
-                            key: &str,
-                            value: String| {
-            journal_refusal(
-                journal,
-                reason_class,
-                BTreeMap::from([(key.to_owned(), value)]),
-            );
-            AuthnError::SessionIssueRefused {
-                reason_class,
-                detail,
-            }
-        };
-        if profile.factor_class != fact.factor_class() {
-            return Err(refuse_issue(
-                journal,
-                REASON_PROFILE_FACTOR_CLASS_MISMATCH,
-                format!(
-                    "profile {} declares {} but the fact records {}",
-                    fact.assurance_profile(),
-                    profile.factor_class,
-                    fact.factor_class()
-                ),
-                "factor_class",
-                fact.factor_class().to_string(),
-            ));
-        }
-        if !profile
-            .permitted_provider_namespaces
-            .contains(fact.provider_namespace())
-        {
-            return Err(refuse_issue(
-                journal,
-                REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
-                format!(
-                    "profile {} does not permit namespace {}",
-                    fact.assurance_profile(),
-                    fact.provider_namespace()
-                ),
-                "provider_namespace",
-                fact.provider_namespace().to_string(),
-            ));
-        }
-        if profile.requires_user_verification && !fact.establishes_user_verification() {
-            return Err(refuse_issue(
-                journal,
-                REASON_PROFILE_USER_VERIFICATION_MISSING,
-                format!(
-                    "profile {} requires user verification and the fact establishes none",
-                    fact.assurance_profile()
-                ),
-                "assurance_profile",
-                fact.assurance_profile().to_string(),
-            ));
-        }
-        // The route that admitted the ceremony must still be registered, unchanged.
-        if let FactOrigin::ProviderCeremony {
-            route_fingerprint, ..
-        } = fact.origin()
-            && !routes.contains_fingerprint(route_fingerprint)
-        {
-            return Err(refuse_issue(
-                journal,
-                REASON_SESSION_FACT_ROUTE_UNREGISTERED,
-                format!(
-                    "route {route_fingerprint} is not registered with this exact configuration"
-                ),
-                "route_fingerprint",
-                route_fingerprint.clone(),
-            ));
-        }
-        // Freshness. A fact naming an instant in the future is refused by the same check, so
-        // a clock disagreement cannot buy an unbounded window.
-        let authenticated_at = fact.authenticated_at();
-        let stale = now < authenticated_at
-            || now.as_u64().saturating_sub(authenticated_at.as_u64())
-                > *max_authentication_fact_age_seconds;
-        if stale {
-            return Err(refuse_issue(
-                journal,
-                REASON_SESSION_FACT_STALE,
-                format!(
-                    "fact authenticated at {authenticated_at} is outside the declared \
-                     maximum age of {} seconds at {now}",
-                    *max_authentication_fact_age_seconds
-                ),
-                "authenticated_at",
-                authenticated_at.to_string(),
-            ));
-        }
-        // Both family epochs in force when the fact was minted, against both live families.
-        if revocations.pair_displaces(
-            fact.application(),
-            fact.subject_binding(),
-            fact.application_epoch(),
-            fact.binding_epoch(),
-        ) {
-            return Err(refuse_issue(
-                journal,
-                REASON_SESSION_FACT_EPOCH_STALE,
-                format!(
-                    "fact was minted at application epoch {} / binding epoch {} but live \
-                     families have advanced",
-                    fact.application_epoch(),
-                    fact.binding_epoch()
-                ),
-                "fact_binding_epoch",
-                fact.binding_epoch().to_string(),
-            ));
-        }
-        // Single use.
-        if let Some(spent_at) = consumed.spent_at(fact) {
-            return Err(refuse_issue(
-                journal,
-                REASON_SESSION_FACT_REPLAYED,
-                format!("this authentication fact was already spent at {spent_at}"),
-                "authentication_fact_digest",
-                fact.digest(),
-            ));
-        }
-        let Some(absolute_expiry) =
-            now.checked_add_seconds(profile.absolute_session_lifetime_seconds)
-        else {
-            journal_refusal(
-                journal,
-                REASON_SESSION_LIFETIME_OVERFLOW,
-                BTreeMap::from([(
-                    "detail".to_owned(),
-                    format!("absolute lifetime overflows at {now}"),
-                )]),
-            );
-            return Err(AuthnError::SessionIssueRefused {
-                reason_class: REASON_SESSION_LIFETIME_OVERFLOW,
-                detail: format!("absolute lifetime overflows at {now}"),
-            });
-        };
+        self.check_issue_signer(signer, fact, now)?;
+        let profile = self.resolve_fact_profile(fact, now)?;
+        self.check_fact_route(fact, now)?;
+        self.check_fact_freshness(fact, now)?;
+        self.check_fact_epochs(fact, now)?;
+        self.check_fact_unspent(fact, now)?;
+        let absolute_expiry = self.absolute_expiry(fact, now, &profile)?;
         let verifier = session_id.verifier();
-        if store.records.contains_key(&verifier) {
-            journal_refusal(
-                journal,
-                REASON_SESSION_IDENTIFIER_REUSE,
-                BTreeMap::from([("session_id_verifier".to_owned(), verifier.to_string())]),
-            );
-            return Err(AuthnError::SessionIssueRefused {
-                reason_class: REASON_SESSION_IDENTIFIER_REUSE,
-                detail: "a record already exists for this session identifier".to_owned(),
-            });
-        }
-        if revocations.revocation_cause(&verifier).is_some() {
-            journal_refusal(
-                journal,
-                REASON_SESSION_ISSUE_EPOCH_STALE,
-                BTreeMap::from([("session_id_verifier".to_owned(), verifier.to_string())]),
-            );
-            return Err(AuthnError::SessionIssueRefused {
-                reason_class: REASON_SESSION_ISSUE_EPOCH_STALE,
-                detail: "this session identifier is already on the revocation list".to_owned(),
-            });
-        }
-        let application_epoch = revocations.application_family_epoch(fact.application());
-        let binding_epoch = revocations.binding_family_epoch(fact.subject_binding());
-        if application_epoch.is_saturated() || binding_epoch.is_saturated() {
-            // An exhausted family has lost its ability to cut. Minting here would create a
-            // session no logout-all or compromise cut could ever displace.
-            return Err(refuse_issue(
-                journal,
-                REASON_SESSION_EPOCH_EXHAUSTED,
-                "the session family is exhausted; no session can be issued until the family is \
-                 re-established under a new authority"
-                    .to_owned(),
-                "subject_binding",
-                fact.subject_binding().to_string(),
-            ));
-        }
+        self.check_session_identifier(&verifier, fact, now)?;
+        let (application_epoch, binding_epoch) = self.current_family_epochs(fact, now)?;
         let claim = SessionClaim {
             schema_version: SESSION_CLAIM_SCHEMA_VERSION.to_owned(),
             session_id_verifier: verifier.clone(),
@@ -1515,8 +1265,8 @@ impl SessionAuthority {
         let signature_hex = signer.sign(&claim);
         // The fact is spent only now, once every refusal path is behind us: a refused issue
         // must never burn evidence the caller could still legitimately present.
-        consumed.consume(fact, now);
-        store.records.insert(
+        self.consumed.consume(fact, now);
+        self.store.records.insert(
             verifier.clone(),
             SessionRecord {
                 claim: claim.clone(),
@@ -1524,7 +1274,7 @@ impl SessionAuthority {
                 last_used_at: now,
             },
         );
-        journal.append(
+        self.journal.append(
             AuthnEventKind::SessionIssued,
             now,
             fact.application(),
@@ -1557,6 +1307,358 @@ impl SessionAuthority {
             verifier,
             claim,
         })
+    }
+
+    // Every refused issue transition appends exactly one journal entry before returning,
+    // so the "complete" journal claim holds across issue as it does across verify,
+    // revoke, and recovery. The fact names the application and subject binding even on a
+    // refusal, so a refused issue is attributed rather than anonymous.
+    fn journal_issue_refusal(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+        reason_class: &str,
+        detail: BTreeMap<String, String>,
+    ) {
+        self.journal.append(
+            AuthnEventKind::SessionIssueRefused,
+            now,
+            fact.application(),
+            Some(fact.subject_binding()),
+            reason_class,
+            detail,
+        );
+    }
+
+    fn refuse_issue(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+        reason_class: &'static str,
+        detail: String,
+        key: &str,
+        value: String,
+    ) -> AuthnError {
+        self.journal_issue_refusal(
+            fact,
+            now,
+            reason_class,
+            BTreeMap::from([(key.to_owned(), value)]),
+        );
+        AuthnError::SessionIssueRefused {
+            reason_class,
+            detail,
+        }
+    }
+
+    fn check_issue_signer(
+        &mut self,
+        signer: &SessionSigner,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+    ) -> Result<(), AuthnError> {
+        if signer.key_id() != self.verification_key.key_id()
+            || signer.verification_key_hex() != encode_hex(self.verification_key.key.as_bytes())
+        {
+            let detail = format!(
+                "signer {} does not match the configured verification key {}",
+                signer.key_id(),
+                self.verification_key.key_id()
+            );
+            self.journal_issue_refusal(
+                fact,
+                now,
+                REASON_SESSION_MALFORMED_KEY,
+                BTreeMap::from([("detail".to_owned(), detail.clone())]),
+            );
+            return Err(AuthnError::SessionAuthorityRefused {
+                reason_class: REASON_SESSION_MALFORMED_KEY,
+                detail,
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_fact_profile(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+    ) -> Result<AssuranceProfile, AuthnError> {
+        // The fact must have been validated under this authority's own catalog. A fact
+        // validated under a different catalog — even one that declares a profile of the same
+        // name — is refused, so factor-class/namespace/user-verification agreement cannot be
+        // laundered across catalogs by resolving the profile name in a second catalog here.
+        if fact.catalog_fingerprint() != self.catalog.fingerprint() {
+            let detail = format!(
+                "fact was validated under catalog {} but this authority uses catalog {}",
+                fact.catalog_fingerprint(),
+                self.catalog.fingerprint()
+            );
+            self.journal_issue_refusal(
+                fact,
+                now,
+                REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+                BTreeMap::from([("detail".to_owned(), detail.clone())]),
+            );
+            return Err(AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_CATALOG_FINGERPRINT_MISMATCH,
+                detail,
+            });
+        }
+        let profile = match self.catalog.resolve(fact.assurance_profile()) {
+            Ok(profile) => profile.clone(),
+            Err(error) => {
+                self.journal_issue_refusal(
+                    fact,
+                    now,
+                    REASON_ASSURANCE_PROFILE_UNKNOWN,
+                    BTreeMap::from([(
+                        "assurance_profile".to_owned(),
+                        fact.assurance_profile().to_string(),
+                    )]),
+                );
+                return Err(error);
+            }
+        };
+        // Fact-versus-profile agreement, re-derived here rather than trusted from the fact.
+        // The fact's own constructor checked these for a provider ceremony; a recovery-origin
+        // fact never went through that constructor at all, so without these three checks a
+        // recovery could bind itself to a profile whose factor class, namespace, or
+        // user-verification requirement it does not satisfy.
+        if profile.factor_class != fact.factor_class() {
+            return Err(self.refuse_issue(
+                fact,
+                now,
+                REASON_PROFILE_FACTOR_CLASS_MISMATCH,
+                format!(
+                    "profile {} declares {} but the fact records {}",
+                    fact.assurance_profile(),
+                    profile.factor_class,
+                    fact.factor_class()
+                ),
+                "factor_class",
+                fact.factor_class().to_string(),
+            ));
+        }
+        if !profile
+            .permitted_provider_namespaces
+            .contains(fact.provider_namespace())
+        {
+            return Err(self.refuse_issue(
+                fact,
+                now,
+                REASON_PROFILE_NAMESPACE_NOT_PERMITTED,
+                format!(
+                    "profile {} does not permit namespace {}",
+                    fact.assurance_profile(),
+                    fact.provider_namespace()
+                ),
+                "provider_namespace",
+                fact.provider_namespace().to_string(),
+            ));
+        }
+        if profile.requires_user_verification && !fact.establishes_user_verification() {
+            return Err(self.refuse_issue(
+                fact,
+                now,
+                REASON_PROFILE_USER_VERIFICATION_MISSING,
+                format!(
+                    "profile {} requires user verification and the fact establishes none",
+                    fact.assurance_profile()
+                ),
+                "assurance_profile",
+                fact.assurance_profile().to_string(),
+            ));
+        }
+        Ok(profile)
+    }
+
+    // The route that admitted the ceremony must still be registered, unchanged.
+    fn check_fact_route(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+    ) -> Result<(), AuthnError> {
+        if let FactOrigin::ProviderCeremony {
+            route_fingerprint, ..
+        } = fact.origin()
+            && !self.routes.contains_fingerprint(route_fingerprint)
+        {
+            return Err(self.refuse_issue(
+                fact,
+                now,
+                REASON_SESSION_FACT_ROUTE_UNREGISTERED,
+                format!(
+                    "route {route_fingerprint} is not registered with this exact configuration"
+                ),
+                "route_fingerprint",
+                route_fingerprint.clone(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Freshness. A fact naming an instant in the future is refused by the same check, so
+    // a clock disagreement cannot buy an unbounded window.
+    fn check_fact_freshness(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+    ) -> Result<(), AuthnError> {
+        let authenticated_at = fact.authenticated_at();
+        let stale = now < authenticated_at
+            || now.as_u64().saturating_sub(authenticated_at.as_u64())
+                > self.max_authentication_fact_age_seconds;
+        if stale {
+            return Err(self.refuse_issue(
+                fact,
+                now,
+                REASON_SESSION_FACT_STALE,
+                format!(
+                    "fact authenticated at {authenticated_at} is outside the declared \
+                     maximum age of {} seconds at {now}",
+                    self.max_authentication_fact_age_seconds
+                ),
+                "authenticated_at",
+                authenticated_at.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Both family epochs in force when the fact was minted, against both live families.
+    fn check_fact_epochs(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+    ) -> Result<(), AuthnError> {
+        if self.revocations.pair_displaces(
+            fact.application(),
+            fact.subject_binding(),
+            fact.application_epoch(),
+            fact.binding_epoch(),
+        ) {
+            return Err(self.refuse_issue(
+                fact,
+                now,
+                REASON_SESSION_FACT_EPOCH_STALE,
+                format!(
+                    "fact was minted at application epoch {} / binding epoch {} but live \
+                     families have advanced",
+                    fact.application_epoch(),
+                    fact.binding_epoch()
+                ),
+                "fact_binding_epoch",
+                fact.binding_epoch().to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Single use.
+    fn check_fact_unspent(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+    ) -> Result<(), AuthnError> {
+        if let Some(spent_at) = self.consumed.spent_at(fact) {
+            return Err(self.refuse_issue(
+                fact,
+                now,
+                REASON_SESSION_FACT_REPLAYED,
+                format!("this authentication fact was already spent at {spent_at}"),
+                "authentication_fact_digest",
+                fact.digest(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn absolute_expiry(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+        profile: &AssuranceProfile,
+    ) -> Result<UnixSeconds, AuthnError> {
+        let Some(absolute_expiry) =
+            now.checked_add_seconds(profile.absolute_session_lifetime_seconds)
+        else {
+            self.journal_issue_refusal(
+                fact,
+                now,
+                REASON_SESSION_LIFETIME_OVERFLOW,
+                BTreeMap::from([(
+                    "detail".to_owned(),
+                    format!("absolute lifetime overflows at {now}"),
+                )]),
+            );
+            return Err(AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_LIFETIME_OVERFLOW,
+                detail: format!("absolute lifetime overflows at {now}"),
+            });
+        };
+        Ok(absolute_expiry)
+    }
+
+    fn check_session_identifier(
+        &mut self,
+        verifier: &SessionIdVerifier,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+    ) -> Result<(), AuthnError> {
+        if self.store.records.contains_key(verifier) {
+            self.journal_issue_refusal(
+                fact,
+                now,
+                REASON_SESSION_IDENTIFIER_REUSE,
+                BTreeMap::from([("session_id_verifier".to_owned(), verifier.to_string())]),
+            );
+            return Err(AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_IDENTIFIER_REUSE,
+                detail: "a record already exists for this session identifier".to_owned(),
+            });
+        }
+        if self.revocations.revocation_cause(verifier).is_some() {
+            self.journal_issue_refusal(
+                fact,
+                now,
+                REASON_SESSION_ISSUE_EPOCH_STALE,
+                BTreeMap::from([("session_id_verifier".to_owned(), verifier.to_string())]),
+            );
+            return Err(AuthnError::SessionIssueRefused {
+                reason_class: REASON_SESSION_ISSUE_EPOCH_STALE,
+                detail: "this session identifier is already on the revocation list".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn current_family_epochs(
+        &mut self,
+        fact: &AuthenticationFact,
+        now: UnixSeconds,
+    ) -> Result<(SessionEpoch, SessionEpoch), AuthnError> {
+        let application_epoch = self
+            .revocations
+            .application_family_epoch(fact.application());
+        let binding_epoch = self
+            .revocations
+            .binding_family_epoch(fact.subject_binding());
+        if application_epoch.is_saturated() || binding_epoch.is_saturated() {
+            // An exhausted family has lost its ability to cut. Minting here would create a
+            // session no logout-all or compromise cut could ever displace.
+            return Err(self.refuse_issue(
+                fact,
+                now,
+                REASON_SESSION_EPOCH_EXHAUSTED,
+                "the session family is exhausted; no session can be issued until the family is \
+                 re-established under a new authority"
+                    .to_owned(),
+                "subject_binding",
+                fact.subject_binding().to_string(),
+            ));
+        }
+        Ok((application_epoch, binding_epoch))
     }
 
     /// The lifecycle position of a stored record against this authority's live state, without

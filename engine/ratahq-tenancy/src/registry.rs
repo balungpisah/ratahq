@@ -977,16 +977,73 @@ impl ApplicationRegistry {
             });
         }
 
-        let collections_are_empty = tenants.is_empty()
-            && applications.is_empty()
-            && histories.is_empty()
-            && credentials.application_count() == 0
-            && tombstones.is_empty()
-            && attempts.is_empty()
-            && tombstoned_tenant.is_empty()
-            && singleton_owner.is_empty()
-            && singleton_ever_owned.is_empty();
-        match &genesis {
+        // A borrowed view runs every structural check before `Self` exists: bytes that violate
+        // an invariant can never produce even a transiently invalid registry.
+        let view = RestoredRegistryView {
+            tenants: &tenants,
+            applications: &applications,
+            histories: &histories,
+            credentials: &credentials,
+            tombstones: &tombstones,
+            attempts: &attempts,
+            singleton_owner: &singleton_owner,
+            singleton_ever_owned: &singleton_ever_owned,
+            tombstoned_tenant: &tombstoned_tenant,
+            genesis: &genesis,
+        };
+        view.check_genesis_disposition()?;
+        view.check_application_records()?;
+        view.check_tenant_records()?;
+        view.check_credential_ledger()?;
+        view.check_lifecycle_histories()?;
+        view.check_tombstones()?;
+        view.check_singleton_ownership()?;
+        view.check_singleton_lifetime()?;
+        view.check_live_credentials_and_provenance()?;
+        view.check_no_awaiting_singleton()?;
+        view.check_reactivation_chronology()?;
+        Ok(Self {
+            tenants,
+            applications,
+            histories,
+            credentials,
+            tombstones,
+            attempts,
+            singleton_owner,
+            singleton_ever_owned,
+            tombstoned_tenant,
+            genesis,
+        })
+    }
+}
+
+/// A borrowed view over a decoded registry snapshot, carrying the structural invariant checks
+/// that must pass before an `ApplicationRegistry` may be constructed.
+struct RestoredRegistryView<'a> {
+    tenants: &'a BTreeMap<TenantId, TenantRecord>,
+    applications: &'a BTreeMap<ApplicationId, ApplicationRecord>,
+    histories: &'a BTreeMap<ApplicationId, LifecycleHistory>,
+    credentials: &'a CredentialLedger,
+    tombstones: &'a BTreeSet<ApplicationId>,
+    attempts: &'a BTreeMap<AttemptId, String>,
+    singleton_owner: &'a BTreeMap<TenantId, ApplicationId>,
+    singleton_ever_owned: &'a BTreeMap<TenantId, ApplicationId>,
+    tombstoned_tenant: &'a BTreeMap<ApplicationId, TenantId>,
+    genesis: &'a GenesisRegistryState,
+}
+
+impl RestoredRegistryView<'_> {
+    fn check_genesis_disposition(&self) -> Result<(), TenancyError> {
+        let collections_are_empty = self.tenants.is_empty()
+            && self.applications.is_empty()
+            && self.histories.is_empty()
+            && self.credentials.application_count() == 0
+            && self.tombstones.is_empty()
+            && self.attempts.is_empty()
+            && self.tombstoned_tenant.is_empty()
+            && self.singleton_owner.is_empty()
+            && self.singleton_ever_owned.is_empty();
+        match self.genesis {
             GenesisRegistryState::NeverAttempted if !collections_are_empty => {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: "non-empty registry has no durable genesis disposition".to_owned(),
@@ -995,7 +1052,7 @@ impl ApplicationRegistry {
             GenesisRegistryState::Completed(disposition) => {
                 let planned_tenant = disposition.plan().tenant();
                 let planned_application = disposition.plan().application();
-                if tenants.get(planned_tenant.tenant()) != Some(planned_tenant) {
+                if self.tenants.get(planned_tenant.tenant()) != Some(planned_tenant) {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!(
                             "genesis tenant {} is missing or contradicts its immutable plan",
@@ -1003,13 +1060,16 @@ impl ApplicationRegistry {
                         ),
                     });
                 }
-                let live_origin_matches = applications
+                let live_origin_matches = self
+                    .applications
                     .get(planned_application.application())
                     .is_some_and(|current| current.matches_genesis_origin(planned_application));
-                let terminal_origin_matches = tombstones
-                    .contains(planned_application.application())
-                    && tombstoned_tenant.get(planned_application.application())
-                        == Some(planned_tenant.tenant());
+                let terminal_origin_matches =
+                    self.tombstones.contains(planned_application.application())
+                        && self
+                            .tombstoned_tenant
+                            .get(planned_application.application())
+                            == Some(planned_tenant.tenant());
                 if !live_origin_matches && !terminal_origin_matches {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!(
@@ -1018,7 +1078,7 @@ impl ApplicationRegistry {
                         ),
                     });
                 }
-                if attempts.contains_key(disposition.attempt()) {
+                if self.attempts.contains_key(disposition.attempt()) {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!(
                             "genesis attempt {} is reused by the ordinary attempt ledger",
@@ -1026,8 +1086,9 @@ impl ApplicationRegistry {
                         ),
                     });
                 }
-                let initial_epoch =
-                    credentials.epoch(planned_application.application(), CredentialEpoch(1));
+                let initial_epoch = self
+                    .credentials
+                    .epoch(planned_application.application(), CredentialEpoch(1));
                 if !initial_epoch.is_some_and(|epoch| {
                     epoch.reference() == disposition.plan().initial_credential()
                         && epoch.environment() == planned_application.environment()
@@ -1043,8 +1104,11 @@ impl ApplicationRegistry {
             }
             GenesisRegistryState::NeverAttempted => {}
         }
+        Ok(())
+    }
 
-        for (id, record) in &applications {
+    fn check_application_records(&self) -> Result<(), TenancyError> {
+        for (id, record) in self.applications {
             // A map key that disagrees with the record it holds is the whole immutable-owner
             // invariant undone: two keys can then name one application under two tenants.
             if record.application() != id {
@@ -1055,7 +1119,7 @@ impl ApplicationRegistry {
                     ),
                 });
             }
-            if !tenants.contains_key(record.owning_tenant()) {
+            if !self.tenants.contains_key(record.owning_tenant()) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
                         "application {id} names owning tenant {} which the snapshot does not hold",
@@ -1063,7 +1127,7 @@ impl ApplicationRegistry {
                     ),
                 });
             }
-            if tombstones.contains(id) {
+            if self.tombstones.contains(id) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
                         "application {id} is both live and tombstoned; an identifier is one or \
@@ -1071,7 +1135,7 @@ impl ApplicationRegistry {
                     ),
                 });
             }
-            match histories.get(id) {
+            match self.histories.get(id) {
                 None => {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!("application {id} has no lifecycle history"),
@@ -1100,8 +1164,11 @@ impl ApplicationRegistry {
                 }
             }
         }
+        Ok(())
+    }
 
-        for (tenant_id, record) in &tenants {
+    fn check_tenant_records(&self) -> Result<(), TenancyError> {
+        for (tenant_id, record) in self.tenants {
             if record.tenant() != tenant_id {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
@@ -1111,12 +1178,15 @@ impl ApplicationRegistry {
                 });
             }
         }
+        Ok(())
+    }
 
-        // Every credential belongs to an application the snapshot holds, in that application's
-        // own environment.
-        for application in credentials.applications() {
-            match applications.get(application) {
-                None if tombstones.contains(application) => {}
+    // Every credential belongs to an application the snapshot holds, in that application's
+    // own environment.
+    fn check_credential_ledger(&self) -> Result<(), TenancyError> {
+        for application in self.credentials.applications() {
+            match self.applications.get(application) {
+                None if self.tombstones.contains(application) => {}
                 None => {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!(
@@ -1125,7 +1195,7 @@ impl ApplicationRegistry {
                     });
                 }
                 Some(record) => {
-                    for epoch in credentials.epochs(application) {
+                    for epoch in self.credentials.epochs(application) {
                         if epoch.environment() != record.environment() {
                             return Err(TenancyError::RestoreRevalidationFailed {
                                 detail: format!(
@@ -1141,9 +1211,12 @@ impl ApplicationRegistry {
                 }
             }
         }
+        Ok(())
+    }
 
-        for (id, history) in &histories {
-            if !applications.contains_key(id) && !tombstones.contains(id) {
+    fn check_lifecycle_histories(&self) -> Result<(), TenancyError> {
+        for (id, history) in self.histories {
+            if !self.applications.contains_key(id) && !self.tombstones.contains(id) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
                         "lifecycle history {id} belongs to no live or tombstoned application"
@@ -1158,7 +1231,7 @@ impl ApplicationRegistry {
                     detail: format!("history entry {id} belongs to {}", history.application()),
                 });
             }
-            if tombstones.contains(id)
+            if self.tombstones.contains(id)
                 && history.current_state() != ApplicationLifecycleState::Tombstoned
             {
                 return Err(TenancyError::RestoreRevalidationFailed {
@@ -1169,16 +1242,19 @@ impl ApplicationRegistry {
                 });
             }
         }
+        Ok(())
+    }
 
-        // Every tombstone must carry its history and its former tenant, or the succession
-        // checks that read them silently stop applying after a restore.
-        for id in &tombstones {
-            if !histories.contains_key(id) {
+    // Every tombstone must carry its history and its former tenant, or the succession
+    // checks that read them silently stop applying after a restore.
+    fn check_tombstones(&self) -> Result<(), TenancyError> {
+        for id in self.tombstones {
+            if !self.histories.contains_key(id) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!("tombstoned application {id} has no lifecycle history"),
                 });
             }
-            match tombstoned_tenant.get(id) {
+            match self.tombstoned_tenant.get(id) {
                 None => {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!("tombstoned application {id} records no former tenant"),
@@ -1187,7 +1263,7 @@ impl ApplicationRegistry {
                 // The value, not merely the key. A forged former owner naming a tenant the
                 // snapshot does not hold would restore and then defeat the same-tenant
                 // successor check, which reads exactly this map.
-                Some(tenant) if !tenants.contains_key(tenant) => {
+                Some(tenant) if !self.tenants.contains_key(tenant) => {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!(
                             "tombstoned application {id} records former tenant {tenant}, which \
@@ -1200,10 +1276,11 @@ impl ApplicationRegistry {
                     // record is what keeps that fact past the tombstone. A tombstoned
                     // application of a singleton tenant that the record does not name is a
                     // state no sequence of operations produces.
-                    if tenants
+                    if self
+                        .tenants
                         .get(tenant)
                         .is_some_and(|record| record.kind() == TenantKind::SystemCreatedSingleton)
-                        && singleton_ever_owned.get(tenant) != Some(id)
+                        && self.singleton_ever_owned.get(tenant) != Some(id)
                     {
                         return Err(TenancyError::RestoreRevalidationFailed {
                             detail: format!(
@@ -1215,17 +1292,20 @@ impl ApplicationRegistry {
                 }
             }
         }
+        Ok(())
+    }
 
+    fn check_singleton_ownership(&self) -> Result<(), TenancyError> {
         // A singleton tenant owning two applications is unreachable through `register_application`,
         // so a snapshot containing one was either hand-built or produced by a different version.
         let mut owned: BTreeMap<TenantId, Vec<ApplicationId>> = BTreeMap::new();
-        for (id, record) in &applications {
+        for (id, record) in self.applications {
             owned
                 .entry(record.owning_tenant().clone())
                 .or_default()
                 .push(id.clone());
         }
-        for (tenant_id, record) in &tenants {
+        for (tenant_id, record) in self.tenants {
             if record.kind() != TenantKind::SystemCreatedSingleton {
                 continue;
             }
@@ -1238,7 +1318,7 @@ impl ApplicationRegistry {
                     ),
                 });
             }
-            match (held.first(), singleton_owner.get(tenant_id)) {
+            match (held.first(), self.singleton_owner.get(tenant_id)) {
                 (Some(actual), Some(recorded)) if actual == recorded => {}
                 (None, None) => {}
                 _ => {
@@ -1252,8 +1332,8 @@ impl ApplicationRegistry {
             }
         }
 
-        for tenant_id in singleton_owner.keys() {
-            match tenants.get(tenant_id) {
+        for tenant_id in self.singleton_owner.keys() {
+            match self.tenants.get(tenant_id) {
                 Some(record) if record.kind() == TenantKind::SystemCreatedSingleton => {}
                 _ => {
                     return Err(TenancyError::RestoreRevalidationFailed {
@@ -1265,13 +1345,16 @@ impl ApplicationRegistry {
                 }
             }
         }
+        Ok(())
+    }
 
-        // The singleton lifetime record. A tenant's one application is spent forever, so a
-        // snapshot claiming the tenant held one application while it owns a different one
-        // describes two applications over one lifetime — unreachable through registration,
-        // because registration refuses a second application for a tenant that ever held one.
-        for (tenant_id, ever_held) in &singleton_ever_owned {
-            match tenants.get(tenant_id) {
+    // The singleton lifetime record. A tenant's one application is spent forever, so a
+    // snapshot claiming the tenant held one application while it owns a different one
+    // describes two applications over one lifetime — unreachable through registration,
+    // because registration refuses a second application for a tenant that ever held one.
+    fn check_singleton_lifetime(&self) -> Result<(), TenancyError> {
+        for (tenant_id, ever_held) in self.singleton_ever_owned {
+            match self.tenants.get(tenant_id) {
                 Some(record) if record.kind() == TenantKind::SystemCreatedSingleton => {}
                 _ => {
                     return Err(TenancyError::RestoreRevalidationFailed {
@@ -1282,7 +1365,7 @@ impl ApplicationRegistry {
                     });
                 }
             }
-            match singleton_owner.get(tenant_id) {
+            match self.singleton_owner.get(tenant_id) {
                 Some(live) if live != ever_held => {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!(
@@ -1295,8 +1378,8 @@ impl ApplicationRegistry {
                 None => {
                     // The tenant's one application is gone, so it must be the tombstone the
                     // snapshot carries under exactly this tenant — not merely absent.
-                    let retired = tombstones.contains(ever_held)
-                        && tombstoned_tenant.get(ever_held) == Some(tenant_id);
+                    let retired = self.tombstones.contains(ever_held)
+                        && self.tombstoned_tenant.get(ever_held) == Some(tenant_id);
                     if !retired {
                         return Err(TenancyError::RestoreRevalidationFailed {
                             detail: format!(
@@ -1310,8 +1393,8 @@ impl ApplicationRegistry {
             }
         }
 
-        for (tenant_id, application_id) in &singleton_owner {
-            if singleton_ever_owned.get(tenant_id) != Some(application_id) {
+        for (tenant_id, application_id) in self.singleton_owner {
+            if self.singleton_ever_owned.get(tenant_id) != Some(application_id) {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
                         "singleton tenant {tenant_id} owns {application_id} but its lifetime \
@@ -1320,11 +1403,14 @@ impl ApplicationRegistry {
                 });
             }
         }
+        Ok(())
+    }
 
+    fn check_live_credentials_and_provenance(&self) -> Result<(), TenancyError> {
         // Every live application must have the credential the registry minted for it. An empty
         // ledger beside a live record is not reachable through registration.
-        for (id, record) in &applications {
-            if credentials.epochs(id).next().is_none() {
+        for (id, record) in self.applications {
+            if self.credentials.epochs(id).next().is_none() {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!("application {id} holds no credential epoch"),
                 });
@@ -1332,7 +1418,7 @@ impl ApplicationRegistry {
             // A serving application with every epoch revoked is not reachable either: only
             // suspension revokes, and suspension is not a serving state.
             if record.lifecycle_state().serves_ordinary_traffic()
-                && credentials.active_epoch(id).is_none()
+                && self.credentials.active_epoch(id).is_none()
             {
                 return Err(TenancyError::RestoreRevalidationFailed {
                     detail: format!(
@@ -1345,22 +1431,23 @@ impl ApplicationRegistry {
             // non-self, different-tenant predecessor. Restore must not install one no such call
             // ever validated.
             if let Some(predecessor) = record.predecessor() {
-                let predecessor_state = if tombstones.contains(predecessor) {
+                let predecessor_state = if self.tombstones.contains(predecessor) {
                     Some(ApplicationLifecycleState::Tombstoned)
                 } else {
-                    applications
+                    self.applications
                         .get(predecessor)
                         .map(ApplicationRecord::lifecycle_state)
                         .or_else(|| {
-                            histories
+                            self.histories
                                 .get(predecessor)
                                 .map(LifecycleHistory::current_state)
                         })
                 };
-                let predecessor_tenant = applications
+                let predecessor_tenant = self
+                    .applications
                     .get(predecessor)
                     .map(ApplicationRecord::owning_tenant)
-                    .or_else(|| tombstoned_tenant.get(predecessor));
+                    .or_else(|| self.tombstoned_tenant.get(predecessor));
                 check_successor_cross_record(
                     predecessor,
                     predecessor_state,
@@ -1374,11 +1461,17 @@ impl ApplicationRegistry {
                 })?;
             }
         }
+        Ok(())
+    }
 
-        if let Some(awaiting) =
-            singleton_tenants_awaiting(&tenants, &singleton_owner, &singleton_ever_owned)
-                .into_iter()
-                .next()
+    fn check_no_awaiting_singleton(&self) -> Result<(), TenancyError> {
+        if let Some(awaiting) = singleton_tenants_awaiting(
+            self.tenants,
+            self.singleton_owner,
+            self.singleton_ever_owned,
+        )
+        .into_iter()
+        .next()
         {
             return Err(TenancyError::RestoreRevalidationFailed {
                 detail: format!(
@@ -1387,25 +1480,18 @@ impl ApplicationRegistry {
                 ),
             });
         }
-
-        for history in histories.values() {
-            check_reactivation_epoch_chronology(history, &credentials)?;
-        }
-
-        Ok(Self {
-            tenants,
-            applications,
-            histories,
-            credentials,
-            tombstones,
-            attempts,
-            singleton_owner,
-            singleton_ever_owned,
-            tombstoned_tenant,
-            genesis,
-        })
+        Ok(())
     }
 
+    fn check_reactivation_chronology(&self) -> Result<(), TenancyError> {
+        for history in self.histories.values() {
+            check_reactivation_epoch_chronology(history, self.credentials)?;
+        }
+        Ok(())
+    }
+}
+
+impl ApplicationRegistry {
     // -- internals -----------------------------------------------------------------------
 
     /// Has this attempt been seen? `Ok(Some(_))` is an idempotent replay of the same content.
