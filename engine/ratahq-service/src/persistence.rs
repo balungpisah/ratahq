@@ -1027,9 +1027,10 @@ impl<S: Store> PersistedService<S> {
         })
     }
 
-    /// Authorize the workload, then fetch its immutable receipt by opaque id. Missing receipts
-    /// and receipts owned by another workload are indistinguishable to the caller.
-    pub async fn get_consumer_operation<T: serde::de::DeserializeOwned>(
+    /// Authorize the workload, then fetch its immutable receipt by opaque id. Missing receipts,
+    /// receipts owned by another workload, and receipts of another operation kind are
+    /// indistinguishable to the caller.
+    pub async fn get_consumer_operation<T: crate::consumer::ConsumerOperationResult>(
         &self,
         presented_token: &str,
         operation_id: &str,
@@ -1050,6 +1051,7 @@ impl<S: Store> PersistedService<S> {
                 record.key.client_id == workload.client_id
                     && record.key.application_id == workload.application_id
                     && record.key.tenant_id == workload.tenant_id
+                    && record.key.operation_kind == T::OPERATION_KIND
             })
             .map(|record| crate::consumer::decode_operation_view(record.result_bytes))
             .transpose()

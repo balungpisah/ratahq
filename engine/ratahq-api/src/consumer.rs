@@ -461,7 +461,7 @@ async fn get_client_lifecycle_operation<S: Store>(
     .await
 }
 
-async fn get_operation<S: Store, T: serde::de::DeserializeOwned>(
+async fn get_operation<S: Store, T: ratahq_service::ConsumerOperationResult>(
     state: &ConsumerAppState<S>,
     token: &BearerToken,
     operation_id: &str,

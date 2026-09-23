@@ -208,12 +208,12 @@ pub use evidence_persistence::{
 
 pub use consumer::{
     AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
-    ClientLifecycleCommand, ClientLifecycleResult, ConfidenceBand, ConsumerSubmissionCommand,
-    ContextualAbstentionReason, ContextualOrientationChannel, ContextualOrientationContext,
-    ContextualOrientationCoverage, ContextualOrientationLimitation, ContextualOrientationLineage,
-    ContextualOrientationMode, ContextualOrientationOutcome, ContextualOrientationPurpose,
-    ContributionClaimEnvelope, ContributionClaimState, ContributionClaimType,
-    ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
+    ClientLifecycleCommand, ClientLifecycleResult, ConfidenceBand, ConsumerOperationResult,
+    ConsumerSubmissionCommand, ContextualAbstentionReason, ContextualOrientationChannel,
+    ContextualOrientationContext, ContextualOrientationCoverage, ContextualOrientationLimitation,
+    ContextualOrientationLineage, ContextualOrientationMode, ContextualOrientationOutcome,
+    ContextualOrientationPurpose, ContributionClaimEnvelope, ContributionClaimState,
+    ContributionClaimType, ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
     ContributionIncentiveContext, ContributionLifecycleEvent, ContributionLifecycleKind,
     ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
     DEFAULT_PASSPORT_LIMIT, DisputeState, GraphEvidenceSufficiency, InitialManagementAuthority,
