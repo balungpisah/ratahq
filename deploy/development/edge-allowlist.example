@@ -1,0 +1,11 @@
+# Consumer source addresses allowed to reach the development edge (tcp/80, tcp/443, udp/443).
+# Install as /etc/ratahq/edge-allowlist, owned by root, not group/world-writable:
+#   sudo install -d -o root -g root -m 0755 /etc/ratahq
+#   sudo install -o root -g root -m 0644 edge-allowlist /etc/ratahq/edge-allowlist
+# One IPv4/IPv6 address or CIDR per line; `#` starts a comment. Wildcards (0.0.0.0/0, ::/0),
+# loopback, link-local and multicast entries are refused. A file with no entries is valid and
+# closes the edge on the public interface. A missing file closes it too, but the unit fails.
+# After editing: sudo systemctl restart ratahq-edge-firewall.service
+#
+# 203.0.113.10        # example: Raya workload host (documentation address, replace)
+# 2001:db8::10/128    # example: Rakan workload host (documentation address, replace)

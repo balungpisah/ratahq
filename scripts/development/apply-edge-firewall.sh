@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Host-side allowlist for the development edge (tcp/80, tcp/443, udp/443).
+#
+# compose.yaml publishes Caddy on 0.0.0.0:80/443 and [::]:80/443. On the Contabo host ufw is
+# inactive and INPUT accepts everything, so without this script only the provider's cloud firewall
+# keeps the edge off the internet. This script makes the host enforce the same boundary itself.
+#
+# It owns one chain per family, RATAHQ-EDGE, and hooks it first in:
+#   - DOCKER-USER (FORWARD): IPv4 edge traffic is DNATed to the Caddy container and never reaches
+#     INPUT; DOCKER-USER is the chain Docker reserves for exactly this filtering.
+#   - INPUT: IPv6 edge traffic is answered by docker-proxy on the host ([::]:80/443), not DNATed.
+# Rules match only packets arriving on the public interface, in the ORIGINAL conntrack direction,
+# whose original destination port is 80/443. Replies to the host's or containers' own outbound
+# HTTPS (Alertmanager to Telegram, image pulls) are REPLY direction and are never touched, and
+# container-to-container traffic on the Docker bridges never matches the interface.
+#
+# Allowlist: one IPv4/IPv6 address or CIDR per line, `#` comments allowed. Default path
+# /etc/ratahq/edge-allowlist (root-owned, not group/world-writable). Wildcards (0.0.0.0/0, ::/0)
+# are refused. Fail closed: if the file is missing or invalid the script still installs the chain
+# with no allowed source (the edge is closed to the public interface) and exits 1.
+#
+# Idempotent: the chain is rebuilt atomically with iptables-restore --noflush on every run and the
+# jumps are inserted only when absent. Safe to run twice.
+#
+# Usage (root):
+#   apply-edge-firewall.sh [--allowlist FILE] [--interface IFACE] [--dry-run]
+#   apply-edge-firewall.sh --remove        # rollback: delete the jumps and the chains
+# --dry-run prints the exact rules and jumps without touching the kernel (no root needed).
+# The interface defaults to $RATAHQ_EDGE_INTERFACE, then the IPv4 default-route interface.
+#
+# Markers: EDGE_FIREWALL_OK, EDGE_FIREWALL_DRY_RUN, EDGE_FIREWALL_REMOVED, EDGE_FIREWALL_REFUSED.
+# Verify with: scripts/development/check-firewall-posture.py --host --allowlist FILE
+set -Eeuo pipefail
+umask 077
+
+CHAIN=RATAHQ-EDGE
+allowlist=/etc/ratahq/edge-allowlist
+interface=${RATAHQ_EDGE_INTERFACE:-}
+mode=apply
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --allowlist) allowlist=${2:?--allowlist needs a path}; shift 2 ;;
+        --interface) interface=${2:?--interface needs a name}; shift 2 ;;
+        --dry-run) mode=dry-run; shift ;;
+        --remove) mode=remove; shift ;;
+        *) printf 'EDGE_FIREWALL_REFUSED: unknown argument %s\n' "$1" >&2; exit 2 ;;
+    esac
+done
+
+refuse() { printf 'EDGE_FIREWALL_REFUSED: %s\n' "$*" >&2; exit 1; }
+
+if [[ $mode != dry-run ]]; then
+    [[ $(id -u) == 0 ]] || refuse "must run as root (use --dry-run to print the rules)"
+    for tool in iptables ip6tables iptables-restore ip6tables-restore; do
+        command -v "$tool" >/dev/null || refuse "missing $tool"
+    done
+fi
+
+# Delete every copy of a jump, then (for apply) insert exactly one at position 1.
+drop_jumps() {
+    local cmd=$1 parent=$2
+    "$cmd" -w -S "$parent" >/dev/null 2>&1 || return 0
+    while "$cmd" -w -C "$parent" -j "$CHAIN" >/dev/null 2>&1; do
+        "$cmd" -w -D "$parent" -j "$CHAIN"
+    done
+}
+
+if [[ $mode == remove ]]; then
+    for cmd in iptables ip6tables; do
+        drop_jumps "$cmd" DOCKER-USER
+        drop_jumps "$cmd" INPUT
+        if "$cmd" -w -S "$CHAIN" >/dev/null 2>&1; then
+            "$cmd" -w -F "$CHAIN"
+            "$cmd" -w -X "$CHAIN"
+        fi
+    done
+    printf 'EDGE_FIREWALL_REMOVED: %s jumps and chains deleted; the edge is filtered only by the cloud firewall\n' "$CHAIN"
+    exit 0
+fi
+
+if [[ -z $interface ]]; then
+    interface=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+fi
+[[ $interface =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || refuse "cannot determine the public interface; pass --interface"
+
+# Validate the allowlist. Output: "4 <cidr>" / "6 <cidr>" lines, or a reason on failure.
+allow_problem=
+allowed=
+if [[ ! -e $allowlist ]]; then
+    allow_problem="allowlist $allowlist does not exist"
+elif [[ $mode != dry-run ]] && ! owner_mode=$(stat -c '%u %a' -- "$allowlist" 2>/dev/null); then
+    allow_problem="cannot stat $allowlist"
+elif [[ $mode != dry-run && ${owner_mode%% *} != 0 ]]; then
+    allow_problem="allowlist $allowlist is not owned by root"
+elif [[ $mode != dry-run ]] && (( 8#${owner_mode##* } & 8#022 )); then
+    allow_problem="allowlist $allowlist is group- or world-writable"
+elif ! allowed=$(python3 - "$allowlist" <<'PY'
+import ipaddress, sys
+seen = []
+for number, raw in enumerate(open(sys.argv[1], encoding="utf-8"), 1):
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        continue
+    try:
+        network = ipaddress.ip_network(line, strict=True)
+    except ValueError as error:
+        sys.exit(f"line {number}: {line!r} is not an address or CIDR ({error})")
+    if network.prefixlen == 0:
+        sys.exit(f"line {number}: {line!r} admits every source")
+    if network.is_loopback or network.is_link_local or network.is_multicast:
+        sys.exit(f"line {number}: {line!r} is not a consumer source address")
+    if network not in seen:
+        seen.append(network)
+for network in seen:
+    print(network.version, network.with_prefixlen)
+PY
+); then
+    allow_problem="allowlist $allowlist is invalid: ${allowed:-see above}"
+    allowed=
+fi
+
+render() {
+    local family=$1 cidr proto port
+    printf '*filter\n:%s - [0:0]\n-F %s\n' "$CHAIN" "$CHAIN"
+    printf -- '-A %s ! -i %s -j RETURN\n' "$CHAIN" "$interface"
+    for spec in tcp:80 tcp:443 udp:443; do
+        proto=${spec%%:*}
+        port=${spec##*:}
+        while read -r version cidr; do
+            [[ $version == "$family" ]] || continue
+            printf -- '-A %s -p %s -s %s -m conntrack --ctorigdstport %s --ctdir ORIGINAL -m comment --comment "ratahq-edge allow" -j RETURN\n' \
+                "$CHAIN" "$proto" "$cidr" "$port"
+        done <<<"$allowed"
+        printf -- '-A %s -p %s -m conntrack --ctorigdstport %s --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP\n' \
+            "$CHAIN" "$proto" "$port"
+    done
+    printf -- '-A %s -j RETURN\nCOMMIT\n' "$CHAIN"
+}
+
+count() { grep -c "^$1 " <<<"$allowed" || true; }
+
+if [[ $mode == dry-run ]]; then
+    printf '# interface %s, allowlist %s\n' "$interface" "$allowlist"
+    printf '# iptables-restore --noflush <<EOF\n'; render 4
+    printf '# ip6tables-restore --noflush <<EOF\n'; render 6
+    printf '# jumps (inserted at position 1 only when absent):\n'
+    printf '#   iptables -I DOCKER-USER 1 -j %s ; iptables -I INPUT 1 -j %s\n' "$CHAIN" "$CHAIN"
+    printf '#   ip6tables -I DOCKER-USER 1 -j %s (when the chain exists) ; ip6tables -I INPUT 1 -j %s\n' "$CHAIN" "$CHAIN"
+    [[ -z $allow_problem ]] || refuse "$allow_problem (a real run would install the chain with no allowed source)"
+    printf 'EDGE_FIREWALL_DRY_RUN: interface=%s ipv4_sources=%s ipv6_sources=%s\n' "$interface" "$(count 4)" "$(count 6)"
+    exit 0
+fi
+
+# Docker's iptables integration must be what forwards the edge; with the nftables firewall backend
+# DOCKER-USER is never consulted and this script would protect nothing.
+iptables -w -S FORWARD 2>/dev/null | grep -q -- '-j DOCKER-USER' \
+    || refuse "FORWARD has no DOCKER-USER jump; Docker is not using iptables, so these rules would not filter the edge"
+
+apply_family() {
+    local family=$1 cmd restore
+    if [[ $family == 4 ]]; then cmd=iptables; restore=iptables-restore; else cmd=ip6tables; restore=ip6tables-restore; fi
+    "$cmd" -w -S "$CHAIN" >/dev/null 2>&1 || "$cmd" -w -N "$CHAIN"
+    render "$family" | "$restore" -w --noflush
+    # Hook INPUT first so the chain filters host-level listeners before any other INPUT rule.
+    if ! "$cmd" -w -C INPUT -j "$CHAIN" >/dev/null 2>&1; then "$cmd" -w -I INPUT 1 -j "$CHAIN"; fi
+    if "$cmd" -w -S DOCKER-USER >/dev/null 2>&1; then
+        if ! "$cmd" -w -C DOCKER-USER -j "$CHAIN" >/dev/null 2>&1; then "$cmd" -w -I DOCKER-USER 1 -j "$CHAIN"; fi
+    elif [[ $family == 4 ]]; then
+        refuse "iptables has no DOCKER-USER chain"
+    fi
+}
+
+apply_family 4
+apply_family 6
+
+if [[ -n $allow_problem ]]; then
+    refuse "$allow_problem; installed $CHAIN with no allowed source, so the edge is closed on $interface"
+fi
+printf 'EDGE_FIREWALL_OK: interface=%s ipv4_sources=%s ipv6_sources=%s chain=%s\n' \
+    "$interface" "$(count 4)" "$(count 6)" "$CHAIN"
