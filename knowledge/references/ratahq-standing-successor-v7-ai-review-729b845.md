@@ -1,7 +1,7 @@
-# Standing Successor v7 — AI Technical Review (ab4a44d)
+# Standing Successor v7 — AI Technical Review (729b845)
 
 Review policy SHA-256: `b52709329b853f1b4d6da05d85a2079271e156a948f9bbe454d0c87663494551`
-Reviewed commit: `ab4a44d6c7ebc747d7ebdbb52e827ee3b9ffc61b`
+Reviewed commit: `729b845aa009ba8e10b836099f0f1fee7e7a4afc`
 Reviewer: `Devin-CLI SWE-2`
 Scope: `synthetic-campaign-technical-review-only`
 Verdict: **APPROVE**
@@ -11,14 +11,19 @@ Unresolved Majors: **0**
 AI review delegated by the repository owner; organizational independence and exclusive reviewer key custody are not claimed.
 
 This review audited the successor campaign protocol implementation under
-`experiments/standing-propagation-oracle/` as committed at the reviewed
-commit: the custody state machine, the owning run path, the offline audit
-recomputation, the execution wire and publication layer, seed concealment,
-and the prior v6 review's claimed repairs. Method: direct source
-inspection of every named module plus re-execution of the oracle contract
-suite (`cargo test` in the oracle workspace, all green at the reviewed
-commit) and the aggregate gate (`scripts/test_all_gates.sh`,
-`ALL_CURRENT_GATES_OK`).
+`experiments/standing-propagation-oracle/`: the custody state machine, the
+owning run path, the offline audit recomputation, the execution wire and
+publication layer, seed concealment, and the prior v6 review's claimed
+repairs. Method: direct source inspection of every named module plus
+re-execution of the oracle contract suite (`cargo test` in the oracle
+workspace, all green at the reviewed commit) and the aggregate gate
+(`scripts/test_all_gates.sh`, `ALL_CURRENT_GATES_OK`).
+
+The first review pass ran against `ab4a44d6c7ebc747d7ebdbb52e827ee3b9ffc61b`
+and produced one unresolved Minor and four Notes. That commit then received
+the repair described under V7R-MIN-01 and the seam documentation described
+under V7R-NOTE-01 and V7R-NOTE-04, landing as the reviewed commit above;
+all findings below reflect the code as it now stands.
 
 ## Preregistration
 
@@ -173,32 +178,32 @@ conflict the policy discloses rather than resolves.
 
 ## Findings
 
-### V7R-MIN-01 | unresolved
+### V7R-MIN-01 | resolved
 
-`run_claimed_campaign` accepts `now_unix_seconds` from its caller for the
-initial `verify_claim`. A caller supplying a past-but-in-window timestamp
-inflates the derived monotonic deadline (`Instant::now() + expires -
-supplied_now`), so the seam-level liveness checks — which otherwise sample
-trusted time internally — would pass beyond real expiry by up to the claim
-lifetime. Committable output is still bounded: `commit_prepared_payload`
-and `verify_terminal` check the real clock, and the custodian's signed
-terminal receipts carry custodian timestamps. Impact is confined to an
-executor running computation late and producing nothing committable.
-Repair: sample trusted wall time inside the run entry (the
-`ensure_currently_live` pattern) rather than trusting the parameter, or
-bound the parameter's drift against an internal sample; retain an
-injection seam for tests only.
+`run_claimed_campaign` previously accepted `now_unix_seconds` from its
+caller for the initial `verify_claim`; a past-but-in-window timestamp
+inflated the derived monotonic deadline (`Instant::now() + expires -
+supplied_now`), so seam-level liveness checks could pass beyond real
+expiry. Committable output was never at risk — `commit_prepared_payload`
+and `verify_terminal` check the real clock and custodian-signed terminal
+timestamps — but the parameter was inconsistent with the module's own
+internal-sampling pattern. Repaired at the reviewed commit: the parameter
+is removed, the entry samples `sample_trusted_unix_seconds` itself, and
+tests steer that same clock through the existing `cfg(test)`-gated
+`FakeUnixClock` — no separate injection surface remains.
 
-### V7R-NOTE-01 | unresolved
+### V7R-NOTE-01 | resolved
 
 Identical signed claim bytes can mint multiple live `VerifiedClaim`
 capabilities within one process (the witness test demonstrates it).
 Campaign-global single-use is enforced solely by the external custody
-singleton's state machine; a custodian that fails to refuse a second claim
-for the same campaign digest defeats it. This is correct delegation —
-repository code cannot manufacture global uniqueness — and is disclosed as
-a retained campaign requirement, but it cannot be closed by any change
-inside this crate.
+singleton's state machine — a custodian that fails to refuse a second
+claim for the same campaign digest defeats it. This cannot be closed by
+code inside this crate; the resolution is that the requirement is now
+stated at the enforcing seam (the `verify_claim` doc names the custodian's
+compare-and-set as the single-use authority) in addition to the existing
+gate C2 and custody-design records, so no executor implementer can read
+the minting function without seeing where uniqueness actually lives.
 
 ### V7R-NOTE-02 | resolved
 
@@ -215,11 +220,13 @@ therefore be sized for the entire claimed transaction (training +
 held-out + analysis), not per-phase — operator guidance for the custody
 deployment.
 
-### V7R-NOTE-04 | unresolved
+### V7R-NOTE-04 | resolved
 
 A single `CheckpointTracker` cannot detect custodian equivocation: a
 custodian signing two different roots at the same tree size presents a
 locally-valid chain to each observer. The mitigation is the independent
 witness quorum refusing to double-sign — a property of the witness
 organizations, not verifiable by this crate. Standard transparency-log
-limitation; disclosed, not repaired.
+limitation. The tracker's doc comment now states this alongside the
+pre-existing stale-anchor admission, so the blind spot is recorded at the
+type an auditor interacts with rather than only in this report.
