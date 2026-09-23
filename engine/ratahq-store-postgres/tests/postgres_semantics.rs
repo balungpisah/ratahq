@@ -226,6 +226,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
     };
     let admin = PgPool::connect(&url).await.unwrap();
+    revoke_public_temporary(&admin, &url).await;
     let schema = unique_schema_name();
     let role = format!(
         "ratahq_runtime_{}_{}",
@@ -753,6 +754,7 @@ async fn runtime_readiness_refuses_column_grants_role_membership_and_database_cr
         panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
     };
     let admin = PgPool::connect(&url).await.unwrap();
+    revoke_public_temporary(&admin, &url).await;
     let schema = unique_schema_name();
     let suffix = format!(
         "{}_{}",
@@ -925,6 +927,257 @@ async fn runtime_readiness_refuses_column_grants_role_membership_and_database_cr
             .await
             .unwrap();
     }
+    admin.close().await;
+}
+
+/// Readiness refuses a runtime login with database TEMPORARY, and PostgreSQL grants TEMPORARY
+/// to PUBLIC by default. Readiness tests run in a shared test database, so they revoke that
+/// default first, exactly as `deploy/sql/least-privilege.sql.example` does for a deployment.
+async fn revoke_public_temporary(admin: &PgPool, url: &str) {
+    let database = PgConnectOptions::from_str(url)
+        .unwrap()
+        .get_database()
+        .unwrap()
+        .to_owned();
+    assert!(
+        database
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "test database name must be a safe identifier: {database}"
+    );
+    sqlx::query(AssertSqlSafe(format!(
+        "REVOKE TEMPORARY ON DATABASE \"{database}\" FROM PUBLIC"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+}
+
+/// Privilege functions do not see authority a runtime login gains indirectly. It can execute a
+/// SECURITY DEFINER function (EXECUTE defaults to PUBLIC) that deletes ledger rows as its
+/// owner, or any extra function in the deployment schema; as owner of a function or schema it
+/// holds every privilege on it; with TEMPORARY it creates objects; PostgreSQL 17 adds the
+/// MAINTAIN table privilege. Each must refuse readiness on its own.
+#[tokio::test]
+async fn runtime_readiness_refuses_definer_functions_ownership_temporary_and_maintain() {
+    let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
+        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
+    };
+    let admin = PgPool::connect(&url).await.unwrap();
+    revoke_public_temporary(&admin, &url).await;
+    let schema = unique_schema_name();
+    let other_schema = format!("{schema}_other");
+    let owned_schema = format!("{schema}_owned");
+    let role = format!(
+        "ratahq_runtime_{}_{}",
+        std::process::id(),
+        SCHEMA_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let password = "ratahq_readiness_test_only";
+    let database = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .get_database()
+        .unwrap()
+        .to_owned();
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    PostgresStore::migrate_with_options(
+        PgConnectOptions::from_str(&url)
+            .unwrap()
+            .options([("search_path", schema.as_str())]),
+    )
+    .await
+    .unwrap();
+    let exact_grants = [
+        format!("CREATE ROLE \"{role}\" LOGIN NOINHERIT PASSWORD '{password}'"),
+        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\""),
+        format!("GRANT SELECT ON \"{schema}\"._sqlx_migrations TO \"{role}\""),
+        format!(
+            "GRANT SELECT, INSERT ON \"{schema}\".journal, \"{schema}\".snapshots, \
+             \"{schema}\".manifests, \"{schema}\".artifacts, \"{schema}\".contribution_records, \
+             \"{schema}\".contribution_projection_partitions, \"{schema}\".evidence_transitions, \
+             \"{schema}\".evidence_deliveries TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".rosters, \
+             \"{schema}\".contribution_projection_members TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".contribution_projection_current, \
+             \"{schema}\".evidence_records TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots, \
+             \"{schema}\".operations, \"{schema}\".contribution_projection_counts, \
+             \"{schema}\".continuity_rosters TO \"{role}\""
+        ),
+        format!(
+            "GRANT EXECUTE ON FUNCTION \
+             \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), \
+             \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
+        ),
+    ];
+    for statement in exact_grants {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+    let runtime_options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .username(&role)
+        .password(password)
+        .options([("search_path", schema.as_str())]);
+    let ready = |expect_ready: bool, label: &'static str| {
+        let options = runtime_options.clone();
+        async move {
+            let store = PostgresStore::connect_runtime_with_options(options)
+                .await
+                .unwrap();
+            let outcome = store.check_runtime_readiness().await;
+            store.close().await;
+            assert_eq!(outcome.is_ok(), expect_ready, "{label}: {outcome:?}");
+        }
+    };
+    let run = |statements: Vec<String>| {
+        let admin = admin.clone();
+        async move {
+            for statement in statements {
+                sqlx::query(AssertSqlSafe(statement))
+                    .execute(&admin)
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    ready(true, "exact least-privilege grants").await;
+
+    let server_version: i32 =
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    let cases: Vec<(&'static str, Vec<String>, Vec<String>)> = vec![
+        (
+            "PUBLIC-executable SECURITY DEFINER function in the schema",
+            vec![format!(
+                "CREATE FUNCTION \"{schema}\".wipe() RETURNS void LANGUAGE sql \
+                 SECURITY DEFINER AS 'DELETE FROM \"{schema}\".journal'"
+            )],
+            vec![format!("DROP FUNCTION \"{schema}\".wipe()")],
+        ),
+        (
+            "SECURITY DEFINER function in another usable schema",
+            vec![
+                format!("CREATE SCHEMA \"{other_schema}\""),
+                format!("GRANT USAGE ON SCHEMA \"{other_schema}\" TO \"{role}\""),
+                format!(
+                    "CREATE FUNCTION \"{other_schema}\".wipe() RETURNS void LANGUAGE sql \
+                     SECURITY DEFINER AS 'DELETE FROM \"{schema}\".journal'"
+                ),
+            ],
+            vec![format!("DROP SCHEMA \"{other_schema}\" CASCADE")],
+        ),
+        (
+            "extra executable invoker function in the schema",
+            vec![format!(
+                "CREATE FUNCTION \"{schema}\".extra() RETURNS integer LANGUAGE sql AS 'SELECT 1'"
+            )],
+            vec![format!("DROP FUNCTION \"{schema}\".extra()")],
+        ),
+        (
+            "runtime owns a migration function",
+            vec![format!(
+                "ALTER FUNCTION \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) \
+                 OWNER TO \"{role}\""
+            )],
+            // The owner change rewrites the ACL, so the exact EXECUTE grant is restored too.
+            vec![
+                format!(
+                    "ALTER FUNCTION \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) \
+                     OWNER TO CURRENT_USER"
+                ),
+                format!(
+                    "REVOKE ALL ON FUNCTION \
+                     \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) FROM PUBLIC"
+                ),
+                format!(
+                    "GRANT EXECUTE ON FUNCTION \
+                     \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
+                ),
+            ],
+        ),
+        (
+            "runtime owns a schema",
+            vec![format!(
+                "CREATE SCHEMA \"{owned_schema}\" AUTHORIZATION \"{role}\""
+            )],
+            vec![format!("DROP SCHEMA \"{owned_schema}\" CASCADE")],
+        ),
+        (
+            "database TEMPORARY",
+            vec![format!(
+                "GRANT TEMPORARY ON DATABASE \"{database}\" TO \"{role}\""
+            )],
+            vec![format!(
+                "REVOKE TEMPORARY ON DATABASE \"{database}\" FROM \"{role}\""
+            )],
+        ),
+    ];
+    let maintain_cases: Vec<(&'static str, Vec<String>, Vec<String>)> = if server_version >= 170_000
+    {
+        vec![
+            (
+                "PostgreSQL 17 MAINTAIN on a ledger table",
+                vec![format!(
+                    "GRANT MAINTAIN ON \"{schema}\".journal TO \"{role}\""
+                )],
+                vec![format!(
+                    "REVOKE MAINTAIN ON \"{schema}\".journal FROM \"{role}\""
+                )],
+            ),
+            (
+                "PostgreSQL 17 MAINTAIN on the migration ledger",
+                vec![format!(
+                    "GRANT MAINTAIN ON \"{schema}\"._sqlx_migrations TO \"{role}\""
+                )],
+                vec![format!(
+                    "REVOKE MAINTAIN ON \"{schema}\"._sqlx_migrations FROM \"{role}\""
+                )],
+            ),
+        ]
+    } else {
+        eprintln!("MAINTAIN cases not applicable: server_version_num {server_version} < 170000");
+        Vec::new()
+    };
+    let mut accepted = Vec::new();
+    for (label, apply, revert) in cases.into_iter().chain(maintain_cases) {
+        run(apply).await;
+        let store = PostgresStore::connect_runtime_with_options(runtime_options.clone())
+            .await
+            .unwrap();
+        if store.check_runtime_readiness().await.is_ok() {
+            accepted.push(label);
+        }
+        store.close().await;
+        run(revert).await;
+        ready(true, "misconfiguration reverted").await;
+    }
+    assert!(
+        accepted.is_empty(),
+        "readiness accepted misconfigurations: {accepted:?}"
+    );
+
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!("DROP ROLE \"{role}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
     admin.close().await;
 }
 
@@ -1143,6 +1396,127 @@ async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
         AtomicServiceOperationOutcome::Committed {
             revision: SnapshotRevision(2)
         },
+    );
+
+    harness.teardown().await;
+}
+
+/// The serving pool's session bounds must be in force on the connections the store actually
+/// uses. Admin-installed triggers on `journal` run inside the store's own write: one records
+/// the session's settings, the other sleeps past `statement_timeout`, which must fail the write
+/// closed with SQLSTATE 57014 after exactly one attempt.
+#[tokio::test]
+async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_without_retry() {
+    let harness = required_harness().await;
+    let schema = harness.schema.clone();
+    let operator = OperatorPrincipal::new("session-bounds").unwrap();
+    for statement in [
+        format!(
+            "CREATE TABLE \"{schema}\".observed_settings (name TEXT NOT NULL, value TEXT NOT NULL)"
+        ),
+        format!(
+            "CREATE FUNCTION \"{schema}\".observe_session() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               INSERT INTO \"{schema}\".observed_settings \
+               SELECT name, current_setting(name) FROM unnest(ARRAY['statement_timeout', \
+                 'lock_timeout', 'idle_in_transaction_session_timeout']) AS name; \
+               RETURN NEW; \
+             END $$"
+        ),
+        format!(
+            "CREATE TRIGGER observe_session BEFORE INSERT ON \"{schema}\".journal \
+             FOR EACH ROW EXECUTE FUNCTION \"{schema}\".observe_session()"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&harness.admin)
+            .await
+            .unwrap();
+    }
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    let observed: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT DISTINCT name, value FROM \"{schema}\".observed_settings ORDER BY name"
+    )))
+    .fetch_all(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        observed,
+        [
+            (
+                "idle_in_transaction_session_timeout".to_owned(),
+                "10s".to_owned()
+            ),
+            ("lock_timeout".to_owned(), "2s".to_owned()),
+            ("statement_timeout".to_owned(), "15s".to_owned()),
+        ],
+        "pooled serving sessions must carry the configured bounds"
+    );
+
+    for statement in [
+        format!("DROP TRIGGER observe_session ON \"{schema}\".journal"),
+        format!(
+            "CREATE FUNCTION \"{schema}\".stall_session() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_sleep(16); RETURN NEW; END $$"
+        ),
+        format!(
+            "CREATE TRIGGER stall_session BEFORE INSERT ON \"{schema}\".journal \
+             FOR EACH ROW EXECUTE FUNCTION \"{schema}\".stall_session()"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&harness.admin)
+            .await
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let stalled = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        harness.store.put_service_snapshot(
+            &operator,
+            &service_snapshot(b"stalled-write"),
+            Some(SnapshotRevision(1)),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("a stalled statement must be bounded by statement_timeout"));
+    let elapsed = started.elapsed();
+    match stalled {
+        Err(StoreError::Backend { reason }) => assert!(
+            reason.contains("57014") && !reason.contains("retryable"),
+            "statement timeout must fail closed without retry: {reason}"
+        ),
+        other => panic!("expected a statement-timeout backend refusal, got {other:?}"),
+    }
+    // One attempt: at least one full bound, and well short of a second.
+    assert!(
+        elapsed >= std::time::Duration::from_secs(14)
+            && elapsed < std::time::Duration::from_secs(28),
+        "statement timeout took {elapsed:?}"
+    );
+
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP TRIGGER stall_session ON \"{schema}\".journal"
+    )))
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        harness
+            .store
+            .put_service_snapshot(
+                &operator,
+                &service_snapshot(b"after-timeout"),
+                Some(SnapshotRevision(1))
+            )
+            .await
+            .unwrap(),
+        SnapshotRevision(2),
+        "the timed-out write must have left no partial state"
     );
 
     harness.teardown().await;
