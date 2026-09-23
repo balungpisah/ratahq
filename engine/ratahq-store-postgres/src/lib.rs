@@ -95,7 +95,9 @@
 //! [`PostgresStore::connect_runtime`] never migrates and verifies exact embedded checksums.
 //! [`PostgresStore::check_runtime_readiness`] additionally proves a writable primary and the
 //! minimal current-schema runtime DML grants while requiring the migration ledger to be
-//! SELECT-only. No default or fallback database is embedded.
+//! SELECT-only. No default or fallback database is embedded. Serving pools bound every session
+//! (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) and connection
+//! acquisition; a timeout is a non-retryable [`StoreError::Backend`]. Migration pools do not.
 
 use std::{
     future::Future,
@@ -219,7 +221,7 @@ impl PostgresStore {
     }
 
     pub async fn migrate_with_options(options: PgConnectOptions) -> Result<(), StoreError> {
-        let pool = connect_pool(options).await?;
+        let pool = connect_pool(options, PoolPurpose::Migration).await?;
         let result = run_migrations(&pool).await;
         pool.close().await;
         result
@@ -238,7 +240,7 @@ impl PostgresStore {
     pub async fn connect_runtime_with_options(
         options: PgConnectOptions,
     ) -> Result<Self, StoreError> {
-        let pool = connect_pool(options).await?;
+        let pool = connect_pool(options, PoolPurpose::Serving).await?;
         if let Err(error) = verify_runtime_migrations(&pool).await {
             pool.close().await;
             return Err(error);
@@ -252,8 +254,8 @@ impl PostgresStore {
     /// conveniently — principally tests, which pin a per-run `search_path`. It leaks the
     /// SQLx type deliberately rather than reimplementing a URL parser.
     pub async fn connect_with_options(options: PgConnectOptions) -> Result<Self, StoreError> {
-        let pool = connect_pool(options).await?;
-        run_migrations(&pool).await?;
+        Self::migrate_with_options(options.clone()).await?;
+        let pool = connect_pool(options, PoolPurpose::Serving).await?;
         Ok(Self { pool })
     }
 
@@ -465,12 +467,53 @@ fn readiness_error(error: sqlx::Error) -> StoreError {
     }
 }
 
-async fn connect_pool(options: PgConnectOptions) -> Result<PgPool, StoreError> {
+/// Server-side bounds for every serving session, sent as startup options.
+///
+/// A dropped request future does not cancel its statement: SQLx pings the connection before
+/// returning it to the pool, so it stays occupied until the server finishes. Without bounds a
+/// `SELECT ... FOR UPDATE` blocked by another session waits forever while the owning service
+/// holds its mutex. SQLSTATE 57014 (statement/idle timeout) and 55P03 (lock timeout) are not in
+/// [`is_retryable_sqlstate`], so each fails the operation closed as [`StoreError::Backend`].
+///
+/// `statement_timeout` sits far above measured latency: the slowest recorded whole-request
+/// p99 is 628.7 ms (Passport read, 1M-claim ledger, `passport-radix-1m.json`) and the worst
+/// write under 48-way saturation peaked at 2.3 s end to end (PERSIST-07 `MEASUREMENT.md`).
+/// Runtime row locks are held only by the single serving process, so a two-second wait is
+/// already an anomaly. No store path leaves a transaction idle between statements.
+const SERVING_SESSION_BOUNDS: [(&str, &str); 3] = [
+    ("statement_timeout", "15s"),
+    ("lock_timeout", "2s"),
+    ("idle_in_transaction_session_timeout", "10s"),
+];
+
+/// Bound on waiting for a pooled connection (including establishing a new one). Eight
+/// connections at measured statement latency drain far faster; exhaustion by stuck sessions
+/// refuses instead of queueing callers behind them.
+const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a pool serves requests (bounded sessions) or only applies migrations. Migration DDL
+/// runs once under deployment authority with the service stopped, and SQLx serialises migrators
+/// on an advisory lock, so it keeps PostgreSQL's unbounded defaults.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolPurpose {
+    Serving,
+    Migration,
+}
+
+async fn connect_pool(
+    options: PgConnectOptions,
+    purpose: PoolPurpose,
+) -> Result<PgPool, StoreError> {
     // Wide temporal covers can trigger LLVM compilation from cost estimates alone.
     // This OLTP pool uses bounded indexed probes, not JIT-worthy analytical scans.
+    let mut options = options.options([("jit", "off")]);
+    if purpose == PoolPurpose::Serving {
+        options = options.options(SERVING_SESSION_BOUNDS);
+    }
     PgPoolOptions::new()
         .max_connections(8)
-        .connect_with(options.options([("jit", "off")]))
+        .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+        .connect_with(options)
         .await
         .map_err(|error| StoreError::Backend {
             reason: format!("postgres connection failed: {error}"),
@@ -2712,6 +2755,24 @@ mod tests {
         assert!(!is_retryable_sqlstate(Some("42501")));
         assert!(!is_retryable_sqlstate(Some("42601")));
         assert!(!is_retryable_sqlstate(None));
+    }
+
+    #[test]
+    fn serving_session_bounds_are_set_and_fail_closed_without_retry() {
+        let bound = |name: &str| {
+            SERVING_SESSION_BOUNDS
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value)
+        };
+        assert_eq!(bound("statement_timeout"), Some("15s"));
+        assert_eq!(bound("lock_timeout"), Some("2s"));
+        assert_eq!(bound("idle_in_transaction_session_timeout"), Some("10s"));
+        assert_eq!(POOL_ACQUIRE_TIMEOUT, Duration::from_secs(5));
+        // query_canceled (statement/idle timeout) and lock_not_available end the operation.
+        assert!(!is_retryable_sqlstate(Some("57014")));
+        assert!(!is_retryable_sqlstate(Some("55P03")));
+        assert!(!is_retryable_sqlstate(Some("25P03")));
     }
 
     #[test]

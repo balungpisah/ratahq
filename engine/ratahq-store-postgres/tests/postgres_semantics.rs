@@ -884,6 +884,83 @@ fn operation() -> OperationRecord {
     }
 }
 
+/// The atomic write path row-locks the operator's service snapshot with `SELECT ... FOR UPDATE`
+/// while the owning service holds its mutex. A lock held by another session must fail that
+/// write closed within the pool's `lock_timeout` (SQLSTATE 55P03, not retried), not wait
+/// forever; once the other session releases it the same store writes normally.
+#[tokio::test]
+async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("lock-wait-bound").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+
+    let mut blocker = harness.admin.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "SELECT revision FROM \"{}\".service_snapshots WHERE operator_principal = $1 FOR UPDATE",
+        harness.schema
+    )))
+    .bind(operator.to_string())
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        harness.store.put_service_snapshot_and_operation(
+            &operator,
+            &service_snapshot(b"blocked-write"),
+            SnapshotRevision(1),
+            &operation(),
+            0,
+            &[],
+            0,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("a row-lock wait must be bounded by lock_timeout, not wait indefinitely")
+    });
+    let elapsed = started.elapsed();
+    match blocked {
+        Err(StoreError::Backend { reason }) => assert!(
+            reason.contains("55P03") && !reason.contains("retryable"),
+            "lock timeout must fail closed without retry: {reason}"
+        ),
+        other => panic!("expected a lock-timeout backend refusal, got {other:?}"),
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "lock wait took {elapsed:?}"
+    );
+    blocker.rollback().await.unwrap();
+
+    assert_eq!(
+        harness
+            .store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &service_snapshot(b"released-write"),
+                SnapshotRevision(1),
+                &operation(),
+                0,
+                &[],
+                0,
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(2)
+        },
+    );
+
+    harness.teardown().await;
+}
+
 #[tokio::test]
 async fn service_snapshot_is_the_only_revision_authority() {
     let harness = required_harness().await;
