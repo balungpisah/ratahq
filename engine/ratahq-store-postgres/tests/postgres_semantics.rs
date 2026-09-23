@@ -741,6 +741,193 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     admin.close().await;
 }
 
+/// Table-level `has_table_privilege` misses three authorities a runtime login can hold: a
+/// column-level grant (`UPDATE (record_bytes)` rewrites immutable ledger rows), membership in
+/// another role (`SET ROLE` then acts with that role's privileges), and database-level `CREATE`
+/// (new schemas). Each must refuse readiness on its own. The login is NOINHERIT, as the
+/// development compose creates it, so a granted role's privileges are reachable only via
+/// `SET ROLE` and are invisible to the table-privilege functions.
+#[tokio::test]
+async fn runtime_readiness_refuses_column_grants_role_membership_and_database_create() {
+    let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
+        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
+    };
+    let admin = PgPool::connect(&url).await.unwrap();
+    let schema = unique_schema_name();
+    let suffix = format!(
+        "{}_{}",
+        std::process::id(),
+        SCHEMA_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let role = format!("ratahq_runtime_{suffix}");
+    let granted_role = format!("ratahq_escalation_{suffix}");
+    let password = "ratahq_readiness_test_only";
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    PostgresStore::migrate_with_options(
+        PgConnectOptions::from_str(&url)
+            .unwrap()
+            .options([("search_path", schema.as_str())]),
+    )
+    .await
+    .unwrap();
+    let exact_grants = [
+        format!("CREATE ROLE \"{role}\" LOGIN NOINHERIT PASSWORD '{password}'"),
+        format!("CREATE ROLE \"{granted_role}\" NOLOGIN"),
+        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO \"{role}\""),
+        format!("GRANT SELECT ON \"{schema}\"._sqlx_migrations TO \"{role}\""),
+        format!(
+            "GRANT SELECT, INSERT ON \"{schema}\".journal, \"{schema}\".snapshots, \
+             \"{schema}\".manifests, \"{schema}\".artifacts, \"{schema}\".contribution_records, \
+             \"{schema}\".contribution_projection_partitions, \"{schema}\".evidence_transitions, \
+             \"{schema}\".evidence_deliveries TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, DELETE ON \"{schema}\".rosters, \
+             \"{schema}\".contribution_projection_members TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE ON \"{schema}\".contribution_projection_current, \
+             \"{schema}\".evidence_records TO \"{role}\""
+        ),
+        format!(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON \"{schema}\".service_snapshots, \
+             \"{schema}\".operations, \"{schema}\".contribution_projection_counts, \
+             \"{schema}\".continuity_rosters TO \"{role}\""
+        ),
+        format!(
+            "GRANT EXECUTE ON FUNCTION \
+             \"{schema}\".contribution_partition_id(TEXT, TEXT, TEXT, TEXT, TEXT), \
+             \"{schema}\".contribution_projection_apply(TEXT, BIGINT, BIGINT) TO \"{role}\""
+        ),
+        format!("GRANT DELETE ON \"{schema}\".contribution_records TO \"{granted_role}\""),
+    ];
+    for statement in exact_grants {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+    let runtime_options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .username(&role)
+        .password(password)
+        .options([("search_path", schema.as_str())]);
+    let ready = |expect_ready: bool, label: String| {
+        let options = runtime_options.clone();
+        async move {
+            let store = PostgresStore::connect_runtime_with_options(options)
+                .await
+                .unwrap();
+            let outcome = store.check_runtime_readiness().await;
+            store.close().await;
+            assert_eq!(outcome.is_ok(), expect_ready, "{label}: {outcome:?}");
+        }
+    };
+    ready(true, "exact least-privilege grants".to_owned()).await;
+
+    let column_grants = [
+        ("contribution_records", "UPDATE", "record_bytes"),
+        ("contribution_records", "REFERENCES", "sequence"),
+        ("journal", "UPDATE", "event"),
+        ("snapshots", "UPDATE", "content"),
+        ("manifests", "UPDATE", "content"),
+        ("artifacts", "UPDATE", "content"),
+        ("rosters", "UPDATE", "content"),
+        (
+            "contribution_projection_partitions",
+            "UPDATE",
+            "partition_no",
+        ),
+        ("contribution_projection_members", "UPDATE", "record_key"),
+        ("evidence_transitions", "UPDATE", "transition_bytes"),
+        ("evidence_deliveries", "UPDATE", "bound_sha256"),
+        ("service_snapshots", "REFERENCES", "operator_principal"),
+        ("_sqlx_migrations", "UPDATE", "checksum"),
+        ("_sqlx_migrations", "INSERT", "version"),
+        ("_sqlx_migrations", "REFERENCES", "version"),
+    ];
+    for (table, privilege, column) in column_grants {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+             WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)",
+        )
+        .bind(&schema)
+        .bind(table)
+        .bind(column)
+        .fetch_one(&admin)
+        .await
+        .unwrap();
+        assert!(exists, "fixture column {table}.{column} must exist");
+        sqlx::query(AssertSqlSafe(format!(
+            "GRANT {privilege} ({column}) ON \"{schema}\".{table} TO \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+        ready(false, format!("column {privilege} ({column}) on {table}")).await;
+        sqlx::query(AssertSqlSafe(format!(
+            "REVOKE {privilege} ({column}) ON \"{schema}\".{table} FROM \"{role}\""
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
+    }
+    ready(true, "column grants revoked".to_owned()).await;
+
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT \"{granted_role}\" TO \"{role}\""
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    ready(false, format!("membership in {granted_role}")).await;
+    sqlx::query(AssertSqlSafe(format!(
+        "REVOKE \"{granted_role}\" FROM \"{role}\""
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    ready(true, "membership revoked".to_owned()).await;
+
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT CREATE ON DATABASE \"{}\" TO \"{role}\"",
+        PgConnectOptions::from_str(&url)
+            .unwrap()
+            .get_database()
+            .unwrap()
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    ready(false, "database-level CREATE".to_owned()).await;
+    sqlx::query(AssertSqlSafe(format!(
+        "REVOKE CREATE ON DATABASE \"{}\" FROM \"{role}\"",
+        PgConnectOptions::from_str(&url)
+            .unwrap()
+            .get_database()
+            .unwrap()
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    ready(true, "database-level CREATE revoked".to_owned()).await;
+
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    for dropped in [&role, &granted_role] {
+        sqlx::query(AssertSqlSafe(format!("DROP ROLE \"{dropped}\"")))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+    admin.close().await;
+}
+
 // --------------------------------------------------------------------------
 // Fixtures — the same shapes the in-memory reference tests use.
 // --------------------------------------------------------------------------
