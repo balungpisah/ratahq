@@ -65,8 +65,12 @@ the ledger does. Run both after every deployment:
 
 ```sh
 scripts/development/check-deployed-contract.sh https://<origin>
-python3 scripts/development/check-firewall-posture.py --firewall <firewall>
+python3 scripts/development/check-firewall-posture.py --firewall <firewall>   # Hetzner cloud firewall
+sudo python3 scripts/development/check-firewall-posture.py --host             # on a host with the edge allowlist
 ```
+
+`scripts/development/record-deployment.sh` then writes the host's `DEPLOYED-REVISION` and
+`verify-deployment-record.sh` compares it with the repository.
 
 They exist because on 2026-09-07 the deployed host was five days stale, served retired routes,
 served none of the current contract, and answered on the public internet while four documents

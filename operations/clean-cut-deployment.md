@@ -139,10 +139,21 @@ behind the tested revision. Ship the tree from a known commit and leave the mark
 git rev-parse HEAD
 git archive --format=tar HEAD | ssh <host> 'tar x -C /opt/sabrang/ratahq-new'
 
-# On the host, next to the deployment.
-git -C <repo> rev-parse HEAD > /opt/sabrang/ratahq/DEPLOYED-REVISION
-date -u +%Y-%m-%dT%H:%M:%SZ >> /opt/sabrang/ratahq/DEPLOYED-REVISION
+# On the host, from the deployment directory, once the stack is up. The tree has no .git, so pass
+# the commit you archived. It writes /opt/sabrang/ratahq/DEPLOYED-REVISION: the commit and time
+# (first two lines, as before), the sha256 of every tracked deployment file, and every service's
+# resolved and running image. It refuses, writing nothing, if a container runs anything else.
+../../scripts/development/record-deployment.sh --revision <commit>
+
+# Back on the workstation: the host's files must equal the files at that commit.
+ssh <host> cat /opt/sabrang/ratahq/DEPLOYED-REVISION > deployed-revision.txt
+scripts/development/verify-deployment-record.sh deployed-revision.txt   # DEPLOYMENT_RECORD_MATCHES
 ```
+
+To run a released image instead of a local build, set `RATAHQ_IMAGE` (and `RATAHQ_SHELL_IMAGE`)
+in `.env` to the signed digest reference and never `docker compose build` with it set. Do not
+edit `compose.yaml` on the host: a hand-edited file is exactly the drift the record exists to
+catch.
 
 `.env` is gitignored and host-only, so copy it across before bringing anything up. Building
 needs BuildKit, which needs the `docker-buildx` package; the Dockerfile uses cache mounts and
@@ -206,10 +217,16 @@ Check the firewall in the same pass. The edge is private-only by design, and on 
 was open to the internet for five days while four documents said it was not:
 
 ```sh
-python3 scripts/development/check-firewall-posture.py --firewall sabrang-development
+python3 scripts/development/check-firewall-posture.py --firewall sabrang-development   # Hetzner cloud firewall
+sudo python3 scripts/development/check-firewall-posture.py --host                     # on the host: allowlist chain
+python3 scripts/development/check-firewall-posture.py --expect-closed <public-ip>     # from an unlisted machine
 ```
 
-`FIREWALL_POSTURE_OK` and `DEPLOYED_CONTRACT_OK` together mean the deployed image really
+The host layer is `apply-edge-firewall.sh` with `ratahq-edge-firewall.service`
+(`deploy/development/README.md`, "Host edge firewall").
+
+`FIREWALL_POSTURE_OK` (or, on the Contabo host, `EDGE_FIREWALL_POSTURE_OK` and `EDGE_CLOSED_OK`)
+and `DEPLOYED_CONTRACT_OK` together mean the deployed image really
 serves the current public contract, management stays unreachable, and the edge is not exposed. Anything else names which layer is wrong: `API_STALE` is a stale
 image, `EDGE_BLIND` is a drifted Caddyfile. Run this after **every** deployment. The 404 above
 survived precisely because no gate ever asked a live host what it served.

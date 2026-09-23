@@ -8,16 +8,26 @@ server, or proxy.
 
 The host (`cx23`: 2 vCPU, 4 GB, no swap) is small, so every service declares a memory and PID
 ceiling (API 1 GiB, PostgreSQL 1 GiB, Prometheus 512 MiB, Caddy 256 MiB, shell 256 MiB,
-Alertmanager 128 MiB; ~3.1 GB in total) and the API, shell, edge, and observability containers run
-read-only with all capabilities dropped (Caddy keeps only `NET_BIND_SERVICE`). A runaway tenant is
+Alertmanager 128 MiB; ~3.1 GB in total). Every container runs with a read-only root filesystem,
+`no-new-privileges` and all capabilities dropped. PostgreSQL adds back only the five its
+entrypoint's root→`postgres` handoff needs (`CHOWN`, `DAC_READ_SEARCH`, `FOWNER`, `SETGID`,
+`SETUID`); Caddy runs as uid 65533 and binds 80/443 through the per-container
+`net.ipv4.ip_unprivileged_port_start=0` sysctl, keeping `NET_BIND_SERVICE` only in its bounding set
+because the image's `caddy` binary carries that file capability and cannot be executed without it.
+A one-shot `caddy-volumes` job (CHOWN + DAC_READ_SEARCH, no network) hands the two Caddy volumes to
+that uid on every `up`. Third-party images are pinned by digest. A runaway tenant is
 killed inside its own cgroup rather than by the kernel choosing a victim. Measured steady-state use
 of the release images is an order of magnitude below these ceilings;
 `scripts/production-consumer/check-packaging.sh` asserts them on the rendered configuration.
 
 ## Edge policy
 
-The edge is reachable only from the private cloud network, under a private name such as
-`ratahq.internal`, with a certificate from Caddy's local CA. It exposes exactly:
+Compose publishes the edge on the host's public address (`0.0.0.0` and `[::]`, tcp/80, tcp/443,
+udp/443). Two layers decide who reaches it: the provider's cloud firewall, and the host allowlist
+installed by `../../scripts/development/apply-edge-firewall.sh` (see "Host edge firewall" below),
+which drops those ports on the public interface for every source not listed in
+`/etc/ratahq/edge-allowlist`. Workloads use a private name such as `ratahq.internal` and a
+certificate from Caddy's local CA. It exposes exactly:
 
 - `GET /healthz` and `GET /readyz`;
 - `POST /api/v1/token`, authenticated by the registered client's signed assertion;
@@ -334,6 +344,25 @@ rsync -a scripts/development/ sabrang@<host>:/opt/sabrang/ratahq/scripts/develop
 ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development && docker compose up -d --remove-orphans --no-build'
 ```
 
+A released, signed image is selected without editing `compose.yaml`: set
+`RATAHQ_IMAGE=ghcr.io/sabrang-mdp/ratahq@sha256:<digest>` (and, if one is published,
+`RATAHQ_SHELL_IMAGE`) in the host `.env`, pull it, and `up -d --no-build`. Never run
+`docker compose build` while a digest reference is set. The deployed `compose.yaml` then stays
+byte-identical to the repository file, which is what makes the deployment traceable.
+
+After every roll, record what is running and compare it with the repository:
+
+```sh
+# On the host, from the deployment directory; <commit> is the revision the tree was shipped from.
+../../scripts/development/record-deployment.sh --revision <commit>
+# On a workstation:
+ssh sabrang@<host> cat /opt/sabrang/ratahq/DEPLOYED-REVISION > deployed-revision.txt
+scripts/development/verify-deployment-record.sh deployed-revision.txt
+```
+
+`record-deployment.sh` refuses, and writes nothing, if any container runs an image other than the
+one the compose files and `.env` resolve to.
+
 Take a backup (below) before the roll, confirm the loaded image ids equal the local ones, and
 verify afterwards with `docker compose ps`, the `listening` log event, all four
 `ratahq_readiness` gauges at 1 on the internal `/metrics`, Prometheus `/api/v1/targets` reporting
@@ -471,8 +500,12 @@ in `backup.log` rather than pretending a copy left the host.
 
 Prometheus scrapes the internal `/metrics` endpoint, loads
 `deploy/observability/alerts.yaml`, and sends firing alerts to Alertmanager. Neither service has a
-host port or public Caddy route; Alertmanager joins the `edge` network for egress to the paging
-API only. The repository receiver (`deploy/observability/alertmanager.yaml`) retains alerts for
+host port or public Caddy route. Alertmanager's v2 API (silences, alert injection) is
+unauthenticated, so it shares a network only with Prometheus: the internal `observability`
+network, plus its own `alert-egress` network for the paging API. Caddy, the shell and RataHQ
+cannot reach it; `check-paging.sh` joins `observability` to inject its synthetic alert.
+Prometheus runs without `--web.enable-lifecycle`, so no peer can `POST /-/quit` or `/-/reload`;
+apply changed rules or configuration with `docker compose restart prometheus`. The repository receiver (`deploy/observability/alertmanager.yaml`) retains alerts for
 local inspection but deliberately pages nobody. The host replaces it without touching the
 repository:
 
@@ -498,7 +531,7 @@ and the receipt retained in the evidence packet.
 
 The edge answers on a private name, for example `ratahq.internal`, resolvable only where the
 operator puts it (a workload `/etc/hosts` entry pointing at the Contabo host). The cloud
-firewall drops the edge ports for everyone else. Caddy's `tls internal` issues the certificate from a local CA that
+firewall and the host allowlist drop the edge ports for everyone else. Caddy's `tls internal` issues the certificate from a local CA that
 lives in the `caddy-data` volume, so the root survives image rolls and is regenerated only if that
 volume is deleted. The name is not only an edge setting: `runtime.json` carries `public_issuer`,
 the process refuses to start unless the management bootstrap's `token_endpoint_audience` equals
@@ -528,5 +561,46 @@ Admission evidence for "resolve from two networks" is satisfied by two distinct 
 with operator-managed resolution (`/etc/hosts` or a private zone) while public resolvers fail
 to resolve the name; the cloud firewall must show the edge ports closed to the world. Moving
 the edge behind a public issuer later means one swap: replace `tls internal` with the public
-issuer, point a public record at the edge, open 443 in the cloud firewall, and drop the pinned
-root from the workloads.
+issuer, point a public record at the edge, open 443 in the cloud firewall and the host allowlist,
+and drop the pinned root from the workloads.
+
+## Host edge firewall
+
+The Contabo host itself filters nothing: ufw is inactive, `INPUT` accepts everything,
+`DOCKER-USER` is empty, `nftables.service` is disabled (and its stock `/etc/nftables.conf` would
+flush Docker's chains), and netfilter-persistent is not installed. So before 2026-09-24 only the
+cloud firewall, which no repository file describes, kept the edge private.
+
+`../../scripts/development/apply-edge-firewall.sh` installs one `RATAHQ-EDGE` chain per address
+family, hooked first in `DOCKER-USER` (IPv4 reaches Caddy by DNAT through `FORWARD`) and in
+`INPUT` (IPv6 is answered by `docker-proxy` on the host). It matches only the public interface,
+the original conntrack direction and original destination port 80/443: replies to outbound HTTPS
+(Alertmanager to Telegram, image pulls) and container-to-container traffic are never touched, and
+traffic from the host itself or its containers to the public address does not arrive on the public
+interface. Sources in `/etc/ratahq/edge-allowlist` (format: `edge-allowlist.example`; root-owned,
+not group/world-writable; wildcards refused) are let through; everything else is dropped. A
+missing or invalid allowlist installs the chain with no allowed source and exits 1, so the failure
+mode is a closed edge. The script is idempotent (`iptables-restore --noflush` rebuilds the chain
+atomically; jumps are inserted only when absent), prints `EDGE_FIREWALL_OK` or
+`EDGE_FIREWALL_REFUSED`, has `--dry-run`, and `--remove` for rollback.
+
+`ratahq-edge-firewall.service` re-applies it at boot and whenever `docker.service` restarts; its
+header carries the install commands. It runs from a root-owned copy in `/usr/local/sbin`, never
+from this operator-writable tree. At boot there are a few seconds between Docker publishing the
+ports and the unit running; the cloud firewall covers that window.
+
+Verify on the host, and from a machine that is not on the allowlist:
+
+```sh
+sudo python3 ../../scripts/development/check-firewall-posture.py --host   # EDGE_FIREWALL_POSTURE_OK
+python3 scripts/development/check-firewall-posture.py --expect-closed 154.26.135.242   # EDGE_CLOSED_OK
+```
+
+`--host` refuses unless the chain is the first rule of `INPUT` and `DOCKER-USER` (and
+`DOCKER-USER` first in `FORWARD`), exempts only non-public interfaces, ends every edge port in
+`DROP`, and admits no source outside the allowlist; it also refuses any other Docker port
+published on a non-loopback address. `scripts/development/test-edge-firewall.sh` proves the
+behaviour in a disposable privileged Ubuntu 24.04 network-namespace simulation.
+
+Known limit: IPv6 clients reach Caddy through `docker-proxy`, so Caddy (and the shell's demo rate
+limiter behind it) sees them as the Docker gateway address, not their own.
