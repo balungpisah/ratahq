@@ -386,3 +386,43 @@ async fn huge_unknown_keys_are_bounded_malformed_requests() {
         );
     }
 }
+
+/// Unauthenticated token exchanges beyond the in-process admission bound are refused with the
+/// registered 429 problem instead of queueing on the owning-service mutex.
+#[tokio::test]
+async fn token_exchanges_beyond_the_admission_bound_are_refused_429() {
+    let (app, state) = app_with_clock(clock(ORIGIN), SERVICE_LOCK_WAIT).await;
+    let permits = state.token_exchange_permits();
+    let held = Arc::clone(&permits)
+        .try_acquire_many_owned(crate::consumer::MAX_CONCURRENT_TOKEN_EXCHANGES as u32)
+        .unwrap();
+    let body = json!({
+        "client_id": MANAGEMENT_CLIENT,
+        "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        "client_assertion": assertion(MANAGEMENT_CLIENT, "management-http-key", 11, ORIGIN, 120),
+    });
+    let (status, headers, problem) = send(
+        &app,
+        request("POST", "/api/v1/token", body.to_string(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{problem}");
+    problem_envelope(
+        status,
+        &headers,
+        &problem,
+        "access-token-capacity-exhausted",
+    );
+    drop(held);
+    // The refused request consumed nothing: the same assertion now exchanges.
+    let (status, _, response) = send(
+        &app,
+        request("POST", "/api/v1/token", body.to_string(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        permits.available_permits(),
+        crate::consumer::MAX_CONCURRENT_TOKEN_EXCHANGES
+    );
+}

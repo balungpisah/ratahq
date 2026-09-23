@@ -665,6 +665,19 @@ impl<S: Store> PersistedService<S> {
     /// A command that refuses changes nothing, so nothing is written and the service is not
     /// poisoned: only a command that took effect can leave memory ahead of the store.
     /// A fresh service must cross typed genesis before ordinary durable commands.
+    /// Cheap read-only filter for a token exchange, run under the caller's lock before
+    /// [`Self::commit`] stages the exchange. It refuses exactly where the staged exchange would
+    /// (readiness, registration, serving state, assertion) without sealing state; success
+    /// authorizes nothing and the committed exchange repeats every check.
+    pub fn preverify_client_assertion(
+        &self,
+        request: crate::client_auth::ClientAssertionRequest<'_>,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        self.ensure_command_ready()?;
+        self.service.preverify_client_assertion(request, now)
+    }
+
     pub async fn commit<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,

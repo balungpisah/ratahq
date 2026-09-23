@@ -100,6 +100,11 @@ instance's local authorization revision refuses instead of serving under stale a
 This is not automatic multi-replica state synchronization; a stale instance must restore current
 state before serving again.
 
+Token exchange runs a read-only assertion pre-check under the service mutex before staging the
+exchange, so a forged or replayed assertion is refused (`invalid-client`) without sealing
+service state; the staged exchange repeats every check. At most 16 exchanges are admitted at
+once; excess exchanges receive 429 `access-token-capacity-exhausted` and should back off.
+
 Before applying the supplied Kubernetes objects, the operator must create `ratahq-config`
 with key `production-consumer-v1.json`, `ratahq-genesis-plan` with key
 `genesis-plan.json`, `ratahq-custody` with keys `custody-bundle.json` and

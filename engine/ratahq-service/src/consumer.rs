@@ -951,6 +951,19 @@ impl RataHqService {
         Ok(())
     }
 
+    /// Read-only token-exchange filter: the same registration, serving, and assertion checks
+    /// as `exchange_client_assertion` without replay capacity, mutation, or sealing. A caller
+    /// may refuse early on its error; success authorizes nothing.
+    pub fn preverify_client_assertion(
+        &self,
+        request: ClientAssertionRequest<'_>,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        crate::client_auth::validate_consumer_identifier(request.client_id)?;
+        self.require_serving_registration(request.client_id, now)?;
+        Ok(self.client_authority().preverify_registered(request, now)?)
+    }
+
     /// Authenticate and issue a short-lived opaque token as one state transition. A caller must
     /// run this through `PersistedService::commit` before returning the token.
     pub fn exchange_client_assertion(
