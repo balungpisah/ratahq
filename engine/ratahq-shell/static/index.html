@@ -7,15 +7,18 @@
   <title>RataHQ integration workbench</title>
   <link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
+<body class="workbench">
   <a class="skip-link" href="#main">Skip to workbench</a>
-  <header class="site-header">
-    <div class="header-inner">
-      <a class="wordmark" href="#main" aria-label="RataHQ integration workbench home">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="RataHQ integration workbench home">
+        <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
         <span>RataHQ</span>
-        <span class="wordmark-detail">integration workbench</span>
       </a>
-      <nav aria-label="Workbench workflows">
+      <div class="surface-switch" aria-label="Surface">
+        <span aria-current="page">Workbench</span>
+      </div>
+      <nav class="section-nav" aria-label="Workbench workflows">
         <a href="#capture">Capture</a>
         <a href="#lifecycle">Lifecycle</a>
         <a href="#passport">Passport</a>
@@ -28,7 +31,7 @@
     <section class="intro" aria-labelledby="intro-title">
       <div>
         <p class="kicker">Same-origin demo workload</p>
-        <h1 id="intro-title">Inspect the record,<br>not a person score.</h1>
+        <h1 id="intro-title">Inspect the record, not a person score.</h1>
       </div>
       <div class="intro-copy">
         <p>This page sends real requests through the shell workload to RataHQ using generated local bootstrap data, never real person data. It is not a user login, management console, social graph, or complete human dossier.</p>
@@ -261,9 +264,9 @@
     </section>
   </main>
 
-  <footer>
-    <p>RataHQ shell workbench</p>
-    <p>Management, token exchange, private keys, and cross-platform identity merging are intentionally absent from this browser surface.</p>
+  <footer class="site-footer">
+    <p>RataHQ shell · integration workbench</p>
+    <p>Management, token exchange, private keys, and cross-platform identity merging are absent from this surface. Operator controls live on a separate surface behind the operator bearer and never reach the public edge.</p>
   </footer>
 
   <script src="/static/app.js"></script>

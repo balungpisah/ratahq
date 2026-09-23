@@ -19,7 +19,8 @@ use ratahq_consumer_client::ConsumerClient;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    config::ShellConfig,
+    config::{DemoRoutes, ShellConfig},
+    console::{Console, EventBody, EventLevel, Sample, SampleTargets},
     demo,
     error::problem_response,
     operator,
@@ -38,6 +39,8 @@ const DOC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; 
 static INDEX_HTML: &str = include_str!("../static/index.html");
 static APP_JS: &str = include_str!("../static/app.js");
 static APP_CSS: &str = include_str!("../static/app.css");
+static OPERATOR_HTML: &str = include_str!("../static/operator.html");
+static OPERATOR_JS: &str = include_str!("../static/operator.js");
 
 /// Shared process state. Cheap to clone; constructed once at boot.
 #[derive(Clone)]
@@ -58,10 +61,21 @@ struct StateInner {
     readiness_permit: Arc<Semaphore>,
     upstream_permits: Arc<Semaphore>,
     rate_limiter: RateLimiter,
+    console: Console,
+    sample_targets: Option<SampleTargets>,
+    demo_routes: DemoRoutes,
 }
 
 impl ShellState {
+    /// Build with the default (enabled) demo routes.
     pub fn from_config(config: &ShellConfig) -> Result<Self, &'static str> {
+        Self::from_config_with(config, DemoRoutes::Enabled)
+    }
+
+    pub fn from_config_with(
+        config: &ShellConfig,
+        demo_routes: DemoRoutes,
+    ) -> Result<Self, &'static str> {
         let public_client = Arc::new(
             config
                 .public_client()
@@ -78,6 +92,15 @@ impl ShellState {
         let readiness_client = readiness_client(config.http_timeout)?;
         let readiness_url: Arc<str> =
             format!("{}/readyz", config.base_url.trim_end_matches('/')).into();
+        let sample_targets = config.management_base_url.as_deref().map(|management| {
+            let management = management.trim_end_matches('/');
+            SampleTargets {
+                client: readiness_client.clone(),
+                edge_readyz: Arc::clone(&readiness_url),
+                management_readyz: format!("{management}/readyz").into(),
+                metrics: format!("{management}/metrics").into(),
+            }
+        });
         Ok(Self {
             inner: Arc::new(StateInner {
                 base_url: config.base_url.clone(),
@@ -92,6 +115,9 @@ impl ShellState {
                 readiness_permit: Arc::new(Semaphore::new(1)),
                 upstream_permits: Arc::new(Semaphore::new(MAX_UPSTREAM_BLOCKING_CALLS)),
                 rate_limiter: RateLimiter::new(DEMO_RATE_PER_SECOND, DEMO_RATE_BURST),
+                console: Console::new(),
+                sample_targets,
+                demo_routes,
             }),
         })
     }
@@ -119,6 +145,21 @@ impl ShellState {
     }
     pub fn operator_token(&self) -> Option<&[u8]> {
         self.inner.operator_token.as_deref()
+    }
+    pub fn demo_routes(&self) -> DemoRoutes {
+        self.inner.demo_routes
+    }
+    /// The console activity feed has a consumer only when the operator role exists.
+    fn records_activity(&self) -> bool {
+        self.inner.operator_token.is_some()
+    }
+    pub fn console(&self) -> &Console {
+        &self.inner.console
+    }
+    /// Shared, TTL-cached upstream sample; `None` when the operator role is disabled.
+    pub(crate) async fn sample(&self) -> Option<Arc<Sample>> {
+        let targets = self.inner.sample_targets.as_ref()?;
+        Some(self.inner.console.sample(targets).await)
     }
     pub(crate) fn try_upstream_permit(&self) -> Result<OwnedSemaphorePermit, ()> {
         Arc::clone(&self.inner.upstream_permits)
@@ -159,6 +200,10 @@ fn readiness_client(
         .map_err(|_| "upstream readiness client failed")
 }
 
+/// When [`DemoRoutes::Disabled`], `/demo/*` and the workbench document `GET /` are not routed at
+/// all, so they fall through to the `404 not-found` fallback and no handler can reach the
+/// process credential without the operator bearer. `/static/*` stays: it is inert, credential-free
+/// content and `/static/app.css` also styles the operator console.
 pub fn build_router(state: ShellState) -> axum::Router {
     let demo_routes = axum::Router::new()
         .route("/contribution/typed-claims", post(demo::submit))
@@ -182,21 +227,30 @@ pub fn build_router(state: ShellState) -> axum::Router {
 
     let operator_routes = axum::Router::new()
         .route("/status", get(operator::status))
+        .route("/readiness", get(operator::readiness))
+        .route("/traffic", get(operator::traffic))
+        .route("/alerts", get(operator::alerts))
+        .route("/activity", get(operator::activity))
         .route("/applications", post(operator::onboard))
+        .route("/operations", get(operator::operations))
         .route("/operations/{operation_id}", get(operator::operation))
         .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES));
 
-    axum::Router::new()
+    let mut router = axum::Router::new()
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
-        .route("/", get(index))
         .route("/static/app.js", get(app_js))
         .route("/static/app.css", get(app_css))
-        .nest("/demo", demo_routes)
-        .nest("/operator", operator_routes)
+        .route("/operator", get(operator_page))
+        .route("/static/operator.js", get(operator_js))
+        .nest("/operator", operator_routes);
+    if state.demo_routes().is_enabled() {
+        router = router.route("/", get(index)).nest("/demo", demo_routes);
+    }
+    router
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
-        .layer(middleware::from_fn(observe))
+        .layer(middleware::from_fn_with_state(state.clone(), observe))
         .with_state(state)
 }
 
@@ -242,6 +296,20 @@ async fn index() -> Response {
 
 async fn app_js() -> Response {
     let mut response = (StatusCode::OK, APP_JS).into_response();
+    set_content_type(&mut response, "application/javascript; charset=utf-8");
+    response
+}
+
+/// The operator console document. Served even when the role is disabled: it holds no secret,
+/// and its JSON routes answer `404 not-found` in that case.
+async fn operator_page() -> Response {
+    let mut response = (StatusCode::OK, OPERATOR_HTML).into_response();
+    set_content_type(&mut response, "text/html; charset=utf-8");
+    response
+}
+
+async fn operator_js() -> Response {
+    let mut response = (StatusCode::OK, OPERATOR_JS).into_response();
     set_content_type(&mut response, "application/javascript; charset=utf-8");
     response
 }
@@ -302,9 +370,9 @@ async fn demo_rate_limit(
 }
 
 /// Outermost middleware: mints the request id once, stores it on the request,
-/// hardens headers, and logs one line per request. Never reads bodies, auth
-/// headers, or caller-supplied `x-request-id`.
-async fn observe(mut request: Request, next: Next) -> Response {
+/// hardens headers, logs one line per request, and records the console activity
+/// event. Never reads bodies, auth headers, or caller-supplied `x-request-id`.
+async fn observe(State(state): State<ShellState>, mut request: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
@@ -322,6 +390,19 @@ async fn observe(mut request: Request, next: Next) -> Response {
         .get(header::CONTENT_TYPE)
         .is_some_and(|v| v == "application/problem+json");
     let code = if is_problem { "problem" } else { "ok" };
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if state.records_activity() && !is_console_poll(&method, &path, status) {
+        state.console().record(
+            EventLevel::for_status(status.as_u16()),
+            EventBody::Request {
+                request_id: request_id.as_str().to_owned(),
+                method: recorded_method(&method),
+                route: route.clone(),
+                status: status.as_u16(),
+                duration_ms,
+            },
+        );
+    }
     log(
         if status.is_server_error() {
             Level::Error
@@ -333,20 +414,44 @@ async fn observe(mut request: Request, next: Next) -> Response {
         "http-request",
         &[
             ("request_id", serde_json::Value::from(request_id.as_str())),
-            (
-                "method",
-                serde_json::Value::from(method.as_str().to_owned()),
-            ),
+            ("method", serde_json::Value::from(recorded_method(&method))),
             ("route", serde_json::Value::from(route)),
             ("status", serde_json::Value::from(status.as_u16())),
             ("kind", serde_json::Value::from(code)),
-            (
-                "duration_ms",
-                serde_json::Value::from(started.elapsed().as_millis() as u64),
-            ),
+            ("duration_ms", serde_json::Value::from(duration_ms)),
         ],
     );
     response
+}
+
+/// A closed method vocabulary: a caller-chosen extension method (which hyper accepts at any
+/// length) is never stored or logged verbatim.
+fn recorded_method(method: &axum::http::Method) -> &'static str {
+    use axum::http::Method;
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::PATCH => "PATCH",
+        Method::OPTIONS => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+/// Successful GET/HEAD requests the console itself polls; recording them would drown the feed.
+/// Refusals on these paths (for example operator 401s) are still recorded.
+fn is_console_poll(method: &axum::http::Method, path: &str, status: StatusCode) -> bool {
+    let read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
+    let succeeded = status.is_success() || status.is_redirection();
+    read && succeeded
+        && (path == "/"
+            || path == "/operator"
+            || path == "/healthz"
+            || path == "/readyz"
+            || path.starts_with("/static/")
+            || path.starts_with("/operator/"))
 }
 
 fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
@@ -359,7 +464,7 @@ fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
     );
     headers.insert(
         HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(if path == "/" || path.starts_with("/static/") {
+        HeaderValue::from_static(if is_document_path(path) {
             DOC_CSP
         } else {
             API_CSP
@@ -373,6 +478,11 @@ fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
         headers.insert(HeaderName::from_static("x-request-id"), value);
     }
     // Same-origin only: no CORS headers are ever set. Their absence is the policy.
+}
+
+/// Documents get the document CSP; everything under `/operator/` is JSON and keeps the API CSP.
+fn is_document_path(path: &str) -> bool {
+    path == "/" || path == "/operator" || path.starts_with("/static/")
 }
 
 #[cfg(test)]
@@ -763,5 +873,28 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0]["kind"], "ok");
         assert_no_secrets(&captured_log_lines().join("\n"));
+    }
+
+    #[test]
+    fn recorded_method_is_a_closed_vocabulary() {
+        use axum::http::Method;
+        for (method, expected) in [
+            (Method::GET, "GET"),
+            (Method::HEAD, "HEAD"),
+            (Method::POST, "POST"),
+            (Method::PUT, "PUT"),
+            (Method::DELETE, "DELETE"),
+            (Method::PATCH, "PATCH"),
+            (Method::OPTIONS, "OPTIONS"),
+            (Method::TRACE, "OTHER"),
+            (Method::CONNECT, "OTHER"),
+            (Method::from_bytes(b"PROPFIND").unwrap(), "OTHER"),
+            (
+                Method::from_bytes("X".repeat(300 * 1024).as_bytes()).unwrap(),
+                "OTHER",
+            ),
+        ] {
+            assert_eq!(recorded_method(&method), expected);
+        }
     }
 }

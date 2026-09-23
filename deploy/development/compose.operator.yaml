@@ -1,0 +1,74 @@
+# Operator console overlay. Opt-in; never part of the default stack:
+#
+#   docker compose -f compose.yaml -f compose.operator.yaml up -d shell-operator
+#
+# The public `shell` service keeps no operator role (T07:
+# scripts/development/check-compose-config.sh refuses a rendered base stack that sets
+# RATAHQ_SHELL_MANAGEMENT_BASE_URL or RATAHQ_SHELL_OPERATOR_TOKEN_FILE). This second shell
+# process is the operator surface:
+#
+# - It joins the RataHQ container's network namespace, so management is its loopback origin
+#   (`http://127.0.0.1:8791`, the consumer client's only plain-HTTP exception). Management never
+#   crosses Caddy, and both Caddy site blocks and their edge contracts are unchanged.
+# - It holds the manager credential, because onboarding is a management write. The public shell
+#   never holds it.
+# - It listens on 0.0.0.0:8890 inside that namespace (the SSH tunnel needs a non-loopback
+#   listener), so any peer on the backend network can reach :8890. Only these answer:
+#   /operator/* (operator bearer required), /operator, /static/*, /healthz, /readyz.
+#   RATAHQ_SHELL_DEMO_ROUTES=disabled removes the unauthenticated /demo/* routes and the workbench
+#   document, so the manager credential is used only behind the operator bearer.
+# - Caddy has no route to it. Reach it only through the SSH tunnel, like management itself:
+#     ../../scripts/development/open-management-tunnel.sh <user@development-host> 18890 8890
+#     then browse http://127.0.0.1:18890/operator
+#
+# Required host paths (each file mode 0600 and readable by uid 65532, like RATAHQ_SHELL_CREDENTIAL):
+#   RATAHQ_SHELL_OPERATOR_CREDENTIAL  the manager workload credential
+#   RATAHQ_SHELL_OPERATOR_TOKEN_FILE  one random operator bearer, 16..4096 bytes
+#                                     (for example: openssl rand -hex 32 > operator-token)
+#
+# Recreate this service whenever `ratahq` is recreated: a shared network namespace does not follow
+# a replaced container.
+
+services:
+  shell-operator:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: shell
+    image: ratahq-shell:development
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    network_mode: service:ratahq
+    environment:
+      RATAHQ_SHELL_LISTEN: 0.0.0.0:8890
+      RATAHQ_SHELL_BASE_URL: https://${DEVELOPMENT_DOMAIN:?set DEVELOPMENT_DOMAIN}
+      RATAHQ_SHELL_TOKEN_AUDIENCE: https://${DEVELOPMENT_DOMAIN:?set DEVELOPMENT_DOMAIN}/api/v1/token
+      RATAHQ_SHELL_CREDENTIAL: /run/secrets/ratahq-shell/credential.json
+      RATAHQ_SHELL_MANAGEMENT_BASE_URL: http://127.0.0.1:8791
+      RATAHQ_SHELL_OPERATOR_TOKEN_FILE: /run/secrets/ratahq-shell/operator-token
+      RATAHQ_SHELL_DEMO_ROUTES: disabled
+      RATAHQ_EDGE_ROOT: /run/config/ratahq-shell/edge-root.crt
+    volumes:
+      - ${RATAHQ_SHELL_OPERATOR_CREDENTIAL:?set RATAHQ_SHELL_OPERATOR_CREDENTIAL to the 0600 manager credential}:/run/secrets/ratahq-shell/credential.json:ro
+      - ${RATAHQ_SHELL_OPERATOR_TOKEN_FILE:?set RATAHQ_SHELL_OPERATOR_TOKEN_FILE to the 0600 operator token file}:/run/secrets/ratahq-shell/operator-token:ro
+      - ./runtime/edge-root.crt:/run/config/ratahq-shell/edge-root.crt:ro
+    depends_on:
+      ratahq:
+        condition: service_healthy
+      caddy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8890/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
