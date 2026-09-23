@@ -68,6 +68,8 @@ pub enum Error {
     PreparedOnboardingMismatch,
     #[error("credential file already exists")]
     AlreadyExists,
+    #[error("credential file mode {mode:03o} grants group or other access; restrict it to 0600")]
+    CredentialPermissions { mode: u32 },
     #[error("credential I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid RataHQ origin")]
@@ -102,6 +104,12 @@ fn format_optional(prefix: &str, value: Option<&str>) -> String {
     value.map_or_else(String::new, |v| format!("{prefix}{v}"))
 }
 
+/// A workload credential, including its private Ed25519 seed.
+///
+/// `Serialize` produces the private credential file format — seed included — and exists
+/// only to write that file (see [`Credential::save_new`]; the API bootstrap writes the same
+/// format). Never serialize a `Credential` into logs or responses: use [`Credential::public`].
+/// `Debug` redacts the seed.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
@@ -181,7 +189,9 @@ impl Credential {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let bytes = read_local_file(std::fs::File::open(path)?, Error::Io)?;
+        let file = std::fs::File::open(path)?;
+        refuse_shared_credential_file(&file)?;
+        let bytes = read_local_file(file, Error::Io)?;
         let value: Self = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidCredential)?;
         value.signing_key()?;
         Ok(value)
@@ -238,6 +248,24 @@ fn read_local_file(
         .ok_or(Error::LocalFileTooLarge {
             limit: MAX_LOCAL_FILE_BYTES,
         })
+}
+
+/// The seed is a private key and the documented contract is mode 0600: on unix, refuse a
+/// credential file granting any group or other permission (as ssh does for private keys).
+/// Checked on the opened file, so the mode belongs to the bytes actually read.
+#[cfg(unix)]
+fn refuse_shared_credential_file(file: &std::fs::File) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file.metadata()?.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(Error::CredentialPermissions { mode });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn refuse_shared_credential_file(_file: &std::fs::File) -> Result<(), Error> {
+    Ok(())
 }
 
 fn random_id() -> Result<String, Error> {
@@ -1395,6 +1423,35 @@ mod tests {
                 .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
             "the redirect target received a connection"
         );
+    }
+
+    /// Finding 9: the seed is a private key; on unix a credential file granting any group or
+    /// other permission is refused rather than loaded.
+    #[cfg(unix)]
+    #[test]
+    fn credential_file_shared_with_group_or_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let credential = Credential::generate("client-mode", "key-mode").unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "ratahq-credential-mode-{}.json",
+            random_id().unwrap()
+        ));
+        credential.save_new(&path).unwrap();
+        for mode in [0o640, 0o644, 0o604, 0o620, 0o660, 0o666] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let error = Credential::load(&path).unwrap_err();
+            assert!(
+                matches!(error, Error::CredentialPermissions { mode: found } if found == mode),
+                "{mode:o} {error:?}"
+            );
+            assert!(error.to_string().contains("0600"), "{error}");
+        }
+        for mode in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            Credential::load(&path).unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Finding 7: a missing prepared-onboarding file is reported as such, not as credential

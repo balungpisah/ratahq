@@ -18,7 +18,8 @@ you, over a secure channel:
 
 The seed is the only secret. It never appears in a request — you sign with it.
 Store it like a private key: filesystem permission `0600`, owned by the workload
-identity, never logged, never committed.
+identity, never logged, never committed. The Rust reference client refuses to
+load a credential file that grants any group or other permission.
 
 ## Step 1 — sign a client assertion
 
