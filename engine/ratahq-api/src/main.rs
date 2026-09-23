@@ -39,6 +39,9 @@ use runtime_config::{LoadedRuntime, database_url_from_environment, load_from_env
 /// `RATAHQ_CLOCK_STEP_TOLERANCE_MILLIS`; the value is bounded and never lowered below 100 ms.
 const DEFAULT_CLOCK_STEP_TOLERANCE_MILLIS: i64 = 2_000;
 const CLOCK_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+/// A client must deliver a complete request head within this time, including the next head on a
+/// kept-alive connection, or the connection is closed. hyper enforces it only with a timer.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>]\n";
 
 #[derive(Debug, Eq, PartialEq)]
@@ -317,13 +320,12 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     println!("ratahq-api listening on {}", runtime.listen_address);
 
     let (shutdown_sender, shutdown_receiver) = oneshot::channel::<()>();
-    let mut server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_receiver.await;
-            })
-            .await
-    });
+    let mut server = tokio::spawn(serve_http(
+        listener,
+        app,
+        HEADER_READ_TIMEOUT,
+        shutdown_receiver,
+    ));
 
     let (poison_sender, poison_receiver) = oneshot::channel::<()>();
     let poison_monitor = tokio::spawn(async move {
@@ -550,6 +552,59 @@ async fn wait_for_stop(
             Ok(Err(_)) | Err(_) => StopReason::ServerFailed,
         }),
     }
+}
+
+/// Serve HTTP/1.1 like `axum::serve`, but with hyper's header-read timer armed. On shutdown the
+/// listener stops accepting, every connection is asked to finish its in-flight request and close,
+/// and this returns once all connections are gone (the caller bounds that wait).
+async fn serve_http(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    header_read_timeout: Duration,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<(), std::io::Error> {
+    let (stop_sender, stop_receiver) = tokio::sync::watch::channel(());
+    let (open_sender, open_receiver) = tokio::sync::watch::channel(());
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                // Per-connection failures (reset before accept, descriptor exhaustion) must not
+                // stop the server; back off briefly as axum::serve does.
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            _ = &mut shutdown => break,
+        };
+        let service = hyper_util::service::TowerToHyperService::new(app.clone());
+        let mut stop = stop_receiver.clone();
+        let open = open_receiver.clone();
+        tokio::spawn(async move {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(header_read_timeout);
+            let connection =
+                builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+            let mut connection = std::pin::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => {}
+                _ = stop.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.as_mut().await;
+                }
+            }
+            drop(open);
+        });
+    }
+    drop(listener);
+    drop(open_receiver);
+    let _ = stop_sender.send(());
+    open_sender.closed().await;
+    Ok(())
 }
 
 async fn wait_for_database_health(healthy: &AtomicBool) -> Result<(), &'static str> {
@@ -793,5 +848,68 @@ mod tests {
         ] {
             assert_eq!(parse_clock_tolerance(Some(value)), expected, "{value}");
         }
+    }
+
+    /// Send raw bytes on a fresh blocking connection and read until the server closes it.
+    #[allow(clippy::unwrap_used)]
+    fn exchange_raw(address: std::net::SocketAddr, bytes: &[u8]) -> (Duration, String) {
+        use std::io::{Read, Write};
+        let started = Instant::now();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(bytes).unwrap();
+        let mut received = Vec::new();
+        // A closed connection ends the read; a still-open one fails at the 10 s read timeout.
+        let _ = stream.read_to_end(&mut received);
+        (
+            started.elapsed(),
+            String::from_utf8_lossy(&received).into_owned(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn server_closes_connections_that_stall_the_request_head() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/", get(|| async { "ok" }));
+        let (shutdown, shutdown_receiver) = oneshot::channel();
+        let server = tokio::spawn(serve_http(
+            listener,
+            app,
+            Duration::from_millis(300),
+            shutdown_receiver,
+        ));
+
+        let (elapsed, response) = tokio::task::spawn_blocking(move || {
+            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n")
+        })
+        .await
+        .unwrap();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "a stalled request head held the connection for {elapsed:?}"
+        );
+        assert!(!response.contains("200 OK"), "{response}");
+
+        let (_, response) = tokio::task::spawn_blocking(move || {
+            exchange_raw(
+                address,
+                b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+            )
+        })
+        .await
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.ends_with("ok"), "{response}");
+
+        shutdown.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("graceful shutdown did not finish")
+            .unwrap()
+            .unwrap();
     }
 }
