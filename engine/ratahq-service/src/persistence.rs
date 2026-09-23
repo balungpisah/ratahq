@@ -239,6 +239,77 @@ impl<S: Store> PreparedPassportRead<S> {
     }
 }
 
+/// An authorized, instance-bound dispute-state read. Like a Passport read it owns no service
+/// borrow or lock while the store is awaited, and must be finalized by its originating service.
+pub struct PreparedDisputeRead<S: Store> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    claim_id: String,
+    claim_key: String,
+}
+
+/// A fetched claim row that is released only after reauthorization by the same instance.
+pub struct FetchedDisputeRead<S: Store> {
+    prepared: PreparedDisputeRead<S>,
+    outcome: Result<Option<ratahq_store::StoredContributionRecord>, ServiceError>,
+}
+
+impl<S: Store> PreparedDisputeRead<S> {
+    /// Run the one store lookup outside the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedDisputeRead<S> {
+        let outcome = self
+            .store
+            .latest_contribution_record(
+                &self.operator,
+                ContributionRecordKind::Claim,
+                &self.claim_key,
+            )
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            });
+        FetchedDisputeRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
+/// An authorized, instance-bound operation-receipt read for one operation kind.
+pub struct PreparedOperationRead<S: Store, T> {
+    store: Arc<S>,
+    operator: ratahq_engine::OperatorPrincipal,
+    presented_token: String,
+    operation_id: String,
+    required_scope: String,
+    workload: crate::client_auth::AuthorizedWorkload,
+    result: std::marker::PhantomData<fn() -> T>,
+}
+
+/// A fetched operation receipt that is released only after reauthorization by the same instance.
+pub struct FetchedOperationRead<S: Store, T> {
+    prepared: PreparedOperationRead<S, T>,
+    outcome: Result<Option<OperationRecord>, ServiceError>,
+}
+
+impl<S: Store, T> PreparedOperationRead<S, T> {
+    /// Run the one store lookup outside the service mutex. Failures stay opaque until finalize.
+    pub async fn fetch(self) -> FetchedOperationRead<S, T> {
+        let outcome = self
+            .store
+            .get_operation_by_id(&self.operator, &self.operation_id)
+            .await
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            });
+        FetchedOperationRead {
+            prepared: self,
+            outcome,
+        }
+    }
+}
+
 /// Clears the in-flight marker when the commit future completes or is dropped, so a cancelled
 /// or failed commit is observed as terminal poison rather than as pending work.
 struct InFlightCommit(Arc<AtomicBool>);
@@ -1029,7 +1100,8 @@ impl<S: Store> PersistedService<S> {
 
     /// Authorize the workload, then fetch its immutable receipt by opaque id. Missing receipts,
     /// receipts owned by another workload, and receipts of another operation kind are
-    /// indistinguishable to the caller.
+    /// indistinguishable to the caller. For callers with exclusive ownership of the service;
+    /// shared owners use prepare/fetch/finalize so the store await does not hold their lock.
     pub async fn get_consumer_operation<T: crate::consumer::ConsumerOperationResult>(
         &self,
         presented_token: &str,
@@ -1037,16 +1109,71 @@ impl<S: Store> PersistedService<S> {
         required_scope: &str,
         now: u64,
     ) -> Result<Option<crate::consumer::OperationView<T>>, ServiceError> {
+        let prepared = self.prepare_consumer_operation_read::<T>(
+            presented_token,
+            operation_id,
+            required_scope,
+            now,
+        )?;
+        let fetched = prepared.fetch().await;
+        self.finalize_consumer_operation_read(fetched, now)
+    }
+
+    /// Authorize an operation-receipt read under the owning-service lock.
+    pub fn prepare_consumer_operation_read<T: crate::consumer::ConsumerOperationResult>(
+        &self,
+        presented_token: &str,
+        operation_id: &str,
+        required_scope: &str,
+        now: u64,
+    ) -> Result<PreparedOperationRead<S, T>, ServiceError> {
         self.ensure_not_poisoned()?;
         let workload = self
             .service
             .authorize(presented_token, required_scope, now)?;
-        self.store
-            .get_operation_by_id(&self.operator, operation_id)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?
+        Ok(PreparedOperationRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            operation_id: operation_id.to_owned(),
+            required_scope: required_scope.to_owned(),
+            workload,
+            result: std::marker::PhantomData,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time, then release only a receipt owned by the
+    /// same workload coordinates and of the requested operation kind.
+    pub fn finalize_consumer_operation_read<T: crate::consumer::ConsumerOperationResult>(
+        &self,
+        fetched: FetchedOperationRead<S, T>,
+        now: u64,
+    ) -> Result<Option<crate::consumer::OperationView<T>>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "operation read belongs to a different service instance".to_owned(),
+            });
+        }
+        let workload =
+            self.service
+                .authorize(&prepared.presented_token, &prepared.required_scope, now)?;
+        if (
+            &workload.client_id,
+            &workload.application_id,
+            &workload.tenant_id,
+        ) != (
+            &prepared.workload.client_id,
+            &prepared.workload.application_id,
+            &prepared.workload.tenant_id,
+        ) {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "operation authorization changed its workload during fetch".to_owned(),
+            });
+        }
+        fetched
+            .outcome?
             .filter(|record| {
                 record.key.client_id == workload.client_id
                     && record.key.application_id == workload.application_id
@@ -1142,25 +1269,63 @@ impl<S: Store> PersistedService<S> {
         self.finalize_passport_read(fetched, trusted_now())
     }
 
-    /// Authenticated dispute state from the latest digest-verified claim row.
+    /// Authenticated dispute state from the latest digest-verified claim row, for callers with
+    /// exclusive ownership of the service. Shared owners use prepare/fetch/finalize.
     pub async fn contribution_dispute_state(
         &self,
         presented_token: &str,
         claim_id: &str,
         now: u64,
     ) -> Result<crate::consumer::DisputeState, ServiceError> {
+        let prepared = self.prepare_dispute_state_read(presented_token, claim_id, now)?;
+        let fetched = prepared.fetch().await;
+        self.finalize_dispute_state_read(fetched, now)
+    }
+
+    /// Authorize a dispute-state read under the owning-service lock.
+    pub fn prepare_dispute_state_read(
+        &self,
+        presented_token: &str,
+        claim_id: &str,
+        now: u64,
+    ) -> Result<PreparedDisputeRead<S>, ServiceError> {
         self.ensure_not_poisoned()?;
         let claim_key = self
             .service
             .prepare_dispute_read(presented_token, claim_id, now)?;
-        let row = self
-            .store
-            .latest_contribution_record(&self.operator, ContributionRecordKind::Claim, &claim_key)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?;
-        RataHqService::dispute_state_from_row(row)
+        Ok(PreparedDisputeRead {
+            store: Arc::clone(&self.store),
+            operator: self.operator.clone(),
+            presented_token: presented_token.to_owned(),
+            claim_id: claim_id.to_owned(),
+            claim_key,
+        })
+    }
+
+    /// Reauthorize with a freshly sampled trusted time before decoding and releasing the row.
+    pub fn finalize_dispute_state_read(
+        &self,
+        fetched: FetchedDisputeRead<S>,
+        now: u64,
+    ) -> Result<crate::consumer::DisputeState, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let prepared = fetched.prepared;
+        if !Arc::ptr_eq(&self.store, &prepared.store) || self.operator != prepared.operator {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "dispute read belongs to a different service instance".to_owned(),
+            });
+        }
+        let claim_key = self.service.prepare_dispute_read(
+            &prepared.presented_token,
+            &prepared.claim_id,
+            now,
+        )?;
+        if claim_key != prepared.claim_key {
+            return Err(ServiceError::DurableStateUnreadable {
+                detail: "dispute authorization changed its selection during fetch".to_owned(),
+            });
+        }
+        RataHqService::dispute_state_from_row(fetched.outcome?)
     }
 
     /// Persist exact sealed bytes while resolving acknowledgement ambiguity conservatively.

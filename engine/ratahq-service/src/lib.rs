@@ -225,7 +225,8 @@ pub use consumer::{
 };
 pub use error::ServiceError;
 pub use persistence::{
-    DurableGenesisReceipt, FetchedPassportRead, PersistedService, PreparedPassportRead,
+    DurableGenesisReceipt, FetchedDisputeRead, FetchedOperationRead, FetchedPassportRead,
+    PersistedService, PreparedDisputeRead, PreparedOperationRead, PreparedPassportRead,
 };
 pub use reliability_derivation::{
     AdverseMaterialSummary, BaselineMode, DerivationCaps, DerivedReliability, MappingLineage,
