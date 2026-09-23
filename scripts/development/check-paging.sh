@@ -36,7 +36,7 @@ grep -Fq '<BOT_TOKEN>' "$config" && refuse "$config_rel still holds the placehol
 grep -Fq '<CHAT_ID>' "$config" && refuse "$config_rel still holds the placeholder chat id"
 
 docker run --rm -v "$config:/etc/alertmanager/alertmanager.yaml:ro" --entrypoint amtool \
-    prom/alertmanager:v0.28.1 check-config /etc/alertmanager/alertmanager.yaml >/dev/null \
+    prom/alertmanager:v0.28.1@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba check-config /etc/alertmanager/alertmanager.yaml >/dev/null \
     || refuse "amtool rejected the receiver configuration"
 
 token=$(sed -n "s/^[[:space:]-]*bot_token:[[:space:]]*'\{0,1\}\([^']*\)'\{0,1\}[[:space:]]*$/\1/p" "$config" | head -1)
@@ -49,8 +49,9 @@ jq -e '.ok == true' <<<"$chat" >/dev/null || refuse "Telegram rejected chat id $
 
 compose() { docker compose --project-directory "$compose_dir" "$@"; }
 compose ps --status running --format '{{.Service}}' | grep -qx alertmanager || refuse "alertmanager service is not running"
-network=$(compose config --format json | jq -r .name)_backend
-docker network inspect "$network" >/dev/null 2>&1 || refuse "backend network $network does not exist"
+# Alertmanager is reachable only on the internal observability network (with Prometheus).
+network=$(compose config --format json | jq -r .name)_observability
+docker network inspect "$network" >/dev/null 2>&1 || refuse "observability network $network does not exist"
 
 rehearsal_id=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 starts_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)

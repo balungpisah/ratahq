@@ -294,10 +294,64 @@ def assert_hardened(name, memory, cpus, pids, health_url):
 # contained in its own cgroup. The sum (~3.1 GB) must stay below physical memory.
 assert_hardened("ratahq", 1024**3, 2.0, 256, "http://127.0.0.1:8791/readyz")
 assert_hardened("shell", 256 * 1024**2, 1.0, 128, "http://127.0.0.1:8890/healthz")
-assert_bounded("postgres", 1024**3, 256)
+# PostgreSQL's entrypoint hands the data directory from root to the postgres user; these five
+# capabilities are exactly what init and restart of an existing volume need.
+assert_locked_down(
+    "postgres",
+    1024**3,
+    256,
+    kept_capabilities=("CHOWN", "DAC_READ_SEARCH", "FOWNER", "SETGID", "SETUID"),
+)
 assert_locked_down("prometheus", 512 * 1024**2, 128)
 assert_locked_down("alertmanager", 128 * 1024**2, 64)
+# NET_BIND_SERVICE only because the image binary carries it as a file capability; the process
+# runs as a non-root uid and binds 80/443 through the per-container sysctl.
 assert_locked_down("caddy", 256 * 1024**2, 128, kept_capabilities=("NET_BIND_SERVICE",))
+caddy_user = str(service("caddy").get("user") or "")
+if not caddy_user or caddy_user.split(":")[0] in {"0", "root"}:
+    refuse(f"caddy: runs as {caddy_user or 'the image default (root)'}")
+if str((service("caddy").get("sysctls") or {}).get("net.ipv4.ip_unprivileged_port_start")) != "0":
+    refuse("caddy: non-root edge cannot bind 80/443 without ip_unprivileged_port_start=0")
+for name in ("migrate", "grant-runtime", "caddy-volumes"):
+    value = service(name)
+    if value.get("read_only") is not True:
+        refuse(f"{name}: root filesystem is not read-only")
+    if {str(item).upper() for item in value.get("cap_drop", [])} != {"ALL"}:
+        refuse(f"{name}: capabilities are not dropped exactly to ALL")
+    security = {str(item).lower().replace("=", ":") for item in value.get("security_opt", [])}
+    if "no-new-privileges:true" not in security:
+        refuse(f"{name}: no-new-privileges is absent")
+for name in ("migrate", "grant-runtime"):
+    if service(name).get("cap_add"):
+        refuse(f"{name}: one-shot job keeps capabilities {service(name).get('cap_add')!r}")
+if {str(item).upper() for item in service("caddy-volumes").get("cap_add", [])} != {"CHOWN", "DAC_READ_SEARCH"}:
+    refuse("caddy-volumes: ownership handoff keeps more than CHOWN and DAC_READ_SEARCH")
+if service("caddy-volumes").get("network_mode") != "none":
+    refuse("caddy-volumes: ownership handoff has a network")
+
+# Third-party images are pinned by digest; only the locally built images may be tags.
+for name, value in services.items():
+    image = str(value.get("image") or "")
+    if name in {"migrate", "ratahq", "shell"}:
+        continue
+    if "@sha256:" not in image:
+        refuse(f"{name}: image {image!r} is not pinned by digest")
+
+# Prometheus lifecycle endpoints (/-/quit, /-/reload) must stay off, and Alertmanager's
+# unauthenticated API must be reachable only from Prometheus.
+if any("enable-lifecycle" in str(item) for item in service("prometheus").get("command") or []):
+    refuse("prometheus: --web.enable-lifecycle exposes /-/quit and /-/reload to backend peers")
+alertmanager_networks = set(service("alertmanager").get("networks") or {})
+if alertmanager_networks != {"observability", "alert-egress"}:
+    refuse(f"alertmanager: networks are {sorted(alertmanager_networks)!r}")
+for name, value in services.items():
+    if name in {"prometheus", "alertmanager"}:
+        continue
+    if "observability" in set(value.get("networks") or {}) or "alert-egress" in set(value.get("networks") or {}):
+        refuse(f"{name}: shares a network with Alertmanager")
+networks = document.get("networks") or {}
+if (networks.get("observability") or {}).get("internal") is not True:
+    refuse("observability network is not internal")
 ceiling_total = sum(
     bytes_value(service(name).get("mem_limit"))
     for name in ("ratahq", "shell", "postgres", "prometheus", "alertmanager", "caddy")
