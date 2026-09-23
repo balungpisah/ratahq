@@ -513,7 +513,13 @@ impl ConsumerClient {
             Some(value) => validate_token_audience(value)?,
             None => token_endpoint.as_str().to_owned(),
         };
-        let mut builder = Client::builder().timeout(timeout).redirect(Policy::none());
+        // The origin is the only peer: never follow a redirect (the signed assertion and bearer
+        // would be re-sent to the Location) and never route through an ambient
+        // HTTP_PROXY/HTTPS_PROXY/ALL_PROXY, which would receive both.
+        let mut builder = Client::builder()
+            .timeout(timeout)
+            .redirect(Policy::none())
+            .no_proxy();
         // A private edge is signed by its own root. RATAHQ_EDGE_ROOT names that PEM file and
         // replaces the built-in web roots entirely, so the pin is exact rather than additive.
         if let Some(path) = std::env::var_os("RATAHQ_EDGE_ROOT") {
@@ -1111,6 +1117,164 @@ mod tests {
         )
         .unwrap();
         stream.write_all(&bytes).unwrap();
+    }
+
+    /// Marks the child process spawned by [`run_isolated_child`]; child tests no-op without it.
+    const ISOLATED_CHILD: &str = "RATAHQ_CONSUMER_CLIENT_ISOLATED_CHILD";
+
+    /// Re-run one `#[ignore]`d test of this binary in a child process with `env` applied, so
+    /// process-global variables (proxy, edge root) never leak into sibling tests. Returns
+    /// only when the child ran exactly that one test and it passed.
+    fn run_isolated_child(test: &str, env: &[(&str, String)]) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            test,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "RATAHQ_EDGE_ROOT",
+        ] {
+            command.env_remove(name);
+        }
+        command.env(ISOLATED_CHILD, "1");
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "isolated child {test} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    fn is_isolated_child() -> bool {
+        std::env::var_os(ISOLATED_CHILD).is_some()
+    }
+
+    /// Finding 1: reqwest honors HTTP_PROXY/ALL_PROXY unless told not to. The token POST
+    /// (signed assertion) and every bearer request must go to the configured origin only.
+    #[test]
+    fn environment_proxy_never_receives_the_assertion_or_bearer() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        run_isolated_child(
+            "tests::isolated_child_request_ignores_environment_proxy",
+            &[
+                ("HTTP_PROXY", proxy_url.clone()),
+                ("http_proxy", proxy_url.clone()),
+                ("HTTPS_PROXY", proxy_url.clone()),
+                ("https_proxy", proxy_url.clone()),
+                ("ALL_PROXY", proxy_url.clone()),
+                ("all_proxy", proxy_url),
+            ],
+        );
+        assert!(
+            proxy
+                .accept()
+                .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
+            "the environment proxy received a connection"
+        );
+    }
+
+    #[test]
+    #[ignore = "runs only as the isolated child of environment_proxy_never_receives_the_assertion_or_bearer"]
+    fn isolated_child_request_ignores_environment_proxy() {
+        if !is_isolated_child() {
+            return;
+        }
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = origin.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = serve_until(origin, Arc::clone(&stop), |stream| {
+            let (headers, _) = read_http(&stream);
+            assert!(
+                headers.starts_with("POST /api/v1/token HTTP/1.1"),
+                "{headers}"
+            );
+            respond(
+                stream,
+                "503 Service Unavailable",
+                json!({"code": "probe-origin", "detail": "direct"}),
+            );
+        });
+        let client = ConsumerClient::new(
+            &format!("http://{address}"),
+            Some("https://public.example.test/api/v1/token"),
+            Credential::generate("client-proxy", "key-proxy").unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let outcome = client.get_management_operation(&management_operation_id());
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        match outcome {
+            Err(Error::Http { status, code, .. }) => {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(code.as_deref(), Some("probe-origin"));
+            }
+            other => panic!("request did not reach the origin directly: {other:?}"),
+        }
+    }
+
+    /// Finding 2: guard for `redirect(Policy::none())`. A redirect from the token endpoint is
+    /// a typed HTTP outcome; the assertion is never re-sent to the `Location`.
+    #[test]
+    fn token_endpoint_redirect_is_not_followed() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/api/v1/token", elsewhere.local_addr().unwrap());
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = origin.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = serve_until(origin, Arc::clone(&stop), move |mut stream| {
+            let (headers, _) = read_http(&stream);
+            assert!(
+                headers.starts_with("POST /api/v1/token HTTP/1.1"),
+                "{headers}"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let client = ConsumerClient::new(
+            &format!("http://{address}"),
+            Some("https://public.example.test/api/v1/token"),
+            Credential::generate("client-redirect", "key-redirect").unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let outcome = client.get_management_operation(&management_operation_id());
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(Error::Http { status, .. }) if status == StatusCode::TEMPORARY_REDIRECT
+            ),
+            "{outcome:?}"
+        );
+        assert!(
+            elsewhere
+                .accept()
+                .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
+            "the redirect target received a connection"
+        );
     }
 
     #[test]
