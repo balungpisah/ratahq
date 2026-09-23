@@ -26,7 +26,8 @@ shortest correct path: credential file (`client_id`, `key_id`, Ed25519
   It refuses a non-canonical origin or token audience rather than repairing it.
   The audience must be the origin's own `https://host[:port]/api/v1/token`;
   only an `http://` loopback origin (SSH tunnel or local proxy) may sign for
-  the public edge it reaches.
+  the public edge it reaches. On unix it refuses a credential file whose mode
+  grants any group or other permission (keep it `0600`).
 - **Elixir** — [`sdk/elixir`](../sdk/elixir/): zero-dependency
   (`:crypto`/`:json`/`:httpc`), built for the Wala integration.
   [`live_smoke.exs`](../sdk/elixir/live_smoke.exs) proves the ceremony against
