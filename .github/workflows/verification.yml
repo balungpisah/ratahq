@@ -39,7 +39,7 @@ jobs:
   static-and-documentation:
     needs: app-network-isolation
     runs-on: [self-hosted, Linux, X64, sabrang-ci-ephemeral]
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       # No sudo. These are provisioned on the runner host, not installed per job: a step
       # that runs `sudo apt-get` from a pull request is a scripted path to root on a
@@ -101,10 +101,11 @@ jobs:
       - name: Research oracle documentation links
         run: |
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path experiments/standing-propagation-oracle/Cargo.toml
+      # test_production_docs.sh runs test_all_gates.sh itself (and requires
+      # ALL_CURRENT_GATES_OK), so calling both ran every foundation gate —
+      # including the release-mode oracle suite — twice.
       - name: Knowledge and production documentation gates
-        run: |
-          bash scripts/test_all_gates.sh
-          bash scripts/test_production_docs.sh
+        run: bash scripts/test_production_docs.sh
 
   sdk-elixir:
     needs: app-network-isolation

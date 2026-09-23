@@ -21,7 +21,7 @@ cargo check --manifest-path experiments/standing-propagation-oracle/Cargo.toml -
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path engine/Cargo.toml --no-deps --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path experiments/standing-propagation-oracle/Cargo.toml
 
-bash scripts/test_all_gates.sh
+# test_production_docs.sh runs test_all_gates.sh and requires ALL_CURRENT_GATES_OK.
 bash scripts/test_production_docs.sh
 
 echo 'VERIFY_OK: static checks and documentation gates passed'
