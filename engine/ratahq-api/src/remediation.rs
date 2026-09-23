@@ -426,3 +426,86 @@ async fn token_exchanges_beyond_the_admission_bound_are_refused_429() {
         crate::consumer::MAX_CONCURRENT_TOKEN_EXCHANGES
     );
 }
+
+/// Beyond the process-wide in-flight bound, a request is shed at once as a registered 503 rather
+/// than queued; the bound is released when requests finish.
+#[tokio::test]
+async fn requests_beyond_the_in_flight_bound_are_shed_503() {
+    let (app, state) = app_with_clock(clock(ORIGIN), SERVICE_LOCK_WAIT).await;
+    let permits = state.in_flight_permits();
+    let held = Arc::clone(&permits)
+        .try_acquire_many_owned(crate::consumer::MAX_IN_FLIGHT_REQUESTS as u32)
+        .unwrap();
+    let path = "/api/v1/contribution/claims/claim-x/dispute-state";
+    let (status, headers, body) = send(
+        &app,
+        request(
+            "GET",
+            path,
+            Body::empty(),
+            Some("dummy-token-for-extractor-only"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    problem_envelope(status, &headers, &body, "dependency-unavailable");
+    drop(held);
+    let (status, headers, body) = send(
+        &app,
+        request(
+            "GET",
+            path,
+            Body::empty(),
+            Some("dummy-token-for-extractor-only"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    problem_envelope(status, &headers, &body, "invalid-token");
+    assert_eq!(
+        permits.available_permits(),
+        crate::consumer::MAX_IN_FLIGHT_REQUESTS
+    );
+}
+
+/// A request that cannot complete within the request bound (here: queued behind a held service
+/// lock whose own wait is far longer) is ended as a registered 503 at the bound.
+#[tokio::test]
+async fn stalled_requests_end_at_the_request_timeout() {
+    let service = initialized_service_at(ORIGIN).await;
+    let state =
+        ConsumerAppState::for_test(service, PUBLIC_ISSUER, clock(ORIGIN), SERVICE_LOCK_WAIT)
+            .unwrap()
+            .with_request_timeout(Duration::from_millis(200));
+    let app = consumer_router(state.clone());
+    let held = Arc::clone(state.shared_service());
+    let guard = held.lock().await;
+    let started = std::time::Instant::now();
+    let (status, headers, body) = tokio::time::timeout(
+        Duration::from_secs(15),
+        send(
+            &app,
+            request(
+                "GET",
+                "/api/v1/contribution/claims/claim-x/dispute-state",
+                Body::empty(),
+                Some("dummy-token-for-extractor-only"),
+            ),
+        ),
+    )
+    .await
+    .expect("the request timeout did not end the stalled request");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    problem_envelope(status, &headers, &body, "dependency-unavailable");
+    drop(guard);
+    assert_eq!(
+        state.in_flight_permits().available_permits(),
+        crate::consumer::MAX_IN_FLIGHT_REQUESTS
+    );
+}
+
+#[test]
+fn request_timeout_exceeds_the_slowest_healthy_path() {
+    assert!(crate::consumer::REQUEST_TIMEOUT > 2 * SERVICE_LOCK_WAIT);
+}

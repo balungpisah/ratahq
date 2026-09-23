@@ -105,6 +105,13 @@ exchange, so a forged or replayed assertion is refused (`invalid-client`) withou
 service state; the staged exchange repeats every check. At most 16 exchanges are admitted at
 once; excess exchanges receive 429 `access-token-capacity-exhausted` and should back off.
 
+The listener closes a connection that does not deliver a complete request head within 10
+seconds. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two 30-second
+service-lock waits) and at most 512 run at once; beyond either bound the request receives 503
+`dependency-unavailable`. Probes (`/healthz`, `/readyz`, `/metrics`) are outside both bounds.
+A handler cut off during a durable commit leaves the service poisoned and the process exits for
+restart, as any cancellation at that point does.
+
 Before applying the supplied Kubernetes objects, the operator must create `ratahq-config`
 with key `production-consumer-v1.json`, `ratahq-genesis-plan` with key
 `genesis-plan.json`, `ratahq-custody` with keys `custody-bundle.json` and

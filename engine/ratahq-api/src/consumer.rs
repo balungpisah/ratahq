@@ -11,9 +11,10 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::StatusCode,
-    middleware,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use ratahq_service::{
@@ -47,6 +48,16 @@ pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
 /// instead of queueing unbounded work ahead of authenticated requests.
 pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
+/// Upper bound on one consumer request, including reading its body. The slowest healthy path is
+/// a Passport, dispute-state, or operation read that waits for the owning-service mutex twice
+/// (2 x `SERVICE_LOCK_WAIT`), or a command that waits once and then commits; this bound exceeds
+/// both so it cuts off stalled transfers and handlers, never a healthy one. A handler cancelled
+/// mid-commit leaves the service poisoned (fail-closed), exactly as a client disconnect does.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// Consumer requests admitted at once. Each may buffer up to `MAX_COMMAND_BODY_BYTES`, so this
+/// also bounds buffered request bodies (about 512 MiB). Excess requests are shed immediately with
+/// 503 `dependency-unavailable` rather than queued. Probes are routed outside this bound.
+pub const MAX_IN_FLIGHT_REQUESTS: usize = 512;
 
 /// Closed supported-consumer problem vocabulary. Operator-shell-only `ApiError` variants are
 /// deliberately absent. The middleware, contract checker, and mapping tests all consume this
@@ -121,6 +132,8 @@ pub struct ConsumerAppState<S: Store> {
     problem_base: security::ProblemTypeBase,
     lock_wait: Duration,
     token_exchanges: Arc<Semaphore>,
+    in_flight: Arc<Semaphore>,
+    request_timeout: Duration,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -132,6 +145,8 @@ impl<S: Store> ConsumerAppState<S> {
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait: SERVICE_LOCK_WAIT,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            request_timeout: REQUEST_TIMEOUT,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -148,6 +163,8 @@ impl<S: Store> ConsumerAppState<S> {
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait: SERVICE_LOCK_WAIT,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            request_timeout: REQUEST_TIMEOUT,
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -169,6 +186,8 @@ impl<S: Store> ConsumerAppState<S> {
             problem_base: security::ProblemTypeBase::from_public_issuer(public_issuer)?,
             lock_wait,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+            request_timeout: REQUEST_TIMEOUT,
             test_unix_now: Some(unix_now),
         })
     }
@@ -176,6 +195,17 @@ impl<S: Store> ConsumerAppState<S> {
     #[cfg(test)]
     pub(crate) fn token_exchange_permits(&self) -> Arc<Semaphore> {
         Arc::clone(&self.token_exchanges)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.in_flight)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
     }
 
     /// Acquire the owning-service mutex, then sample the trusted clock immediately before the
@@ -210,6 +240,8 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             problem_base: self.problem_base.clone(),
             lock_wait: self.lock_wait,
             token_exchanges: Arc::clone(&self.token_exchanges),
+            in_flight: Arc::clone(&self.in_flight),
+            request_timeout: self.request_timeout,
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -280,6 +312,12 @@ fn build_consumer_router<S: Store + 'static>(
             }
         })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
+        // Inside hardening and telemetry, so a shed or timed-out request is still a registered,
+        // request-id-bearing, observed problem.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            admit_request::<S>,
+        ))
         .layer(middleware::from_fn_with_state(
             state.problem_base.clone(),
             security::harden_consumer_response,
@@ -288,6 +326,21 @@ fn build_consumer_router<S: Store + 'static>(
         // problem code are exactly what the caller received.
         .layer(middleware::from_fn(telemetry::observe_request))
         .with_state(state)
+}
+
+/// Process-wide admission: shed beyond `MAX_IN_FLIGHT_REQUESTS` and bound each request by
+/// `REQUEST_TIMEOUT`, both as 503 `dependency-unavailable`.
+async fn admit_request<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(_admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
+        return ApiError::DependencyUnavailable.into_response();
+    };
+    tokio::time::timeout(state.request_timeout, next.run(request))
+        .await
+        .unwrap_or_else(|_| ApiError::DependencyUnavailable.into_response())
 }
 
 async fn exchange_token<S: Store>(
