@@ -46,6 +46,8 @@ struct ReadGate {
     release: Semaphore,
     enabled: AtomicBool,
     fail: AtomicBool,
+    /// Gate the single-row claim and operation-receipt lookups behind the same semaphores.
+    gate_row_reads: AtomicBool,
 }
 
 impl ReadGate {
@@ -55,6 +57,7 @@ impl ReadGate {
             release: Semaphore::new(0),
             enabled: AtomicBool::new(false),
             fail: AtomicBool::new(false),
+            gate_row_reads: AtomicBool::new(false),
         }
     }
 
@@ -64,6 +67,13 @@ impl ReadGate {
             .expect("Passport reads did not overlap at the store")
             .unwrap()
             .forget();
+    }
+
+    async fn hold_row_read(&self) {
+        if self.gate_row_reads.load(Ordering::SeqCst) {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
     }
 }
 
@@ -139,9 +149,12 @@ impl Store for GatedStore {
         kind: ContributionRecordKind,
         record_key: &str,
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
-        self.inner
+        let result = self
+            .inner
             .latest_contribution_record(operator, kind, record_key)
-            .await
+            .await;
+        self.gate.hold_row_read().await;
+        result
     }
     async fn first_contribution_record_in_scope(
         &self,
@@ -183,7 +196,9 @@ impl Store for GatedStore {
         operator: &OperatorPrincipal,
         operation_id: &str,
     ) -> Result<Option<OperationRecord>, StoreError> {
-        self.inner.get_operation_by_id(operator, operation_id).await
+        let result = self.inner.get_operation_by_id(operator, operation_id).await;
+        self.gate.hold_row_read().await;
+        result
     }
     async fn put_snapshot(&self, snapshot: &ObservationSnapshot) -> Result<(), StoreError> {
         self.inner.put_snapshot(snapshot).await
@@ -218,6 +233,8 @@ struct Fixture {
     gate: Arc<ReadGate>,
     clock: Arc<AtomicU64>,
     token: String,
+    manager: String,
+    onboard_operation_id: String,
 }
 
 async fn fixture() -> Fixture {
@@ -251,6 +268,7 @@ async fn fixture() -> Fixture {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let onboard_operation_id = body["result"]["operation_id"].as_str().unwrap().to_owned();
     let (status, _, body) = send(&app, request(
         "POST", "/api/v1/token",
         json!({
@@ -285,6 +303,8 @@ async fn fixture() -> Fixture {
         gate,
         clock,
         token,
+        manager,
+        onboard_operation_id,
     }
 }
 
@@ -410,4 +430,56 @@ async fn passport_http_rechecks_time_after_waiting_to_finalize() {
     let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap();
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["code"], "invalid-token");
+}
+
+/// A single-row read (dispute state or operation receipt) must not hold the owning-service lock
+/// across its store round-trip, and must reauthorize with a trusted time sampled after the fetch.
+async fn assert_row_read_releases_lock_and_reauthorizes(
+    path: String,
+    bearer: fn(&Fixture) -> String,
+) {
+    for advance_clock in [false, true] {
+        let fixture = fixture().await;
+        fixture.gate.gate_row_reads.store(true, Ordering::SeqCst);
+        let app = fixture.app.clone();
+        let token = bearer(&fixture);
+        let uri = path.replace("{operation_id}", &fixture.onboard_operation_id);
+        let read = tokio::spawn(async move {
+            send(&app, request("GET", &uri, Body::empty(), Some(&token))).await
+        });
+        fixture.gate.wait_for_reads(1).await;
+        let guard = tokio::time::timeout(DEADLINE, fixture.state.shared_service().lock())
+            .await
+            .expect("the row fetch retained the service lock");
+        drop(guard);
+        if advance_clock {
+            fixture.clock.store(NOW + 600, Ordering::SeqCst);
+        }
+        fixture.gate.release.add_permits(1);
+        let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap().unwrap();
+        if advance_clock {
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(body["code"], "invalid-token");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn dispute_state_http_read_releases_the_service_lock_during_fetch() {
+    assert_row_read_releases_lock_and_reauthorizes(
+        "/api/v1/contribution/claims/claim-concurrent/dispute-state".to_owned(),
+        |fixture| fixture.token.clone(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn operation_http_read_releases_the_service_lock_during_fetch() {
+    assert_row_read_releases_lock_and_reauthorizes(
+        "/api/v1/management/operations/{operation_id}".to_owned(),
+        |fixture| fixture.manager.clone(),
+    )
+    .await;
 }

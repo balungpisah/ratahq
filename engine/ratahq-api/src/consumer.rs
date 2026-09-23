@@ -408,10 +408,16 @@ async fn get_dispute_state<S: Store>(
     token: BearerToken,
     ApiPath(claim_id): ApiPath<String>,
 ) -> Result<Json<ratahq_service::DisputeState>, ApiError> {
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_dispute_state_read(token.expose_to_service(), &claim_id, now)
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
     let (service, now) = state.lock_for_authorized_now().await?;
     service
-        .contribution_dispute_state(token.expose_to_service(), &claim_id, now)
-        .await
+        .finalize_dispute_state_read(fetched, now)
         .map(Json)
         .map_err(map_protected_error)
 }
@@ -476,10 +482,21 @@ async fn get_operation<S: Store, T: ratahq_service::ConsumerOperationResult>(
             reason: "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
         });
     }
+    let prepared = {
+        let (service, now) = state.lock_for_authorized_now().await?;
+        service
+            .prepare_consumer_operation_read::<T>(
+                token.expose_to_service(),
+                operation_id,
+                required_scope,
+                now,
+            )
+            .map_err(map_protected_error)?
+    };
+    let fetched = prepared.fetch().await;
     let (service, now) = state.lock_for_authorized_now().await?;
     service
-        .get_consumer_operation::<T>(token.expose_to_service(), operation_id, required_scope, now)
-        .await
+        .finalize_consumer_operation_read(fetched, now)
         .map_err(map_protected_error)?
         .map(CanonicalOperationResponse::from)
         .ok_or_else(operation_not_found)

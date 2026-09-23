@@ -93,8 +93,8 @@ Do not let multiple replicas race first genesis. The supplied manifest starts on
 with `Recreate`; change that only after process-level concurrency and deployment evidence
 supports it.
 
-Passport reads release the local service mutex during SQL and bounded payload decoding, then
-resample trusted time and reauthorize before returning. Counts and page data share one database
+Passport, dispute-state, and operation-receipt reads release the local service mutex during
+SQL and bounded payload decoding, then resample trusted time and reauthorize before returning. Counts and page data share one database
 snapshot, which may precede an overlapping local lifecycle write. A snapshot newer than the
 instance's local authorization revision refuses instead of serving under stale authority.
 This is not automatic multi-replica state synchronization; a stale instance must restore current
