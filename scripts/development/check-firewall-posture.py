@@ -15,24 +15,32 @@ Host firewall (`--host`, run as root on the deployment host). The Contabo host p
 provider's cloud firewall, which no repository file describes, kept the edge private.
 `apply-edge-firewall.sh` installs the RATAHQ-EDGE chain from an allowlist. This mode reads the
 live iptables/ip6tables rules and refuses unless that chain is hooked first in INPUT and
-DOCKER-USER (and DOCKER-USER first in FORWARD), filters only the public interface, ends every edge
-port in DROP, and admits no source outside the allowlist. It also refuses any other Docker port
-published on a non-loopback address, since nothing filters it.
+DOCKER-USER (and DOCKER-USER first in FORWARD), and its rules are exactly the shapes the apply
+script generates: the exemption for every interface except the public one (the `--interface`
+given, else the IPv4 default-route interface), then per edge port the allow rules for allowlisted
+sources and one DROP, then the final RETURN. Any other rule in the chain, however harmless it
+looks, is refused: a single `-j RETURN` or `-j ACCEPT` ahead of a DROP reopens the edge. It also
+refuses any other Docker port published on a non-loopback address, since nothing filters it.
 
-External probe (`--expect-closed HOST`, run from a machine NOT on the allowlist, e.g. an operator
-workstation). Refuses if HOST accepts a TCP connection on 80 or 443.
+External probe (`--expect-closed HOST [HOST ...]`, run from a machine NOT on the allowlist, e.g.
+an operator workstation). Refuses if any HOST accepts a TCP connection on 80 or 443. Give every
+public address of the host, IPv4 and IPv6: the two families are filtered by different hooks. A
+probe that cannot be attempted (no route, e.g. no IPv6 on the vantage point) is inconclusive and
+exits 2, never EDGE_CLOSED_OK.
 
 Usage:
   python3 scripts/development/check-firewall-posture.py --self-test
   python3 scripts/development/check-firewall-posture.py --firewall sabrang-development
   sudo python3 scripts/development/check-firewall-posture.py --host \\
       [--allowlist /etc/ratahq/edge-allowlist] [--interface eth0]
-  python3 scripts/development/check-firewall-posture.py --expect-closed 154.26.135.242
+  python3 scripts/development/check-firewall-posture.py --expect-closed 154.26.135.242 \\
+      2407:3640:2268:1319::1
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import ipaddress
 import json
 import re
@@ -49,6 +57,11 @@ ALLOWED_PORTS = {"22"}
 CHAIN = "RATAHQ-EDGE"
 EDGE_PORTS = (("tcp", "80"), ("tcp", "443"), ("udp", "443"))
 DEFAULT_ALLOWLIST = "/etc/ratahq/edge-allowlist"
+# Shortest prefix an allowlist entry may have (same as apply-edge-firewall.sh). Shorter ones are
+# refused: 0.0.0.0/1 plus 128.0.0.0/1 is the whole internet without ever writing /0.
+MIN_PREFIX = {4: 8, 6: 32}
+ALLOW_COMMENT = "ratahq-edge allow"
+DENY_COMMENT = "ratahq-edge deny"
 
 
 def refusals(rules: list[dict]) -> list[str]:
@@ -79,7 +92,8 @@ def refusals(rules: list[dict]) -> list[str]:
 
 
 def parse_allowlist(text: str) -> tuple[set, list[str]]:
-    """Same rules as apply-edge-firewall.sh: exact networks, no wildcard/loopback/link-local."""
+    """Same rules as apply-edge-firewall.sh: exact networks; no wildcard, no prefix shorter than
+    MIN_PREFIX, no loopback, link-local or multicast."""
     networks: set = set()
     problems: list[str] = []
     for number, raw in enumerate(text.splitlines(), 1):
@@ -93,6 +107,15 @@ def parse_allowlist(text: str) -> tuple[set, list[str]]:
             continue
         if network.prefixlen == 0:
             problems.append(f"allowlist line {number}: {line!r} admits every source")
+            continue
+        if network.prefixlen < MIN_PREFIX[network.version]:
+            problems.append(
+                f"allowlist line {number}: {line!r} is wider than "
+                f"/{MIN_PREFIX[network.version]} (IPv{network.version})"
+            )
+            continue
+        if network.is_loopback or network.is_link_local or network.is_multicast:
+            problems.append(f"allowlist line {number}: {line!r} is not a consumer source address")
             continue
         networks.add(network)
     return networks, problems
@@ -109,13 +132,6 @@ def chain_rules(save: str, chain: str) -> list[list[str]]:
 
 def chain_exists(save: str, chain: str) -> bool:
     return any(line.startswith(f":{chain} ") for line in save.splitlines())
-
-
-def option(tokens: list[str], name: str) -> str | None:
-    for index, token in enumerate(tokens[:-1]):
-        if token == name:
-            return tokens[index + 1]
-    return None
 
 
 def is_jump_only(tokens: list[str], target: str) -> bool:
@@ -142,44 +158,69 @@ def host_family_refusals(family: int, save: str, allowed: set, interface: str) -
     elif family == 4:
         found.append(f"{tool}: DOCKER-USER does not exist; Docker is not filtering through iptables")
 
+    # The chain must be exactly what apply-edge-firewall.sh renders, in order. Every rule that is
+    # not one of those shapes is refused, whatever it matches: one `-j RETURN` or `-j ACCEPT`
+    # ahead of a DROP reopens the edge.
     rules = chain_rules(save, CHAIN)
     exemption = ["!", "-i", interface, "-j", "RETURN"]
     if rules and rules[0] == exemption:
         rules = rules[1:]
     else:
+        seen = " ".join(rules[0]) if rules else "nothing"
         found.append(
-            f"{tool}: {CHAIN} does not begin by exempting every interface except {interface}"
+            f"{tool}: {CHAIN} does not begin by exempting every interface except {interface} "
+            f"(the public interface); found {seen!r}"
         )
-
     for protocol, port in EDGE_PORTS:
-        dropped = False
-        for tokens in rules:
-            if option(tokens, "--ctorigdstport") != port or option(tokens, "-p") != protocol:
-                continue
-            if option(tokens, "--ctdir") != "ORIGINAL":
-                found.append(f"{tool}: {protocol}/{port} rule does not match the ORIGINAL direction")
-            target = option(tokens, "-j")
-            if target == "DROP" and option(tokens, "-s") is None:
-                dropped = True
-                break
-            if target == "RETURN":
-                source = option(tokens, "-s")
-                if source is None:
-                    found.append(f"{tool}: {protocol}/{port} is returned for every source")
-                    continue
-                network = ipaddress.ip_network(source, strict=False)
-                if network.prefixlen == 0:
-                    found.append(f"{tool}: {protocol}/{port} is open to {source}")
-                elif network not in allowed:
-                    found.append(f"{tool}: {protocol}/{port} admits {source}, which is not on the allowlist")
-            else:
-                found.append(f"{tool}: {protocol}/{port} has an unexpected rule {' '.join(tokens)!r}")
-        if not dropped:
-            found.append(f"{tool}: {protocol}/{port} never reaches a DROP for unlisted sources")
+        while rules and (source := allowed_source(rules[0], protocol, port)) is not None:
+            if source is False or source not in allowed:
+                found.append(
+                    f"{tool}: {protocol}/{port} admits {rules[0][1]}, which is not on the allowlist"
+                )
+            rules = rules[1:]
+        deny = edge_rule(protocol, port, DENY_COMMENT, "DROP")
+        if rules and rules[0] == deny:
+            rules = rules[1:]
+            continue
+        found.append(f"{tool}: {protocol}/{port} never reaches a DROP for unlisted sources")
+        if deny in rules:
+            # Report what stands between the allow rules and this port's DROP, then carry on.
+            index = rules.index(deny)
+            found += [f"{tool}: {CHAIN} has an unexpected rule {' '.join(t)!r}" for t in rules[:index]]
+            rules = rules[index + 1 :]
+    if rules and rules[0] == ["-j", "RETURN"]:
+        rules = rules[1:]
+    else:
+        found.append(f"{tool}: {CHAIN} does not end with the final RETURN")
+    found += [f"{tool}: {CHAIN} has an unexpected rule {' '.join(t)!r}" for t in rules]
     return found
 
 
-PUBLISHED = re.compile(r"^(?P<host>\[?[0-9a-fA-F.:]*\]?):(?P<port>\d+)->\d+/(?P<proto>tcp|udp)$")
+def edge_rule(protocol: str, port: str, comment: str, target: str) -> list[str]:
+    """One edge-port rule as iptables-save prints what apply-edge-firewall.sh renders."""
+    return [
+        "-p", protocol, "-m", "conntrack", "--ctorigdstport", port, "--ctdir", "ORIGINAL",
+        "-m", "comment", "--comment", comment, "-j", target,
+    ]
+
+
+def allowed_source(tokens: list[str], protocol: str, port: str):
+    """The source network of an exact allow rule for this port; False for an allow rule whose
+    source does not parse; None when the rule is not an allow rule for this port at all."""
+    if len(tokens) < 2 or tokens[0] != "-s":
+        return None
+    if tokens[2:] != edge_rule(protocol, port, ALLOW_COMMENT, "RETURN"):
+        return None
+    try:
+        return ipaddress.ip_network(tokens[1], strict=True)
+    except ValueError:
+        return False
+
+
+PUBLISHED = re.compile(
+    r"^(?P<host>\[?[0-9a-fA-F.:]*\]?):(?P<port>\d+)(?:-(?P<end>\d+))?"
+    r"->\d+(?:-\d+)?/(?P<proto>tcp|udp|sctp)$"
+)
 
 
 def published_refusals(ports_lines: list[str]) -> list[str]:
@@ -187,13 +228,18 @@ def published_refusals(ports_lines: list[str]) -> list[str]:
     found = []
     for line in ports_lines:
         for item in (part.strip() for part in line.split(",")):
+            if "->" not in item:
+                continue  # exposed but not published, e.g. "8890/tcp" or "9000-9001/tcp"
             match = PUBLISHED.match(item)
             if not match:
+                found.append(f"docker publishes {item!r} in a form this check does not understand")
                 continue
             host = match["host"].strip("[]")
             if host and ipaddress.ip_address(host).is_loopback:
                 continue
-            if (match["proto"], match["port"]) not in EDGE_PORTS:
+            start = int(match["port"])
+            end = int(match["end"] or start)
+            if any((match["proto"], str(port)) not in EDGE_PORTS for port in range(start, end + 1)):
                 found.append(f"docker publishes {item}, which the edge allowlist does not filter")
     return found
 
@@ -242,22 +288,39 @@ def host_check(allowlist_path: str, interface: str | None) -> int:
     return 0
 
 
-def expect_closed(host: str, timeout: float) -> int:
-    opened = []
-    for port in (80, 443):
-        try:
-            with socket.create_connection((host, port), timeout=timeout):
-                opened.append(port)
-        except OSError:
-            pass
+# A connect failing with one of these never reached the host: it proves nothing about the edge.
+UNTESTED_ERRNOS = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT}
+
+
+def expect_closed(hosts: list[str], timeout: float) -> int:
+    opened: list[str] = []
+    untested: list[str] = []
+    for host in hosts:
+        for port in (80, 443):
+            target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            try:
+                with socket.create_connection((host, port), timeout=timeout):
+                    opened.append(target)
+            except socket.gaierror as error:
+                untested.append(f"{target} ({error})")
+            except OSError as error:
+                if error.errno in UNTESTED_ERRNOS:
+                    untested.append(f"{target} ({error.strerror or error})")
     if opened:
         print(
-            f"EDGE_FIREWALL_POSTURE_REFUSED: {host} accepted TCP on {opened} from this "
+            f"EDGE_FIREWALL_POSTURE_REFUSED: accepted TCP on {opened} from this "
             f"(non-allowlisted) vantage point",
             file=sys.stderr,
         )
         return 1
-    print(f"EDGE_CLOSED_OK: {host} refused or dropped tcp/80 and tcp/443 from here")
+    if untested:
+        print(
+            f"EDGE_FIREWALL_POSTURE_INCONCLUSIVE: could not probe {untested} from here (no route); "
+            f"use a vantage point with that address family",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"EDGE_CLOSED_OK: {' '.join(hosts)} refused or dropped tcp/80 and tcp/443 from here")
     return 0
 
 
@@ -290,9 +353,10 @@ GOOD_V6 = """*filter
 :RATAHQ-EDGE - [0:0]
 -A INPUT -j RATAHQ-EDGE
 -A RATAHQ-EDGE ! -i eth0 -j RETURN
--A RATAHQ-EDGE -p tcp -m conntrack --ctorigdstport 80 --ctdir ORIGINAL -j DROP
--A RATAHQ-EDGE -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -j DROP
--A RATAHQ-EDGE -p udp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -j DROP
+-A RATAHQ-EDGE -s 2001:db8:10::/48 -p tcp -m conntrack --ctorigdstport 80 --ctdir ORIGINAL -m comment --comment "ratahq-edge allow" -j RETURN
+-A RATAHQ-EDGE -p tcp -m conntrack --ctorigdstport 80 --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP
+-A RATAHQ-EDGE -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP
+-A RATAHQ-EDGE -p udp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP
 -A RATAHQ-EDGE -j RETURN
 COMMIT
 """
@@ -312,11 +376,18 @@ def self_test() -> int:
     if refusals(clean):
         failures.append("admin-only SSH must be accepted")
 
-    allowed, problems = parse_allowlist("203.0.113.10  # raya\n\n")
-    if problems or len(allowed) != 1:
-        failures.append(f"a single-address allowlist must parse: {problems}")
+    allowed, problems = parse_allowlist("203.0.113.10  # raya\n\n2001:db8:10::/48\n")
+    if problems or len(allowed) != 2:
+        failures.append(f"an address and a /48 allowlist must parse: {problems}")
     if not parse_allowlist("0.0.0.0/0\n")[1] or not parse_allowlist("not-an-ip\n")[1]:
         failures.append("wildcard and malformed allowlist entries must be refused")
+    for entry in ("::/0", "0.0.0.0/1", "128.0.0.0/1", "10.0.0.0/7", "2000::/3", "2001:db8::/31",
+                  "127.0.0.1", "::1", "169.254.1.0/24", "fe80::/64", "224.0.0.1", "ff02::1"):
+        if not parse_allowlist(f"{entry}\n")[1]:
+            failures.append(f"allowlist entry {entry} must be refused")
+    for entry in ("10.0.0.0/8", "2001:db8::/32", "198.51.100.7", "2407:3640:2268:1319::1"):
+        if parse_allowlist(f"{entry}\n")[1]:
+            failures.append(f"allowlist entry {entry} must be accepted")
 
     good = host_family_refusals(4, GOOD_V4, allowed, "eth0") + host_family_refusals(6, GOOD_V6, allowed, "eth0")
     if good:
@@ -330,16 +401,46 @@ def self_test() -> int:
         "unlisted source": (4, GOOD_V4.replace("-s 203.0.113.10/32 -p tcp -m conntrack --ctorigdstport 443", "-s 198.51.100.7/32 -p tcp -m conntrack --ctorigdstport 443")),
         "wildcard source": (4, GOOD_V4.replace("-s 203.0.113.10/32 -p udp", "-s 0.0.0.0/0 -p udp")),
         "no drop": (4, GOOD_V4.replace('-A RATAHQ-EDGE -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP\n', "")),
-        "v6 no drop": (6, GOOD_V6.replace("-A RATAHQ-EDGE -p udp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -j DROP\n", "")),
+        "v6 no drop": (6, GOOD_V6.replace('-A RATAHQ-EDGE -p udp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP\n', "")),
     }
+    exempt = "-A RATAHQ-EDGE ! -i eth0 -j RETURN\n"
+    blanket_return = exempt + "-A RATAHQ-EDGE -j RETURN\n"
+    multiport_accept = exempt + "-A RATAHQ-EDGE -p tcp -m multiport --dports 80,443 -j ACCEPT\n"
+    deny_443 = '-A RATAHQ-EDGE -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP\n'
+    cases.update({
+        "blanket RETURN after the exemption": (4, GOOD_V4.replace(exempt, blanket_return)),
+        "multiport ACCEPT after the exemption": (4, GOOD_V4.replace(exempt, multiport_accept)),
+        "v6 blanket RETURN after the exemption": (6, GOOD_V6.replace(exempt, blanket_return)),
+        "v6 multiport ACCEPT after the exemption": (6, GOOD_V6.replace(exempt, multiport_accept)),
+        "ACCEPT between allow and drop": (4, GOOD_V4.replace(deny_443, "-A RATAHQ-EDGE -s 198.51.100.0/24 -j ACCEPT\n" + deny_443)),
+        "allow rule without ORIGINAL direction": (4, GOOD_V4.replace("-s 203.0.113.10/32 -p tcp -m conntrack --ctorigdstport 80 --ctdir ORIGINAL", "-s 203.0.113.10/32 -p tcp -m conntrack --ctorigdstport 80")),
+        "rule after the final RETURN": (4, GOOD_V4.replace("-A RATAHQ-EDGE -j RETURN\nCOMMIT", "-A RATAHQ-EDGE -j RETURN\n-A RATAHQ-EDGE -j ACCEPT\nCOMMIT")),
+        "missing final RETURN": (4, GOOD_V4.replace("-A RATAHQ-EDGE -j RETURN\nCOMMIT", "COMMIT")),
+        "v6 missing INPUT jump": (6, GOOD_V6.replace("-A INPUT -j RATAHQ-EDGE\n", "")),
+        "v6 INPUT jump not first": (6, GOOD_V6.replace("-A INPUT -j RATAHQ-EDGE\n", "-A INPUT -p tcp --dport 443 -j ACCEPT\n-A INPUT -j RATAHQ-EDGE\n")),
+        "DOCKER-USER jump not first": (4, GOOD_V4.replace("-A DOCKER-USER -j RATAHQ-EDGE\n", "-A DOCKER-USER -j RETURN\n-A DOCKER-USER -j RATAHQ-EDGE\n")),
+        "FORWARD does not start with DOCKER-USER": (4, GOOD_V4.replace("-A FORWARD -j DOCKER-USER\n", "-A FORWARD -j ACCEPT\n-A FORWARD -j DOCKER-USER\n")),
+        "missing DOCKER-USER chain": (4, GOOD_V4.replace(":DOCKER-USER - [0:0]\n", "").replace("-A DOCKER-USER -j RATAHQ-EDGE\n", "")),
+    })
     for name, (family, save) in cases.items():
-        if not host_family_refusals(family, save, allowed, "eth0"):
+        if save in (GOOD_V4, GOOD_V6):
+            failures.append(f"self-test case did not alter the fixture: {name}")
+        elif not host_family_refusals(family, save, allowed, "eth0"):
             failures.append(f"host posture must refuse: {name}")
+    # The chain filters eth0; checked against a default-route interface of eth1 it is refused.
+    if not host_family_refusals(4, GOOD_V4, allowed, "eth1"):
+        failures.append("host posture must refuse a chain that filters another interface")
 
     if published_refusals(["0.0.0.0:80->80/tcp, [::]:80->80/tcp, 0.0.0.0:443->443/tcp, 0.0.0.0:443->443/udp", "127.0.0.1:5432->5432/tcp", ""]):
         failures.append("edge ports and loopback bindings must be accepted")
     if not published_refusals(["0.0.0.0:9090->9090/tcp"]) or not published_refusals(["[::]:8890->8890/tcp"]):
         failures.append("a public non-edge published port must be refused")
+    for ranged in ("0.0.0.0:8000-8001->8000-8001/tcp", "[::]:442-443->442-443/tcp",
+                   ":::9000-9001->9000-9001/udp", "0.0.0.0:weird->80/tcp"):
+        if not published_refusals([ranged]):
+            failures.append(f"a public port range or unparsable publish must be refused: {ranged}")
+    if published_refusals(["127.0.0.1:8000-8001->8000-8001/tcp", "8890/tcp, 9000-9001/tcp"]):
+        failures.append("loopback ranges and exposed-only ports must be accepted")
 
     if failures:
         for failure in failures:
@@ -356,7 +457,8 @@ def main() -> int:
     parser.add_argument("--host", action="store_true", help="check this host's iptables edge allowlist")
     parser.add_argument("--allowlist", default=DEFAULT_ALLOWLIST)
     parser.add_argument("--interface")
-    parser.add_argument("--expect-closed", metavar="HOST")
+    parser.add_argument("--expect-closed", metavar="HOST", nargs="+",
+                        help="every public address of the host, IPv4 and IPv6")
     parser.add_argument("--timeout", type=float, default=5.0)
     args = parser.parse_args()
 
