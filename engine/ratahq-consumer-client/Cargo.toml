@@ -20,9 +20,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
+[lints]
+workspace = true

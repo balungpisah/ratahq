@@ -24,9 +24,5 @@ parking_lot = "0.12"
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
+[lints]
+workspace = true

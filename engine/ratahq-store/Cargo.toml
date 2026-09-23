@@ -16,9 +16,5 @@ thiserror.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
+[lints]
+workspace = true

@@ -99,6 +99,11 @@ cargo clippy --manifest-path engine/Cargo.toml --workspace --all-targets --all-f
 cargo check --manifest-path engine/Cargo.toml --workspace --all-targets
 ```
 
+A bare `cargo test --workspace` is not the intended full-suite entry point: the
+process-boundary tests in `ratahq-api` require `RATAHQ_PROCESS_DATABASE_URL` and fail
+closed when it is absent. The aggregate gates below provision disposable PostgreSQL
+containers and run the complete suite.
+
 One command runs the static checks plus the two documentation aggregates above
 (same steps as CI's `static-and-documentation` job):
 

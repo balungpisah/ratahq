@@ -28,9 +28,5 @@ reqwest.workspace = true
 ratahq-api = { path = "../ratahq-api" }
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
+[lints]
+workspace = true

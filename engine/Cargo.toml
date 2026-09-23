@@ -19,6 +19,13 @@ members = [
 edition = "2024"
 publish = false
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
 [workspace.dependencies]
 ratahq-engine = { path = "ratahq-engine" }
 ratahq-store = { path = "ratahq-store" }
