@@ -507,7 +507,12 @@ async fn stalled_requests_end_at_the_request_timeout() {
 
 #[test]
 fn request_timeout_exceeds_the_slowest_healthy_path() {
-    assert!(crate::consumer::REQUEST_TIMEOUT > 2 * SERVICE_LOCK_WAIT);
+    use crate::consumer::{BODY_READ_TIMEOUT, MUTATION_TIMEOUT, REQUEST_TIMEOUT};
+    // Reads: two lock waits around one bounded fetch. Writes: body arrival, one
+    // lock wait, then an owned commit. The bound must exceed both stack-ups, so
+    // it fires only on genuinely stalled requests.
+    assert!(REQUEST_TIMEOUT > 2 * SERVICE_LOCK_WAIT);
+    assert!(REQUEST_TIMEOUT > BODY_READ_TIMEOUT + SERVICE_LOCK_WAIT + MUTATION_TIMEOUT);
 }
 
 /// A body that delivers one byte and then never completes, like a 1-byte-per-80-s sender.

@@ -18,7 +18,7 @@ use ratahq_engine::{
 use ratahq_service::{
     AffectedParties, ContributionClaimEnvelope, ContributionClaimType, ContributionEvidenceKind,
     ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
-    SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
+    ServiceError, SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionPage,
@@ -53,6 +53,12 @@ struct ReadGate {
     gate_row_reads: AtomicBool,
     gate_writes: AtomicBool,
     writes: AtomicU64,
+    /// Injected latency (milliseconds) on the two claim-submission lookups, proving
+    /// they overlap instead of running sequentially. Zero disables.
+    submit_read_delay_ms: AtomicU64,
+    /// Fail both claim-submission lookups with distinct reasons, proving error
+    /// precedence and fail-closed retry.
+    fail_submit_reads: AtomicBool,
 }
 
 impl ReadGate {
@@ -65,6 +71,8 @@ impl ReadGate {
             gate_row_reads: AtomicBool::new(false),
             gate_writes: AtomicBool::new(false),
             writes: AtomicU64::new(0),
+            submit_read_delay_ms: AtomicU64::new(0),
+            fail_submit_reads: AtomicBool::new(false),
         }
     }
 
@@ -88,6 +96,13 @@ impl ReadGate {
         if self.gate_row_reads.load(Ordering::SeqCst) {
             self.entered.add_permits(1);
             self.release.acquire().await.unwrap().forget();
+        }
+    }
+
+    async fn submit_read_delay(&self) {
+        let millis = self.submit_read_delay_ms.load(Ordering::SeqCst);
+        if millis > 0 {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
         }
     }
 }
@@ -166,10 +181,16 @@ impl Store for GatedStore {
         kind: ContributionRecordKind,
         record_key: &str,
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
+        if self.gate.fail_submit_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected claim lookup failure".to_owned(),
+            });
+        }
         let result = self
             .inner
             .latest_contribution_record(operator, kind, record_key)
             .await;
+        self.gate.submit_read_delay().await;
         self.gate.hold_row_read().await;
         result
     }
@@ -179,9 +200,17 @@ impl Store for GatedStore {
         kind: ContributionRecordKind,
         scope_key: &str,
     ) -> Result<Option<StoredContributionRecord>, StoreError> {
-        self.inner
+        if self.gate.fail_submit_reads.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected subject lookup failure".to_owned(),
+            });
+        }
+        let result = self
+            .inner
             .first_contribution_record_in_scope(operator, kind, scope_key)
-            .await
+            .await;
+        self.gate.submit_read_delay().await;
+        result
     }
     async fn contribution_projection(
         &self,
@@ -307,7 +336,7 @@ async fn fixture() -> Fixture {
                 idempotency_key: "passport-concurrency-claim".to_owned(),
                 created_at_unix_seconds: NOW,
                 expected_participation_epoch: 1,
-                claim: claim(),
+                claim: claim_with_id("claim-concurrent"),
             },
             NOW,
         )
@@ -325,9 +354,9 @@ async fn fixture() -> Fixture {
     }
 }
 
-fn claim() -> TypedContributionClaim {
+fn claim_with_id(claim_id: &str) -> TypedContributionClaim {
     TypedContributionClaim {
-        claim_id: "claim-concurrent".to_owned(),
+        claim_id: claim_id.to_owned(),
         signal_type: "test:affirmation/v1".to_owned(),
         evidence_kind: ContributionEvidenceKind::HumanTestimony,
         category: ContributionClaimType::Affirmation,
@@ -499,4 +528,97 @@ async fn operation_http_read_releases_the_service_lock_during_fetch() {
         |fixture| fixture.manager.clone(),
     )
     .await;
+}
+
+/// Each claim-submission lookup sleeps 250 ms. Sequential reads would take at
+/// least 500 ms; overlapping reads take ~250 ms plus staging overhead.
+#[tokio::test]
+async fn claim_submission_overlaps_its_two_store_reads() {
+    let fixture = fixture().await;
+    fixture
+        .gate
+        .submit_read_delay_ms
+        .store(250, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    fixture
+        .state
+        .shared_service()
+        .lock()
+        .await
+        .submit_typed_claim(
+            &fixture.token,
+            SubmitTypedClaimCommand {
+                idempotency_key: "passport-concurrency-claim-two".to_owned(),
+                created_at_unix_seconds: NOW,
+                expected_participation_epoch: 1,
+                claim: claim_with_id("claim-concurrent-two"),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "claim-submission reads ran sequentially: {elapsed:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "injected read latency did not apply: {elapsed:?}"
+    );
+}
+
+/// Both submission lookups fail: the claim lookup's error wins (sequential
+/// precedence), nothing is staged or poisoned, and the identical retry after
+/// healing commits once and replays byte-identically.
+#[tokio::test]
+async fn failed_claim_reads_fail_closed_and_retry_cleanly() {
+    let fixture = fixture().await;
+    let service = fixture.state.shared_service();
+    let before = service.lock().await.revision();
+    fixture.gate.fail_submit_reads.store(true, Ordering::SeqCst);
+    let command = || SubmitTypedClaimCommand {
+        idempotency_key: "passport-concurrency-claim-retry".to_owned(),
+        created_at_unix_seconds: NOW,
+        expected_participation_epoch: 1,
+        claim: claim_with_id("claim-concurrent-retry"),
+    };
+    let error = service
+        .lock()
+        .await
+        .submit_typed_claim(&fixture.token, command(), NOW)
+        .await
+        .unwrap_err();
+    let ServiceError::DurableStateUnreadable { detail } = error else {
+        panic!("failed reads must stay opaque, got {error:?}");
+    };
+    assert_eq!(
+        detail,
+        "storage backend failed: injected claim lookup failure"
+    );
+    {
+        let guard = service.lock().await;
+        assert_eq!(guard.revision(), before);
+        assert!(!guard.is_poisoned());
+    }
+    fixture
+        .gate
+        .fail_submit_reads
+        .store(false, Ordering::SeqCst);
+    let committed = service
+        .lock()
+        .await
+        .submit_typed_claim(&fixture.token, command(), NOW)
+        .await
+        .unwrap();
+    let after = service.lock().await.revision();
+    assert_ne!(before, after);
+    let replayed = service
+        .lock()
+        .await
+        .submit_typed_claim(&fixture.token, command(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(service.lock().await.revision(), after);
+    assert_eq!(replayed.result_bytes, committed.result_bytes);
 }

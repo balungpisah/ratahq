@@ -809,22 +809,28 @@ impl<S: Store> PersistedService<S> {
             prepared.workload(),
             &prepared.command().claim.envelope.subject,
         );
-        let claim = self
-            .store
-            .latest_contribution_record(&self.operator, ContributionRecordKind::Claim, &claim_key)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?;
-        let first_subject_claim = self
-            .store
-            .first_contribution_record_in_scope(
+        // The two lookups are independent SELECTs. They run concurrently so a claim
+        // submission holds the single-writer service lock for one store round-trip
+        // instead of two. Error precedence is unchanged: a claim-lookup failure wins
+        // when both fail, exactly as the previous sequential awaits produced.
+        let (claim_outcome, subject_outcome) = join_reads(
+            self.store.latest_contribution_record(
+                &self.operator,
+                ContributionRecordKind::Claim,
+                &claim_key,
+            ),
+            self.store.first_contribution_record_in_scope(
                 &self.operator,
                 ContributionRecordKind::Claim,
                 &subject_key,
-            )
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
+            ),
+        )
+        .await;
+        let claim = claim_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+            detail: error.to_string(),
+        })?;
+        let first_subject_claim =
+            subject_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?;
         let rows = TypedClaimRows {
@@ -1098,11 +1104,14 @@ impl<S: Store> PersistedService<S> {
                 Err(error) => last_error = error.to_string(),
             }
 
-            let observed_operation = self
-                .store
-                .get_operation(&self.operator, &operation.key)
-                .await;
-            let observed_snapshot = self.store.get_service_snapshot(&self.operator).await;
+            // Independent readback probes polled concurrently. The match below keeps
+            // sequential error precedence: an operation-read failure wins when both
+            // probes fail.
+            let (observed_operation, observed_snapshot) = join_reads(
+                self.store.get_operation(&self.operator, &operation.key),
+                self.store.get_service_snapshot(&self.operator),
+            )
+            .await;
             match (observed_operation, observed_snapshot) {
                 (Ok(Some(original)), Ok(Some(found)))
                     if original == *operation
@@ -1489,6 +1498,46 @@ impl<S: Store> PersistedService<S> {
     }
 }
 
+/// Poll two independent store reads concurrently and return both outcomes.
+///
+/// This crate stays executor-agnostic (no tokio dependency outside tests), so the join
+/// is `std::pin` plus `std::future::poll_fn`: each inner future is polled every round
+/// until it completes, and the outer future stays pending until both have completed.
+/// Every pending round polls at least one incomplete inner future, which registers the
+/// waker, so no wake-up is lost and there is no busy loop. Completion order is
+/// irrelevant; callers map errors in sequential order to preserve precedence.
+async fn join_reads<A, B>(
+    first: impl std::future::Future<Output = A>,
+    second: impl std::future::Future<Output = B>,
+) -> (A, B) {
+    use std::task::Poll;
+    let mut first = std::pin::pin!(first);
+    let mut second = std::pin::pin!(second);
+    let mut first_outcome = None;
+    let mut second_outcome = None;
+    std::future::poll_fn(|context| {
+        if first_outcome.is_none()
+            && let Poll::Ready(outcome) = first.as_mut().poll(context)
+        {
+            first_outcome = Some(outcome);
+        }
+        if second_outcome.is_none()
+            && let Poll::Ready(outcome) = second.as_mut().poll(context)
+        {
+            second_outcome = Some(outcome);
+        }
+        match (first_outcome.take(), second_outcome.take()) {
+            (Some(first), Some(second)) => Poll::Ready((first, second)),
+            (first, second) => {
+                first_outcome = first;
+                second_outcome = second;
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
 async fn load_contribution_chain_head(
     store: &impl Store,
     operator: &ratahq_engine::OperatorPrincipal,
@@ -1539,5 +1588,62 @@ mod genesis_capability_tests {
         GenesisCapability::issue(bound_attempt.clone(), bound_digest.clone())
             .consume(&bound_attempt, &bound_digest)
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod join_reads_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn ready_futures_return_both_outcomes_in_order() {
+        let (first, second) = join_reads(
+            std::future::ready(Ok::<u8, u8>(1)),
+            std::future::ready(Err::<u8, u8>(2)),
+        )
+        .await;
+        assert_eq!(first, Ok(1));
+        assert_eq!(second, Err(2));
+    }
+
+    /// The first future stays pending until the second has been polled, so a
+    /// sequential `await` of the first would hang forever. Completing proves overlap.
+    #[tokio::test]
+    async fn both_futures_are_polled_before_either_completes() {
+        let first_polled = Arc::new(AtomicBool::new(false));
+        let second_polled = Arc::new(AtomicBool::new(false));
+        let second_seen = Arc::clone(&second_polled);
+        let first_flag = Arc::clone(&first_polled);
+        let first = std::future::poll_fn(move |context| {
+            first_polled.store(true, Ordering::SeqCst);
+            if second_seen.load(Ordering::SeqCst) {
+                Poll::Ready("first")
+            } else {
+                context.waker().wake_by_ref();
+                Poll::Pending
+            }
+        });
+        let first_seen = Arc::new(AtomicBool::new(false));
+        let first_was_polled = Arc::clone(&first_seen);
+        let second = std::future::poll_fn(move |_| {
+            // join_reads polls first-then-second, so the first future must already
+            // have been polled when the second sees its first poll.
+            first_was_polled.store(first_flag.load(Ordering::SeqCst), Ordering::SeqCst);
+            second_polled.store(true, Ordering::SeqCst);
+            Poll::Ready("second")
+        });
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(5), join_reads(first, second))
+                .await
+                .unwrap();
+        assert_eq!(outcome, ("first", "second"));
+        assert!(
+            first_seen.load(Ordering::SeqCst),
+            "the second future was polled before the first"
+        );
     }
 }

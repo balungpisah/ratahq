@@ -22,7 +22,7 @@ thiserror.workspace = true
 [dev-dependencies]
 parking_lot = "0.12"
 pretty_assertions.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [lints]
 workspace = true

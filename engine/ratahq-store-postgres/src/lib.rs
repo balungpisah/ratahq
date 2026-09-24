@@ -611,10 +611,23 @@ const SERVING_SESSION_BOUNDS: [(&str, &str); 3] = [
 ];
 
 /// Bound on waiting for a pooled connection (including establishing a new one), applied to
-/// serving and migration pools alike. Eight
+/// serving and migration pools alike. Sixteen
 /// connections at measured statement latency drain far faster; exhaustion by stuck sessions
 /// refuses instead of queueing callers behind them.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Serving and migration pool ceiling. Reads are lock-free SELECTs outside any
+/// transaction, so additional connections add parallel read capacity without lock
+/// interplay; writes serialize on the single owning-service mutex (one transaction at
+/// a time) plus the periodic readiness probe. Sixteen is the measured middle: eight
+/// shed reads at the 5 s acquire bound under 256-way debug saturation, while
+/// thirty-two added PostgreSQL contention that slowed healthy mid-concurrency reads.
+/// Revisit only with loopback A/B numbers, not by reasoning from the slot count.
+const POOL_MAX_CONNECTIONS: u32 = 16;
+
+/// Serving-pool connections opened eagerly at build. Kept far below the ceiling:
+/// just enough that startup and the first burst never handshake inside a request.
+const POOL_MIN_WARM_CONNECTIONS: u32 = 4;
 
 /// Whether a pool serves requests (bounded sessions) or only applies migrations. Migration DDL
 /// runs once under deployment authority with the service stopped, and SQLx serialises migrators
@@ -637,7 +650,17 @@ async fn connect_pool(
         options = options.options(SERVING_SESSION_BOUNDS);
     }
     PgPoolOptions::new()
-        .max_connections(8)
+        .max_connections(POOL_MAX_CONNECTIONS)
+        // Serving pools open four connections at build so the first concurrent
+        // burst after startup does not pay handshakes inside requests (measured
+        // loopback: first 8-read burst median 66 ms cold vs 43 ms warmed over
+        // eight alternating fresh servers). Migration pools stay lazy: one-shot
+        // DDL under deployment authority gains nothing from idle connections.
+        .min_connections(if purpose == PoolPurpose::Serving {
+            POOL_MIN_WARM_CONNECTIONS
+        } else {
+            0
+        })
         .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
         .connect_with(options)
         .await

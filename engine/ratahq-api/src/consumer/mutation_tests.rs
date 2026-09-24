@@ -395,3 +395,74 @@ async fn work_class_overload_reserves_other_class_without_weakening_global_bound
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 }
+
+/// Four concurrent token exchanges against two write slots: exactly two shed
+/// fast with 503 while the service lock is held, and the two admitted requests
+/// queue and succeed once the lock releases. Each exchange carries a fresh
+/// assertion, so no replay can confound the counts. Pins HTTP-level shed/absorb
+/// counts under real contention; production behavior is identical with 256 slots.
+#[tokio::test]
+async fn small_write_class_sheds_fast_and_absorbs_within_capacity() {
+    use crate::test_support::{MANAGEMENT_CLIENT, assertion, request, send};
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use std::time::Duration;
+    const NOW: u64 = 1_700_000_000;
+    let state = state().await.with_capacities(4, 2, 2);
+    let app = consumer_router(state.clone());
+    let guard = state.shared_service().lock().await;
+    let (completed, mut drained) = tokio::sync::mpsc::unbounded_channel();
+    let mut callers = Vec::new();
+    for _ in 0..4 {
+        let app = app.clone();
+        let completed = completed.clone();
+        callers.push(tokio::spawn(async move {
+            let (status, _, body) = send(
+                &app,
+                request(
+                    "POST",
+                    "/api/v1/token",
+                    json!({
+                        "client_id": MANAGEMENT_CLIENT,
+                        "client_assertion_type": CLIENT_ASSERTION_TYPE,
+                        "client_assertion": assertion(
+                            MANAGEMENT_CLIENT,
+                            "management-http-key",
+                            11,
+                            NOW,
+                            120,
+                        ),
+                    })
+                    .to_string(),
+                    None,
+                ),
+            )
+            .await;
+            let _ = completed.send((status, body));
+        }));
+    }
+    drop(completed);
+    // Sheds return in milliseconds; admitted requests cannot complete while the
+    // lock is held (30 s wait), so a 5 s drain separates the two deterministically.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut shed = 0;
+    while let Ok((status, body)) = drained.try_recv() {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "dependency-unavailable");
+        shed += 1;
+    }
+    assert_eq!(shed, 2);
+    drop(guard);
+    for caller in callers {
+        caller.await.unwrap();
+    }
+    let mut admitted = 0;
+    while let Ok((status, body)) = drained.try_recv() {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("access_token").is_some(), "{body}");
+        admitted += 1;
+    }
+    assert_eq!(admitted, 2);
+    state.drain_mutations().await;
+    assert_eq!(state.in_flight_permits().available_permits(), 4);
+}

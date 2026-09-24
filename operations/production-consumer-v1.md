@@ -131,9 +131,10 @@ serves one request. hyper's header-read timer also bounds the idle wait on a kep
 connection and has no separate idle timeout, so with keep-alive on, a proxy that pools backend
 connections longer than 10 seconds (Caddy's default is about 2 minutes) could send a
 non-replayable POST on a connection the process is closing and return 502. The tradeoff is one
-TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two
-30-second service-lock waits) and at most 512 run at once, partitioned into 256 GET/HEAD requests
-and 256 other requests. Exhausting either the global or class capacity returns 503
+TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
+slowest healthy write: 15-second body arrival plus a 30-second service-lock wait plus a 60-second
+owned commit, and longer than two 30-second service-lock waits for reads) and at most 512 run at once,
+partitioned into 256 GET/HEAD requests and 256 other requests. Exhausting either the global or class capacity returns 503
 `dependency-unavailable` without queueing. This reserves read capacity during write overload
 and write capacity during read overload; it is not per-tenant fairness. The request body must
 arrive within 15 seconds of admission; a body still arriving then is refused as 503
