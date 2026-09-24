@@ -1,0 +1,11 @@
+# Reconcile the per-run runner pool every 30 seconds after the previous tick finishes.
+[Unit]
+Description=RataHQ CI per-run runner controller schedule
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

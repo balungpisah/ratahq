@@ -105,7 +105,8 @@ no job containers, volumes, processes, or private-network attachment survived. T
 
 Rootless Docker with a per-job daemon or GitHub-hosted Docker-dependent gates remain alternatives
 if VM capacity is not available. Registration tokens are short-lived and are never stored in
-repository artifacts or on the persistent verification host.
+repository artifacts. Since 2026-09-24 the CI host does hold one long-lived GitHub credential,
+for the runner controller (see "Operating the pool").
 
 ## The machine screams now (added 2026-09-08)
 
@@ -195,18 +196,41 @@ be absent afterwards.
 
 ### Operating the pool
 
-Nothing on the host registers runners by itself: a registration needs a
-GitHub admin credential, which is never stored on the CI host. An operator
-with `gh` admin access runs, from a checkout:
+Owner decision 2026-09-24: the CI host runs the pool by itself. The rule that no GitHub
+credential lives on the CI host is withdrawn for this one purpose.
+
+`ratahq-ci-runner-controller.timer` runs `operations/ci/runner-controller.sh` (installed as
+`/usr/local/sbin/ratahq-ci-runner-controller`) 30 seconds after each tick ends. A tick reaps
+finished per-run runners, counts this repository's jobs waiting for a `sabrang-ci-ephemeral`
+runner, and boots the missing runners, never more than `RATAHQ_CI_MAX_RUNNERS` (default 8) live
+at once (`/etc/ratahq-ci/controller.env`). It logs one `RATAHQ_CI_CONTROLLER_TICK` line to the
+journal and stays idle (`RATAHQ_CI_CONTROLLER_IDLE`) while no token is installed.
+
+The credential is `/etc/ratahq-ci/github-token`, root-owned 0600 in a 0700 directory. Use a
+fine-grained personal access token scoped to `sabrang-mdp/ratahq` only, with repository
+permissions **Administration: read and write** (needed to mint runner registration tokens) and
+**Actions: read**, and an expiry. The controller passes it to curl through a config on stdin and
+the registration token to the bootstrap through its environment, never on a command line.
+
+**Named residual.** Every job runs with Docker, which is root-equivalent on the host, so a job can
+read this token. A stolen token can register or remove runners and change this repository's
+settings; it cannot read or push to other repositories when scoped as above. It becomes a real
+exposure under the same two triggers as the Docker residual: a second person with write access,
+or a public repository. Whoever makes either change must move the controller off the CI host
+(or to a GitHub App with a shorter-lived credential) in the same change.
+
+From a checkout, with `gh` admin access and root SSH to the CI host:
 
 ```sh
-operations/ci/pool.sh sync       # install lifecycle scripts + tool cache program on the host
-operations/ci/pool.sh up 7       # one runner per Verification job (7 jobs)
-operations/ci/pool.sh status     # runners registered, per-run units on the host
-operations/ci/pool.sh reap       # clean up every per-run runner whose job finished
+operations/ci/pool.sh sync             # install scripts, tool cache program, controller + timer
+operations/ci/pool.sh install-token    # paste the fine-grained token on stdin (never an argument)
+operations/ci/pool.sh status           # runners, per-run units, the controller's last tick
+operations/ci/pool.sh up 7             # manual boot (fallback when the controller is idle)
+operations/ci/pool.sh reap             # manual cleanup of finished per-run runners
 ```
 
-The registration token travels over SSH stdin, never in a command line.
+Rotate the token by running `install-token` again; revoke it in GitHub to stop the controller.
+Registration tokens travel over SSH stdin, never in a command line.
 `scripts/test_ci_ephemeral_runner_contract.sh` pins the model (protected-path
 refusal, wrong-`RUNNER_URL` refusal, strict cache resolution, no Rakan paths)
 and runs in the `static-and-documentation` job next to the hot-cache contract.
