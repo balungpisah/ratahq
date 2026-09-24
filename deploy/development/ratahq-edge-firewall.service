@@ -6,6 +6,11 @@
 #       /etc/systemd/system/ratahq-edge-firewall.service
 #   sudo systemctl daemon-reload && sudo systemctl enable --now ratahq-edge-firewall.service
 #
+# Policy: RATAHQ_EDGE_POLICY=open|allowlist in /etc/ratahq/edge-firewall.env (unset: allowlist).
+# The unit is the same for both: under `open` (owner decision, 2026-09-24) the script ignores
+# --allowlist, deletes any RATAHQ-EDGE chain and jump, and prints EDGE_FIREWALL_OPEN_OK. Switch by
+# editing the env file, then `systemctl restart ratahq-edge-firewall.service`.
+#
 # The host has no firewall persistence of its own: ufw is inactive, nftables.service is disabled
 # and its stock /etc/nftables.conf would `flush ruleset` (Docker's chains included), and
 # netfilter-persistent is not installed. So this unit re-applies the chain on every boot and,
@@ -22,7 +27,7 @@
 # stops or restarts, and containers can keep serving across a Docker restart, so removing the
 # chain on stop would open the edge on every Docker restart.
 [Unit]
-Description=RataHQ development edge allowlist (tcp/80, tcp/443, udp/443)
+Description=RataHQ development edge policy (tcp/80, tcp/443, udp/443)
 After=docker.service
 Requires=docker.service
 PartOf=docker.service
@@ -30,7 +35,8 @@ PartOf=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Optional: RATAHQ_EDGE_INTERFACE=eth0 pins the public interface instead of the default route.
+# Optional: RATAHQ_EDGE_INTERFACE=eth0 pins the public interface instead of the default route;
+# RATAHQ_EDGE_POLICY=open|allowlist selects the policy.
 EnvironmentFile=-/etc/ratahq/edge-firewall.env
 ExecStart=/usr/local/sbin/ratahq-apply-edge-firewall --allowlist /etc/ratahq/edge-allowlist
 
