@@ -27,6 +27,7 @@ use crate::{
     operator,
     rate_limit::RateLimiter,
     request_id::RequestId,
+    session::{LOGIN_BURST, LOGIN_REFILL_PER_SECOND, SessionTable},
     telemetry::{Level, log},
 };
 
@@ -62,6 +63,8 @@ struct StateInner {
     readiness_permit: Arc<Semaphore>,
     upstream_permits: Arc<Semaphore>,
     rate_limiter: RateLimiter,
+    login_limiter: RateLimiter,
+    sessions: SessionTable,
     trusted_proxies: Arc<TrustedProxies>,
     console: Console,
     sample_targets: Option<SampleTargets>,
@@ -126,6 +129,8 @@ impl ShellState {
                 readiness_permit: Arc::new(Semaphore::new(1)),
                 upstream_permits: Arc::new(Semaphore::new(MAX_UPSTREAM_BLOCKING_CALLS)),
                 rate_limiter: RateLimiter::new(DEMO_RATE_PER_SECOND, DEMO_RATE_BURST),
+                login_limiter: RateLimiter::new(LOGIN_REFILL_PER_SECOND, LOGIN_BURST),
+                sessions: SessionTable::new(),
                 trusted_proxies: TrustedProxies::new(trusted_proxy),
                 console: Console::new(),
                 sample_targets,
@@ -167,6 +172,15 @@ impl ShellState {
     }
     pub fn console(&self) -> &Console {
         &self.inner.console
+    }
+    pub fn sessions(&self) -> &SessionTable {
+        &self.inner.sessions
+    }
+    pub fn login_allowed(&self, ip: std::net::IpAddr) -> bool {
+        self.inner.login_limiter.allow(ip)
+    }
+    pub fn trusted_proxies(&self) -> &Arc<TrustedProxies> {
+        &self.inner.trusted_proxies
     }
     /// Shared, TTL-cached upstream sample; `None` when the operator role is disabled.
     pub(crate) async fn sample(&self) -> Option<Arc<Sample>> {
@@ -263,6 +277,21 @@ pub fn build_router(state: ShellState) -> axum::Router {
         .route("/applications", post(operator::onboard))
         .route("/operations", get(operator::operations))
         .route("/operations/{operation_id}", get(operator::operation))
+        .route(
+            "/clients/{client_id}/lifecycle",
+            post(operator::client_lifecycle),
+        )
+        .route(
+            "/client-lifecycle-operations/{operation_id}",
+            get(operator::lifecycle_operation),
+        )
+        .route("/disputes/{claim_id}", get(operator::dispute))
+        .route(
+            "/session",
+            post(operator::login)
+                .get(operator::get_session)
+                .delete(operator::logout),
+        )
         .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES));
 
     let mut router = axum::Router::new()

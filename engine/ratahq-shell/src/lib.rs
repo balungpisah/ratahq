@@ -16,4 +16,5 @@ mod extract;
 pub mod operator;
 pub mod rate_limit;
 mod request_id;
+pub mod session;
 pub mod telemetry;

@@ -1,10 +1,10 @@
 "use strict";
 
-// RataHQ operator console. Same-origin only. The operator bearer lives in this tab's
-// sessionStorage and is sent per request as an Authorization header; it never enters a URL,
-// the DOM, localStorage, or a log. Every server value is rendered with textContent.
+// RataHQ operator console. Same-origin only. The operator secret is exchanged once at
+// login for an HttpOnly session cookie; it is never stored in this tab. Mutations send
+// the per-session CSRF token from page memory as an x-csrf-token header. Every server
+// value is rendered with textContent.
 
-const TOKEN_KEY = "ratahq.operator.token";
 const POLL_MS = 5_000;
 const OPERATIONS_EVERY = 3; // ticks
 const STATUS_EVERY = 12; // ticks
@@ -58,10 +58,29 @@ const el = {
   lookupId: $("lookup-id"),
   lookupSubmit: $("lookup-submit"),
   lookupResult: $("lookup-result"),
+  lifecycleForm: $("lifecycle-form"),
+  lifecycleClient: $("lifecycle-client"),
+  lifecycleKeyId: $("lifecycle-key-id"),
+  lifecycleVerifying: $("lifecycle-verifying"),
+  lifecycleKeyFields: $("lifecycle-key-fields"),
+  lifecycleKey: $("lifecycle-key"),
+  lifecycleKeyRegen: $("lifecycle-key-regen"),
+  lifecycleSubmit: $("lifecycle-submit"),
+  lifecycleResult: $("lifecycle-result"),
+  lifecycleLookupForm: $("lifecycle-lookup-form"),
+  lifecycleLookupId: $("lifecycle-lookup-id"),
+  lifecycleLookupSubmit: $("lifecycle-lookup-submit"),
+  lifecycleLookupResult: $("lifecycle-lookup-result"),
+  disputeForm: $("dispute-form"),
+  disputeClaim: $("dispute-claim"),
+  disputeSubmit: $("dispute-submit"),
+  disputeResult: $("dispute-result"),
   rosterIdentity: $("roster-identity"),
   rosterApps: $("roster-apps"),
   confirmDialog: $("confirm-dialog"),
+  confirmHeading: $("confirm-heading"),
   confirmFacts: $("confirm-facts"),
+  confirmAccept: $("confirm-accept"),
 };
 
 const state = {
@@ -83,44 +102,21 @@ const state = {
   lastProblem: null,
   inFlight: false,
   pendingOnboard: null,
+  pendingLifecycle: null,
   attentionSignature: null,
   feedRestarted: false,
+  csrf: null,
 };
-
-// ---------------------------------------------------------------- Token custody
-
-function readToken() {
-  try {
-    return window.sessionStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function storeToken(token) {
-  try {
-    window.sessionStorage.setItem(TOKEN_KEY, token);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function forgetToken() {
-  try {
-    window.sessionStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // Storage unavailable: nothing was stored.
-  }
-}
 
 // ---------------------------------------------------------------- Transport
 
 // Every call returns a typed outcome. Problem bodies are read only as problem+json fields.
-async function api(path, { method = "GET", body, token = readToken() } = {}) {
+// Auth is the session cookie (sent automatically, same-origin); mutations also send the
+// CSRF token the session endpoints issued to page memory.
+async function api(path, { method = "GET", body } = {}) {
   const headers = { accept: "application/json" };
-  if (token) {
-    headers.authorization = `Bearer ${token}`;
+  if ((method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") && state.csrf) {
+    headers["x-csrf-token"] = state.csrf;
   }
   const init = { method, headers, cache: "no-store", credentials: "same-origin", redirect: "error" };
   if (body !== undefined) {
@@ -170,7 +166,7 @@ function classify(result) {
 }
 
 // Upstream management refusals reuse the gate's codes (401 invalid-token, 404 not-found). Before
-// locking or declaring the role absent, ask the gate itself whether this token still opens it.
+// locking or declaring the role absent, ask the gate itself whether this session still opens it.
 async function gateReaction(result) {
   const reaction = classify(result);
   if (reaction !== "unauthorized" && reaction !== "absent") return reaction;
@@ -320,9 +316,15 @@ function showView(view, message) {
 
 function lock(message) {
   stopPolling();
-  forgetToken();
+  state.csrf = null;
   resetData();
   showView("locked", message);
+}
+
+function logout() {
+  // Best effort: the cookie dies server-side when reachable; the page locks regardless.
+  void api("/operator/session", { method: "DELETE" });
+  lock("Console locked and logged out.");
 }
 
 function resetData() {
@@ -342,6 +344,9 @@ function resetData() {
   el.feed.replaceChildren();
   el.onboardResult.replaceChildren();
   el.lookupResult.replaceChildren();
+  el.lifecycleResult.replaceChildren();
+  el.lifecycleLookupResult.replaceChildren();
+  el.disputeResult.replaceChildren();
 }
 
 // ---------------------------------------------------------------- Overview
@@ -750,7 +755,7 @@ function renderOperations() {
   if (operations.length === 0) {
     el.operationsBody.replaceChildren(node("p", {
       className: "panel-empty",
-      text: "No onboarding has been submitted through this shell since it started.",
+      text: "No management writes have been submitted through this shell since it started.",
     }));
   } else {
     el.operationsBody.replaceChildren(table([
@@ -758,7 +763,8 @@ function renderOperations() {
         label: "Submitted",
         render: (op) => node("time", { text: utcTime(op.submitted_at_unix_ms), attrs: { datetime: new Date(op.submitted_at_unix_ms).toISOString(), title: utcStamp(op.submitted_at_unix_ms) } }),
       },
-      { label: "Application", mono: true, render: (op) => op.application_id },
+      { label: "Action", render: (op) => op.action || "onboard" },
+      { label: "Subject", mono: true, render: (op) => op.application_id },
       {
         label: "Outcome",
         render: (op) => node("span", { className: "state-cell" }, [dot(operationTone(op)), node("span", { text: op.code ? `${op.outcome} · ${op.code}` : op.outcome })]),
@@ -776,8 +782,13 @@ function renderOperations() {
           if (!op.operation_id) return "";
           const button = node("button", { className: "secondary-action small-action", text: "Check", attrs: { type: "button", "aria-label": `Check operation ${op.operation_id}` } });
           button.addEventListener("click", () => {
-            el.lookupId.value = op.operation_id;
-            void lookupOperation(button);
+            if (op.action === "client-lifecycle") {
+              el.lifecycleLookupId.value = op.operation_id;
+              void lookupLifecycleOperation(button);
+            } else {
+              el.lookupId.value = op.operation_id;
+              void lookupOperation(button);
+            }
           });
           return button;
         },
@@ -807,6 +818,7 @@ function renderRosterApps() {
   const operations = state.operations && Array.isArray(state.operations.operations) ? state.operations.operations : [];
   const byApp = new Map();
   for (const op of operations) {
+    if (op.action !== undefined && op.action !== "onboard") continue;
     const entry = byApp.get(op.application_id);
     if (!entry || op.submitted_at_unix_ms > entry.submitted_at_unix_ms) byApp.set(op.application_id, op);
   }
@@ -842,7 +854,7 @@ function renderProblemResult(target, heading, result) {
     ["Request", problem.requestId || result.requestId],
   ];
   if (result.status === 401 || result.status === 404) {
-    facts.push(["Source", "management upstream; the operator token is still valid"]);
+    facts.push(["Source", "management upstream; the session is still valid"]);
   }
   renderResult(target, reason === "backoff" ? "degraded" : "refused", heading, facts);
 }
@@ -865,7 +877,7 @@ async function submitOnboard(applicationId, idempotencyKey) {
     });
     const reaction = await gateReaction(result);
     if (reaction === "unauthorized") {
-      lock("The shell refused the operator token. Enter it again.");
+      lock("The session ended. Log in again.");
       return;
     }
     if (reaction === "absent") {
@@ -911,7 +923,7 @@ async function lookupOperation(trigger = el.lookupSubmit) {
       return;
     }
     if (reaction === "unauthorized") {
-      lock("The shell refused the operator token. Enter it again.");
+      lock("The session ended. Log in again.");
       return;
     }
     if (result.ok) {
@@ -924,6 +936,126 @@ async function lookupOperation(trigger = el.lookupSubmit) {
       await refreshOperations();
     } else {
       renderProblemResult(el.lookupResult, "Lookup refused", result);
+    }
+  } finally {
+    trigger.disabled = false;
+  }
+}
+
+async function submitLifecycle(pending) {
+  el.lifecycleSubmit.disabled = true;
+  el.lifecycleSubmit.setAttribute("aria-busy", "true");
+  const summary = pending.action === "rotate-key"
+    ? [["Client", pending.clientId], ["New key", pending.keyId], ["Key", pending.idempotencyKey]]
+    : [["Client", pending.clientId], ["Key", pending.idempotencyKey]];
+  renderResult(el.lifecycleResult, "degraded", "Submitting…", summary);
+  try {
+    const body = pending.action === "rotate-key"
+      ? { action: "rotate-key", key_id: pending.keyId, verifying_key: pending.verifyingKey, idempotency_key: pending.idempotencyKey }
+      : { action: "disable-authority", idempotency_key: pending.idempotencyKey };
+    const result = await api(`/operator/clients/${encodeURIComponent(pending.clientId)}/lifecycle`, {
+      method: "POST",
+      body,
+    });
+    const reaction = await gateReaction(result);
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return;
+    }
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return;
+    }
+    if (result.ok) {
+      const data = result.data;
+      const operationId = pickString(data, "operation_id") || pickString(data && data.result, "operation_id");
+      const opState = pickString(data, "state", "status") || pickString(data && data.result, "state", "status");
+      renderResult(el.lifecycleResult, "ok", "Lifecycle change accepted", [
+        ["Client", pending.clientId],
+        ["Action", pending.action],
+        ["Operation", operationId || "not reported"],
+        ["State", opState || "not reported"],
+        ["Request", result.requestId],
+      ], data);
+      el.lifecycleKey.value = randomKey();
+      if (operationId) el.lifecycleLookupId.value = operationId;
+    } else {
+      renderProblemResult(el.lifecycleResult, "Lifecycle change refused · same key kept for a safe retry", result);
+    }
+    await refreshOperations();
+    await refreshActivity();
+  } finally {
+    el.lifecycleSubmit.disabled = false;
+    el.lifecycleSubmit.removeAttribute("aria-busy");
+  }
+}
+
+async function lookupLifecycleOperation(trigger = el.lifecycleLookupSubmit) {
+  const operationId = el.lifecycleLookupId.value.trim();
+  if (!/^[0-9a-f]{64}$/.test(operationId)) {
+    renderResult(el.lifecycleLookupResult, "refused", "Not sent", [["Reason", "Operation ID must be 64 lowercase hexadecimal characters."]]);
+    el.lifecycleLookupId.focus();
+    return;
+  }
+  trigger.disabled = true;
+  try {
+    const result = await api(`/operator/client-lifecycle-operations/${operationId}`);
+    const reaction = await gateReaction(result);
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return;
+    }
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return;
+    }
+    if (result.ok) {
+      const data = result.data;
+      renderResult(el.lifecycleLookupResult, "ok", "Operation found", [
+        ["Operation", pickString(data, "operation_id") || operationId],
+        ["State", pickString(data, "state", "status") || pickString(data && data.result, "state", "status") || "not reported"],
+        ["Request", result.requestId],
+      ], data);
+      await refreshOperations();
+    } else {
+      renderProblemResult(el.lifecycleLookupResult, "Lookup refused", result);
+    }
+  } finally {
+    trigger.disabled = false;
+  }
+}
+
+async function lookupDispute(trigger = el.disputeSubmit) {
+  const claimId = el.disputeClaim.value.trim();
+  if (claimId === "") {
+    renderResult(el.disputeResult, "refused", "Not sent", [["Reason", "Enter the claim ID."]]);
+    el.disputeClaim.focus();
+    return;
+  }
+  trigger.disabled = true;
+  try {
+    const result = await api(`/operator/disputes/${encodeURIComponent(claimId)}`);
+    const reaction = await gateReaction(result);
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return;
+    }
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return;
+    }
+    if (result.ok) {
+      const data = result.data;
+      const events = Array.isArray(data.lifecycle_event_ids) ? data.lifecycle_event_ids : [];
+      renderResult(el.disputeResult, "ok", "Dispute state", [
+        ["Claim", typeof data.claim_id === "string" ? data.claim_id : claimId],
+        ["State", typeof data.state === "string" ? data.state : "not reported"],
+        ["Participation epoch", Number.isFinite(data.participation_epoch) ? String(data.participation_epoch) : "not reported"],
+        ["Lifecycle events", events.length === 0 ? "none" : events.join(", ")],
+        ["Request", result.requestId],
+      ], data);
+    } else {
+      renderProblemResult(el.disputeResult, "Lookup refused", result);
     }
   } finally {
     trigger.disabled = false;
@@ -1006,12 +1138,12 @@ async function pollOnce() {
     const reactions = all.map(classify);
 
     if (reactions.includes("unauthorized")) {
-      lock("The shell refused the operator token. Enter it again.");
+      lock("The session ended. Log in again.");
       return;
     }
     if (reactions.includes("absent")) {
       stopPolling();
-      forgetToken();
+      state.csrf = null;
       showView("absent", "The operator routes answered 404: the role is not enabled on this shell.");
       return;
     }
@@ -1070,37 +1202,70 @@ function setPaused(paused) {
 
 // ---------------------------------------------------------------- Unlock
 
-async function unlock(token, fromStorage) {
-  const result = await api("/operator/status", { token });
-  const reaction = classify(result);
-  if (reaction === "ok") {
-    if (!fromStorage && !storeToken(token)) {
-      showView("locked", "This browser blocks session storage, so the token cannot be held for this tab.");
-      return;
-    }
-    state.status = result.data;
-    showView("live");
-    renderRoster();
-    renderAttention();
-    el.onboardKey.value = el.onboardKey.value || randomKey();
-    await pollOnce();
-    schedule(state.backoffMs || POLL_MS);
-    return;
-  }
-  if (reaction === "absent") {
-    forgetToken();
-    showView("absent", "The operator routes answered 404: the role is not enabled on this shell.");
-    return;
-  }
-  if (fromStorage) forgetToken();
+function unlockProblem(result, reaction) {
   const messages = {
     unauthorized: "The shell refused this token (401 invalid-token).",
-    unreachable: "The shell could not be reached. Check the tunnel or network, then try again.",
+    unreachable: "The shell could not be reached. Check the network, then try again.",
     backoff: "The shell is busy (HTTP 429/503). Wait a few seconds, then try again.",
     protocol: "The shell sent a response this console cannot read.",
     refused: `The shell refused the request (HTTP ${result.status}${result.problem ? ` ${result.problem.code}` : ""}).`,
   };
   showView("locked", messages[reaction] || "Unlock failed.");
+}
+
+async function enterLive(status) {
+  state.status = status;
+  showView("live");
+  renderRoster();
+  renderAttention();
+  el.onboardKey.value = el.onboardKey.value || randomKey();
+  el.lifecycleKey.value = el.lifecycleKey.value || randomKey();
+  syncLifecycleKeyFields();
+  await pollOnce();
+  schedule(state.backoffMs || POLL_MS);
+}
+
+async function unlock(token) {
+  const login = await api("/operator/session", { method: "POST", body: { token } });
+  const reaction = classify(login);
+  if (reaction === "absent") {
+    showView("absent", "The operator routes answered 404: the role is not enabled on this shell.");
+    return;
+  }
+  if (!login.ok || typeof login.data.csrf_token !== "string" || login.data.csrf_token === "") {
+    unlockProblem(login, reaction);
+    return;
+  }
+  state.csrf = login.data.csrf_token;
+  const status = await api("/operator/status");
+  if (!status.ok) {
+    state.csrf = null;
+    unlockProblem(status, classify(status));
+    return;
+  }
+  await enterLive(status.data);
+}
+
+async function resume() {
+  const session = await api("/operator/session");
+  const reaction = classify(session);
+  if (reaction === "absent") {
+    showView("absent", "The operator routes answered 404: the role is not enabled on this shell.");
+    return;
+  }
+  if (!session.ok || typeof session.data.csrf_token !== "string" || session.data.csrf_token === "") {
+    state.csrf = null;
+    showView("locked");
+    return;
+  }
+  state.csrf = session.data.csrf_token;
+  const status = await api("/operator/status");
+  if (!status.ok) {
+    state.csrf = null;
+    showView("locked");
+    return;
+  }
+  await enterLive(status.data);
 }
 
 // ---------------------------------------------------------------- Events
@@ -1115,13 +1280,13 @@ el.gateForm.addEventListener("submit", (event) => {
   }
   el.gateSubmit.disabled = true;
   el.gateMessage.textContent = "";
-  void unlock(token, false).finally(() => {
+  void unlock(token).finally(() => {
     el.gateSubmit.disabled = false;
   });
 });
 
 el.lockButton.addEventListener("click", () => {
-  lock("Console locked. The token was removed from this tab.");
+  logout();
 });
 
 el.pollToggle.addEventListener("click", () => setPaused(!state.paused));
@@ -1155,6 +1320,8 @@ el.onboardForm.addEventListener("submit", (event) => {
     return;
   }
   state.pendingOnboard = { applicationId, key };
+  el.confirmHeading.textContent = "Confirm onboarding";
+  el.confirmAccept.textContent = "Onboard application";
   factList(el.confirmFacts, [
     ["Action", "POST /operator/applications"],
     ["Application", applicationId],
@@ -1166,18 +1333,95 @@ el.onboardForm.addEventListener("submit", (event) => {
 });
 
 el.confirmDialog.addEventListener("close", () => {
-  const pending = state.pendingOnboard;
+  const onboard = state.pendingOnboard;
+  const lifecycle = state.pendingLifecycle;
   state.pendingOnboard = null;
-  if (el.confirmDialog.returnValue === "confirm" && pending) {
-    void submitOnboard(pending.applicationId, pending.key);
-  } else {
-    el.onboardSubmit.focus();
+  state.pendingLifecycle = null;
+  if (el.confirmDialog.returnValue !== "confirm") {
+    (lifecycle ? el.lifecycleSubmit : el.onboardSubmit).focus();
+    return;
   }
+  if (onboard) void submitOnboard(onboard.applicationId, onboard.key);
+  if (lifecycle) void submitLifecycle(lifecycle);
 });
 
 el.lookupForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void lookupOperation();
+});
+
+function lifecycleAction() {
+  const checked = document.querySelector('input[name="lifecycle-action"]:checked');
+  return checked ? checked.value : "rotate-key";
+}
+
+function syncLifecycleKeyFields() {
+  el.lifecycleKeyFields.hidden = lifecycleAction() !== "rotate-key";
+}
+
+for (const radio of document.querySelectorAll('input[name="lifecycle-action"]')) {
+  radio.addEventListener("change", syncLifecycleKeyFields);
+}
+
+el.lifecycleKeyRegen.addEventListener("click", () => {
+  el.lifecycleKey.value = randomKey();
+});
+
+el.lifecycleForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const clientId = el.lifecycleClient.value.trim();
+  const key = el.lifecycleKey.value.trim();
+  const action = lifecycleAction();
+  if (clientId === "") {
+    renderResult(el.lifecycleResult, "refused", "Not sent", [["Reason", "Enter the client ID."]]);
+    el.lifecycleClient.focus();
+    return;
+  }
+  if (!/^[A-Za-z0-9_-]{22,128}$/.test(key)) {
+    renderResult(el.lifecycleResult, "refused", "Not sent", [["Reason", "Idempotency key must be 22–128 characters of A–Z, a–z, 0–9, - or _."]]);
+    el.lifecycleKey.focus();
+    return;
+  }
+  const pending = { clientId, action, idempotencyKey: key };
+  const facts = [
+    ["Action", `POST /operator/clients/${clientId}/lifecycle`],
+    ["Lifecycle action", action],
+    ["Client", clientId],
+  ];
+  if (action === "rotate-key") {
+    const keyId = el.lifecycleKeyId.value.trim();
+    const verifyingKey = el.lifecycleVerifying.value.trim();
+    if (keyId === "") {
+      renderResult(el.lifecycleResult, "refused", "Not sent", [["Reason", "Enter the new key ID."]]);
+      el.lifecycleKeyId.focus();
+      return;
+    }
+    if (!/^[A-Za-z0-9_-]{43}$/.test(verifyingKey)) {
+      renderResult(el.lifecycleResult, "refused", "Not sent", [["Reason", "Verifying key must be 43 unpadded base64url characters."]]);
+      el.lifecycleVerifying.focus();
+      return;
+    }
+    pending.keyId = keyId;
+    pending.verifyingKey = verifyingKey;
+    facts.push(["New key ID", keyId]);
+  }
+  facts.push(["Idempotency key", key], ["Target", "management origin (server-side)"]);
+  state.pendingLifecycle = pending;
+  el.confirmHeading.textContent = "Confirm lifecycle change";
+  el.confirmAccept.textContent = "Send lifecycle change";
+  factList(el.confirmFacts, facts);
+  el.confirmDialog.returnValue = "";
+  el.confirmDialog.showModal();
+});
+
+el.lifecycleLookupForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void lookupLifecycleOperation();
+});
+
+el.disputeForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void lookupDispute();
 });
 
 document.addEventListener("visibilitychange", () => {
@@ -1195,10 +1439,5 @@ setInterval(() => {
 // ---------------------------------------------------------------- Boot
 
 (function boot() {
-  const token = readToken();
-  if (token) {
-    void unlock(token, true);
-  } else {
-    showView("locked");
-  }
+  void resume();
 })();

@@ -444,6 +444,32 @@ button:disabled {
   line-height: 1.5;
 }
 
+fieldset.field {
+  border: 0;
+  padding: 0;
+}
+
+fieldset.field legend {
+  padding: 0;
+  margin-bottom: 0.35rem;
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-weight: 650;
+}
+
+fieldset.field .radio-row {
+  display: flex;
+  gap: 1.25rem;
+}
+
+fieldset.field .radio-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0;
+  font-weight: 500;
+}
+
 pre {
   max-height: 32rem;
   margin: 0;

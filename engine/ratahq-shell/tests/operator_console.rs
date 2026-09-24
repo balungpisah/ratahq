@@ -190,6 +190,73 @@ async fn upstream_operation(axum::extract::Path(id): axum::extract::Path<String>
         .into_response()
 }
 
+async fn upstream_lifecycle(
+    axum::extract::Path(client_id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let text = String::from_utf8_lossy(&body);
+    if client_id.contains("client-refused") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            [("content-type", "application/problem+json")],
+            Json(serde_json::json!({
+                "code": "client-lifecycle-self-refused",
+                "detail": "lifecycle refused"
+            })),
+        )
+            .into_response();
+    }
+    let action = if text.contains("disable-authority") {
+        "disable-authority"
+    } else {
+        "rotate-key"
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"result": {
+            "operation_id": OP_ID,
+            "client_id": client_id,
+            "action": action,
+            "state": "committed",
+            "idempotency_seen": headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        }})),
+    )
+        .into_response()
+}
+
+async fn upstream_lifecycle_operation(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"result": {
+            "operation_id": id,
+            "client_id": "client-one",
+            "state": "committed",
+        }})),
+    )
+        .into_response()
+}
+
+async fn upstream_dispute_state(
+    axum::extract::Path(claim_id): axum::extract::Path<String>,
+) -> Response {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "claim_id": claim_id,
+            "participation_epoch": 3,
+            "state": "admitted",
+            "lifecycle_event_ids": ["evt-one"],
+        })),
+    )
+        .into_response()
+}
+
 async fn spawn_upstream(upstream: Upstream) -> String {
     let app = Router::new()
         .route("/readyz", get(upstream_ready))
@@ -199,6 +266,18 @@ async fn spawn_upstream(upstream: Upstream) -> String {
         .route(
             "/api/v1/management/operations/{id}",
             get(upstream_operation),
+        )
+        .route(
+            "/api/v1/management/clients/{client_id}/lifecycle",
+            post(upstream_lifecycle),
+        )
+        .route(
+            "/api/v1/management/client-lifecycle-operations/{id}",
+            get(upstream_lifecycle_operation),
+        )
+        .route(
+            "/api/v1/contribution/claims/{claim_id}/dispute-state",
+            get(upstream_dispute_state),
         )
         .with_state(upstream);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -300,7 +379,10 @@ async fn every_console_endpoint_enforces_the_operator_gate() {
     let disabled_origin = spawn_upstream(Upstream::default()).await;
     let disabled = spawn_shell(disabled_origin, None).await;
     let http = client();
-    for path in CONSOLE_ENDPOINTS {
+    let mut endpoints: Vec<String> = CONSOLE_ENDPOINTS.iter().map(ToString::to_string).collect();
+    endpoints.push(format!("/operator/client-lifecycle-operations/{OP_ID}"));
+    endpoints.push("/operator/disputes/claim-abc".to_owned());
+    for path in &endpoints {
         let ok = http
             .get(format!("{shell}{path}"))
             .header("authorization", format!("Bearer {TOKEN}"))
@@ -830,6 +912,190 @@ async fn operations_history_records_onboards_and_lookup_checks() {
     assert_eq!(operator[1]["operation_id"], OP_ID);
     assert_eq!(operator[1]["request_id"], accepted_id.as_str());
     assert!(!serde_json::Value::Array(events).to_string().contains(TOKEN));
+}
+
+const VERIFYING_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+async fn lifecycle_post(
+    shell: &str,
+    client_id: &str,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let response = client()
+        .post(format!("{shell}/operator/clients/{client_id}/lifecycle"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn lifecycle_rotate_forwards_key_and_journals() {
+    let (shell, _upstream) = healthy_console().await;
+    let key = "lifecycle-idempotency-key-000001";
+    let (status, body) = lifecycle_post(
+        &shell,
+        "client-one",
+        serde_json::json!({
+            "action": "rotate-key",
+            "key_id": "key-two",
+            "verifying_key": VERIFYING_KEY,
+            "idempotency_key": key,
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["action"], "rotate-key");
+    assert_eq!(body["result"]["idempotency_seen"], key);
+
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let entries = history["operations"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["action"], "client-lifecycle");
+    assert_eq!(entries[0]["application_id"], "client-one");
+    assert_eq!(entries[0]["outcome"], "accepted");
+    assert_eq!(entries[0]["operation_id"], OP_ID);
+}
+
+#[tokio::test]
+async fn lifecycle_disable_forwards_and_refusals_journal() {
+    let (shell, _upstream) = healthy_console().await;
+    let (status, body) = lifecycle_post(
+        &shell,
+        "client-one",
+        serde_json::json!({
+            "action": "disable-authority",
+            "idempotency_key": "lifecycle-idempotency-key-000002",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["action"], "disable-authority");
+
+    let (status, refused) = lifecycle_post(
+        &shell,
+        "client-refused",
+        serde_json::json!({
+            "action": "disable-authority",
+            "idempotency_key": "lifecycle-idempotency-key-000003",
+        }),
+    )
+    .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["code"], "client-lifecycle-self-refused");
+
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let entries = history["operations"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["action"], "client-lifecycle");
+    assert_eq!(entries[0]["application_id"], "client-refused");
+    assert_eq!(entries[0]["outcome"], "refused");
+    assert_eq!(entries[0]["code"], "client-lifecycle-self-refused");
+}
+
+#[tokio::test]
+async fn lifecycle_rejects_bad_identifiers_and_keys() {
+    let (shell, _upstream) = healthy_console().await;
+    let rotate = |key_id: &str, verifying_key: &str, idempotency_key: &str| {
+        serde_json::json!({
+            "action": "rotate-key",
+            "key_id": key_id,
+            "verifying_key": verifying_key,
+            "idempotency_key": idempotency_key,
+        })
+    };
+    let good_key = "lifecycle-idempotency-key-000004";
+
+    let (status, body) = lifecycle_post(
+        &shell,
+        "-leading",
+        rotate("key-two", VERIFYING_KEY, good_key),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "malformed-request");
+
+    let (status, body) = lifecycle_post(
+        &shell,
+        "client-one",
+        rotate("trailing-", VERIFYING_KEY, good_key),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, body) = lifecycle_post(
+        &shell,
+        "client-one",
+        rotate("key-two", "too-short", good_key),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, body) =
+        lifecycle_post(&shell, "client-one", rotate("key-two", VERIFYING_KEY, "x")).await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["code"], "idempotency-key-invalid");
+
+    // Nothing journaled: every refusal above happened before any upstream write.
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    assert_eq!(history["operations"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn lifecycle_operation_lookup_updates_journal() {
+    let (shell, _upstream) = healthy_console().await;
+    let (status, _) = lifecycle_post(
+        &shell,
+        "client-one",
+        serde_json::json!({
+            "action": "disable-authority",
+            "idempotency_key": "lifecycle-idempotency-key-000005",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, read) = get_json(
+        &shell,
+        &format!("/operator/client-lifecycle-operations/{OP_ID}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["result"]["state"], "committed");
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let entry = &history["operations"][0];
+    assert_eq!(entry["last_state"], "committed");
+    assert!(entry["last_checked_at_unix_ms"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn dispute_read_forwards_claim_state() {
+    let (shell, _upstream) = healthy_console().await;
+    let (status, body) = get_json(&shell, "/operator/disputes/claim-abc").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["claim_id"], "claim-abc");
+    assert_eq!(body["participation_epoch"], 3);
+    assert_eq!(body["state"], "admitted");
+    assert_eq!(body["lifecycle_event_ids"], serde_json::json!(["evt-one"]));
+}
+
+#[tokio::test]
+async fn lifecycle_post_enforces_the_gate() {
+    let (shell, _upstream) = healthy_console().await;
+    let naked = client()
+        .post(format!("{shell}/operator/clients/client-one/lifecycle"))
+        .json(&serde_json::json!({
+            "action": "disable-authority",
+            "idempotency_key": "lifecycle-idempotency-key-000006",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(naked.status(), 401);
+    let body: serde_json::Value = naked.json().await.unwrap();
+    assert_eq!(body["code"], "invalid-token");
 }
 
 #[tokio::test]

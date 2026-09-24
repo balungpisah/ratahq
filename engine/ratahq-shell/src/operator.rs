@@ -1,10 +1,13 @@
-//! Operator-role bearer gate and handlers.
+//! Operator-role bearer gate, browser sessions, and handlers.
 //!
 //! The operator role exists only when `RATAHQ_SHELL_MANAGEMENT_BASE_URL` and
 //! `RATAHQ_SHELL_OPERATOR_TOKEN_FILE` were both set at boot. The bearer
 //! secret is compared in constant time; failures are 401 with the closed
 //! `invalid-token` code. When management is unset, every operator route is
-//! 404 `not-found` (the role does not exist).
+//! 404 `not-found` (the role does not exist). Scripts present the bearer secret;
+//! the browser console exchanges it once at `POST /operator/session` for an
+//! `HttpOnly` session cookie and sends the per-session CSRF token on mutations.
+//! A wrong CSRF token is 403 with the closed `access-denied` code.
 
 use axum::{
     Json,
@@ -12,15 +15,24 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ratahq_consumer_client::valid_consumer_identifier;
 use serde::Deserialize;
 
 use crate::{
     app::ShellState,
+    client_ip::{ClientPeer, client_key},
     config::constant_time_eq,
-    console::{ACTIVITY_CAPACITY, OPERATION_CAPACITY, extract_operation_id, extract_state},
+    console::{
+        ACTIVITY_CAPACITY, ManagementRecord, OPERATION_CAPACITY, extract_operation_id,
+        extract_state,
+    },
     error::{map_client_error, problem_response},
     extract::{ShellBody, ShellPath},
     request_id::RequestId,
+    session::{
+        CSRF_HEADER, MutationAuth, clear_session_cookie, parse_session_cookie, set_session_cookie,
+    },
 };
 
 const DEFAULT_ACTIVITY_LIMIT: usize = 100;
@@ -38,6 +50,36 @@ pub struct OnboardBody {
 struct ActivityQuery {
     after: Option<u64>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginBody {
+    token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "action", rename_all = "kebab-case")]
+enum LifecycleBody {
+    RotateKey {
+        key_id: String,
+        verifying_key: String,
+        idempotency_key: String,
+    },
+    DisableAuthority {
+        idempotency_key: String,
+    },
+}
+
+/// Shape check only (43 unpadded base64url chars decoding to 32 bytes); the API
+/// judges tail-bit canonicity and refuses the rest with a closed code.
+fn valid_verifying_key(value: &str) -> bool {
+    if value.len() != 43 {
+        return false;
+    }
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .is_ok_and(|bytes| bytes.len() == 32)
 }
 
 pub fn check_bearer(headers: &HeaderMap, expected: &[u8]) -> bool {
@@ -65,8 +107,19 @@ fn role_disabled(request_id: &RequestId) -> Response {
     )
 }
 
-/// The one operator gate: role absent is `404 not-found`; a missing or wrong bearer is
-/// `401 invalid-token`. The refusal is boxed because a `Response` is large.
+/// Shared 401 refusal for every gate.
+fn invalid_token(request_id: &RequestId) -> Response {
+    problem_response(
+        StatusCode::UNAUTHORIZED,
+        "invalid-token",
+        "operator token missing or invalid".to_owned(),
+        request_id.as_str(),
+    )
+}
+
+/// The read gate: role absent is `404 not-found`; a missing or wrong bearer, or an
+/// expired session cookie, is `401 invalid-token`. The refusal is boxed because a
+/// `Response` is large.
 fn gate(
     state: &ShellState,
     headers: &HeaderMap,
@@ -75,15 +128,50 @@ fn gate(
     let Some(expected) = state.operator_token() else {
         return Err(Box::new(role_disabled(request_id)));
     };
-    if !check_bearer(headers, expected) {
-        return Err(Box::new(problem_response(
-            StatusCode::UNAUTHORIZED,
-            "invalid-token",
-            "operator token missing or invalid".to_owned(),
-            request_id.as_str(),
-        )));
+    if check_bearer(headers, expected) {
+        return Ok(());
+    }
+    let authed = parse_session_cookie(headers).is_some_and(|id| state.sessions().validate(&id));
+    if !authed {
+        return Err(Box::new(invalid_token(request_id)));
     }
     Ok(())
+}
+
+/// The mutation gate: bearer as above, else a live session cookie plus the matching
+/// CSRF token. A dead or absent session is `401 invalid-token` (log in again);
+/// a live session with a missing or wrong CSRF token is `403 access-denied`.
+fn gate_mutation(
+    state: &ShellState,
+    headers: &HeaderMap,
+    request_id: &RequestId,
+) -> Result<(), Box<Response>> {
+    let Some(expected) = state.operator_token() else {
+        return Err(Box::new(role_disabled(request_id)));
+    };
+    if check_bearer(headers, expected) {
+        return Ok(());
+    }
+    let Some(id) = parse_session_cookie(headers) else {
+        return Err(Box::new(invalid_token(request_id)));
+    };
+    if !state.sessions().validate(&id) {
+        return Err(Box::new(invalid_token(request_id)));
+    }
+    let csrf = headers
+        .get(CSRF_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    match state.sessions().authorize_mutation(&id, csrf) {
+        MutationAuth::Allowed => Ok(()),
+        MutationAuth::NoSession => Err(Box::new(invalid_token(request_id))),
+        MutationAuth::BadCsrf => Err(Box::new(problem_response(
+            StatusCode::FORBIDDEN,
+            "access-denied",
+            "CSRF token missing or invalid".to_owned(),
+            request_id.as_str(),
+        ))),
+    }
 }
 
 pub async fn status(
@@ -265,7 +353,7 @@ pub async fn onboard(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    if let Err(refusal) = gate(&state, &headers, &request_id) {
+    if let Err(refusal) = gate_mutation(&state, &headers, &request_id) {
         return *refusal;
     }
     let Some(mgmt) = state.management_client() else {
@@ -389,6 +477,343 @@ pub async fn operation(
             request_id.as_str(),
         ),
     }
+}
+
+/// Rotate a client's key or disable its authority through the management origin.
+/// Same journaling and refusal discipline as onboarding; the idempotency key
+/// rides the upstream header so a lost response retries safely.
+pub async fn client_lifecycle(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellPath(client_id): ShellPath<String>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    if let Err(refusal) = gate_mutation(&state, &headers, &request_id) {
+        return *refusal;
+    }
+    let Some(mgmt) = state.management_client() else {
+        return role_disabled(&request_id);
+    };
+    if !valid_consumer_identifier(&client_id) {
+        return problem_response(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            "client_id is not canonical".to_owned(),
+            request_id.as_str(),
+        );
+    }
+    let parsed: Result<LifecycleBody, _> = serde_json::from_slice(&body);
+    let Ok(parsed) = parsed else {
+        return problem_response(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            "request body is not the declared shape".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let (forward, key) = match parsed {
+        LifecycleBody::RotateKey {
+            key_id,
+            verifying_key,
+            idempotency_key,
+        } => {
+            if !valid_consumer_identifier(&key_id) {
+                return problem_response(
+                    StatusCode::BAD_REQUEST,
+                    "malformed-request",
+                    "key_id is not canonical".to_owned(),
+                    request_id.as_str(),
+                );
+            }
+            if !valid_verifying_key(&verifying_key) {
+                return problem_response(
+                    StatusCode::BAD_REQUEST,
+                    "malformed-request",
+                    "verifying_key must be 43 unpadded base64url characters".to_owned(),
+                    request_id.as_str(),
+                );
+            }
+            (
+                serde_json::json!({
+                    "action": "rotate-key",
+                    "key_id": key_id,
+                    "verifying_key": verifying_key,
+                }),
+                idempotency_key,
+            )
+        }
+        LifecycleBody::DisableAuthority { idempotency_key } => (
+            serde_json::json!({"action": "disable-authority"}),
+            idempotency_key,
+        ),
+    };
+    if !crate::config::valid_idempotency_key(&key) {
+        return problem_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency-key-invalid",
+            "idempotency key is invalid".to_owned(),
+            request_id.as_str(),
+        );
+    }
+    let console = state.console();
+    let subject = client_id.clone();
+    let refuse = |status: StatusCode, code: &str, detail: String| {
+        console.record_management(ManagementRecord {
+            action: "client-lifecycle",
+            subject: &subject,
+            status: status.as_u16(),
+            code: Some(code.to_owned()),
+            request_id: request_id.as_str(),
+            operation_id: None,
+            last_state: None,
+        });
+        problem_response(status, code, detail, request_id.as_str())
+    };
+    let Ok(permit) = state.try_upstream_permit() else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "upstream request capacity is exhausted".to_owned(),
+        );
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mgmt.manage_client_lifecycle(&client_id, &forward, Some(key.as_str()))
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => {
+            console.record_management(ManagementRecord {
+                action: "client-lifecycle",
+                subject: &subject,
+                status: StatusCode::OK.as_u16(),
+                code: None,
+                request_id: request_id.as_str(),
+                operation_id: extract_operation_id(&value),
+                last_state: extract_state(&value),
+            });
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Ok(Err(error)) => {
+            let (status, code, detail) = map_client_error(error);
+            refuse(status, &code, detail)
+        }
+        Err(_) => refuse(
+            StatusCode::BAD_GATEWAY,
+            "upstream-unavailable",
+            "upstream is unavailable".to_owned(),
+        ),
+    }
+}
+
+/// Read one client-lifecycle operation through the management origin, updating
+/// the journal entry a lookup resolves.
+pub async fn lifecycle_operation(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellPath(operation_id): ShellPath<String>,
+) -> Response {
+    if let Err(refusal) = gate(&state, &headers, &request_id) {
+        return *refusal;
+    }
+    let Some(mgmt) = state.management_client() else {
+        return role_disabled(&request_id);
+    };
+    if !crate::config::valid_operation_id(&operation_id) {
+        return problem_response(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            "operation_id must be 64 lowercase hexadecimal characters".to_owned(),
+            request_id.as_str(),
+        );
+    }
+    let Ok(permit) = state.try_upstream_permit() else {
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "upstream request capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let lookup_id = operation_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mgmt.get_client_lifecycle_operation(&lookup_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => {
+            state
+                .console()
+                .record_operation_check(&operation_id, extract_state(&value));
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Ok(Err(error)) => {
+            let (status, code, detail) = map_client_error(error);
+            problem_response(status, &code, detail, request_id.as_str())
+        }
+        Err(_) => problem_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream-unavailable",
+            "upstream is unavailable".to_owned(),
+            request_id.as_str(),
+        ),
+    }
+}
+
+/// Read one claim's dispute state through the management origin. Read-only:
+/// nothing is journaled beyond the request the activity feed already records.
+pub async fn dispute(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellPath(claim_id): ShellPath<String>,
+) -> Response {
+    if let Err(refusal) = gate(&state, &headers, &request_id) {
+        return *refusal;
+    }
+    let Some(mgmt) = state.management_client() else {
+        return role_disabled(&request_id);
+    };
+    let Ok(permit) = state.try_upstream_permit() else {
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "upstream request capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mgmt.get_dispute_state(&claim_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(Err(error)) => {
+            let (status, code, detail) = map_client_error(error);
+            problem_response(status, &code, detail, request_id.as_str())
+        }
+        Err(_) => problem_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream-unavailable",
+            "upstream is unavailable".to_owned(),
+            request_id.as_str(),
+        ),
+    }
+}
+
+/// Exchange the operator secret for a session cookie. Rate-limited per client
+/// IP; a wrong secret is 401 like every other gate failure, and the secret
+/// itself is never echoed.
+pub async fn login(
+    State(state): State<ShellState>,
+    ClientPeer(peer): ClientPeer,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellBody(body): ShellBody,
+) -> Response {
+    let Some(expected) = state.operator_token() else {
+        return role_disabled(&request_id);
+    };
+    let allowed = peer.is_none_or(|addr| {
+        let key = client_key(addr.ip(), &headers, state.trusted_proxies());
+        state.login_allowed(key)
+    });
+    if !allowed {
+        return problem_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "operation-capacity-exhausted",
+            "login capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        );
+    }
+    let parsed: Result<LoginBody, _> = serde_json::from_slice(&body);
+    let Ok(parsed) = parsed else {
+        return problem_response(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            "request body is not the declared shape".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    if !constant_time_eq(parsed.token.as_bytes(), expected) {
+        return invalid_token(&request_id);
+    }
+    let Some((id, csrf)) = state.sessions().create() else {
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "session store is unavailable".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let Some(cookie) = set_session_cookie(&id) else {
+        state.sessions().destroy(&id);
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "session store is unavailable".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let mut response = (
+        StatusCode::OK,
+        Json(serde_json::json!({"csrf_token": csrf})),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(axum::http::header::SET_COOKIE, cookie);
+    response
+}
+
+/// Return the CSRF token for the presented session cookie, so a reloaded page
+/// recovers mutation rights without re-login. 401 when the session is absent.
+pub async fn get_session(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+) -> Response {
+    if state.operator_token().is_none() {
+        return role_disabled(&request_id);
+    }
+    let csrf = parse_session_cookie(&headers).and_then(|id| state.sessions().csrf_token(&id));
+    let Some(csrf) = csrf else {
+        return invalid_token(&request_id);
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"csrf_token": csrf})),
+    )
+        .into_response()
+}
+
+/// Idempotent logout: destroys the presented session if any and clears the
+/// cookie. Deliberately ungated beyond the role check: a stale cookie must
+/// still clear, and logging out is never a privilege.
+pub async fn logout(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+) -> Response {
+    if state.operator_token().is_none() {
+        return role_disabled(&request_id);
+    }
+    if let Some(id) = parse_session_cookie(&headers) {
+        state.sessions().destroy(&id);
+    }
+    let mut response = (
+        StatusCode::OK,
+        Json(serde_json::json!({"status": "logged-out"})),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(axum::http::header::SET_COOKIE, clear_session_cookie());
+    response
 }
 
 #[cfg(test)]
