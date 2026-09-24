@@ -11,7 +11,9 @@ use std::{
 };
 
 use axum::{extract::FromRequestParts, http::request::Parts};
+use sha2::{Digest, Sha256};
 
+/// Distinguishes fallback identifiers; used only if the operating-system CSPRNG is unavailable.
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 /// Correlation id for one HTTP request. Cheap to clone.
@@ -28,12 +30,28 @@ impl RequestId {
         Self(raw.into())
     }
 
-    /// Process-wide mint so concurrent shells never share an id.
+    /// A random 64-bit correlation identifier, as in `ratahq-api`'s `next_request_id`: random
+    /// rather than sequential so an unauthenticated caller cannot read the process's traffic
+    /// volume from it (the demo surface answers the internet). The counter is only a fallback
+    /// when the OS CSPRNG is unavailable, hashed with the clock so the value carries no
+    /// visible sequence.
     pub(crate) fn mint() -> Self {
-        Self::minted(format!(
-            "rqh-{:016x}",
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ))
+        let value = match getrandom::u64() {
+            Ok(value) => value,
+            Err(_) => {
+                let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos());
+                let digest = Sha256::new()
+                    .chain_update(b"ratahq-shell-request-id-fallback-v1")
+                    .chain_update(sequence.to_be_bytes())
+                    .chain_update(nanos.to_be_bytes())
+                    .finalize();
+                u64::from_be_bytes(digest[..8].try_into().unwrap_or_default())
+            }
+        };
+        Self::minted(format!("rqh-{value:016x}"))
     }
 
     pub(crate) fn unassigned() -> Self {
