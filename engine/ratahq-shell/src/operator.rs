@@ -58,17 +58,20 @@ struct LoginBody {
     token: String,
 }
 
+/// Browser lifecycle submission. Epochs are compare-and-swap expectations the operator
+/// takes from the previous result; `created_at_unix_seconds` is minted once per logical
+/// submission by the page and kept across retries so a replay is byte-identical.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, tag = "action", rename_all = "kebab-case")]
-enum LifecycleBody {
-    RotateKey {
-        key_id: String,
-        verifying_key: String,
-        idempotency_key: String,
-    },
-    DisableAuthority {
-        idempotency_key: String,
-    },
+#[serde(deny_unknown_fields)]
+struct LifecycleSubmission {
+    action: String,
+    created_at_unix_seconds: u64,
+    expected_client_epoch: u64,
+    expected_key_epoch: u64,
+    expected_grant_epoch: u64,
+    key_id: Option<String>,
+    verifying_key: Option<String>,
+    idempotency_key: String,
 }
 
 /// Shape check only (43 unpadded base64url chars decoding to 32 bytes); the API
@@ -503,7 +506,7 @@ pub async fn client_lifecycle(
             request_id.as_str(),
         );
     }
-    let parsed: Result<LifecycleBody, _> = serde_json::from_slice(&body);
+    let parsed: Result<LifecycleSubmission, _> = serde_json::from_slice(&body);
     let Ok(parsed) = parsed else {
         return problem_response(
             StatusCode::BAD_REQUEST,
@@ -512,42 +515,49 @@ pub async fn client_lifecycle(
             request_id.as_str(),
         );
     };
-    let (forward, key) = match parsed {
-        LifecycleBody::RotateKey {
-            key_id,
-            verifying_key,
-            idempotency_key,
-        } => {
+    let malformed = |detail: &str| {
+        problem_response(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            detail.to_owned(),
+            request_id.as_str(),
+        )
+    };
+    // The contract nests the action inside epoch expectations; the shell forwards the
+    // exact contract shape after checking identifiers locally for a fast refusal.
+    let inner = match parsed.action.as_str() {
+        "rotate-key" => {
+            let (Some(key_id), Some(verifying_key)) = (parsed.key_id, parsed.verifying_key) else {
+                return malformed("rotate-key needs key_id and verifying_key");
+            };
             if !valid_consumer_identifier(&key_id) {
-                return problem_response(
-                    StatusCode::BAD_REQUEST,
-                    "malformed-request",
-                    "key_id is not canonical".to_owned(),
-                    request_id.as_str(),
-                );
+                return malformed("key_id is not canonical");
             }
             if !valid_verifying_key(&verifying_key) {
-                return problem_response(
-                    StatusCode::BAD_REQUEST,
-                    "malformed-request",
-                    "verifying_key must be 43 unpadded base64url characters".to_owned(),
-                    request_id.as_str(),
-                );
+                return malformed("verifying_key must be 43 unpadded base64url characters");
             }
-            (
-                serde_json::json!({
-                    "action": "rotate-key",
-                    "key_id": key_id,
-                    "verifying_key": verifying_key,
-                }),
-                idempotency_key,
-            )
+            serde_json::json!({
+                "action": "rotate-key",
+                "key_id": key_id,
+                "verifying_key": verifying_key,
+            })
         }
-        LifecycleBody::DisableAuthority { idempotency_key } => (
-            serde_json::json!({"action": "disable-authority"}),
-            idempotency_key,
-        ),
+        "disable-authority" => {
+            if parsed.key_id.is_some() || parsed.verifying_key.is_some() {
+                return malformed("disable-authority takes no key fields");
+            }
+            serde_json::json!({"action": "disable-authority"})
+        }
+        _ => return malformed("action must be rotate-key or disable-authority"),
     };
+    let forward = serde_json::json!({
+        "created_at_unix_seconds": parsed.created_at_unix_seconds,
+        "expected_client_epoch": parsed.expected_client_epoch,
+        "expected_key_epoch": parsed.expected_key_epoch,
+        "expected_grant_epoch": parsed.expected_grant_epoch,
+        "action": inner,
+    });
+    let key = parsed.idempotency_key;
     if !crate::config::valid_idempotency_key(&key) {
         return problem_response(
             StatusCode::UNPROCESSABLE_ENTITY,

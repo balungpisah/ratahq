@@ -69,8 +69,14 @@ Caddyfile to the host, and `up -d` Caddy. The tunnel path is unaffected.
 ## Acceptance gate (Phase 1)
 
 On Contabo dev, over the established drill path: log in over TLS, confirm the session
-cookie flags, onboard a demo application, rotate and then disable its key, read the
+cookie flags, confirm the shell forwards real upstream refusals with exact codes
+(unapproved onboard `422 application-onboarding-not-approved`, repeat demo onboard `422
+application-onboarding-closed`), rotate the demo client's key to a fresh keypair and
+then back to the exact original material (epochs from each previous result), read the
 operations journal entries back, confirm a cookie-without-CSRF write is `403`, confirm
 logout invalidates the cookie, and confirm one wrong secret is `401` without locking
 out the next correct login. Pass criterion: exact problem-code accounting, zero 500s.
-Idle expiry is covered by unit tests (`session.rs`), not by waiting out 30 minutes live.
+`200` onboard and `200` disable are integration-covered only: approvals are boot-time so
+no new app can onboard live, and disabling the shared demo identity has no re-enable
+path. Idle expiry is covered by unit tests (`session.rs`), not by waiting out
+30 minutes live.

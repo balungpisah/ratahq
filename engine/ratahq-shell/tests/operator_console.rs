@@ -195,7 +195,48 @@ async fn upstream_lifecycle(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let text = String::from_utf8_lossy(&body);
+    // Mirror the contract shape: epochs plus a nested action object. A shell that
+    // forwards anything else fails its forward tests here, not live.
+    let shape_ok = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| {
+            let epochs = [
+                "expected_client_epoch",
+                "expected_key_epoch",
+                "expected_grant_epoch",
+            ]
+            .iter()
+            .all(|field| value.get(field).is_some_and(|epoch| epoch.is_u64()));
+            let created = value
+                .get("created_at_unix_seconds")
+                .is_some_and(|created| created.is_u64());
+            let inner = value.get("action")?;
+            let action_ok = match inner.get("action")?.as_str()? {
+                "rotate-key" => {
+                    inner.get("key_id").is_some_and(|id| id.is_string())
+                        && inner
+                            .get("verifying_key")
+                            .is_some_and(|key| key.is_string())
+                }
+                "disable-authority" => {
+                    inner.get("key_id").is_none() && inner.get("verifying_key").is_none()
+                }
+                _ => false,
+            };
+            Some(epochs && created && action_ok)
+        })
+        .unwrap_or(false);
+    if !shape_ok {
+        return (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/problem+json")],
+            Json(serde_json::json!({
+                "code": "malformed-request",
+                "detail": "upstream mock: lifecycle body is not the contract shape"
+            })),
+        )
+            .into_response();
+    }
     if client_id.contains("client-refused") {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -207,6 +248,7 @@ async fn upstream_lifecycle(
         )
             .into_response();
     }
+    let text = String::from_utf8_lossy(&body);
     let action = if text.contains("disable-authority") {
         "disable-authority"
     } else {
@@ -219,6 +261,9 @@ async fn upstream_lifecycle(
             "client_id": client_id,
             "action": action,
             "state": "committed",
+            "client_epoch": 1,
+            "key_epoch": 2,
+            "grant_epoch": 1,
             "idempotency_seen": headers
                 .get("idempotency-key")
                 .and_then(|v| v.to_str().ok())
@@ -945,6 +990,10 @@ async fn lifecycle_rotate_forwards_key_and_journals() {
         "client-one",
         serde_json::json!({
             "action": "rotate-key",
+            "created_at_unix_seconds": 1790269000,
+            "expected_client_epoch": 1,
+            "expected_key_epoch": 1,
+            "expected_grant_epoch": 1,
             "key_id": "key-two",
             "verifying_key": VERIFYING_KEY,
             "idempotency_key": key,
@@ -954,6 +1003,9 @@ async fn lifecycle_rotate_forwards_key_and_journals() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["action"], "rotate-key");
     assert_eq!(body["result"]["idempotency_seen"], key);
+    assert_eq!(body["result"]["client_epoch"], 1);
+    assert_eq!(body["result"]["key_epoch"], 2);
+    assert_eq!(body["result"]["grant_epoch"], 1);
 
     let (_, history) = get_json(&shell, "/operator/operations").await;
     let entries = history["operations"].as_array().unwrap();
@@ -972,6 +1024,10 @@ async fn lifecycle_disable_forwards_and_refusals_journal() {
         "client-one",
         serde_json::json!({
             "action": "disable-authority",
+            "created_at_unix_seconds": 1790269000,
+            "expected_client_epoch": 1,
+            "expected_key_epoch": 1,
+            "expected_grant_epoch": 1,
             "idempotency_key": "lifecycle-idempotency-key-000002",
         }),
     )
@@ -984,6 +1040,10 @@ async fn lifecycle_disable_forwards_and_refusals_journal() {
         "client-refused",
         serde_json::json!({
             "action": "disable-authority",
+            "created_at_unix_seconds": 1790269000,
+            "expected_client_epoch": 1,
+            "expected_key_epoch": 1,
+            "expected_grant_epoch": 1,
             "idempotency_key": "lifecycle-idempotency-key-000003",
         }),
     )
@@ -1006,6 +1066,10 @@ async fn lifecycle_rejects_bad_identifiers_and_keys() {
     let rotate = |key_id: &str, verifying_key: &str, idempotency_key: &str| {
         serde_json::json!({
             "action": "rotate-key",
+            "created_at_unix_seconds": 1790269000,
+            "expected_client_epoch": 1,
+            "expected_key_epoch": 1,
+            "expected_grant_epoch": 1,
             "key_id": key_id,
             "verifying_key": verifying_key,
             "idempotency_key": idempotency_key,
@@ -1043,6 +1107,21 @@ async fn lifecycle_rejects_bad_identifiers_and_keys() {
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["code"], "idempotency-key-invalid");
 
+    let (status, body) = lifecycle_post(
+        &shell,
+        "client-one",
+        serde_json::json!({
+            "action": "disable-authority",
+            "created_at_unix_seconds": 1790269000,
+            "expected_client_epoch": 1,
+            "expected_grant_epoch": 1,
+            "idempotency_key": good_key,
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "malformed-request");
+
     // Nothing journaled: every refusal above happened before any upstream write.
     let (_, history) = get_json(&shell, "/operator/operations").await;
     assert_eq!(history["operations"].as_array().unwrap().len(), 0);
@@ -1056,6 +1135,10 @@ async fn lifecycle_operation_lookup_updates_journal() {
         "client-one",
         serde_json::json!({
             "action": "disable-authority",
+            "created_at_unix_seconds": 1790269000,
+            "expected_client_epoch": 1,
+            "expected_key_epoch": 1,
+            "expected_grant_epoch": 1,
             "idempotency_key": "lifecycle-idempotency-key-000005",
         }),
     )
@@ -1092,6 +1175,10 @@ async fn lifecycle_post_enforces_the_gate() {
         .post(format!("{shell}/operator/clients/client-one/lifecycle"))
         .json(&serde_json::json!({
             "action": "disable-authority",
+            "created_at_unix_seconds": 1790269000,
+            "expected_client_epoch": 1,
+            "expected_key_epoch": 1,
+            "expected_grant_epoch": 1,
             "idempotency_key": "lifecycle-idempotency-key-000006",
         }))
         .send()

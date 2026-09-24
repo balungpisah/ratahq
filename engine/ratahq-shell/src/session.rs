@@ -269,9 +269,11 @@ mod tests {
         assert!(!table.validate("not-base64!!!"));
         assert!(!table.validate(&encode(&[7_u8; 16])));
         let (id, _) = table.create().unwrap();
+        // Tamper the first character: all six of its bits are significant, unlike the
+        // low bits of the final character of an unpadded encoding.
         let mut tampered = id.clone();
-        tampered.pop();
-        tampered.push(if tampered.ends_with('A') { 'B' } else { 'A' });
+        let first = tampered.remove(0);
+        tampered.insert(0, if first == 'A' { 'B' } else { 'A' });
         assert!(!table.validate(&tampered));
     }
 

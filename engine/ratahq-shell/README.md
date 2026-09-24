@@ -193,9 +193,13 @@ container is recognized. It is never inferred from "any private address".
   re-issues the CSRF token for a live cookie; `DELETE /operator/session` logs out. Login is
   per-IP rate-limited (burst 5, one per minute); sessions idle-expire after 30 minutes and
   absolute-expire after 12 hours.
-- `POST /operator/clients/{client_id}/lifecycle`: `{"action":"rotate-key","key_id",\
-  "verifying_key","idempotency_key"}` or `{"action":"disable-authority","idempotency_key"}`;
-  journaled like onboarding with action `client-lifecycle`.
+- `POST /operator/clients/{client_id}/lifecycle`: `{"action":"rotate-key",\
+  "created_at_unix_seconds","expected_client_epoch","expected_key_epoch",\
+  "expected_grant_epoch","key_id","verifying_key","idempotency_key"}` or `{"action":\
+  "disable-authority","created_at_unix_seconds","expected_*_epoch","idempotency_key"}`;
+  journaled like onboarding with action `client-lifecycle`. Epochs are compare-and-swap
+  expectations from the previous result; `created_at_unix_seconds` is minted once per
+  logical submission and kept across retries so a replay is byte-identical.
 - `GET /operator/client-lifecycle-operations/{operation_id}`: lifecycle operation lookup; stamps
   matching history entries like the management lookup.
 - `GET /operator/disputes/{claim_id}`: claim dispute state, minted with the contribution

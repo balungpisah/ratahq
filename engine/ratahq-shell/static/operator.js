@@ -60,6 +60,10 @@ const el = {
   lookupResult: $("lookup-result"),
   lifecycleForm: $("lifecycle-form"),
   lifecycleClient: $("lifecycle-client"),
+  lifecycleEpochClient: $("lifecycle-epoch-client"),
+  lifecycleEpochKey: $("lifecycle-epoch-key"),
+  lifecycleEpochGrant: $("lifecycle-epoch-grant"),
+  lifecycleCreated: $("lifecycle-created"),
   lifecycleKeyId: $("lifecycle-key-id"),
   lifecycleVerifying: $("lifecycle-verifying"),
   lifecycleKeyFields: $("lifecycle-key-fields"),
@@ -950,9 +954,18 @@ async function submitLifecycle(pending) {
     : [["Client", pending.clientId], ["Key", pending.idempotencyKey]];
   renderResult(el.lifecycleResult, "degraded", "Submitting…", summary);
   try {
-    const body = pending.action === "rotate-key"
-      ? { action: "rotate-key", key_id: pending.keyId, verifying_key: pending.verifyingKey, idempotency_key: pending.idempotencyKey }
-      : { action: "disable-authority", idempotency_key: pending.idempotencyKey };
+    const body = {
+      action: pending.action,
+      created_at_unix_seconds: pending.created,
+      expected_client_epoch: pending.epochs.client,
+      expected_key_epoch: pending.epochs.key,
+      expected_grant_epoch: pending.epochs.grant,
+      idempotency_key: pending.idempotencyKey,
+    };
+    if (pending.action === "rotate-key") {
+      body.key_id = pending.keyId;
+      body.verifying_key = pending.verifyingKey;
+    }
     const result = await api(`/operator/clients/${encodeURIComponent(pending.clientId)}/lifecycle`, {
       method: "POST",
       body,
@@ -968,16 +981,20 @@ async function submitLifecycle(pending) {
     }
     if (result.ok) {
       const data = result.data;
-      const operationId = pickString(data, "operation_id") || pickString(data && data.result, "operation_id");
-      const opState = pickString(data, "state", "status") || pickString(data && data.result, "state", "status");
+      const inner = (data && data.result) || {};
+      const operationId = pickString(data, "operation_id") || pickString(inner, "operation_id");
+      const opState = pickString(data, "state", "status") || pickString(inner, "state", "status");
+      const epoch = (name) => (Number.isInteger(inner[name]) ? String(inner[name]) : "not reported");
       renderResult(el.lifecycleResult, "ok", "Lifecycle change accepted", [
         ["Client", pending.clientId],
         ["Action", pending.action],
         ["Operation", operationId || "not reported"],
         ["State", opState || "not reported"],
+        ["Epochs now", `client ${epoch("client_epoch")} · key ${epoch("key_epoch")} · grant ${epoch("grant_epoch")}`],
         ["Request", result.requestId],
       ], data);
       el.lifecycleKey.value = randomKey();
+      el.lifecycleCreated.value = "";
       if (operationId) el.lifecycleLookupId.value = operationId;
     } else {
       renderProblemResult(el.lifecycleResult, "Lifecycle change refused · same key kept for a safe retry", result);
@@ -1365,7 +1382,18 @@ for (const radio of document.querySelectorAll('input[name="lifecycle-action"]'))
 
 el.lifecycleKeyRegen.addEventListener("click", () => {
   el.lifecycleKey.value = randomKey();
+  el.lifecycleCreated.value = "";
 });
+
+function readEpoch(input, label) {
+  const raw = input.value.trim();
+  if (!/^[0-9]{1,19}$/.test(raw)) {
+    renderResult(el.lifecycleResult, "refused", "Not sent", [["Reason", `${label} epoch must be a non-negative integer.`]]);
+    input.focus();
+    return null;
+  }
+  return Number(raw);
+}
 
 el.lifecycleForm.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -1377,16 +1405,34 @@ el.lifecycleForm.addEventListener("submit", (event) => {
     el.lifecycleClient.focus();
     return;
   }
+  const clientEpoch = readEpoch(el.lifecycleEpochClient, "Client");
+  if (clientEpoch === null) return;
+  const keyEpoch = readEpoch(el.lifecycleEpochKey, "Key");
+  if (keyEpoch === null) return;
+  const grantEpoch = readEpoch(el.lifecycleEpochGrant, "Grant");
+  if (grantEpoch === null) return;
   if (!/^[A-Za-z0-9_-]{22,128}$/.test(key)) {
     renderResult(el.lifecycleResult, "refused", "Not sent", [["Reason", "Idempotency key must be 22–128 characters of A–Z, a–z, 0–9, - or _."]]);
     el.lifecycleKey.focus();
     return;
   }
-  const pending = { clientId, action, idempotencyKey: key };
+  // Minted once per logical submission and kept across retries, like the key: a replay
+  // must be byte-identical, and created_at is part of the fingerprinted body.
+  if (el.lifecycleCreated.value === "") {
+    el.lifecycleCreated.value = String(Math.floor(Date.now() / 1000));
+  }
+  const pending = {
+    clientId,
+    action,
+    idempotencyKey: key,
+    created: Number(el.lifecycleCreated.value),
+    epochs: { client: clientEpoch, key: keyEpoch, grant: grantEpoch },
+  };
   const facts = [
     ["Action", `POST /operator/clients/${clientId}/lifecycle`],
     ["Lifecycle action", action],
     ["Client", clientId],
+    ["Expected epochs", `client ${clientEpoch} · key ${keyEpoch} · grant ${grantEpoch}`],
   ];
   if (action === "rotate-key") {
     const keyId = el.lifecycleKeyId.value.trim();
