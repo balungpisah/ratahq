@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline T02 contract: Caddyfile matchers vs current contribution/passport/demo routes.
+"""Offline T02 contract: Caddyfile matchers vs current contribution/passport/demo/operator routes.
 
 Static checks derive API routes from OpenAPI. Docker is required for a disposable
 proxy built from the committed Caddyfile handlers and exercised against mock
@@ -27,7 +27,7 @@ CADDYFILE = ROOT / "deploy" / "development" / "Caddyfile"
 OPENAPI = ROOT / "api" / "production-consumer-v1" / "openapi.json"
 
 # Source of truth: engine/ratahq-shell/src/app.rs build_router, with /demo nesting.
-# Operator routes are intentionally excluded from the browser edge.
+# Operator routes are excluded from the demo site; they live on the operator site.
 SHELL_ROUTES = (
     ("GET", "/"),
     ("GET", "/static/app.js"),
@@ -38,6 +38,44 @@ SHELL_ROUTES = (
     ("POST", "/demo/contribution/lifecycle-events"),
     ("GET", "/demo/contribution/claims/{claim_id}/dispute-state"),
     ("GET", "/demo/passport/subjects/{subject}/projection"),
+)
+# Source of truth: the same build_router, operator side. The operator site forwards
+# only the console document, its two static assets, probes, and /operator/* JSON.
+OPERATOR_ROUTES = (
+    ("GET", "/operator"),
+    ("GET", "/static/operator.js"),
+    ("GET", "/static/app.css"),
+    ("GET", "/healthz"),
+    ("GET", "/readyz"),
+    ("GET", "/operator/session"),
+    ("POST", "/operator/session"),
+    ("DELETE", "/operator/session"),
+    ("GET", "/operator/status"),
+    ("GET", "/operator/readiness"),
+    ("GET", "/operator/traffic"),
+    ("GET", "/operator/alerts"),
+    ("GET", "/operator/activity"),
+    ("GET", "/operator/operations"),
+    ("GET", "/operator/operations/{operation_id}"),
+    ("POST", "/operator/applications"),
+    ("POST", "/operator/clients/{client_id}/lifecycle"),
+    ("GET", "/operator/client-lifecycle-operations/{operation_id}"),
+    ("GET", "/operator/disputes/{claim_id}"),
+)
+# Concrete operator paths denied on the API and demo sites.
+OPERATOR_DENY_PATHS = (
+    "/operator",
+    "/operator/session",
+    "/operator/status",
+    "/operator/readiness",
+    "/operator/traffic",
+    "/operator/alerts",
+    "/operator/activity",
+    "/operator/applications",
+    "/operator/operations/contract-id",
+    "/operator/clients/contract-id/lifecycle",
+    "/operator/client-lifecycle-operations/contract-id",
+    "/operator/disputes/contract-id",
 )
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
 
@@ -129,15 +167,24 @@ def parse_site_blocks(text: str) -> list[tuple[str, str]]:
             fail("Caddyfile site block is unclosed")
         if not started:
             fail("Caddyfile has content outside a site block")
-    if len(blocks) != 2:
-        fail(f"expected two Caddy site blocks, found {len(blocks)}")
+    if len(blocks) != 3:
+        fail(f"expected three Caddy site blocks, found {len(blocks)}")
     return blocks
 
 
-def site_named(blocks: list[tuple[str, str]], *, shell: bool) -> str:
-    matches = [inner for addr, inner in blocks if ("shell." in addr) is shell]
+def site_named(blocks: list[tuple[str, str]], *, site: str) -> str:
+    if site == "shell":
+        matches = [inner for addr, inner in blocks if "shell." in addr]
+    elif site == "operator":
+        matches = [inner for addr, inner in blocks if "operator." in addr]
+    else:
+        matches = [
+            inner
+            for addr, inner in blocks
+            if "shell." not in addr and "operator." not in addr
+        ]
     if len(matches) != 1:
-        fail("could not distinguish API and shell Caddy sites")
+        fail("could not distinguish API, shell, and operator Caddy sites")
     return matches[0]
 
 
@@ -213,11 +260,13 @@ def proxy_rules(inner: str, upstream: str) -> list[tuple[set[str], re.Pattern[st
 
 def static_caddy_contract() -> None:
     blocks = parse_site_blocks(read(CADDYFILE))
-    for shell, upstream, routes in (
-        (False, "ratahq:8791", api_routes()),
-        (True, "shell:8890", SHELL_ROUTES),
+    operator_paths = {path for _, path in OPERATOR_ROUTES}
+    for site, upstream, routes in (
+        ("api", "ratahq:8791", api_routes()),
+        ("shell", "shell:8890", SHELL_ROUTES),
+        ("operator", "ratahq:8890", OPERATOR_ROUTES),
     ):
-        rules = proxy_rules(site_named(blocks, shell=shell), upstream)
+        rules = proxy_rules(site_named(blocks, site=site), upstream)
 
         def matches(method: str, path: str) -> bool:
             return any(method in methods and pattern.search(path) for methods, pattern in rules)
@@ -232,7 +281,7 @@ def static_caddy_contract() -> None:
                     fail(f"{upstream} forwards unsupported {other} {template}")
 
         denied = [
-            "/metrics", "/operator", "/operator/status", "/demo/trust",
+            "/metrics", "/demo/trust",
             "/demo/trust/operations", "/demo/trust/operations/0",
             "/api/v1/trust/operations", "/api/v1/trust/operations/0",
             "/not-a-route", "/demo/not-a-route", "/api/v1/not-a-route",
@@ -242,10 +291,19 @@ def static_caddy_contract() -> None:
             "/api/v1/contribution/claims//dispute-state",
         ]
         denied.extend(example_path(path) for _, path in api_routes(management=True))
-        if shell:
+        if site == "shell":
             denied.extend(example_path(path) for _, path in api_routes())
-        else:
+            denied.extend(OPERATOR_DENY_PATHS)
+        elif site == "api":
             denied.extend(example_path(path) for _, path in SHELL_ROUTES if path.startswith("/demo/"))
+            denied.extend(OPERATOR_DENY_PATHS)
+        else:
+            denied.extend(example_path(path) for _, path in api_routes())
+            denied.extend(
+                example_path(path)
+                for _, path in SHELL_ROUTES
+                if path not in operator_paths
+            )
         for path in denied:
             for method in HTTP_METHODS:
                 if matches(method, path):
@@ -300,6 +358,18 @@ class MockHandler(BaseHTTPRequestHandler):
         self._reply()
 
     def do_OPTIONS(self) -> None:
+        self._record()
+        self._reply()
+
+    def do_DELETE(self) -> None:
+        self._record()
+        self._reply()
+
+    def do_PUT(self) -> None:
+        self._record()
+        self._reply()
+
+    def do_PATCH(self) -> None:
         self._record()
         self._reply()
 
@@ -391,8 +461,10 @@ def http_caddy_contract() -> None:
 
     api_mock, api_hits, api_up_port = start_mock("ratahq")
     shell_mock, shell_hits, shell_up_port = start_mock("shell")
+    operator_mock, operator_hits, operator_up_port = start_mock("operator")
     api_edge = free_port()
     shell_edge = free_port()
+    operator_edge = free_port()
     tmp = Path(tempfile.mkdtemp(prefix="ratahq-edge-contract-"))
     test_caddy = tmp / "Caddyfile"
     proc: subprocess.Popen[bytes] | None = None
@@ -409,7 +481,16 @@ def http_caddy_contract() -> None:
                 "reverse_proxy shell:8890",
                 f"reverse_proxy host.docker.internal:{shell_up_port}",
             )
-            listen = shell_edge if "shell." in address else api_edge
+            inner = inner.replace(
+                "reverse_proxy ratahq:8890",
+                f"reverse_proxy host.docker.internal:{operator_up_port}",
+            )
+            if "operator." in address:
+                listen = operator_edge
+            elif "shell." in address:
+                listen = shell_edge
+            else:
+                listen = api_edge
             rendered.append(f"http://:{listen} {{\n{inner}\n}}\n")
         test_caddy.write_text("\n".join(rendered), encoding="utf-8")
 
@@ -423,6 +504,8 @@ def http_caddy_contract() -> None:
                 f"127.0.0.1:{api_edge}:{api_edge}",
                 "-p",
                 f"127.0.0.1:{shell_edge}:{shell_edge}",
+                "-p",
+                f"127.0.0.1:{operator_edge}:{operator_edge}",
                 "-v",
                 f"{test_caddy}:/etc/caddy/Caddyfile:ro",
                 "caddy:2.10-alpine",
@@ -432,6 +515,7 @@ def http_caddy_contract() -> None:
         )
         wait_http("127.0.0.1", api_edge, "/healthz", proc=proc)
         wait_http("127.0.0.1", shell_edge, "/healthz", proc=proc)
+        wait_http("127.0.0.1", operator_edge, "/healthz", proc=proc)
 
         # Send the client wire form (colon kept, slashes as %2F). Go/Caddy decode
         # %2F for matching; do not send a raw `scheme://` request-target.
@@ -520,6 +604,54 @@ def http_caddy_contract() -> None:
             if shell_hits:
                 fail(f"shell mock was reached for denied {method} {path}: {shell_hits!r}")
 
+        operator_allow = request_cases(OPERATOR_ROUTES)
+        for method, path, body in operator_allow:
+            operator_hits.clear()
+            status, headers, payload = raw_request(
+                "127.0.0.1", operator_edge, method, path, body
+            )
+            if status == 404:
+                fail(f"operator edge 404 for allowlisted {method} {path}: {payload!r}")
+            if not operator_hits:
+                fail(
+                    f"operator mock was not reached for {method} {path} (status {status}, "
+                    f"upstream={headers.get('x-mock-upstream')})"
+                )
+
+        operator_deny = [
+            ("POST", "/demo/trust/operations", b"{}"),
+            ("GET", "/demo/trust/operations/" + ("0" * 64), None),
+            ("GET", "/", None),
+            ("GET", "/static/app.js", None),
+            ("POST", "/static/operator.js", b"{}"),
+            ("POST", "/operator", b"{}"),
+            ("GET", "/operator/", None),
+            ("PUT", "/operator/session", b"{}"),
+            ("OPTIONS", "/operator/session", None),
+            ("GET", "/operator/applications", None),
+            ("POST", "/operator/status", b"{}"),
+            ("DELETE", "/operator/operations/" + ("0" * 64), None),
+            ("GET", "/operator/clients/x/lifecycle", None),
+            ("POST", "/operator/disputes/x", b"{}"),
+            ("GET", "/metrics", None),
+            ("GET", "/api/v1/token", None),
+            ("POST", "/api/v1/token", b"{}"),
+            ("POST", "/api/v1/management/applications", b"{}"),
+            ("POST", "/demo/contribution/typed-claims", b"{}"),
+            ("GET", "/demo/passport/subjects/x/projection", None),
+        ]
+        for method, path, body in operator_deny:
+            operator_hits.clear()
+            status, _headers, payload = raw_request(
+                "127.0.0.1", operator_edge, method, path, body
+            )
+            if status != 404:
+                fail(
+                    f"operator edge should deny {method} {path} with 404, got {status}: {payload!r}"
+                )
+            if operator_hits:
+                fail(f"operator mock was reached for denied {method} {path}: {operator_hits!r}")
+
         oversized = b"a" * 1_048_577
         api_hits.clear()
         status, _headers, _payload = raw_request(
@@ -539,6 +671,7 @@ def http_caddy_contract() -> None:
                 proc.wait(timeout=5)
         api_mock.shutdown()
         shell_mock.shutdown()
+        operator_mock.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
 
 

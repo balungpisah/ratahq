@@ -1105,6 +1105,12 @@ fn is_loopback_host(url: &Url) -> bool {
     }
 }
 
+/// Canonical consumer-identifier grammar (client, key, and application ids), shared with
+/// the service so shells and CLIs fail fast on the same rule the API enforces.
+pub fn valid_consumer_identifier(value: &str) -> bool {
+    validate_consumer_identifier(value).is_ok()
+}
+
 /// Validate a RataHQ origin: `https://host[:port]`, or `http://` to a loopback host (a local
 /// proxy or SSH tunnel). The input must already be canonical — `Url::parse` would otherwise
 /// silently repair it (empty userinfo, `https:host`, dot segments, case, default port) — and

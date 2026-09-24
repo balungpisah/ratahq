@@ -14,8 +14,12 @@ The process has two roles:
 
 - **demo workbench** (no browser authentication, rate-limited): submit typed claims, submit
   lifecycle events, read dispute state, and page through owner-presented Passport signals;
-- **operator** (bearer secret, only with the SSH tunnel): inspect shell configuration, onboard an
-  application, and read management operations. There are no operator controls in the web page.
+- **operator** (session login in the browser, bearer secret for scripts; via the
+  `operator.<domain>` edge or the SSH tunnel fallback): the `/operator` console for shell
+  health, readiness, alerts, activity, traffic, onboarding, client lifecycle, dispute reads,
+  and management operations. Login exchanges the operator secret once for an `HttpOnly`,
+  `Secure`, `SameSite=Strict` session cookie; the secret is never stored by the page, and
+  cookie-authenticated mutations send a per-session CSRF token.
 
 Browser → `ratahq-shell` → `ratahq-api`. The browser never talks directly to `ratahq-api`.
 
@@ -180,8 +184,21 @@ container is recognized. It is never inferred from "any private address".
   stamps `last_checked_at_unix_ms` (and `last_state` when the result carries `state`/`status`) on
   matching history entries.
 - `GET /operator/operations`: `{"operations":[...], "capacity":100}`, newest first. Each entry:
-  `application_id`, `submitted_at_unix_ms`, `outcome` (`accepted`|`refused`|`unavailable`),
-  `status`, `code`, `request_id`, `operation_id`, `last_state`, `last_checked_at_unix_ms`.
+  `action` (`onboard`|`client-lifecycle`), `application_id` (the subject: application id for
+  onboard, client id for lifecycle), `submitted_at_unix_ms`, `outcome`
+  (`accepted`|`refused`|`unavailable`), `status`, `code`, `request_id`, `operation_id`,
+  `last_state`, `last_checked_at_unix_ms`.
+- `POST /operator/session`: exchange the operator secret for a session cookie; `200` carries
+  `{"csrf_token"}` plus a `Secure`, `HttpOnly`, `SameSite=Strict` cookie. `GET /operator/session`
+  re-issues the CSRF token for a live cookie; `DELETE /operator/session` logs out. Login is
+  per-IP rate-limited (burst 5, one per minute); sessions idle-expire after 30 minutes and
+  absolute-expire after 12 hours.
+- `POST /operator/clients/{client_id}/lifecycle`: `{"action":"rotate-key","key_id",\
+  "verifying_key","idempotency_key"}` or `{"action":"disable-authority","idempotency_key"}`;
+  journaled like onboarding with action `client-lifecycle`.
+- `GET /operator/client-lifecycle-operations/{operation_id}`: lifecycle operation lookup; stamps
+  matching history entries like the management lookup.
+- `GET /operator/disputes/{claim_id}`: claim dispute state through the management origin.
 - `GET /operator/readiness`: `observed_at_unix_ms`, `shell` (`state`, `version`,
   `started_at_unix_seconds`), `probes` (`edge` and `management` `/readyz`: `state`
   `ready`|`not-ready`|`unreachable`, `http_status`, `latency_ms`), `process` (from management
@@ -214,7 +231,7 @@ container is recognized. It is never inferred from "any private address".
   `/healthz`, `/readyz`, and `/operator/*` is not recorded; every refusal is. Request activity is
   recorded only when the operator role is enabled.
 
-All require the operator bearer and return `404 not-found` when management is disabled.
+All require the operator bearer secret or a live session cookie, and return `404 not-found` when management is disabled. Cookie-authenticated mutations additionally require the session CSRF token as `x-csrf-token` (absent or wrong is 403 `access-denied`); a dead session is 401 `invalid-token` like a wrong bearer secret.
 `GET /operator` (with `/static/operator.js`) is the operator console document; it holds no secret,
 is served even when the role is disabled, and carries the document CSP while `/operator/*` JSON
 keeps the API CSP. Readiness, traffic, and alerts share one upstream sample cached for two

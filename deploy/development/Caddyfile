@@ -155,3 +155,110 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		respond 404
 	}
 }
+
+# Operator console: the browser-facing admin surface, served by the opt-in
+# shell-operator process (compose.operator.yaml), which shares the RataHQ
+# network namespace, so Caddy reaches it at ratahq:8890. Owner decision
+# (2026-09-24): this console is reachable from the internet under the open edge
+# policy. Its brakes are the session login (the operator secret is exchanged
+# once for an HttpOnly Secure SameSite=Strict cookie, with a per-session CSRF
+# token on mutations), the shell's per-client login rate limit (burst 5, one
+# per minute), and the same hardening as the other edges. The demo surface
+# stays on shell.<domain>; the API edge still never forwards management routes.
+operator.{$DEVELOPMENT_DOMAIN} {
+	tls internal
+
+	request_body {
+		max_size 1MiB
+	}
+
+	header {
+		-Server
+		Cache-Control "no-store"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+	}
+
+	@declared_oversized expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 1048576`
+
+	handle @declared_oversized {
+		respond 413
+	}
+
+	@operator_doc {
+		method GET
+		path /operator /static/operator.js /static/app.css /healthz /readyz
+	}
+
+	handle @operator_doc {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_session {
+		method GET POST DELETE
+		path /operator/session
+	}
+
+	handle @operator_session {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_reads {
+		method GET
+		path /operator/status /operator/readiness /operator/traffic /operator/alerts /operator/activity /operator/operations
+	}
+
+	handle @operator_reads {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_operation {
+		method GET
+		path_regexp operator_operation ^/operator/operations/.+$
+	}
+
+	handle @operator_operation {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_onboard {
+		method POST
+		path /operator/applications
+	}
+
+	handle @operator_onboard {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_lifecycle {
+		method POST
+		path_regexp operator_lifecycle ^/operator/clients/.+/lifecycle$
+	}
+
+	handle @operator_lifecycle {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_lifecycle_operation {
+		method GET
+		path_regexp operator_lifecycle_operation ^/operator/client-lifecycle-operations/.+$
+	}
+
+	handle @operator_lifecycle_operation {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_dispute {
+		method GET
+		path_regexp operator_dispute ^/operator/disputes/.+$
+	}
+
+	handle @operator_dispute {
+		reverse_proxy ratahq:8890
+	}
+
+	handle {
+		respond 404
+	}
+}

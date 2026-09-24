@@ -9,7 +9,7 @@
 //! is stricter, never looser.
 
 use std::{
-    net::{IpAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -17,7 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::http::HeaderMap;
+use axum::{
+    extract::{ConnectInfo, FromRequestParts},
+    http::{HeaderMap, request::Parts},
+};
 
 use crate::config::TrustedProxy;
 
@@ -118,6 +121,27 @@ fn resolve(host: &str) -> Vec<IpAddr> {
         .to_socket_addrs()
         .map(|addresses| addresses.map(|a| a.ip().to_canonical()).collect())
         .unwrap_or_default()
+}
+
+/// Best-effort peer address, extracted without ever rejecting: `None` when the
+/// service stack did not install connect info. Callers choose the posture for
+/// that case; login mirrors the demo middleware and allows it.
+pub struct ClientPeer(pub Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for ClientPeer
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0),
+        ))
+    }
 }
 
 /// The rate-limit key for one request.

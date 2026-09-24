@@ -17,7 +17,10 @@
 #   /operator/* (operator bearer required), /operator, /static/*, /healthz, /readyz.
 #   RATAHQ_SHELL_DEMO_ROUTES=disabled removes the unauthenticated /demo/* routes and the workbench
 #   document, so the manager credential is used only behind the operator bearer.
-# - Caddy has no route to it. Reach it only through the SSH tunnel, like management itself:
+# - Caddy routes `operator.<domain>` to it at `ratahq:8890` (this process shares the RataHQ
+#   network namespace). Owner decision (2026-09-24): the console is reachable from the
+#   internet under the open edge policy, behind session login plus the login rate limit.
+#   The SSH tunnel still works and stays the fallback when the edge is closed:
 #     ../../scripts/development/open-management-tunnel.sh <user@development-host> 18890 8890
 #     then browse http://127.0.0.1:18890/operator
 #

@@ -43,6 +43,8 @@
         <a href="#alerts">Alerts</a>
         <a href="#traffic">Traffic</a>
         <a href="#operations">Operations</a>
+        <a href="#lifecycle">Lifecycle</a>
+        <a href="#disputes">Disputes</a>
         <a href="#roster">Roster</a>
       </nav>
       <div class="topbar-status" id="topbar-status" hidden>
@@ -66,7 +68,7 @@
     <section id="gate" class="gate" aria-labelledby="gate-title" hidden>
       <form id="gate-form" class="gate-panel" autocomplete="off">
         <h1 id="gate-title"><svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>Operator token required</h1>
-        <p>Enter the operator bearer for this shell. It is kept in this browser tab's session storage only and sent as an <code>Authorization</code> header. It is never put in a URL or saved elsewhere.</p>
+        <p>Enter the operator secret once. The shell exchanges it for a session cookie and clears it from this page immediately. It is never stored in the browser, put in a URL, or saved elsewhere.</p>
         <div class="field">
           <label for="gate-token">Operator token</label>
           <input id="gate-token" type="password" autocomplete="off" spellcheck="false" required minlength="16" aria-describedby="gate-message">
@@ -206,6 +208,81 @@
         </div>
       </section>
 
+      <section id="lifecycle" class="panel" aria-labelledby="lifecycle-title" tabindex="-1">
+        <header class="panel-header">
+          <h2 id="lifecycle-title"><svg class="icon" aria-hidden="true"><use href="#i-key"/></svg>Client lifecycle</h2>
+          <span class="panel-meta" id="lifecycle-meta"></span>
+        </header>
+        <div class="ops-forms">
+          <form id="lifecycle-form" novalidate>
+            <h3>Rotate a key or disable authority</h3>
+            <div class="field">
+              <label for="lifecycle-client">Client ID</label>
+              <input id="lifecycle-client" type="text" autocomplete="off" spellcheck="false" required>
+            </div>
+            <fieldset class="field">
+              <legend>Action</legend>
+              <div class="radio-row" role="group" aria-label="Lifecycle action">
+                <label><input type="radio" name="lifecycle-action" value="rotate-key" checked> Rotate key</label>
+                <label><input type="radio" name="lifecycle-action" value="disable-authority"> Disable authority</label>
+              </div>
+            </fieldset>
+            <div id="lifecycle-key-fields">
+              <div class="field">
+                <label for="lifecycle-key-id">New key ID</label>
+                <input id="lifecycle-key-id" type="text" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="lifecycle-verifying">New verifying key <span>(43 unpadded base64url characters)</span></label>
+                <input id="lifecycle-verifying" type="text" autocomplete="off" spellcheck="false" minlength="43" maxlength="43" aria-describedby="lifecycle-verifying-note">
+                <p id="lifecycle-verifying-note" class="field-note">The public half only. The matching seed never leaves the workload.</p>
+              </div>
+            </div>
+            <div class="field">
+              <label for="lifecycle-key">Idempotency key</label>
+              <div class="input-row">
+                <input id="lifecycle-key" type="text" autocomplete="off" spellcheck="false" required minlength="22" maxlength="128" pattern="[A-Za-z0-9_\-]{22,128}">
+                <button id="lifecycle-key-regen" class="secondary-action" type="button" aria-label="Generate a new idempotency key">
+                  <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+                </button>
+              </div>
+              <p class="field-note">Kept after a refusal so a retry is the same request. Replaced after success.</p>
+            </div>
+            <button id="lifecycle-submit" class="primary-action" type="submit">Review lifecycle change…</button>
+            <div id="lifecycle-result" class="result-panel" aria-live="polite"></div>
+          </form>
+
+          <form id="lifecycle-lookup-form" novalidate>
+            <h3>Look up a lifecycle operation</h3>
+            <div class="field">
+              <label for="lifecycle-lookup-id">Operation ID <span>(64 lowercase hex)</span></label>
+              <input id="lifecycle-lookup-id" type="text" autocomplete="off" spellcheck="false" required pattern="[0-9a-f]{64}" maxlength="64">
+            </div>
+            <button id="lifecycle-lookup-submit" class="secondary-action aligned-action" type="submit">Read operation</button>
+            <div id="lifecycle-lookup-result" class="result-panel" aria-live="polite"></div>
+          </form>
+        </div>
+        <p class="panel-note">Submissions are journaled in Operations with action <code>client-lifecycle</code>. Disabling revokes the client's authority; rotate to a new key instead when the client stays active.</p>
+      </section>
+
+      <section id="disputes" class="panel" aria-labelledby="disputes-title" tabindex="-1">
+        <header class="panel-header">
+          <h2 id="disputes-title"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>Disputes</h2>
+          <span class="panel-meta" id="disputes-meta"></span>
+        </header>
+        <div class="ops-forms">
+          <form id="dispute-form" novalidate>
+            <h3>Read a claim's dispute state</h3>
+            <div class="field">
+              <label for="dispute-claim">Claim ID</label>
+              <input id="dispute-claim" type="text" autocomplete="off" spellcheck="false" required>
+            </div>
+            <button id="dispute-submit" class="secondary-action aligned-action" type="submit">Read dispute state</button>
+            <div id="dispute-result" class="result-panel" aria-live="polite"></div>
+          </form>
+        </div>
+      </section>
+
       <section id="roster" class="panel" aria-labelledby="roster-title" tabindex="-1">
         <header class="panel-header">
           <h2 id="roster-title"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg>Roster</h2>
@@ -229,7 +306,7 @@
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-summary">
     <form method="dialog">
       <div class="dialog-body">
-        <h2 id="confirm-title"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>Confirm onboarding</h2>
+        <h2 id="confirm-title"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span id="confirm-heading">Confirm onboarding</span></h2>
         <p id="confirm-summary">This sends one management write to RataHQ. The same idempotency key makes a retry safe.</p>
         <dl id="confirm-facts" class="result-facts"></dl>
       </div>

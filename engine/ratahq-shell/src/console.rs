@@ -133,9 +133,12 @@ impl Activity {
     }
 }
 
-/// One onboard submission made through `POST /operator/applications`.
+/// One management submission made through this shell. `action` is `onboard` or
+/// `client-lifecycle`; `application_id` is the subject (application id for onboard,
+/// client id for lifecycle).
 #[derive(Clone, Debug, Serialize)]
 pub struct OperationEntry {
+    pub action: &'static str,
     pub application_id: String,
     pub submitted_at_unix_ms: u64,
     pub outcome: &'static str,
@@ -147,8 +150,20 @@ pub struct OperationEntry {
     pub last_checked_at_unix_ms: Option<u64>,
 }
 
-/// Outcome class for an onboard attempt, from the status and problem code the shell returned.
-pub fn onboard_outcome(status: u16, code: Option<&str>) -> &'static str {
+/// One journaled management write: `action` is `onboard` or `client-lifecycle`,
+/// `subject` the application or client id it targeted.
+pub struct ManagementRecord<'a> {
+    pub action: &'static str,
+    pub subject: &'a str,
+    pub status: u16,
+    pub code: Option<String>,
+    pub request_id: &'a str,
+    pub operation_id: Option<String>,
+    pub last_state: Option<String>,
+}
+
+/// Outcome class for a management attempt, from the status and problem code the shell returned.
+pub fn management_outcome(status: u16, code: Option<&str>) -> &'static str {
     if (200..300).contains(&status) {
         "accepted"
     } else if status >= 500
@@ -443,9 +458,32 @@ impl Console {
         operation_id: Option<String>,
         last_state: Option<String>,
     ) {
-        let outcome = onboard_outcome(status, code.as_deref());
-        let application_id = bounded_text(application_id);
+        self.record_management(ManagementRecord {
+            action: "onboard",
+            subject: application_id,
+            status,
+            code,
+            request_id,
+            operation_id,
+            last_state,
+        });
+    }
+
+    /// Record any management write.
+    pub fn record_management(&self, record: ManagementRecord<'_>) {
+        let ManagementRecord {
+            action,
+            subject,
+            status,
+            code,
+            request_id,
+            operation_id,
+            last_state,
+        } = record;
+        let outcome = management_outcome(status, code.as_deref());
+        let application_id = bounded_text(subject);
         let entry = OperationEntry {
+            action,
             application_id: application_id.clone(),
             submitted_at_unix_ms: now_unix_ms(),
             outcome,
@@ -471,7 +509,7 @@ impl Console {
         self.record(
             level,
             EventBody::Operator {
-                action: "onboard",
+                action,
                 application_id,
                 outcome,
                 status,
@@ -1486,17 +1524,17 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         let bad = serde_json::json!({"result": {"operation_id": "NOT-HEX"}});
         assert_eq!(extract_operation_id(&bad), None);
         assert_eq!(extract_state(&bad), None);
-        assert_eq!(onboard_outcome(200, None), "accepted");
+        assert_eq!(management_outcome(200, None), "accepted");
         assert_eq!(
-            onboard_outcome(422, Some("application-context-invalid")),
+            management_outcome(422, Some("application-context-invalid")),
             "refused"
         );
         assert_eq!(
-            onboard_outcome(502, Some("upstream-unavailable")),
+            management_outcome(502, Some("upstream-unavailable")),
             "unavailable"
         );
         assert_eq!(
-            onboard_outcome(503, Some("dependency-unavailable")),
+            management_outcome(503, Some("dependency-unavailable")),
             "unavailable"
         );
     }
