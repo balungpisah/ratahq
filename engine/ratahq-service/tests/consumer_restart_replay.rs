@@ -30,8 +30,9 @@ use ratahq_service::{
     ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
     ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
     ManagementOnboardingCommand, OnboardingResult, OwnerPresentedProjectionRequest,
-    PersistedService, RetentionPolicy, ServiceConfig, ServiceError, SubmitLifecycleEventCommand,
-    SubmitTypedClaimCommand, TestimonyVantage, TypedClaimResult, TypedContributionClaim,
+    PersistedService, PersistenceStatus, RetentionPolicy, ServiceConfig, ServiceError,
+    SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage, TypedClaimResult,
+    TypedContributionClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, TokenEntropy,
         WorkloadGrant,
@@ -900,7 +901,7 @@ async fn assert_poisoned_business_reads(
     claim_operation_id: &str,
 ) {
     assert!(service.is_poisoned());
-    assert!(service.poison_flag().load(Ordering::SeqCst));
+    assert_eq!(service.health().status(), PersistenceStatus::Poisoned);
     assert!(service.service().registry().genesis_disposition().is_some());
     let calls = store.get_operation_calls.load(Ordering::SeqCst);
     let contribution_reads = store.contribution_read_calls.load(Ordering::SeqCst);
@@ -1216,8 +1217,8 @@ async fn refused_cancelled_and_ambiguous_commands_preserve_one_lineage() {
 async fn remediation_persist_02_unobservable_revocation_poisons_before_store_read() {
     let store = SharedStore::default();
     let mut fixture = poisoned_consumer_fixture(store.clone()).await;
-    let flag = fixture.service.poison_flag();
-    assert!(!flag.load(Ordering::SeqCst));
+    let health = fixture.service.health();
+    assert_eq!(health.status(), PersistenceStatus::Ready);
     assert!(
         fixture
             .service
@@ -1247,8 +1248,8 @@ async fn remediation_persist_02_unobservable_revocation_poisons_before_store_rea
         matches!(outcome, Err(ServiceError::PersistenceUnobservable { .. })),
         "{outcome:?}"
     );
-    assert!(flag.load(Ordering::SeqCst));
-    assert!(Arc::ptr_eq(&flag, &fixture.service.poison_flag()));
+    assert_eq!(health.status(), PersistenceStatus::Poisoned);
+    assert_eq!(health.status(), fixture.service.health().status());
     assert_poisoned_business_reads(
         &fixture.service,
         &store,
@@ -1261,7 +1262,7 @@ async fn remediation_persist_02_unobservable_revocation_poisons_before_store_rea
 
     let restarted = PersistedService::start(config(), store).await.unwrap();
     assert!(!restarted.is_poisoned());
-    assert!(!restarted.poison_flag().load(Ordering::SeqCst));
+    assert_eq!(restarted.health().status(), PersistenceStatus::Ready);
     assert!(
         restarted
             .get_consumer_operation::<OnboardingResult>(
@@ -1404,17 +1405,14 @@ async fn remediation_persist_02_clean_restart_restores_authoritative_access() {
     );
 }
 
-/// SEC-05: a commit awaiting the store is poisoned *and* marked in flight (healthy work); a
-/// cancelled commit and an unobservable commit are poisoned without the marker (terminal); a
-/// successful install clears poison. Readiness distinguishes the two with these two flags.
+/// SEC-05: one atomic observation distinguishes pending work, cancellation, and success.
 #[tokio::test]
-async fn remediation_sec_05_in_flight_marker_separates_pending_work_from_terminal_poison() {
+async fn remediation_sec_05_atomic_lifecycle_separates_pending_work_from_terminal_poison() {
     let store = SharedStore::default();
     let mut fixture = poisoned_consumer_fixture(store.clone()).await;
-    let poisoned = fixture.service.poison_flag();
-    let in_flight = fixture.service.commit_in_flight_flag();
-    assert!(!poisoned.load(Ordering::SeqCst));
-    assert!(!in_flight.load(Ordering::SeqCst));
+    let health = fixture.service.health();
+    let observer = health.clone();
+    assert_eq!(health.status(), PersistenceStatus::Ready);
 
     // Pending: the store has not answered yet.
     store.block_service_put.store(true, Ordering::SeqCst);
@@ -1426,27 +1424,22 @@ async fn remediation_sec_05_in_flight_marker_separates_pending_work_from_termina
     ));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(pending.as_mut().poll(&mut context), Poll::Pending));
-    assert!(
-        poisoned.load(Ordering::SeqCst),
-        "poison guards the await window"
-    );
-    assert!(
-        in_flight.load(Ordering::SeqCst),
-        "a pending durable write is healthy work, not terminal poison"
-    );
+    assert_eq!(health.status(), PersistenceStatus::Committing);
+    assert_eq!(observer.status(), PersistenceStatus::Committing);
 
-    // Cancelled: poison stays, the in-flight marker is released by the guard.
+    // Cancellation atomically changes Committing to Poisoned for every observer.
     drop(pending);
     store.block_service_put.store(false, Ordering::SeqCst);
-    assert!(poisoned.load(Ordering::SeqCst));
-    assert!(!in_flight.load(Ordering::SeqCst));
+    assert_eq!(health.status(), PersistenceStatus::Poisoned);
 
-    // A clean restart, then an unobservable commit: terminal poison without the marker.
+    // A clean restart, then an unobservable commit: terminal poison.
     let mut restarted = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
-    let poisoned = restarted.poison_flag();
-    let in_flight = restarted.commit_in_flight_flag();
+    assert_eq!(observer.status(), PersistenceStatus::Poisoned);
+    assert!(fixture.service.is_poisoned());
+    let health = restarted.health();
+    assert_eq!(health.status(), PersistenceStatus::Ready);
     store.fail_after_service_put.store(true, Ordering::SeqCst);
     store
         .fail_reads_after_service_put
@@ -1461,20 +1454,17 @@ async fn remediation_sec_05_in_flight_marker_separates_pending_work_from_termina
         matches!(outcome, Err(ServiceError::PersistenceUnobservable { .. })),
         "{outcome:?}"
     );
-    assert!(poisoned.load(Ordering::SeqCst));
-    assert!(!in_flight.load(Ordering::SeqCst));
+    assert_eq!(health.status(), PersistenceStatus::Poisoned);
 
-    // A successful install clears poison and leaves nothing in flight.
+    // A successful install returns to Ready even after the commit guard drops.
     let mut healthy = PersistedService::start(config(), store).await.unwrap();
-    let poisoned = healthy.poison_flag();
-    let in_flight = healthy.commit_in_flight_flag();
+    let health = healthy.health();
     let manager = fixture.manager.clone();
     healthy
         .manage_client_lifecycle(&manager, disable_consumer(), NOW)
         .await
         .unwrap();
-    assert!(!poisoned.load(Ordering::SeqCst));
-    assert!(!in_flight.load(Ordering::SeqCst));
+    assert_eq!(health.status(), PersistenceStatus::Ready);
 }
 
 #[tokio::test]
