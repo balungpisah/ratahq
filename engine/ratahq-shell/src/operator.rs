@@ -663,8 +663,9 @@ pub async fn lifecycle_operation(
     }
 }
 
-/// Read one claim's dispute state through the management origin. Read-only:
-/// nothing is journaled beyond the request the activity feed already records.
+/// Read one claim's dispute state with the contribution credential: management tokens
+/// carry no contribution scope. Read-only: nothing is journaled beyond the request
+/// the activity feed already records.
 pub async fn dispute(
     State(state): State<ShellState>,
     request_id: RequestId,
@@ -674,7 +675,7 @@ pub async fn dispute(
     if let Err(refusal) = gate(&state, &headers, &request_id) {
         return *refusal;
     }
-    let Some(mgmt) = state.management_client() else {
+    let Some(contribution) = state.contribution_client() else {
         return role_disabled(&request_id);
     };
     let Ok(permit) = state.try_upstream_permit() else {
@@ -687,7 +688,7 @@ pub async fn dispute(
     };
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        mgmt.get_dispute_state(&claim_id)
+        contribution.get_dispute_state(&claim_id)
     })
     .await;
     match result {

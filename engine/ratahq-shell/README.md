@@ -198,7 +198,10 @@ container is recognized. It is never inferred from "any private address".
   journaled like onboarding with action `client-lifecycle`.
 - `GET /operator/client-lifecycle-operations/{operation_id}`: lifecycle operation lookup; stamps
   matching history entries like the management lookup.
-- `GET /operator/disputes/{claim_id}`: claim dispute state through the management origin.
+- `GET /operator/disputes/{claim_id}`: claim dispute state, minted with the contribution
+  credential (management tokens carry no contribution scope). Required exactly when the
+  operator role is configured; the shell refuses to boot with management but no
+  contribution credential.
 - `GET /operator/readiness`: `observed_at_unix_ms`, `shell` (`state`, `version`,
   `started_at_unix_seconds`), `probes` (`edge` and `management` `/readyz`: `state`
   `ready`|`not-ready`|`unreachable`, `http_status`, `latency_ms`), `process` (from management

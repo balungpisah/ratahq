@@ -357,6 +357,11 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
     } else {
         (None, None)
     };
+    let contribution_credential = if with_management {
+        Some(Credential::generate("client-contribution", "key-contribution").unwrap())
+    } else {
+        None
+    };
     let config = ShellConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         base_url: mock_origin,
@@ -366,6 +371,7 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
         key_id: "key-one".to_owned(),
         management_base_url,
         operator_token,
+        contribution_credential,
         http_timeout: Duration::from_secs(10),
     };
     let demo_routes = if with_management {

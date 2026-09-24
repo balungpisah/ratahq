@@ -22,6 +22,9 @@ async fn spawn_shell(management: Option<String>) -> String {
     let credential = Credential::generate("client-one", "key-one").unwrap();
     let public = credential.public().unwrap();
     let operator_token = management.as_ref().map(|_| TOKEN.as_bytes().to_vec());
+    let contribution_credential = management
+        .as_ref()
+        .map(|_| Credential::generate("client-contribution", "key-contribution").unwrap());
     let config = ShellConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         base_url: DEAD_UPSTREAM.to_owned(),
@@ -31,6 +34,7 @@ async fn spawn_shell(management: Option<String>) -> String {
         key_id: public.key_id,
         management_base_url: management,
         operator_token,
+        contribution_credential,
         http_timeout: Duration::from_secs(3),
     };
     let state = tokio::task::spawn_blocking(move || {

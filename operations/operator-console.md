@@ -46,6 +46,9 @@ Replace the token file and recreate `shell-operator` (paths and commands in
 `deploy/development/README.md`). Recreation ends all browser sessions and resets the
 login rate limiter, so rotation also recovers a tripped limiter or a suspected session
 theft. There is no per-session server-side revocation list beyond logout and restart.
+The contribution credential (workload file for dispute reads) rotates the same way:
+replace the file, recreate the service. Sessions are unaffected by credential rotation
+except through the recreation that applies it.
 
 ## Lockout recovery
 
