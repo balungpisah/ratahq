@@ -1,0 +1,93 @@
+{
+  "binary": "/Users/laptopdp/Developer/sabrang/ratahq/engine/target/release/ratahq-api",
+  "sustained_seconds": 30,
+  "w_burst": {
+    "offered": 1024,
+    "statuses": {
+      "200": 1024
+    },
+    "success": 1024,
+    "success_p50_ms": 5394.764584023505,
+    "success_p99_ms": 6504.638083977625,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 23.0,
+    "goodput_per_s": 44.5
+  },
+  "w_sustained": {
+    "offered": 1323,
+    "statuses": {
+      "200": 1323
+    },
+    "success": 1323,
+    "success_p50_ms": 7180.546707997564,
+    "success_p99_ms": 9299.936915980652,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 38.59,
+    "goodput_per_s": 34.3,
+    "server_lock_wait_s": 8827.5,
+    "server_mutation_s": 38.2
+  },
+  "r_seq": {
+    "offered": 10,
+    "statuses": {
+      "200": 10
+    },
+    "success": 10,
+    "success_p50_ms": 20.524959021713585,
+    "success_p99_ms": 76.44662499660626,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 0.28,
+    "goodput_per_s": 36.2
+  },
+  "r_sat": {
+    "offered": 2048,
+    "statuses": {
+      "200": 2048
+    },
+    "success": 2048,
+    "success_p50_ms": 2160.704292007722,
+    "success_p99_ms": 2598.6956669948995,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 17.51,
+    "goodput_per_s": 117.0
+  },
+  "r_64": {
+    "offered": 512,
+    "statuses": {
+      "200": 512
+    },
+    "success": 512,
+    "success_p50_ms": 528.5652910242788,
+    "success_p99_ms": 760.6264589703642,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 4.35,
+    "goodput_per_s": 117.8
+  },
+  "w_over": {
+    "offered": 800,
+    "statuses": {
+      "503": 288,
+      "200": 512
+    },
+    "success": 512,
+    "success_p50_ms": 6900.919458013959,
+    "success_p99_ms": 8821.068207966164,
+    "nonsuccess_p50_ms": 39.060582988895476,
+    "nonsuccess_p99_ms": 97.35929197631776,
+    "wall_seconds": 16.52,
+    "goodput_per_s": 31.0,
+    "shed_p50_ms": 39.060582988895476,
+    "shed_p99_ms": 97.35929197631776
+  },
+  "consistency": {
+    "admitted": 2859,
+    "seen": 2859,
+    "active": 2859,
+    "match": true
+  }
+}
