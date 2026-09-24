@@ -122,20 +122,37 @@ ahead of the service clock is tolerated for ordinary client-clock skew; `exp` re
 and the assertion lifetime is still bounded in both directions. At most 16 exchanges are admitted at
 once; excess exchanges receive 429 `access-token-capacity-exhausted` and should back off.
 
-The listener closes a connection that does not deliver a complete request head within 10
-seconds. HTTP keep-alive is off: every response carries `Connection: close` and each connection
+The listener owns at most 1,024 connection tasks, including sockets still sending headers.
+Excess sockets are closed before spawning work; this transport refusal has no HTTP response.
+Completed tasks are reaped, connection-task panics stop serving, and forced shutdown aborts
+owned connections rather than detaching them. The listener closes a connection that does not
+deliver a complete request head within 10 seconds. HTTP keep-alive is off: every response carries `Connection: close` and each connection
 serves one request. hyper's header-read timer also bounds the idle wait on a kept-alive
 connection and has no separate idle timeout, so with keep-alive on, a proxy that pools backend
 connections longer than 10 seconds (Caddy's default is about 2 minutes) could send a
 non-replayable POST on a connection the process is closing and return 502. The tradeoff is one
 TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two
-30-second service-lock waits) and at most 512 run at once; beyond either bound the request
-receives 503 `dependency-unavailable`. The request body must arrive within 15 seconds of
-admission; a body still arriving then is refused as 503 `dependency-unavailable` (too slow, not
-malformed, so retryable) and frees its slot.
-Probes (`/healthz`, `/readyz`, `/metrics`) are outside these bounds.
-A handler cut off during a durable commit leaves the service poisoned and the process exits for
-restart, as any cancellation at that point does.
+30-second service-lock waits) and at most 512 run at once, partitioned into 256 GET/HEAD requests
+and 256 other requests. Exhausting either the global or class capacity returns 503
+`dependency-unavailable` without queueing. This reserves read capacity during write overload
+and write capacity during read overload; it is not per-tenant fairness. The request body must
+arrive within 15 seconds of admission; a body still arriving then is refused as 503
+`dependency-unavailable` (too slow, not malformed, so retryable) and frees its slot.
+Probes (`/healthz`, `/readyz`, `/metrics`) bypass request admission but share the connection cap.
+
+A mutation remains request-owned while waiting for the single service lock. After acquiring
+ownership, a bounded supervisor owns the operation and resamples trusted time before execution.
+A disconnected or timed-out caller no longer cancels that operation: its admission permits
+(and token-exchange permit, where applicable) remain held until it settles. The supervisor
+allows at most 60 seconds for the owned operation, independently of caller response patience.
+An actual mutation deadline or task panic fails closed, withdraws readiness and triggers restart;
+a cancelled unresolved durable commit remains poisoned. Resolve any lost response through the
+same scoped idempotency key and operation receipt, never by assuming rollback.
+
+Readiness samples one atomic persistence lifecycle (`Ready`, `Committing`, `Poisoned`), so a
+successful commit cannot produce a false terminal-poison observation across separate flags.
+The single authoritative writer, serializable database transactions, revision fencing,
+atomic receipt publication and final read reauthorization remain unchanged.
 
 Before applying the supplied Kubernetes objects, the operator must create `ratahq-config`
 with key `production-consumer-v1.json`, `ratahq-genesis-plan` with key
@@ -185,7 +202,8 @@ token, custody value or database URL, and the gate
   and a closed field set. Lifecycle events: `startup-begin`, `startup-database-verified`,
   `startup-service-restored`, `startup-genesis-settled`,
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
-  `database-health-changed`, `service-poisoned`, `clock-stepped`, `backend-failure`,
+  `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
+  `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
   `shutdown-begin` (with `reason`), `shutdown-complete` (with `shutdown_ms` and `outcome`), and
   `process-refused`. Every consumer request logs one `http-request` event carrying
   `request_id`, `method`, the matched `route` template, `status`, the typed problem `code` when
@@ -196,9 +214,13 @@ token, custody value or database URL, and the gate
   `ratahq_readiness{component="accepting|database|service|clock"}`,
   `ratahq_clock_drift_seconds`, `ratahq_clock_steps_total{direction}`,
   `ratahq_http_requests_total{route,method,status}`, `ratahq_http_problems_total{code}` over the
-  closed consumer problem vocabulary, and the `ratahq_http_request_duration_seconds` histogram
-  by route. Unregistered codes collapse into one `unregistered` label so a caller cannot grow
-  cardinality.
+  closed consumer problem vocabulary, the `ratahq_http_request_duration_seconds` histogram
+  by route, and `ratahq_work_duration_seconds{phase="service_lock_wait|mutation"}`.
+  Work duration distinguishes lock contention from execution, including timeout observations;
+  it does not separate synchronous staging from database time. Buckets extend through 60 seconds.
+  Unregistered codes collapse into one `unregistered` label so a caller cannot grow cardinality.
+  Use these measurements before tuning capacity or moving computation; boundedness and isolation
+  improvements alone are not evidence of increased throughput.
 
 `deploy/observability/alerts.yaml` holds the alert rules bound to those series: target down,
 readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
@@ -230,9 +252,11 @@ Consequential calls use the supported `/api/v1` routes and carry exactly one bou
 authority field in the JSON body. Missing, duplicate, non-ASCII, whitespace-bearing, and
 oversized keys refuse before the owning service is called.
 
-Send `SIGTERM` for shutdown. Stop new readiness immediately, allow admitted requests up to
-the configured grace period, durably settle or expose their operation records, close the
-PostgreSQL pool, and exit. Kubernetes allows 45 seconds around the default 30-second process
+Send `SIGTERM` for shutdown. Withdraw readiness and fence new mutations immediately. Drain
+connections and already-owned mutations within one shared configured grace period, durably
+settle or expose their operation records, close the PostgreSQL pool, and exit. Queued mutations
+that have not transferred ownership refuse. Exceeding the grace aborts tracked work, preserves
+fail-closed ambiguity handling and exits nonzero; response cancellation alone does not do so. Kubernetes allows 45 seconds around the default 30-second process
 grace. A service instance whose durable write becomes ambiguous remains poisoned, leaves
 readiness, and exits nonzero for supervisor restart; it never clears its own poison. `SIGKILL`
 is an incident: restart and reconcile by the same full-scoped idempotency key; never infer

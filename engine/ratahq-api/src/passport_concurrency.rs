@@ -41,6 +41,9 @@ const NOW: u64 = 1_700_000_000;
 const READ_PATH: &str = "/api/v1/passport/subjects/subject/projection?owner_presentation_grant_id=grant&purpose=living_record&recipient=recipient&period_starts_at_unix_seconds=1699999900&period_ends_at_unix_seconds=1700000100";
 const DEADLINE: Duration = Duration::from_secs(15);
 
+#[path = "consumer/mutation_http_tests.rs"]
+mod mutation_http_tests;
+
 struct ReadGate {
     entered: Semaphore,
     release: Semaphore,
@@ -48,6 +51,8 @@ struct ReadGate {
     fail: AtomicBool,
     /// Gate the single-row claim and operation-receipt lookups behind the same semaphores.
     gate_row_reads: AtomicBool,
+    gate_writes: AtomicBool,
+    writes: AtomicU64,
 }
 
 impl ReadGate {
@@ -58,6 +63,8 @@ impl ReadGate {
             enabled: AtomicBool::new(false),
             fail: AtomicBool::new(false),
             gate_row_reads: AtomicBool::new(false),
+            gate_writes: AtomicBool::new(false),
+            writes: AtomicU64::new(0),
         }
     }
 
@@ -67,6 +74,14 @@ impl ReadGate {
             .expect("Passport reads did not overlap at the store")
             .unwrap()
             .forget();
+    }
+
+    async fn hold_write(&self) {
+        if self.gate_writes.load(Ordering::SeqCst) {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn hold_row_read(&self) {
@@ -99,6 +114,7 @@ impl Store for GatedStore {
         snapshot: &SealedServiceSnapshot,
         expected: Option<SnapshotRevision>,
     ) -> Result<SnapshotRevision, StoreError> {
+        self.gate.hold_write().await;
         self.inner
             .put_service_snapshot(operator, snapshot, expected)
             .await
@@ -119,6 +135,7 @@ impl Store for GatedStore {
         records: &[ContributionRecordWrite],
         expected_record_count: u64,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        self.gate.hold_write().await;
         self.inner
             .put_service_snapshot_and_operation(
                 operator,

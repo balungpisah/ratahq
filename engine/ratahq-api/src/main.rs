@@ -24,7 +24,7 @@ use ratahq_api::{
     consumer::{ConsumerAppState, consumer_router_with_limit},
     telemetry::{self, Component, Level},
 };
-use ratahq_service::PersistedService;
+use ratahq_service::{PersistedService, PersistenceStatus};
 use ratahq_store_postgres::PostgresStore;
 use ratahq_tenancy::domain::UnixSeconds;
 use serde_json::{Value, json};
@@ -42,6 +42,8 @@ const CLOCK_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 /// A client must deliver a complete request head within this time or the connection is closed.
 /// hyper enforces it only with a timer.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Includes sockets still receiving headers, before request admission.
+const MAX_CONNECTIONS: usize = 1024;
 const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>]\n";
 
 #[derive(Debug, Eq, PartialEq)]
@@ -78,10 +80,6 @@ struct Readiness {
     accepting: Arc<AtomicBool>,
     database_healthy: Arc<AtomicBool>,
     clock_healthy: Arc<AtomicBool>,
-    poisoned: Arc<AtomicBool>,
-    /// Set while a durable write awaits the store; poison observed together with it is healthy
-    /// work, not a terminal fault.
-    commit_in_flight: Arc<AtomicBool>,
 }
 
 #[tokio::main]
@@ -247,28 +245,35 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         .map_err(|_| "management bootstrap failed")?;
     telemetry::log(Level::Info, "startup-management-bootstrap-settled", &[]);
 
-    let poison_flag = service.poison_flag();
-    let commit_in_flight = service.commit_in_flight_flag();
+    let persistence_health = service.health();
+
     let state = ConsumerAppState::new(service, &runtime.public_issuer)
         .map_err(|_| "configured public issuer is invalid")?;
     let accepting = Arc::new(AtomicBool::new(false));
     let database_healthy = Arc::new(AtomicBool::new(false));
     let clock_healthy = Arc::new(AtomicBool::new(true));
-    let poison_service = Arc::clone(state.shared_service());
+    let monitor_health = persistence_health.clone();
+    let monitor_state = state.clone();
+    let readiness_state = state.clone();
     let readiness = Readiness {
         accepting: Arc::clone(&accepting),
         database_healthy: Arc::clone(&database_healthy),
         clock_healthy: Arc::clone(&clock_healthy),
-        poisoned: Arc::clone(&poison_flag),
-        commit_in_flight,
     };
     telemetry::metrics().set_readiness(Component::Clock, true);
-    let app = consumer_router_with_limit(state, runtime.max_request_bytes)
+    let app = consumer_router_with_limit(state.clone(), runtime.max_request_bytes)
         .map_err(|_| "configured request limit is invalid")?
         .route("/healthz", get(health))
         .route(
             "/readyz",
-            get(move || readiness_response(readiness.clone())),
+            get(move || {
+                let status = if readiness_state.mutations_healthy() {
+                    persistence_health.status()
+                } else {
+                    PersistenceStatus::Poisoned
+                };
+                readiness_response(readiness.clone(), status)
+            }),
         )
         .route("/metrics", get(telemetry::metrics_handler));
 
@@ -299,7 +304,12 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
-    wait_for_database_health(&database_healthy).await?;
+    if let Err(error) = wait_for_database_health(&database_healthy).await {
+        database_probe.abort();
+        let _ = database_probe.await;
+        close_store.close().await;
+        return Err(error);
+    }
     accepting.store(true, Ordering::Release);
     telemetry::metrics().set_readiness(Component::Accepting, true);
     telemetry::metrics().set_readiness(Component::Service, true);
@@ -329,19 +339,14 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
 
     let (poison_sender, poison_receiver) = oneshot::channel::<()>();
     let poison_monitor = tokio::spawn(async move {
-        // Commit briefly sets the poison flag around persistence. Observing that flag alone
-        // would stop a healthy process on every write. The monitor therefore waits for a
-        // free work lock, then checks the durable poison state. Readiness probes read
-        // `poison_flag()` together with `commit_in_flight_flag()` and never take this mutex.
         loop {
-            match poison_service.try_lock() {
-                Ok(service) if service.is_poisoned() => {
-                    telemetry::metrics().set_readiness(Component::Service, false);
-                    telemetry::log(Level::Error, "service-poisoned", &[]);
-                    let _ = poison_sender.send(());
-                    return;
-                }
-                Ok(_) | Err(_) => {}
+            if monitor_health.status() == PersistenceStatus::Poisoned
+                || !monitor_state.mutations_healthy()
+            {
+                telemetry::metrics().set_readiness(Component::Service, false);
+                telemetry::log(Level::Error, "service-poisoned", &[]);
+                let _ = poison_sender.send(());
+                return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -375,6 +380,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     accepting.store(false, Ordering::Release);
     telemetry::metrics().set_readiness(Component::Accepting, false);
     let shutdown_started = Instant::now();
+    let shutdown_deadline = tokio::time::Instant::now() + runtime.shutdown_grace;
+    state.close_mutations();
     telemetry::log(
         Level::Info,
         "shutdown-begin",
@@ -387,12 +394,12 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
             ),
         )],
     );
-    let outcome = match stop_reason {
+    let mut outcome = match stop_reason {
         Ok(StopReason::ServerFinished) => Err("HTTP server stopped unexpectedly"),
         Ok(StopReason::ServerFailed) => Err("HTTP server failed"),
         stop_reason => {
             let _ = shutdown_sender.send(());
-            match tokio::time::timeout(runtime.shutdown_grace, &mut server).await {
+            match tokio::time::timeout_at(shutdown_deadline, &mut server).await {
                 Ok(Ok(Ok(()))) => match stop_reason {
                     Ok(StopReason::Signal) => Ok(()),
                     Ok(StopReason::Poisoned) => {
@@ -416,6 +423,14 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
             }
         }
     };
+    if tokio::time::timeout_at(shutdown_deadline, state.drain_mutations())
+        .await
+        .is_err()
+    {
+        outcome = Err("graceful mutation drain deadline exceeded");
+    } else if !state.mutations_healthy() {
+        outcome = Err("mutation supervisor failed; restart required");
+    }
     database_probe.abort();
     let _ = database_probe.await;
     poison_monitor.abort();
@@ -510,9 +525,11 @@ async fn health() -> Json<Value> {
     Json(json!({"status": "live"}))
 }
 
-async fn readiness_response(readiness: Readiness) -> (StatusCode, Json<Value>) {
-    let healthy = probe_ready(&readiness);
-    if healthy {
+async fn readiness_response(
+    readiness: Readiness,
+    persistence: PersistenceStatus,
+) -> (StatusCode, Json<Value>) {
+    if probe_ready(&readiness, persistence) {
         (StatusCode::OK, Json(json!({"status": "ready"})))
     } else {
         (
@@ -522,14 +539,9 @@ async fn readiness_response(readiness: Readiness) -> (StatusCode, Json<Value>) {
     }
 }
 
-fn probe_ready(readiness: &Readiness) -> bool {
-    // Poison is terminal only when no commit is awaiting the store: every healthy write sets
-    // poison around its await and clears it on install, and a probe must not read that window
-    // as a fault.
-    let terminal_poison = readiness.poisoned.load(Ordering::Acquire)
-        && !readiness.commit_in_flight.load(Ordering::Acquire);
+fn probe_ready(readiness: &Readiness, persistence: PersistenceStatus) -> bool {
     readiness.accepting.load(Ordering::Acquire)
-        && !terminal_poison
+        && persistence != PersistenceStatus::Poisoned
         && readiness.database_healthy.load(Ordering::Acquire)
         && readiness.clock_healthy.load(Ordering::Acquire)
 }
@@ -568,26 +580,54 @@ async fn serve_http(
     header_read_timeout: Duration,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<(), std::io::Error> {
+    serve_http_bounded(
+        listener,
+        app,
+        header_read_timeout,
+        MAX_CONNECTIONS,
+        shutdown,
+    )
+    .await
+}
+
+async fn serve_http_bounded(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    header_read_timeout: Duration,
+    max_connections: usize,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<(), std::io::Error> {
     let (stop_sender, stop_receiver) = tokio::sync::watch::channel(());
-    let (open_sender, open_receiver) = tokio::sync::watch::channel(());
+    let mut connections = tokio::task::JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let stream = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            completed = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    return Err(std::io::Error::other(error));
+                }
+                continue;
+            }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => stream,
-                // Per-connection failures (reset before accept, descriptor exhaustion) must not
-                // stop the server; back off briefly as axum::serve does.
                 Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::select! {
+                        _ = &mut shutdown => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
                     continue;
                 }
             },
-            _ = &mut shutdown => break,
         };
+        if connections.len() >= max_connections {
+            drop(stream);
+            continue;
+        }
         let service = hyper_util::service::TowerToHyperService::new(app.clone());
         let mut stop = stop_receiver.clone();
-        let open = open_receiver.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
                 .keep_alive(false)
@@ -603,13 +643,13 @@ async fn serve_http(
                     let _ = connection.as_mut().await;
                 }
             }
-            drop(open);
         });
     }
     drop(listener);
-    drop(open_receiver);
     let _ = stop_sender.send(());
-    open_sender.closed().await;
+    while let Some(completed) = connections.join_next().await {
+        completed.map_err(std::io::Error::other)?;
+    }
     Ok(())
 }
 
@@ -654,8 +694,6 @@ mod tests {
             accepting: flag(true),
             database_healthy: flag(true),
             clock_healthy: flag(true),
-            poisoned: flag(false),
-            commit_in_flight: flag(false),
         }
     }
 
@@ -665,7 +703,8 @@ mod tests {
         let held = Arc::clone(&work);
         let guard = held.lock().await;
         let started = Instant::now();
-        let (status, Json(body)) = readiness_response(healthy_readiness()).await;
+        let (status, Json(body)) =
+            readiness_response(healthy_readiness(), PersistenceStatus::Ready).await;
         let elapsed = started.elapsed();
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "ready");
@@ -680,60 +719,36 @@ mod tests {
     #[tokio::test]
     async fn remediation_sec_05_poison_clock_database_and_shutdown_fail_readiness() {
         let cases = [
-            ("shutdown", false, true, true, false),
-            ("database", true, false, true, false),
-            ("clock", true, true, false, false),
-            ("poison", true, true, true, true),
+            ("shutdown", false, true, true, PersistenceStatus::Ready),
+            ("database", true, false, true, PersistenceStatus::Ready),
+            ("clock", true, true, false, PersistenceStatus::Ready),
+            ("poison", true, true, true, PersistenceStatus::Poisoned),
         ];
-        for (label, accepting, database, clock, poisoned) in cases {
+        for (label, accepting, database, clock, persistence) in cases {
             let readiness = Readiness {
                 accepting: flag(accepting),
                 database_healthy: flag(database),
                 clock_healthy: flag(clock),
-                poisoned: flag(poisoned),
-                commit_in_flight: flag(false),
             };
             let started = Instant::now();
-            let (status, Json(body)) = readiness_response(readiness).await;
+            let (status, Json(body)) = readiness_response(readiness, persistence).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}: {body}");
             assert_eq!(body["status"], "not-ready", "{label}");
-            assert!(
-                started.elapsed() < Duration::from_millis(50),
-                "{label} probe blocked for {:?}",
-                started.elapsed()
-            );
+            assert!(started.elapsed() < Duration::from_millis(50));
         }
-        let (status, Json(body)) = readiness_response(healthy_readiness()).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["status"], "ready");
     }
 
-    /// Every healthy commit sets poison around its store await. That window, marked by the
-    /// in-flight flag, must read as ready; the same poison without the marker (cancelled or
-    /// failed write) must not.
+    /// Readiness consumes one coherent lifecycle sample, never two independent flags.
     #[tokio::test]
     async fn remediation_sec_05_in_flight_commit_is_not_terminal_poison() {
-        let in_flight = Readiness {
-            accepting: flag(true),
-            database_healthy: flag(true),
-            clock_healthy: flag(true),
-            poisoned: flag(true),
-            commit_in_flight: flag(true),
-        };
-        let (status, Json(body)) = readiness_response(in_flight.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["status"], "ready");
-
-        // The write completes without clearing poison: a failed or cancelled commit.
-        in_flight.commit_in_flight.store(false, Ordering::Release);
-        let (status, Json(body)) = readiness_response(in_flight.clone()).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(body["status"], "not-ready");
-
-        // A successful install clears poison first, then the marker.
-        in_flight.poisoned.store(false, Ordering::Release);
-        let (status, _) = readiness_response(in_flight).await;
-        assert_eq!(status, StatusCode::OK);
+        for (persistence, expected) in [
+            (PersistenceStatus::Ready, StatusCode::OK),
+            (PersistenceStatus::Committing, StatusCode::OK),
+            (PersistenceStatus::Poisoned, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let (status, _) = readiness_response(healthy_readiness(), persistence).await;
+            assert_eq!(status, expected);
+        }
     }
 
     #[tokio::test]
@@ -746,7 +761,7 @@ mod tests {
         });
         tokio::task::yield_now().await;
         let started = Instant::now();
-        let (status, _) = readiness_response(healthy_readiness()).await;
+        let (status, _) = readiness_response(healthy_readiness(), PersistenceStatus::Ready).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
             started.elapsed() < Duration::from_millis(80),
@@ -936,5 +951,157 @@ mod tests {
             .expect("graceful shutdown did not finish")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn server_bounds_connections_and_reuses_completed_capacity() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let app = axum::Router::new().route(
+            "/",
+            get({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move || {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    async move {
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        "ok"
+                    }
+                }
+            }),
+        );
+        let (shutdown, receiver) = oneshot::channel();
+        let server = tokio::spawn(serve_http_bounded(
+            listener,
+            app,
+            HEADER_READ_TIMEOUT,
+            1,
+            receiver,
+        ));
+        let first = tokio::task::spawn_blocking(move || {
+            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let excess = tokio::task::spawn_blocking(move || {
+            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        });
+        let (_, response) = tokio::time::timeout(Duration::from_secs(5), excess)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.is_empty(),
+            "over-capacity connection was served: {response}"
+        );
+        release.add_permits(1);
+        let (_, response) = first.await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        release.add_permits(1);
+        let (_, response) = tokio::task::spawn_blocking(move || {
+            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        })
+        .await
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        shutdown.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn server_observes_connection_panics() {
+        async fn panicking_handler() -> &'static str {
+            panic!("connection task failure");
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/", get(panicking_handler));
+        let (_shutdown, receiver) = oneshot::channel();
+        let server = tokio::spawn(serve_http_bounded(
+            listener,
+            app,
+            HEADER_READ_TIMEOUT,
+            1,
+            receiver,
+        ));
+        let request = tokio::task::spawn_blocking(move || {
+            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err(), "connection panic was not supervised");
+        request.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn cancelling_server_drops_owned_connection_tasks() {
+        struct Dropped(Option<oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let (dropped, observed) = oneshot::channel();
+        let dropped = Arc::new(std::sync::Mutex::new(Some(dropped)));
+        let app = axum::Router::new().route(
+            "/",
+            get({
+                let entered = Arc::clone(&entered);
+                move || {
+                    let guard = Dropped(dropped.lock().unwrap().take());
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        let _guard = guard;
+                        entered.add_permits(1);
+                        std::future::pending::<&'static str>().await
+                    }
+                }
+            }),
+        );
+        let (_shutdown, receiver) = oneshot::channel();
+        let server = tokio::spawn(serve_http_bounded(
+            listener,
+            app,
+            HEADER_READ_TIMEOUT,
+            1,
+            receiver,
+        ));
+        let request = tokio::task::spawn_blocking(move || {
+            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), observed)
+            .await
+            .unwrap()
+            .unwrap();
+        request.await.unwrap();
     }
 }

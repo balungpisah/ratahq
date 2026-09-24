@@ -89,7 +89,7 @@
 //!   "poisoned" therefore does not by itself prove either committed or absent.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, OperationRecord,
@@ -176,12 +176,7 @@ pub struct PersistedService<S: Store> {
     revision: Option<SnapshotRevision>,
     /// Exact local operator intent fixed before this persisted service was started.
     genesis_approval: Option<LocalGenesisApproval>,
-    poisoned: Arc<AtomicBool>,
-    /// True only while a durable write is awaiting the store. The poison flag is set for that
-    /// whole window too (cancellation must leave the wrapper poisoned), so a readiness probe
-    /// treats `poisoned && !commit_in_flight` as terminal and `poisoned && commit_in_flight` as
-    /// ordinary healthy work.
-    commit_in_flight: Arc<AtomicBool>,
+    health: PersistenceHealth,
 }
 
 /// An authorized, instance-bound Passport read. Fetching owns no service borrow or lock.
@@ -310,13 +305,80 @@ impl<S: Store, T> PreparedOperationRead<S, T> {
     }
 }
 
-/// Clears the in-flight marker when the commit future completes or is dropped, so a cancelled
-/// or failed commit is observed as terminal poison rather than as pending work.
-struct InFlightCommit(Arc<AtomicBool>);
+/// A coherent snapshot of the single writer's persistence lifecycle.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PersistenceStatus {
+    Ready,
+    Committing,
+    Poisoned,
+}
+
+/// Cloneable, read-only persistence health for lock-free readiness probes.
+#[derive(Clone, Debug)]
+pub struct PersistenceHealth(Arc<AtomicU8>);
+
+impl PersistenceHealth {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU8::new(PersistenceStatus::Ready as u8)))
+    }
+
+    /// Observe the entire lifecycle with one atomic load.
+    pub fn status(&self) -> PersistenceStatus {
+        match self.0.load(Ordering::SeqCst) {
+            0 => PersistenceStatus::Ready,
+            1 => PersistenceStatus::Committing,
+            _ => PersistenceStatus::Poisoned,
+        }
+    }
+}
+
+/// Fail closed on cancellation or error, without overwriting a successful install.
+struct InFlightCommit(PersistenceHealth);
 
 impl Drop for InFlightCommit {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        let _ = self.0.0.compare_exchange(
+            PersistenceStatus::Committing as u8,
+            PersistenceStatus::Poisoned as u8,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn commit_guard_drop_only_poisons_an_unresolved_commit() {
+        let health = PersistenceHealth::new();
+        let observer = health.clone();
+        assert_eq!(observer.status(), PersistenceStatus::Ready);
+
+        health
+            .0
+            .store(PersistenceStatus::Committing as u8, Ordering::SeqCst);
+        let guard = InFlightCommit(health.clone());
+        assert_eq!(observer.status(), PersistenceStatus::Committing);
+        // Successful installation publishes Ready before the guard leaves scope.
+        health
+            .0
+            .store(PersistenceStatus::Ready as u8, Ordering::SeqCst);
+        assert_eq!(observer.status(), PersistenceStatus::Ready);
+        drop(guard);
+        assert_eq!(observer.status(), PersistenceStatus::Ready);
+
+        health
+            .0
+            .store(PersistenceStatus::Committing as u8, Ordering::SeqCst);
+        let guard = InFlightCommit(health.clone());
+        assert_eq!(observer.status(), PersistenceStatus::Committing);
+        drop(guard);
+        assert_eq!(observer.status(), PersistenceStatus::Poisoned);
+        drop(InFlightCommit(health));
+        assert_eq!(observer.status(), PersistenceStatus::Poisoned);
     }
 }
 
@@ -326,7 +388,7 @@ impl<S: Store> std::fmt::Debug for PersistedService<S> {
             .debug_struct("PersistedService")
             .field("operator", &self.operator)
             .field("revision", &self.revision)
-            .field("poisoned", &self.poisoned.load(Ordering::SeqCst))
+            .field("health", &self.health.status())
             .finish_non_exhaustive()
     }
 }
@@ -363,8 +425,7 @@ impl<S: Store> PersistedService<S> {
                 operator,
                 revision: Some(stored.revision),
                 genesis_approval,
-                poisoned: Arc::new(AtomicBool::new(false)),
-                commit_in_flight: Arc::new(AtomicBool::new(false)),
+                health: PersistenceHealth::new(),
             });
         }
 
@@ -385,8 +446,7 @@ impl<S: Store> PersistedService<S> {
             operator,
             revision: None,
             genesis_approval,
-            poisoned: Arc::new(AtomicBool::new(false)),
-            commit_in_flight: Arc::new(AtomicBool::new(false)),
+            health: PersistenceHealth::new(),
         })
     }
 
@@ -396,31 +456,22 @@ impl<S: Store> PersistedService<S> {
         &self.service
     }
 
-    /// Whether an earlier durable write failed.
+    /// Whether business operations must refuse, including while a commit is unresolved.
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::SeqCst)
+        self.health.status() != PersistenceStatus::Ready
     }
 
-    /// Lock-free poison flag for readiness probes. The same atomic is stored `true` on every
-    /// poison path and `false` when a durable write successfully installs. Diagnostic
-    /// [`Self::service`] remains readable while this flag is set.
-    pub fn poison_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.poisoned)
+    /// Shared, read-only lifecycle observation without taking the service lock.
+    pub fn health(&self) -> PersistenceHealth {
+        self.health.clone()
     }
 
-    /// Lock-free marker that a durable write is currently awaiting the store. Readiness reads it
-    /// next to [`Self::poison_flag`]: poison with a commit in flight is healthy work, poison
-    /// without one is terminal.
-    pub fn commit_in_flight_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.commit_in_flight)
-    }
-
-    /// Poison the wrapper for the duration of one durable write. The returned guard clears the
-    /// in-flight marker on completion or cancellation; only a successful install clears poison.
+    /// Enter the unresolved write window; only successful installation restores readiness.
     fn begin_commit(&self) -> InFlightCommit {
-        self.commit_in_flight.store(true, Ordering::SeqCst);
-        self.mark_poisoned();
-        InFlightCommit(Arc::clone(&self.commit_in_flight))
+        self.health
+            .0
+            .store(PersistenceStatus::Committing as u8, Ordering::SeqCst);
+        InFlightCommit(self.health())
     }
 
     fn ensure_not_poisoned(&self) -> Result<(), ServiceError> {
@@ -432,11 +483,15 @@ impl<S: Store> PersistedService<S> {
     }
 
     fn mark_poisoned(&self) {
-        self.poisoned.store(true, Ordering::SeqCst);
+        self.health
+            .0
+            .store(PersistenceStatus::Poisoned as u8, Ordering::SeqCst);
     }
 
     fn clear_poisoned(&self) {
-        self.poisoned.store(false, Ordering::SeqCst);
+        self.health
+            .0
+            .store(PersistenceStatus::Ready as u8, Ordering::SeqCst);
     }
 
     /// The durable revision this service last saw.
@@ -529,7 +584,7 @@ impl<S: Store> PersistedService<S> {
     ///
     /// The live service is
     /// updated only after the store acknowledges the write or exact-byte readback proves it.
-    /// The instance is poisoned before the first store await, so cancellation cannot leave an
+    /// The instance enters Committing before the first store await, so cancellation cannot leave an
     /// apparently healthy service whose durable outcome is unknown.
     pub async fn genesis(
         &mut self,
@@ -856,7 +911,7 @@ impl<S: Store> PersistedService<S> {
     }
 
     /// Lookup is read-only: cancellation here cannot leave an unpublished mutation. Only an
-    /// absent receipt enters run(), whose write path poisons before its first store-write await.
+    /// absent receipt enters run(), whose write guard starts before its first store-write await.
     async fn run_consumer_operation<C, T: serde::de::DeserializeOwned>(
         &mut self,
         prepared: PreparedConsumerOperation<C>,

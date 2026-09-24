@@ -14,7 +14,7 @@ use std::{
         LazyLock, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -34,7 +34,9 @@ const MAX_FIELD_CHARS: usize = 256;
 const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 
 /// Fixed request-duration histogram buckets in seconds.
-pub const DURATION_BUCKETS: [f64; 10] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+pub const DURATION_BUCKETS: [f64; 13] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
 
 /// Readiness components exported as `ratahq_readiness{component=...}` gauges.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,6 +128,35 @@ impl Histogram {
         self.count += 1;
         self.sum += seconds;
     }
+
+    fn render(&self, out: &mut String, name: &str, labels: &str) {
+        for (index, bound) in DURATION_BUCKETS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "{name}_bucket{{{labels},le=\"{bound}\"}} {}",
+                self.buckets[index]
+            );
+        }
+        let _ = writeln!(out, "{name}_bucket{{{labels},le=\"+Inf\"}} {}", self.count);
+        let _ = writeln!(out, "{name}_sum{{{labels}}} {}", self.sum);
+        let _ = writeln!(out, "{name}_count{{{labels}}} {}", self.count);
+    }
+}
+
+/// Fixed work phases; no tenant, operation, or credential enters these labels.
+#[derive(Clone, Copy)]
+pub enum WorkPhase {
+    ServiceLockWait,
+    Mutation,
+}
+
+impl WorkPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ServiceLockWait => "service_lock_wait",
+            Self::Mutation => "mutation",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -133,6 +164,7 @@ struct RequestTables {
     requests: BTreeMap<(String, &'static str, u16), u64>,
     problems: BTreeMap<String, u64>,
     durations: BTreeMap<String, Histogram>,
+    work_durations: [Histogram; 2],
 }
 
 /// Process-wide metric registry. Counters only increase; gauges reflect the latest observation.
@@ -183,6 +215,10 @@ impl Metrics {
             "unregistered"
         };
         *self.tables().problems.entry(code.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn record_work_duration(&self, phase: WorkPhase, elapsed: Duration) {
+        self.tables().work_durations[phase as usize].observe(elapsed.as_secs_f64());
     }
 
     pub fn set_readiness(&self, component: Component, healthy: bool) {
@@ -271,28 +307,21 @@ impl Metrics {
             "# HELP ratahq_http_request_duration_seconds Consumer request latency by matched route.\n# TYPE ratahq_http_request_duration_seconds histogram"
         );
         for (route, histogram) in &tables.durations {
-            let route = escape(route);
-            for (index, bound) in DURATION_BUCKETS.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "ratahq_http_request_duration_seconds_bucket{{route=\"{route}\",le=\"{bound}\"}} {}",
-                    histogram.buckets[index]
-                );
-            }
-            let _ = writeln!(
-                out,
-                "ratahq_http_request_duration_seconds_bucket{{route=\"{route}\",le=\"+Inf\"}} {}",
-                histogram.count
+            histogram.render(
+                &mut out,
+                "ratahq_http_request_duration_seconds",
+                &format!("route=\"{}\"", escape(route)),
             );
-            let _ = writeln!(
-                out,
-                "ratahq_http_request_duration_seconds_sum{{route=\"{route}\"}} {}",
-                histogram.sum
-            );
-            let _ = writeln!(
-                out,
-                "ratahq_http_request_duration_seconds_count{{route=\"{route}\"}} {}",
-                histogram.count
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_work_duration_seconds Time spent waiting for the service lock or executing an owned mutation.\n# TYPE ratahq_work_duration_seconds histogram"
+        );
+        for phase in [WorkPhase::ServiceLockWait, WorkPhase::Mutation] {
+            tables.work_durations[phase as usize].render(
+                &mut out,
+                "ratahq_work_duration_seconds",
+                &format!("phase=\"{}\"", phase.label()),
             );
         }
         out
@@ -446,13 +475,37 @@ mod tests {
     #[test]
     fn histogram_is_cumulative() {
         let mut histogram = Histogram::default();
-        histogram.observe(0.003);
-        histogram.observe(0.3);
-        histogram.observe(9.0);
+        let observations = [0.003, 0.3, 9.0];
+        for seconds in observations {
+            histogram.observe(seconds);
+        }
         assert_eq!(histogram.count, 3);
-        assert_eq!(histogram.buckets[0], 1);
-        assert_eq!(histogram.buckets[6], 2);
-        assert_eq!(histogram.buckets[DURATION_BUCKETS.len() - 1], 2);
+        for (bucket, bound) in histogram.buckets.iter().zip(DURATION_BUCKETS) {
+            assert_eq!(
+                *bucket,
+                observations.iter().filter(|value| **value <= bound).count() as u64
+            );
+        }
+    }
+
+    #[test]
+    fn work_duration_metrics_have_fixed_phases_and_cover_deadlines() {
+        let metrics = Metrics::new();
+        metrics.record_work_duration(WorkPhase::ServiceLockWait, Duration::from_secs(30));
+        metrics.record_work_duration(WorkPhase::Mutation, Duration::from_secs(60));
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains("ratahq_work_duration_seconds_count{phase=\"service_lock_wait\"} 1")
+        );
+        assert!(rendered.contains("ratahq_work_duration_seconds_sum{phase=\"mutation\"} 60"));
+        assert!(
+            rendered
+                .contains("ratahq_work_duration_seconds_bucket{phase=\"mutation\",le=\"30\"} 0")
+        );
+        assert!(
+            rendered
+                .contains("ratahq_work_duration_seconds_bucket{phase=\"mutation\",le=\"60\"} 1")
+        );
     }
 
     #[test]

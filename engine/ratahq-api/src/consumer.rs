@@ -25,6 +25,95 @@ use ratahq_service::{
 use ratahq_store::Store;
 use tokio::sync::{Mutex, Semaphore};
 
+#[cfg(test)]
+mod mutation_tests;
+
+fn system_unix_now() -> Result<u64, ApiError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| ApiError::DependencyUnavailable)
+}
+
+/// Independent deadline for an owned mutation, not caller response patience.
+pub const MUTATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct WorkTimer {
+    phase: telemetry::WorkPhase,
+    started: std::time::Instant,
+}
+
+impl WorkTimer {
+    fn start(phase: telemetry::WorkPhase) -> Self {
+        Self {
+            phase,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for WorkTimer {
+    fn drop(&mut self) {
+        telemetry::metrics().record_work_duration(self.phase, self.started.elapsed());
+    }
+}
+
+#[derive(Debug, Default)]
+struct Mutations {
+    closed: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicBool,
+    tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
+}
+
+impl Mutations {
+    fn observe(&self, result: Result<(), tokio::task::JoinError>) {
+        if result.is_err() {
+            self.failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            telemetry::log(telemetry::Level::Error, "mutation-task-failed", &[]);
+        }
+    }
+}
+
+// The callback only borrows the service. Ownership remains outside its timeout, so even a
+// staging panic/deadline/abort publishes failure BEFORE any queued reader/writer can acquire it.
+struct MutationOwner<S: Store> {
+    supervisor: std::sync::Weak<Mutations>,
+    service: tokio::sync::OwnedMutexGuard<PersistedService<S>>,
+    settled: bool,
+}
+
+impl<S: Store> Drop for MutationOwner<S> {
+    fn drop(&mut self) {
+        if !self.settled {
+            if let Some(supervisor) = self.supervisor.upgrade() {
+                supervisor
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                supervisor
+                    .failed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            telemetry::log(telemetry::Level::Error, "mutation-task-unsettled", &[]);
+        }
+        // The owned service guard is released only AFTER this Drop returns.
+    }
+}
+
+type MutationFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ApiError>> + Send + 'a>>;
+
+/// Shared permits survive a lost response until the owning mutation settles.
+#[derive(Clone)]
+struct Admission {
+    _permits: Arc<(
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::OwnedSemaphorePermit,
+    )>,
+}
+
 use crate::{
     auth::BearerToken,
     dto::{
@@ -51,8 +140,8 @@ pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
 /// Upper bound on one consumer request, including reading its body. The slowest healthy path is
 /// a Passport, dispute-state, or operation read that waits for the owning-service mutex twice
 /// (2 x `SERVICE_LOCK_WAIT`), or a command that waits once and then commits; this bound exceeds
-/// both so it cuts off stalled transfers and handlers, never a healthy one. A handler cancelled
-/// mid-commit leaves the service poisoned (fail-closed), exactly as a client disconnect does.
+/// both. Caller cancellation only abandons the response: an already owned mutation settles
+/// under `MUTATION_TIMEOUT`. Actual mutation cancellation remains fail-closed.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
 /// for `/token`). Without it a slow-body client would hold an admission slot for the full
@@ -141,6 +230,10 @@ pub struct ConsumerAppState<S: Store> {
     in_flight: Arc<Semaphore>,
     request_timeout: Duration,
     body_read_timeout: Duration,
+    mutations: Arc<Mutations>,
+    mutation_timeout: Duration,
+    read_capacity: Arc<Semaphore>,
+    write_capacity: Arc<Semaphore>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -155,6 +248,10 @@ impl<S: Store> ConsumerAppState<S> {
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
+            mutations: Arc::new(Mutations::default()),
+            mutation_timeout: MUTATION_TIMEOUT,
+            read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -174,6 +271,10 @@ impl<S: Store> ConsumerAppState<S> {
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
+            mutations: Arc::new(Mutations::default()),
+            mutation_timeout: MUTATION_TIMEOUT,
+            read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             #[cfg(test)]
             test_unix_now: None,
         })
@@ -198,6 +299,10 @@ impl<S: Store> ConsumerAppState<S> {
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
+            mutations: Arc::new(Mutations::default()),
+            mutation_timeout: MUTATION_TIMEOUT,
+            read_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
+            write_capacity: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS / 2)),
             test_unix_now: Some(unix_now),
         })
     }
@@ -230,11 +335,139 @@ impl<S: Store> ConsumerAppState<S> {
     async fn lock_for_authorized_now(
         &self,
     ) -> Result<(tokio::sync::MutexGuard<'_, PersistedService<S>>, u64), ApiError> {
+        let wait = WorkTimer::start(telemetry::WorkPhase::ServiceLockWait);
         let service = tokio::time::timeout(self.lock_wait, self.service.lock())
             .await
             .map_err(|_| ApiError::DependencyUnavailable)?;
+        drop(wait);
+        if !self.mutations_healthy() {
+            return Err(ApiError::DependencyUnavailable);
+        }
         let now = self.trusted_unix_now()?;
         Ok((service, now))
+    }
+
+    /// Supervisor health for the process readiness/controlled-shutdown monitor.
+    pub fn mutations_healthy(&self) -> bool {
+        !self
+            .mutations
+            .failed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Permanently fence new writes across all clones. Existing owned writes may settle.
+    pub fn close_mutations(&self) {
+        let _tasks = self
+            .mutations
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.mutations
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Cancellation drops the local JoinSet and aborts tracked writes; the fence remains set.
+    pub async fn drain_mutations(&self) {
+        self.close_mutations();
+        let mut tasks = {
+            let mut registry = self
+                .mutations
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *registry)
+        };
+        while let Some(result) = tasks.join_next().await {
+            self.mutations.observe(result);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mutation_timeout(mut self, timeout: Duration) -> Self {
+        self.mutation_timeout = timeout;
+        self
+    }
+
+    async fn run_mutation<T, F>(&self, mutation: F) -> Result<T, ApiError>
+    where
+        S: 'static,
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut PersistedService<S>, u64) -> MutationFuture<'a, T>
+            + Send
+            + 'static,
+    {
+        if self
+            .mutations
+            .closed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(ApiError::DependencyUnavailable);
+        }
+        // No task before request ownership: cancellation while queued cannot start a write.
+        let wait = WorkTimer::start(telemetry::WorkPhase::ServiceLockWait);
+        let service = tokio::time::timeout(self.lock_wait, Arc::clone(&self.service).lock_owned())
+            .await
+            .map_err(|_| ApiError::DependencyUnavailable)?;
+        drop(wait);
+        let duration = WorkTimer::start(telemetry::WorkPhase::Mutation);
+        let deadline = tokio::time::Instant::now() + self.mutation_timeout;
+        #[cfg(test)]
+        let test_clock = self.test_unix_now.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut tasks = self
+                .mutations
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while let Some(result) = tasks.try_join_next() {
+                self.mutations.observe(result);
+            }
+            // Bounded independently of requests; completed entries are reaped on every transfer
+            // and at shutdown. The service mutex permits only one active owned write.
+            if self
+                .mutations
+                .closed
+                .load(std::sync::atomic::Ordering::Acquire)
+                || tasks.len() >= MAX_IN_FLIGHT_REQUESTS / 2
+            {
+                return Err(ApiError::DependencyUnavailable);
+            }
+            let mut owner = MutationOwner {
+                supervisor: Arc::downgrade(&self.mutations),
+                service,
+                settled: false,
+            };
+            tasks.spawn(async move {
+                let _duration = duration;
+                let result = tokio::time::timeout_at(deadline, async {
+                    // Sample after scheduling too: ownership was already acquired, but a busy
+                    // executor must not allow stale authorization time through a handoff.
+                    #[cfg(test)]
+                    let now = test_clock.as_ref().map_or_else(system_unix_now, |clock| {
+                        Ok(clock.load(std::sync::atomic::Ordering::SeqCst))
+                    })?;
+                    #[cfg(not(test))]
+                    let now = system_unix_now()?;
+                    mutation(&mut owner.service, now).await
+                })
+                .await;
+                let result = match result {
+                    Ok(result) => {
+                        owner.settled = true;
+                        result
+                    }
+                    Err(_) => {
+                        telemetry::log(telemetry::Level::Error, "mutation-deadline-expired", &[]);
+                        Err(ApiError::DependencyUnavailable)
+                    }
+                };
+                drop(owner);
+                let _ = send.send(result);
+            });
+        }
+        receive.await.map_err(|_| ApiError::DependencyUnavailable)?
     }
 
     fn trusted_unix_now(&self) -> Result<u64, ApiError> {
@@ -242,10 +475,7 @@ impl<S: Store> ConsumerAppState<S> {
         if let Some(forced) = &self.test_unix_now {
             return Ok(forced.load(std::sync::atomic::Ordering::SeqCst));
         }
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .map_err(|_| ApiError::DependencyUnavailable)
+        system_unix_now()
     }
 }
 
@@ -259,6 +489,10 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             in_flight: Arc::clone(&self.in_flight),
             request_timeout: self.request_timeout,
             body_read_timeout: self.body_read_timeout,
+            mutations: Arc::clone(&self.mutations),
+            mutation_timeout: self.mutation_timeout,
+            read_capacity: Arc::clone(&self.read_capacity),
+            write_capacity: Arc::clone(&self.write_capacity),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -353,10 +587,30 @@ async fn admit_request<S: Store>(
     request: Request,
     next: Next,
 ) -> Response {
+    if !state.mutations_healthy() {
+        return ApiError::DependencyUnavailable.into_response();
+    }
     let Ok(_admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
         return ApiError::DependencyUnavailable.into_response();
     };
-    let (parts, body) = request.into_parts();
+    // At most 256 reads and 256 writes, 512 total, including abandoned owned writes.
+    // Classification uses only the method, never speculative tenant/body extraction.
+    let capacity = if matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        &state.read_capacity
+    } else {
+        &state.write_capacity
+    };
+    let Ok(class) = Arc::clone(capacity).try_acquire_owned() else {
+        return ApiError::DependencyUnavailable.into_response();
+    };
+    let admission = Admission {
+        _permits: Arc::new((_admitted, class)),
+    };
+    let (mut parts, body) = request.into_parts();
+    parts.extensions.insert(admission.clone());
     let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let body = axum::body::Body::new(DeadlineBody {
         inner: body,
@@ -419,8 +673,9 @@ impl http_body::Body for DeadlineBody {
     }
 }
 
-async fn exchange_token<S: Store>(
+async fn exchange_token<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     StrictJson(request): StrictJson<TokenRequest>,
 ) -> Result<Json<TokenResponse>, ApiError> {
     if request.client_assertion_type != CLIENT_ASSERTION_TYPE {
@@ -444,106 +699,134 @@ async fn exchange_token<S: Store>(
     getrandom::fill(&mut entropy).map_err(|_| ApiError::DependencyUnavailable)?;
     let entropy =
         TokenEntropy::from_csprng(entropy).map_err(|_| ApiError::DependencyUnavailable)?;
-    let (mut service, now) = state.lock_for_authorized_now().await?;
-    // Cheap read-only filter: a forged, replayed, or unknown-client assertion is refused here
-    // without sealing and reinstalling the whole service state inside commit. The commit below
-    // remains the authority and repeats every check.
-    service
-        .preverify_client_assertion(
-            ClientAssertionRequest {
-                client_id: &client_id,
-                client_assertion_type: &assertion_type,
-                client_assertion: &assertion,
-            },
-            now,
-        )
-        .map_err(map_token_error)?;
-    let outcome = service
-        .commit(move |owner| {
-            owner.exchange_client_assertion(
-                ClientAssertionRequest {
-                    client_id: &client_id,
-                    client_assertion_type: &assertion_type,
-                    client_assertion: &assertion,
-                },
-                entropy,
-                now,
-            )
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let _issuance = _admitted;
+                // Cheap read-only filter: a forged, replayed, or unknown-client assertion is refused here
+                // without sealing and reinstalling the whole service state inside commit. The commit below
+                // remains the authority and repeats every check.
+                service
+                    .preverify_client_assertion(
+                        ClientAssertionRequest {
+                            client_id: &client_id,
+                            client_assertion_type: &assertion_type,
+                            client_assertion: &assertion,
+                        },
+                        now,
+                    )
+                    .map_err(map_token_error)?;
+                let outcome = service
+                    .commit(move |owner| {
+                        owner.exchange_client_assertion(
+                            ClientAssertionRequest {
+                                client_id: &client_id,
+                                client_assertion_type: &assertion_type,
+                                client_assertion: &assertion,
+                            },
+                            entropy,
+                            now,
+                        )
+                    })
+                    .await
+                    .map_err(map_token_error)?;
+                Ok(Json(TokenResponse {
+                    access_token: outcome.access_token,
+                    token_type: outcome.token_type.to_owned(),
+                    expires_at: outcome.expires_at,
+                    scope: outcome.scope,
+                }))
+            })
         })
         .await
-        .map_err(map_token_error)?;
-    Ok(Json(TokenResponse {
-        access_token: outcome.access_token,
-        token_type: outcome.token_type.to_owned(),
-        expires_at: outcome.expires_at,
-        scope: outcome.scope,
-    }))
 }
 
-async fn onboard_application<S: Store>(
+async fn onboard_application<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     token: BearerToken,
     idempotency_key: IdempotencyKey,
     StrictJson(request): StrictJson<ManagementOnboardingRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
-    let token = token.expose_to_service();
     let command = request.into_command(idempotency_key.into_inner());
-    let (mut service, now) = state.lock_for_authorized_now().await?;
-    service
-        .onboard_workload(token, command, now)
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .onboard_workload(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
         .await
-        .map(CanonicalOperationResponse::from)
-        .map_err(map_protected_error)
 }
 
-async fn submit_typed_claim<S: Store>(
+async fn submit_typed_claim<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     token: BearerToken,
     idempotency_key: IdempotencyKey,
     expected_epoch: ExpectedParticipationEpoch,
     owner_grant: OwnerPresentationGrantId,
     StrictJson(request): StrictJson<SubmitTypedClaimRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
-    let token = token.expose_to_service();
-    let (mut service, now) = state.lock_for_authorized_now().await?;
-    let command = request
-        .try_into_command(
-            idempotency_key.into_inner(),
-            expected_epoch.into_inner(),
-            owner_grant.into_inner(),
-            now,
-        )
-        .map_err(|detail| ApiError::TypedRefusal {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            code: "typed-claim-invalid",
-            detail,
-        })?;
-    service
-        .submit_typed_claim(token, command, now)
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request
+                    .try_into_command(
+                        idempotency_key.into_inner(),
+                        expected_epoch.into_inner(),
+                        owner_grant.into_inner(),
+                        now,
+                    )
+                    .map_err(|detail| ApiError::TypedRefusal {
+                        status: StatusCode::UNPROCESSABLE_ENTITY,
+                        code: "typed-claim-invalid",
+                        detail,
+                    })?;
+                service
+                    .submit_typed_claim(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
         .await
-        .map(CanonicalOperationResponse::from)
-        .map_err(map_protected_error)
 }
 
-async fn submit_lifecycle_event<S: Store>(
+async fn submit_lifecycle_event<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     token: BearerToken,
     idempotency_key: IdempotencyKey,
     expected_epoch: ExpectedParticipationEpoch,
     StrictJson(request): StrictJson<SubmitLifecycleEventRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
-    let token = token.expose_to_service();
-    let (mut service, now) = state.lock_for_authorized_now().await?;
-    let command = request.into_command(
-        idempotency_key.into_inner(),
-        expected_epoch.into_inner(),
-        now,
-    );
-    service
-        .submit_contribution_lifecycle_event(token, command, now)
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                let command = request.into_command(
+                    idempotency_key.into_inner(),
+                    expected_epoch.into_inner(),
+                    now,
+                );
+                service
+                    .submit_contribution_lifecycle_event(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
         .await
-        .map(CanonicalOperationResponse::from)
-        .map_err(map_protected_error)
 }
 
 async fn get_passport_projection<S: Store>(
@@ -585,21 +868,28 @@ async fn get_dispute_state<S: Store>(
         .map_err(map_protected_error)
 }
 
-async fn manage_client_lifecycle<S: Store>(
+async fn manage_client_lifecycle<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     token: BearerToken,
     ApiPath(client_id): ApiPath<String>,
     idempotency_key: IdempotencyKey,
     StrictJson(request): StrictJson<crate::dto::ClientLifecycleRequest>,
 ) -> Result<CanonicalOperationResponse, ApiError> {
-    let token = token.expose_to_service();
     let command = request.into_command(idempotency_key.into_inner(), client_id);
-    let (mut service, now) = state.lock_for_authorized_now().await?;
-    service
-        .manage_client_lifecycle(token, command, now)
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .manage_client_lifecycle(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
         .await
-        .map(CanonicalOperationResponse::from)
-        .map_err(map_protected_error)
 }
 
 async fn get_onboarding_operation<S: Store>(
