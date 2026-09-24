@@ -137,12 +137,16 @@ pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
 /// instead of queueing unbounded work ahead of authenticated requests.
 pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
-/// Upper bound on one consumer request, including reading its body. The slowest healthy path is
-/// a Passport, dispute-state, or operation read that waits for the owning-service mutex twice
-/// (2 x `SERVICE_LOCK_WAIT`), or a command that waits once and then commits; this bound exceeds
-/// both. Caller cancellation only abandons the response: an already owned mutation settles
-/// under `MUTATION_TIMEOUT`. Actual mutation cancellation remains fail-closed.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// Upper bound on one consumer request, including reading its body. The slowest healthy
+/// write stacks all three constructed bounds: body arrival (`BODY_READ_TIMEOUT`, 15 s),
+/// one service-lock wait (`SERVICE_LOCK_WAIT`, 30 s), then an owned commit
+/// (`MUTATION_TIMEOUT`, 60 s) — 105 s before decode and telemetry overhead. The slowest
+/// healthy read waits twice (2 x `SERVICE_LOCK_WAIT`) around one bounded store fetch.
+/// This bound exceeds both with margin, so it can only fire on a genuinely stalled
+/// request, never on a healthy slow one. Caller cancellation only abandons the response:
+/// an already owned mutation settles under `MUTATION_TIMEOUT`. Actual mutation
+/// cancellation remains fail-closed.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
 /// for `/token`). Without it a slow-body client would hold an admission slot for the full
 /// `REQUEST_TIMEOUT`, so 512 such clients could starve every caller. A body still arriving at the
@@ -326,6 +330,23 @@ impl<S: Store> ConsumerAppState<S> {
     #[cfg(test)]
     pub(crate) fn with_body_read_timeout(mut self, body_read_timeout: Duration) -> Self {
         self.body_read_timeout = body_read_timeout;
+        self
+    }
+
+    /// Test-only admission sizing for small-scale overload tests. Production
+    /// constructors keep the repository constants; this only lets a test pin
+    /// shed/absorb behavior without 256-way concurrency. Tests choose coherent
+    /// values (class capacities within the global bound), as production does.
+    #[cfg(test)]
+    pub(crate) fn with_capacities(
+        mut self,
+        in_flight: usize,
+        read_capacity: usize,
+        write_capacity: usize,
+    ) -> Self {
+        self.in_flight = Arc::new(Semaphore::new(in_flight));
+        self.read_capacity = Arc::new(Semaphore::new(read_capacity));
+        self.write_capacity = Arc::new(Semaphore::new(write_capacity));
         self
     }
 
