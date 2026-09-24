@@ -15,6 +15,11 @@
 # interface is refused with no rule changed; --remove restores the baseline; the host posture
 # check accepts the applied rules and refuses drift, including a blanket RETURN or a multiport
 # ACCEPT injected after the interface exemption in either family, and the wrong interface.
+# Open policy (RATAHQ_EDGE_POLICY=open in /etc/ratahq/edge-firewall.env, or --policy): from an
+# allowlist install it removes every chain and jump, run as the unit runs it and without an
+# allowlist file, and the unlisted client connects; it is idempotent; the posture check accepts it
+# and refuses leftover chains or hooks and extra public ports; --expect-open passes, --expect-closed
+# refuses; an invalid policy changes nothing; switching back to allowlist restores filtering.
 #
 # Requires Docker and network access for apt inside the container.
 # Prints EDGE_FIREWALL_TEST_OK.
@@ -121,6 +126,8 @@ mv /etc/ratahq/edge-allowlist /tmp/saved-allowlist
 bash "$APPLY" --interface pub0; missing_exit=$?; echo "missing_allowlist_exit=$missing_exit"
 [[ $missing_exit == 1 ]] && ok "missing allowlist exits 1" || bad "missing allowlist exit $missing_exit"
 probe_all closed closed
+ip netns exec client python3 "$CHECK" --expect-open 10.99.0.1 fd99::1 --timeout 2 >/dev/null 2>&1; eo=$?
+[[ $eo == 1 ]] && ok "--expect-open refuses a closed edge" || bad "--expect-open on a closed edge exit $eo"
 echo "== apply refuses a world-writable allowlist (and stays closed)"
 cp /tmp/saved-allowlist /etc/ratahq/edge-allowlist; chmod 0666 /etc/ratahq/edge-allowlist
 bash "$APPLY" --interface pub0; [[ $? == 1 ]] && ok "world-writable allowlist refused" || bad "world-writable allowlist accepted"
@@ -130,6 +137,72 @@ bash "$APPLY" --interface pub0; [[ $? == 1 ]] && ok "wildcard refused" || bad "w
 expect closed "wildcard refusal left the edge closed to 10.99.0.3" ip netns exec client curl -s --interface 10.99.0.3 http://10.99.0.1:443/
 cp /tmp/saved-allowlist /etc/ratahq/edge-allowlist; chmod 0644 /etc/ratahq/edge-allowlist
 bash "$APPLY" --interface pub0 >/dev/null; probe_all open closed
+
+snap() { iptables-save -t filter | grep -v '^#'; ip6tables-save -t filter | grep -v '^#'; }
+no_edge() { ! iptables -S RATAHQ-EDGE >/dev/null 2>&1 && ! ip6tables -S RATAHQ-EDGE >/dev/null 2>&1 && ! snap | grep -q -- 'RATAHQ-EDGE'; }
+posture_is() { # posture_is <exit> <desc> <args...>
+    local want=$1 desc=$2; shift 2
+    python3 "$CHECK" --host "$@" >/dev/null 2>&1; local got=$?
+    [[ $got == "$want" ]] && ok "$desc (exit $got)" || bad "$desc (want exit $want, got $got)"
+}
+unit_apply() { RATAHQ_EDGE_INTERFACE=pub0 bash "$APPLY" --allowlist /etc/ratahq/edge-allowlist "$@"; }
+ENVF=/etc/ratahq/edge-firewall.env
+echo "== open policy: dry run from an allowlist install touches nothing"
+printf 'RATAHQ_EDGE_INTERFACE=pub0\nRATAHQ_EDGE_POLICY=open\n' >$ENVF
+before=$(snap); out=$(unit_apply --dry-run 2>&1); dry=$?; echo "$out" | tail -2
+[[ $dry == 0 && $out == *"EDGE_FIREWALL_DRY_RUN: interface=pub0 policy=open"* && $out == *"is present and would be deleted"* && $before == "$(snap)" ]] \
+    && ok "open dry run lists the removal and changes nothing" || bad "open dry run (exit $dry)"
+echo "== open policy from the env file, as the unit runs it, with no allowlist file"
+mv /etc/ratahq/edge-allowlist /tmp/saved-allowlist-open
+out=$(unit_apply 2>&1); open_exit=$?; echo "$out"
+[[ $open_exit == 0 && $out == "EDGE_FIREWALL_OPEN_OK: interface=pub0 policy=open" ]] && ok "open exits 0 with EDGE_FIREWALL_OPEN_OK" || bad "open exit $open_exit"
+no_edge && ok "open removed every RATAHQ-EDGE chain and jump in both families" || { bad "RATAHQ-EDGE left behind"; snap | grep RATAHQ-EDGE; }
+probe_all open open
+first=$(snap); unit_apply >/dev/null 2>&1; again=$?
+[[ $again == 0 && $first == "$(snap)" ]] && ok "second open run exits 0 and leaves identical rules" || bad "open not idempotent (exit $again)"
+echo "== posture under the open policy"
+out=$(python3 "$CHECK" --host 2>&1); rc=$?; echo "$out" | tail -1
+[[ $rc == 0 && $out == *"EDGE_FIREWALL_POSTURE_OK policy=open"* ]] && ok "posture accepts open" || bad "posture refused open (exit $rc)"
+posture_is 1 "posture --policy allowlist refuses an open host" --policy allowlist --allowlist /tmp/saved-allowlist-open --interface pub0
+iptables -N RATAHQ-EDGE; iptables -I INPUT 1 -j RATAHQ-EDGE
+posture_is 1 "open posture refuses a leftover v4 INPUT hook"
+iptables -D INPUT -j RATAHQ-EDGE
+posture_is 1 "open posture refuses a leftover v4 chain without a hook"
+ip6tables -N RATAHQ-EDGE; ip6tables -I DOCKER-USER 1 -j RATAHQ-EDGE
+posture_is 1 "open posture refuses a leftover v6 DOCKER-USER hook"
+unit_apply >/dev/null 2>&1; rc=$?
+[[ $rc == 0 ]] && no_edge && ok "open run clears a half-removed state" || bad "open run left a half-removed state (exit $rc)"
+posture_is 0 "posture accepts open after the clean-up"
+cp /usr/local/bin/docker /tmp/docker-edge-only
+printf '#!/bin/sh\necho "0.0.0.0:443->443/tcp, [::]:443->443/tcp, 0.0.0.0:9090->9090/tcp"\n' >/usr/local/bin/docker
+posture_is 1 "open posture refuses another public docker port"
+cp /tmp/docker-edge-only /usr/local/bin/docker
+ip netns exec client python3 "$CHECK" --expect-open 10.99.0.1 fd99::1 --timeout 3 >/dev/null 2>&1; rc=$?
+[[ $rc == 0 ]] && ok "--expect-open passes on both families" || bad "--expect-open exit $rc"
+ip netns exec client python3 "$CHECK" --expect-closed 10.99.0.1 fd99::1 --timeout 3 >/dev/null 2>&1; rc=$?
+[[ $rc == 1 ]] && ok "--expect-closed refuses the open edge" || bad "--expect-closed on the open edge exit $rc"
+ip netns exec client python3 "$CHECK" --expect-open 192.0.2.1 --timeout 3 >/dev/null 2>&1; rc=$?
+[[ $rc == 2 ]] && ok "--expect-open with no route is inconclusive" || bad "--expect-open with no route exit $rc"
+echo "== invalid policy changes nothing"
+printf 'RATAHQ_EDGE_POLICY=opne\n' >$ENVF; before=$(snap)
+bash "$APPLY" --interface pub0; rc=$?
+[[ $rc == 2 && $before == "$(snap)" ]] && ok "invalid policy refused, rules unchanged" || bad "invalid policy exit $rc"
+posture_is 2 "posture refuses an invalid policy"
+echo "== switch back to allowlist through the env file"
+mv /tmp/saved-allowlist-open /etc/ratahq/edge-allowlist
+printf 'RATAHQ_EDGE_POLICY=allowlist\n' >$ENVF
+out=$(bash "$APPLY" --interface pub0 2>&1); rc=$?; echo "$out"
+[[ $rc == 0 && $out == EDGE_FIREWALL_OK:*policy=allowlist ]] && ok "allowlist restored (EDGE_FIREWALL_OK)" || bad "allowlist restore exit $rc"
+probe_all open closed
+posture_is 0 "posture accepts the restored allowlist" --interface pub0
+posture_is 1 "posture --policy open refuses an allowlist install" --policy open
+echo "== --policy open overrides the env file, and back"
+bash "$APPLY" --policy open --interface pub0 >/dev/null; rc=$?
+[[ $rc == 0 ]] && no_edge && ok "--policy open overrides RATAHQ_EDGE_POLICY=allowlist" || bad "--policy open exit $rc"
+rm -f $ENVF
+out=$(bash "$APPLY" --interface pub0 2>&1); rc=$?
+[[ $rc == 0 && $out == EDGE_FIREWALL_OK:*policy=allowlist ]] && ok "no env file defaults to allowlist" || bad "default policy exit $rc: $out"
+probe_all open closed
 echo "== remove (rollback)"; bash "$APPLY" --remove; echo "remove_exit=$?"
 iptables -S RATAHQ-EDGE >/dev/null 2>&1 && bad "chain survived remove" || ok "chain removed"
 probe_all open open
