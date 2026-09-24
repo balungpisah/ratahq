@@ -278,7 +278,6 @@ backup_cmd="bash $repo/scripts/development/backup-postgres.sh --compose-dir $com
 # T03: concurrent writer during the backup; manifest counts must match the restored snapshot.
 # ---------------------------------------------------------------------------------------------
 note "T03: backup under a concurrent writer"
-writer_pid_file=$scratch/writer.pid
 docker exec -d "$(compose ps -q postgres)" bash -c \
     "for i in \$(seq 1 3000); do psql -U ratahq_migration -d ratahq -q -c \"insert into public.drill_writes(payload) values ('w-'||\$i)\" >/dev/null || exit 1; sleep 0.01; done"
 sleep 1
