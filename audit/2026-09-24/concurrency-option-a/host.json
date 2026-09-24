@@ -1,0 +1,14 @@
+{
+  "sample_utc": "2026-09-24T12:27:50.229675+00:00",
+  "phase": "part2 write64 in progress",
+  "load_average_1_5_15_minutes": [
+    210.79248046875,
+    212.02294921875,
+    133.083984375
+  ],
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "logical_cpus": 8,
+  "cpu": "Apple M1 Pro",
+  "memory_bytes": 17179869184,
+  "isolation": "Shared developer host with unrelated active workloads; no other workloads were stopped. PostgreSQL data and roles isolated in disposable containers, not dedicated CPU resources."
+}

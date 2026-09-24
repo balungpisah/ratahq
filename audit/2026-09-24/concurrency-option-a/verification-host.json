@@ -1,0 +1,12 @@
+{
+  "sample_utc": "2026-09-24T12:46:42.819139+00:00",
+  "phase": "verification trials in progress",
+  "load_average_1_5_15_minutes": [
+    8.69482421875,
+    53.16064453125,
+    113.193359375
+  ],
+  "logical_cpus": 8,
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "isolation": "Shared developer host; unrelated workloads not stopped. Disposable loopback PostgreSQL."
+}
