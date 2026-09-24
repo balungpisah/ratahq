@@ -688,6 +688,7 @@ fn map_token_error(error: ServiceError) -> ApiError {
         | ServiceError::PersistenceConflict { .. }
         | ServiceError::PersistenceUnobservable { .. }
         | ServiceError::Poisoned
+        | ServiceError::CheckpointReinstallFailed { .. }
         | ServiceError::DurableStateUnreadable { .. } => ApiError::DependencyUnavailable,
         ServiceError::ClientAuth(
             reason @ (ClientAuthError::ReplayCapacity | ClientAuthError::TokenCapacity),
@@ -782,6 +783,7 @@ fn map_protected_error(error: ServiceError) -> ApiError {
         | ServiceError::PersistenceConflict { .. }
         | ServiceError::PersistenceUnobservable { .. }
         | ServiceError::Poisoned
+        | ServiceError::CheckpointReinstallFailed { .. }
         | ServiceError::DurableStateUnreadable { .. }
         | ServiceError::StartRefused { .. } => ApiError::DependencyUnavailable,
         ServiceError::AuthorizationDenied { .. }

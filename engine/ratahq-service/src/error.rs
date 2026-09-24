@@ -174,6 +174,14 @@ pub enum ServiceError {
     #[error("the service is poisoned by an earlier failed durable write and must be restarted")]
     Poisoned,
 
+    /// The pre-command checkpoint could not be reinstalled after a staging failure, so live
+    /// memory is uncertain relative to durable state.
+    ///
+    /// The wrapper poisons rather than serving memory whose continuation of durable truth is
+    /// unproven; a restart reloads durable state and discards whatever memory held.
+    #[error("the pre-command checkpoint could not be reinstalled: {detail}")]
+    CheckpointReinstallFailed { detail: String },
+
     /// Reading durable state at start-up failed.
     #[error("durable state could not be read at start-up: {detail}")]
     DurableStateUnreadable { detail: String },

@@ -25,6 +25,9 @@ pub const CLIENT_ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-
 pub const MIN_IDEMPOTENCY_KEY_BYTES: usize = 22;
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
 const MAX_ASSERTION_LIFETIME_SECONDS: u64 = 300;
+/// Future-`iat` leeway absorbing a client clock running slightly ahead of the service
+/// clock. `exp` stays strict and the lifetime is still bounded in both directions.
+const MAX_ASSERTION_IAT_FUTURE_SKEW_SECONDS: u64 = 30;
 const MAX_TOKEN_LIFETIME_SECONDS: u64 = 600;
 const MAX_ASSERTION_BYTES: usize = 8 * 1024;
 pub const MAX_CONSUMER_IDENTIFIER_BYTES: usize = 128;
@@ -438,6 +441,15 @@ impl ClientAuthAuthority {
             } else {
                 Err(ClientAuthError::RegistrationConflict)
             };
+        }
+        // Contribution records are namespaced by (tenant, application): a second client on
+        // an occupied pair would share one ledger's claim-identifier space, so the pair may
+        // be held by exactly one registered client, enabled or not.
+        if self.state.registrations.values().any(|existing| {
+            existing.tenant_id == registration.tenant_id
+                && existing.application_id == registration.application_id
+        }) {
+            return Err(ClientAuthError::RegistrationConflict);
         }
         self.state
             .grants
@@ -1350,7 +1362,7 @@ fn validate_claims(
     if !valid_identifier(&claims.jti) {
         return Err(ClientAuthError::InvalidClaims);
     }
-    if claims.iat > now
+    if claims.iat > now.saturating_add(MAX_ASSERTION_IAT_FUTURE_SKEW_SECONDS)
         || claims.exp <= now
         || claims.exp <= claims.iat
         || claims.exp.saturating_sub(claims.iat) > MAX_ASSERTION_LIFETIME_SECONDS
@@ -1947,6 +1959,61 @@ mod retention_tests {
                 )
                 .unwrap_err(),
             ClientAuthError::TokenCapacity
+        );
+    }
+
+    #[test]
+    fn register_refuses_a_second_client_on_an_occupied_tenant_application() {
+        fn shape(
+            client_id: &str,
+            application_id: &str,
+        ) -> (RegisteredWorkloadClient, WorkloadGrant) {
+            (
+                RegisteredWorkloadClient {
+                    client_id: client_id.to_owned(),
+                    token_endpoint_audience: "https://token.test".to_owned(),
+                    key_id: format!("key-{client_id}"),
+                    verifying_key: [7; 32],
+                    enabled: true,
+                    client_epoch: 1,
+                    key_epoch: 1,
+                    workload_id: format!("workload-{client_id}"),
+                    application_id: application_id.to_owned(),
+                    tenant_id: "tenant-one".to_owned(),
+                    environment: "production".to_owned(),
+                    credential_reference: format!("credential-{client_id}"),
+                },
+                WorkloadGrant {
+                    client_id: client_id.to_owned(),
+                    workload_id: format!("workload-{client_id}"),
+                    application_id: application_id.to_owned(),
+                    tenant_id: "tenant-one".to_owned(),
+                    environment: "production".to_owned(),
+                    audience: "consumer-api".to_owned(),
+                    purpose: "submit".to_owned(),
+                    scopes: vec!["trust-submit".to_owned()],
+                    mandate_epoch: 1,
+                    grant_epoch: 1,
+                    policy_root_epoch: 1,
+                    expires_at: 1_000,
+                },
+            )
+        }
+        let mut authority = ClientAuthAuthority::new();
+        let (registration, grant) = shape("client-one", "application-one");
+        authority.register(registration, grant).unwrap();
+
+        let (registration, grant) = shape("client-two", "application-one");
+        assert_eq!(
+            authority.register(registration, grant),
+            Err(ClientAuthError::RegistrationConflict),
+            "a second client on the occupied (tenant, application) pair must refuse"
+        );
+
+        let (registration, grant) = shape("client-two", "application-two");
+        assert!(
+            authority.register(registration, grant).is_ok(),
+            "a different application on the same tenant remains admissible"
         );
     }
 }
