@@ -30,7 +30,9 @@ management bootstrap file contains the initial management-client authority, betw
 256 exact approved consumer onboarding packages, and its explicit retention policy. Each
 package seals its tenant/application templates, client registration and grant, roster and
 admission policy, activation references, and credential timing; the HTTP caller selects only
-the approved application identifier. The retention policy has positive idempotency age/future-skew bounds, a replay horizon covering their
+the approved application identifier. Contribution records are namespaced by
+(tenant, application), so each pair admits exactly one registered client — a later
+registration on an occupied pair is refused as `client_registration_conflict`. The retention policy has positive idempotency age/future-skew bounds, a replay horizon covering their
 sum, and positive `max_assertion_replays` and `max_tokens`. Those protected
 files are mounted read-only and are never stored in this repository.
 
@@ -115,7 +117,9 @@ synchronization; a stale instance must restore current state before serving agai
 
 Token exchange runs a read-only assertion pre-check under the service mutex before staging the
 exchange, so a forged or replayed assertion is refused (`invalid-client`) without sealing
-service state; the staged exchange repeats every check. At most 16 exchanges are admitted at
+service state; the staged exchange repeats every check. An assertion `iat` up to 30 seconds
+ahead of the service clock is tolerated for ordinary client-clock skew; `exp` remains strict
+and the assertion lifetime is still bounded in both directions. At most 16 exchanges are admitted at
 once; excess exchanges receive 429 `access-token-capacity-exhausted` and should back off.
 
 The listener closes a connection that does not deliver a complete request head within 10

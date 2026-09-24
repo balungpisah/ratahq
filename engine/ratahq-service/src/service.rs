@@ -875,20 +875,20 @@ impl RataHqService {
         let outcome = match command(self) {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.install_sealed_candidate(&checkpoint, current_revision)?;
+                self.reinstall_checkpoint(&checkpoint, current_revision)?;
                 return Err(error);
             }
         };
 
         if self.registry.genesis_disposition() != genesis_before.as_ref() {
-            self.install_sealed_candidate(&checkpoint, current_revision)?;
+            self.reinstall_checkpoint(&checkpoint, current_revision)?;
             return Err(ServiceError::GenesisDispositionChanged);
         }
 
         let candidate = match self.seal(candidate_revision) {
             Ok(candidate) => candidate,
             Err(error) => {
-                self.install_sealed_candidate(&checkpoint, current_revision)?;
+                self.reinstall_checkpoint(&checkpoint, current_revision)?;
                 return Err(error);
             }
         };
@@ -901,15 +901,29 @@ impl RataHqService {
             }
             None if records.is_empty() => None,
             None => {
-                self.install_sealed_candidate(&checkpoint, current_revision)?;
+                self.reinstall_checkpoint(&checkpoint, current_revision)?;
                 return Err(ServiceError::PersistenceFailed {
                     detail: "contribution records require an atomic operation publication"
                         .to_owned(),
                 });
             }
         };
-        self.install_sealed_candidate(&checkpoint, current_revision)?;
+        self.reinstall_checkpoint(&checkpoint, current_revision)?;
         Ok((outcome, candidate, pending_operation))
+    }
+
+    /// Reinstall the checkpoint after a staging failure. A failed reinstall leaves live
+    /// memory uncertain relative to durable state, so it reports as
+    /// [`ServiceError::CheckpointReinstallFailed`] for the persistence wrapper to poison on.
+    fn reinstall_checkpoint(
+        &mut self,
+        checkpoint: &SealedServiceState,
+        current_revision: ratahq_store::SnapshotRevision,
+    ) -> Result<(), ServiceError> {
+        self.install_sealed_candidate(checkpoint, current_revision)
+            .map_err(|error| ServiceError::CheckpointReinstallFailed {
+                detail: error.to_string(),
+            })
     }
 
     /// Verify and atomically install every component of a staged service state.

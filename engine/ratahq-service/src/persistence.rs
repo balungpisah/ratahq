@@ -915,8 +915,20 @@ impl<S: Store> PersistedService<S> {
             })?;
 
         let (outcome, candidate, pending_operation) =
-            self.service
-                .stage_command(current_revision, candidate_revision, command)?;
+            match self
+                .service
+                .stage_command(current_revision, candidate_revision, command)
+            {
+                Ok(staged) => staged,
+                Err(error) => {
+                    // A checkpoint that could not be reinstalled leaves live memory uncertain
+                    // relative to durable state: poison so nothing serves it.
+                    if matches!(error, ServiceError::CheckpointReinstallFailed { .. }) {
+                        self.mark_poisoned();
+                    }
+                    return Err(error);
+                }
+            };
         let stored = SealedServiceSnapshot {
             snapshot_bytes: candidate.to_bytes()?,
         };

@@ -147,6 +147,12 @@ fn strict_private_key_jwt_profile_is_fail_closed() {
             r#"{"iss":"client-production","sub":"client-production","aud":"https://api.ratahq.test/v1/token","iat":1800000000,"exp":1800000301,"jti":"g"}"#,
             ClientAuthError::InvalidAssertionTime,
         ),
+        (
+            "future-iat-beyond-leeway",
+            r#"{"alg":"EdDSA","kid":"workload-key-7","typ":"JWT"}"#,
+            r#"{"iss":"client-production","sub":"client-production","aud":"https://api.ratahq.test/v1/token","iat":1800000031,"exp":1800000151,"jti":"i"}"#,
+            ClientAuthError::InvalidAssertionTime,
+        ),
     ];
 
     for (name, header, claims, expected) in cases {
@@ -157,6 +163,19 @@ fn strict_private_key_jwt_profile_is_fail_closed() {
             "fixture {name}"
         );
     }
+
+    // An `iat` inside the 30-second future leeway absorbs a client clock running ahead of
+    // the service clock; `exp` remains strict.
+    let skewed = assertion(
+        r#"{"alg":"EdDSA","kid":"workload-key-7","typ":"JWT"}"#,
+        r#"{"iss":"client-production","sub":"client-production","aud":"https://api.ratahq.test/v1/token","iat":1800000030,"exp":1800000150,"jti":"skewed"}"#,
+        &signing_key(),
+    );
+    assert!(
+        ClientAuthAuthority::new()
+            .authenticate(request(&skewed), &registered, NOW)
+            .is_ok()
+    );
 
     let wrong_audience = assertion(
         r#"{"alg":"EdDSA","kid":"workload-key-7","typ":"JWT"}"#,
