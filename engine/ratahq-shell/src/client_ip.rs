@@ -26,6 +26,10 @@ use crate::config::TrustedProxy;
 /// next request schedules one re-resolution. So an address Caddy held before it was recreated
 /// stops being trusted within this TTL even when only that old address keeps sending traffic.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+/// From this age a request schedules a background re-resolution while the entry is still trusted,
+/// so steady traffic renews it before it expires instead of falling into the shared bucket for
+/// the moment between expiry and the refresh landing.
+const RENEW_AFTER: Duration = Duration::from_secs(5);
 
 pub struct TrustedProxies {
     spec: TrustedProxy,
@@ -53,17 +57,18 @@ impl TrustedProxies {
             TrustedProxy::None => false,
             TrustedProxy::Address(address) => *address == peer,
             TrustedProxy::Host(host) => {
-                let (hit, stale) = {
+                let (hit, age) = {
                     let guard = self
                         .resolved
                         .read()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    (
-                        guard.0.contains(&peer),
-                        guard.1.elapsed() >= REFRESH_INTERVAL,
-                    )
+                    (guard.0.contains(&peer), guard.1.elapsed())
                 };
-                if stale {
+                if age >= RENEW_AFTER && age < REFRESH_INTERVAL {
+                    // Still valid: renew ahead of expiry, off the request path.
+                    self.refresh_in_background(host.clone());
+                }
+                if age >= REFRESH_INTERVAL {
                     // Expired: refresh, and until the refresh lands key this request on its
                     // peer (the shared bucket), which is stricter, never looser.
                     self.refresh_in_background(host.clone());
@@ -255,5 +260,23 @@ mod tests {
             "after the refresh the old address is gone"
         );
         assert!(trusted.is_trusted(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+
+    #[tokio::test]
+    async fn steady_traffic_renews_the_proxy_address_before_it_expires() {
+        let trusted = TrustedProxies::new(TrustedProxy::Host("localhost".to_owned()));
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let aged = Instant::now().checked_sub(RENEW_AFTER).unwrap();
+        trusted.resolved.write().unwrap().1 = aged;
+        assert!(
+            trusted.is_trusted(loopback),
+            "an entry past RENEW_AFTER but inside the TTL is still trusted"
+        );
+        trusted.settle().await;
+        assert!(
+            trusted.resolved.read().unwrap().1 > aged,
+            "the request scheduled a renewal ahead of expiry"
+        );
+        assert!(trusted.is_trusted(loopback));
     }
 }

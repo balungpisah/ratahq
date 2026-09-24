@@ -1009,13 +1009,26 @@ mod tests {
             .unwrap();
         assert_ne!(second.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
         // A client-supplied left entry cannot borrow another bucket: the rightmost entry decides.
-        let spoofed = client
-            .get(format!("{base}/demo/contribution/claims/c1/dispute-state"))
-            .header("x-forwarded-for", "198.51.100.99, 198.51.100.7")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(spoofed.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        // The exhausted bucket refills at DEMO_RATE_PER_SECOND, so on a slow (instrumented) run a
+        // token or two may come back before these requests; a spoofed key would instead get a
+        // fresh bucket of DEMO_RATE_BURST and never be limited within three requests.
+        let mut limited = false;
+        for _ in 0..3 {
+            let spoofed = client
+                .get(format!("{base}/demo/contribution/claims/c1/dispute-state"))
+                .header("x-forwarded-for", "198.51.100.99, 198.51.100.7")
+                .send()
+                .await
+                .unwrap();
+            if spoofed.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                limited = true;
+                break;
+            }
+        }
+        assert!(
+            limited,
+            "a spoofed left entry escaped the rightmost client's bucket"
+        );
     }
 
     #[tokio::test]
