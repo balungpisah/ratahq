@@ -22,27 +22,43 @@ sources and one DROP, then the final RETURN. Any other rule in the chain, howeve
 looks, is refused: a single `-j RETURN` or `-j ACCEPT` ahead of a DROP reopens the edge. It also
 refuses any other Docker port published on a non-loopback address, since nothing filters it.
 
-External probe (`--expect-closed HOST [HOST ...]`, run from a machine NOT on the allowlist, e.g.
-an operator workstation). Refuses if any HOST accepts a TCP connection on 80 or 443. Give every
-public address of the host, IPv4 and IPv6: the two families are filtered by different hooks. A
-probe that cannot be attempted (no route, e.g. no IPv6 on the vantage point) is inconclusive and
-exits 2, never EDGE_CLOSED_OK.
+Edge policy. `--host` checks the policy named by `--policy`, else RATAHQ_EDGE_POLICY in the
+environment, else the last `RATAHQ_EDGE_POLICY=` line of /etc/ratahq/edge-firewall.env (the same
+file and rules apply-edge-firewall.sh uses), else `allowlist`. Under `open` (owner decision of
+2026-09-24: the edge answers the internet and authentication is the boundary) it refuses any
+RATAHQ-EDGE chain or any jump to it in either family, since a half-removed allowlist is neither
+policy, still refuses any other Docker port published on a public address, and prints
+`EDGE_FIREWALL_POSTURE_OK policy=open`. The allowlist file is not read under `open`.
+
+External probes, run from a machine off the host. Give every public address of the host, IPv4
+and IPv6: the two families are filtered by different hooks. A probe that cannot be attempted (no
+route, e.g. no IPv6 on the vantage point) is inconclusive and exits 2, never a pass.
+  `--expect-closed HOST [HOST ...]` (allowlist policy; run from a machine NOT on the allowlist).
+  Refuses (exit 1) if any HOST accepts a TCP connection on 80 or 443; prints EDGE_CLOSED_OK.
+  It is not meaningful under the open policy, where the edge is expected to answer.
+  `--expect-open HOST [HOST ...]` (open policy; run from any machine). Refuses (exit 1) unless
+  every HOST accepts a TCP connection on 443; prints EDGE_OPEN_OK.
 
 Usage:
   python3 scripts/development/check-firewall-posture.py --self-test
   python3 scripts/development/check-firewall-posture.py --firewall sabrang-development
-  sudo python3 scripts/development/check-firewall-posture.py --host \\
+  sudo python3 scripts/development/check-firewall-posture.py --host [--policy open|allowlist] \\
       [--allowlist /etc/ratahq/edge-allowlist] [--interface eth0]
   python3 scripts/development/check-firewall-posture.py --expect-closed 154.26.135.242 \\
+      2407:3640:2268:1319::1
+  python3 scripts/development/check-firewall-posture.py --expect-open 154.26.135.242 \\
       2407:3640:2268:1319::1
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
+import io
 import ipaddress
 import json
+import os
 import re
 import shlex
 import socket
@@ -57,6 +73,8 @@ ALLOWED_PORTS = {"22"}
 CHAIN = "RATAHQ-EDGE"
 EDGE_PORTS = (("tcp", "80"), ("tcp", "443"), ("udp", "443"))
 DEFAULT_ALLOWLIST = "/etc/ratahq/edge-allowlist"
+POLICY_ENV_FILE = "/etc/ratahq/edge-firewall.env"
+POLICIES = ("open", "allowlist")
 # Shortest prefix an allowlist entry may have (same as apply-edge-firewall.sh). Shorter ones are
 # refused: 0.0.0.0/1 plus 128.0.0.0/1 is the whole internet without ever writing /0.
 MIN_PREFIX = {4: 8, 6: 32}
@@ -244,6 +262,44 @@ def published_refusals(ports_lines: list[str]) -> list[str]:
     return found
 
 
+def policy_from_env_text(text: str) -> str | None:
+    """RATAHQ_EDGE_POLICY as apply-edge-firewall.sh reads it: the last assignment line wins,
+    surrounding whitespace and one pair of quotes are stripped, and an empty value is unset."""
+    value = None
+    for line in text.splitlines():
+        if re.match(r"^\s*RATAHQ_EDGE_POLICY=", line):
+            value = line.split("=", 1)[1].strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+    return value or None
+
+
+def open_family_refusals(family: int, save: str) -> list[str]:
+    """Under the open policy nothing of the allowlist may be left: no chain, no jump to it."""
+    tool = "iptables" if family == 4 else "ip6tables"
+    found: list[str] = []
+    if chain_exists(save, CHAIN):
+        found.append(f"{tool}: chain {CHAIN} still exists under the open policy; run apply-edge-firewall.sh")
+    for line in save.splitlines():
+        if not line.startswith("-A "):
+            continue
+        tokens = shlex.split(line)
+        if any(tokens[i] in ("-j", "-g") and tokens[i + 1] == CHAIN for i in range(len(tokens) - 1)):
+            found.append(f"{tool}: {tokens[1]} still jumps to {CHAIN} under the open policy")
+    return found
+
+
+def host_findings(policy: str, saves: dict, allowed: set, interface: str, ports_lines: list[str]) -> list[str]:
+    """Every refusal for one host snapshot: `saves` maps family (4, 6) to iptables-save output."""
+    found: list[str] = []
+    for family in (4, 6):
+        if policy == "open":
+            found += open_family_refusals(family, saves[family])
+        else:
+            found += host_family_refusals(family, saves[family], allowed, interface)
+    return found + published_refusals(ports_lines)
+
+
 def default_interface() -> str | None:
     try:
         output = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True)
@@ -253,38 +309,70 @@ def default_interface() -> str | None:
     return tokens[tokens.index("dev") + 1] if "dev" in tokens[:-1] else None
 
 
-def host_check(allowlist_path: str, interface: str | None) -> int:
+def resolve_policy(cli_policy: str | None) -> tuple[str, str] | None:
+    """(policy, source) with the precedence of apply-edge-firewall.sh; None if unreadable."""
+    if cli_policy:
+        return cli_policy, "--policy"
+    if os.environ.get("RATAHQ_EDGE_POLICY"):
+        return os.environ["RATAHQ_EDGE_POLICY"], "environment"
     try:
-        with open(allowlist_path, encoding="utf-8") as stream:
-            allowed, problems = parse_allowlist(stream.read())
+        with open(POLICY_ENV_FILE, encoding="utf-8") as stream:
+            value = policy_from_env_text(stream.read())
+    except FileNotFoundError:
+        value = None
     except OSError as error:
-        print(f"EDGE_FIREWALL_POSTURE_REFUSED: cannot read allowlist: {error}", file=sys.stderr)
+        print(f"EDGE_FIREWALL_POSTURE_REFUSED: cannot read {POLICY_ENV_FILE}: {error}", file=sys.stderr)
+        return None
+    if value:
+        return value, POLICY_ENV_FILE
+    return "allowlist", "default"
+
+
+def host_check(allowlist_path: str, interface: str | None, cli_policy: str | None) -> int:
+    resolved = resolve_policy(cli_policy)
+    if resolved is None:
         return 2
-    interface = interface or default_interface()
-    if not interface:
-        print("EDGE_FIREWALL_POSTURE_REFUSED: cannot determine the public interface", file=sys.stderr)
+    policy, source = resolved
+    if policy not in POLICIES:
+        print(f"EDGE_FIREWALL_POSTURE_REFUSED: RATAHQ_EDGE_POLICY={policy!r} (from {source}) is "
+              f"neither open nor allowlist", file=sys.stderr)
         return 2
-    found = list(problems)
+    allowed: set = set()
+    problems: list[str] = []
+    if policy == "allowlist":
+        try:
+            with open(allowlist_path, encoding="utf-8") as stream:
+                allowed, problems = parse_allowlist(stream.read())
+        except OSError as error:
+            print(f"EDGE_FIREWALL_POSTURE_REFUSED: cannot read allowlist: {error}", file=sys.stderr)
+            return 2
+        interface = interface or default_interface()
+        if not interface:
+            print("EDGE_FIREWALL_POSTURE_REFUSED: cannot determine the public interface", file=sys.stderr)
+            return 2
+    saves = {}
     for family, tool in ((4, "iptables-save"), (6, "ip6tables-save")):
         try:
-            save = subprocess.check_output([tool, "-t", "filter"], text=True, stderr=subprocess.PIPE)
+            saves[family] = subprocess.check_output([tool, "-t", "filter"], text=True, stderr=subprocess.PIPE)
         except (OSError, subprocess.CalledProcessError) as error:
             print(f"EDGE_FIREWALL_POSTURE_REFUSED: {tool} failed (root required): {error}", file=sys.stderr)
             return 2
-        found += host_family_refusals(family, save, allowed, interface)
     try:
         ports = subprocess.check_output(["docker", "ps", "--format", "{{.Ports}}"], text=True)
     except (OSError, subprocess.CalledProcessError) as error:
         print(f"EDGE_FIREWALL_POSTURE_REFUSED: docker ps failed: {error}", file=sys.stderr)
         return 2
-    found += published_refusals(ports.splitlines())
-    print(f"  interface {interface}; allowlist {allowlist_path}: "
-          f"{sorted(str(network) for network in allowed)}")
+    found = problems + host_findings(policy, saves, allowed, interface or "", ports.splitlines())
+    if policy == "open":
+        print(f"  policy open (from {source}): no {CHAIN} chain or jump may exist")
+    else:
+        print(f"  policy allowlist (from {source}); interface {interface}; allowlist {allowlist_path}: "
+              f"{sorted(str(network) for network in allowed)}")
     if found:
         for line in found:
             print(f"EDGE_FIREWALL_POSTURE_REFUSED: {line}", file=sys.stderr)
         return 1
-    print("EDGE_FIREWALL_POSTURE_OK")
+    print(f"EDGE_FIREWALL_POSTURE_OK policy={policy}")
     return 0
 
 
@@ -324,6 +412,40 @@ def expect_closed(hosts: list[str], timeout: float) -> int:
     return 0
 
 
+def expect_open(hosts: list[str], timeout: float, port: int = 443) -> int:
+    """Open policy: every HOST must accept TCP on `port` (443) from this vantage point."""
+    closed: list[str] = []
+    untested: list[str] = []
+    for host in hosts:
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                pass
+        except socket.gaierror as error:
+            untested.append(f"{target} ({error})")
+        except OSError as error:
+            if error.errno in UNTESTED_ERRNOS:
+                untested.append(f"{target} ({error.strerror or error})")
+            else:
+                closed.append(f"{target} ({error.strerror or error or 'timed out'})")
+    if closed:
+        print(
+            f"EDGE_FIREWALL_POSTURE_REFUSED: tcp/{port} did not accept a connection on {closed} "
+            f"from here; the open policy expects every address to answer",
+            file=sys.stderr,
+        )
+        return 1
+    if untested:
+        print(
+            f"EDGE_FIREWALL_POSTURE_INCONCLUSIVE: could not probe {untested} from here (no route); "
+            f"use a vantage point with that address family",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"EDGE_OPEN_OK: {' '.join(hosts)} accepted tcp/{port} from here")
+    return 0
+
+
 # --------------------------------------------------------------------------------------------
 # Self-test
 # --------------------------------------------------------------------------------------------
@@ -358,6 +480,25 @@ GOOD_V6 = """*filter
 -A RATAHQ-EDGE -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP
 -A RATAHQ-EDGE -p udp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment "ratahq-edge deny" -j DROP
 -A RATAHQ-EDGE -j RETURN
+COMMIT
+"""
+
+
+# The Docker plumbing with the allowlist removed: what the open policy leaves behind.
+OPEN_V4 = """*filter
+:INPUT ACCEPT [0:0]
+:FORWARD DROP [0:0]
+:DOCKER-USER - [0:0]
+-A FORWARD -j DOCKER-USER
+-A FORWARD -j DOCKER-FORWARD
+-A DOCKER-USER -j RETURN
+COMMIT
+"""
+
+OPEN_V6 = """*filter
+:INPUT ACCEPT [0:0]
+:DOCKER-USER - [0:0]
+-A FORWARD -j DOCKER-USER
 COMMIT
 """
 
@@ -442,6 +583,59 @@ def self_test() -> int:
     if published_refusals(["127.0.0.1:8000-8001->8000-8001/tcp", "8890/tcp, 9000-9001/tcp"]):
         failures.append("loopback ranges and exposed-only ports must be accepted")
 
+    # Open policy: nothing of the allowlist may be left, and no other public port may be published.
+    edge_ports = ["0.0.0.0:80->80/tcp, [::]:80->80/tcp, 0.0.0.0:443->443/tcp, [::]:443->443/tcp, 0.0.0.0:443->443/udp", "127.0.0.1:5432->5432/tcp"]
+    open_clean = {4: OPEN_V4, 6: OPEN_V6}
+    if host_findings("open", open_clean, set(), "", edge_ports):
+        failures.append(f"open policy must accept a host with no {CHAIN}: {host_findings('open', open_clean, set(), '', edge_ports)}")
+    if not host_findings("allowlist", open_clean, allowed, "eth0", edge_ports):
+        failures.append("allowlist policy must refuse a host with no chain")
+    if host_findings("allowlist", {4: GOOD_V4, 6: GOOD_V6}, allowed, "eth0", edge_ports):
+        failures.append("allowlist policy must accept the rendered rule set")
+    if not host_findings("open", {4: GOOD_V4, 6: GOOD_V6}, set(), "", edge_ports):
+        failures.append("open policy must refuse a full allowlist install")
+    open_cases = {
+        "leftover v4 INPUT hook and chain": {4: OPEN_V4.replace(":INPUT ACCEPT [0:0]\n", ":INPUT ACCEPT [0:0]\n:RATAHQ-EDGE - [0:0]\n-A INPUT -j RATAHQ-EDGE\n"), 6: OPEN_V6},
+        "leftover v4 DOCKER-USER hook": {4: OPEN_V4.replace("-A DOCKER-USER -j RETURN\n", "-A DOCKER-USER -j RATAHQ-EDGE\n-A DOCKER-USER -j RETURN\n"), 6: OPEN_V6},
+        "leftover v4 goto hook": {4: OPEN_V4.replace("-A DOCKER-USER -j RETURN\n", "-A DOCKER-USER -g RATAHQ-EDGE\n"), 6: OPEN_V6},
+        "leftover v6 chain without hook": {4: OPEN_V4, 6: OPEN_V6.replace(":INPUT ACCEPT [0:0]\n", ":INPUT ACCEPT [0:0]\n:RATAHQ-EDGE - [0:0]\n")},
+        "leftover v6 INPUT hook": {4: OPEN_V4, 6: OPEN_V6.replace("COMMIT", "-A INPUT -p tcp -j RATAHQ-EDGE\nCOMMIT")},
+    }
+    for name, saves in open_cases.items():
+        if saves[4] == OPEN_V4 and saves[6] == OPEN_V6:
+            failures.append(f"self-test case did not alter the fixture: open {name}")
+        elif not host_findings("open", saves, set(), "", edge_ports):
+            failures.append(f"open policy must refuse: {name}")
+    if not host_findings("open", open_clean, set(), "", edge_ports + ["0.0.0.0:9090->9090/tcp"]):
+        failures.append("open policy must refuse an extra public docker port")
+    if not host_findings("open", open_clean, set(), "", ["[::]:8890->8890/tcp"]):
+        failures.append("open policy must refuse an extra public IPv6 docker port")
+
+    env_cases = {
+        "": None, "# nothing\n": None, "RATAHQ_EDGE_POLICY=open\n": "open",
+        "RATAHQ_EDGE_INTERFACE=eth0\n  RATAHQ_EDGE_POLICY = x\nRATAHQ_EDGE_POLICY=\"open\"\n": "open",
+        "RATAHQ_EDGE_POLICY=open\nRATAHQ_EDGE_POLICY='allowlist'\n": "allowlist",
+        "RATAHQ_EDGE_POLICY=\n": None, "#RATAHQ_EDGE_POLICY=open\n": None,
+        "RATAHQ_EDGE_POLICY=open # opened\n": "open # opened",
+    }
+    for text, want in env_cases.items():
+        if policy_from_env_text(text) != want:
+            failures.append(f"env file {text!r} must give policy {want!r}, got {policy_from_env_text(text)!r}")
+
+    # --expect-open against a local listener (open) and a port nothing listens on (closed).
+    quiet = io.StringIO()
+    with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(4)
+            port = listener.getsockname()[1]
+            accepted = expect_open(["127.0.0.1"], 2.0, port)
+        refused = expect_open(["127.0.0.1"], 2.0, port)
+    if accepted != 0:
+        failures.append(f"--expect-open must pass when the port accepts (exit {accepted})")
+    if refused != 1:
+        failures.append(f"--expect-open must refuse when the port does not accept (exit {refused})")
+
     if failures:
         for failure in failures:
             print(f"SELF_TEST_FAILED: {failure}", file=sys.stderr)
@@ -454,20 +648,26 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--firewall", default="sabrang-development")
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--host", action="store_true", help="check this host's iptables edge allowlist")
+    parser.add_argument("--host", action="store_true", help="check this host's iptables edge policy")
+    parser.add_argument("--policy", choices=POLICIES,
+                        help=f"edge policy to check (default: RATAHQ_EDGE_POLICY, then {POLICY_ENV_FILE}, then allowlist)")
     parser.add_argument("--allowlist", default=DEFAULT_ALLOWLIST)
     parser.add_argument("--interface")
     parser.add_argument("--expect-closed", metavar="HOST", nargs="+",
-                        help="every public address of the host, IPv4 and IPv6")
+                        help="allowlist policy: every public address of the host, IPv4 and IPv6")
+    parser.add_argument("--expect-open", metavar="HOST", nargs="+",
+                        help="open policy: every public address of the host, IPv4 and IPv6")
     parser.add_argument("--timeout", type=float, default=5.0)
     args = parser.parse_args()
 
     if args.self_test:
         return self_test()
     if args.host:
-        return host_check(args.allowlist, args.interface)
+        return host_check(args.allowlist, args.interface, args.policy)
     if args.expect_closed:
         return expect_closed(args.expect_closed, args.timeout)
+    if args.expect_open:
+        return expect_open(args.expect_open, args.timeout)
 
     try:
         raw = subprocess.check_output(
