@@ -238,6 +238,15 @@
                 <p id="lifecycle-verifying-note" class="field-note">The public half only. The matching seed never leaves the workload.</p>
               </div>
             </div>
+            <fieldset class="field">
+              <legend>Expected epochs <span>(compare-and-swap: take them from the last result)</span></legend>
+              <div class="epoch-row" role="group" aria-label="Expected epochs">
+                <label>Client <input id="lifecycle-epoch-client" type="number" min="0" step="1" required></label>
+                <label>Key <input id="lifecycle-epoch-key" type="number" min="0" step="1" required></label>
+                <label>Grant <input id="lifecycle-epoch-grant" type="number" min="0" step="1" required></label>
+              </div>
+              <p class="field-note">A change applies only when these match the live registration; a mismatch is refused without writing.</p>
+            </fieldset>
             <div class="field">
               <label for="lifecycle-key">Idempotency key</label>
               <div class="input-row">
@@ -248,6 +257,7 @@
               </div>
               <p class="field-note">Kept after a refusal so a retry is the same request. Replaced after success.</p>
             </div>
+            <input id="lifecycle-created" type="hidden" value="">
             <button id="lifecycle-submit" class="primary-action" type="submit">Review lifecycle change…</button>
             <div id="lifecycle-result" class="result-panel" aria-live="polite"></div>
           </form>

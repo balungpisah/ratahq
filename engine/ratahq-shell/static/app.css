@@ -420,7 +420,8 @@ button:disabled {
   font-weight: 650;
 }
 
-.field label span {
+.field label span,
+fieldset.field legend span {
   color: var(--muted);
   font-weight: 500;
 }
@@ -468,6 +469,23 @@ fieldset.field .radio-row label {
   gap: 0.4rem;
   margin-bottom: 0;
   font-weight: 500;
+}
+
+fieldset.field .epoch-row {
+  display: flex;
+  gap: 0.75rem;
+}
+
+fieldset.field .epoch-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0;
+  font-weight: 500;
+}
+
+fieldset.field .epoch-row input {
+  width: 5.5rem;
 }
 
 pre {
