@@ -179,4 +179,17 @@ fi
 if grep -nE 'RUNNER_TOKEN=\$|--token[ =]\$' "$REPO/operations/ci/pool.sh"; then exit 1; fi
 echo RATAHQ_EPHEMERAL_SELF_CONTAINED_OK
 
+# 8. The controller never puts the GitHub token on a command line: the only place it forms an
+# Authorization header is the curl config written to stdin, and curl reads --config -.
+CONTROLLER="$REPO/operations/ci/runner-controller.sh"
+bash -n "$CONTROLLER"
+[ "$(grep -c 'Authorization: Bearer' "$CONTROLLER")" = 1 ]
+grep -Fq "printf 'header = \"Authorization: Bearer %s\"\\n' \"\$token\"" "$CONTROLLER"
+grep -Fq 'curl --config -' "$CONTROLLER"
+if grep -nE -- '-H[ =]?"?Authorization|--token[ =]|-u [^ ]*:' "$CONTROLLER"; then exit 1; fi
+# It refuses a token file that is not root-owned 0600 and never boots past its bound.
+grep -Fq "== 0:600 ]]" "$CONTROLLER"
+grep -Fq 'MAX_RUNNERS - active' "$CONTROLLER"
+echo RATAHQ_EPHEMERAL_CONTROLLER_OK
+
 echo RATAHQ_EPHEMERAL_RUNNER_CONTRACT_OK

@@ -1,0 +1,13 @@
+# One reconcile tick of the per-run Verification runner pool (operations/ci/runner-controller.sh,
+# installed as /usr/local/sbin/ratahq-ci-runner-controller by `operations/ci/pool.sh sync`).
+# Started by ratahq-ci-runner-controller.timer; a oneshot never overlaps itself.
+[Unit]
+Description=RataHQ CI per-run runner controller (one tick)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/ratahq-ci/controller.env
+ExecStart=/usr/local/sbin/ratahq-ci-runner-controller
+TimeoutStartSec=15min
