@@ -218,22 +218,35 @@ DEVELOPMENT_EDGE_CA=runtime/edge-root.crt \
     scripts/development/check-deployed-contract.sh https://ratahq.internal
 ```
 
-Check the firewall in the same pass. The edge is private-only by design, and on 2026-09-07 it
-was open to the internet for five days while four documents said it was not:
+Check the firewall in the same pass. On 2026-09-07 the edge was open to the internet for five
+days while four documents said it was not; the check exists so the documents and the host agree.
+Since 2026-09-24 the development edge on the Contabo host is open to the internet by owner
+decision (host edge policy `open`; authentication is the boundary, management routes stay 404 at
+the edge, and the demo shell workbench `shell.ratahq.internal` is reachable too, behind its
+per-client rate limit only):
+
+```sh
+sudo python3 scripts/development/check-firewall-posture.py --host                     # on the host: EDGE_FIREWALL_POSTURE_OK policy=open
+python3 scripts/development/check-firewall-posture.py --expect-open 154.26.135.242 2407:3640:2268:1319::1  # from any machine: EDGE_OPEN_OK
+```
+
+Under the `allowlist` policy the probes are instead:
 
 ```sh
 python3 scripts/development/check-firewall-posture.py --firewall sabrang-development   # Hetzner cloud firewall
-sudo python3 scripts/development/check-firewall-posture.py --host                     # on the host: allowlist chain
+sudo python3 scripts/development/check-firewall-posture.py --host                     # on the host: allowlist chain, policy=allowlist
 python3 scripts/development/check-firewall-posture.py --expect-closed <public-ipv4> <public-ipv6>  # from an unlisted machine
 ```
 
-The host layer is `apply-edge-firewall.sh` with `ratahq-edge-firewall.service`
-(`deploy/development/README.md`, "Host edge firewall", which also gives the rollback order:
-disable the unit first, then `--remove`).
+The host layer is `apply-edge-firewall.sh` with `ratahq-edge-firewall.service`, and the policy is
+`RATAHQ_EDGE_POLICY` in `/etc/ratahq/edge-firewall.env` (`deploy/development/README.md`, "Host
+edge firewall", which also gives how to switch policies and the rollback order).
 
-`FIREWALL_POSTURE_OK` (or, on the Contabo host, `EDGE_FIREWALL_POSTURE_OK` and `EDGE_CLOSED_OK`)
-and `DEPLOYED_CONTRACT_OK` together mean the deployed image really
-serves the current public contract, management stays unreachable, and the edge is not exposed. Anything else names which layer is wrong: `API_STALE` is a stale
+On the Contabo host, `EDGE_FIREWALL_POSTURE_OK policy=open` and `EDGE_OPEN_OK` (or, under the
+allowlist policy, `EDGE_FIREWALL_POSTURE_OK policy=allowlist`, `EDGE_CLOSED_OK` and, on Hetzner,
+`FIREWALL_POSTURE_OK`) and `DEPLOYED_CONTRACT_OK` together mean the deployed image really
+serves the current public contract, management stays unreachable, and the edge exposure matches the
+selected policy. Anything else names which layer is wrong: `API_STALE` is a stale
 image, `EDGE_BLIND` is a drifted Caddyfile. Run this after **every** deployment. The 404 above
 survived precisely because no gate ever asked a live host what it served.
 

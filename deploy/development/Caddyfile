@@ -1,13 +1,17 @@
 {$DEVELOPMENT_DOMAIN} {
 	# The development edge is intentionally a workload API, not a browser API. Caddy adds no
 	# CORS policy, never exposes management routes, and rejects bodies above the runtime ceiling.
-	# Compose publishes this edge on the host's public address (0.0.0.0/[::] 80 and 443). Who can
-	# reach it is decided by the host allowlist (scripts/development/apply-edge-firewall.sh,
-	# /etc/ratahq/edge-allowlist) behind the provider's cloud firewall, not by this file; verify
-	# with check-firewall-posture.py --host. Workloads use a private name (for example
-	# ratahq.internal). Caddy issues the certificate from its own local CA; every workload pins
-	# that root instead of trusting the public web PKI. Replace `tls internal` with a public
-	# issuer only when the edge is deliberately opened beyond the allowlist.
+	# Compose publishes this edge on the host's public address (0.0.0.0/[::] 80 and 443). By owner
+	# decision (2026-09-24) the internet can reach it: the host edge policy is `open`
+	# (RATAHQ_EDGE_POLICY in /etc/ratahq/edge-firewall.env, scripts/development/apply-edge-firewall.sh).
+	# Authentication is the boundary: signed client assertions for the token exchange, scoped
+	# bearer tokens for everything else, and the pinned edge root below. This file is what keeps
+	# management routes unreachable: only the routes listed here are proxied, the rest is 404. The
+	# `allowlist` policy (/etc/ratahq/edge-allowlist) stays selectable if the edge must close
+	# again; verify either policy with check-firewall-posture.py --host. Workloads use a private
+	# name (for example ratahq.internal). Caddy issues the certificate from its own local CA; every
+	# workload pins that root instead of trusting the public web PKI. Replacing `tls internal` with
+	# a public issuer is a separate decision (a public name and dropping the pinned root).
 	tls internal
 	request_body {
 		max_size 1MiB
@@ -86,6 +90,9 @@
 
 # Demo shell: the browser-facing BFF. Same hardening as the API edge, but only
 # the demo surface is reachable; operator routes and the token endpoint 404.
+# Under the open edge policy this workbench is reachable from the internet too. It has no browser
+# authentication; its only brake is the shell's per-client demo rate limit (10 requests/s, burst
+# 20), and IPv6 clients arrive through docker-proxy and so share one rate-limit key.
 shell.{$DEVELOPMENT_DOMAIN} {
 	tls internal
 	request_body {

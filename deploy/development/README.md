@@ -23,11 +23,15 @@ of the release images is an order of magnitude below these ceilings;
 ## Edge policy
 
 Compose publishes the edge on the host's public address (`0.0.0.0` and `[::]`, tcp/80, tcp/443,
-udp/443). Two layers decide who reaches it: the provider's cloud firewall, and the host allowlist
-installed by `../../scripts/development/apply-edge-firewall.sh` (see "Host edge firewall" below),
-which drops those ports on the public interface for every source not listed in
-`/etc/ratahq/edge-allowlist`. Workloads use a private name such as `ratahq.internal` and a
-certificate from Caddy's local CA. It exposes exactly:
+udp/443). By owner decision (2026-09-24) the development edge is open to the internet so
+consumers anywhere can use the consumer API: the host edge policy is `open` (see "Host edge
+firewall" below) and authentication is the boundary. The `allowlist` policy, which drops those
+ports on the public interface for every source not listed in `/etc/ratahq/edge-allowlist`,
+remains selectable. Management routes stay unreachable because the Caddyfile proxies only the
+routes below and answers everything else with 404. The demo shell (`shell.<name>`) is reachable
+from the internet as well; it has no browser authentication and is limited only by its per-client
+demo rate limit. Workloads use a private name such as `ratahq.internal` and a certificate from
+Caddy's local CA. It exposes exactly:
 
 - `GET /healthz` and `GET /readyz`;
 - `POST /api/v1/token`, authenticated by the registered client's signed assertion;
@@ -537,8 +541,10 @@ and the receipt retained in the evidence packet.
 ## Private name and pinned root
 
 The edge answers on a private name, for example `ratahq.internal`, resolvable only where the
-operator puts it (a workload `/etc/hosts` entry pointing at the Contabo host). The cloud
-firewall and the host allowlist drop the edge ports for everyone else. Caddy's `tls internal` issues the certificate from a local CA that
+operator puts it (a workload `/etc/hosts` entry pointing at the Contabo host). Under the `open`
+edge policy anyone can connect to the address; the name, the pinned root and the onboarded
+credential are what a working consumer needs, and authentication is what refuses everyone else.
+Caddy's `tls internal` issues the certificate from a local CA that
 lives in the `caddy-data` volume, so the root survives image rolls and is regenerated only if that
 volume is deleted. The name is not only an edge setting: `runtime.json` carries `public_issuer`,
 the process refuses to start unless the management bootstrap's `token_endpoint_audience` equals
@@ -566,10 +572,9 @@ openssl s_client -connect <name>:443 -servername <name> -CAfile edge-root.crt </
 
 Admission evidence for "resolve from two networks" is satisfied by two distinct workload hosts
 with operator-managed resolution (`/etc/hosts` or a private zone) while public resolvers fail
-to resolve the name; the cloud firewall must show the edge ports closed to the world. Moving
-the edge behind a public issuer later means one swap: replace `tls internal` with the public
-issuer, point a public record at the edge, open 443 in the cloud firewall and the host allowlist,
-and drop the pinned root from the workloads.
+to resolve the name. Moving the edge behind a public issuer later means: replace `tls internal`
+with the public issuer, point a public record at the edge, and drop the pinned root from the
+workloads (the edge ports are already open under the `open` policy).
 
 ## Host edge firewall
 
@@ -578,7 +583,42 @@ The Contabo host itself filters nothing: ufw is inactive, `INPUT` accepts everyt
 flush Docker's chains), and netfilter-persistent is not installed. So before 2026-09-24 only the
 cloud firewall, which no repository file describes, kept the edge private.
 
-`../../scripts/development/apply-edge-firewall.sh` installs one `RATAHQ-EDGE` chain per address
+### Policies
+
+`../../scripts/development/apply-edge-firewall.sh` enforces one of two policies, named by
+`RATAHQ_EDGE_POLICY` in `/etc/ratahq/edge-firewall.env` (the unit's `EnvironmentFile`; `--policy`
+on the command line overrides it). Unset or empty means `allowlist`, so an install that predates
+the setting keeps its behaviour; any other value is refused before a rule changes (exit 2).
+
+- `open` (the owner decision of 2026-09-24 for `ratahq-dev-contabo-01`): the edge answers
+  the internet on tcp/80, tcp/443 and udp/443. Authentication is the boundary (signed client
+  assertions, scoped bearer tokens, the pinned edge root) and the Caddyfile keeps management
+  routes at 404. The script deletes the `RATAHQ-EDGE` jumps and chains in both families if they
+  exist (exactly what `--remove` deletes), changes nothing else, and prints
+  `EDGE_FIREWALL_OPEN_OK: interface=... policy=open`. It does not read the allowlist file, so the
+  unit runs unchanged. The demo shell (`shell.<name>`) is reachable too; its only brake is the
+  per-client demo rate limit (10 requests/s, burst 20), and see the known limit at the end of this
+  section for IPv6 clients.
+- `allowlist`: the chain described below; only listed sources reach the edge.
+
+Switch with the env file and a restart of the unit (both directions are idempotent):
+
+```sh
+sudoedit /etc/ratahq/edge-firewall.env   # RATAHQ_EDGE_POLICY=open; keep any RATAHQ_EDGE_INTERFACE line
+sudo /usr/local/sbin/ratahq-apply-edge-firewall --dry-run   # optional: shows what would change
+sudo systemctl restart ratahq-edge-firewall.service
+sudo python3 ../../scripts/development/check-firewall-posture.py --host   # EDGE_FIREWALL_POSTURE_OK policy=open
+```
+
+Rolling the open policy back means closing the edge again: set `RATAHQ_EDGE_POLICY=allowlist`,
+make sure `/etc/ratahq/edge-allowlist` lists every consumer source that must keep working (an
+empty file closes the edge to everyone), restart the unit (`EDGE_FIREWALL_OK ... policy=allowlist`),
+then verify with `--host` and `--expect-closed` below. The env file is read, not sourced: the last
+`RATAHQ_EDGE_POLICY=` line wins and a trailing comment makes the value invalid.
+
+### Allowlist policy
+
+`apply-edge-firewall.sh` installs one `RATAHQ-EDGE` chain per address
 family, hooked first in `DOCKER-USER` (IPv4 reaches Caddy by DNAT through `FORWARD`) and in
 `INPUT` (IPv6 is answered by `docker-proxy` on the host). It matches only the public interface,
 the original conntrack direction and original destination port 80/443: replies to outbound HTTPS
@@ -594,13 +634,15 @@ typo would otherwise exempt every real packet. The script is idempotent (`iptabl
 --noflush` rebuilds the chain atomically; jumps are inserted only when absent), prints
 `EDGE_FIREWALL_OK` or `EDGE_FIREWALL_REFUSED`, and has `--dry-run` and `--remove`.
 
-`ratahq-edge-firewall.service` re-applies it at boot and whenever `docker.service` restarts; its
-header carries the install commands. It runs from a root-owned copy in `/usr/local/sbin`, never
-from this operator-writable tree. At boot there are a few seconds between Docker publishing the
-ports and the unit running; the cloud firewall covers that window.
+`ratahq-edge-firewall.service` re-applies the selected policy at boot and whenever
+`docker.service` restarts; its header carries the install commands. It runs from a root-owned
+copy in `/usr/local/sbin`, never from this operator-writable tree. At boot there are a few seconds
+between Docker publishing the ports and the unit running; under the allowlist policy only the
+cloud firewall covers that window.
 
-Rollback, in this order (the unit is enabled and `WantedBy=docker.service`, so `--remove` alone is
-undone at the next Docker restart or reboot):
+Removing the host layer entirely (not needed to open the edge; use the `open` policy for that), in
+this order (the unit is enabled and `WantedBy=docker.service`, so `--remove` alone is undone at the
+next Docker restart or reboot):
 
 ```sh
 sudo systemctl disable --now ratahq-edge-firewall.service
@@ -611,21 +653,32 @@ The unit deliberately has no `ExecStop` that removes the chain: through `PartOf=
 whenever Docker stops or restarts, and containers can keep serving while Docker restarts, so a
 removing `ExecStop` would open the edge on every Docker restart.
 
-Verify on the host, and from a machine that is not on the allowlist and has both IPv4 and IPv6
-connectivity (the two families are filtered by different hooks, so probe both public addresses):
+### Verify
+
+Verify on the host, and from a machine with both IPv4 and IPv6 connectivity (the two families are
+filtered by different hooks, so probe both public addresses). `--host` reads the policy from the
+same env file (or `--policy`):
 
 ```sh
-sudo python3 ../../scripts/development/check-firewall-posture.py --host   # EDGE_FIREWALL_POSTURE_OK
+sudo python3 ../../scripts/development/check-firewall-posture.py --host   # EDGE_FIREWALL_POSTURE_OK policy=open|allowlist
+# open policy, from any machine:
+python3 scripts/development/check-firewall-posture.py \
+    --expect-open 154.26.135.242 2407:3640:2268:1319::1     # EDGE_OPEN_OK
+# allowlist policy, from a machine NOT on the allowlist:
 python3 scripts/development/check-firewall-posture.py \
     --expect-closed 154.26.135.242 2407:3640:2268:1319::1   # EDGE_CLOSED_OK
 ```
 
-`--expect-closed` exits 2 (`EDGE_FIREWALL_POSTURE_INCONCLUSIVE`) when the probe cannot leave the
-machine (no route for that family); that is not a pass. A vantage point whose IPv6 is silently
-broken upstream looks like a DROP, so confirm it has working IPv6 first (e.g. `curl -6
+`--expect-closed` is not meaningful under the open policy (the edge is supposed to answer, so it
+exits 1); `--expect-open` is its counterpart and exits 1 unless tcp/443 accepts on every address.
+Both exit 2 (`EDGE_FIREWALL_POSTURE_INCONCLUSIVE`) when the probe cannot leave the machine (no
+route for that family); that is not a pass. A vantage point whose IPv6 is silently broken
+upstream looks like a DROP, so confirm it has working IPv6 first (e.g. `curl -6
 https://example.com`).
 
-`--host` refuses unless the chain is the first rule of `INPUT` and `DOCKER-USER` (and
+Under the open policy `--host` refuses any `RATAHQ-EDGE` chain or any jump to it in either family
+(a half-removed allowlist is neither policy) and still refuses any other Docker port published on
+a non-loopback address. Under the allowlist policy `--host` refuses unless the chain is the first rule of `INPUT` and `DOCKER-USER` (and
 `DOCKER-USER` first in `FORWARD`) and contains exactly the rules the apply script renders: the
 exemption for every interface except the public one (`--interface`, else the IPv4 default-route
 interface), per edge port allow rules for allowlisted sources followed by the `DROP`, then the

@@ -1,4 +1,7 @@
 # Consumer source addresses allowed to reach the development edge (tcp/80, tcp/443, udp/443).
+# Read only under RATAHQ_EDGE_POLICY=allowlist (/etc/ratahq/edge-firewall.env). Since 2026-09-24
+# the development host runs the open policy and ignores this file; keep it current anyway if the
+# edge may need to close again, since switching back enforces exactly what it lists.
 # Install as /etc/ratahq/edge-allowlist, owned by root, not group/world-writable:
 #   sudo install -d -o root -g root -m 0755 /etc/ratahq
 #   sudo install -o root -g root -m 0644 edge-allowlist /etc/ratahq/edge-allowlist
