@@ -1,0 +1,119 @@
+{
+  "binary": "/Users/laptopdp/Developer/sabrang/ratahq/engine/target/release/ratahq-api",
+  "sustained_seconds": 20,
+  "w_burst": {
+    "offered": 1024,
+    "statuses": {
+      "200": 1024
+    },
+    "success": 1024,
+    "success_p50_ms": 7299.363415979315,
+    "success_p99_ms": 11976.668167044409,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 33.88,
+    "goodput_per_s": 30.2
+  },
+  "w_sustained": {
+    "offered": 750,
+    "statuses": {
+      "200": 750
+    },
+    "success": 750,
+    "success_p50_ms": 9625.48450002214,
+    "success_p99_ms": 11337.056708987802,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 29.58,
+    "goodput_per_s": 25.4,
+    "server_lock_wait_s": 6345.1,
+    "server_mutation_s": 29.4
+  },
+  "r_seq": {
+    "offered": 10,
+    "statuses": {
+      "200": 10
+    },
+    "success": 10,
+    "success_p50_ms": 25.32483299728483,
+    "success_p99_ms": 85.80904203699902,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 0.35,
+    "goodput_per_s": 28.6
+  },
+  "r_16": {
+    "offered": 128,
+    "statuses": {
+      "200": 128
+    },
+    "success": 128,
+    "success_p50_ms": 130.99262496689335,
+    "success_p99_ms": 259.10937500884756,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 1.17,
+    "goodput_per_s": 109.1
+  },
+  "r_32": {
+    "offered": 256,
+    "statuses": {
+      "200": 256
+    },
+    "success": 256,
+    "success_p50_ms": 474.3333749938756,
+    "success_p99_ms": 830.0130830029957,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 3.92,
+    "goodput_per_s": 65.3
+  },
+  "r_sat": {
+    "offered": 2048,
+    "statuses": {
+      "200": 2048
+    },
+    "success": 2048,
+    "success_p50_ms": 2513.7323749950156,
+    "success_p99_ms": 4525.791583000682,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 21.88,
+    "goodput_per_s": 93.6
+  },
+  "r_64": {
+    "offered": 512,
+    "statuses": {
+      "200": 512
+    },
+    "success": 512,
+    "success_p50_ms": 630.4052919731475,
+    "success_p99_ms": 1295.010708970949,
+    "nonsuccess_p50_ms": null,
+    "nonsuccess_p99_ms": null,
+    "wall_seconds": 5.7,
+    "goodput_per_s": 89.8
+  },
+  "w_over": {
+    "offered": 800,
+    "statuses": {
+      "200": 512,
+      "503": 288
+    },
+    "success": 512,
+    "success_p50_ms": 9187.183792004362,
+    "success_p99_ms": 12024.056958034635,
+    "nonsuccess_p50_ms": 48.30841702641919,
+    "nonsuccess_p99_ms": 133.4655840182677,
+    "wall_seconds": 20.53,
+    "goodput_per_s": 24.9,
+    "shed_p50_ms": 48.30841702641919,
+    "shed_p99_ms": 133.4655840182677
+  },
+  "consistency": {
+    "admitted": 2286,
+    "seen": 2286,
+    "active": 2286,
+    "match": true
+  }
+}

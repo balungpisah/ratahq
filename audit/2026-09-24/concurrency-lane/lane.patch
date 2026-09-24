@@ -1,0 +1,606 @@
+diff --git a/engine/ratahq-api/src/consumer.rs b/engine/ratahq-api/src/consumer.rs
+index 562f6e4..9cf9457 100644
+--- a/engine/ratahq-api/src/consumer.rs
++++ b/engine/ratahq-api/src/consumer.rs
+@@ -137,12 +137,16 @@ pub const SERVICE_LOCK_WAIT: Duration = Duration::from_secs(30);
+ /// Excess exchanges are refused immediately with the registered 429 issuance-capacity problem
+ /// instead of queueing unbounded work ahead of authenticated requests.
+ pub const MAX_CONCURRENT_TOKEN_EXCHANGES: usize = 16;
+-/// Upper bound on one consumer request, including reading its body. The slowest healthy path is
+-/// a Passport, dispute-state, or operation read that waits for the owning-service mutex twice
+-/// (2 x `SERVICE_LOCK_WAIT`), or a command that waits once and then commits; this bound exceeds
+-/// both. Caller cancellation only abandons the response: an already owned mutation settles
+-/// under `MUTATION_TIMEOUT`. Actual mutation cancellation remains fail-closed.
+-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
++/// Upper bound on one consumer request, including reading its body. The slowest healthy
++/// write stacks all three constructed bounds: body arrival (`BODY_READ_TIMEOUT`, 15 s),
++/// one service-lock wait (`SERVICE_LOCK_WAIT`, 30 s), then an owned commit
++/// (`MUTATION_TIMEOUT`, 60 s) — 105 s before decode and telemetry overhead. The slowest
++/// healthy read waits twice (2 x `SERVICE_LOCK_WAIT`) around one bounded store fetch.
++/// This bound exceeds both with margin, so it can only fire on a genuinely stalled
++/// request, never on a healthy slow one. Caller cancellation only abandons the response:
++/// an already owned mutation settles under `MUTATION_TIMEOUT`. Actual mutation
++/// cancellation remains fail-closed.
++pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+ /// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
+ /// for `/token`). Without it a slow-body client would hold an admission slot for the full
+ /// `REQUEST_TIMEOUT`, so 512 such clients could starve every caller. A body still arriving at the
+@@ -329,6 +333,23 @@ impl<S: Store> ConsumerAppState<S> {
+         self
+     }
+ 
++    /// Test-only admission sizing for small-scale overload tests. Production
++    /// constructors keep the repository constants; this only lets a test pin
++    /// shed/absorb behavior without 256-way concurrency. Tests choose coherent
++    /// values (class capacities within the global bound), as production does.
++    #[cfg(test)]
++    pub(crate) fn with_capacities(
++        mut self,
++        in_flight: usize,
++        read_capacity: usize,
++        write_capacity: usize,
++    ) -> Self {
++        self.in_flight = Arc::new(Semaphore::new(in_flight));
++        self.read_capacity = Arc::new(Semaphore::new(read_capacity));
++        self.write_capacity = Arc::new(Semaphore::new(write_capacity));
++        self
++    }
++
+     /// Acquire the owning-service mutex, then sample the trusted clock immediately before the
+     /// protected operation. Receipt metadata that the domain already treats as client-supplied
+     /// is not overwritten here.
+diff --git a/engine/ratahq-api/src/consumer/mutation_tests.rs b/engine/ratahq-api/src/consumer/mutation_tests.rs
+index 691eea8..612ad67 100644
+--- a/engine/ratahq-api/src/consumer/mutation_tests.rs
++++ b/engine/ratahq-api/src/consumer/mutation_tests.rs
+@@ -395,3 +395,74 @@ async fn work_class_overload_reserves_other_class_without_weakening_global_bound
+         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+     }
+ }
++
++/// Four concurrent token exchanges against two write slots: exactly two shed
++/// fast with 503 while the service lock is held, and the two admitted requests
++/// queue and succeed once the lock releases. Each exchange carries a fresh
++/// assertion, so no replay can confound the counts. Pins HTTP-level shed/absorb
++/// counts under real contention; production behavior is identical with 256 slots.
++#[tokio::test]
++async fn small_write_class_sheds_fast_and_absorbs_within_capacity() {
++    use crate::test_support::{MANAGEMENT_CLIENT, assertion, request, send};
++    use axum::http::StatusCode;
++    use serde_json::json;
++    use std::time::Duration;
++    const NOW: u64 = 1_700_000_000;
++    let state = state().await.with_capacities(4, 2, 2);
++    let app = consumer_router(state.clone());
++    let guard = state.shared_service().lock().await;
++    let (completed, mut drained) = tokio::sync::mpsc::unbounded_channel();
++    let mut callers = Vec::new();
++    for _ in 0..4 {
++        let app = app.clone();
++        let completed = completed.clone();
++        callers.push(tokio::spawn(async move {
++            let (status, _, body) = send(
++                &app,
++                request(
++                    "POST",
++                    "/api/v1/token",
++                    json!({
++                        "client_id": MANAGEMENT_CLIENT,
++                        "client_assertion_type": CLIENT_ASSERTION_TYPE,
++                        "client_assertion": assertion(
++                            MANAGEMENT_CLIENT,
++                            "management-http-key",
++                            11,
++                            NOW,
++                            120,
++                        ),
++                    })
++                    .to_string(),
++                    None,
++                ),
++            )
++            .await;
++            let _ = completed.send((status, body));
++        }));
++    }
++    drop(completed);
++    // Sheds return in milliseconds; admitted requests cannot complete while the
++    // lock is held (30 s wait), so a 5 s drain separates the two deterministically.
++    tokio::time::sleep(Duration::from_secs(5)).await;
++    let mut shed = 0;
++    while let Ok((status, body)) = drained.try_recv() {
++        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
++        assert_eq!(body["code"], "dependency-unavailable");
++        shed += 1;
++    }
++    assert_eq!(shed, 2);
++    drop(guard);
++    for caller in callers {
++        caller.await.unwrap();
++    }
++    let mut admitted = 0;
++    while let Ok((status, body)) = drained.try_recv() {
++        assert_eq!(status, StatusCode::OK, "{body}");
++        assert!(body.get("access_token").is_some(), "{body}");
++        admitted += 1;
++    }
++    assert_eq!(admitted, 2);
++    state.drain_mutations().await;
++    assert_eq!(state.in_flight_permits().available_permits(), 4);
++}
+diff --git a/engine/ratahq-api/src/passport_concurrency.rs b/engine/ratahq-api/src/passport_concurrency.rs
+index 3aa37de..b8e71be 100644
+--- a/engine/ratahq-api/src/passport_concurrency.rs
++++ b/engine/ratahq-api/src/passport_concurrency.rs
+@@ -18,7 +18,7 @@ use ratahq_engine::{
+ use ratahq_service::{
+     AffectedParties, ContributionClaimEnvelope, ContributionClaimType, ContributionEvidenceKind,
+     ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+-    SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
++    ServiceError, SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
+ };
+ use ratahq_store::{
+     AtomicServiceOperationOutcome, ContributionChainHead, ContributionProjectionPage,
+@@ -53,6 +53,12 @@ struct ReadGate {
+     gate_row_reads: AtomicBool,
+     gate_writes: AtomicBool,
+     writes: AtomicU64,
++    /// Injected latency (milliseconds) on the two claim-submission lookups, proving
++    /// they overlap instead of running sequentially. Zero disables.
++    submit_read_delay_ms: AtomicU64,
++    /// Fail both claim-submission lookups with distinct reasons, proving error
++    /// precedence and fail-closed retry.
++    fail_submit_reads: AtomicBool,
+ }
+ 
+ impl ReadGate {
+@@ -65,6 +71,8 @@ impl ReadGate {
+             gate_row_reads: AtomicBool::new(false),
+             gate_writes: AtomicBool::new(false),
+             writes: AtomicU64::new(0),
++            submit_read_delay_ms: AtomicU64::new(0),
++            fail_submit_reads: AtomicBool::new(false),
+         }
+     }
+ 
+@@ -90,6 +98,13 @@ impl ReadGate {
+             self.release.acquire().await.unwrap().forget();
+         }
+     }
++
++    async fn submit_read_delay(&self) {
++        let millis = self.submit_read_delay_ms.load(Ordering::SeqCst);
++        if millis > 0 {
++            tokio::time::sleep(Duration::from_millis(millis)).await;
++        }
++    }
+ }
+ 
+ // Deliberately not Clone: detached reads retain the owner's Arc, not cloned store adapters.
+@@ -166,10 +181,16 @@ impl Store for GatedStore {
+         kind: ContributionRecordKind,
+         record_key: &str,
+     ) -> Result<Option<StoredContributionRecord>, StoreError> {
++        if self.gate.fail_submit_reads.load(Ordering::SeqCst) {
++            return Err(StoreError::Backend {
++                reason: "injected claim lookup failure".to_owned(),
++            });
++        }
+         let result = self
+             .inner
+             .latest_contribution_record(operator, kind, record_key)
+             .await;
++        self.gate.submit_read_delay().await;
+         self.gate.hold_row_read().await;
+         result
+     }
+@@ -179,9 +200,17 @@ impl Store for GatedStore {
+         kind: ContributionRecordKind,
+         scope_key: &str,
+     ) -> Result<Option<StoredContributionRecord>, StoreError> {
+-        self.inner
++        if self.gate.fail_submit_reads.load(Ordering::SeqCst) {
++            return Err(StoreError::Backend {
++                reason: "injected subject lookup failure".to_owned(),
++            });
++        }
++        let result = self
++            .inner
+             .first_contribution_record_in_scope(operator, kind, scope_key)
+-            .await
++            .await;
++        self.gate.submit_read_delay().await;
++        result
+     }
+     async fn contribution_projection(
+         &self,
+@@ -307,7 +336,7 @@ async fn fixture() -> Fixture {
+                 idempotency_key: "passport-concurrency-claim".to_owned(),
+                 created_at_unix_seconds: NOW,
+                 expected_participation_epoch: 1,
+-                claim: claim(),
++                claim: claim_with_id("claim-concurrent"),
+             },
+             NOW,
+         )
+@@ -325,9 +354,9 @@ async fn fixture() -> Fixture {
+     }
+ }
+ 
+-fn claim() -> TypedContributionClaim {
++fn claim_with_id(claim_id: &str) -> TypedContributionClaim {
+     TypedContributionClaim {
+-        claim_id: "claim-concurrent".to_owned(),
++        claim_id: claim_id.to_owned(),
+         signal_type: "test:affirmation/v1".to_owned(),
+         evidence_kind: ContributionEvidenceKind::HumanTestimony,
+         category: ContributionClaimType::Affirmation,
+@@ -500,3 +529,96 @@ async fn operation_http_read_releases_the_service_lock_during_fetch() {
+     )
+     .await;
+ }
++
++/// Each claim-submission lookup sleeps 250 ms. Sequential reads would take at
++/// least 500 ms; overlapping reads take ~250 ms plus staging overhead.
++#[tokio::test]
++async fn claim_submission_overlaps_its_two_store_reads() {
++    let fixture = fixture().await;
++    fixture
++        .gate
++        .submit_read_delay_ms
++        .store(250, Ordering::SeqCst);
++    let started = tokio::time::Instant::now();
++    fixture
++        .state
++        .shared_service()
++        .lock()
++        .await
++        .submit_typed_claim(
++            &fixture.token,
++            SubmitTypedClaimCommand {
++                idempotency_key: "passport-concurrency-claim-two".to_owned(),
++                created_at_unix_seconds: NOW,
++                expected_participation_epoch: 1,
++                claim: claim_with_id("claim-concurrent-two"),
++            },
++            NOW,
++        )
++        .await
++        .unwrap();
++    let elapsed = started.elapsed();
++    assert!(
++        elapsed < Duration::from_millis(450),
++        "claim-submission reads ran sequentially: {elapsed:?}"
++    );
++    assert!(
++        elapsed >= Duration::from_millis(250),
++        "injected read latency did not apply: {elapsed:?}"
++    );
++}
++
++/// Both submission lookups fail: the claim lookup's error wins (sequential
++/// precedence), nothing is staged or poisoned, and the identical retry after
++/// healing commits once and replays byte-identically.
++#[tokio::test]
++async fn failed_claim_reads_fail_closed_and_retry_cleanly() {
++    let fixture = fixture().await;
++    let service = fixture.state.shared_service();
++    let before = service.lock().await.revision();
++    fixture.gate.fail_submit_reads.store(true, Ordering::SeqCst);
++    let command = || SubmitTypedClaimCommand {
++        idempotency_key: "passport-concurrency-claim-retry".to_owned(),
++        created_at_unix_seconds: NOW,
++        expected_participation_epoch: 1,
++        claim: claim_with_id("claim-concurrent-retry"),
++    };
++    let error = service
++        .lock()
++        .await
++        .submit_typed_claim(&fixture.token, command(), NOW)
++        .await
++        .unwrap_err();
++    let ServiceError::DurableStateUnreadable { detail } = error else {
++        panic!("failed reads must stay opaque, got {error:?}");
++    };
++    assert_eq!(
++        detail,
++        "storage backend failed: injected claim lookup failure"
++    );
++    {
++        let guard = service.lock().await;
++        assert_eq!(guard.revision(), before);
++        assert!(!guard.is_poisoned());
++    }
++    fixture
++        .gate
++        .fail_submit_reads
++        .store(false, Ordering::SeqCst);
++    let committed = service
++        .lock()
++        .await
++        .submit_typed_claim(&fixture.token, command(), NOW)
++        .await
++        .unwrap();
++    let after = service.lock().await.revision();
++    assert_ne!(before, after);
++    let replayed = service
++        .lock()
++        .await
++        .submit_typed_claim(&fixture.token, command(), NOW)
++        .await
++        .unwrap();
++    assert_eq!(service.lock().await.revision(), after);
++    assert_eq!(replayed.result_bytes, committed.result_bytes);
++}
+diff --git a/engine/ratahq-api/src/remediation.rs b/engine/ratahq-api/src/remediation.rs
+index 37dce4e..f82f23c 100644
+--- a/engine/ratahq-api/src/remediation.rs
++++ b/engine/ratahq-api/src/remediation.rs
+@@ -507,7 +507,12 @@ async fn stalled_requests_end_at_the_request_timeout() {
+ 
+ #[test]
+ fn request_timeout_exceeds_the_slowest_healthy_path() {
+-    assert!(crate::consumer::REQUEST_TIMEOUT > 2 * SERVICE_LOCK_WAIT);
++    use crate::consumer::{BODY_READ_TIMEOUT, MUTATION_TIMEOUT, REQUEST_TIMEOUT};
++    // Reads: two lock waits around one bounded fetch. Writes: body arrival, one
++    // lock wait, then an owned commit. The bound must exceed both stack-ups, so
++    // it fires only on genuinely stalled requests.
++    assert!(REQUEST_TIMEOUT > 2 * SERVICE_LOCK_WAIT);
++    assert!(REQUEST_TIMEOUT > BODY_READ_TIMEOUT + SERVICE_LOCK_WAIT + MUTATION_TIMEOUT);
+ }
+ 
+ /// A body that delivers one byte and then never completes, like a 1-byte-per-80-s sender.
+diff --git a/engine/ratahq-service/Cargo.toml b/engine/ratahq-service/Cargo.toml
+index e8d8f4a..3a20747 100644
+--- a/engine/ratahq-service/Cargo.toml
++++ b/engine/ratahq-service/Cargo.toml
+@@ -22,7 +22,7 @@ thiserror.workspace = true
+ [dev-dependencies]
+ parking_lot = "0.12"
+ pretty_assertions.workspace = true
+-tokio = { workspace = true, features = ["sync"] }
++tokio = { workspace = true, features = ["sync", "time"] }
+ 
+ [lints]
+ workspace = true
+diff --git a/engine/ratahq-service/src/persistence.rs b/engine/ratahq-service/src/persistence.rs
+index ac734d7..895d13a 100644
+--- a/engine/ratahq-service/src/persistence.rs
++++ b/engine/ratahq-service/src/persistence.rs
+@@ -809,22 +809,28 @@ impl<S: Store> PersistedService<S> {
+             prepared.workload(),
+             &prepared.command().claim.envelope.subject,
+         );
+-        let claim = self
+-            .store
+-            .latest_contribution_record(&self.operator, ContributionRecordKind::Claim, &claim_key)
+-            .await
+-            .map_err(|error| ServiceError::DurableStateUnreadable {
+-                detail: error.to_string(),
+-            })?;
+-        let first_subject_claim = self
+-            .store
+-            .first_contribution_record_in_scope(
++        // The two lookups are independent SELECTs. They run concurrently so a claim
++        // submission holds the single-writer service lock for one store round-trip
++        // instead of two. Error precedence is unchanged: a claim-lookup failure wins
++        // when both fail, exactly as the previous sequential awaits produced.
++        let (claim_outcome, subject_outcome) = join_reads(
++            self.store.latest_contribution_record(
++                &self.operator,
++                ContributionRecordKind::Claim,
++                &claim_key,
++            ),
++            self.store.first_contribution_record_in_scope(
+                 &self.operator,
+                 ContributionRecordKind::Claim,
+                 &subject_key,
+-            )
+-            .await
+-            .map_err(|error| ServiceError::DurableStateUnreadable {
++            ),
++        )
++        .await;
++        let claim = claim_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
++            detail: error.to_string(),
++        })?;
++        let first_subject_claim =
++            subject_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
+                 detail: error.to_string(),
+             })?;
+         let rows = TypedClaimRows {
+@@ -1098,11 +1104,14 @@ impl<S: Store> PersistedService<S> {
+                 Err(error) => last_error = error.to_string(),
+             }
+ 
+-            let observed_operation = self
+-                .store
+-                .get_operation(&self.operator, &operation.key)
+-                .await;
+-            let observed_snapshot = self.store.get_service_snapshot(&self.operator).await;
++            // Independent readback probes polled concurrently. The match below keeps
++            // sequential error precedence: an operation-read failure wins when both
++            // probes fail.
++            let (observed_operation, observed_snapshot) = join_reads(
++                self.store.get_operation(&self.operator, &operation.key),
++                self.store.get_service_snapshot(&self.operator),
++            )
++            .await;
+             match (observed_operation, observed_snapshot) {
+                 (Ok(Some(original)), Ok(Some(found)))
+                     if original == *operation
+@@ -1489,6 +1498,46 @@ impl<S: Store> PersistedService<S> {
+     }
+ }
+ 
++/// Poll two independent store reads concurrently and return both outcomes.
++///
++/// This crate stays executor-agnostic (no tokio dependency outside tests), so the join
++/// is `std::pin` plus `std::future::poll_fn`: each inner future is polled every round
++/// until it completes, and the outer future stays pending until both have completed.
++/// Every pending round polls at least one incomplete inner future, which registers the
++/// waker, so no wake-up is lost and there is no busy loop. Completion order is
++/// irrelevant; callers map errors in sequential order to preserve precedence.
++async fn join_reads<A, B>(
++    first: impl std::future::Future<Output = A>,
++    second: impl std::future::Future<Output = B>,
++) -> (A, B) {
++    use std::task::Poll;
++    let mut first = std::pin::pin!(first);
++    let mut second = std::pin::pin!(second);
++    let mut first_outcome = None;
++    let mut second_outcome = None;
++    std::future::poll_fn(|context| {
++        if first_outcome.is_none()
++            && let Poll::Ready(outcome) = first.as_mut().poll(context)
++        {
++            first_outcome = Some(outcome);
++        }
++        if second_outcome.is_none()
++            && let Poll::Ready(outcome) = second.as_mut().poll(context)
++        {
++            second_outcome = Some(outcome);
++        }
++        match (first_outcome.take(), second_outcome.take()) {
++            (Some(first), Some(second)) => Poll::Ready((first, second)),
++            (first, second) => {
++                first_outcome = first;
++                second_outcome = second;
++                Poll::Pending
++            }
++        }
++    })
++    .await
++}
++
+ async fn load_contribution_chain_head(
+     store: &impl Store,
+     operator: &ratahq_engine::OperatorPrincipal,
+@@ -1541,3 +1590,60 @@ mod genesis_capability_tests {
+             .unwrap();
+     }
+ }
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used)]
++mod join_reads_tests {
++    use super::*;
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicBool, Ordering};
++    use std::task::Poll;
++
++    #[tokio::test]
++    async fn ready_futures_return_both_outcomes_in_order() {
++        let (first, second) = join_reads(
++            std::future::ready(Ok::<u8, u8>(1)),
++            std::future::ready(Err::<u8, u8>(2)),
++        )
++        .await;
++        assert_eq!(first, Ok(1));
++        assert_eq!(second, Err(2));
++    }
++
++    /// The first future stays pending until the second has been polled, so a
++    /// sequential `await` of the first would hang forever. Completing proves overlap.
++    #[tokio::test]
++    async fn both_futures_are_polled_before_either_completes() {
++        let first_polled = Arc::new(AtomicBool::new(false));
++        let second_polled = Arc::new(AtomicBool::new(false));
++        let second_seen = Arc::clone(&second_polled);
++        let first_flag = Arc::clone(&first_polled);
++        let first = std::future::poll_fn(move |context| {
++            first_polled.store(true, Ordering::SeqCst);
++            if second_seen.load(Ordering::SeqCst) {
++                Poll::Ready("first")
++            } else {
++                context.waker().wake_by_ref();
++                Poll::Pending
++            }
++        });
++        let first_seen = Arc::new(AtomicBool::new(false));
++        let first_was_polled = Arc::clone(&first_seen);
++        let second = std::future::poll_fn(move |_| {
++            // join_reads polls first-then-second, so the first future must already
++            // have been polled when the second sees its first poll.
++            first_was_polled.store(first_flag.load(Ordering::SeqCst), Ordering::SeqCst);
++            second_polled.store(true, Ordering::SeqCst);
++            Poll::Ready("second")
++        });
++        let outcome =
++            tokio::time::timeout(std::time::Duration::from_secs(5), join_reads(first, second))
++                .await
++                .unwrap();
++        assert_eq!(outcome, ("first", "second"));
++        assert!(
++            first_seen.load(Ordering::SeqCst),
++            "the second future was polled before the first"
++        );
++    }
++}
+diff --git a/engine/ratahq-store-postgres/src/lib.rs b/engine/ratahq-store-postgres/src/lib.rs
+index bbe93b1..3edc168 100644
+--- a/engine/ratahq-store-postgres/src/lib.rs
++++ b/engine/ratahq-store-postgres/src/lib.rs
+@@ -611,11 +611,24 @@ const SERVING_SESSION_BOUNDS: [(&str, &str); 3] = [
+ ];
+ 
+ /// Bound on waiting for a pooled connection (including establishing a new one), applied to
+-/// serving and migration pools alike. Eight
++/// serving and migration pools alike. Sixteen
+ /// connections at measured statement latency drain far faster; exhaustion by stuck sessions
+ /// refuses instead of queueing callers behind them.
+ const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+ 
++/// Serving and migration pool ceiling. Reads are lock-free SELECTs outside any
++/// transaction, so additional connections add parallel read capacity without lock
++/// interplay; writes serialize on the single owning-service mutex (one transaction at
++/// a time) plus the periodic readiness probe. Sixteen is the measured middle: eight
++/// shed reads at the 5 s acquire bound under 256-way debug saturation, while
++/// thirty-two added PostgreSQL contention that slowed healthy mid-concurrency reads.
++/// Revisit only with loopback A/B numbers, not by reasoning from the slot count.
++const POOL_MAX_CONNECTIONS: u32 = 16;
++
++/// Serving-pool connections opened eagerly at build. Kept far below the ceiling:
++/// just enough that startup and the first burst never handshake inside a request.
++const POOL_MIN_WARM_CONNECTIONS: u32 = 4;
++
+ /// Whether a pool serves requests (bounded sessions) or only applies migrations. Migration DDL
+ /// runs once under deployment authority with the service stopped, and SQLx serialises migrators
+ /// on an advisory lock, so its sessions keep PostgreSQL's unbounded statement, lock and idle
+@@ -637,7 +650,17 @@ async fn connect_pool(
+         options = options.options(SERVING_SESSION_BOUNDS);
+     }
+     PgPoolOptions::new()
+-        .max_connections(8)
++        .max_connections(POOL_MAX_CONNECTIONS)
++        // Serving pools open four connections at build so the first concurrent
++        // burst after startup does not pay handshakes inside requests (measured
++        // loopback: first 8-read burst median 66 ms cold vs 43 ms warmed over
++        // eight alternating fresh servers). Migration pools stay lazy: one-shot
++        // DDL under deployment authority gains nothing from idle connections.
++        .min_connections(if purpose == PoolPurpose::Serving {
++            POOL_MIN_WARM_CONNECTIONS
++        } else {
++            0
++        })
+         .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
+         .connect_with(options)
+         .await
+diff --git a/operations/production-consumer-v1.md b/operations/production-consumer-v1.md
+index 381c0e7..15a25eb 100644
+--- a/operations/production-consumer-v1.md
++++ b/operations/production-consumer-v1.md
+@@ -131,9 +131,10 @@ serves one request. hyper's header-read timer also bounds the idle wait on a kep
+ connection and has no separate idle timeout, so with keep-alive on, a proxy that pools backend
+ connections longer than 10 seconds (Caddy's default is about 2 minutes) could send a
+ non-replayable POST on a connection the process is closing and return 502. The tradeoff is one
+-TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 90 seconds end to end (longer than two
+-30-second service-lock waits) and at most 512 run at once, partitioned into 256 GET/HEAD requests
+-and 256 other requests. Exhausting either the global or class capacity returns 503
++TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
++slowest healthy write: 15-second body arrival plus a 30-second service-lock wait plus a 60-second
++owned commit, and longer than two 30-second service-lock waits for reads) and at most 512 run at once,
++partitioned into 256 GET/HEAD requests and 256 other requests. Exhausting either the global or class capacity returns 503
+ `dependency-unavailable` without queueing. This reserves read capacity during write overload
+ and write capacity during read overload; it is not per-tenant fairness. The request body must
+ arrive within 15 seconds of admission; a body still arriving then is refused as 503

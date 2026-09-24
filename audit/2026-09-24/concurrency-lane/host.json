@@ -1,0 +1,13 @@
+{
+  "sample_utc": "2026-09-24T14:56:00+00:00",
+  "phase": "after all probe/benchmark runs",
+  "load_average_1_5_15_minutes": [
+    406.47,
+    493.93,
+    458.49
+  ],
+  "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "cpu": "Apple M1 Pro",
+  "memory_bytes": 17179869184,
+  "isolation": "Shared developer host, heavily oversubscribed (load ~50x CPU count at sample time); eight unrelated containers active. PostgreSQL data isolated in disposable containers, not dedicated CPU. Between-run comparisons are unreliable; only alternating/paired data carries weight."
+}
