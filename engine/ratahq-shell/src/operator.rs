@@ -41,13 +41,18 @@ struct ActivityQuery {
 }
 
 pub fn check_bearer(headers: &HeaderMap, expected: &[u8]) -> bool {
-    let presented = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
+    // Exactly one Authorization header, as the API extractor requires: a duplicate
+    // means the request is ambiguous about which credential it presents.
+    let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
+    let presented = values.next().and_then(|value| {
+        if values.next().is_some() {
+            return None;
+        }
+        value.to_str().ok().and_then(|value| {
             let (scheme, token) = value.split_once(' ')?;
             scheme.eq_ignore_ascii_case("Bearer").then_some(token)
-        });
+        })
+    });
     presented.is_some_and(|token| constant_time_eq(token.as_bytes(), expected))
 }
 
@@ -422,5 +427,18 @@ mod tests {
             expected
         ));
         assert!(!check_bearer(&HeaderMap::new(), expected));
+    }
+
+    #[test]
+    fn bearer_check_refuses_duplicate_authorization_headers() {
+        let expected = b"operator-secret-token-value";
+        for second in [
+            "Bearer operator-secret-token-value",
+            "Bearer wrong-token-value-here",
+        ] {
+            let mut headers = headers_with("Bearer operator-secret-token-value");
+            headers.append(axum::http::header::AUTHORIZATION, second.parse().unwrap());
+            assert!(!check_bearer(&headers, expected), "second: {second}");
+        }
     }
 }

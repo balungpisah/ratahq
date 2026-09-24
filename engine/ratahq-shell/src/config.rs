@@ -301,8 +301,28 @@ impl TrustedProxy {
 }
 
 fn read_operator_token(path: &str) -> Result<Vec<u8>, ConfigError> {
+    use std::io::Read as _;
     const NAME: &str = "RATAHQ_SHELL_OPERATOR_TOKEN_FILE";
-    let bytes = std::fs::read(PathBuf::from(path)).map_err(|_| ConfigError::Invalid(NAME))?;
+    let mut file = std::fs::File::open(path).map_err(|_| ConfigError::Invalid(NAME))?;
+    // The operator token is a bearer secret with the same contract as credential files:
+    // on unix, refuse a file granting any group or other permission. Checked on the
+    // opened file so the mode belongs to the bytes actually read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file
+            .metadata()
+            .map_err(|_| ConfigError::Invalid(NAME))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(ConfigError::Invalid(NAME));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|_| ConfigError::Invalid(NAME))?;
     // Tolerate one trailing newline from `echo secret > file`; nothing else.
     let mut trimmed: &[u8] = &bytes;
     if let Some(stripped) = trimmed.strip_suffix(b"\n") {
@@ -387,6 +407,11 @@ mod tests {
             .unwrap();
         let token_path = directory.join("operator-token");
         std::fs::write(&token_path, "operator-token-0123456789").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let token = token_path.to_string_lossy().into_owned();
         let outcome = ShellConfig::build(
             "127.0.0.1:8890",
@@ -559,6 +584,33 @@ mod tests {
             assert!(!valid_idempotency_key(invalid), "{invalid}");
         }
         assert!(!valid_idempotency_key(&"z".repeat(129)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_token_file_refuses_group_or_other_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "ratahq-shell-token-{}-{}",
+            std::process::id(),
+            generate_idempotency_key().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let token_path = directory.join("operator-token");
+        std::fs::write(&token_path, "operator-token-0123456789").unwrap();
+        for mode in [0o644, 0o640, 0o604] {
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                read_operator_token(token_path.to_str().unwrap()).is_err(),
+                "mode {mode:03o} must refuse"
+            );
+        }
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_operator_token(token_path.to_str().unwrap()).unwrap(),
+            b"operator-token-0123456789"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
