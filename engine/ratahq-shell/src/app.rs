@@ -57,6 +57,7 @@ struct StateInner {
     key_id: String,
     public_client: Arc<ConsumerClient>,
     management_client: Option<Arc<ConsumerClient>>,
+    contribution_client: Option<Arc<ConsumerClient>>,
     operator_token: Option<Vec<u8>>,
     readiness_client: reqwest::blocking::Client,
     readiness_url: Arc<str>,
@@ -97,8 +98,16 @@ impl ShellState {
             .transpose()
             .map_err(client_refusal)?
             .map(Arc::new);
+        let contribution_client = config
+            .contribution_client()
+            .transpose()
+            .map_err(client_refusal)?
+            .map(Arc::new);
         if management_client.is_some() != config.operator_token.is_some() {
             return Err("management and operator token must agree");
+        }
+        if management_client.is_some() != contribution_client.is_some() {
+            return Err("management and contribution credential must agree");
         }
         if management_client.is_some() && demo_routes.is_enabled() {
             return Err("demo routes must be disabled when management is configured");
@@ -123,6 +132,7 @@ impl ShellState {
                 key_id: config.key_id.clone(),
                 public_client,
                 management_client,
+                contribution_client,
                 operator_token: config.operator_token.clone(),
                 readiness_client,
                 readiness_url,
@@ -159,6 +169,9 @@ impl ShellState {
     }
     pub fn management_client(&self) -> Option<Arc<ConsumerClient>> {
         self.inner.management_client.as_ref().map(Arc::clone)
+    }
+    pub fn contribution_client(&self) -> Option<Arc<ConsumerClient>> {
+        self.inner.contribution_client.as_ref().map(Arc::clone)
     }
     pub fn operator_token(&self) -> Option<&[u8]> {
         self.inner.operator_token.as_deref()
@@ -585,6 +598,8 @@ mod tests {
             key_id: public.key_id,
             management_base_url: with_management.then(|| "http://127.0.0.1:1".to_owned()),
             operator_token: with_management.then(|| OPERATOR_TOKEN.as_bytes().to_vec()),
+            contribution_credential: with_management
+                .then(|| Credential::generate("client-contribution", "key-contribution").unwrap()),
             http_timeout: Duration::from_millis(250),
         };
         let demo_routes = if with_management {
@@ -628,10 +643,35 @@ mod tests {
             key_id: public.key_id,
             management_base_url: Some("http://127.0.0.1:1".to_owned()),
             operator_token: Some(OPERATOR_TOKEN.as_bytes().to_vec()),
+            contribution_credential: Some(
+                Credential::generate("client-contribution", "key-contribution").unwrap(),
+            ),
             http_timeout: Duration::from_millis(250),
         };
         assert!(ShellState::from_config_with(&config, DemoRoutes::Enabled).is_err());
         assert!(ShellState::from_config_with(&config, DemoRoutes::Disabled).is_ok());
+    }
+
+    #[test]
+    fn management_without_contribution_credential_is_refused() {
+        let credential = Credential::generate("client-one", "key-one").unwrap();
+        let public = credential.public().unwrap();
+        let config = ShellConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            token_audience: "https://ratahq.internal/api/v1/token".to_owned(),
+            credential,
+            client_id: public.client_id,
+            key_id: public.key_id,
+            management_base_url: Some("http://127.0.0.1:1".to_owned()),
+            operator_token: Some(OPERATOR_TOKEN.as_bytes().to_vec()),
+            contribution_credential: None,
+            http_timeout: Duration::from_millis(250),
+        };
+        assert!(matches!(
+            ShellState::from_config_with(&config, DemoRoutes::Disabled),
+            Err("management and contribution credential must agree")
+        ));
     }
 
     fn http_client() -> reqwest::Client {
@@ -978,6 +1018,7 @@ mod tests {
             key_id: public.key_id,
             management_base_url: None,
             operator_token: None,
+            contribution_credential: None,
             http_timeout: Duration::from_millis(250),
         };
         let state = tokio::task::spawn_blocking(move || {
@@ -1240,6 +1281,7 @@ mod tests {
             key_id: public.key_id,
             management_base_url: None,
             operator_token: None,
+            contribution_credential: None,
             http_timeout: Duration::from_millis(250),
         };
         assert_eq!(

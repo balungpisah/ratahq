@@ -189,7 +189,14 @@ the fallback when the edge is closed:
 openssl rand -hex 32 > /secure/path/operator-token && chmod 600 /secure/path/operator-token
 RATAHQ_SHELL_OPERATOR_CREDENTIAL=/secure/path/manager.json \
 RATAHQ_SHELL_OPERATOR_TOKEN_FILE=/secure/path/operator-token \
+RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL=/secure/path/workload.json \
   docker compose -f compose.yaml -f compose.operator.yaml up -d shell-operator
+```
+
+The contribution credential is a workload credential (the demo workload's file works) used only
+to mint tokens for contribution reads: management tokens carry no contribution scope, so dispute
+reads with the manager credential fail `403 access_token_scope_insufficient`. All three files
+are mode 0600.
 # From the operator workstation, with the Caddy root trusted (same pinned root as workloads):
 # browse https://operator.<development-host>/operator and log in once with the token.
 # Tunnel fallback:
