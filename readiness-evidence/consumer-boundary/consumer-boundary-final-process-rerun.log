@@ -1,0 +1,114 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.35s
+ratahq-api migrations complete
+   Compiling ratahq-service v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service)
+   Compiling ratahq-api v0.1.0 (/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-api)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.07s
+     Running unittests src/lib.rs (target/debug/deps/ratahq_api-3dafb78a3fc97ba2)
+
+running 7 tests
+test consumer::tests::consumer_refusal_codes_are_registered_or_collapse_fail_closed ... ok
+test consumer::tests::credential_existence_failures_collapse_to_non_enumerating_codes ... ok
+test consumer::tests::every_client_auth_error_has_an_exact_safe_consumer_mapping ... ok
+test consumer::tests::reachable_service_error_groups_have_exact_registered_mappings ... ok
+test security::tests::consumer_problem_projection_is_closed_governed_and_length_safe ... ok
+test security::tests::governed_problem_base_accepts_only_a_bounded_https_origin ... ok
+test security::tests::malformed_internal_problem_fails_closed ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/main.rs (target/debug/deps/ratahq_api-e2ac2f0b81af8686)
+
+running 1 test
+test tests::completed_server_task_wins_the_stop_arbiter ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/consumer_api.rs (target/debug/deps/consumer_api-b688eb281380a2fb)
+
+running 9 tests
+test authority_isolation_conflict_and_forgery_problems_are_stable ... ok
+test consequential_requests_use_bounded_idempotency_header ... ok
+test exact_problem_codes_are_exhaustive_and_non_enumerating ... ok
+test insufficient_authority_groups_preserve_the_exact_engine_reason_over_http ... ok
+test malformed_and_oversized_requests_refuse_before_domain_work ... ok
+test problem_security_and_credential_redaction_are_stable ... ok
+test public_contract_golden_fixtures_match_wire_adapters ... ok
+test public_identifier_profile_matches_domain_at_exact_boundaries ... ok
+test v1_routes_use_only_the_owning_service ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+
+     Running tests/consumer_boundary_http.rs (target/debug/deps/consumer_boundary_http-738091ab7d230bef)
+
+running 14 tests
+test all_seven_routes_return_contract_shapes_and_fixture_refusals ... ok
+test authentication_variants_collapse_and_lifecycle_revokes_old_authority ... ok
+test authority_isolation_conflict_and_forgery_problems_are_stable ... ok
+test configured_request_limit_is_exact_and_structural_bounds_refuse ... ok
+test consequential_requests_use_bounded_idempotency_header ... ok
+test exact_problem_codes_are_exhaustive_and_non_enumerating ... ok
+test idempotency_header_boundaries_replay_scope_and_parallelism ... ok
+test insufficient_authority_groups_preserve_the_exact_engine_reason_over_http ... ok
+test malformed_and_oversized_requests_refuse_before_domain_work ... ok
+test malformed_body_path_namespace_redaction_and_all_security_headers ... ok
+test problem_security_and_credential_redaction_are_stable ... ok
+test public_contract_golden_fixtures_match_wire_adapters ... ok
+test public_identifier_profile_matches_domain_at_exact_boundaries ... ok
+test v1_routes_use_only_the_owning_service ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.82s
+
+     Running tests/consumer_boundary_process.rs (target/debug/deps/consumer_boundary_process-e235708192a5befc)
+
+running 5 tests
+test boundary_auth_tenants_and_gets ... ratahq-api migrations complete
+ratahq-api listening on 127.0.0.1:50678
+ok
+test boundary_idempotency_and_parallel_replay ... ratahq-api migrations complete
+ratahq-api listening on 127.0.0.1:50714
+ratahq-api listening on 127.0.0.1:50714
+ok
+test boundary_parser_size_and_redaction ... ratahq-api migrations complete
+ratahq-api listening on 127.0.0.1:50767
+ok
+test boundary_routes_fixtures_shapes_headers ... ratahq-api migrations complete
+ratahq-api listening on 127.0.0.1:50788
+ok
+test boundary_valid_json_media_type_parameters_are_accepted ... ratahq-api migrations complete
+ratahq-api listening on 127.0.0.1:50811
+
+thread 'boundary_valid_json_media_type_parameters_are_accepted' (856641) panicked at ratahq-api/tests/consumer_boundary_process.rs:1674:5:
+assertion `left == right` failed: a valid application/json media type with a charset parameter was refused: {"code":"unsupported-media-type","detail":"content type must be application/json","request_id":"rqh-0000000000000001","status":415,"title":"Unsupported Media Type","type":"https://api.ratahq.test/problems/v1/unsupported-media-type"}
+  left: 415
+ right: 200
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+             at /rustc/8bab26f4f68e0e26f0bb7960be334d5b520ea452/library/std/src/panicking.rs:689:5
+   1: core::panicking::panic_fmt
+             at /rustc/8bab26f4f68e0e26f0bb7960be334d5b520ea452/library/core/src/panicking.rs:80:14
+   2: core::panicking::assert_failed_inner
+   3: core::panicking::assert_failed::<u16, u16>
+             at /rustc/8bab26f4f68e0e26f0bb7960be334d5b520ea452/library/core/src/panicking.rs:394:5
+   4: consumer_boundary_process::boundary_valid_json_media_type_parameters_are_accepted
+             at ./tests/consumer_boundary_process.rs:1674:5
+   5: consumer_boundary_process::boundary_valid_json_media_type_parameters_are_accepted::{closure#0}
+             at ./tests/consumer_boundary_process.rs:1646:60
+   6: <consumer_boundary_process::boundary_valid_json_media_type_parameters_are_accepted::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/8bab26f4f68e0e26f0bb7960be334d5b520ea452/library/core/src/ops/function.rs:250:5
+   7: <fn() -> core::result::Result<(), alloc::string::String> as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/8bab26f4f68e0e26f0bb7960be334d5b520ea452/library/core/src/ops/function.rs:250:5
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+FAILED
+
+failures:
+
+failures:
+    boundary_valid_json_media_type_parameters_are_accepted
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.86s
+
+error: test failed, to rerun pass `-p ratahq-api --test consumer_boundary_process`
+PRODUCTION_CONSUMER_PROCESS_JOURNEY_REFUSED: locked workspace tests failed with status 101
+real 51.39
+user 8.58
+sys 6.01

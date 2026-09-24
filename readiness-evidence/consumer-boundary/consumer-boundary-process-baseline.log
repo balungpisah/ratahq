@@ -1,0 +1,43 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.29s
+ratahq-api migrations complete
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running tests/production_consumer_process.rs (target/debug/deps/production_consumer_process-18764dea0a4e450d)
+
+running 1 test
+ratahq-api migrations complete
+ratahq-api listening on 127.0.0.1:58746
+test process_proves_genesis_onboarding_auth_and_bounded_isolation ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.08s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running tests/production_consumer_process.rs (target/debug/deps/production_consumer_process-18764dea0a4e450d)
+
+running 1 test
+ratahq-api migrations complete
+ratahq-api listening on 127.0.0.1:58785
+ratahq-pcv1-process-20260902050437-43757
+ratahq-pcv1-process-20260902050437-43757
+ratahq-pcv1-process-20260902050437-43757
+ratahq-api refused: durable service became poisoned; restart required
+ratahq-pcv1-process-20260902050437-43757
+ratahq-api listening on 127.0.0.1:58785
+ratahq-api listening on 127.0.0.1:58785
+test process_proves_result_retry_conflict_restart_and_recovery ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 20.42s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running tests/production_consumer_process.rs (target/debug/deps/production_consumer_process-18764dea0a4e450d)
+
+running 1 test
+ratahq-api migrations complete
+ratahq-api listening on 127.0.0.1:59140
+test process_refuses_all_negative_cases_without_bypass ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.92s
+
+PRODUCTION_CONSUMER_PROCESS_JOURNEY_OK
+real 28.98
+user 3.30
+sys 1.35

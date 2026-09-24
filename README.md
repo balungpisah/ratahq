@@ -47,10 +47,10 @@ directory is, so you can skip what you do not need.
 
 Start with [`engine/`](engine/) and [`api/`](api/) for the software, [`knowledge/`](knowledge/)
 for the ideas, and [`audit/2026-09-05/REMEDIATION-GATES.md`](audit/2026-09-05/REMEDIATION-GATES.md)
-for the current open-work ledger. The loose `*.md` files at the repository root
-(`GATES.md`, `PLAN.md`, `CONTEXTUAL-PASSPORT-V2-*.md`, `CONSUMER-BOUNDARY-FINDINGS.md`,
-`INTERNAL-SOCIAL-RELEASE-PLAN.md`) are phase records, not the current ledger: check each
-file's header for its status, and treat the audit ledger above as authoritative for open work.
+for the current open-work ledger. [`docs/`](docs/) is the navigation layer; dated phase
+records live under [`docs/records/`](docs/records/). The loose root files (`GATES.md`,
+`PLAN.md`) are wired checklists and the master plan — check each file's header for its
+status, and treat the audit ledger above as authoritative for open work.
 
 ## Deploying
 
