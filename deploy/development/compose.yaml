@@ -291,6 +291,10 @@ services:
       - /tmp:rw,nosuid,nodev,size=16m
     environment:
       DEVELOPMENT_DOMAIN: ${DEVELOPMENT_DOMAIN:?set DEVELOPMENT_DOMAIN}
+      # Public operator alias served by the same site block (SSO callbacks cannot
+      # live on a private domain). RFC 2606 .invalid default: unroutable, so
+      # deployments without a public name keep a single effective site.
+      OPERATOR_PUBLIC_HOST: ${OPERATOR_PUBLIC_HOST:-operator-public.invalid}
     ports:
       - "80:80"
       - "443:443"

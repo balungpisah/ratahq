@@ -187,7 +187,10 @@ shell.{$DEVELOPMENT_DOMAIN} {
 # token on mutations), the shell's per-client login rate limit (burst 5, one
 # per minute), and the same hardening as the other edges. The demo surface
 # stays on shell.<domain>; the API edge still never forwards management routes.
-operator.{$DEVELOPMENT_DOMAIN} {
+# The second name is the public operator alias (empty deployments keep the
+# unroutable default): OAuth providers refuse private redirect domains, so the
+# SSO callback lives on this name while the .internal name keeps working.
+operator.{$DEVELOPMENT_DOMAIN}, {$OPERATOR_PUBLIC_HOST} {
 	tls internal
 
 	request_body {
