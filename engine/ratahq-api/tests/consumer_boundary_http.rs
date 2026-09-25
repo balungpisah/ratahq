@@ -799,6 +799,11 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
             "/management/client-lifecycle-operations/{operation_id}".to_owned(),
             "/management/clients/{client_id}/lifecycle".to_owned(),
             "/management/operations/{operation_id}".to_owned(),
+            "/management/registration-requests".to_owned(),
+            "/registration-requests".to_owned(),
+            "/management/registration-requests/{request_id}".to_owned(),
+            "/management/registration-requests/{request_id}/approve".to_owned(),
+            "/management/registration-requests/{request_id}/refuse".to_owned(),
             "/token".to_owned(),
             "/passport/subjects/{subject}/projection".to_owned(),
         ])
@@ -807,6 +812,7 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
         "/management/applications",
         "/contribution/typed-claims",
         "/contribution/lifecycle-events",
+        "/registration-requests",
     ] {
         assert_eq!(
             paths[path]["post"]["parameters"][0]["$ref"],

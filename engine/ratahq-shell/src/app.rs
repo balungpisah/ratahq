@@ -43,6 +43,9 @@ static APP_JS: &str = include_str!("../static/app.js");
 static APP_CSS: &str = include_str!("../static/app.css");
 static OPERATOR_HTML: &str = include_str!("../static/operator.html");
 static OPERATOR_JS: &str = include_str!("../static/operator.js");
+static JOIN_HTML: &str = include_str!("../static/join.html");
+static JOIN_JS: &str = include_str!("../static/join.js");
+static NOBLE_ED25519_JS: &str = include_str!("../static/vendor/noble-ed25519-1.2.6.js");
 
 /// Shared process state. Cheap to clone; constructed once at boot.
 #[derive(Clone)]
@@ -65,6 +68,7 @@ struct StateInner {
     upstream_permits: Arc<Semaphore>,
     rate_limiter: RateLimiter,
     login_limiter: RateLimiter,
+    join_limiter: RateLimiter,
     sessions: SessionTable,
     trusted_proxies: Arc<TrustedProxies>,
     console: Console,
@@ -140,6 +144,10 @@ impl ShellState {
                 upstream_permits: Arc::new(Semaphore::new(MAX_UPSTREAM_BLOCKING_CALLS)),
                 rate_limiter: RateLimiter::new(DEMO_RATE_PER_SECOND, DEMO_RATE_BURST),
                 login_limiter: RateLimiter::new(LOGIN_REFILL_PER_SECOND, LOGIN_BURST),
+                join_limiter: RateLimiter::new(
+                    crate::join::JOIN_REFILL_PER_SECOND,
+                    crate::join::JOIN_BURST,
+                ),
                 sessions: SessionTable::new(),
                 trusted_proxies: TrustedProxies::new(trusted_proxy),
                 console: Console::new(),
@@ -191,6 +199,9 @@ impl ShellState {
     }
     pub fn login_allowed(&self, ip: std::net::IpAddr) -> bool {
         self.inner.login_limiter.allow(ip)
+    }
+    pub fn join_allowed(&self, ip: std::net::IpAddr) -> bool {
+        self.inner.join_limiter.allow(ip)
     }
     pub fn trusted_proxies(&self) -> &Arc<TrustedProxies> {
         &self.inner.trusted_proxies
@@ -300,12 +311,36 @@ pub fn build_router(state: ShellState) -> axum::Router {
         )
         .route("/disputes/{claim_id}", get(operator::dispute))
         .route(
+            "/registration-requests",
+            get(operator::registration_requests),
+        )
+        .route(
+            "/registration-requests/{request_id}",
+            get(operator::registration_request),
+        )
+        .route(
+            "/registration-requests/{request_id}/approve",
+            post(operator::approve_registration),
+        )
+        .route(
+            "/registration-requests/{request_id}/refuse",
+            post(operator::refuse_registration),
+        )
+        .route(
             "/session",
             post(operator::login)
                 .get(operator::get_session)
                 .delete(operator::logout),
         )
         .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES));
+
+    let join_routes = axum::Router::new()
+        .route("/requests", post(crate::join::file))
+        .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            join_rate_limit,
+        ));
 
     let mut router = axum::Router::new()
         .route("/healthz", get(health))
@@ -316,7 +351,13 @@ pub fn build_router(state: ShellState) -> axum::Router {
         .route("/static/operator.js", get(operator_js))
         .nest("/operator", operator_routes);
     if state.demo_routes().is_enabled() {
-        router = router.route("/", get(index)).nest("/demo", demo_routes);
+        router = router
+            .route("/", get(index))
+            .route("/join", get(join_page))
+            .route("/static/join.js", get(join_js))
+            .route("/static/noble-ed25519.js", get(noble_ed25519_js))
+            .nest("/demo", demo_routes)
+            .nest("/join", join_routes);
     }
     router
         .fallback(fallback)
@@ -391,6 +432,28 @@ async fn app_css() -> Response {
     response
 }
 
+/// The self-service join document. Served only with demo routes: the operator shell has no
+/// public filing surface.
+async fn join_page() -> Response {
+    let mut response = (StatusCode::OK, JOIN_HTML).into_response();
+    set_content_type(&mut response, "text/html; charset=utf-8");
+    response
+}
+
+async fn join_js() -> Response {
+    let mut response = (StatusCode::OK, JOIN_JS).into_response();
+    set_content_type(&mut response, "application/javascript; charset=utf-8");
+    response
+}
+
+/// Vendored noble-ed25519 bundle for in-page key generation. Pinned and hash-recorded; see
+/// `static/vendor/README.md`.
+async fn noble_ed25519_js() -> Response {
+    let mut response = (StatusCode::OK, NOBLE_ED25519_JS).into_response();
+    set_content_type(&mut response, "application/javascript; charset=utf-8");
+    response
+}
+
 fn set_content_type(response: &mut Response, value: &'static str) {
     response
         .headers_mut()
@@ -439,6 +502,34 @@ async fn demo_rate_limit(
             StatusCode::TOO_MANY_REQUESTS,
             "operation-capacity-exhausted",
             "demo request capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        )
+    }
+}
+
+/// Join rate limit: per client IP, burst 3 with one filing per ten minutes. Key extraction
+/// matches the demo limiter; in-process callers without connection info are allowed through
+/// (only the real listener enforces).
+async fn join_rate_limit(
+    State(state): State<ShellState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let request_id = RequestId::from_extensions(request.extensions());
+    let allow = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .is_none_or(|info| {
+            let key = client_key(info.0.ip(), request.headers(), &state.inner.trusted_proxies);
+            state.inner.join_limiter.allow(key)
+        });
+    if allow {
+        next.run(request).await
+    } else {
+        problem_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "operation-capacity-exhausted",
+            "registration filing capacity is exhausted".to_owned(),
             request_id.as_str(),
         )
     }
@@ -557,7 +648,7 @@ fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
 
 /// Documents get the document CSP; everything under `/operator/` is JSON and keeps the API CSP.
 fn is_document_path(path: &str) -> bool {
-    path == "/" || path == "/operator" || path.starts_with("/static/")
+    path == "/" || path == "/operator" || path == "/join" || path.starts_with("/static/")
 }
 
 #[cfg(test)]

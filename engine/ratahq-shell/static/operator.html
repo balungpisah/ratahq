@@ -43,6 +43,7 @@
         <a href="#alerts">Alerts</a>
         <a href="#traffic">Traffic</a>
         <a href="#operations">Operations</a>
+        <a href="#approvals">Approvals</a>
         <a href="#lifecycle">Lifecycle</a>
         <a href="#disputes">Disputes</a>
         <a href="#roster">Roster</a>
@@ -204,6 +205,34 @@
           <div>
             <p class="table-caption">Submitted through this shell since it started</p>
             <div id="operations-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="approvals" class="panel" aria-labelledby="approvals-title" tabindex="-1">
+        <header class="panel-header">
+          <h2 id="approvals-title"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg>Registration approvals</h2>
+          <span class="panel-meta" id="approvals-meta"></span>
+        </header>
+        <div class="ops-forms">
+          <form id="approvals-filter-form" novalidate>
+            <h3>Queue</h3>
+            <div class="field">
+              <label for="approvals-filter">Show</label>
+              <select id="approvals-filter">
+                <option value="pending" selected>Pending</option>
+                <option value="approved">Approved</option>
+                <option value="refused">Refused</option>
+                <option value="all">All</option>
+              </select>
+            </div>
+            <button id="approvals-refresh" class="secondary-action aligned-action" type="submit">Refresh queue</button>
+            <p class="field-note">Approving creates the application, client, grant, and seeded authority under this deployment's manager tenant. Refusing needs a reason.</p>
+          </form>
+          <div>
+            <h3>Requests</h3>
+            <div id="approvals-list" class="approvals-list" aria-live="polite"></div>
+            <div id="approvals-result" class="result-panel" aria-live="polite"></div>
           </div>
         </div>
       </section>

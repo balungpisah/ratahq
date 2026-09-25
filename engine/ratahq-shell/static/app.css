@@ -1790,6 +1790,64 @@ details pre {
   overflow-wrap: anywhere;
 }
 
+/* Registration approvals. */
+
+.approvals-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.approval-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  padding: 0.7rem 0.8rem;
+}
+
+.approval-card h4 {
+  margin: 0 0 0.4rem;
+  font-size: 0.85rem;
+  color: var(--ink-strong);
+  overflow-wrap: anywhere;
+}
+
+.approval-card .result-facts {
+  padding: 0.2rem 0 0.4rem;
+}
+
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: end;
+}
+
+.approval-actions .field {
+  flex: 1 1 12rem;
+  margin: 0;
+}
+
+.approval-actions .danger-action {
+  border: 1px solid var(--refused);
+  border-radius: var(--radius-small);
+  background: var(--refused-soft);
+  color: var(--ink-strong);
+  padding: 0.45rem 0.8rem;
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.approval-actions .danger-action:hover:not(:disabled) {
+  background: rgba(232, 104, 94, 0.22);
+}
+
+.approval-actions .danger-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* Roster. */
 
 .roster-grid {

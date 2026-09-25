@@ -55,7 +55,15 @@
     "typed-claim-invalid",
     "unsupported-media-type",
     "workload_authority_revoked",
-    "workload_authority_stale"
+    "workload_authority_stale",
+    "registration-request-invalid",
+    "registration-decision-invalid",
+    "registration-request-not-found",
+    "registration-request-pending",
+    "application-already-registered",
+    "registration-decision-conflict",
+    "registration-queue-exhausted",
+    "registration-capacity-exhausted"
   ],
   "collapsed_non_enumerating_codes": ["invalid-client", "invalid-token", "operation-not-found"]
 }

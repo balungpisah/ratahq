@@ -51,6 +51,21 @@
     "/management/client-lifecycle-operations/{operation_id}": {
       "get":{"operationId":"getClientLifecycleOperation","security":[{"workloadBearer":[]}],"parameters":[{"$ref":"#/components/parameters/OperationId"}],"responses":{"200":{"$ref":"#/components/responses/LifecycleOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
     },
+    "/registration-requests": {
+      "post":{"operationId":"fileRegistrationRequest","security":[{"workloadBearer":[]}],"parameters":[{"$ref":"#/components/parameters/IdempotencyKey"}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/registration-filing-request.schema.json"}}}},"responses":{"200":{"$ref":"#/components/responses/RegistrationFilingOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"429":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/management/registration-requests": {
+      "get":{"operationId":"listRegistrationRequests","security":[{"workloadBearer":[]}],"parameters":[{"name":"status","in":"query","required":false,"description":"Filter by decision state; defaults to pending.","schema":{"type":"string","enum":["pending","approved","refused","all"],"default":"pending"}}],"responses":{"200":{"$ref":"#/components/responses/RegistrationRequestList"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/management/registration-requests/{request_id}": {
+      "get":{"operationId":"getRegistrationRequest","security":[{"workloadBearer":[]}],"parameters":[{"$ref":"#/components/parameters/RequestId"}],"responses":{"200":{"$ref":"#/components/responses/RegistrationRequest"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/management/registration-requests/{request_id}/approve": {
+      "post":{"operationId":"approveRegistrationRequest","security":[{"workloadBearer":[]}],"parameters":[{"$ref":"#/components/parameters/RequestId"},{"$ref":"#/components/parameters/IdempotencyKey"}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/registration-decision-request.schema.json"}}}},"responses":{"200":{"$ref":"#/components/responses/RegistrationDecisionOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"429":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
+    "/management/registration-requests/{request_id}/refuse": {
+      "post":{"operationId":"refuseRegistrationRequest","security":[{"workloadBearer":[]}],"parameters":[{"$ref":"#/components/parameters/RequestId"},{"$ref":"#/components/parameters/IdempotencyKey"}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"schemas/registration-decision-request.schema.json"}}}},"responses":{"200":{"$ref":"#/components/responses/RegistrationDecisionOperation"},"400":{"$ref":"#/components/responses/Problem"},"401":{"$ref":"#/components/responses/Problem"},"403":{"$ref":"#/components/responses/Problem"},"404":{"$ref":"#/components/responses/Problem"},"409":{"$ref":"#/components/responses/Problem"},"413":{"$ref":"#/components/responses/Problem"},"415":{"$ref":"#/components/responses/Problem"},"422":{"$ref":"#/components/responses/Problem"},"429":{"$ref":"#/components/responses/Problem"},"503":{"$ref":"#/components/responses/Problem"}}}
+    },
     "/contribution/typed-claims": {
       "post": {
         "operationId":"submitTypedContributionClaim","security":[{"workloadBearer":[]}],
@@ -89,12 +104,17 @@
       "ExpectedParticipationEpoch": {"name":"Expected-Participation-Epoch","in":"header","required":true,"description":"Current positive participation epoch for the subject claim stream.","schema":{"type":"integer","minimum":1,"maximum":18446744073709551615}},
       "OwnerPresentationGrantId": {"name":"Owner-Presentation-Grant-Id","in":"header","required":true,"description":"Opaque owner-controlled consent-grant identifier, distinct from the platform-declared entitlement that states why the source may make the claim.","schema":{"type":"string","minLength":22,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}},
       "OperationId": {"name": "operation_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
-      "ClientId": {"name":"client_id","in":"path","required":true,"schema":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"}}
+      "ClientId": {"name":"client_id","in":"path","required":true,"schema":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"}},
+      "RequestId": {"name":"request_id","in":"path","required":true,"schema":{"type":"string","pattern":"^[0-9a-f]{64}$"}}
     },
     "responses": {
       "Problem": {"description": "Typed refusal", "content": {"application/problem+json": {"schema": {"$ref": "schemas/problem.schema.json"}}}},
       "OnboardingOperation":{"description":"Completed durable onboarding projection","content":{"application/json":{"schema":{"$ref":"schemas/onboarding-operation-response.schema.json"}}}},
-      "LifecycleOperation":{"description":"Completed durable lifecycle projection","content":{"application/json":{"schema":{"$ref":"schemas/lifecycle-operation-response.schema.json"}}}}
+      "LifecycleOperation":{"description":"Completed durable lifecycle projection","content":{"application/json":{"schema":{"$ref":"schemas/lifecycle-operation-response.schema.json"}}}},
+      "RegistrationFilingOperation":{"description":"Filed pending registration request","content":{"application/json":{"schema":{"$ref":"schemas/registration-filing-operation-response.schema.json"}}}},
+      "RegistrationDecisionOperation":{"description":"Recorded registration decision","content":{"application/json":{"schema":{"$ref":"schemas/registration-decision-operation-response.schema.json"}}}},
+      "RegistrationRequest":{"description":"One registration request and its decision","content":{"application/json":{"schema":{"$ref":"schemas/registration-request-response.schema.json"}}}},
+      "RegistrationRequestList":{"description":"Registration requests in filing order","content":{"application/json":{"schema":{"$ref":"schemas/registration-request-list-response.schema.json"}}}}
     }
   }
 }

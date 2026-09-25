@@ -27,6 +27,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("not-found", 404),
     ("operation-not-found", 404),
     ("claim-not-found", 404),
+    ("registration-request-not-found", 404),
     ("method-not-allowed", 405),
     ("idempotency-conflict", 409),
     ("idempotency-window-stale", 409),
@@ -37,6 +38,9 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("participation-epoch-mismatch", 409),
     ("claim-conflict", 409),
     ("lifecycle-event-conflict", 409),
+    ("registration-request-pending", 409),
+    ("application-already-registered", 409),
+    ("registration-decision-conflict", 409),
     ("permit-stale", 409),
     ("payload-too-large", 413),
     ("unsupported-media-type", 415),
@@ -54,6 +58,8 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("lifecycle-transition-invalid", 422),
     ("owner-presentation-refused", 422),
     ("projection-count-exhausted", 422),
+    ("registration-request-invalid", 422),
+    ("registration-decision-invalid", 422),
     ("first-party-roster-entry-absent", 422),
     ("engine-duplicate-subject", 422),
     ("engine-empty-subject-set", 422),
@@ -70,6 +76,8 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("engine-conflicting-duplicate-observation", 422),
     ("assertion-replay-capacity-exhausted", 429),
     ("access-token-capacity-exhausted", 429),
+    ("registration-queue-exhausted", 429),
+    ("registration-capacity-exhausted", 503),
     ("dependency-unavailable", 503),
     ("serialization", 500),
 ];
@@ -167,6 +175,11 @@ pub fn map_client_error(error: ratahq_consumer_client::Error) -> (StatusCode, St
             StatusCode::UNPROCESSABLE_ENTITY,
             "application-context-invalid".to_owned(),
             "application id is invalid".to_owned(),
+        ),
+        ratahq_consumer_client::Error::InvalidRegistrationStatus => (
+            StatusCode::BAD_REQUEST,
+            "malformed-request".to_owned(),
+            "status must be pending, approved, refused or all".to_owned(),
         ),
         // Local credential/origin misconfiguration cannot happen per-request
         // after a successful boot; transport and clock faults mean the

@@ -111,7 +111,9 @@ use crate::{
     consumer::{
         ClientLifecycleCommand, ClientLifecycleResult, ConsumerSubmissionCommand,
         LifecycleEventResult, LifecycleEventRows, ManagementOnboardingCommand, OnboardingResult,
-        OperationView, PreparedConsumerOperation, SubmitLifecycleEventCommand,
+        OperationView, PreparedConsumerOperation, RegistrationDecisionCommand,
+        RegistrationDecisionResult, RegistrationFilingCommand, RegistrationFilingResult,
+        RegistrationRequestListView, RegistrationRequestView, SubmitLifecycleEventCommand,
         SubmitTypedClaimCommand, TrustResult, TypedClaimResult, TypedClaimRows, contribution_key,
     },
     error::ServiceError,
@@ -761,6 +763,58 @@ impl<S: Store> PersistedService<S> {
             .prepare_onboarding(presented_token, command, now)?;
         self.run_consumer_operation(prepared, now, RataHqService::onboard_workload)
             .await
+    }
+
+    pub async fn file_registration_request(
+        &mut self,
+        presented_token: &str,
+        command: RegistrationFilingCommand,
+        now: u64,
+    ) -> Result<OperationView<RegistrationFilingResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self
+            .service
+            .prepare_registration_filing(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::file_registration_request)
+            .await
+    }
+
+    pub async fn decide_registration_request(
+        &mut self,
+        presented_token: &str,
+        command: RegistrationDecisionCommand,
+        now: u64,
+    ) -> Result<OperationView<RegistrationDecisionResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.prepare_registration_decision(
+            presented_token,
+            command.with_operator_principal(self.operator.to_string()),
+            now,
+        )?;
+        self.run_consumer_operation(prepared, now, RataHqService::decide_registration_request)
+            .await
+    }
+
+    pub async fn registration_request(
+        &self,
+        presented_token: &str,
+        request_id: &str,
+        now: u64,
+    ) -> Result<RegistrationRequestView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.service
+            .registration_request_view(presented_token, request_id, now)
+    }
+
+    pub async fn registration_requests(
+        &self,
+        presented_token: &str,
+        status: &str,
+        now: u64,
+    ) -> Result<RegistrationRequestListView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.service
+            .registration_request_views(presented_token, status, now)
     }
 
     pub async fn manage_client_lifecycle(

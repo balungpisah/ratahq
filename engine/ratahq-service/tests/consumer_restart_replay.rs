@@ -30,7 +30,8 @@ use ratahq_service::{
     ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
     ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
     ManagementOnboardingCommand, OnboardingResult, OwnerPresentedProjectionRequest,
-    PersistedService, PersistenceStatus, RetentionPolicy, ServiceConfig, ServiceError,
+    PersistedService, PersistenceStatus, RegistrationDecision, RegistrationDecisionCommand,
+    RegistrationFilingCommand, RetentionPolicy, ServiceConfig, ServiceError,
     SubmitLifecycleEventCommand, SubmitTypedClaimCommand, TestimonyVantage, TypedClaimResult,
     TypedContributionClaim,
     client_auth::{
@@ -2639,5 +2640,58 @@ async fn passport_capability_cannot_cross_instances_even_with_identical_store_an
             .claim
             .claim_id,
         "claim-poison-operation",
+    );
+}
+
+#[tokio::test]
+async fn registration_queue_survives_restart() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let mut first = fixture.service;
+    let filed = first
+        .file_registration_request(
+            &fixture.consumer,
+            RegistrationFilingCommand {
+                idempotency_key: "restart-registration-file-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: "application-restart-applicant".to_owned(),
+                key_id: "restart-applicant-key".to_owned(),
+                verifying_key: signing_key(78).verifying_key().to_bytes(),
+                contact: "restart@example.test".to_owned(),
+                subjects: vec!["restart-carol".to_owned()],
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    drop(first);
+    let mut second = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let view = second
+        .registration_request(&fixture.manager, &filed.result.request_id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(view.status, "pending");
+    assert_eq!(view.application_id, "application-restart-applicant");
+    let decided = second
+        .decide_registration_request(
+            &fixture.manager,
+            RegistrationDecisionCommand {
+                idempotency_key: "restart-registration-decide-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                request_id: filed.result.request_id.clone(),
+                decision: RegistrationDecision::Approve,
+                reason: None,
+                operator_principal: String::new(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided.result.decision, "approved");
+    assert_eq!(
+        decided.result.client_id.as_deref(),
+        Some("client-application-restart-applicant")
     );
 }

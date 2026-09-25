@@ -82,6 +82,8 @@ expect_problem_code malformed-request token
 # Contribution and passport commands reach application authentication; no credential is disclosed.
 expect_status 401 "$(request typed_claim POST /api/v1/contribution/typed-claims '{}')" typed_claim
 expect_problem_code invalid-token typed_claim
+expect_status 401 "$(request registration_filing POST /api/v1/registration-requests '{}')" registration_filing
+expect_problem_code invalid-token registration_filing
 expect_status 401 "$(request lifecycle POST /api/v1/contribution/lifecycle-events '{}')" lifecycle
 expect_problem_code invalid-token lifecycle
 
@@ -99,6 +101,8 @@ expect_problem_code invalid-token dispute
 # Retired trust routes stay denied at the edge (not forwarded to an application 404).
 expect_status 404 "$(request token_method GET /api/v1/token)" token_method
 expect_status 404 "$(request typed_claim_method GET /api/v1/contribution/typed-claims)" typed_claim_method
+expect_status 404 "$(request registration_filing_method GET /api/v1/registration-requests)" registration_filing_method
+expect_status 404 "$(request registration_queue POST /api/v1/management/registration-requests '{}')" registration_queue
 expect_status 404 "$(request management POST /api/v1/management/applications '{}')" management
 expect_status 404 "$(request management_get GET /api/v1/management/operations/$(printf '0%.0s' {1..64}))" management_get
 expect_status 404 "$(request metrics GET /metrics)" metrics

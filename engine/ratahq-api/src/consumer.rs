@@ -18,7 +18,7 @@ use axum::{
     routing::{get, post},
 };
 use ratahq_service::{
-    PersistedService, ServiceError,
+    PersistedService, RegistrationDecision, ServiceError,
     client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, TokenEntropy},
     consumer::MANAGEMENT_SCOPE,
 };
@@ -118,6 +118,7 @@ use crate::{
     auth::BearerToken,
     dto::{
         CanonicalOperationResponse, ManagementOnboardingRequest, PassportProjectionQuery,
+        RegistrationDecisionRequest, RegistrationFilingRequest, RegistrationListQuery,
         SubmitLifecycleEventRequest, SubmitTypedClaimRequest, TokenRequest, TokenResponse,
     },
     error::ApiError,
@@ -171,6 +172,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("not-found", 404),
     ("operation-not-found", 404),
     ("claim-not-found", 404),
+    ("registration-request-not-found", 404),
     ("method-not-allowed", 405),
     ("idempotency-conflict", 409),
     ("idempotency-window-stale", 409),
@@ -181,6 +183,9 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("participation-epoch-mismatch", 409),
     ("claim-conflict", 409),
     ("lifecycle-event-conflict", 409),
+    ("registration-request-pending", 409),
+    ("application-already-registered", 409),
+    ("registration-decision-conflict", 409),
     ("permit-stale", 409),
     ("payload-too-large", 413),
     ("unsupported-media-type", 415),
@@ -198,6 +203,8 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("lifecycle-transition-invalid", 422),
     ("owner-presentation-refused", 422),
     ("projection-count-exhausted", 422),
+    ("registration-request-invalid", 422),
+    ("registration-decision-invalid", 422),
     ("first-party-roster-entry-absent", 422),
     ("engine-duplicate-subject", 422),
     ("engine-empty-subject-set", 422),
@@ -214,6 +221,8 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("engine-conflicting-duplicate-observation", 422),
     ("assertion-replay-capacity-exhausted", 429),
     ("access-token-capacity-exhausted", 429),
+    ("registration-queue-exhausted", 429),
+    ("registration-capacity-exhausted", 503),
     ("dependency-unavailable", 503),
     ("serialization", 500),
 ];
@@ -560,6 +569,30 @@ fn build_consumer_router<S: Store + 'static>(
         .route(
             "/management/client-lifecycle-operations/{operation_id}",
             get(get_client_lifecycle_operation::<S>),
+        )
+        .route(
+            "/management/registration-requests",
+            get(list_registration_requests::<S>),
+        )
+        // Filing is a workload-authenticated public write (submission scope via the
+        // applicant-facing credential), not a manager read: it lives outside the
+        // management prefix so the edge can forward it while management stays
+        // tunnel-only. Listing, reads, and decisions stay management-gated.
+        .route(
+            "/registration-requests",
+            post(file_registration_request::<S>),
+        )
+        .route(
+            "/management/registration-requests/{request_id}",
+            get(get_registration_request::<S>),
+        )
+        .route(
+            "/management/registration-requests/{request_id}/approve",
+            post(approve_registration_request::<S>),
+        )
+        .route(
+            "/management/registration-requests/{request_id}/refuse",
+            post(refuse_registration_request::<S>),
         )
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
@@ -911,6 +944,126 @@ async fn manage_client_lifecycle<S: Store + 'static>(
             })
         })
         .await
+}
+
+async fn file_registration_request<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<RegistrationFilingRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner());
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .file_registration_request(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn decide_registration_request<S: Store + 'static>(
+    state: &ConsumerAppState<S>,
+    admission: Admission,
+    token: BearerToken,
+    request_id: String,
+    decision: RegistrationDecision,
+    idempotency_key: IdempotencyKey,
+    request: RegistrationDecisionRequest,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), request_id, decision);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .decide_registration_request(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn approve_registration_request<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(request_id): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<RegistrationDecisionRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    decide_registration_request(
+        &state,
+        admission,
+        token,
+        request_id,
+        RegistrationDecision::Approve,
+        idempotency_key,
+        request,
+    )
+    .await
+}
+
+async fn refuse_registration_request<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(request_id): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<RegistrationDecisionRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    decide_registration_request(
+        &state,
+        admission,
+        token,
+        request_id,
+        RegistrationDecision::Refuse,
+        idempotency_key,
+        request,
+    )
+    .await
+}
+
+async fn list_registration_requests<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiQuery(query): ApiQuery<RegistrationListQuery>,
+) -> Result<Json<ratahq_service::RegistrationRequestListView>, ApiError> {
+    let status = query.status.as_deref().unwrap_or("pending");
+    if !matches!(status, "pending" | "approved" | "refused" | "all") {
+        return Err(ApiError::MalformedRequest {
+            reason: "status must be pending, approved, refused or all".to_owned(),
+        });
+    }
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .registration_requests(token.expose_to_service(), status, now)
+        .await
+        .map(Json)
+        .map_err(map_protected_error)
+}
+
+async fn get_registration_request<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+    ApiPath(request_id): ApiPath<String>,
+) -> Result<Json<ratahq_service::RegistrationRequestView>, ApiError> {
+    let (service, now) = state.lock_for_authorized_now().await?;
+    service
+        .registration_request(token.expose_to_service(), &request_id, now)
+        .await
+        .map(Json)
+        .map_err(map_protected_error)
 }
 
 async fn get_onboarding_operation<S: Store>(
