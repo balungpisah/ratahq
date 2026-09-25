@@ -680,10 +680,16 @@ impl ClientAuthAuthority {
             self.state.eligible_clients = eligible_clients;
             return Ok(());
         }
+        // Approvals admit clients to replay/token capacity after boot, so the restart
+        // check expects the bootstrap set plus every approval-admitted client. Both sets
+        // only grow, and restore validation already requires each admitted client to
+        // hold a registration, so the union is exact.
+        let mut expected_eligible = eligible_clients;
+        expected_eligible.extend(self.state.registration_approved_clients.iter().cloned());
         if self.state.registrations.get(&client_id) == Some(&registration)
             && self.state.grants.get(&client_id) == Some(&grant)
             && self.state.onboarding_packages == onboarding_packages
-            && self.state.eligible_clients == eligible_clients
+            && self.state.eligible_clients == expected_eligible
             && self.state.retention_policy.as_ref() == Some(&retention_policy)
         {
             return Ok(());

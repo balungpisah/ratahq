@@ -2695,3 +2695,52 @@ async fn registration_queue_survives_restart() {
         Some("client-application-restart-applicant")
     );
 }
+
+#[tokio::test]
+async fn bootstrap_reinstall_accepts_registration_approved_clients_after_restart() {
+    let store = SharedStore::default();
+    let fixture = poisoned_consumer_fixture(store.clone()).await;
+    let mut first = fixture.service;
+    let filed = first
+        .file_registration_request(
+            &fixture.consumer,
+            RegistrationFilingCommand {
+                idempotency_key: "restart-approved-reinstall-file-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                application_id: "application-restart-approved".to_owned(),
+                key_id: "restart-approved-key".to_owned(),
+                verifying_key: signing_key(79).verifying_key().to_bytes(),
+                contact: "restart-approved@example.test".to_owned(),
+                subjects: vec!["restart-dana".to_owned()],
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let decided = first
+        .decide_registration_request(
+            &fixture.manager,
+            RegistrationDecisionCommand {
+                idempotency_key: "restart-approved-reinstall-decide-01".to_owned(),
+                created_at_unix_seconds: NOW,
+                request_id: filed.result.request_id.clone(),
+                decision: RegistrationDecision::Approve,
+                reason: None,
+                operator_principal: String::new(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided.result.decision, "approved");
+    drop(first);
+    let mut restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    restarted
+        .commit(|service| {
+            service.install_initial_management_authority(initial_management_authority())
+        })
+        .await
+        .unwrap();
+}
