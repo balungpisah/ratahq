@@ -10,10 +10,11 @@ dependency.
 - SHA-256: `876d6fcdbc2943664c0f5f01a4d877719f6a42b45f9941014d4833c4c358fa24`
 - Size: 22855 bytes
 - Format: bare CommonJS (fills a free `exports` binding); the shell serves
-  it with a tiny prelude/postlude wrap (`var exports`, then publish to
-  `window.nobleEd25519`), no toolchain, no inline page script. The bundle
-  reads `exports` back at every call, so the binding must stay a lasting
-  global — never shim-and-delete it.
+  it inside an IIFE that scopes `exports` and publishes it to
+  `window.nobleEd25519`, no toolchain, no inline page script. The bundle
+  reads `exports` back at every call, and its top-level `const crypto`
+  would otherwise shadow `window.crypto` realm-wide — never serve it
+  bare and never shim-and-delete it.
 
 The bundle detects host primitives itself (`self.crypto` for WebCrypto
 `SHA-512`), so key handling needs a secure context (https or localhost).

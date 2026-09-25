@@ -514,13 +514,15 @@ async fn consumer_js() -> Response {
 ///
 /// The bundle is bare CommonJS: it fills a free `exports` binding at load and
 /// reads it back at every call (`exports.utils.sha512`), so `exports` must
-/// exist as a lasting global — a page shim that deletes it breaks signing,
-/// and any inline shim is blocked by `script-src 'self'` regardless. The wrap
-/// below is the whole shim: the prelude keeps the bundle's own `"use strict"`
-/// first so its directive prologue survives, and the postlude publishes the
-/// filled object where the pages expect it.
-const NOBLE_PRELUDE: &str = "\"use strict\";\nvar exports = {};\n";
-const NOBLE_POSTLUDE: &str = "\n;window.nobleEd25519 = exports;\n";
+/// last as long as the page — a shim that deletes it breaks signing, and any
+/// inline shim is blocked by `script-src 'self'` regardless. The wrap below
+/// is the whole shim: an IIFE scopes `exports` (and every other top-level
+/// bundle binding — a bare `const crypto` used to shadow `window.crypto`
+/// realm-wide and break `crypto.randomUUID()` in the join page) while the
+/// postlude publishes the filled object where the pages expect it. Strict
+/// mode is kept on both sides of the wrapper.
+const NOBLE_PRELUDE: &str = "\"use strict\";window.nobleEd25519=(function(){\"use strict\";var exports={};";
+const NOBLE_POSTLUDE: &str = ";return exports;})();";
 
 static NOBLE_WRAPPED_JS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
     let mut wrapped =

@@ -88,15 +88,15 @@ async fn served_bundle_is_wrapped_vendor_bytes_with_a_lasting_exports() {
         std::fs::read_to_string(manifest_dir().join("static/vendor/noble-ed25519-1.2.6.js"))
             .unwrap();
     assert!(
-        served.starts_with("\"use strict\";\nvar exports = {};"),
-        "prelude defines a global exports before the bundle fills it"
+        served.starts_with("\"use strict\";window.nobleEd25519=(function(){\"use strict\";var exports={};"),
+        "prelude opens the IIFE that scopes the bundle's bindings"
     );
     assert!(
         served.contains(&vendor),
         "served bytes carry the vendored bundle verbatim"
     );
     assert!(
-        served.ends_with(";window.nobleEd25519 = exports;\n"),
+        served.ends_with(";return exports;})();"),
         "postlude publishes the filled object where the pages read it"
     );
     assert!(
