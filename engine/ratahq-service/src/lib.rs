@@ -219,9 +219,12 @@ pub use consumer::{
     DEFAULT_PASSPORT_LIMIT, DisputeState, GraphEvidenceSufficiency, InitialManagementAuthority,
     LifecycleEventResult, MANAGEMENT_SCOPE, MAX_PASSPORT_LIMIT, ManagementOnboardingCommand,
     OnboardingResult, OperationView, OrientationBand, OwnerPresentedProjectionRequest,
-    PassportProjection, PassportSignal, SUBMISSION_SCOPE, SignalTypeCounts, SnapshotInput,
-    SubjectContextualOrientation, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
-    TestimonyVantage, TrustResult, TypedClaimResult, TypedContributionClaim,
+    PassportProjection, PassportSignal, RegistrationDecision, RegistrationDecisionCommand,
+    RegistrationDecisionResult, RegistrationFilingCommand, RegistrationFilingResult,
+    RegistrationRequestListView, RegistrationRequestView, SUBMISSION_SCOPE, SignalTypeCounts,
+    SnapshotInput, SubjectContextualOrientation, SubmitLifecycleEventCommand,
+    SubmitTypedClaimCommand, TestimonyVantage, TrustResult, TypedClaimResult,
+    TypedContributionClaim,
 };
 pub use error::ServiceError;
 pub use persistence::{

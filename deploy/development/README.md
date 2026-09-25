@@ -39,6 +39,8 @@ Caddy's local CA. It exposes exactly:
   `Idempotency-Key`, `Expected-Participation-Epoch`, and `Owner-Presentation-Grant-Id`;
 - `POST /api/v1/contribution/lifecycle-events`, authenticated by a scoped bearer token, an exact
   `Idempotency-Key`, and `Expected-Participation-Epoch`;
+- `POST /api/v1/registration-requests`, filed through the applicant-facing credential with an exact
+  `Idempotency-Key`; queue reads and decisions stay management-only;
 - `GET /api/v1/passport/subjects/{subject}/projection`, authenticated by a scoped bearer token and
   bound by grant, purpose, recipient, and period query parameters;
 - `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token.
@@ -100,6 +102,7 @@ credential, and the container sets no management variables, so the operator role
 in the cloud. The shell edge forwards only:
 
 - `GET /`, `/static/*` (the shell serves `app.js` and `app.css`), `/healthz`, and `/readyz`;
+- `GET /join` and `POST /join/requests` (self-service filing; the shell serves `join.js`);
 - `POST /demo/contribution/typed-claims`;
 - `POST /demo/contribution/lifecycle-events`;
 - `GET /demo/contribution/claims/{claim_id}/dispute-state`;

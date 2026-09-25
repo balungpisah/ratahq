@@ -19,7 +19,8 @@ use ratahq_service::{
     ContributionClaimType, ContributionDomain, ContributionEvidenceKind,
     ContributionIncentiveContext, ContributionLifecycleEvent, ContributionOrigin,
     ContributionPeriod, ContributionPurpose, ContributionSensitivity, ManagementOnboardingCommand,
-    OwnerPresentedProjectionRequest, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+    OwnerPresentedProjectionRequest, RegistrationDecision, RegistrationDecisionCommand,
+    RegistrationFilingCommand, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
     TestimonyVantage, TypedContributionClaim,
 };
 
@@ -99,6 +100,67 @@ impl ManagementOnboardingRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationFilingRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub application_id: String,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub key_id: String,
+    #[serde(with = "ed25519_public_key")]
+    pub verifying_key: [u8; 32],
+    pub contact: String,
+    #[serde(deserialize_with = "consumer_identifier_list::deserialize")]
+    pub subjects: Vec<String>,
+}
+
+impl RegistrationFilingRequest {
+    pub fn into_command(self, idempotency_key: String) -> RegistrationFilingCommand {
+        RegistrationFilingCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            application_id: self.application_id,
+            key_id: self.key_id,
+            verifying_key: self.verifying_key,
+            contact: self.contact,
+            subjects: self.subjects,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationDecisionRequest {
+    pub created_at_unix_seconds: u64,
+    pub reason: Option<String>,
+}
+
+impl RegistrationDecisionRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        request_id: String,
+        decision: RegistrationDecision,
+    ) -> RegistrationDecisionCommand {
+        RegistrationDecisionCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            request_id,
+            decision,
+            reason: self.reason,
+            // The persistence layer fills the service operator; the request never carries it.
+            operator_principal: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationListQuery {
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "kebab-case")]
 pub enum ClientLifecycleActionRequest {
     RotateKey {
@@ -121,6 +183,22 @@ mod consumer_identifier {
         ratahq_service::validate_consumer_identifier(&value)
             .map_err(|_| D::Error::custom("identifier is not canonical"))?;
         Ok(value)
+    }
+}
+
+mod consumer_identifier_list {
+    use serde::{Deserialize, Deserializer, de::Error as _};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let values = Vec::<String>::deserialize(deserializer)?;
+        for value in &values {
+            ratahq_service::validate_consumer_identifier(value)
+                .map_err(|_| D::Error::custom("identifier is not canonical"))?;
+        }
+        Ok(values)
     }
 }
 

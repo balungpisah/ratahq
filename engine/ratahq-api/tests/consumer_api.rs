@@ -13,7 +13,10 @@ use axum::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use ratahq_api::consumer::{ConsumerAppState, consumer_router, consumer_router_with_limit};
-use ratahq_api::dto::{ClientLifecycleRequest, ManagementOnboardingRequest};
+use ratahq_api::dto::{
+    ClientLifecycleRequest, ManagementOnboardingRequest, RegistrationDecisionRequest,
+    RegistrationFilingRequest,
+};
 use ratahq_authn::{
     AssuranceCatalog, AssuranceProfile, AssuranceProfileId, FactorClass, ProviderNamespaceId,
     ProviderRouteRegistry, StepUpBoundary,
@@ -747,6 +750,11 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
             "/management/client-lifecycle-operations/{operation_id}".to_owned(),
             "/management/clients/{client_id}/lifecycle".to_owned(),
             "/management/operations/{operation_id}".to_owned(),
+            "/management/registration-requests".to_owned(),
+            "/registration-requests".to_owned(),
+            "/management/registration-requests/{request_id}".to_owned(),
+            "/management/registration-requests/{request_id}/approve".to_owned(),
+            "/management/registration-requests/{request_id}/refuse".to_owned(),
             "/token".to_owned(),
             "/passport/subjects/{subject}/projection".to_owned(),
         ])
@@ -755,6 +763,7 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
         "/management/applications",
         "/contribution/typed-claims",
         "/contribution/lifecycle-events",
+        "/registration-requests",
     ] {
         assert_eq!(
             paths[path]["post"]["parameters"][0]["$ref"],
@@ -802,6 +811,24 @@ fn public_contract_golden_fixtures_match_wire_adapters() {
         value["action"]["verifying_key"] = json!(invalid);
         assert!(serde_json::from_value::<ClientLifecycleRequest>(value).is_err());
     }
+
+    let filing: RegistrationFilingRequest = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/registration-filing-request.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        filing.clone().into_command("golden-key".to_owned()).key_id,
+        "key-applicant-v1"
+    );
+    let encoded = serde_json::to_value(&filing).unwrap();
+    assert_eq!(encoded["verifying_key"].as_str().unwrap().len(), 43);
+    assert_eq!(encoded["subjects"].as_array().unwrap().len(), 2);
+
+    let decision: RegistrationDecisionRequest = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/registration-decision-request.json"
+    ))
+    .unwrap();
+    assert!(decision.reason.is_some());
 }
 
 #[test]
@@ -929,4 +956,206 @@ fn exact_problem_codes_are_exhaustive_and_non_enumerating() {
         registry["collapsed_non_enumerating_codes"],
         json!(["invalid-client", "invalid-token", "operation-not-found"])
     );
+}
+
+#[tokio::test]
+async fn registration_queue_end_to_end_over_http() {
+    let app = app().await;
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let onboard = command_request(
+        "/api/v1/management/applications",
+        json!({
+            "idempotency_key": "http-onboard-consumer",
+            "created_at_unix_seconds": now(),
+            "application_id": "application-http-consumer",
+        }),
+        &manager,
+    );
+    let (status, _, body) = send(&app, onboard).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let workload = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
+
+    let applicant_key = signing_key(51).verifying_key().to_bytes();
+    let filed = command_request(
+        "/api/v1/registration-requests",
+        json!({
+            "idempotency_key": "http-file-one",
+            "created_at_unix_seconds": now(),
+            "application_id": "application-http-applicant",
+            "key_id": "applicant-http-key",
+            "verifying_key": base64url(&applicant_key),
+            "contact": "applicant@example.test",
+            "subjects": ["http-carol"],
+        }),
+        &workload,
+    );
+    let (status, _, body) = send(&app, filed).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["status"], "pending");
+    let request_id = body["result"]["request_id"].as_str().unwrap().to_owned();
+
+    // A submission-scoped workload files but cannot read or decide the queue.
+    let (status, _, body) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/registration-requests",
+            Body::empty(),
+            Some(&workload),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "access_token_scope_insufficient");
+
+    let (status, _, body) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/registration-requests?status=bogus",
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, _, body) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/registration-requests?status=pending",
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["requests"].as_array().unwrap().len(), 1);
+
+    let (status, _, body) = send(
+        &app,
+        request(
+            "GET",
+            &format!("/api/v1/management/registration-requests/{request_id}"),
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["application_id"], "application-http-applicant");
+
+    let approved = command_request(
+        &format!("/api/v1/management/registration-requests/{request_id}/approve"),
+        json!({
+            "idempotency_key": "http-approve-one",
+            "created_at_unix_seconds": now(),
+        }),
+        &manager,
+    );
+    let (status, _, body) = send(&app, approved).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["decision"], "approved");
+    assert_eq!(
+        body["result"]["client_id"],
+        "client-application-http-applicant"
+    );
+
+    // The approved credential exchanges a token over HTTP.
+    let applicant = token(
+        &app,
+        "client-application-http-applicant",
+        "applicant-http-key",
+        51,
+    )
+    .await;
+    assert!(!applicant.is_empty());
+}
+
+#[tokio::test]
+async fn registration_refusal_and_conflicts_over_http() {
+    let app = app().await;
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let onboard = command_request(
+        "/api/v1/management/applications",
+        json!({
+            "idempotency_key": "http-onboard-consumer-two",
+            "created_at_unix_seconds": now(),
+            "application_id": "application-http-consumer",
+        }),
+        &manager,
+    );
+    let (status, _, body) = send(&app, onboard).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let workload = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
+
+    let applicant_key = signing_key(52).verifying_key().to_bytes();
+    let filing = || {
+        json!({
+            "created_at_unix_seconds": now(),
+            "application_id": "application-http-refused",
+            "key_id": "refused-http-key",
+            "verifying_key": base64url(&applicant_key),
+            "contact": "refused@example.test",
+            "subjects": ["http-dave"],
+        })
+    };
+    let mut first = filing();
+    first["idempotency_key"] = json!("http-file-refuse-one");
+    let (status, _, body) = send(
+        &app,
+        command_request("/api/v1/registration-requests", first, &workload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = body["result"]["request_id"].as_str().unwrap().to_owned();
+
+    let mut second = filing();
+    second["idempotency_key"] = json!("http-file-refuse-two");
+    let (status, _, body) = send(
+        &app,
+        command_request("/api/v1/registration-requests", second, &workload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "registration-request-pending");
+
+    let refused = command_request(
+        &format!("/api/v1/management/registration-requests/{request_id}/refuse"),
+        json!({
+            "idempotency_key": "http-refuse-one",
+            "created_at_unix_seconds": now(),
+            "reason": "duplicate of an existing customer",
+        }),
+        &manager,
+    );
+    let (status, _, body) = send(&app, refused).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["decision"], "refused");
+
+    let late_approve = command_request(
+        &format!("/api/v1/management/registration-requests/{request_id}/approve"),
+        json!({
+            "idempotency_key": "http-late-approve",
+            "created_at_unix_seconds": now(),
+        }),
+        &manager,
+    );
+    let (status, _, body) = send(&app, late_approve).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "registration-decision-conflict");
+
+    let (status, _, body) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/registration-requests/request-unknown-identifier",
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "registration-request-not-found");
 }

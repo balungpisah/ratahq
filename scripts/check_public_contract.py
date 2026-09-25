@@ -86,6 +86,10 @@ def main(root: pathlib.Path) -> None:
         "lifecycle-operation-response": "lifecycle-operation-response.schema.json",
         "problem": "problem.schema.json",
         "typed-claim-request": "typed-claim-request.schema.json",
+        "registration-filing-request": "registration-filing-request.schema.json",
+        "registration-decision-request": "registration-decision-request.schema.json",
+        "registration-filing-operation-response": "registration-filing-operation-response.schema.json",
+        "registration-decision-operation-response": "registration-decision-operation-response.schema.json",
     }
     validators = {
         name: jsonschema.Draft202012Validator(

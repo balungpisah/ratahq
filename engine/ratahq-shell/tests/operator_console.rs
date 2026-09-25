@@ -273,6 +273,107 @@ async fn upstream_lifecycle(
         .into_response()
 }
 
+fn registration_view(request_id: &str, status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "request_id": request_id,
+        "application_id": "application-applicant",
+        "key_id": "key-applicant-v1",
+        "verifying_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+        "contact": "applicant@example.test",
+        "subjects": ["carol"],
+        "status": status,
+        "filed_by_client_id": "client-local-demo",
+        "filed_at_unix_seconds": 1790269000_u64,
+        "decided_by_client_id": null,
+        "decided_at_unix_seconds": null,
+        "decision_operation_id": null,
+        "approved_client_id": null,
+        "approved_workload_id": null,
+        "tenant_id": null,
+        "reason": null,
+    })
+}
+
+async fn upstream_registration_list(
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let status = params.get("status").cloned().unwrap_or_default();
+    if !["pending", "approved", "refused", "all"].contains(&status.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"code": "malformed-request", "detail": "bad status"})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"requests": [registration_view(OP_ID, "pending")]})),
+    )
+        .into_response()
+}
+
+async fn upstream_registration_request(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    (StatusCode::OK, Json(registration_view(&id, "pending"))).into_response()
+}
+
+async fn upstream_registration_decision(
+    axum::extract::Path((id, action)): axum::extract::Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    // Mirror the contract shape: created_at plus an optional reason. Refusals without a
+    // reason are the API's 422; anything else malformed is its 400.
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let created_ok = parsed
+        .get("created_at_unix_seconds")
+        .is_some_and(|created| created.is_u64());
+    let reason_ok = parsed
+        .get("reason")
+        .is_none_or(|reason| reason.is_string() || reason.is_null());
+    if !created_ok || !reason_ok || (action != "approve" && action != "refuse") {
+        return (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/problem+json")],
+            Json(serde_json::json!({
+                "code": "malformed-request",
+                "detail": "upstream mock: decision body is not the contract shape"
+            })),
+        )
+            .into_response();
+    }
+    if action == "refuse" && parsed.get("reason").is_none_or(|reason| reason.is_null()) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            [("content-type", "application/problem+json")],
+            Json(serde_json::json!({
+                "code": "registration-decision-invalid",
+                "detail": "a refusal must record a reason"
+            })),
+        )
+            .into_response();
+    }
+    let approved = action == "approve";
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"result": {
+            "operation_id": OP_ID,
+            "request_id": id,
+            "application_id": "application-applicant",
+            "decision": if approved { "approved" } else { "refused" },
+            "client_id": if approved { Some("client-application-applicant") } else { None },
+            "workload_id": if approved { Some("workload-application-applicant") } else { None },
+            "tenant_id": if approved { Some("tenant-local-demo") } else { None },
+            "idempotency_seen": headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        }})),
+    )
+        .into_response()
+}
+
 async fn upstream_lifecycle_operation(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
@@ -323,6 +424,18 @@ async fn spawn_upstream(upstream: Upstream) -> String {
         .route(
             "/api/v1/contribution/claims/{claim_id}/dispute-state",
             get(upstream_dispute_state),
+        )
+        .route(
+            "/api/v1/management/registration-requests",
+            get(upstream_registration_list),
+        )
+        .route(
+            "/api/v1/management/registration-requests/{id}",
+            get(upstream_registration_request),
+        )
+        .route(
+            "/api/v1/management/registration-requests/{id}/{action}",
+            post(upstream_registration_decision),
         )
         .with_state(upstream);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -431,6 +544,8 @@ async fn every_console_endpoint_enforces_the_operator_gate() {
     let mut endpoints: Vec<String> = CONSOLE_ENDPOINTS.iter().map(ToString::to_string).collect();
     endpoints.push(format!("/operator/client-lifecycle-operations/{OP_ID}"));
     endpoints.push("/operator/disputes/claim-abc".to_owned());
+    endpoints.push("/operator/registration-requests".to_owned());
+    endpoints.push(format!("/operator/registration-requests/{OP_ID}"));
     for path in &endpoints {
         let ok = http
             .get(format!("{shell}{path}"))
@@ -964,6 +1079,25 @@ async fn operations_history_records_onboards_and_lookup_checks() {
 }
 
 const VERIFYING_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+async fn decision_post(
+    shell: &str,
+    request_id: &str,
+    action: &str,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let response = client()
+        .post(format!(
+            "{shell}/operator/registration-requests/{request_id}/{action}"
+        ))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
 
 async fn lifecycle_post(
     shell: &str,
@@ -1562,4 +1696,88 @@ async fn demo_routes_disabled_are_not_found() {
             .status(),
         200
     );
+}
+
+#[tokio::test]
+async fn registration_queue_lists_and_decisions_journal() {
+    let (shell, _upstream) = healthy_console().await;
+    let (status, body) = get_json(&shell, "/operator/registration-requests").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        body["requests"][0]["application_id"],
+        "application-applicant"
+    );
+
+    let (status, body) =
+        get_json(&shell, &format!("/operator/registration-requests/{OP_ID}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "pending");
+
+    let key = "decision-idempotency-key-000001";
+    let (status, body) = decision_post(
+        &shell,
+        OP_ID,
+        "approve",
+        serde_json::json!({"idempotency_key": key}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["decision"], "approved");
+    assert_eq!(body["result"]["client_id"], "client-application-applicant");
+    assert_eq!(body["result"]["idempotency_seen"], key);
+
+    let (status, refused) = decision_post(
+        &shell,
+        OP_ID,
+        "refuse",
+        serde_json::json!({
+            "idempotency_key": "decision-idempotency-key-000002",
+            "reason": "duplicate of an existing customer",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{refused}");
+    assert_eq!(refused["result"]["decision"], "refused");
+
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let entries = history["operations"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["action"], "registration-refuse");
+    assert_eq!(entries[0]["application_id"], "application-applicant");
+    assert_eq!(entries[0]["outcome"], "accepted");
+    assert_eq!(entries[0]["last_state"], "refused");
+    assert_eq!(entries[1]["action"], "registration-approve");
+    assert_eq!(entries[1]["operation_id"], OP_ID);
+    assert_eq!(entries[1]["last_state"], "approved");
+}
+
+#[tokio::test]
+async fn registration_refusal_requires_a_reason_and_bad_ids_stay_local() {
+    let (shell, _upstream) = healthy_console().await;
+    let (status, body) = decision_post(
+        &shell,
+        OP_ID,
+        "refuse",
+        serde_json::json!({"idempotency_key": "decision-idempotency-key-000003"}),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["code"], "registration-decision-invalid");
+
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let entries = history["operations"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["action"], "registration-refuse");
+    assert_eq!(entries[0]["outcome"], "refused");
+    assert_eq!(entries[0]["code"], "registration-decision-invalid");
+
+    // Non-hex request ids never leave the shell: the client validates first.
+    let (status, body) = get_json(&shell, "/operator/registration-requests/not-hex").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "malformed-request");
+
+    let (status, body) = get_json(&shell, "/operator/registration-requests?status=bogus").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "malformed-request");
 }

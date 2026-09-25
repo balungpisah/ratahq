@@ -56,6 +56,8 @@ pub enum Error {
     InvalidClientId,
     #[error("invalid passport page limit: expected a value from 1 through 200")]
     InvalidPassportLimit,
+    #[error("invalid registration queue status: expected pending, approved, refused or all")]
+    InvalidRegistrationStatus,
     #[error("invalid application id")]
     InvalidApplicationId,
     #[error("invalid idempotency key")]
@@ -822,6 +824,58 @@ impl ConsumerClient {
             .origin
             .join(&format!(
                 "api/v1/management/client-lifecycle-operations/{operation_id}"
+            ))
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.get_with_retry(&url)
+    }
+    /// File a self-service registration request. The body carries public key material only;
+    /// applicant secrets never leave the applicant. Any submission-scoped credential files.
+    pub fn file_registration_request(
+        &self,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.post("api/v1/registration-requests", body, idempotency)
+    }
+    /// Record an approval or refusal on one pending request. Request identifiers are the
+    /// filing operation digests, so they validate as operation ids.
+    pub fn decide_registration_request(
+        &self,
+        request_id: &str,
+        approve: bool,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_operation_id(request_id)?;
+        let action = if approve { "approve" } else { "refuse" };
+        let url = self
+            .origin
+            .join(&format!(
+                "api/v1/management/registration-requests/{request_id}/{action}"
+            ))
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.post_url(&url, body, idempotency, None, None)
+    }
+    /// List registration requests in filing order, filtered by decision state.
+    pub fn list_registration_requests(&self, status: &str) -> Result<Value, Error> {
+        if !matches!(status, "pending" | "approved" | "refused" | "all") {
+            return Err(Error::InvalidRegistrationStatus);
+        }
+        let url = self
+            .origin
+            .join(&format!(
+                "api/v1/management/registration-requests?status={status}"
+            ))
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.get_with_retry(&url)
+    }
+    /// Read one registration request and its decision, if any.
+    pub fn get_registration_request(&self, request_id: &str) -> Result<Value, Error> {
+        validate_operation_id(request_id)?;
+        let url = self
+            .origin
+            .join(&format!(
+                "api/v1/management/registration-requests/{request_id}"
             ))
             .map_err(|_| Error::InvalidOrigin)?;
         self.get_with_retry(&url)

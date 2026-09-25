@@ -181,6 +181,53 @@ async fn onboard() -> impl axum::response::IntoResponse {
     )
 }
 
+async fn file_registration(body: axum::body::Bytes) -> axum::response::Response {
+    // The shell stamps server time and forwards public material only. A shell that
+    // forwards anything else fails its forward tests here, not live.
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let shape_ok = parsed
+        .get("created_at_unix_seconds")
+        .is_some_and(|created| created.is_u64())
+        && parsed
+            .get("application_id")
+            .is_some_and(|id| id.is_string())
+        && parsed.get("key_id").is_some_and(|id| id.is_string())
+        && parsed
+            .get("verifying_key")
+            .is_some_and(|key| key.is_string())
+        && parsed
+            .get("contact")
+            .is_some_and(|contact| contact.is_string())
+        && parsed
+            .get("subjects")
+            .is_some_and(|subjects| subjects.is_array())
+        && parsed.get("seed").is_none()
+        && parsed.get("idempotency_key").is_none();
+    if !shape_ok {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "malformed-request",
+                "detail": "upstream mock: filing body is not the contract shape"
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "result": {
+                "operation_id": OP_ID,
+                "request_id": OP_ID,
+                "application_id": parsed["application_id"],
+                "status": "pending"
+            },
+            "received": parsed,
+        })),
+    )
+        .into_response()
+}
+
 async fn mgmt_fallback(State(state): State<MockState>) -> impl axum::response::IntoResponse {
     state.mgmt_hits.fetch_add(1, Ordering::SeqCst);
     (
@@ -213,6 +260,7 @@ fn mock_router(state: MockState) -> Router {
         )
         .route("/api/v1/contribution/claims/{id}/dispute-state", get(poll))
         .route("/api/v1/management/applications", post(onboard))
+        .route("/api/v1/registration-requests", post(file_registration))
         .fallback({
             let state = state.clone();
             move || {
@@ -790,4 +838,168 @@ async fn readiness_probes_upstream_without_minting_a_workload_token() {
     assert_eq!(body["code"], "dependency-unavailable");
     assert_eq!(unavailable.readiness_hits.load(Ordering::SeqCst), 1);
     assert_eq!(unavailable.token_hits.load(Ordering::SeqCst), 0);
+}
+
+const JOIN_VERIFYING_KEY: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
+fn filing_body() -> serde_json::Value {
+    serde_json::json!({
+        "application_id": "application-joiner",
+        "key_id": "key-joiner-v1",
+        "verifying_key": JOIN_VERIFYING_KEY,
+        "contact": "joiner@example.test",
+        "subjects": ["join-carol"],
+    })
+}
+
+#[tokio::test]
+async fn join_page_and_scripts_serve_with_document_csp() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    for (path, content_type, marker) in [
+        ("/join", "text/html", "Request a credential"),
+        ("/static/join.js", "application/javascript", "nobleEd25519"),
+        (
+            "/static/noble-ed25519.js",
+            "application/javascript",
+            "noble-ed25519",
+        ),
+    ] {
+        let response = http
+            .get(format!("{}{path}", fx.shell_base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with(content_type),
+            "{path}"
+        );
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            "{path}"
+        );
+        let text = response.text().await.unwrap();
+        assert!(text.contains(marker), "{path} carries {marker}");
+    }
+}
+
+#[tokio::test]
+async fn join_filing_forwards_public_material_with_server_time() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    let response = http
+        .post(format!("{}/join/requests", fx.shell_base))
+        .json(&filing_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let key = response
+        .headers()
+        .get("idempotency-key")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(key.len(), 32, "generated key is echoed in the header");
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["result"]["status"], "pending");
+    assert_eq!(body["result"]["request_id"], OP_ID);
+    let received = &body["received"];
+    assert!(
+        received["created_at_unix_seconds"].is_u64(),
+        "shell stamps server time"
+    );
+    assert_eq!(received["application_id"], "application-joiner");
+    assert!(
+        received.get("seed").is_none(),
+        "seed never reaches upstream"
+    );
+    assert!(
+        received.get("idempotency_key").is_none(),
+        "idempotency travels in the header"
+    );
+}
+
+#[tokio::test]
+async fn join_filing_rejects_secrets_and_bad_shapes() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    let mut seeded = filing_body();
+    seeded["seed"] = serde_json::json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    for (label, body) in [
+        ("seed", seeded),
+        (
+            "missing-subjects",
+            serde_json::json!({
+                "application_id": "application-joiner",
+                "key_id": "key-joiner-v1",
+                "verifying_key": JOIN_VERIFYING_KEY,
+                "contact": "joiner@example.test",
+            }),
+        ),
+    ] {
+        let response = http
+            .post(format!("{}/join/requests", fx.shell_base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{label}");
+        let problem: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(problem["code"], "malformed-request", "{label}");
+    }
+}
+
+#[tokio::test]
+async fn join_filing_is_strictly_rate_limited() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    for _ in 0..3 {
+        let response = http
+            .post(format!("{}/join/requests", fx.shell_base))
+            .json(&filing_body())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    let response = http
+        .post(format!("{}/join/requests", fx.shell_base))
+        .json(&filing_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    let problem: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(problem["code"], "operation-capacity-exhausted");
+}
+
+#[tokio::test]
+async fn join_surface_is_absent_without_demo_routes() {
+    let fx = fixture(false, true).await;
+    let http = client();
+    let response = http
+        .get(format!("{}/join", fx.shell_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    let response = http
+        .post(format!("{}/join/requests", fx.shell_base))
+        .json(&filing_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        fx.mgmt_hits.load(Ordering::SeqCst),
+        0,
+        "absent join never reaches upstream"
+    );
 }

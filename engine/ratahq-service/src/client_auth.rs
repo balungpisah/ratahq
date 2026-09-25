@@ -38,6 +38,19 @@ const MAX_REPLAY_HORIZON_SECONDS: u64 =
     MAX_IDEMPOTENCY_AGE_SECONDS + MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS;
 const MAX_RETAINED_ASSERTIONS: usize = 10_000;
 const MAX_RETAINED_TOKENS: usize = 10_000;
+/// Pending self-service registration requests one authority may hold. Filing past this
+/// refuses; the operator decides the queue or it stays shut.
+pub(crate) const MAX_PENDING_REGISTRATION_REQUESTS: usize = 100;
+/// Decided requests retained for operator review. Older decisions prune on each new decision;
+/// the operation ledger remains the audit trail for pruned rows.
+pub(crate) const MAX_RETAINED_DECIDED_REGISTRATION_REQUESTS: usize = 200;
+/// Application identifiers admitted in registration filings. The service derives credential,
+/// client, workload, quota, evidence-epoch, policy-scope, authority-group and issuer names
+/// from it, so headroom below the 128-byte identifier ceiling is structural, not cosmetic.
+pub(crate) const MAX_REGISTRATION_APPLICATION_ID_BYTES: usize = 64;
+pub(crate) const MAX_REGISTRATION_SUBJECTS: usize = 8;
+pub(crate) const MAX_REGISTRATION_CONTACT_BYTES: usize = 256;
+pub(crate) const MAX_REGISTRATION_REASON_BYTES: usize = 512;
 
 /// Canonical opaque consumer idempotency-key profile shared by transport and service.
 pub fn validate_idempotency_key(value: &str) -> Result<(), ClientAuthError> {
@@ -142,6 +155,36 @@ pub struct WorkloadGrant {
     pub expires_at: u64,
 }
 
+/// One filed self-service registration request and, once decided, its decision. Pending
+/// means no operator has ruled; a decision records who ruled, when, under which operation,
+/// and — for approvals — the client that ruling created.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredRegistrationRequest {
+    pub request_id: String,
+    pub application_id: String,
+    pub key_id: String,
+    pub verifying_key: [u8; 32],
+    pub contact: String,
+    pub subjects: Vec<String>,
+    pub filed_by_client_id: String,
+    pub filed_at_unix_seconds: u64,
+    pub decision: Option<StoredRegistrationDecision>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredRegistrationDecision {
+    pub approved: bool,
+    pub decided_by_client_id: String,
+    pub decided_at_unix_seconds: u64,
+    pub operation_id: String,
+    pub reason: Option<String>,
+    pub approved_client_id: Option<String>,
+    pub approved_workload_id: Option<String>,
+    pub tenant_id: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CurrentAuthority<'a> {
     pub registration: &'a RegisteredWorkloadClient,
@@ -221,12 +264,20 @@ pub struct ClientAuthState {
     consumed_onboarding_packages: BTreeSet<String>,
     replay: BTreeMap<String, ReplayRecord>,
     tokens: BTreeMap<String, TokenRecord>,
+    /// Self-service registration queue. Defaulted so revision-8 snapshots — sealed before any
+    /// filing endpoint existed, hence empty by construction — restore into an empty queue.
+    #[serde(default)]
+    registration_requests: BTreeMap<String, StoredRegistrationRequest>,
+    /// Clients created by registration approval. Unlike queue rows this set never prunes: it
+    /// tells restore which non-package registrations are legitimate authority.
+    #[serde(default)]
+    registration_approved_clients: BTreeSet<String>,
 }
 
 impl Default for ClientAuthState {
     fn default() -> Self {
         Self {
-            version: 8,
+            version: 9,
             retention_policy: Some(RetentionPolicy {
                 idempotency_max_age_seconds: MAX_IDEMPOTENCY_AGE_SECONDS,
                 idempotency_max_future_skew_seconds: MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS,
@@ -244,6 +295,8 @@ impl Default for ClientAuthState {
             consumed_onboarding_packages: BTreeSet::new(),
             replay: BTreeMap::new(),
             tokens: BTreeMap::new(),
+            registration_requests: BTreeMap::new(),
+            registration_approved_clients: BTreeSet::new(),
         }
     }
 }
@@ -407,8 +460,18 @@ impl ClientAuthAuthority {
         Ok(authority)
     }
 
-    pub(crate) fn restore(state: ClientAuthState) -> Result<Self, ClientAuthError> {
-        if state.version != 8 {
+    pub(crate) fn restore(mut state: ClientAuthState) -> Result<Self, ClientAuthError> {
+        if state.version == 8 {
+            // Revision 8 predates the registration queue: any queue content under that
+            // version is a state no live transition can produce.
+            if !state.registration_requests.is_empty()
+                || !state.registration_approved_clients.is_empty()
+            {
+                return Err(ClientAuthError::UnsupportedStateVersion);
+            }
+            state.version = 9;
+        }
+        if state.version != 9 {
             return Err(ClientAuthError::UnsupportedStateVersion);
         }
         validate_restored_state(&state)?;
@@ -458,6 +521,124 @@ impl ClientAuthAuthority {
             .registrations
             .insert(registration.client_id.clone(), registration);
         Ok(())
+    }
+
+    /// True when any registered client already holds the application identifier, in any tenant.
+    pub(crate) fn application_registered(&self, application_id: &str) -> bool {
+        self.state
+            .registrations
+            .values()
+            .any(|registration| registration.application_id == application_id)
+    }
+
+    pub(crate) fn registration_request(
+        &self,
+        request_id: &str,
+    ) -> Option<&StoredRegistrationRequest> {
+        self.state.registration_requests.get(request_id)
+    }
+
+    pub(crate) fn registration_requests(&self) -> impl Iterator<Item = &StoredRegistrationRequest> {
+        self.state.registration_requests.values()
+    }
+
+    pub(crate) fn pending_registration_request_count(&self) -> usize {
+        self.state
+            .registration_requests
+            .values()
+            .filter(|request| request.decision.is_none())
+            .count()
+    }
+
+    pub(crate) fn pending_registration_request_for_application(
+        &self,
+        application_id: &str,
+    ) -> bool {
+        self.state
+            .registration_requests
+            .values()
+            .any(|request| request.decision.is_none() && request.application_id == application_id)
+    }
+
+    pub(crate) fn eligible_client_count(&self) -> usize {
+        self.state.eligible_clients.len()
+    }
+
+    pub(crate) fn replay_token_capacity(&self) -> Option<usize> {
+        self.state
+            .retention_policy
+            .as_ref()
+            .map(|policy| policy.max_assertion_replays.min(policy.max_tokens))
+    }
+
+    /// File a new pending request. The caller guarantees a fresh request identifier; a repeat
+    /// is a staged-command bug and refuses rather than overwriting the original filing.
+    pub(crate) fn insert_registration_request(
+        &mut self,
+        request: StoredRegistrationRequest,
+    ) -> Result<(), ClientAuthError> {
+        if self
+            .state
+            .registration_requests
+            .contains_key(&request.request_id)
+        {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        self.state
+            .registration_requests
+            .insert(request.request_id.clone(), request);
+        Ok(())
+    }
+
+    /// Record the decision on a pending request. Existence and pending state were established
+    /// by the caller under the same staged command; anything else refuses.
+    pub(crate) fn decide_registration_request(
+        &mut self,
+        request_id: &str,
+        decision: StoredRegistrationDecision,
+    ) -> Result<(), ClientAuthError> {
+        let Some(request) = self.state.registration_requests.get_mut(request_id) else {
+            return Err(ClientAuthError::InvalidOperation);
+        };
+        if request.decision.is_some() {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        request.decision = Some(decision);
+        self.prune_decided_registration_requests();
+        Ok(())
+    }
+
+    /// Admit an approval-created client to token and replay capacity. Called after its
+    /// registration installs, under the same staged command.
+    pub(crate) fn admit_registration_approved_client(&mut self, client_id: &str) {
+        self.state.eligible_clients.insert(client_id.to_owned());
+        self.state
+            .registration_approved_clients
+            .insert(client_id.to_owned());
+    }
+
+    /// Retain pending requests whole and the newest decided ones; the operation ledger keeps
+    /// the audit trail for pruned decisions.
+    fn prune_decided_registration_requests(&mut self) {
+        let mut decided: Vec<(u64, String)> = self
+            .state
+            .registration_requests
+            .iter()
+            .filter_map(|(request_id, request)| {
+                request
+                    .decision
+                    .as_ref()
+                    .map(|decision| (decision.decided_at_unix_seconds, request_id.clone()))
+            })
+            .collect();
+        if decided.len() <= MAX_RETAINED_DECIDED_REGISTRATION_REQUESTS {
+            return;
+        }
+        decided.sort();
+        let prune = decided.len() - MAX_RETAINED_DECIDED_REGISTRATION_REQUESTS;
+        for (_, request_id) in decided.into_iter().take(prune) {
+            self.state.registration_requests.remove(&request_id);
+        }
     }
 
     pub(crate) fn install_initial(
@@ -1426,7 +1607,9 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || state.contribution_chain.length != 0
         || !state.consumed_onboarding_packages.is_empty()
         || !state.replay.is_empty()
-        || !state.tokens.is_empty();
+        || !state.tokens.is_empty()
+        || !state.registration_requests.is_empty()
+        || !state.registration_approved_clients.is_empty();
     let policy = match state.retention_policy.as_ref() {
         Some(policy) => {
             validate_retention_policy(policy)?;
@@ -1477,11 +1660,23 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
             .filter(|client| !package_clients.contains(*client))
             .cloned()
             .collect::<Vec<_>>();
-        if non_package_clients.len() != 1 {
+        // The management client is the one non-package registration no approval created.
+        let unapproved = non_package_clients
+            .iter()
+            .filter(|client| !state.registration_approved_clients.contains(*client))
+            .count();
+        if unapproved != 1 {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        if !state
+            .registration_approved_clients
+            .iter()
+            .all(|client| state.registrations.contains_key(client))
+        {
             return Err(ClientAuthError::InvalidOperation);
         }
         let mut expected_eligible = package_clients;
-        expected_eligible.insert(non_package_clients[0].clone());
+        expected_eligible.extend(non_package_clients);
         if state.eligible_clients != expected_eligible
             || [policy.max_assertion_replays, policy.max_tokens]
                 .into_iter()
@@ -1558,6 +1753,79 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         {
             return Err(ClientAuthError::InvalidToken);
         }
+    }
+    let mut pending = 0_usize;
+    let mut decided = 0_usize;
+    for (request_id, request) in &state.registration_requests {
+        if request_id != &request.request_id {
+            return Err(ClientAuthError::InvalidOperation);
+        }
+        validate_restored_registration_request(request)?;
+        if request.decision.is_some() {
+            decided += 1;
+        } else {
+            pending += 1;
+        }
+    }
+    if pending > MAX_PENDING_REGISTRATION_REQUESTS
+        || decided > MAX_RETAINED_DECIDED_REGISTRATION_REQUESTS
+    {
+        return Err(ClientAuthError::InvalidOperation);
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_registration_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+fn validate_restored_registration_request(
+    request: &StoredRegistrationRequest,
+) -> Result<(), ClientAuthError> {
+    if !valid_identifier(&request.request_id)
+        || !valid_identifier(&request.application_id)
+        || request.application_id.len() > MAX_REGISTRATION_APPLICATION_ID_BYTES
+        || !valid_identifier(&request.key_id)
+        || VerifyingKey::from_bytes(&request.verifying_key).is_err()
+        || !valid_registration_text(&request.contact, MAX_REGISTRATION_CONTACT_BYTES)
+        || !valid_identifier(&request.filed_by_client_id)
+    {
+        return Err(ClientAuthError::InvalidOperation);
+    }
+    if request.subjects.is_empty()
+        || request.subjects.len() > MAX_REGISTRATION_SUBJECTS
+        || request
+            .subjects
+            .iter()
+            .any(|subject| !valid_identifier(subject))
+        || request.subjects.iter().collect::<BTreeSet<_>>().len() != request.subjects.len()
+    {
+        return Err(ClientAuthError::InvalidOperation);
+    }
+    let Some(decision) = request.decision.as_ref() else {
+        return Ok(());
+    };
+    if !valid_identifier(&decision.decided_by_client_id)
+        || !valid_identifier(&decision.operation_id)
+        || decision
+            .reason
+            .as_ref()
+            .is_some_and(|reason| !valid_registration_text(reason, MAX_REGISTRATION_REASON_BYTES))
+    {
+        return Err(ClientAuthError::InvalidOperation);
+    }
+    match (
+        decision.approved,
+        decision.approved_client_id.as_ref(),
+        decision.approved_workload_id.as_ref(),
+        decision.tenant_id.as_ref(),
+    ) {
+        (true, Some(client), Some(workload), Some(tenant))
+            if valid_identifier(client)
+                && valid_identifier(workload)
+                && valid_identifier(tenant) => {}
+        (false, None, None, None) if decision.reason.is_some() => {}
+        _ => return Err(ClientAuthError::InvalidOperation),
     }
     Ok(())
 }
@@ -1668,7 +1936,7 @@ fn valid_token_shape(token: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -2015,5 +2283,113 @@ mod retention_tests {
             authority.register(registration, grant).is_ok(),
             "a different application on the same tenant remains admissible"
         );
+    }
+}
+
+#[cfg(test)]
+mod registration_queue_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn pending_request(request_id: &str, application_id: &str) -> StoredRegistrationRequest {
+        StoredRegistrationRequest {
+            request_id: request_id.to_owned(),
+            application_id: application_id.to_owned(),
+            key_id: "key-one".to_owned(),
+            verifying_key: [7; 32],
+            contact: "applicant@example.test".to_owned(),
+            subjects: vec!["carol".to_owned()],
+            filed_by_client_id: "client-filer".to_owned(),
+            filed_at_unix_seconds: 1_000,
+            decision: None,
+        }
+    }
+
+    fn refusal(request_id: &str, decided_at: u64) -> StoredRegistrationDecision {
+        StoredRegistrationDecision {
+            approved: false,
+            decided_by_client_id: "client-manager".to_owned(),
+            decided_at_unix_seconds: decided_at,
+            operation_id: format!("operation-{request_id}"),
+            reason: Some("out of scope".to_owned()),
+            approved_client_id: None,
+            approved_workload_id: None,
+            tenant_id: None,
+        }
+    }
+
+    #[test]
+    fn restore_migrates_version_8_without_queue() {
+        let state = ClientAuthState {
+            version: 8,
+            ..ClientAuthState::default()
+        };
+        let authority = ClientAuthAuthority::restore(state).unwrap();
+        assert_eq!(authority.snapshot().version, 9);
+    }
+
+    #[test]
+    fn restore_refuses_version_8_with_queue_content() {
+        let mut state = ClientAuthState {
+            version: 8,
+            ..ClientAuthState::default()
+        };
+        state.registration_requests.insert(
+            "request-one".to_owned(),
+            pending_request("request-one", "application-one"),
+        );
+        assert_eq!(
+            ClientAuthAuthority::restore(state).unwrap_err(),
+            ClientAuthError::UnsupportedStateVersion
+        );
+    }
+
+    #[test]
+    fn restore_refuses_invalid_queue_content() {
+        let mut state = ClientAuthState::default();
+        let mut bad = pending_request("request-one", "application-one");
+        bad.application_id = "application-way-too-long-".to_owned() + &"a".repeat(64);
+        state
+            .registration_requests
+            .insert("request-one".to_owned(), bad);
+        assert_eq!(
+            ClientAuthAuthority::restore(state).unwrap_err(),
+            ClientAuthError::InvalidOperation
+        );
+    }
+
+    #[test]
+    fn queue_rejects_repeat_filing_and_prunes_oldest_decided() {
+        let mut authority = ClientAuthAuthority::new();
+        authority
+            .insert_registration_request(pending_request("request-one", "application-one"))
+            .unwrap();
+        assert_eq!(
+            authority
+                .insert_registration_request(pending_request("request-one", "application-one")),
+            Err(ClientAuthError::InvalidOperation)
+        );
+        for index in 0..=MAX_RETAINED_DECIDED_REGISTRATION_REQUESTS {
+            let request_id = format!("request-{index:04}");
+            authority
+                .insert_registration_request(pending_request(
+                    &request_id,
+                    &format!("app-{index:04}"),
+                ))
+                .unwrap();
+            authority
+                .decide_registration_request(
+                    &request_id,
+                    refusal(&request_id, 2_000 + index as u64),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            authority.registration_requests().count(),
+            MAX_RETAINED_DECIDED_REGISTRATION_REQUESTS + 1
+        );
+        // The oldest decision pruned; the still-pending filing survives pruning.
+        assert!(authority.registration_request("request-0000").is_none());
+        assert!(authority.registration_request("request-one").is_some());
     }
 }

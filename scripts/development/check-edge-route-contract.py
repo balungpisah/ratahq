@@ -30,14 +30,18 @@ OPENAPI = ROOT / "api" / "production-consumer-v1" / "openapi.json"
 # Operator routes are excluded from the demo site; they live on the operator site.
 SHELL_ROUTES = (
     ("GET", "/"),
+    ("GET", "/join"),
     ("GET", "/static/app.js"),
     ("GET", "/static/app.css"),
+    ("GET", "/static/join.js"),
+    ("GET", "/static/noble-ed25519.js"),
     ("GET", "/healthz"),
     ("GET", "/readyz"),
     ("POST", "/demo/contribution/typed-claims"),
     ("POST", "/demo/contribution/lifecycle-events"),
     ("GET", "/demo/contribution/claims/{claim_id}/dispute-state"),
     ("GET", "/demo/passport/subjects/{subject}/projection"),
+    ("POST", "/join/requests"),
 )
 # Source of truth: the same build_router, operator side. The operator site forwards
 # only the console document, its two static assets, probes, and /operator/* JSON.
@@ -61,6 +65,10 @@ OPERATOR_ROUTES = (
     ("POST", "/operator/clients/{client_id}/lifecycle"),
     ("GET", "/operator/client-lifecycle-operations/{operation_id}"),
     ("GET", "/operator/disputes/{claim_id}"),
+    ("GET", "/operator/registration-requests"),
+    ("GET", "/operator/registration-requests/{request_id}"),
+    ("POST", "/operator/registration-requests/{request_id}/approve"),
+    ("POST", "/operator/registration-requests/{request_id}/refuse"),
 )
 # Concrete operator paths denied on the API and demo sites.
 OPERATOR_DENY_PATHS = (
@@ -76,6 +84,10 @@ OPERATOR_DENY_PATHS = (
     "/operator/clients/contract-id/lifecycle",
     "/operator/client-lifecycle-operations/contract-id",
     "/operator/disputes/contract-id",
+    "/operator/registration-requests",
+    "/operator/registration-requests/contract-id",
+    "/operator/registration-requests/contract-id/approve",
+    "/operator/registration-requests/contract-id/refuse",
 )
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
 
@@ -542,6 +554,7 @@ def http_caddy_contract() -> None:
             ("GET", "/metrics", None),
             ("GET", "/api/v1/token", None),
             ("GET", "/api/v1/contribution/typed-claims", None),
+            ("GET", "/api/v1/registration-requests", None),
             ("POST", "/api/v1/passport/subjects/x/projection", b"{}"),
             (
                 "GET",
@@ -633,6 +646,9 @@ def http_caddy_contract() -> None:
             ("DELETE", "/operator/operations/" + ("0" * 64), None),
             ("GET", "/operator/clients/x/lifecycle", None),
             ("POST", "/operator/disputes/x", b"{}"),
+            ("POST", "/operator/registration-requests", b"{}"),
+            ("GET", "/operator/registration-requests/x/approve", None),
+            ("GET", "/operator/registration-requests/x/refuse", None),
             ("GET", "/metrics", None),
             ("GET", "/api/v1/token", None),
             ("POST", "/api/v1/token", b"{}"),

@@ -55,6 +55,17 @@
 		reverse_proxy ratahq:8791
 	}
 
+	# Registration filing is a workload-authenticated public write (submission scope),
+	# filed through the demo credential by the join forward. Queue reads and decisions
+	# stay under /api/v1/management/* and are never forwarded.
+	@registration_filing {
+		method POST
+		path /api/v1/registration-requests
+	}
+	handle @registration_filing {
+		reverse_proxy ratahq:8791
+	}
+
 	@lifecycle_submit {
 		method POST
 		path /api/v1/contribution/lifecycle-events
@@ -113,7 +124,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 
 	@browser_read {
 		method GET
-		path / /static/* /healthz /readyz
+		path / /join /static/* /healthz /readyz
 	}
 	handle @browser_read {
 		reverse_proxy shell:8890
@@ -132,6 +143,17 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path /demo/contribution/lifecycle-events
 	}
 	handle @demo_lifecycle {
+		reverse_proxy shell:8890
+	}
+
+	# Self-service registration filing. The join page itself is a GET under
+	# @browser_read; only this POST crosses into the shell's strict per-IP
+	# filing limiter (burst 3, one per ten minutes).
+	@join_filing {
+		method POST
+		path /join/requests
+	}
+	handle @join_filing {
 		reverse_proxy shell:8890
 	}
 
@@ -206,7 +228,7 @@ operator.{$DEVELOPMENT_DOMAIN} {
 
 	@operator_reads {
 		method GET
-		path /operator/status /operator/readiness /operator/traffic /operator/alerts /operator/activity /operator/operations
+		path /operator/status /operator/readiness /operator/traffic /operator/alerts /operator/activity /operator/operations /operator/registration-requests
 	}
 
 	handle @operator_reads {
@@ -255,6 +277,24 @@ operator.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_dispute {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_registration {
+		method GET
+		path_regexp operator_registration ^/operator/registration-requests/[^/]+$
+	}
+
+	handle @operator_registration {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_registration_decision {
+		method POST
+		path_regexp operator_registration_decision ^/operator/registration-requests/.+/(approve|refuse)$
+	}
+
+	handle @operator_registration_decision {
 		reverse_proxy ratahq:8890
 	}
 

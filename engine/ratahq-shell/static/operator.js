@@ -58,6 +58,12 @@ const el = {
   lookupId: $("lookup-id"),
   lookupSubmit: $("lookup-submit"),
   lookupResult: $("lookup-result"),
+  approvalsFilterForm: $("approvals-filter-form"),
+  approvalsFilter: $("approvals-filter"),
+  approvalsRefresh: $("approvals-refresh"),
+  approvalsMeta: $("approvals-meta"),
+  approvalsList: $("approvals-list"),
+  approvalsResult: $("approvals-result"),
   lifecycleForm: $("lifecycle-form"),
   lifecycleClient: $("lifecycle-client"),
   lifecycleEpochClient: $("lifecycle-epoch-client"),
@@ -107,6 +113,7 @@ const state = {
   inFlight: false,
   pendingOnboard: null,
   pendingLifecycle: null,
+  pendingDecision: null,
   attentionSignature: null,
   feedRestarted: false,
   csrf: null,
@@ -1079,6 +1086,151 @@ async function lookupDispute(trigger = el.disputeSubmit) {
   }
 }
 
+async function refreshApprovals() {
+  const status = el.approvalsFilter.value;
+  el.approvalsRefresh.disabled = true;
+  try {
+    const result = await api(`/operator/registration-requests?status=${encodeURIComponent(status)}`);
+    const reaction = await gateReaction(result);
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return;
+    }
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return;
+    }
+    if (!result.ok) {
+      renderProblemResult(el.approvalsResult, "Queue refused", result);
+      return;
+    }
+    const requests = Array.isArray(result.data.requests) ? result.data.requests : [];
+    el.approvalsMeta.textContent = `${requests.length} ${status}`;
+    renderApprovals(requests);
+  } finally {
+    el.approvalsRefresh.disabled = false;
+  }
+}
+
+function renderApprovals(requests) {
+  if (requests.length === 0) {
+    el.approvalsList.replaceChildren(node("p", {
+      className: "panel-empty",
+      text: "No requests in this view.",
+    }));
+    return;
+  }
+  el.approvalsList.replaceChildren(...requests.map((request) => {
+    const requestId = typeof request.request_id === "string" ? request.request_id : "";
+    const facts = [
+      ["Application", pickString(request, "application_id")],
+      ["Request", requestId ? `${requestId.slice(0, 12)}…` : null],
+      ["Key", pickString(request, "key_id")],
+      ["Verifying key", pickString(request, "verifying_key")],
+      ["Contact", pickString(request, "contact")],
+      ["Subjects", Array.isArray(request.subjects) ? request.subjects.join(", ") : null],
+      ["Filed by", pickString(request, "filed_by_client_id")],
+      ["Filed at", Number.isFinite(request.filed_at_unix_seconds) ? utcStamp(request.filed_at_unix_seconds * 1000) : null],
+      ["Status", pickString(request, "status")],
+    ];
+    if (request.status !== "pending") {
+      facts.push(
+        ["Decided by", pickString(request, "decided_by_client_id")],
+        ["Decision operation", pickString(request, "decision_operation_id")],
+        ["Client", pickString(request, "approved_client_id")],
+        ["Reason", pickString(request, "reason")],
+      );
+    }
+    const list = node("dl", { className: "result-facts" });
+    factList(list, facts.filter(([, value]) => value !== null && value !== ""));
+    const card = node("article", { className: "approval-card" }, [
+      node("h4", { text: pickString(request, "application_id") || requestId }),
+      list,
+    ]);
+    if (request.status === "pending" && requestId !== "") {
+      const reasonId = `decision-reason-${requestId}`;
+      const reason = node("input", {
+        attrs: { id: reasonId, type: "text", autocomplete: "off", spellcheck: "false", maxlength: "512", placeholder: "Reason (required to refuse)" },
+      });
+      const approve = node("button", { className: "secondary-action", text: "Approve", attrs: { type: "button" } });
+      const refuse = node("button", { className: "danger-action", text: "Refuse", attrs: { type: "button" } });
+      approve.addEventListener("click", () => reviewDecision(request, true, reason.value.trim()));
+      refuse.addEventListener("click", () => reviewDecision(request, false, reason.value.trim()));
+      card.appendChild(node("div", { className: "approval-actions" }, [
+        node("div", { className: "field" }, [
+          node("label", { text: "Reason", attrs: { for: reasonId } }),
+          reason,
+        ]),
+        approve,
+        refuse,
+      ]));
+    }
+    return card;
+  }));
+}
+
+function reviewDecision(request, approve, reason) {
+  const requestId = request.request_id;
+  if (!approve && reason === "") {
+    renderResult(el.approvalsResult, "refused", "Not sent", [["Reason", "A refusal must record a reason."]]);
+    return;
+  }
+  state.pendingDecision = { requestId, applicationId: request.application_id, approve, reason: reason === "" ? null : reason, key: randomKey() };
+  el.confirmHeading.textContent = approve ? "Confirm registration approval" : "Confirm registration refusal";
+  el.confirmAccept.textContent = approve ? "Approve request" : "Refuse request";
+  factList(el.confirmFacts, [
+    ["Action", `POST /operator/registration-requests/${requestId}/${approve ? "approve" : "refuse"}`],
+    ["Application", request.application_id],
+    ["Key", pickString(request, "key_id")],
+    ["Subjects", Array.isArray(request.subjects) ? request.subjects.join(", ") : ""],
+    ["Reason", reason === "" ? "(none)" : reason],
+    ["Idempotency key", state.pendingDecision.key],
+    ["Target", "management origin (server-side)"],
+  ]);
+  el.confirmDialog.returnValue = "";
+  el.confirmDialog.showModal();
+}
+
+async function submitDecision(pending) {
+  renderResult(el.approvalsResult, "degraded", "Submitting…", [
+    ["Application", pending.applicationId],
+    ["Decision", pending.approve ? "approve" : "refuse"],
+    ["Key", pending.key],
+  ]);
+  try {
+    const result = await api(`/operator/registration-requests/${pending.requestId}/${pending.approve ? "approve" : "refuse"}`, {
+      method: "POST",
+      body: { idempotency_key: pending.key, reason: pending.reason },
+    });
+    const reaction = await gateReaction(result);
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return;
+    }
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return;
+    }
+    if (result.ok) {
+      const inner = (result.data && result.data.result) || {};
+      renderResult(el.approvalsResult, "ok", "Decision recorded", [
+        ["Application", pending.applicationId],
+        ["Decision", pickString(inner, "decision") || (pending.approve ? "approved" : "refused")],
+        ["Client", pickString(inner, "client_id") || "none (refused)"],
+        ["Operation", pickString(inner, "operation_id") || "not reported"],
+        ["Request", result.requestId],
+      ], result.data);
+    } else {
+      renderProblemResult(el.approvalsResult, "Decision refused", result);
+    }
+    await refreshApprovals();
+    await refreshOperations();
+    await refreshActivity();
+  } finally {
+    state.pendingDecision = null;
+  }
+}
+
 // ---------------------------------------------------------------- Polling
 
 function setSampleLabel(tone, text) {
@@ -1352,14 +1504,17 @@ el.onboardForm.addEventListener("submit", (event) => {
 el.confirmDialog.addEventListener("close", () => {
   const onboard = state.pendingOnboard;
   const lifecycle = state.pendingLifecycle;
+  const decision = state.pendingDecision;
   state.pendingOnboard = null;
   state.pendingLifecycle = null;
   if (el.confirmDialog.returnValue !== "confirm") {
+    state.pendingDecision = null;
     (lifecycle ? el.lifecycleSubmit : el.onboardSubmit).focus();
     return;
   }
   if (onboard) void submitOnboard(onboard.applicationId, onboard.key);
   if (lifecycle) void submitLifecycle(lifecycle);
+  if (decision) void submitDecision(decision);
 });
 
 el.lookupForm.addEventListener("submit", (event) => {
@@ -1468,6 +1623,11 @@ el.lifecycleLookupForm.addEventListener("submit", (event) => {
 el.disputeForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void lookupDispute();
+});
+
+el.approvalsFilterForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void refreshApprovals();
 });
 
 document.addEventListener("visibilitychange", () => {

@@ -28,7 +28,7 @@ use crate::{
         extract_state,
     },
     error::{map_client_error, problem_response},
-    extract::{ShellBody, ShellPath},
+    extract::{ShellBody, ShellPath, ShellQuery},
     request_id::RequestId,
     session::{
         CSRF_HEADER, MutationAuth, clear_session_cookie, parse_session_cookie, set_session_cookie,
@@ -50,6 +50,19 @@ pub struct OnboardBody {
 struct ActivityQuery {
     after: Option<u64>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationListQuery {
+    pub status: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionBody {
+    idempotency_key: String,
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -713,6 +726,231 @@ pub async fn dispute(
             "upstream is unavailable".to_owned(),
             request_id.as_str(),
         ),
+    }
+}
+
+/// List registration requests in filing order, filtered by decision state.
+pub async fn registration_requests(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellQuery(query): ShellQuery<RegistrationListQuery>,
+) -> Response {
+    if let Err(refusal) = gate(&state, &headers, &request_id) {
+        return *refusal;
+    }
+    let Some(mgmt) = state.management_client() else {
+        return role_disabled(&request_id);
+    };
+    let status = query.status.unwrap_or_else(|| "pending".to_owned());
+    let Ok(permit) = state.try_upstream_permit() else {
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "upstream request capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mgmt.list_registration_requests(&status)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(Err(error)) => {
+            let (status, code, detail) = map_client_error(error);
+            problem_response(status, &code, detail, request_id.as_str())
+        }
+        Err(_) => problem_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream-unavailable",
+            "upstream is unavailable".to_owned(),
+            request_id.as_str(),
+        ),
+    }
+}
+
+/// Read one registration request and its decision, if any.
+pub async fn registration_request(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellPath(request_id_param): ShellPath<String>,
+) -> Response {
+    if let Err(refusal) = gate(&state, &headers, &request_id) {
+        return *refusal;
+    }
+    let Some(mgmt) = state.management_client() else {
+        return role_disabled(&request_id);
+    };
+    let Ok(permit) = state.try_upstream_permit() else {
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "upstream request capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mgmt.get_registration_request(&request_id_param)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
+        Ok(Err(error)) => {
+            let (status, code, detail) = map_client_error(error);
+            problem_response(status, &code, detail, request_id.as_str())
+        }
+        Err(_) => problem_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream-unavailable",
+            "upstream is unavailable".to_owned(),
+            request_id.as_str(),
+        ),
+    }
+}
+
+pub async fn approve_registration(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellPath(request_id_param): ShellPath<String>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    decide_registration(
+        &state,
+        &request_id,
+        &headers,
+        &request_id_param,
+        true,
+        &body,
+    )
+    .await
+}
+
+pub async fn refuse_registration(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellPath(request_id_param): ShellPath<String>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    decide_registration(
+        &state,
+        &request_id,
+        &headers,
+        &request_id_param,
+        false,
+        &body,
+    )
+    .await
+}
+
+async fn decide_registration(
+    state: &ShellState,
+    request_id: &RequestId,
+    headers: &HeaderMap,
+    request_id_param: &str,
+    approve: bool,
+    body: &[u8],
+) -> Response {
+    if let Err(refusal) = gate_mutation(state, headers, request_id) {
+        return *refusal;
+    }
+    let Some(mgmt) = state.management_client() else {
+        return role_disabled(request_id);
+    };
+    let parsed: Result<DecisionBody, _> = serde_json::from_slice(body);
+    let Ok(parsed) = parsed else {
+        return problem_response(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            "request body is not the declared shape".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    if !crate::config::valid_idempotency_key(&parsed.idempotency_key) {
+        return problem_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency-key-invalid",
+            "idempotency key is invalid".to_owned(),
+            request_id.as_str(),
+        );
+    }
+    let action = if approve {
+        "registration-approve"
+    } else {
+        "registration-refuse"
+    };
+    let console = state.console();
+    let journal = |status: StatusCode, code: Option<String>, value: Option<&serde_json::Value>| {
+        let subject = value
+            .and_then(|value| value["result"]["application_id"].as_str())
+            .unwrap_or(request_id_param);
+        console.record_management(ManagementRecord {
+            action,
+            subject,
+            status: status.as_u16(),
+            code,
+            request_id: request_id.as_str(),
+            operation_id: value.and_then(extract_operation_id),
+            last_state: value
+                .and_then(|value| value["result"]["decision"].as_str().map(str::to_owned)),
+        });
+    };
+    let Ok(permit) = state.try_upstream_permit() else {
+        journal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("dependency-unavailable".to_owned()),
+            None,
+        );
+        return problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "upstream request capacity is exhausted".to_owned(),
+            request_id.as_str(),
+        );
+    };
+    let upstream = serde_json::json!({
+        "created_at_unix_seconds": crate::console::now_unix_ms() / 1000,
+        "reason": parsed.reason,
+    });
+    let request_id_owned = request_id_param.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mgmt.decide_registration_request(
+            &request_id_owned,
+            approve,
+            &upstream,
+            Some(&parsed.idempotency_key),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => {
+            journal(StatusCode::OK, None, Some(&value));
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Ok(Err(error)) => {
+            let (status, code, detail) = map_client_error(error);
+            journal(status, Some(code.clone()), None);
+            problem_response(status, &code, detail, request_id.as_str())
+        }
+        Err(_) => {
+            journal(
+                StatusCode::BAD_GATEWAY,
+                Some("upstream-unavailable".to_owned()),
+                None,
+            );
+            problem_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream-unavailable",
+                "upstream is unavailable".to_owned(),
+                request_id.as_str(),
+            )
+        }
     }
 }
 

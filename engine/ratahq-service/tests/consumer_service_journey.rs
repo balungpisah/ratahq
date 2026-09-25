@@ -25,11 +25,12 @@ use ratahq_service::{
     ContributionLifecycleEvent, ContributionLifecycleKind, ContributionOrigin, ContributionPeriod,
     ContributionPurpose, ContributionSensitivity, InitialManagementAuthority, LocalGenesisApproval,
     ManagementOnboardingCommand, OwnerPresentedProjectionRequest, PersistedService,
-    RetentionPolicy, ServiceConfig, ServiceError, SnapshotInput, SubmitLifecycleEventCommand,
+    RegistrationDecision, RegistrationDecisionCommand, RegistrationFilingCommand, RetentionPolicy,
+    ServiceConfig, ServiceError, SnapshotInput, SubmitLifecycleEventCommand,
     SubmitTypedClaimCommand, TestimonyVantage, TypedContributionClaim,
     client_auth::{
-        CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, TokenEntropy,
-        WorkloadGrant,
+        CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, RegisteredWorkloadClient,
+        TokenEntropy, WorkloadGrant,
     },
     custody::CustodyMaterial,
     service::InstanceId,
@@ -3089,5 +3090,491 @@ async fn token_exchange_preverification_is_read_only_and_matches_commit_refusals
         Err(ServiceError::ClientAuth(
             ratahq_service::client_auth::ClientAuthError::InvalidAssertionTime
         ))
+    ));
+}
+
+const APPLICANT_APPLICATION: &str = "application-applicant";
+const APPLICANT_CLIENT: &str = "client-application-applicant";
+const APPLICANT_WORKLOAD: &str = "workload-application-applicant";
+const APPLICANT_SEED: u8 = 21;
+
+fn filing(key: &str) -> RegistrationFilingCommand {
+    RegistrationFilingCommand {
+        idempotency_key: format!("test_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        application_id: APPLICANT_APPLICATION.to_owned(),
+        key_id: "applicant-key".to_owned(),
+        verifying_key: signing_key(APPLICANT_SEED).verifying_key().to_bytes(),
+        contact: "carol@example.test".to_owned(),
+        subjects: vec!["carol".to_owned(), "dave".to_owned()],
+    }
+}
+
+fn applicant_decision(
+    key: &str,
+    request_id: &str,
+    decision: RegistrationDecision,
+    reason: Option<&str>,
+) -> RegistrationDecisionCommand {
+    RegistrationDecisionCommand {
+        idempotency_key: format!("test_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        request_id: request_id.to_owned(),
+        decision,
+        reason: reason.map(str::to_owned),
+        // The persistence layer fills the service operator; the request never carries it.
+        operator_principal: String::new(),
+    }
+}
+
+fn applicant_evidence(subject: &str) -> SignedControlReceipt {
+    let content = ControlReceiptContent {
+        issuer: IssuerId::new("issuer-application-applicant").unwrap(),
+        subject: SubjectId::new(subject).unwrap(),
+        evidence_epoch: EvidenceEpochId::new("evidence-application-applicant-v1").unwrap(),
+        policy_scope: PolicyScopeId::new("policy-application-applicant-v1").unwrap(),
+        asserted_control: AssertedControl::Independent,
+    };
+    let signature = signing_key(APPLICANT_SEED).sign(&content.signing_message());
+    SignedControlReceipt {
+        content,
+        signature_hex: signature
+            .to_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    }
+}
+
+fn applicant_submission(key: &str, subjects: &[&str], evidence: bool) -> ConsumerSubmissionCommand {
+    ConsumerSubmissionCommand {
+        idempotency_key: format!("test_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        expected_grant_epoch: 1,
+        snapshot: SnapshotInput {
+            snapshot_epoch: SnapshotEpoch::new("snapshot-applicant-v1").unwrap(),
+            subjects: subjects
+                .iter()
+                .map(|subject| SubjectId::new(*subject).unwrap())
+                .collect(),
+            anchors: vec![AnchorDesignation {
+                subject: SubjectId::new(subjects[0]).unwrap(),
+                raw_weight: Rational::new(1, 1),
+            }],
+            observations: vec![Observation {
+                source: SubjectId::new(subjects[0]).unwrap(),
+                target: SubjectId::new(subjects[subjects.len() - 1]).unwrap(),
+                dependency: ratahq_engine::DependencyId::new("dependency-one").unwrap(),
+                affirmative: 3,
+                adverse: 1,
+            }],
+            display: DisplayAnnex::default(),
+        },
+        evidence: if evidence {
+            subjects
+                .iter()
+                .map(|subject| applicant_evidence(subject))
+                .collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+async fn applicant_token(service: &mut PersistedService<InMemoryStore>, jti: &str) -> String {
+    token(
+        service,
+        APPLICANT_CLIENT,
+        "applicant-key",
+        APPLICANT_SEED,
+        jti,
+        62,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn registration_file_approve_first_call() {
+    let (mut service, consumer) = onboarded().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-reg-approve",
+        61,
+    )
+    .await;
+    let filed = service
+        .file_registration_request(&consumer, filing("file-approve-one"), NOW)
+        .await
+        .unwrap();
+    assert_eq!(filed.result.application_id, APPLICANT_APPLICATION);
+    assert_eq!(filed.result.status, "pending");
+    assert_eq!(filed.result.request_id, filed.result.operation_id);
+
+    let view = service
+        .registration_request(&manager, &filed.result.request_id, NOW)
+        .await
+        .unwrap();
+    assert_eq!(view.status, "pending");
+    assert_eq!(view.subjects, vec!["carol".to_owned(), "dave".to_owned()]);
+    let pending = service
+        .registration_requests(&manager, "pending", NOW)
+        .await
+        .unwrap();
+    assert_eq!(pending.requests.len(), 1);
+
+    let approve = applicant_decision(
+        "approve-one",
+        &filed.result.request_id,
+        RegistrationDecision::Approve,
+        None,
+    );
+    let decided = service
+        .decide_registration_request(&manager, approve, NOW)
+        .await
+        .unwrap();
+    assert_eq!(decided.result.decision, "approved");
+    assert_eq!(decided.result.client_id.as_deref(), Some(APPLICANT_CLIENT));
+    assert_eq!(
+        decided.result.workload_id.as_deref(),
+        Some(APPLICANT_WORKLOAD)
+    );
+    assert_eq!(decided.result.tenant_id.as_deref(), Some(TENANT));
+
+    // The approved credential authenticates and files its first claim.
+    let applicant = applicant_token(&mut service, "applicant-one").await;
+    admit_claim(&mut service, &applicant, "claim-applicant-one").await;
+    assert_eq!(affirmation_count(&service, &applicant).await, 1);
+
+    // The seeded roster and applicant-key admission policy admit trust input for the
+    // requested subjects.
+    let trust = service
+        .submit_trust_input(
+            &applicant,
+            applicant_submission("trust-one", &["carol", "dave"], true),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(trust.result.application_id, APPLICANT_APPLICATION);
+
+    // Subjects outside the approved request fail closed.
+    let refused = service
+        .submit_trust_input(
+            &applicant,
+            applicant_submission("trust-two", &["carol", "mallory"], true),
+            NOW,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused,
+        ServiceError::ConsumerRefused {
+            code: "admission-policy-absent",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn registration_refuse_records_reason_and_conflicts() {
+    let (mut service, consumer) = onboarded().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-reg-refuse",
+        63,
+    )
+    .await;
+    let filed = service
+        .file_registration_request(&consumer, filing("file-refuse-one"), NOW)
+        .await
+        .unwrap();
+
+    let missing_reason = applicant_decision(
+        "refuse-no-reason",
+        &filed.result.request_id,
+        RegistrationDecision::Refuse,
+        None,
+    );
+    assert!(matches!(
+        service
+            .decide_registration_request(&manager, missing_reason, NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-decision-invalid",
+            ..
+        })
+    ));
+
+    let refuse = applicant_decision(
+        "refuse-one",
+        &filed.result.request_id,
+        RegistrationDecision::Refuse,
+        Some("applicant unreachable at contact"),
+    );
+    let refused = service
+        .decide_registration_request(&manager, refuse, NOW)
+        .await
+        .unwrap();
+    assert_eq!(refused.result.decision, "refused");
+    assert!(refused.result.client_id.is_none());
+
+    // Approving a refused request conflicts; refusing again converges on the original ruling.
+    let late_approve = applicant_decision(
+        "late-approve",
+        &filed.result.request_id,
+        RegistrationDecision::Approve,
+        None,
+    );
+    assert!(matches!(
+        service
+            .decide_registration_request(&manager, late_approve, NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-decision-conflict",
+            ..
+        })
+    ));
+    let repeat_refuse = applicant_decision(
+        "repeat-refuse",
+        &filed.result.request_id,
+        RegistrationDecision::Refuse,
+        Some("applicant unreachable at contact"),
+    );
+    let converged = service
+        .decide_registration_request(&manager, repeat_refuse, NOW)
+        .await
+        .unwrap();
+    assert_eq!(converged.result.decision, "refused");
+    assert_eq!(converged.result.operation_id, refused.result.operation_id);
+}
+
+#[tokio::test]
+async fn registration_filing_conflicts_and_rechecks_at_decision() {
+    let (mut service, consumer) = onboarded().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-reg-conflict",
+        64,
+    )
+    .await;
+    let filed = service
+        .file_registration_request(&consumer, filing("file-conflict-one"), NOW)
+        .await
+        .unwrap();
+
+    // A second pending filing for the same application refuses.
+    assert!(matches!(
+        service
+            .file_registration_request(&consumer, filing("file-conflict-two"), NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-request-pending",
+            ..
+        })
+    ));
+
+    // Filing for an already onboarded application refuses.
+    let mut onboarded_filing = filing("file-onboarded");
+    onboarded_filing.application_id = CONSUMER_APPLICATION.to_owned();
+    assert!(matches!(
+        service
+            .file_registration_request(&consumer, onboarded_filing, NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "application-already-registered",
+            ..
+        })
+    ));
+
+    // Approving twice converges on the original ruling; the application stays registered.
+    let approve = applicant_decision(
+        "approve-conflict",
+        &filed.result.request_id,
+        RegistrationDecision::Approve,
+        None,
+    );
+    let decided = service
+        .decide_registration_request(&manager, approve, NOW)
+        .await
+        .unwrap();
+    let repeat_approve = applicant_decision(
+        "approve-repeat",
+        &filed.result.request_id,
+        RegistrationDecision::Approve,
+        Some("second look, same outcome"),
+    );
+    let converged = service
+        .decide_registration_request(&manager, repeat_approve, NOW)
+        .await
+        .unwrap();
+    assert_eq!(converged.result.decision, "approved");
+    assert_eq!(converged.result.operation_id, decided.result.operation_id);
+    assert!(matches!(
+        service
+            .file_registration_request(&consumer, filing("file-after-approve"), NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "application-already-registered",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn registration_filing_validates_applicant_input() {
+    let (mut service, consumer) = onboarded().await;
+    let invalid_key = (0_u8..=u8::MAX)
+        .map(|byte| [byte; 32])
+        .find(|candidate| VerifyingKey::from_bytes(candidate).is_err())
+        .unwrap();
+    for label in [
+        "empty-app",
+        "long-app",
+        "bad-key-id",
+        "bad-key",
+        "empty-contact",
+        "no-subjects",
+        "dup-subjects",
+        "bad-subject",
+    ] {
+        let mut command = filing(label);
+        match label {
+            "empty-app" => command.application_id.clear(),
+            "long-app" => {
+                command.application_id = format!("application-{}", "a".repeat(64));
+            }
+            "bad-key-id" => command.key_id = "-bad".to_owned(),
+            "bad-key" => command.verifying_key = invalid_key,
+            "empty-contact" => command.contact.clear(),
+            "no-subjects" => command.subjects.clear(),
+            "dup-subjects" => {
+                command.subjects = vec!["carol".to_owned(), "carol".to_owned()];
+            }
+            _ => command.subjects = vec!["-bad".to_owned()],
+        }
+        assert!(
+            matches!(
+                service
+                    .file_registration_request(&consumer, command, NOW)
+                    .await,
+                Err(ServiceError::ConsumerRefused {
+                    code: "registration-request-invalid",
+                    ..
+                })
+            ),
+            "filing case {label} must refuse"
+        );
+    }
+    let mut too_many = filing("too-many-subjects");
+    too_many.subjects = (0..9).map(|index| format!("subject-{index}")).collect();
+    assert!(matches!(
+        service
+            .file_registration_request(&consumer, too_many, NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-request-invalid",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn registration_queue_exhausted_at_capacity() {
+    let (mut service, consumer) = onboarded().await;
+    for index in 0..100 {
+        let mut command = filing(&format!("file-cap-{index:03}"));
+        command.application_id = format!("application-cap-{index:03}");
+        service
+            .file_registration_request(&consumer, command, NOW)
+            .await
+            .unwrap();
+    }
+    let mut overflow = filing("file-cap-overflow");
+    overflow.application_id = "application-cap-overflow".to_owned();
+    assert!(matches!(
+        service
+            .file_registration_request(&consumer, overflow, NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-queue-exhausted",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn registration_management_plane_requires_management_scope() {
+    let (mut service, consumer) = onboarded().await;
+    let filed = service
+        .file_registration_request(&consumer, filing("file-scope-one"), NOW)
+        .await
+        .unwrap();
+
+    // A submission-scoped workload can file but cannot read or decide the queue.
+    for outcome in [
+        service
+            .registration_requests(&consumer, "pending", NOW)
+            .await
+            .map(|_| ()),
+        service
+            .registration_request(&consumer, &filed.result.request_id, NOW)
+            .await
+            .map(|_| ()),
+        service
+            .decide_registration_request(
+                &consumer,
+                applicant_decision(
+                    "scope-decide",
+                    &filed.result.request_id,
+                    RegistrationDecision::Approve,
+                    None,
+                ),
+                NOW,
+            )
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(matches!(
+            outcome,
+            Err(ServiceError::ClientAuth(ClientAuthError::InsufficientScope))
+        ));
+    }
+
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-reg-scope",
+        65,
+    )
+    .await;
+    assert!(matches!(
+        service
+            .registration_request(&manager, "request-unknown-identifier", NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-request-not-found",
+            ..
+        })
+    ));
+    let bad_id = applicant_decision("scope-bad-id", "-bad", RegistrationDecision::Approve, None);
+    assert!(matches!(
+        service
+            .decide_registration_request(&manager, bad_id, NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "registration-decision-invalid",
+            ..
+        })
     ));
 }
