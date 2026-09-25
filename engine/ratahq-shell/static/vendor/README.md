@@ -1,19 +1,24 @@
 # Vendored browser cryptography
 
-`noble-ed25519-1.2.6.js` is the browser bundle for in-page credential
-generation on the self-service join page. It is vendored byte-identical so
-the join page has no runtime CDN dependency.
+`noble-ed25519-1.2.6.js` is the browser bundle for in-page key handling:
+credential generation on the join page, per-action signing on the consumer
+console. It is vendored byte-identical so the pages have no runtime CDN
+dependency.
 
 - Package: `noble-ed25519` 1.2.6 (latest 1.x at vendoring time)
 - Source URL: https://unpkg.com/noble-ed25519@1.2.6/index.js
 - SHA-256: `876d6fcdbc2943664c0f5f01a4d877719f6a42b45f9941014d4833c4c358fa24`
 - Size: 22855 bytes
-- Format: bare CommonJS (`module.exports`); the page loads it with a tiny
-  `exports` shim, no toolchain.
+- Format: bare CommonJS (fills a free `exports` binding); the shell serves
+  it with a tiny prelude/postlude wrap (`var exports`, then publish to
+  `window.nobleEd25519`), no toolchain, no inline page script. The bundle
+  reads `exports` back at every call, so the binding must stay a lasting
+  global — never shim-and-delete it.
 
-The bundle ships without host primitives; the page wires `utils.sha512`
-to WebCrypto `SHA-512` and `utils.randomBytes` to `crypto.getRandomValues`,
-so key generation needs a secure context (https or localhost).
+The bundle detects host primitives itself (`self.crypto` for WebCrypto
+`SHA-512`), so key handling needs a secure context (https or localhost).
+The pages additionally require `window.crypto.subtle` before enabling
+signing controls.
 
 Verification (2026-09-24): five random keypairs derived identically to
 node:crypto (boringssl), with signatures cross-verified in both directions

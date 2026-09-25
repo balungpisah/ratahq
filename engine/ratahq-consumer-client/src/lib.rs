@@ -588,6 +588,356 @@ struct IssuedToken {
     access_token: String,
     generation: u64,
 }
+
+/// One exchange result, uncached. The bearer lives in the caller's frame only.
+struct ExchangedToken {
+    access_token: String,
+    expires_at: u64,
+    scope: Vec<String>,
+}
+
+/// The metadata an unlock check may show: expiry and scope, never the bearer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssertionGrant {
+    pub expires_at: u64,
+    pub scope: Vec<String>,
+}
+
+/// Exchange caller-supplied client assertions for single-use bearers.
+///
+/// Unlike [`ConsumerClient`], this holds no credential and keeps no token
+/// cache: each call exchanges the supplied assertion exactly once and uses
+/// the resulting bearer for one request. There is no 401 retry: with a fresh
+/// token a 401 is authoritative, and re-exchanging the same assertion would
+/// strike the service's assertion-replay protection. The shell's consumer
+/// console uses this so a browser can act as an approved workload while its
+/// seed never leaves the page.
+pub struct AssertionBearer {
+    http: Client,
+    origin: Url,
+}
+
+impl AssertionBearer {
+    pub fn new(origin: &str, timeout: Duration) -> Result<Self, Error> {
+        let origin = validate_origin(origin)?;
+        let http = build_http_client(timeout)?;
+        Ok(Self { http, origin })
+    }
+
+    fn token_url(&self) -> Result<Url, Error> {
+        self.origin
+            .join("api/v1/token")
+            .map_err(|_| Error::InvalidOrigin)
+    }
+
+    /// Exchange for metadata only. Proves the assertion is live without
+    /// disclosing anything bearer-shaped to the caller.
+    pub fn verify(&self, client_id: &str, assertion: &str) -> Result<AssertionGrant, Error> {
+        validate_consumer_identifier(client_id).map_err(|_| Error::InvalidCredential)?;
+        validate_supplied_assertion(assertion)?;
+        let current = now()?;
+        let exchanged = exchange_assertion(
+            &self.http,
+            &self.token_url()?,
+            client_id,
+            assertion,
+            current,
+        )?;
+        Ok(AssertionGrant {
+            expires_at: exchanged.expires_at,
+            scope: exchanged.scope,
+        })
+    }
+
+    pub fn submit_typed_claim(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        body: &Value,
+        expected_participation_epoch: u64,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        if expected_participation_epoch == 0 {
+            return Err(Error::InvalidExpectedParticipationEpoch);
+        }
+        validate_idempotency_key(owner_presentation_grant_id)
+            .map_err(|_| Error::InvalidProjectionBinding)?;
+        let url = self
+            .origin
+            .join("api/v1/contribution/typed-claims")
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.post_once(
+            client_id,
+            assertion,
+            &url,
+            body,
+            idempotency,
+            Some(expected_participation_epoch),
+            Some(owner_presentation_grant_id),
+        )
+    }
+
+    pub fn submit_lifecycle_event(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        body: &Value,
+        expected_participation_epoch: u64,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        if expected_participation_epoch == 0 {
+            return Err(Error::InvalidExpectedParticipationEpoch);
+        }
+        let url = self
+            .origin
+            .join("api/v1/contribution/lifecycle-events")
+            .map_err(|_| Error::InvalidOrigin)?;
+        self.post_once(
+            client_id,
+            assertion,
+            &url,
+            body,
+            idempotency,
+            Some(expected_participation_epoch),
+            None,
+        )
+    }
+
+    pub fn get_dispute_state(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        claim_id: &str,
+    ) -> Result<Value, Error> {
+        validate_claim_identifier(claim_id)?;
+        let mut url = self
+            .origin
+            .join("api/v1/contribution/claims/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(claim_id)
+            .push("dispute-state");
+        self.get_once(client_id, assertion, &url)
+    }
+
+    pub fn get_passport_projection(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        query: &PassportQuery<'_>,
+    ) -> Result<Value, Error> {
+        query.validate()?;
+        let mut url = self
+            .origin
+            .join("api/v1/passport/subjects/")
+            .map_err(|_| Error::InvalidOrigin)?;
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidOrigin)?
+            .pop_if_empty()
+            .push(query.subject)
+            .push("projection");
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair(
+                    "owner_presentation_grant_id",
+                    query.owner_presentation_grant_id,
+                )
+                .append_pair("purpose", query.purpose)
+                .append_pair("recipient", query.recipient)
+                .append_pair(
+                    "period_starts_at_unix_seconds",
+                    &query.period_starts_at_unix_seconds.to_string(),
+                )
+                .append_pair(
+                    "period_ends_at_unix_seconds",
+                    &query.period_ends_at_unix_seconds.to_string(),
+                );
+            if let Some(after_claim_id) = query.after_claim_id {
+                pairs.append_pair("after_claim_id", after_claim_id);
+            }
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+        }
+        self.get_once(client_id, assertion, &url)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_once(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        url: &Url,
+        body: &Value,
+        supplied: Option<&str>,
+        expected_epoch: Option<u64>,
+        owner_presentation_grant_id: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_consumer_identifier(client_id).map_err(|_| Error::InvalidCredential)?;
+        validate_supplied_assertion(assertion)?;
+        let key = match supplied {
+            Some(value) => {
+                validate_idempotency_key(value).map_err(|_| Error::InvalidIdempotencyKey)?;
+                value.to_owned()
+            }
+            None => random_id()?,
+        };
+        let current = now()?;
+        let exchanged = exchange_assertion(
+            &self.http,
+            &self.token_url()?,
+            client_id,
+            assertion,
+            current,
+        )?;
+        send_post(
+            &self.http,
+            url,
+            body,
+            &key,
+            expected_epoch,
+            owner_presentation_grant_id,
+            &exchanged.access_token,
+        )
+    }
+
+    fn get_once(&self, client_id: &str, assertion: &str, url: &Url) -> Result<Value, Error> {
+        validate_consumer_identifier(client_id).map_err(|_| Error::InvalidCredential)?;
+        validate_supplied_assertion(assertion)?;
+        let current = now()?;
+        let exchanged = exchange_assertion(
+            &self.http,
+            &self.token_url()?,
+            client_id,
+            assertion,
+            current,
+        )?;
+        send_get(&self.http, url, &exchanged.access_token)
+    }
+}
+
+fn build_http_client(timeout: Duration) -> Result<Client, Error> {
+    // The origin is the only peer: never follow a redirect (the signed assertion and bearer
+    // would be re-sent to the Location) and never route through an ambient
+    // HTTP_PROXY/HTTPS_PROXY/ALL_PROXY, which would receive both.
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .redirect(Policy::none())
+        .no_proxy();
+    // A private edge is signed by its own root. RATAHQ_EDGE_ROOT names a PEM bundle of one
+    // or more root certificates that replaces the built-in web roots entirely: the origin
+    // must chain to one of those roots. It is a trust-anchor set, not a pin of one leaf.
+    let edge_root = std::env::var_os("RATAHQ_EDGE_ROOT");
+    if let Some(path) = &edge_root {
+        let roots = load_edge_roots(Path::new(path))?;
+        builder = builder.tls_built_in_root_certs(false);
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+    }
+    // With RATAHQ_EDGE_ROOT set, a build failure is the root store refusing a certificate.
+    builder.build().map_err(|_| {
+        if edge_root.is_some() {
+            Error::InvalidEdgeRoot
+        } else {
+            Error::Transport
+        }
+    })
+}
+
+/// Shape-check a caller-supplied assertion before it travels: bounded, no
+/// control characters, three dot-separated parts. The service remains the
+/// cryptographic authority; this only keeps malformed input off the wire.
+/// Exported so the shell can refuse malformed browser input with 400 before
+/// calling into this crate.
+pub fn validate_supplied_assertion(assertion: &str) -> Result<(), Error> {
+    const MAX_ASSERTION_BYTES: usize = 4096;
+    if assertion.is_empty()
+        || assertion.len() > MAX_ASSERTION_BYTES
+        || assertion.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidCredential);
+    }
+    let mut parts = assertion.split('.');
+    let shaped = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(h), Some(c), Some(s), None) if !h.is_empty() && !c.is_empty() && !s.is_empty()
+    );
+    if !shaped {
+        return Err(Error::InvalidCredential);
+    }
+    Ok(())
+}
+
+fn exchange_assertion(
+    http: &Client,
+    token_url: &Url,
+    client_id: &str,
+    assertion: &str,
+    current: u64,
+) -> Result<ExchangedToken, Error> {
+    let response = http
+        .post(token_url.clone())
+        .json(&json!({
+            "client_id": client_id,
+            "client_assertion_type": CLIENT_ASSERTION_TYPE,
+            "client_assertion": assertion
+        }))
+        .send()
+        .map_err(|_| Error::Transport)?;
+    let value = parse(response)?;
+    let token: TokenResponse = serde_json::from_value(value).map_err(|_| Error::ResponseJson)?;
+    if token.token_type != "Bearer"
+        || token.access_token.is_empty()
+        || token.access_token.len() > 256
+        || token.scope.is_empty()
+        || token.scope.len() > 32
+        || token.expires_at <= current
+    {
+        return Err(Error::ResponseJson);
+    }
+    Ok(ExchangedToken {
+        access_token: token.access_token,
+        expires_at: token.expires_at,
+        scope: token.scope,
+    })
+}
+
+fn send_get(http: &Client, url: &Url, token: &str) -> Result<Value, Error> {
+    parse(
+        http.get(url.clone())
+            .bearer_auth(token)
+            .send()
+            .map_err(|_| Error::Transport)?,
+    )
+}
+
+fn send_post(
+    http: &Client,
+    url: &Url,
+    body: &Value,
+    key: &str,
+    expected_epoch: Option<u64>,
+    owner_presentation_grant_id: Option<&str>,
+    token: &str,
+) -> Result<Value, Error> {
+    let mut request = http
+        .post(url.clone())
+        .bearer_auth(token)
+        .header("Idempotency-Key", key);
+    if let Some(epoch) = expected_epoch {
+        request = request.header("Expected-Participation-Epoch", epoch);
+    }
+    if let Some(grant_id) = owner_presentation_grant_id {
+        request = request.header("Owner-Presentation-Grant-Id", grant_id);
+    }
+    parse(request.json(body).send().map_err(|_| Error::Transport)?)
+}
+
 impl ConsumerClient {
     pub fn new(
         origin: &str,
@@ -603,32 +953,7 @@ impl ConsumerClient {
             Some(value) => validate_token_audience_for(&origin, value)?,
             None => token_endpoint.as_str().to_owned(),
         };
-        // The origin is the only peer: never follow a redirect (the signed assertion and bearer
-        // would be re-sent to the Location) and never route through an ambient
-        // HTTP_PROXY/HTTPS_PROXY/ALL_PROXY, which would receive both.
-        let mut builder = Client::builder()
-            .timeout(timeout)
-            .redirect(Policy::none())
-            .no_proxy();
-        // A private edge is signed by its own root. RATAHQ_EDGE_ROOT names a PEM bundle of one
-        // or more root certificates that replaces the built-in web roots entirely: the origin
-        // must chain to one of those roots. It is a trust-anchor set, not a pin of one leaf.
-        let edge_root = std::env::var_os("RATAHQ_EDGE_ROOT");
-        if let Some(path) = &edge_root {
-            let roots = load_edge_roots(Path::new(path))?;
-            builder = builder.tls_built_in_root_certs(false);
-            for root in roots {
-                builder = builder.add_root_certificate(root);
-            }
-        }
-        // With RATAHQ_EDGE_ROOT set, a build failure is the root store refusing a certificate.
-        let http = builder.build().map_err(|_| {
-            if edge_root.is_some() {
-                Error::InvalidEdgeRoot
-            } else {
-                Error::Transport
-            }
-        })?;
+        let http = build_http_client(timeout)?;
         Ok(Self {
             origin,
             token_audience,
@@ -886,23 +1211,14 @@ impl ConsumerClient {
     /// 401, is returned as-is. The token exchange itself is never retried.
     fn get_with_retry(&self, url: &Url) -> Result<Value, Error> {
         let issued = self.token()?;
-        match self.send_get(url, &issued.access_token) {
+        match send_get(&self.http, url, &issued.access_token) {
             Err(error) if is_unauthorized(&error) => {
                 self.invalidate_generation(issued.generation);
                 let issued = self.token()?;
-                self.send_get(url, &issued.access_token)
+                send_get(&self.http, url, &issued.access_token)
             }
             outcome => outcome,
         }
-    }
-    fn send_get(&self, url: &Url, token: &str) -> Result<Value, Error> {
-        parse(
-            self.http
-                .get(url.clone())
-                .bearer_auth(token)
-                .send()
-                .map_err(|_| Error::Transport)?,
-        )
     }
     /// Wait for the single refresh slot, but never longer than the configured HTTP timeout.
     /// A refresh that is itself stuck on a slow token endpoint therefore delays a waiter by at
@@ -957,29 +1273,14 @@ impl ConsumerClient {
         let assertion = self
             .credential
             .signed_assertion(&self.token_audience, current)?;
-        let response = self
-            .http
-            .post(url)
-            .json(&json!({
-                "client_id": self.credential.client_id,
-                "client_assertion_type": CLIENT_ASSERTION_TYPE,
-                "client_assertion": assertion
-            }))
-            .send()
-            .map_err(|_| Error::Transport)?;
-        let value = parse(response)?;
-        let token: TokenResponse =
-            serde_json::from_value(value).map_err(|_| Error::ResponseJson)?;
-        if token.token_type != "Bearer"
-            || token.access_token.is_empty()
-            || token.access_token.len() > 256
-            || token.scope.is_empty()
-            || token.scope.len() > 32
-            || token.expires_at <= current
-        {
-            return Err(Error::ResponseJson);
-        }
-        let access_token = token.access_token.clone();
+        let exchanged = exchange_assertion(
+            &self.http,
+            &url,
+            &self.credential.client_id,
+            &assertion,
+            current,
+        )?;
+        let access_token = exchanged.access_token.clone();
         let mut cache = self
             .token_cache
             .lock()
@@ -987,8 +1288,8 @@ impl ConsumerClient {
         let generation = cache.last_generation.saturating_add(1);
         cache.last_generation = generation;
         cache.token = Some(CachedToken {
-            access_token: token.access_token,
-            expires_at: token.expires_at,
+            access_token: exchanged.access_token,
+            expires_at: exchanged.expires_at,
             generation,
         });
         Ok(IssuedToken {
@@ -1046,7 +1347,8 @@ impl ConsumerClient {
             None => random_id()?,
         };
         let issued = self.token()?;
-        match self.send_post(
+        match send_post(
+            &self.http,
             url,
             body,
             &key,
@@ -1057,7 +1359,8 @@ impl ConsumerClient {
             Err(error) if is_unauthorized(&error) => {
                 self.invalidate_generation(issued.generation);
                 let issued = self.token()?;
-                self.send_post(
+                send_post(
+                    &self.http,
                     url,
                     body,
                     &key,
@@ -1068,28 +1371,6 @@ impl ConsumerClient {
             }
             outcome => outcome,
         }
-    }
-    fn send_post(
-        &self,
-        url: &Url,
-        body: &Value,
-        key: &str,
-        expected_epoch: Option<u64>,
-        owner_presentation_grant_id: Option<&str>,
-        token: &str,
-    ) -> Result<Value, Error> {
-        let mut request = self
-            .http
-            .post(url.clone())
-            .bearer_auth(token)
-            .header("Idempotency-Key", key);
-        if let Some(epoch) = expected_epoch {
-            request = request.header("Expected-Participation-Epoch", epoch);
-        }
-        if let Some(grant_id) = owner_presentation_grant_id {
-            request = request.header("Owner-Presentation-Grant-Id", grant_id);
-        }
-        parse(request.json(body).send().map_err(|_| Error::Transport)?)
     }
 }
 
@@ -2142,6 +2423,143 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result["result"]["operation_id"], "test-operation");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn assertion_bearer_verify_exchanges_supplied_assertion_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (token_headers, request_body) = read_request(&token_stream);
+            assert!(token_headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            assert_eq!(request_body["client_id"], "client-external");
+            assert_eq!(request_body["client_assertion_type"], CLIENT_ASSERTION_TYPE);
+            assert_eq!(request_body["client_assertion"], "header.claims.signature");
+            respond(
+                token_stream,
+                "200 OK",
+                token_body("rt_external_verify", 600),
+            );
+        });
+
+        let bearer =
+            AssertionBearer::new(&format!("http://{address}"), Duration::from_secs(5)).unwrap();
+        let grant = bearer
+            .verify("client-external", "header.claims.signature")
+            .unwrap();
+        assert_eq!(grant.scope, vec!["trust-submit".to_owned()]);
+        assert!(grant.expires_at > now().unwrap());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn assertion_bearer_submit_uses_fresh_bearer_without_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let (_, request_body) = read_request(&token_stream);
+            assert_eq!(request_body["client_assertion"], "header.claims.signature");
+            respond(
+                token_stream,
+                "200 OK",
+                token_body("rt_external_submit", 600),
+            );
+
+            let (submit_stream, _) = listener.accept().unwrap();
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let (submit_headers, _) = read_request(&submit_stream);
+            let normalized = submit_headers.to_ascii_lowercase();
+            assert!(normalized.contains("authorization:"));
+            assert!(normalized.contains("rt_external_submit"));
+            respond(
+                submit_stream,
+                "401 Unauthorized",
+                json!({"code": "invalid-token", "detail": "revoked"}),
+            );
+        });
+
+        let bearer =
+            AssertionBearer::new(&format!("http://{address}"), Duration::from_secs(5)).unwrap();
+        let outcome = bearer.submit_typed_claim(
+            "client-external",
+            "header.claims.signature",
+            &json!({"signal_type": "s", "category": "c"}),
+            3,
+            "owner-grant-external-001",
+            Some("abcdefghijklmnopqrstuvwxyz123456"),
+        );
+        assert!(
+            matches!(outcome, Err(Error::Http { status, .. }) if status == reqwest::StatusCode::UNAUTHORIZED),
+            "{outcome:?}"
+        );
+        // The call returned, so the count is final: one exchange, one submit, no
+        // re-exchange (the same assertion must never be exchanged twice).
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn assertion_bearer_rejects_malformed_assertion_off_wire() {
+        // Unroutable origin: any wire attempt would surface as Transport, so
+        // InvalidCredential proves validation happened before the first byte.
+        let bearer = AssertionBearer::new("http://127.0.0.1:1", Duration::from_secs(2)).unwrap();
+        let long = "a.".repeat(3000);
+        for bad in [
+            "",
+            "no-dots-here",
+            "two.only",
+            "one.two.three.four",
+            "header..signature",
+            ".claims.signature",
+            "header.claims.",
+            "heade\tr.claims.signature",
+            long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    bearer.verify("client-external", bad),
+                    Err(Error::InvalidCredential)
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            bearer.verify("not a client id!", "header.claims.signature"),
+            Err(Error::InvalidCredential)
+        ));
+    }
+
+    #[test]
+    fn assertion_bearer_rejects_bad_token_shape() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (_, _) = read_request(&token_stream);
+            respond(
+                token_stream,
+                "200 OK",
+                json!({
+                    "access_token": "rt_bad_shape",
+                    "token_type": "MAC",
+                    "expires_at": now().unwrap() + 600,
+                    "scope": ["trust-submit"],
+                }),
+            );
+        });
+
+        let bearer =
+            AssertionBearer::new(&format!("http://{address}"), Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            bearer.verify("client-external", "header.claims.signature"),
+            Err(Error::ResponseJson)
+        ));
         server.join().unwrap();
     }
 

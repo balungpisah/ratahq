@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="RataHQ consumer console. Unlock with an approved credential file, sign each action in this page, submit claims and read projections.">
+  <title>Consumer console · RataHQ</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="workbench">
+  <a class="skip-link" href="#main">Skip to console</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="RataHQ integration workbench home">
+        <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
+        <span>RataHQ</span>
+      </a>
+      <div class="surface-switch" aria-label="Surface">
+        <a href="/">Workbench</a>
+        <a href="/join">Join</a>
+        <span aria-current="page">Console</span>
+      </div>
+      <nav class="section-nav" aria-label="Console sections">
+        <a href="#unlock">Unlock</a>
+        <a href="#claim">Claim</a>
+        <a href="#lifecycle">Lifecycle</a>
+        <a href="#projection">Projection</a>
+        <a href="#dispute">Dispute</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="intro" aria-labelledby="intro-title">
+      <div>
+        <p class="kicker">Approved consumers</p>
+        <h1 id="intro-title">Act as your client.</h1>
+      </div>
+      <div class="intro-copy">
+        <p>Unlock with the credential file you downloaded when you joined. Every action below signs a fresh one-use proof in this page and sends it with that action only: nothing is kept, nothing is reused, and approval stays verifiable at each step.</p>
+        <p class="boundary"><strong>Credential boundary:</strong> the seed is read from your file into page memory and never leaves it. Requests carry signatures, never the seed — and unlocking fails until your registration is approved.</p>
+      </div>
+    </section>
+
+    <section id="unlock" class="workflow" aria-labelledby="unlock-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">01 / Unlock</p>
+        <h2 id="unlock-title">Unlock with your credential file</h2>
+        <p>Pick the <code>credential-&lt;application&gt;.json</code> file from registration. Unlocking verifies it against the live service; actions stay disabled until it succeeds.</p>
+      </header>
+
+      <form id="unlock-form" class="workbench-grid" novalidate>
+        <div class="editor-column">
+          <div class="field">
+            <label for="consumer-file">Credential file</label>
+            <input id="consumer-file" type="file" accept="application/json,.json" required>
+            <p class="field-note">Parsed locally. The file never leaves your machine except as signatures you explicitly send.</p>
+          </div>
+          <button id="consumer-unlock" class="primary-action" type="submit">Unlock and verify</button>
+          <p id="consumer-secure-note" class="field-note" hidden>This page needs a secure context (https or localhost) for signing.</p>
+        </div>
+
+        <aside class="binding-column" aria-label="Unlocked client">
+          <h3>Client</h3>
+          <div class="field">
+            <label for="consumer-client-id">Client ID</label>
+            <input id="consumer-client-id" type="text" readonly autocomplete="off" spellcheck="false" placeholder="Unlock first">
+          </div>
+          <div class="field">
+            <label for="consumer-key-id">Key ID</label>
+            <input id="consumer-key-id" type="text" readonly autocomplete="off" spellcheck="false" placeholder="Unlock first">
+          </div>
+          <button id="consumer-lock" class="secondary-action" type="button" disabled>Lock and forget seed</button>
+          <div id="consumer-unlock-result" class="result-panel" aria-live="polite"></div>
+        </aside>
+      </form>
+    </section>
+
+    <section id="claim" class="workflow" aria-labelledby="claim-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">02 / Claim</p>
+        <h2 id="claim-title">Submit a typed claim</h2>
+        <p>One signed submission under your client. The shell exchanges the signature once and forwards a single call.</p>
+      </header>
+
+      <form id="claim-form" class="workbench-grid" novalidate>
+        <div class="editor-column">
+          <div class="field">
+            <label for="consumer-claim">Claim JSON</label>
+            <textarea id="consumer-claim" rows="8" autocomplete="off" spellcheck="false" placeholder='{"signal_type": "...", "category": "...", ...}'></textarea>
+            <p class="field-note">The full claim object, envelope included. Validation errors name the missing field.</p>
+          </div>
+          <div class="field">
+            <label for="consumer-claim-epoch">Expected participation epoch</label>
+            <input id="consumer-claim-epoch" type="number" min="1" step="1" value="1" required>
+          </div>
+          <div class="field">
+            <label for="consumer-claim-grant">Owner presentation grant ID</label>
+            <input id="consumer-claim-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-001">
+          </div>
+          <button id="consumer-claim-submit" class="primary-action" type="submit" disabled>Sign and submit claim</button>
+        </div>
+
+        <aside class="binding-column" aria-label="Claim result">
+          <h3>Result</h3>
+          <div id="consumer-claim-result" class="result-panel" aria-live="polite"></div>
+        </aside>
+      </form>
+    </section>
+
+    <section id="lifecycle" class="workflow" aria-labelledby="lifecycle-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">03 / Lifecycle</p>
+        <h2 id="lifecycle-title">Submit a lifecycle event</h2>
+        <p>State transitions on your own records, signed like every other action.</p>
+      </header>
+
+      <form id="lifecycle-form" class="workbench-grid" novalidate>
+        <div class="editor-column">
+          <div class="field">
+            <label for="consumer-event">Event JSON</label>
+            <textarea id="consumer-event" rows="6" autocomplete="off" spellcheck="false" placeholder='{"event": {...}, ...}'></textarea>
+          </div>
+          <div class="field">
+            <label for="consumer-event-epoch">Expected participation epoch</label>
+            <input id="consumer-event-epoch" type="number" min="1" step="1" value="1" required>
+          </div>
+          <button id="consumer-event-submit" class="primary-action" type="submit" disabled>Sign and submit event</button>
+        </div>
+
+        <aside class="binding-column" aria-label="Event result">
+          <h3>Result</h3>
+          <div id="consumer-event-result" class="result-panel" aria-live="polite"></div>
+        </aside>
+      </form>
+    </section>
+
+    <section id="projection" class="workflow" aria-labelledby="projection-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">04 / Projection</p>
+        <h2 id="projection-title">Read a passport projection</h2>
+        <p>Your view of one subject's passport over a consent period. Reads sign too: the proof travels in the request body, never the URL.</p>
+      </header>
+
+      <form id="projection-form" class="workbench-grid" novalidate>
+        <div class="editor-column">
+          <div class="field">
+            <label for="consumer-subject">Subject</label>
+            <input id="consumer-subject" type="text" autocomplete="off" spellcheck="false" required maxlength="512" placeholder="carol">
+          </div>
+          <div class="field">
+            <label for="consumer-projection-grant">Owner presentation grant ID</label>
+            <input id="consumer-projection-grant" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="owner-grant-001">
+          </div>
+          <div class="field">
+            <label for="consumer-purpose">Purpose</label>
+            <input id="consumer-purpose" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="living_record">
+          </div>
+          <div class="field">
+            <label for="consumer-recipient">Recipient</label>
+            <input id="consumer-recipient" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="kegiatan-one">
+          </div>
+          <div class="field">
+            <label for="consumer-period-start">Period starts at (unix seconds)</label>
+            <input id="consumer-period-start" type="number" min="0" step="1" value="1" required>
+          </div>
+          <div class="field">
+            <label for="consumer-period-end">Period ends at (unix seconds)</label>
+            <input id="consumer-period-end" type="number" min="0" step="1" value="2" required>
+          </div>
+          <button id="consumer-projection-submit" class="primary-action" type="submit" disabled>Sign and read projection</button>
+        </div>
+
+        <aside class="binding-column" aria-label="Projection result">
+          <h3>Result</h3>
+          <div id="consumer-projection-result" class="result-panel" aria-live="polite"></div>
+        </aside>
+      </form>
+    </section>
+
+    <section id="dispute" class="workflow" aria-labelledby="dispute-title" tabindex="-1">
+      <header class="section-heading">
+        <p class="section-label">05 / Dispute</p>
+        <h2 id="dispute-title">Read a dispute state</h2>
+        <p>Where one claim stands in review.</p>
+      </header>
+
+      <form id="dispute-form" class="workbench-grid" novalidate>
+        <div class="editor-column">
+          <div class="field">
+            <label for="consumer-claim-id">Claim ID</label>
+            <input id="consumer-claim-id" type="text" autocomplete="off" spellcheck="false" required maxlength="128" placeholder="claim-001">
+          </div>
+          <button id="consumer-dispute-submit" class="primary-action" type="submit" disabled>Sign and read dispute state</button>
+        </div>
+
+        <aside class="binding-column" aria-label="Dispute result">
+          <h3>Result</h3>
+          <div id="consumer-dispute-result" class="result-panel" aria-live="polite"></div>
+        </aside>
+      </form>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>RataHQ shell · consumer console</p>
+    <p>Each action signs a fresh one-use proof from the unlocked file. Proofs expire in two minutes and are never reused; the seed never leaves this page.</p>
+  </footer>
+
+  <script src="/static/noble-ed25519.js"></script>
+  <script src="/static/consumer.js"></script>
+</body>
+</html>
