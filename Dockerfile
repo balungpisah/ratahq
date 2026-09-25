@@ -52,6 +52,35 @@ COPY --from=builder --chown=65532:65532 /out/ratahq-consumer /usr/local/bin/rata
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/ratahq-consumer"]
 
+# tinyproxy snapshot build. The operator console has no internet egress, so OIDC
+# Discovery, token exchange, and JWKS fetch traverse this allowlist proxy as
+# opaque CONNECT tunnels (the proxy never sees TLS content). Pinned release
+# tarball, hash-verified; GPL-2.0-or-later, shipped as a separate process with
+# its COPYING (mere aggregation over an HTTP interface, no derivative work).
+FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS tinyproxy-builder
+WORKDIR /build
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y ca-certificates curl gcc libc6-dev make && \
+    rm -rf /var/lib/apt/lists/*
+ARG TINYPROXY_VERSION=1.11.3
+ARG TINYPROXY_SHA256=9bcf46db1a2375ff3e3d27a41982f1efec4706cce8899ff9f33323a8218f7592
+RUN curl -fsSL -o tinyproxy.tar.gz "https://github.com/tinyproxy/tinyproxy/releases/download/${TINYPROXY_VERSION}/tinyproxy-${TINYPROXY_VERSION}.tar.gz" && \
+    echo "${TINYPROXY_SHA256}  tinyproxy.tar.gz" | sha256sum -c - && \
+    tar -xzf tinyproxy.tar.gz && \
+    cd "tinyproxy-${TINYPROXY_VERSION}" && \
+    ./configure --prefix=/out --disable-dependency-tracking && \
+    make -j"$(nproc)" && \
+    make install && \
+    install -D -m 0444 COPYING /out/share/licenses/tinyproxy/COPYING
+
+FROM runtime-base AS oidc-egress
+COPY --from=tinyproxy-builder --chown=65532:65532 /out/bin/tinyproxy /usr/local/bin/tinyproxy
+COPY --from=tinyproxy-builder --chown=65532:65532 /out/share/licenses/tinyproxy/COPYING /usr/share/licenses/tinyproxy/COPYING
+COPY --chown=65532:65532 deploy/development/oidc-egress-entrypoint.sh /usr/local/bin/oidc-egress-entrypoint.sh
+
+EXPOSE 8888
+ENTRYPOINT ["/usr/local/bin/oidc-egress-entrypoint.sh"]
+
 # Keep the production API as the default/final target for existing release builds.
 FROM runtime-base AS runtime
 COPY --from=builder --chown=65532:65532 /out/ratahq-api /usr/local/bin/ratahq-api

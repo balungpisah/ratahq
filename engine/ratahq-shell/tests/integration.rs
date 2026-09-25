@@ -421,6 +421,7 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
         operator_token,
         contribution_credential,
         http_timeout: Duration::from_secs(10),
+        oidc: None,
     };
     let demo_routes = if with_management {
         DemoRoutes::Disabled

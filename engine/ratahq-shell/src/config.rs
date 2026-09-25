@@ -11,6 +11,10 @@ use subtle::ConstantTimeEq;
 const DEFAULT_HTTP_TIMEOUT_SECONDS: u64 = 10;
 const MAX_HTTP_TIMEOUT_SECONDS: u64 = 120;
 const MIN_OPERATOR_TOKEN_BYTES: usize = 16;
+const MIN_OIDC_SECRET_BYTES: usize = 8;
+const MAX_SECRET_FILE_BYTES: usize = 4096;
+const MAX_ALLOWLIST_FILE_BYTES: u64 = 65536;
+const MAX_ALLOWLIST_ENTRIES: usize = 128;
 
 /// Everything the process needs after successful boot. Cloning is cheap
 /// where it matters (`Credential` clones its encoded seed string).
@@ -25,6 +29,37 @@ pub struct ShellConfig {
     pub operator_token: Option<Vec<u8>>,
     pub contribution_credential: Option<Credential>,
     pub http_timeout: Duration,
+    pub oidc: Option<OidcConfig>,
+}
+
+/// Operator SSO via a generic OpenID Connect issuer. All-or-nothing with the
+/// operator role: SSO is meaningless without management, so boot refuses OIDC
+/// without it. The client secret never leaves this process; the browser only
+/// follows redirects and receives the standard session cookie.
+#[derive(Clone)]
+pub struct OidcConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: Vec<u8>,
+    pub allowlist: std::collections::BTreeSet<(String, String)>,
+    pub redirect_url: String,
+    /// Egress proxy for provider traffic. Always `Some` from validated
+    /// config (the variable is required); `None` only builds a direct client
+    /// for loopback test providers.
+    pub proxy_url: Option<String>,
+}
+
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("allowlist_entries", &self.allowlist.len())
+            .field("redirect_url", &self.redirect_url)
+            .field("proxy_url", &self.proxy_url)
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for ShellConfig {
@@ -43,6 +78,7 @@ impl std::fmt::Debug for ShellConfig {
             )
             .field("contribution_credential", &self.contribution_credential)
             .field("http_timeout", &self.http_timeout)
+            .field("oidc", &self.oidc)
             .finish()
     }
 }
@@ -94,6 +130,12 @@ impl ShellConfig {
         let operator_token_file = get_opt("RATAHQ_SHELL_OPERATOR_TOKEN_FILE")?;
         let contribution_credential_file = get_opt("RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL")?;
         let timeout_raw = get_opt("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS")?;
+        let oidc_issuer = get_opt("RATAHQ_SHELL_OIDC_ISSUER")?;
+        let oidc_client_id = get_opt("RATAHQ_SHELL_OIDC_CLIENT_ID")?;
+        let oidc_secret_file = get_opt("RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE")?;
+        let oidc_allowlist_file = get_opt("RATAHQ_SHELL_OIDC_ALLOWLIST_FILE")?;
+        let oidc_redirect_url = get_opt("RATAHQ_SHELL_OIDC_REDIRECT_URL")?;
+        let oidc_proxy_url = get_opt("RATAHQ_SHELL_OIDC_EGRESS_PROXY")?;
 
         Self::build(
             &listen_raw,
@@ -104,6 +146,12 @@ impl ShellConfig {
             operator_token_file.as_deref(),
             contribution_credential_file.as_deref(),
             timeout_raw.as_deref(),
+            oidc_issuer.as_deref(),
+            oidc_client_id.as_deref(),
+            oidc_secret_file.as_deref(),
+            oidc_allowlist_file.as_deref(),
+            oidc_redirect_url.as_deref(),
+            oidc_proxy_url.as_deref(),
         )
     }
 
@@ -117,6 +165,12 @@ impl ShellConfig {
         operator_token_file: Option<&str>,
         contribution_credential_file: Option<&str>,
         timeout_raw: Option<&str>,
+        oidc_issuer: Option<&str>,
+        oidc_client_id: Option<&str>,
+        oidc_secret_file: Option<&str>,
+        oidc_allowlist_file: Option<&str>,
+        oidc_redirect_url: Option<&str>,
+        oidc_proxy_url: Option<&str>,
     ) -> Result<Self, ConfigError> {
         let listen: SocketAddr = listen_raw
             .parse()
@@ -180,6 +234,16 @@ impl ShellConfig {
             .public()
             .map_err(|_| ConfigError::Invalid("RATAHQ_SHELL_CREDENTIAL"))?;
 
+        let oidc = build_oidc(
+            management_base_url.is_some(),
+            oidc_issuer,
+            oidc_client_id,
+            oidc_secret_file,
+            oidc_allowlist_file,
+            oidc_redirect_url,
+            oidc_proxy_url,
+        )?;
+
         Ok(Self {
             listen,
             base_url: base_url.to_owned(),
@@ -191,6 +255,7 @@ impl ShellConfig {
             operator_token,
             contribution_credential,
             http_timeout,
+            oidc,
         })
     }
 
@@ -338,29 +403,46 @@ impl TrustedProxy {
 }
 
 fn read_operator_token(path: &str) -> Result<Vec<u8>, ConfigError> {
+    read_secret_file(
+        path,
+        "RATAHQ_SHELL_OPERATOR_TOKEN_FILE",
+        MIN_OPERATOR_TOKEN_BYTES,
+    )
+}
+
+/// Read one secret file with the credential-file contract: on unix, refuse a
+/// file granting any group or other permission (checked on the opened file so
+/// the mode belongs to the bytes actually read), tolerate one trailing
+/// newline from `echo secret > file` and nothing else, and bound the length.
+/// File contents are never echoed; failures name only the variable.
+fn read_secret_file(
+    path: &str,
+    name: &'static str,
+    min_bytes: usize,
+) -> Result<Vec<u8>, ConfigError> {
     use std::io::Read as _;
-    const NAME: &str = "RATAHQ_SHELL_OPERATOR_TOKEN_FILE";
-    let mut file = std::fs::File::open(path).map_err(|_| ConfigError::Invalid(NAME))?;
-    // The operator token is a bearer secret with the same contract as credential files:
-    // on unix, refuse a file granting any group or other permission. Checked on the
-    // opened file so the mode belongs to the bytes actually read.
+    let file = std::fs::File::open(path).map_err(|_| ConfigError::Invalid(name))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = file
             .metadata()
-            .map_err(|_| ConfigError::Invalid(NAME))?
+            .map_err(|_| ConfigError::Invalid(name))?
             .permissions()
             .mode()
             & 0o777;
         if mode & 0o077 != 0 {
-            return Err(ConfigError::Invalid(NAME));
+            return Err(ConfigError::Invalid(name));
         }
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|_| ConfigError::Invalid(NAME))?;
-    // Tolerate one trailing newline from `echo secret > file`; nothing else.
+    file.take(u64::try_from(MAX_SECRET_FILE_BYTES + 2).unwrap_or(u64::MAX))
+        .read_to_end(&mut bytes)
+        .map_err(|_| ConfigError::Invalid(name))?;
+    // Over the cap plus one tolerated newline: too long however trimmed.
+    if bytes.len() > MAX_SECRET_FILE_BYTES + 1 {
+        return Err(ConfigError::Invalid(name));
+    }
     let mut trimmed: &[u8] = &bytes;
     if let Some(stripped) = trimmed.strip_suffix(b"\n") {
         trimmed = stripped;
@@ -368,10 +450,172 @@ fn read_operator_token(path: &str) -> Result<Vec<u8>, ConfigError> {
     if let Some(stripped) = trimmed.strip_suffix(b"\r") {
         trimmed = stripped;
     }
-    if trimmed.len() < MIN_OPERATOR_TOKEN_BYTES || trimmed.len() > 4096 {
-        return Err(ConfigError::Invalid(NAME));
+    if trimmed.len() < min_bytes || trimmed.len() > MAX_SECRET_FILE_BYTES {
+        return Err(ConfigError::Invalid(name));
     }
     Ok(trimmed.to_vec())
+}
+
+fn https_url(value: &str, name: &'static str) -> Result<String, ConfigError> {
+    let parsed = url::Url::parse(value).map_err(|_| ConfigError::Invalid(name))?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ConfigError::Invalid(name));
+    }
+    Ok(value.to_owned())
+}
+
+/// Proxy URL shape: plain HTTP on the internal network (the proxy terminates
+/// nothing; it tunnels), host required, no userinfo, query, fragment, or path.
+fn proxy_url(value: &str, name: &'static str) -> Result<String, ConfigError> {
+    let parsed = url::Url::parse(value).map_err(|_| ConfigError::Invalid(name))?;
+    if parsed.scheme() != "http"
+        || parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(ConfigError::Invalid(name));
+    }
+    Ok(value.to_owned())
+}
+
+fn opaque_token(value: &str, name: &'static str, max_bytes: usize) -> Result<String, ConfigError> {
+    if value.is_empty()
+        || value.len() > max_bytes
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ConfigError::Invalid(name));
+    }
+    Ok(value.to_owned())
+}
+
+/// Parse the operator allowlist: one `issuer subject` pair per line, `#`
+/// comments and blank lines ignored. Every line's issuer must equal the
+/// configured issuer exactly (one provider per deployment); anything foreign
+/// refuses boot rather than silently never matching.
+fn read_allowlist(
+    path: &str,
+    issuer: &str,
+) -> Result<std::collections::BTreeSet<(String, String)>, ConfigError> {
+    use std::io::Read as _;
+    const NAME: &str = "RATAHQ_SHELL_OIDC_ALLOWLIST_FILE";
+    let file = std::fs::File::open(path).map_err(|_| ConfigError::Invalid(NAME))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ALLOWLIST_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ConfigError::Invalid(NAME))?;
+    if bytes.len() as u64 > MAX_ALLOWLIST_FILE_BYTES {
+        return Err(ConfigError::Invalid(NAME));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| ConfigError::Invalid(NAME))?;
+    let mut entries = std::collections::BTreeSet::new();
+    let mut lines = 0_usize;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        lines += 1;
+        if lines > MAX_ALLOWLIST_ENTRIES {
+            return Err(ConfigError::Invalid(NAME));
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(entry_issuer), Some(subject), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(ConfigError::Invalid(NAME));
+        };
+        if entry_issuer != issuer {
+            return Err(ConfigError::Invalid(NAME));
+        }
+        if subject.is_empty() || subject.len() > 256 {
+            return Err(ConfigError::Invalid(NAME));
+        }
+        entries.insert((entry_issuer.to_owned(), subject.to_owned()));
+    }
+    if entries.is_empty() {
+        return Err(ConfigError::Invalid(NAME));
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_oidc(
+    operator_role: bool,
+    issuer: Option<&str>,
+    client_id: Option<&str>,
+    secret_file: Option<&str>,
+    allowlist_file: Option<&str>,
+    redirect_url: Option<&str>,
+    proxy_url_value: Option<&str>,
+) -> Result<Option<OidcConfig>, ConfigError> {
+    let present = [
+        issuer.is_some(),
+        client_id.is_some(),
+        secret_file.is_some(),
+        allowlist_file.is_some(),
+        redirect_url.is_some(),
+        proxy_url_value.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if present == 0 {
+        return Ok(None);
+    }
+    if present != 6 {
+        return Err(ConfigError::Invalid(
+            "RATAHQ_SHELL_OIDC_ISSUER, RATAHQ_SHELL_OIDC_CLIENT_ID, RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE, RATAHQ_SHELL_OIDC_ALLOWLIST_FILE, RATAHQ_SHELL_OIDC_REDIRECT_URL and RATAHQ_SHELL_OIDC_EGRESS_PROXY must be set together",
+        ));
+    }
+    if !operator_role {
+        return Err(ConfigError::Invalid(
+            "RATAHQ_SHELL_OIDC_* requires the operator role (RATAHQ_SHELL_MANAGEMENT_BASE_URL)",
+        ));
+    }
+    let (
+        Some(issuer),
+        Some(client_id),
+        Some(secret_file),
+        Some(allowlist_file),
+        Some(redirect_url),
+        Some(proxy_url_value),
+    ) = (
+        issuer,
+        client_id,
+        secret_file,
+        allowlist_file,
+        redirect_url,
+        proxy_url_value,
+    )
+    else {
+        return Err(ConfigError::Invalid("RATAHQ_SHELL_OIDC_ISSUER"));
+    };
+    let issuer = https_url(issuer, "RATAHQ_SHELL_OIDC_ISSUER")?;
+    let client_id = opaque_token(client_id, "RATAHQ_SHELL_OIDC_CLIENT_ID", 256)?;
+    let client_secret = read_secret_file(
+        secret_file,
+        "RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE",
+        MIN_OIDC_SECRET_BYTES,
+    )?;
+    let allowlist = read_allowlist(allowlist_file, &issuer)?;
+    let redirect_url = https_url(redirect_url, "RATAHQ_SHELL_OIDC_REDIRECT_URL")?;
+    let proxy_url = proxy_url(proxy_url_value, "RATAHQ_SHELL_OIDC_EGRESS_PROXY")?;
+    Ok(Some(OidcConfig {
+        issuer,
+        client_id,
+        client_secret,
+        allowlist,
+        redirect_url,
+        proxy_url: Some(proxy_url),
+    }))
 }
 
 /// Compare two secrets with `subtle::ConstantTimeEq`.
@@ -464,6 +708,12 @@ mod tests {
             management_base_url,
             management_base_url.map(|_| token.as_str()),
             management_base_url.map(|_| contribution.as_str()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
             None,
         );
         std::fs::remove_dir_all(directory).unwrap();
@@ -661,7 +911,10 @@ mod tests {
     fn env_parsing_fails_closed() {
         // Missing everything refuses.
         assert!(
-            ShellConfig::build("", "", "", "", None, None, None, None,).is_err(),
+            ShellConfig::build(
+                "", "", "", "", None, None, None, None, None, None, None, None, None, None,
+            )
+            .is_err(),
             "empty listen must fail"
         );
         // Management URL without token file refuses.
@@ -672,6 +925,12 @@ mod tests {
                 "https://ratahq.internal/api/v1/token",
                 "/nonexistent/cred.json",
                 Some("http://127.0.0.1:18791"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -690,6 +949,12 @@ mod tests {
                 "/nonexistent/cred.json",
                 None,
                 Some("/tmp/token"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 None,
                 None,
             )
@@ -720,6 +985,12 @@ mod tests {
                 Some(contrib_token.as_str()),
                 None,
                 None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
             .unwrap_err(),
             ConfigError::Invalid(
@@ -738,6 +1009,12 @@ mod tests {
                 None,
                 None,
                 Some("0"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
             .is_err()
         );
@@ -751,6 +1028,12 @@ mod tests {
                 None,
                 None,
                 Some("99999"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
             )
             .is_err()
         );
@@ -761,6 +1044,12 @@ mod tests {
                 "http://ratahq.internal",
                 "https://ratahq.internal/api/v1/token",
                 "/nonexistent/cred.json",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -798,5 +1087,282 @@ mod tests {
         assert!(DemoRoutes::Enabled.is_enabled());
         assert!(!DemoRoutes::Disabled.is_enabled());
         assert_eq!(DemoRoutes::default(), DemoRoutes::Enabled);
+    }
+
+    struct OidcFiles {
+        directory: std::path::PathBuf,
+        secret: String,
+        allowlist: String,
+    }
+
+    impl OidcFiles {
+        fn write(secret_body: &[u8], allowlist_body: &str) -> Self {
+            let directory = std::env::temp_dir().join(format!(
+                "ratahq-shell-oidc-{}-{}",
+                std::process::id(),
+                generate_idempotency_key().unwrap()
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            let secret_path = directory.join("client-secret");
+            std::fs::write(&secret_path, secret_body).unwrap();
+            let allowlist_path = directory.join("allowlist");
+            std::fs::write(&allowlist_path, allowlist_body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for path in [&secret_path, &allowlist_path] {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }
+            Self {
+                directory,
+                secret: secret_path.to_string_lossy().into_owned(),
+                allowlist: allowlist_path.to_string_lossy().into_owned(),
+            }
+        }
+    }
+
+    impl Drop for OidcFiles {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    const OIDC_ISSUER: &str = "https://issuer.example.test";
+    const OIDC_REDIRECT: &str = "https://operator.example.test/operator/oidc/callback";
+    const OIDC_PROXY: &str = "http://127.0.0.1:8888";
+
+    fn oidc_allowlist() -> String {
+        format!("{OIDC_ISSUER} subject-alice\n{OIDC_ISSUER} subject-bob\n")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn oidc_build(
+        operator_role: bool,
+        issuer: Option<&str>,
+        client_id: Option<&str>,
+        secret_file: Option<&str>,
+        allowlist_file: Option<&str>,
+        redirect_url: Option<&str>,
+        proxy_url: Option<&str>,
+    ) -> Result<Option<OidcConfig>, ConfigError> {
+        build_oidc(
+            operator_role,
+            issuer,
+            client_id,
+            secret_file,
+            allowlist_file,
+            redirect_url,
+            proxy_url,
+        )
+    }
+
+    #[test]
+    fn oidc_absent_by_default() {
+        let outcome = oidc_build(true, None, None, None, None, None, None).unwrap();
+        assert!(outcome.is_none());
+    }
+
+    #[test]
+    fn oidc_partial_config_refuses() {
+        let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
+        let outcome = oidc_build(
+            true,
+            Some(OIDC_ISSUER),
+            Some("client-one"),
+            None,
+            Some(&files.allowlist),
+            Some(OIDC_REDIRECT),
+            Some(OIDC_PROXY),
+        );
+        assert!(
+            matches!(outcome, Err(ConfigError::Invalid(_))),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn oidc_without_operator_role_refuses() {
+        let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
+        let outcome = oidc_build(
+            false,
+            Some(OIDC_ISSUER),
+            Some("client-one"),
+            Some(&files.secret),
+            Some(&files.allowlist),
+            Some(OIDC_REDIRECT),
+            Some(OIDC_PROXY),
+        );
+        assert!(
+            matches!(outcome, Err(ConfigError::Invalid(_))),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn oidc_happy_path_parses() {
+        let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
+        let config = oidc_build(
+            true,
+            Some(OIDC_ISSUER),
+            Some("client-one"),
+            Some(&files.secret),
+            Some(&files.allowlist),
+            Some(OIDC_REDIRECT),
+            Some(OIDC_PROXY),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.issuer, OIDC_ISSUER);
+        assert_eq!(config.client_id, "client-one");
+        assert_eq!(config.client_secret, b"client-secret-0123456789");
+        assert_eq!(config.allowlist.len(), 2);
+        assert!(
+            config
+                .allowlist
+                .contains(&(OIDC_ISSUER.to_owned(), "subject-alice".to_owned()))
+        );
+        assert_eq!(config.redirect_url, OIDC_REDIRECT);
+        assert_eq!(config.proxy_url.as_deref(), Some(OIDC_PROXY));
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("client-secret-0123456789"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    #[test]
+    fn oidc_url_shapes_refuse() {
+        let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
+        for (issuer, redirect, proxy) in [
+            ("http://issuer.example.test", OIDC_REDIRECT, OIDC_PROXY),
+            (
+                "https://issuer.example.test/x?q=1",
+                OIDC_REDIRECT,
+                OIDC_PROXY,
+            ),
+            (
+                "https://user@issuer.example.test",
+                OIDC_REDIRECT,
+                OIDC_PROXY,
+            ),
+            (
+                "https://issuer.example.test#frag",
+                OIDC_REDIRECT,
+                OIDC_PROXY,
+            ),
+            (
+                OIDC_ISSUER,
+                "http://operator.example.test/callback",
+                OIDC_PROXY,
+            ),
+            (OIDC_ISSUER, OIDC_REDIRECT, "https://127.0.0.1:8888"),
+            (OIDC_ISSUER, OIDC_REDIRECT, "http://127.0.0.1:8888/proxy"),
+            (OIDC_ISSUER, OIDC_REDIRECT, "http://user@127.0.0.1:8888"),
+            (OIDC_ISSUER, OIDC_REDIRECT, "http://"),
+            (OIDC_ISSUER, OIDC_REDIRECT, "not a url"),
+        ] {
+            let outcome = oidc_build(
+                true,
+                Some(issuer),
+                Some("client-one"),
+                Some(&files.secret),
+                Some(&files.allowlist),
+                Some(redirect),
+                Some(proxy),
+            );
+            assert!(outcome.is_err(), "{issuer} {redirect} {proxy}");
+        }
+    }
+
+    #[test]
+    fn oidc_client_id_and_secret_refuse() {
+        let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
+        for client_id in ["", "has space", "has\ttab", &"x".repeat(257)] {
+            let outcome = oidc_build(
+                true,
+                Some(OIDC_ISSUER),
+                Some(client_id),
+                Some(&files.secret),
+                Some(&files.allowlist),
+                Some(OIDC_REDIRECT),
+                Some(OIDC_PROXY),
+            );
+            assert!(outcome.is_err(), "{client_id:?}");
+        }
+        for secret in ["/nonexistent/secret", ""] {
+            let outcome = oidc_build(
+                true,
+                Some(OIDC_ISSUER),
+                Some("client-one"),
+                Some(secret),
+                Some(&files.allowlist),
+                Some(OIDC_REDIRECT),
+                Some(OIDC_PROXY),
+            );
+            assert!(outcome.is_err(), "{secret:?}");
+        }
+        let short = OidcFiles::write(b"tiny", &oidc_allowlist());
+        let outcome = oidc_build(
+            true,
+            Some(OIDC_ISSUER),
+            Some("client-one"),
+            Some(&short.secret),
+            Some(&short.allowlist),
+            Some(OIDC_REDIRECT),
+            Some(OIDC_PROXY),
+        );
+        assert!(outcome.is_err(), "short secret must refuse");
+    }
+
+    #[test]
+    fn oidc_allowlist_shapes_refuse() {
+        let files = OidcFiles::write(b"client-secret-0123456789", &oidc_allowlist());
+        let foreign = "https://other.example.test subject-x\n".to_owned();
+        let three = format!("{OIDC_ISSUER} subject-x extra\n");
+        let one = "subject-only\n".to_owned();
+        let oversized = format!("{OIDC_ISSUER} {}\n", "s".repeat(257));
+        let mut many = String::new();
+        for index in 0..=MAX_ALLOWLIST_ENTRIES {
+            use std::fmt::Write as _;
+            writeln!(many, "{OIDC_ISSUER} subject-{index}").unwrap();
+        }
+        for body in [
+            "",
+            "# only a comment\n",
+            foreign.as_str(),
+            three.as_str(),
+            one.as_str(),
+            oversized.as_str(),
+            many.as_str(),
+        ] {
+            let candidate = OidcFiles::write(b"client-secret-0123456789", body);
+            let outcome = oidc_build(
+                true,
+                Some(OIDC_ISSUER),
+                Some("client-one"),
+                Some(&files.secret),
+                Some(&candidate.allowlist),
+                Some(OIDC_REDIRECT),
+                Some(OIDC_PROXY),
+            );
+            assert!(outcome.is_err(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn oidc_allowlist_tolerates_comments_and_blank_lines() {
+        let body = format!("# operators\n\n{OIDC_ISSUER} subject-alice\n   \n# end\n");
+        let files = OidcFiles::write(b"client-secret-0123456789", &body);
+        let config = oidc_build(
+            true,
+            Some(OIDC_ISSUER),
+            Some("client-one"),
+            Some(&files.secret),
+            Some(&files.allowlist),
+            Some(OIDC_REDIRECT),
+            Some(OIDC_PROXY),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.allowlist.len(), 1);
     }
 }

@@ -31,10 +31,61 @@
 #   RATAHQ_SHELL_OPERATOR_TOKEN_FILE  one random operator bearer, 16..4096 bytes
 #                                     (for example: openssl rand -hex 32 > operator-token)
 #
+# Optional SSO (all-or-nothing; boot refuses a partial set):
+#   RATAHQ_SHELL_OIDC_ISSUER            provider issuer URL, https, exact
+#   RATAHQ_SHELL_OIDC_CLIENT_ID         OAuth client id
+#   RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE  client secret file, 8..4096 bytes, mode 0600
+#   RATAHQ_SHELL_OIDC_ALLOWLIST_FILE      `issuer subject` pairs, mode 0600
+#   RATAHQ_SHELL_OIDC_REDIRECT_URL         exact registered callback URL, https
+#   RATAHQ_SHELL_OIDC_EGRESS_PROXY         proxy URL, http://oidc-egress:8888
+# Plus RATAHQ_OIDC_EGRESS_HOSTS (space-separated provider hosts) for the proxy.
+#
 # Recreate this service whenever `ratahq` is recreated: a shared network namespace does not follow
 # a replaced container.
 
 services:
+  # IdP egress proxy for operator SSO. The console process cannot reach the
+  # internet (backend is internal and network_mode cannot join more
+  # networks), so OIDC Discovery, token exchange, and JWKS fetch traverse
+  # this proxy as opaque CONNECT tunnels to port 443 of the exact hostnames
+  # in RATAHQ_OIDC_EGRESS_HOSTS (deny-by-default; empty means deny all).
+  # Only backend peers can reach the listener (no published ports); the
+  # destination whitelist is the real boundary, the client subnet list is
+  # defense in depth. See oidc-egress.md.
+  oidc-egress:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: oidc-egress
+    image: ${RATAHQ_OIDC_EGRESS_IMAGE:-ratahq-oidc-egress:development}
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    cpus: 0.5
+    pids_limit: 64
+    tmpfs:
+      - /run/tinyproxy:rw,nosuid,nodev,size=1m,uid=65532,gid=65532
+    networks:
+      - backend
+      - oidc-egress
+    environment:
+      RATAHQ_OIDC_EGRESS_HOSTS: ${RATAHQ_OIDC_EGRESS_HOSTS:-}
+      RATAHQ_OIDC_EGRESS_ALLOW: ${RATAHQ_OIDC_EGRESS_ALLOW:-172.16.0.0/12 10.0.0.0/8 192.168.0.0/16}
+      RATAHQ_OIDC_EGRESS_PORT: "8888"
+    healthcheck:
+      # Daemon alive plus listener answering HTTP; independent of the filter
+      # content (a bare GET / is itself filter-refused, which still proves
+      # the proxy is up and filtering).
+      test: ["CMD-SHELL", "kill -0 \"$(cat /run/tinyproxy/tinyproxy.pid)\" && curl --silent --output /dev/null http://127.0.0.1:8888/"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
   shell-operator:
     build:
       context: ../..
@@ -63,19 +114,34 @@ services:
       RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL: /run/secrets/ratahq-shell/contribution-credential.json
       RATAHQ_SHELL_DEMO_ROUTES: disabled
       RATAHQ_EDGE_ROOT: /run/config/ratahq-shell/edge-root.crt
+      RATAHQ_SHELL_OIDC_ISSUER: ${RATAHQ_SHELL_OIDC_ISSUER:-}
+      RATAHQ_SHELL_OIDC_CLIENT_ID: ${RATAHQ_SHELL_OIDC_CLIENT_ID:-}
+      RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE: ${RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE:+/run/secrets/ratahq-shell/oidc-client-secret}
+      RATAHQ_SHELL_OIDC_ALLOWLIST_FILE: ${RATAHQ_SHELL_OIDC_ALLOWLIST_FILE:+/run/secrets/ratahq-shell/oidc-allowlist}
+      RATAHQ_SHELL_OIDC_REDIRECT_URL: ${RATAHQ_SHELL_OIDC_REDIRECT_URL:-}
+      RATAHQ_SHELL_OIDC_EGRESS_PROXY: ${RATAHQ_SHELL_OIDC_EGRESS_PROXY:-}
     volumes:
       - ${RATAHQ_SHELL_OPERATOR_CREDENTIAL:?set RATAHQ_SHELL_OPERATOR_CREDENTIAL to the 0600 manager credential}:/run/secrets/ratahq-shell/credential.json:ro
       - ${RATAHQ_SHELL_OPERATOR_TOKEN_FILE:?set RATAHQ_SHELL_OPERATOR_TOKEN_FILE to the 0600 operator token file}:/run/secrets/ratahq-shell/operator-token:ro
       - ${RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL:?set RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL to the 0600 workload credential for contribution reads}:/run/secrets/ratahq-shell/contribution-credential.json:ro
       - ./runtime/edge-root.crt:/run/config/ratahq-shell/edge-root.crt:ro
+      - ${RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE:-/dev/null}:/run/secrets/ratahq-shell/oidc-client-secret:ro
+      - ${RATAHQ_SHELL_OIDC_ALLOWLIST_FILE:-/dev/null}:/run/secrets/ratahq-shell/oidc-allowlist:ro
     depends_on:
       ratahq:
         condition: service_healthy
       caddy:
         condition: service_started
+      oidc-egress:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8890/healthz"]
       interval: 10s
       timeout: 3s
       retries: 12
       start_period: 10s
+
+networks:
+  # Egress-only lane for the IdP proxy: only oidc-egress joins it, and the
+  # proxy's listener is reachable solely from the backend side.
+  oidc-egress:

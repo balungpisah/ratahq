@@ -8,7 +8,7 @@ server, or proxy.
 
 The host (`cx23`: 2 vCPU, 4 GB, no swap) is small, so every service declares a memory and PID
 ceiling (API 1 GiB, PostgreSQL 1 GiB, Prometheus 512 MiB, Caddy 256 MiB, shell 256 MiB,
-Alertmanager 128 MiB; ~3.1 GB in total). Every container runs with a read-only root filesystem,
+Alertmanager 128 MiB, oidc-egress 64 MiB; ~3.2 GB in total). Every container runs with a read-only root filesystem,
 `no-new-privileges` and all capabilities dropped. PostgreSQL adds back only the five its
 entrypoint's root→`postgres` handoff needs (`CHOWN`, `DAC_READ_SEARCH`, `FOWNER`, `SETGID`,
 `SETUID`); Caddy runs as uid 65533 and binds 80/443 through the per-container
@@ -213,6 +213,32 @@ per-IP rate-limited (burst 5, one per minute), and cookie-authenticated writes s
 per-session CSRF token. Scripts keep using the `Authorization: Bearer` header, which the
 operator gate still accepts.
 
+Single sign-on (optional) adds a sign-in button beside the token form. The shell
+speaks generic OpenID Connect (authorization code plus PKCE) to the configured
+issuer; provider traffic traverses the `oidc-egress` allowlist proxy (see
+`oidc-egress.md`), because the console process has no internet egress. Six
+variables enable it, all-or-nothing, and boot refuses a partial set:
+
+```sh
+RATAHQ_SHELL_OIDC_ISSUER=https://accounts.google.com
+RATAHQ_SHELL_OIDC_CLIENT_ID=<oauth-client-id>
+RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE=/secure/path/oidc-client-secret
+RATAHQ_SHELL_OIDC_ALLOWLIST_FILE=/secure/path/oidc-allowlist
+RATAHQ_SHELL_OIDC_REDIRECT_URL=https://operator.<development-host>/operator/oidc/callback
+RATAHQ_SHELL_OIDC_EGRESS_PROXY=http://oidc-egress:8888
+```
+
+The secret and allowlist files are mode 0600. The allowlist holds one
+`issuer subject` pair per line (`#` comments allowed); every line's issuer
+must equal `RATAHQ_SHELL_OIDC_ISSUER`, and subjects outside it are refused
+after a successful provider login. The redirect URL must match the OAuth
+client's registered callback exactly, and the proxy's
+`RATAHQ_OIDC_EGRESS_HOSTS` must list the provider's hosts (for Google:
+`accounts.google.com oauth2.googleapis.com openidconnect.googleapis.com
+www.googleapis.com`). Successful SSO mints the standard session cookie;
+token login and the tunnel fallback keep working, including while the
+provider is unreachable.
+
 Persist both paths in `.env` (like `RATAHQ_SHELL_CREDENTIAL`) so later compose invocations do not
 need them inline. The `shell-operator` image builds from the repository root, so sync `Dockerfile`
 and `engine/` to the host before building — the deployment checkout is a file copy, not a clone.
@@ -363,14 +389,16 @@ to exercise authentication, API locking, domain decoding and the pinned-TLS edge
 ## Rolling a new image
 
 The host holds only `deploy/` and `scripts/development/`, not a checkout, and has no swap, so the
-images are built elsewhere for `linux/amd64` and shipped by digest-preserving save/load. Two
-images roll together: the runtime (`ratahq:development`, default target) and the demo shell
-(`ratahq-shell:development`, target `shell`).
+images are built elsewhere for `linux/amd64` and shipped by digest-preserving save/load. Three
+images roll together: the runtime (`ratahq:development`, default target), the demo shell
+(`ratahq-shell:development`, target `shell`), and the IdP egress proxy
+(`ratahq-oidc-egress:development`, target `oidc-egress`; see `oidc-egress.md`).
 
 ```sh
 docker buildx build --platform linux/amd64 -t ratahq:development --load .
 docker buildx build --platform linux/amd64 --target shell -t ratahq-shell:development --load .
-docker save ratahq:development ratahq-shell:development | gzip -1 | ssh -i <key> sabrang@<host> 'gunzip | docker load'
+docker buildx build --platform linux/amd64 --target oidc-egress -t ratahq-oidc-egress:development --load .
+docker save ratahq:development ratahq-shell:development ratahq-oidc-egress:development | gzip -1 | ssh -i <key> sabrang@<host> 'gunzip | docker load'
 rsync -a --exclude=runtime/ --exclude=.env --exclude='*.example' \
   deploy/development deploy/observability deploy/sql sabrang@<host>:/opt/sabrang/ratahq/deploy/
 rsync -a scripts/development/ sabrang@<host>:/opt/sabrang/ratahq/scripts/development/

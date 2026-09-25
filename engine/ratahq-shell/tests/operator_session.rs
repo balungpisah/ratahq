@@ -36,6 +36,7 @@ async fn spawn_shell(management: Option<String>) -> String {
         operator_token,
         contribution_credential,
         http_timeout: Duration::from_secs(3),
+        oidc: None,
     };
     let state = tokio::task::spawn_blocking(move || {
         ShellState::from_config_with(&config, DemoRoutes::Disabled)
@@ -220,6 +221,21 @@ async fn get_session_returns_csrf_for_live_cookie() {
         .await
         .unwrap();
     assert_eq!(naked.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn get_session_401_carries_sso_availability() {
+    // OIDC is disabled in this harness: the flag reads false.
+    let shell = spawn_shell(Some(DEAD_UPSTREAM.to_owned())).await;
+    let response = client()
+        .get(format!("{shell}/operator/session"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "invalid-token");
+    assert_eq!(body["sso_available"], false);
 }
 
 #[tokio::test]

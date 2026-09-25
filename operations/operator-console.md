@@ -40,6 +40,27 @@ endpoint reference in [`engine/ratahq-shell/README.md`](../engine/ratahq-shell/R
   any operation id to refresh its last observed state.
 - Dispute reads are read-only and journal nothing beyond the activity-feed request line.
 
+## Single sign-on (optional)
+
+Beside the token form, the gate can offer provider sign-in. The shell speaks
+generic OpenID Connect (authorization code plus PKCE) to one configured issuer;
+on callback it validates the ID token (issuer, audience, signature over fresh
+JWKS, expiry, nonce), checks the (`issuer`, `subject`) allowlist, and mints
+the standard session cookie. Setup lives in `deploy/development/README.md`
+(operator console section): six variables, all-or-nothing, plus the provider
+hosts for the `oidc-egress` allowlist proxy (see
+`deploy/development/oidc-egress.md`), which carries all provider traffic
+because the console process has no internet egress.
+
+Custody matches the token file: the client secret and allowlist are mode-0600
+host files readable by uid 65532. The redirect URL must equal the OAuth
+client's registered callback exactly, or every login fails closed at the
+provider. Unknown subjects fail closed after a successful provider login
+(`403` page, no session). SSO shares the token login's per-IP limiter, and
+token login plus the tunnel fallback keep working while the provider is
+unreachable. To disable SSO, unset the six variables and recreate
+`shell-operator`; the button disappears and the routes answer 404.
+
 ## Rotation
 
 Replace the token file and recreate `shell-operator` (paths and commands in
@@ -48,7 +69,9 @@ login rate limiter, so rotation also recovers a tripped limiter or a suspected s
 theft. There is no per-session server-side revocation list beyond logout and restart.
 The contribution credential (workload file for dispute reads) rotates the same way:
 replace the file, recreate the service. Sessions are unaffected by credential rotation
-except through the recreation that applies it.
+except through the recreation that applies it. The OIDC client secret and allowlist
+rotate identically (replace file, recreate); rotation also ends SSO and token
+sessions alike, since both live in the same memory table.
 
 ## Lockout recovery
 

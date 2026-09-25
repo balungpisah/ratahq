@@ -69,6 +69,8 @@ OPERATOR_ROUTES = (
     ("GET", "/operator/registration-requests/{request_id}"),
     ("POST", "/operator/registration-requests/{request_id}/approve"),
     ("POST", "/operator/registration-requests/{request_id}/refuse"),
+    ("GET", "/operator/oidc/login"),
+    ("GET", "/operator/oidc/callback"),
 )
 # Concrete operator paths denied on the API and demo sites.
 OPERATOR_DENY_PATHS = (
@@ -88,6 +90,8 @@ OPERATOR_DENY_PATHS = (
     "/operator/registration-requests/contract-id",
     "/operator/registration-requests/contract-id/approve",
     "/operator/registration-requests/contract-id/refuse",
+    "/operator/oidc/login",
+    "/operator/oidc/callback",
 )
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
 
@@ -649,6 +653,9 @@ def http_caddy_contract() -> None:
             ("POST", "/operator/registration-requests", b"{}"),
             ("GET", "/operator/registration-requests/x/approve", None),
             ("GET", "/operator/registration-requests/x/refuse", None),
+            ("POST", "/operator/oidc/login", b"{}"),
+            ("DELETE", "/operator/oidc/login", None),
+            ("POST", "/operator/oidc/callback?code=x&state=y", b"{}"),
             ("GET", "/metrics", None),
             ("GET", "/api/v1/token", None),
             ("POST", "/api/v1/token", b"{}"),
