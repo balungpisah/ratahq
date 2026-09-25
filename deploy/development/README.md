@@ -103,6 +103,11 @@ in the cloud. The shell edge forwards only:
 
 - `GET /`, `/static/*` (the shell serves `app.js` and `app.css`), `/healthz`, and `/readyz`;
 - `GET /join` and `POST /join/requests` (self-service filing; the shell serves `join.js`);
+- `GET /consumer`, `GET /consumer/config` (approved-consumer console; the shell serves
+  `consumer.js`; both pages share the wrapped `/static/noble-ed25519.js` bundle);
+- `POST /consumer/verify`, `/consumer/typed-claims`, `/consumer/lifecycle-events`,
+  `/consumer/projection`, `/consumer/dispute-state` (one caller-signed assertion per call,
+  exchanged once);
 - `POST /demo/contribution/typed-claims`;
 - `POST /demo/contribution/lifecycle-events`;
 - `GET /demo/contribution/claims/{claim_id}/dispute-state`;

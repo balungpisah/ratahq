@@ -124,7 +124,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 
 	@browser_read {
 		method GET
-		path / /join /static/* /healthz /readyz
+		path / /join /consumer /consumer/config /static/* /healthz /readyz
 	}
 	handle @browser_read {
 		reverse_proxy shell:8890
@@ -154,6 +154,16 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path /join/requests
 	}
 	handle @join_filing {
+		reverse_proxy shell:8890
+	}
+
+	# Approved-consumer actions. Each carries a caller-signed assertion the
+	# shell exchanges once; the demo limiter and body cap still apply.
+	@consumer_api {
+		method POST
+		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state
+	}
+	handle @consumer_api {
 		reverse_proxy shell:8890
 	}
 

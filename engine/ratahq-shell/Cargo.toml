@@ -32,6 +32,8 @@ ratahq-api = { path = "../ratahq-api" }
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 # Mock-OP test JWT minting only; all already ride the lockfile via openidconnect.
 base64 = "0.22"
+# Browser-signing interop: verify page-signed assertions the service would see.
+ed25519-dalek.workspace = true
 hmac = "0.12"
 rand = "0.8"
 rsa = "0.9"

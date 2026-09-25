@@ -4,7 +4,8 @@
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use ratahq_consumer_client::{
-    ConsumerClient, Credential, Error as ClientError, validate_origin, validate_token_audience_for,
+    AssertionBearer, ConsumerClient, Credential, Error as ClientError, validate_origin,
+    validate_token_audience_for,
 };
 use subtle::ConstantTimeEq;
 
@@ -276,6 +277,13 @@ impl ShellConfig {
             self.http_timeout,
         )
         .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_BASE_URL"))
+    }
+
+    /// Exchange for browser-supplied consumer assertions. Holds no credential;
+    /// each call exchanges the supplied assertion exactly once.
+    pub fn assertion_bearer(&self) -> Result<AssertionBearer, ConfigError> {
+        AssertionBearer::new(&self.base_url, self.http_timeout)
+            .map_err(|error| client_config_error(&error, "RATAHQ_SHELL_BASE_URL"))
     }
 
     /// Upstream client for the management origin over the SSH tunnel. The

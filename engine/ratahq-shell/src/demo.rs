@@ -159,7 +159,7 @@ pub(crate) async fn passport_projection(
 }
 
 /// Refusals are boxed: a `Response` is large and the success path must stay cheap.
-fn parse_json<T: DeserializeOwned>(
+pub(crate) fn parse_json<T: DeserializeOwned>(
     headers: &HeaderMap,
     body: &[u8],
     request_id: &RequestId,
@@ -182,7 +182,10 @@ fn parse_json<T: DeserializeOwned>(
     })
 }
 
-fn idempotency_key(value: Option<String>, request_id: &RequestId) -> Result<String, Box<Response>> {
+pub(crate) fn idempotency_key(
+    value: Option<String>,
+    request_id: &RequestId,
+) -> Result<String, Box<Response>> {
     match value {
         Some(key) if valid_idempotency_key(&key) => Ok(key),
         Some(_) => Err(Box::new(problem_response(
@@ -202,7 +205,7 @@ fn idempotency_key(value: Option<String>, request_id: &RequestId) -> Result<Stri
     }
 }
 
-fn capacity_problem(request_id: &RequestId) -> Response {
+pub(crate) fn capacity_problem(request_id: &RequestId) -> Response {
     problem_response(
         StatusCode::SERVICE_UNAVAILABLE,
         "dependency-unavailable",
@@ -211,7 +214,7 @@ fn capacity_problem(request_id: &RequestId) -> Response {
     )
 }
 
-fn upstream_response(
+pub(crate) fn upstream_response(
     result: Result<
         Result<serde_json::Value, ratahq_consumer_client::Error>,
         tokio::task::JoinError,

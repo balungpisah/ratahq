@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use ratahq_consumer_client::{ConsumerClient, load_edge_roots};
+use ratahq_consumer_client::{AssertionBearer, ConsumerClient, load_edge_roots};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
@@ -45,6 +45,8 @@ static OPERATOR_HTML: &str = include_str!("../static/operator.html");
 static OPERATOR_JS: &str = include_str!("../static/operator.js");
 static JOIN_HTML: &str = include_str!("../static/join.html");
 static JOIN_JS: &str = include_str!("../static/join.js");
+static CONSUMER_HTML: &str = include_str!("../static/consumer.html");
+static CONSUMER_JS: &str = include_str!("../static/consumer.js");
 static NOBLE_ED25519_JS: &str = include_str!("../static/vendor/noble-ed25519-1.2.6.js");
 
 /// Shared process state. Cheap to clone; constructed once at boot.
@@ -59,6 +61,7 @@ struct StateInner {
     client_id: String,
     key_id: String,
     public_client: Arc<ConsumerClient>,
+    assertion_bearer: Arc<AssertionBearer>,
     management_client: Option<Arc<ConsumerClient>>,
     contribution_client: Option<Arc<ConsumerClient>>,
     operator_token: Option<Vec<u8>>,
@@ -98,6 +101,7 @@ impl ShellState {
         trusted_proxy: TrustedProxy,
     ) -> Result<Self, &'static str> {
         let public_client = Arc::new(config.public_client().map_err(client_refusal)?);
+        let assertion_bearer = Arc::new(config.assertion_bearer().map_err(client_refusal)?);
         let management_client = config
             .management_client()
             .transpose()
@@ -143,6 +147,7 @@ impl ShellState {
                 client_id: config.client_id.clone(),
                 key_id: config.key_id.clone(),
                 public_client,
+                assertion_bearer,
                 management_client,
                 contribution_client,
                 operator_token: config.operator_token.clone(),
@@ -183,6 +188,9 @@ impl ShellState {
     }
     pub fn public_client(&self) -> Arc<ConsumerClient> {
         Arc::clone(&self.inner.public_client)
+    }
+    pub fn assertion_client(&self) -> Arc<AssertionBearer> {
+        Arc::clone(&self.inner.assertion_bearer)
     }
     pub fn management_client(&self) -> Option<Arc<ConsumerClient>> {
         self.inner.management_client.as_ref().map(Arc::clone)
@@ -362,6 +370,24 @@ pub fn build_router(state: ShellState) -> axum::Router {
             join_rate_limit,
         ));
 
+    // Approved-consumer actions over caller-signed assertions. Same demo
+    // limiter and body cap as the workbench proxy: public, per-IP, bounded.
+    let consumer_routes = axum::Router::new()
+        .route("/config", get(crate::consumer::config))
+        .route("/verify", post(crate::consumer::verify))
+        .route("/typed-claims", post(crate::consumer::submit_claim))
+        .route(
+            "/lifecycle-events",
+            post(crate::consumer::submit_lifecycle_event),
+        )
+        .route("/projection", post(crate::consumer::projection))
+        .route("/dispute-state", post(crate::consumer::dispute_state))
+        .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            demo_rate_limit,
+        ));
+
     let mut router = axum::Router::new()
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
@@ -374,10 +400,13 @@ pub fn build_router(state: ShellState) -> axum::Router {
         router = router
             .route("/", get(index))
             .route("/join", get(join_page))
+            .route("/consumer", get(consumer_page))
             .route("/static/join.js", get(join_js))
+            .route("/static/consumer.js", get(consumer_js))
             .route("/static/noble-ed25519.js", get(noble_ed25519_js))
             .nest("/demo", demo_routes)
-            .nest("/join", join_routes);
+            .nest("/join", join_routes)
+            .nest("/consumer", consumer_routes);
     }
     router
         .fallback(fallback)
@@ -466,10 +495,44 @@ async fn join_js() -> Response {
     response
 }
 
-/// Vendored noble-ed25519 bundle for in-page key generation. Pinned and hash-recorded; see
+/// The approved-consumer console document. Served only with demo routes, next
+/// to the join surface it continues.
+async fn consumer_page() -> Response {
+    let mut response = (StatusCode::OK, CONSUMER_HTML).into_response();
+    set_content_type(&mut response, "text/html; charset=utf-8");
+    response
+}
+
+async fn consumer_js() -> Response {
+    let mut response = (StatusCode::OK, CONSUMER_JS).into_response();
+    set_content_type(&mut response, "application/javascript; charset=utf-8");
+    response
+}
+
+/// Vendored noble-ed25519 bundle for in-page key handling. Pinned and hash-recorded; see
 /// `static/vendor/README.md`.
+///
+/// The bundle is bare CommonJS: it fills a free `exports` binding at load and
+/// reads it back at every call (`exports.utils.sha512`), so `exports` must
+/// exist as a lasting global — a page shim that deletes it breaks signing,
+/// and any inline shim is blocked by `script-src 'self'` regardless. The wrap
+/// below is the whole shim: the prelude keeps the bundle's own `"use strict"`
+/// first so its directive prologue survives, and the postlude publishes the
+/// filled object where the pages expect it.
+const NOBLE_PRELUDE: &str = "\"use strict\";\nvar exports = {};\n";
+const NOBLE_POSTLUDE: &str = "\n;window.nobleEd25519 = exports;\n";
+
+static NOBLE_WRAPPED_JS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let mut wrapped =
+        Vec::with_capacity(NOBLE_PRELUDE.len() + NOBLE_ED25519_JS.len() + NOBLE_POSTLUDE.len());
+    wrapped.extend_from_slice(NOBLE_PRELUDE.as_bytes());
+    wrapped.extend_from_slice(NOBLE_ED25519_JS.as_bytes());
+    wrapped.extend_from_slice(NOBLE_POSTLUDE.as_bytes());
+    wrapped
+});
+
 async fn noble_ed25519_js() -> Response {
-    let mut response = (StatusCode::OK, NOBLE_ED25519_JS).into_response();
+    let mut response = (StatusCode::OK, NOBLE_WRAPPED_JS.clone()).into_response();
     set_content_type(&mut response, "application/javascript; charset=utf-8");
     response
 }
@@ -668,7 +731,11 @@ fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
 
 /// Documents get the document CSP; everything under `/operator/` is JSON and keeps the API CSP.
 fn is_document_path(path: &str) -> bool {
-    path == "/" || path == "/operator" || path == "/join" || path.starts_with("/static/")
+    path == "/"
+        || path == "/operator"
+        || path == "/join"
+        || path == "/consumer"
+        || path.starts_with("/static/")
 }
 
 #[cfg(test)]

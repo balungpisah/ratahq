@@ -34,6 +34,7 @@ SHELL_ROUTES = (
     ("GET", "/static/app.js"),
     ("GET", "/static/app.css"),
     ("GET", "/static/join.js"),
+    ("GET", "/static/consumer.js"),
     ("GET", "/static/noble-ed25519.js"),
     ("GET", "/healthz"),
     ("GET", "/readyz"),
@@ -42,6 +43,13 @@ SHELL_ROUTES = (
     ("GET", "/demo/contribution/claims/{claim_id}/dispute-state"),
     ("GET", "/demo/passport/subjects/{subject}/projection"),
     ("POST", "/join/requests"),
+    ("GET", "/consumer"),
+    ("GET", "/consumer/config"),
+    ("POST", "/consumer/verify"),
+    ("POST", "/consumer/typed-claims"),
+    ("POST", "/consumer/lifecycle-events"),
+    ("POST", "/consumer/projection"),
+    ("POST", "/consumer/dispute-state"),
 )
 # Source of truth: the same build_router, operator side. The operator site forwards
 # only the console document, its two static assets, probes, and /operator/* JSON.

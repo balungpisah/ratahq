@@ -9,7 +9,7 @@
 use std::{
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -34,6 +34,7 @@ const OPAQUE_CLAIM_ID: &str = "example://member/alex/event/3";
 struct MockState {
     mgmt_hits: Arc<AtomicUsize>,
     token_hits: Arc<AtomicUsize>,
+    exchanged: Arc<Mutex<Vec<(String, String)>>>,
     problem_mode: bool,
     readiness_hits: Arc<AtomicUsize>,
 }
@@ -243,10 +244,24 @@ fn mock_router(state: MockState) -> Router {
     Router::new()
         .route(
             "/api/v1/token",
-            post(move || {
+            post(move |body: axum::body::Bytes| {
                 let token_state = token_state.clone();
                 async move {
                     token_state.token_hits.fetch_add(1, Ordering::SeqCst);
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    if let (Some(client_id), Some(assertion)) = (
+                        parsed.get("client_id").and_then(|id| id.as_str()),
+                        parsed
+                            .get("client_assertion")
+                            .and_then(|assertion| assertion.as_str()),
+                    ) {
+                        token_state
+                            .exchanged
+                            .lock()
+                            .unwrap()
+                            .push((client_id.to_owned(), assertion.to_owned()));
+                    }
                     token().await.into_response()
                 }
             }),
@@ -276,6 +291,7 @@ struct Fixture {
     mgmt_hits: Arc<AtomicUsize>,
     mgmt_op_hits: Arc<AtomicUsize>,
     token_hits: Arc<AtomicUsize>,
+    exchanged: Arc<Mutex<Vec<(String, String)>>>,
     readiness_hits: Arc<AtomicUsize>,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -295,10 +311,12 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
     let mgmt_hits = Arc::new(AtomicUsize::new(0));
     let mgmt_op_hits = Arc::new(AtomicUsize::new(0));
     let token_hits = Arc::new(AtomicUsize::new(0));
+    let exchanged = Arc::new(Mutex::new(Vec::new()));
     let readiness_hits = Arc::new(AtomicUsize::new(0));
     let mock_state = MockState {
         mgmt_hits: Arc::clone(&mgmt_hits),
         token_hits: Arc::clone(&token_hits),
+        exchanged: Arc::clone(&exchanged),
         problem_mode,
         readiness_hits: Arc::clone(&readiness_hits),
     };
@@ -448,6 +466,7 @@ async fn fixture_named(problem_mode: bool, with_management: bool, name: &str) ->
         mgmt_hits,
         mgmt_op_hits,
         token_hits,
+        exchanged,
         readiness_hits,
         _tasks: vec![mock_task, mgmt_task, shell_task],
     }
@@ -981,6 +1000,244 @@ async fn join_filing_is_strictly_rate_limited() {
     assert_eq!(problem["code"], "operation-capacity-exhausted");
 }
 
+const CONSUMER_ASSERTION_ONE: &str = "aGVhZGVy.Y2xhaW1zLW9uZQ.c2lnbmF0dXJlLW9uZQ";
+const CONSUMER_ASSERTION_TWO: &str = "aGVhZGVy.Y2xhaW1zLXR3bw.c2lnbmF0dXJlLXR3bw";
+
+#[tokio::test]
+async fn consumer_config_serves_token_audience() {
+    let fx = fixture(false, false).await;
+    let response = client()
+        .get(format!("{}/consumer/config", fx.shell_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(
+        body["token_audience"],
+        "https://ratahq.internal/api/v1/token"
+    );
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn consumer_page_and_script_serve_with_document_csp() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    for (path, content_type, marker) in [
+        ("/consumer", "text/html", "Act as your client."),
+        (
+            "/static/consumer.js",
+            "application/javascript",
+            "nobleEd25519",
+        ),
+    ] {
+        let response = http
+            .get(format!("{}{path}", fx.shell_base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with(content_type),
+            "{path}"
+        );
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            "{path}"
+        );
+        let text = response.text().await.unwrap();
+        assert!(text.contains(marker), "{path} carries {marker}");
+    }
+}
+
+#[tokio::test]
+async fn consumer_verify_exchanges_once_and_returns_metadata_only() {
+    let fx = fixture(false, false).await;
+    let response = client()
+        .post(format!("{}/consumer/verify", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "consumer-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert!(body["expires_at"].is_u64());
+    assert_eq!(body["scope"], serde_json::json!(["trust-submit"]));
+    assert!(
+        body.get("access_token").is_none(),
+        "grant carries expiry and scope alone"
+    );
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 1);
+    let exchanged = fx.exchanged.lock().unwrap();
+    assert_eq!(
+        exchanged.as_slice(),
+        &[("consumer-one".to_owned(), CONSUMER_ASSERTION_ONE.to_owned())],
+        "exactly one exchange of the supplied assertion"
+    );
+    assert_eq!(fx.mgmt_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn consumer_submit_exchanges_one_assertion_per_call_without_reuse() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    for assertion in [CONSUMER_ASSERTION_ONE, CONSUMER_ASSERTION_TWO] {
+        let response = http
+            .post(format!("{}/consumer/typed-claims", fx.shell_base))
+            .json(&serde_json::json!({
+                "client_id": "consumer-one",
+                "client_assertion": assertion,
+                "claim": {"signal_type": "community:appreciation/v1"},
+                "expected_participation_epoch": 1,
+                "owner_presentation_grant_id": "owner-grant-consumer-00001"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let key = response.headers()["idempotency-key"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(key.len(), 32, "generated key is echoed in the header");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["result"]["operation_id"], OP_ID);
+    }
+    // Two actions, two distinct assertions, two exchanges: nothing cached, nothing retried.
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 2);
+    let exchanged = fx.exchanged.lock().unwrap();
+    assert_eq!(exchanged.len(), 2);
+    assert_eq!(exchanged[0].1, CONSUMER_ASSERTION_ONE);
+    assert_eq!(exchanged[1].1, CONSUMER_ASSERTION_TWO);
+    assert_eq!(fx.mgmt_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn consumer_lifecycle_projection_and_dispute_round_trip() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    let upstream_request = serde_json::json!({
+        "event": {
+            "event_id": "event-consumer-0001",
+            "target_claim_id": "claim-consumer-0001",
+            "kind": "Dispute",
+            "actor": "subject-demo-alex",
+            "reason": "consumer requested review",
+            "occurred_at_unix_seconds": 1788609600_u64,
+            "replacement_claim_id": null
+        }
+    });
+    let response = http
+        .post(format!("{}/consumer/lifecycle-events", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "consumer-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "event": upstream_request,
+            "expected_participation_epoch": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["received"], upstream_request);
+    assert_eq!(body["result"]["state"], "disputed");
+
+    let response = http
+        .post(format!("{}/consumer/projection", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "consumer-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "subject": "subject-demo-alex",
+            "owner_presentation_grant_id": "owner-grant-local-demo",
+            "purpose": "living_record",
+            "recipient": "context-local-demo",
+            "period_starts_at_unix_seconds": 0,
+            "period_ends_at_unix_seconds": 4102444800_u64,
+            "after_claim_id": "claim-before-page",
+            "limit": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["subject"], "subject-demo-alex");
+    assert_eq!(body["signals"][0]["state"], "disputed");
+
+    let response = http
+        .post(format!("{}/consumer/dispute-state", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "consumer-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "claim_id": OPAQUE_CLAIM_ID,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["claim_id"], OPAQUE_CLAIM_ID);
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(fx.mgmt_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn consumer_refuses_bad_identity_and_shape_before_upstream_access() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    for (label, client_id, assertion) in [
+        ("bad-client-id", "-not-an-id-", CONSUMER_ASSERTION_ONE),
+        ("flat-assertion", "consumer-one", "not-a-jwt"),
+        ("empty-part", "consumer-one", "header..signature"),
+    ] {
+        let response = http
+            .post(format!("{}/consumer/verify", fx.shell_base))
+            .json(&serde_json::json!({
+                "client_id": client_id,
+                "client_assertion": assertion,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{label}");
+        let problem: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(problem["code"], "malformed-request", "{label}");
+    }
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+    assert!(fx.exchanged.lock().unwrap().is_empty());
+    assert_eq!(fx.mgmt_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn consumer_problem_mode_remaps_upstream_status() {
+    let fx = fixture(true, false).await;
+    let response = client()
+        .post(format!("{}/consumer/typed-claims", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "consumer-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+            "claim": {"signal_type": "community:appreciation/v1"},
+            "expected_participation_epoch": 1,
+            "owner_presentation_grant_id": "owner-grant-consumer-00001"
+        }))
+        .send()
+        .await
+        .unwrap();
+    // Upstream said 400; the table says claim-not-found is 404.
+    assert_eq!(response.status(), 404);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "claim-not-found");
+}
+
 #[tokio::test]
 async fn join_surface_is_absent_without_demo_routes() {
     let fx = fixture(false, true).await;
@@ -1002,5 +1259,39 @@ async fn join_surface_is_absent_without_demo_routes() {
         fx.mgmt_hits.load(Ordering::SeqCst),
         0,
         "absent join never reaches upstream"
+    );
+}
+
+#[tokio::test]
+async fn consumer_surface_is_absent_without_demo_routes() {
+    let fx = fixture(false, true).await;
+    let http = client();
+    let response = http
+        .get(format!("{}/consumer", fx.shell_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    let response = http
+        .get(format!("{}/consumer/config", fx.shell_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    let response = http
+        .post(format!("{}/consumer/verify", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "consumer-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fx.mgmt_hits.load(Ordering::SeqCst),
+        0,
+        "absent consumer never reaches upstream"
     );
 }
