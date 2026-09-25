@@ -121,6 +121,14 @@ impl ShellConfig {
             }
             Ok(v) => Ok(Some(v)),
         };
+        // OIDC switches are optional as a group: the operator overlay renders an
+        // unconfigured switch as an empty value, which disables SSO exactly like an
+        // absent variable. Anything else stays strict: control characters refuse.
+        let get_oidc_opt = |name: &'static str| match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid(name)),
+            Ok(v) => oidc_optional_env(name, v),
+        };
 
         let listen_raw = get("RATAHQ_SHELL_LISTEN")?;
         let base_url = get("RATAHQ_SHELL_BASE_URL")?;
@@ -130,12 +138,12 @@ impl ShellConfig {
         let operator_token_file = get_opt("RATAHQ_SHELL_OPERATOR_TOKEN_FILE")?;
         let contribution_credential_file = get_opt("RATAHQ_SHELL_CONTRIBUTION_CREDENTIAL")?;
         let timeout_raw = get_opt("RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS")?;
-        let oidc_issuer = get_opt("RATAHQ_SHELL_OIDC_ISSUER")?;
-        let oidc_client_id = get_opt("RATAHQ_SHELL_OIDC_CLIENT_ID")?;
-        let oidc_secret_file = get_opt("RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE")?;
-        let oidc_allowlist_file = get_opt("RATAHQ_SHELL_OIDC_ALLOWLIST_FILE")?;
-        let oidc_redirect_url = get_opt("RATAHQ_SHELL_OIDC_REDIRECT_URL")?;
-        let oidc_proxy_url = get_opt("RATAHQ_SHELL_OIDC_EGRESS_PROXY")?;
+        let oidc_issuer = get_oidc_opt("RATAHQ_SHELL_OIDC_ISSUER")?;
+        let oidc_client_id = get_oidc_opt("RATAHQ_SHELL_OIDC_CLIENT_ID")?;
+        let oidc_secret_file = get_oidc_opt("RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE")?;
+        let oidc_allowlist_file = get_oidc_opt("RATAHQ_SHELL_OIDC_ALLOWLIST_FILE")?;
+        let oidc_redirect_url = get_oidc_opt("RATAHQ_SHELL_OIDC_REDIRECT_URL")?;
+        let oidc_proxy_url = get_oidc_opt("RATAHQ_SHELL_OIDC_EGRESS_PROXY")?;
 
         Self::build(
             &listen_raw,
@@ -547,6 +555,16 @@ fn read_allowlist(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn oidc_optional_env(name: &'static str, value: String) -> Result<Option<String>, ConfigError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ConfigError::Invalid(name));
+    }
+    Ok(Some(value))
+}
+
 fn build_oidc(
     operator_role: bool,
     issuer: Option<&str>,
@@ -1161,6 +1179,21 @@ mod tests {
     fn oidc_absent_by_default() {
         let outcome = oidc_build(true, None, None, None, None, None, None).unwrap();
         assert!(outcome.is_none());
+    }
+
+    #[test]
+    fn oidc_empty_value_disables_like_absent() {
+        let outcome = oidc_optional_env("RATAHQ_SHELL_OIDC_ISSUER", String::new()).unwrap();
+        assert!(outcome.is_none());
+    }
+
+    #[test]
+    fn oidc_control_characters_still_refuse() {
+        let outcome = oidc_optional_env("RATAHQ_SHELL_OIDC_ISSUER", "https://x.test\n".to_owned());
+        assert!(
+            matches!(outcome, Err(ConfigError::Invalid(_))),
+            "{outcome:?}"
+        );
     }
 
     #[test]

@@ -31,7 +31,8 @@
 #   RATAHQ_SHELL_OPERATOR_TOKEN_FILE  one random operator bearer, 16..4096 bytes
 #                                     (for example: openssl rand -hex 32 > operator-token)
 #
-# Optional SSO (all-or-nothing; boot refuses a partial set):
+# Optional SSO (all-or-nothing; boot refuses a partial set; an empty value
+# disables exactly like an absent variable):
 #   RATAHQ_SHELL_OIDC_ISSUER            provider issuer URL, https, exact
 #   RATAHQ_SHELL_OIDC_CLIENT_ID         OAuth client id
 #   RATAHQ_SHELL_OIDC_CLIENT_SECRET_FILE  client secret file, 8..4096 bytes, mode 0600
