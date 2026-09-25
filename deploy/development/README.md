@@ -410,6 +410,17 @@ rsync -a scripts/development/ sabrang@<host>:/opt/sabrang/ratahq/scripts/develop
 ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development && docker compose up -d --remove-orphans --no-build'
 ```
 
+Two roll gotchas, both bitten on 2026-09-25:
+
+- When the operator overlay is active, the `up` above must name both files
+  (`-f compose.yaml -f compose.operator.yaml`): a base-only `up
+  --remove-orphans` deletes `shell-operator` and `oidc-egress` as orphans.
+- `rsync` replaces the `Caddyfile` inode, and the container's read-only file
+  bind still points at the old one, so `caddy reload` reports "config is
+  unchanged" and keeps serving the stale matchers. After any `Caddyfile`
+  change, force-recreate the edge instead:
+  `docker compose up -d --no-build --force-recreate caddy`.
+
 A released, signed image is selected without editing `compose.yaml`: set
 `RATAHQ_IMAGE=ghcr.io/sabrang-mdp/ratahq@sha256:<digest>` (and, if one is published,
 `RATAHQ_SHELL_IMAGE`) in the host `.env`, pull it, and `up -d --no-build`. Never run
