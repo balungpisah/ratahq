@@ -56,7 +56,10 @@ Custody matches the token file: the client secret and allowlist are mode-0600
 host files readable by uid 65532. The redirect URL must equal the OAuth
 client's registered callback exactly, or every login fails closed at the
 provider. Unknown subjects fail closed after a successful provider login
-(`403` page, no session). SSO shares the token login's per-IP limiter, and
+(`403` page, no session) and are audited as `oidc-unknown-subject` with their
+verified issuer and subject, so the first allowlist entry is completed from the
+host's own logs: attempt a login, read the refused pair, append it to the
+allowlist file, recreate `shell-operator`. SSO shares the token login's per-IP limiter, and
 token login plus the tunnel fallback keep working while the provider is
 unreachable. To disable SSO, unset the six variables and recreate
 `shell-operator`; the button disappears and the routes answer 404.

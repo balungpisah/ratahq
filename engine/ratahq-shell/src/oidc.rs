@@ -51,6 +51,7 @@ use crate::{
     error::problem_response,
     request_id::RequestId,
     session::set_session_cookie,
+    telemetry::{Level, log},
 };
 
 /// Pending logins are short-lived handshake state: a browser that does not
@@ -507,6 +508,17 @@ pub async fn callback(
         .allowlist
         .contains(&(claims.issuer().to_string(), claims.subject().to_string()))
     {
+        // Audit + onboarding: a verified login from an unknown subject records who
+        // was refused, so the allowlist can be completed from the host's own logs.
+        log(
+            Level::Warn,
+            "oidc-unknown-subject",
+            &unknown_subject_fields(
+                request_id.as_str(),
+                &claims.issuer().to_string(),
+                &claims.subject().to_string(),
+            ),
+        );
         return error_page(
             StatusCode::FORBIDDEN,
             "Not authorized",
@@ -536,6 +548,18 @@ pub async fn callback(
     response
 }
 
+fn unknown_subject_fields(
+    request_id: &str,
+    issuer: &str,
+    subject: &str,
+) -> [(&'static str, serde_json::Value); 3] {
+    [
+        ("request_id", serde_json::Value::from(request_id)),
+        ("issuer", serde_json::Value::from(issuer)),
+        ("subject", serde_json::Value::from(subject)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -556,6 +580,24 @@ mod tests {
     fn unknown_state_takes_nothing() {
         let table = PendingLogins::new();
         assert!(table.take("no-such-state").is_none());
+    }
+
+    #[test]
+    fn unknown_subject_audit_fields_carry_issuer_and_subject_verbatim() {
+        let fields = unknown_subject_fields(
+            "rqh-00000000000000ab",
+            "https://issuer.example.test",
+            "subject-mallory",
+        );
+        assert_eq!(fields[0].0, "request_id");
+        assert_eq!(fields[0].1, serde_json::Value::from("rqh-00000000000000ab"));
+        assert_eq!(fields[1].0, "issuer");
+        assert_eq!(
+            fields[1].1,
+            serde_json::Value::from("https://issuer.example.test")
+        );
+        assert_eq!(fields[2].0, "subject");
+        assert_eq!(fields[2].1, serde_json::Value::from("subject-mallory"));
     }
 
     #[test]
