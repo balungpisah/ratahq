@@ -203,7 +203,7 @@ async function submit(event) {
   el.submit.disabled = true;
   renderResult(el.requestResult, "degraded", "Submitting…", []);
   const body = {
-    idempotency_key: crypto.randomUUID(),
+    idempotency_key: window.crypto.randomUUID(),
     application_id: keypair.applicationId,
     key_id: keypair.keyId,
     verifying_key: keypair.verifyingB64,

@@ -125,6 +125,13 @@ vm.runInContext(readFileSync(bundlePath, "utf8"), sandbox, {
 if (!sandbox.window.nobleEd25519 || typeof sandbox.window.nobleEd25519.sign !== "function") {
   fail("served bundle did not publish window.nobleEd25519");
 }
+// The IIFE wrap must leak no top-level bundle binding into the page realm:
+// a bare `const crypto` once shadowed window.crypto and broke join filings.
+for (const leaked of ["crypto", "exports", "sign", "verify", "getPublicKey"]) {
+  if (vm.runInContext(`typeof ${leaked}`, sandbox) !== "undefined") {
+    fail(`served bundle leaks ${leaked} into the page realm`);
+  }
+}
 
 vm.runInContext(readFileSync(join(STATIC, "consumer.js"), "utf8"), sandbox, {
   filename: "consumer.js",
