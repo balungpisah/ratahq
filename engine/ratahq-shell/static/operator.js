@@ -164,7 +164,7 @@ async function api(path, { method = "GET", body } = {}) {
       requestId: typeof data.request_id === "string" ? data.request_id : requestId,
     }
     : { code: "non-problem-response", detail: `HTTP ${response.status} without problem+json`, requestId };
-  return { ok: false, kind: "http", status: response.status, problem, requestId };
+  return { ok: false, kind: "http", status: response.status, problem, requestId, data };
 }
 
 // Route-independent reactions to the typed problem contract.
@@ -1404,11 +1404,12 @@ async function unlock(token) {
     showView("absent", "The operator routes answered 404: the role is not enabled on this shell.");
     return;
   }
-  if (!login.ok || typeof login.data.csrf_token !== "string" || login.data.csrf_token === "") {
+  const loginBody = login.data !== null && typeof login.data === "object" ? login.data : null;
+  if (!login.ok || loginBody === null || typeof loginBody.csrf_token !== "string" || loginBody.csrf_token === "") {
     unlockProblem(login, reaction);
     return;
   }
-  state.csrf = login.data.csrf_token;
+  state.csrf = loginBody.csrf_token;
   const status = await api("/operator/status");
   if (!status.ok) {
     state.csrf = null;
@@ -1425,13 +1426,14 @@ async function resume() {
     showView("absent", "The operator routes answered 404: the role is not enabled on this shell.");
     return;
   }
-  if (!session.ok || typeof session.data.csrf_token !== "string" || session.data.csrf_token === "") {
+  const sessionBody = session.data !== null && typeof session.data === "object" ? session.data : null;
+  if (!session.ok || sessionBody === null || typeof sessionBody.csrf_token !== "string" || sessionBody.csrf_token === "") {
     state.csrf = null;
-    state.ssoAvailable = session.data !== null && session.data.sso_available === true;
+    state.ssoAvailable = sessionBody !== null && sessionBody.sso_available === true;
     showView("locked");
     return;
   }
-  state.csrf = session.data.csrf_token;
+  state.csrf = sessionBody.csrf_token;
   const status = await api("/operator/status");
   if (!status.ok) {
     state.csrf = null;
