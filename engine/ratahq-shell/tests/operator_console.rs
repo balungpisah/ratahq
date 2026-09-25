@@ -483,6 +483,7 @@ async fn spawn_shell_with(
         operator_token,
         contribution_credential,
         http_timeout: Duration::from_secs(3),
+        oidc: None,
     };
     let state =
         tokio::task::spawn_blocking(move || ShellState::from_config_with(&config, demo_routes))

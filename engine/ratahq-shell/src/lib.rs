@@ -14,6 +14,7 @@ pub mod demo;
 pub mod error;
 mod extract;
 pub mod join;
+pub mod oidc;
 pub mod operator;
 pub mod rate_limit;
 mod request_id;

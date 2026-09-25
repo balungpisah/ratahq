@@ -69,6 +69,7 @@ struct StateInner {
     rate_limiter: RateLimiter,
     login_limiter: RateLimiter,
     join_limiter: RateLimiter,
+    oidc: Option<crate::oidc::OidcState>,
     sessions: SessionTable,
     trusted_proxies: Arc<TrustedProxies>,
     console: Console,
@@ -116,6 +117,13 @@ impl ShellState {
         if management_client.is_some() && demo_routes.is_enabled() {
             return Err("demo routes must be disabled when management is configured");
         }
+        let oidc = match config.oidc.as_ref() {
+            None => None,
+            Some(oidc) => Some(
+                crate::oidc::OidcState::build(oidc, config.http_timeout)
+                    .ok_or("oidc http client could not be built")?,
+            ),
+        };
         let readiness_client = readiness_client(config.http_timeout)?;
         let readiness_url: Arc<str> =
             format!("{}/readyz", config.base_url.trim_end_matches('/')).into();
@@ -148,6 +156,7 @@ impl ShellState {
                     crate::join::JOIN_REFILL_PER_SECOND,
                     crate::join::JOIN_BURST,
                 ),
+                oidc,
                 sessions: SessionTable::new(),
                 trusted_proxies: TrustedProxies::new(trusted_proxy),
                 console: Console::new(),
@@ -196,6 +205,9 @@ impl ShellState {
     }
     pub fn sessions(&self) -> &SessionTable {
         &self.inner.sessions
+    }
+    pub fn oidc(&self) -> Option<&crate::oidc::OidcState> {
+        self.inner.oidc.as_ref()
     }
     pub fn login_allowed(&self, ip: std::net::IpAddr) -> bool {
         self.inner.login_limiter.allow(ip)
@@ -292,7 +304,7 @@ pub fn build_router(state: ShellState) -> axum::Router {
             demo_rate_limit,
         ));
 
-    let operator_routes = axum::Router::new()
+    let mut operator_routes = axum::Router::new()
         .route("/status", get(operator::status))
         .route("/readiness", get(operator::readiness))
         .route("/traffic", get(operator::traffic))
@@ -331,8 +343,16 @@ pub fn build_router(state: ShellState) -> axum::Router {
             post(operator::login)
                 .get(operator::get_session)
                 .delete(operator::logout),
-        )
-        .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES));
+        );
+    // SSO routes exist only when OIDC is configured; otherwise they fall
+    // through to the `404 not-found` fallback like disabled demo routes.
+    if state.oidc().is_some() {
+        operator_routes = operator_routes
+            .route("/oidc/login", get(crate::oidc::login))
+            .route("/oidc/callback", get(crate::oidc::callback));
+    }
+    let operator_routes =
+        operator_routes.route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES));
 
     let join_routes = axum::Router::new()
         .route("/requests", post(crate::join::file))
@@ -692,6 +712,7 @@ mod tests {
             contribution_credential: with_management
                 .then(|| Credential::generate("client-contribution", "key-contribution").unwrap()),
             http_timeout: Duration::from_millis(250),
+            oidc: None,
         };
         let demo_routes = if with_management {
             DemoRoutes::Disabled
@@ -738,6 +759,7 @@ mod tests {
                 Credential::generate("client-contribution", "key-contribution").unwrap(),
             ),
             http_timeout: Duration::from_millis(250),
+            oidc: None,
         };
         assert!(ShellState::from_config_with(&config, DemoRoutes::Enabled).is_err());
         assert!(ShellState::from_config_with(&config, DemoRoutes::Disabled).is_ok());
@@ -758,6 +780,7 @@ mod tests {
             operator_token: Some(OPERATOR_TOKEN.as_bytes().to_vec()),
             contribution_credential: None,
             http_timeout: Duration::from_millis(250),
+            oidc: None,
         };
         assert!(matches!(
             ShellState::from_config_with(&config, DemoRoutes::Disabled),
@@ -1111,6 +1134,7 @@ mod tests {
             operator_token: None,
             contribution_credential: None,
             http_timeout: Duration::from_millis(250),
+            oidc: None,
         };
         let state = tokio::task::spawn_blocking(move || {
             ShellState::from_config_full(&config, DemoRoutes::Enabled, trusted_proxy)
@@ -1374,6 +1398,7 @@ mod tests {
             operator_token: None,
             contribution_credential: None,
             http_timeout: Duration::from_millis(250),
+            oidc: None,
         };
         assert_eq!(
             config.public_client().err(),

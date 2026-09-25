@@ -3,6 +3,9 @@
 !.dockerignore
 !engine
 !engine/**
+!deploy
+!deploy/development
+!deploy/development/oidc-egress-entrypoint.sh
 
 # Build outputs and workstation debris are not Cargo inputs. Everything else under engine remains
 # available so workspace members, build scripts, static assets, and compile-time includes cannot

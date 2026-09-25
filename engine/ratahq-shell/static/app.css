@@ -1126,6 +1126,25 @@ details pre {
   font-size: 0.82rem;
 }
 
+.gate-divider {
+  margin: 0.85rem 0 0.65rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+  text-align: center;
+}
+
+#gate-sso-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.35rem;
+  padding: 0.45rem 0.85rem;
+  border-radius: var(--radius-small);
+  font-size: 0.82rem;
+  font-weight: 650;
+  text-decoration: none;
+}
+
 .gate-panel .icon {
   width: 1.15rem;
   height: 1.15rem;

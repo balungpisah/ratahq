@@ -75,6 +75,10 @@
           <input id="gate-token" type="password" autocomplete="off" spellcheck="false" required minlength="16" aria-describedby="gate-message">
         </div>
         <button id="gate-submit" class="primary-action" type="submit">Unlock console</button>
+        <div id="gate-sso" hidden>
+          <p class="gate-divider" aria-hidden="true">or</p>
+          <a id="gate-sso-link" class="secondary-action" href="/operator/oidc/login">Sign in with single sign-on</a>
+        </div>
         <p id="gate-message" class="gate-message" role="alert"></p>
       </form>
     </section>

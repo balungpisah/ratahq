@@ -1031,7 +1031,27 @@ pub async fn get_session(
     }
     let csrf = parse_session_cookie(&headers).and_then(|id| state.sessions().csrf_token(&id));
     let Some(csrf) = csrf else {
-        return invalid_token(&request_id);
+        // Same refusal as every gate, plus the SSO availability flag the gate
+        // page needs to show or hide the sign-in button. Field-level clients
+        // are unaffected; only this read carries the flag.
+        let mut response = (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "type": "about:blank",
+                "title": "Unauthorized",
+                "status": 401,
+                "code": "invalid-token",
+                "detail": "operator token missing or invalid",
+                "request_id": request_id.as_str(),
+                "sso_available": state.oidc().is_some(),
+            })),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/problem+json"),
+        );
+        return response;
     };
     (
         StatusCode::OK,

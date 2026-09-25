@@ -19,6 +19,7 @@ const el = {
   gateToken: $("gate-token"),
   gateSubmit: $("gate-submit"),
   gateMessage: $("gate-message"),
+  gateSso: $("gate-sso"),
   absent: $("absent"),
   absentMessage: $("absent-message"),
   live: $("live"),
@@ -95,6 +96,7 @@ const el = {
 
 const state = {
   view: "boot",
+  ssoAvailable: false,
   status: null,
   readiness: null,
   alerts: null,
@@ -318,6 +320,7 @@ function showView(view, message) {
     el.gateMessage.textContent = message || "";
     el.gateToken.value = "";
     el.gateSubmit.disabled = false;
+    el.gateSso.hidden = !state.ssoAvailable;
     el.gateToken.focus();
   }
   if (view === "absent") {
@@ -1424,6 +1427,7 @@ async function resume() {
   }
   if (!session.ok || typeof session.data.csrf_token !== "string" || session.data.csrf_token === "") {
     state.csrf = null;
+    state.ssoAvailable = session.data !== null && session.data.sso_available === true;
     showView("locked");
     return;
   }

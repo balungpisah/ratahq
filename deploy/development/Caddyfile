@@ -226,6 +226,17 @@ operator.{$DEVELOPMENT_DOMAIN} {
 		reverse_proxy ratahq:8890
 	}
 
+	# SSO entry points. The shell answers only when OIDC is configured;
+	# otherwise these fall through to its own 404. POST/DELETE stay refused.
+	@operator_oidc {
+		method GET
+		path /operator/oidc/login /operator/oidc/callback
+	}
+
+	handle @operator_oidc {
+		reverse_proxy ratahq:8890
+	}
+
 	@operator_reads {
 		method GET
 		path /operator/status /operator/readiness /operator/traffic /operator/alerts /operator/activity /operator/operations /operator/registration-requests
