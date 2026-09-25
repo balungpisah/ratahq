@@ -1263,6 +1263,35 @@ async fn join_surface_is_absent_without_demo_routes() {
 }
 
 #[tokio::test]
+async fn surface_switch_links_all_three_surfaces_from_every_page() {
+    let fx = fixture(false, false).await;
+    let http = client();
+    for (path, current, others) in [
+        ("/", "Workbench", ["/join", "/consumer"]),
+        ("/join", "Join", ["/", "/consumer"]),
+        ("/consumer", "Console", ["/", "/join"]),
+    ] {
+        let response = http
+            .get(format!("{}{path}", fx.shell_base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let body = response.text().await.unwrap();
+        assert!(
+            body.contains(&format!("<span aria-current=\"page\">{current}</span>")),
+            "{path} marks {current} current"
+        );
+        for other in others {
+            assert!(
+                body.contains(&format!("href=\"{other}\"")),
+                "{path} links {other}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn consumer_surface_is_absent_without_demo_routes() {
     let fx = fixture(false, true).await;
     let http = client();
