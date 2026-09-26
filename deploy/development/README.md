@@ -101,7 +101,9 @@ from `RATAHQ_SHELL_CREDENTIAL`, pinned to the edge root like any workload. It is
 credential, and the container sets no management variables, so the operator role does not exist
 in the cloud. The shell edge forwards only:
 
-- `GET /`, `/static/*` (the shell serves `app.js` and `app.css`), `/healthz`, and `/readyz`;
+- `GET /` (landing, zero scripts), `/static/*` (the shell serves `app.js` and `app.css`),
+  `/healthz`, and `/readyz`;
+- `GET /workbench` (integration workbench document and `app.js` surface);
 - `GET /join` and `POST /join/requests` (self-service filing; the shell serves `join.js`);
 - `GET /consumer`, `GET /consumer/config` (approved-consumer console; the shell serves
   `consumer.js`; both pages share the wrapped `/static/noble-ed25519.js` bundle);

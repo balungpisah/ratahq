@@ -124,7 +124,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 
 	@browser_read {
 		method GET
-		path / /join /consumer /consumer/config /static/* /healthz /readyz
+		path / /workbench /join /consumer /consumer/config /static/* /healthz /readyz
 	}
 	handle @browser_read {
 		reverse_proxy shell:8890

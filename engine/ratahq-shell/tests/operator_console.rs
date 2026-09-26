@@ -1645,7 +1645,11 @@ async fn demo_routes_disabled_are_not_found() {
     let (shell, _state) =
         spawn_shell_with(origin.clone(), Some(origin), DemoRoutes::Disabled).await;
     let http = client();
-    for (method, path) in DEMO_ROUTES.iter().copied().chain([("GET", "/")]) {
+    for (method, path) in DEMO_ROUTES
+        .iter()
+        .copied()
+        .chain([("GET", "/"), ("GET", "/workbench")])
+    {
         let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
         let response = http
             .request(method.clone(), format!("{shell}{path}"))

@@ -39,6 +39,7 @@ const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
 const DOC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 static INDEX_HTML: &str = include_str!("../static/index.html");
+static LANDING_HTML: &str = include_str!("../static/landing.html");
 static APP_JS: &str = include_str!("../static/app.js");
 static APP_CSS: &str = include_str!("../static/app.css");
 static OPERATOR_HTML: &str = include_str!("../static/operator.html");
@@ -398,7 +399,8 @@ pub fn build_router(state: ShellState) -> axum::Router {
         .nest("/operator", operator_routes);
     if state.demo_routes().is_enabled() {
         router = router
-            .route("/", get(index))
+            .route("/", get(landing))
+            .route("/workbench", get(workbench))
             .route("/join", get(join_page))
             .route("/consumer", get(consumer_page))
             .route("/static/join.js", get(join_js))
@@ -449,7 +451,14 @@ async fn ready(State(state): State<ShellState>, request_id: RequestId) -> Respon
     }
 }
 
-async fn index() -> Response {
+/// The public landing page. Zero scripts: pure entry points and positioning.
+async fn landing() -> Response {
+    let mut response = (StatusCode::OK, LANDING_HTML).into_response();
+    set_content_type(&mut response, "text/html; charset=utf-8");
+    response
+}
+
+async fn workbench() -> Response {
     let mut response = (StatusCode::OK, INDEX_HTML).into_response();
     set_content_type(&mut response, "text/html; charset=utf-8");
     response
@@ -521,7 +530,8 @@ async fn consumer_js() -> Response {
 /// realm-wide and break `crypto.randomUUID()` in the join page) while the
 /// postlude publishes the filled object where the pages expect it. Strict
 /// mode is kept on both sides of the wrapper.
-const NOBLE_PRELUDE: &str = "\"use strict\";window.nobleEd25519=(function(){\"use strict\";var exports={};";
+const NOBLE_PRELUDE: &str =
+    "\"use strict\";window.nobleEd25519=(function(){\"use strict\";var exports={};";
 const NOBLE_POSTLUDE: &str = ";return exports;})();";
 
 static NOBLE_WRAPPED_JS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
@@ -698,6 +708,7 @@ fn is_console_poll(method: &axum::http::Method, path: &str, status: StatusCode) 
     let succeeded = status.is_success() || status.is_redirection();
     read && succeeded
         && (path == "/"
+            || path == "/workbench"
             || path == "/operator"
             || path == "/healthz"
             || path == "/readyz"
@@ -734,6 +745,7 @@ fn harden_headers(response: &mut Response<Body>, path: &str, request_id: &str) {
 /// Documents get the document CSP; everything under `/operator/` is JSON and keeps the API CSP.
 fn is_document_path(path: &str) -> bool {
     path == "/"
+        || path == "/workbench"
         || path == "/operator"
         || path == "/join"
         || path == "/consumer"

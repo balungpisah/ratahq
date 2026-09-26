@@ -30,6 +30,7 @@ OPENAPI = ROOT / "api" / "production-consumer-v1" / "openapi.json"
 # Operator routes are excluded from the demo site; they live on the operator site.
 SHELL_ROUTES = (
     ("GET", "/"),
+    ("GET", "/workbench"),
     ("GET", "/join"),
     ("GET", "/static/app.js"),
     ("GET", "/static/app.css"),
