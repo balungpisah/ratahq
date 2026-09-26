@@ -464,6 +464,10 @@ impl Store for TestStore {
     ) -> Result<Vec<JournalRecord>, StoreError> {
         self.inner.journal(after_sequence, limit).await
     }
+
+    async fn journal_high_water(&self) -> Result<u64, StoreError> {
+        self.inner.journal_high_water().await
+    }
 }
 
 async fn genesis(

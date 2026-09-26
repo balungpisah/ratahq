@@ -20,10 +20,11 @@ use crate::{
     ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
     ContributionRecordKind, ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest,
     EvidencePayload, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
-    JournalRecord, MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey, OperationRecord,
-    SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent,
-    StoredContinuityRoster, StoredContributionRecord, StoredEvidenceRecord,
-    StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
+    JournalRecord, MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE,
+    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, SealedContinuityRoster,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
+    StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
+    StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
     check_contribution_projection_query, check_contribution_record,
     check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_record_envelope,
@@ -388,19 +389,29 @@ impl Store for InMemoryStore {
                     found: Some(actual),
                 });
             }
-            if let Some(key) = state
+            if let Some(bound) = state
                 .operation_ids
                 .get(&(operator.clone(), operation.operation_id.clone()))
-                && state
+                .cloned()
+            {
+                let retained = state
                     .operations
-                    .get(&(operator.clone(), key.clone()))
+                    .get(&(operator.clone(), bound.clone()))
                     .is_some_and(|stored| {
                         stored.record.created_at_unix_seconds >= prune_before_unix_seconds
-                    })
-            {
-                return Err(StoreError::RecordRefused {
-                    reason: "operation id is already bound to a different operation key".to_owned(),
-                });
+                    });
+                if retained {
+                    return Err(StoreError::RecordRefused {
+                        reason: "operation id is already bound to a different operation key"
+                            .to_owned(),
+                    });
+                }
+                // The only binding is expired: release the identifier on this commit
+                // rather than whenever the amortized purge reaches the row.
+                state.operations.remove(&(operator.clone(), bound));
+                state
+                    .operation_ids
+                    .remove(&(operator.clone(), operation.operation_id.clone()));
             }
             let mut sequence = actual;
             let mut head = match state
@@ -448,16 +459,27 @@ impl Store for InMemoryStore {
                             reason: "service snapshot revision numbering is exhausted".to_owned(),
                         })?,
                 );
-            state.operations.retain(|(stored_operator, _), stored| {
-                let retain = stored_operator != &operator
-                    || stored.record.created_at_unix_seconds >= prune_before_unix_seconds;
-                if !retain {
+            // Amortized purge: delete at most MAX_OPERATION_PURGE_PER_COMMIT expired
+            // rows, oldest first, so an idle backlog drains over later commits instead of
+            // stalling one commit. Identifier reuse does not wait for the drain: the
+            // binding check above already releases expired identifiers eagerly.
+            let mut expired: Vec<((String, OperationKey), u64)> = state
+                .operations
+                .iter()
+                .filter(|((stored_operator, _), stored)| {
+                    stored_operator == &operator
+                        && stored.record.created_at_unix_seconds < prune_before_unix_seconds
+                })
+                .map(|(key, stored)| (key.clone(), stored.record.created_at_unix_seconds))
+                .collect();
+            expired.sort_by_key(|(_, created_at)| *created_at);
+            for (key, _) in expired.into_iter().take(MAX_OPERATION_PURGE_PER_COMMIT) {
+                if let Some(stored) = state.operations.remove(&key) {
                     state
                         .operation_ids
-                        .remove(&(stored_operator.clone(), stored.record.operation_id.clone()));
+                        .remove(&(key.0.clone(), stored.record.operation_id.clone()));
                 }
-                retain
-            });
+            }
             state.operation_ids.insert(
                 (operator.clone(), operation.operation_id.clone()),
                 operation.key.clone(),
@@ -832,10 +854,27 @@ impl Store for InMemoryStore {
                 .journal
                 .iter()
                 .filter(|record| record.sequence > after_sequence)
-                .take(limit)
+                .take(limit.min(MAX_JOURNAL_PAGE))
                 .cloned()
                 .collect()
         })
+    }
+
+    async fn journal_high_water(&self) -> Result<u64, StoreError> {
+        self.with_state(|state| {
+            // Incremental gapless check over sequences only: no event loads, no clone.
+            // (Row count alone would miss a duplicate sequence the test seam can
+            // leave behind; PostgreSQL gets uniqueness from its primary key.)
+            for (index, record) in state.journal.iter().enumerate() {
+                if record.sequence != index as u64 + 1 {
+                    return Err(StoreError::JournalNotGapless {
+                        rows: state.journal.len() as u64,
+                        high_water: state.journal.last().map_or(0, |last| last.sequence),
+                    });
+                }
+            }
+            Ok(state.journal.last().map_or(0, |record| record.sequence))
+        })?
     }
 
     async fn put_evidence_record(
@@ -1732,6 +1771,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn journal_clamps_limit_to_max_page() {
+        let store = InMemoryStore::new();
+        for _ in 0..MAX_JOURNAL_PAGE + 5 {
+            store.put_roster(&roster()).await.unwrap();
+        }
+        let page = store.journal(0, usize::MAX).await.unwrap();
+        assert_eq!(page.len(), MAX_JOURNAL_PAGE);
+        assert_eq!(page[0].sequence, 1);
+        // The remainder pages on from the last returned sequence.
+        let rest = store
+            .journal(page.last().unwrap().sequence, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(rest.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn journal_high_water_tracks_committed_sequences() {
+        let store = InMemoryStore::new();
+        assert_eq!(store.journal_high_water().await.unwrap(), 0);
+        store.put_roster(&roster()).await.unwrap();
+        store.put_roster(&roster()).await.unwrap();
+        assert_eq!(store.journal_high_water().await.unwrap(), 2);
+        assert_eq!(
+            store
+                .journal(store.journal_high_water().await.unwrap(), 10)
+                .await
+                .unwrap()
+                .len(),
+            0,
+        );
+        // A holed journal refuses the probe instead of reporting a water mark.
+        store.remove_journal_record_for_test(1).unwrap();
+        assert!(matches!(
+            store.journal_high_water().await,
+            Err(StoreError::JournalNotGapless {
+                rows: 1,
+                high_water: 2
+            })
+        ));
+    }
+
+    #[tokio::test]
     async fn production_consumer_records_are_fenced_exact_and_replay_safe() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
@@ -2456,6 +2538,164 @@ mod tests {
         assert_eq!(
             store.get_operation(&operator_b, &key).await.unwrap(),
             Some(operation_b)
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_purge_is_capped_oldest_first_and_releases_ids_eagerly() {
+        let store = InMemoryStore::new();
+        let operator = OperatorPrincipal::new("operator-purge-cap").unwrap();
+        let candidate = SealedServiceSnapshot {
+            snapshot_bytes: b"candidate".to_vec(),
+        };
+        store
+            .put_service_snapshot(&operator, &candidate, None)
+            .await
+            .unwrap();
+        let operation_at = |index: usize, created_at: u64| OperationRecord {
+            key: OperationKey {
+                client_id: "client.one".to_owned(),
+                application_id: "application.one".to_owned(),
+                tenant_id: "tenant.one".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "consumer-submission".to_owned(),
+                idempotency_key: format!("key-{index}"),
+            },
+            operation_id: format!("operation-{index}"),
+            semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+            created_at_unix_seconds: created_at,
+            result_bytes: b"result".to_vec(),
+        };
+        let backlog = crate::MAX_OPERATION_PURGE_PER_COMMIT + 5;
+        let mut revision = SnapshotRevision(1);
+        for index in 0..backlog {
+            let committed = store
+                .put_service_snapshot_and_operation(
+                    &operator,
+                    &candidate,
+                    revision,
+                    &operation_at(index, 100 + index as u64),
+                    0,
+                    &[],
+                    0,
+                )
+                .await
+                .unwrap();
+            revision = match committed {
+                AtomicServiceOperationOutcome::Committed { revision } => revision,
+                AtomicServiceOperationOutcome::Existing { .. } => {
+                    panic!("fresh operation key replayed as existing");
+                }
+            };
+        }
+        // One commit retires the whole backlog horizon: exactly the cap purges, oldest
+        // first, and the remainder stays readable until a later commit drains it.
+        let drain = operation_at(backlog, 10_000);
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &candidate,
+                revision,
+                &drain,
+                5_000,
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+        revision = SnapshotRevision(revision.0 + 1);
+        for index in 0..crate::MAX_OPERATION_PURGE_PER_COMMIT {
+            assert_eq!(
+                store
+                    .get_operation(&operator, &operation_at(index, 0).key)
+                    .await
+                    .unwrap(),
+                None,
+                "expired row {index} below the purge cap must be gone"
+            );
+        }
+        for index in crate::MAX_OPERATION_PURGE_PER_COMMIT..backlog {
+            assert!(
+                store
+                    .get_operation(&operator, &operation_at(index, 0).key)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "expired row {index} above the purge cap must stay readable"
+            );
+        }
+        // Expiry releases the identifier immediately even while the row lingers: rebind
+        // the newest lingering id to a fresh key on the very next commit.
+        let lingering = backlog - 1;
+        let rebound = OperationRecord {
+            key: OperationKey {
+                idempotency_key: "key-rebound".to_owned(),
+                ..operation_at(lingering, 0).key.clone()
+            },
+            operation_id: format!("operation-{lingering}"),
+            semantic_fingerprint_sha256: format!("sha256:{}", "b".repeat(64)),
+            created_at_unix_seconds: 10_000,
+            result_bytes: b"rebound".to_vec(),
+        };
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &candidate,
+                revision,
+                &rebound,
+                5_000,
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+        revision = SnapshotRevision(revision.0 + 1);
+        assert_eq!(
+            store
+                .get_operation(&operator, &operation_at(lingering, 0).key)
+                .await
+                .unwrap(),
+            None,
+            "rebinding an expired id releases its lingering row"
+        );
+        assert_eq!(
+            store
+                .get_operation_by_id(&operator, &rebound.operation_id)
+                .await
+                .unwrap(),
+            Some(rebound.clone()),
+        );
+        // The next commit drains the four rows the capped purge left behind.
+        let last = operation_at(backlog + 1, 10_000);
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &candidate,
+                revision,
+                &last,
+                5_000,
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+        for index in crate::MAX_OPERATION_PURGE_PER_COMMIT..lingering {
+            assert_eq!(
+                store
+                    .get_operation(&operator, &operation_at(index, 0).key)
+                    .await
+                    .unwrap(),
+                None,
+                "expired row {index} must drain on a later commit"
+            );
+        }
+        assert_eq!(
+            store.get_operation(&operator, &rebound.key).await.unwrap(),
+            Some(rebound)
+        );
+        assert_eq!(
+            store.get_operation(&operator, &last.key).await.unwrap(),
+            Some(last)
         );
     }
 

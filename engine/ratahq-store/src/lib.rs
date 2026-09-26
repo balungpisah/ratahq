@@ -101,6 +101,12 @@ pub enum StoreError {
     /// adapters must document their ambiguity behavior.
     #[error("storage backend failed: {reason}")]
     Backend { reason: String },
+    /// The journal is not gapless from 1: `rows` stored rows reach sequence
+    /// `high_water`, so a sequence in between is missing. Adapters never create
+    /// holes, so this is tampered or corrupted durable truth, and reads refuse
+    /// rather than serving over it.
+    #[error("journal is not gapless: {rows} stored rows reach sequence {high_water}")]
+    JournalNotGapless { rows: u64, high_water: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -468,6 +474,18 @@ pub const CONTINUITY_SIGNATURE_HEX_LEN: usize = 128;
 pub const MAX_OPERATION_RESULT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_STORE_KEY_BYTES: usize = 512;
 
+/// Greatest journal page either [`Store`] adapter serves in one call, whatever the caller
+/// asks for. Callers that need more page with `after_sequence`. The serving shell caps
+/// lower still, and rebuild pages at 512; this bound exists so one unbounded `LIMIT`
+/// cannot turn a journal read into an O(history) allocation.
+pub const MAX_JOURNAL_PAGE: usize = 10_000;
+
+/// Greatest number of expired operation rows one committed service write deletes.
+/// Pruning is amortized: a backlog older than the service horizon drains oldest-first
+/// over later commits instead of stalling one commit, while expiry still releases
+/// operation identifiers immediately (see [`Store::put_service_snapshot_and_operation`]).
+pub const MAX_OPERATION_PURGE_PER_COMMIT: usize = 1_000;
+
 /// The largest v2 evidence record or lifecycle transition payload this store will hold.
 ///
 /// The bytes are opaque, but the producer's own bounds make the worst case small: evidence
@@ -771,6 +789,11 @@ pub trait Store: Send + Sync {
     /// Existing operation replay writes nothing, including no contribution rows.
     /// An operation identifier may name only one retained operation key per operator;
     /// attempting to bind it to another key refuses atomically with `RecordRefused`.
+    /// Pruning is amortized: each committed write deletes up to
+    /// [`MAX_OPERATION_PURGE_PER_COMMIT`] of this operator's rows older than the horizon,
+    /// oldest first, so expired rows may stay readable until a later commit drains them.
+    /// Expiry never waits for that drain to release an identifier: rebinding an id whose
+    /// only binding is expired succeeds on the same commit.
     #[allow(clippy::too_many_arguments)]
     fn put_service_snapshot_and_operation(
         &self,
@@ -878,12 +901,24 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = Result<Option<ExecutionArtifact>, StoreError>> + Send;
 
     /// Read journal records with `sequence > after_sequence`, oldest first, at most
-    /// `limit`.
+    /// `limit`, clamped to [`MAX_JOURNAL_PAGE`]. A caller that needs more than the clamp
+    /// pages on from the last returned sequence.
     fn journal(
         &self,
         after_sequence: u64,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<JournalRecord>, StoreError>> + Send;
+
+    /// Greatest committed journal sequence, or 0 when the journal is empty.
+    ///
+    /// The probe also verifies the journal is gapless from 1, refusing with
+    /// [`StoreError::JournalNotGapless`] on a hole — adapters answer from row
+    /// counts, never by loading every event. The journal is append-only through
+    /// every adapter — no update or delete path exists — so two reads with equal
+    /// high waters observed the identical journal: nothing can change or vanish
+    /// beneath the water mark. Staleness probes compare this instead of loading
+    /// every event.
+    fn journal_high_water(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Store one v2 evidence record immutably under its `(record_kind, record_id)`
     /// identity, binding its delivery identity to the content digest.
@@ -1267,11 +1302,23 @@ pub async fn check_continuity_signature_store_conformance<S: Store>(
     }
 
     async fn journal_len<S: Store>(store: &S) -> Result<usize, String> {
-        store
-            .journal(0, 10_000)
-            .await
-            .map(|records| records.len())
-            .map_err(|error| error.to_string())
+        let mut total = 0;
+        let mut after = 0;
+        loop {
+            let page = store
+                .journal(after, 10_000)
+                .await
+                .map_err(|error| error.to_string())?;
+            let short = page.len() < 10_000;
+            if let Some(last) = page.last() {
+                after = last.sequence;
+            }
+            total += page.len();
+            if short {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     for case in continuity_signature_shape_cases() {
@@ -2084,11 +2131,23 @@ pub async fn check_artifact_binding_store_conformance<S: Store>(store: &S) -> Re
     }
 
     async fn journal_len<S: Store>(store: &S) -> Result<usize, String> {
-        store
-            .journal(0, 10_000)
-            .await
-            .map(|records| records.len())
-            .map_err(|error| error.to_string())
+        let mut total = 0;
+        let mut after = 0;
+        loop {
+            let page = store
+                .journal(after, 10_000)
+                .await
+                .map_err(|error| error.to_string())?;
+            let short = page.len() < 10_000;
+            if let Some(last) = page.last() {
+                after = last.sequence;
+            }
+            total += page.len();
+            if short {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     let manifest = binding_manifest()?;

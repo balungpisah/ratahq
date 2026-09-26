@@ -74,8 +74,8 @@ use thiserror::Error;
 
 use ratahq_store::{
     EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
-    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord, SealedContinuityRoster,
-    Store, StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, SealedContinuityRoster, Store, StoreError,
+    StoreEvent, StoredContinuityRoster, bytes_sha256,
 };
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
@@ -195,6 +195,14 @@ impl From<EvidenceContractError> for EvidencePersistenceError {
 
 impl From<StoreError> for EvidencePersistenceError {
     fn from(error: StoreError) -> Self {
+        // A store-reported journal hole is tampered or corrupted durable truth, not a
+        // backend outage: it refuses as corruption, exactly like the rebuild's own
+        // gapless check.
+        if matches!(error, StoreError::JournalNotGapless { .. }) {
+            return Self::CorruptLedger {
+                reason: error.to_string(),
+            };
+        }
         Self::Store(error)
     }
 }
@@ -1366,7 +1374,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
     /// journal. A mutex in this process is not a fence; the store remains the live authority.
     async fn resync_if_stale(&mut self) -> Result<(), EvidencePersistenceError> {
         self.require_usable()?;
-        let (high_water, _) = read_journal(&self.store).await?;
+        let high_water = self.store.journal_high_water().await?;
         if high_water <= self.observed_journal_high_water {
             return Ok(());
         }
@@ -1840,7 +1848,9 @@ impl<S: Store> DurableEvidenceLedger<S> {
         let record_kind = record_kind_of(record);
         let record_id = record_id_of(record);
         for _ in 0..3 {
-            let before = read_journal(&self.store).await?;
+            // Stability guard on the high water: the journal is gapless and
+            // append-only, so equal waters mean the identical journal.
+            let before = self.store.journal_high_water().await?;
             let Some(row) = self
                 .store
                 .get_evidence_record(record_kind, &record_id)
@@ -1874,7 +1884,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
                     decode_tombstone(tombstone_bytes, &self.keys)?.retention
                 }
             };
-            if before == read_journal(&self.store).await? {
+            if before == self.store.journal_high_water().await? {
                 return Ok(disposition);
             }
         }
@@ -1970,7 +1980,9 @@ impl<S: Store> DurableEvidenceLedger<S> {
         let record_kind = record_kind_of(record);
         let record_id = record_id_of(record);
         for _ in 0..3 {
-            let before = read_journal(&self.store).await?;
+            // Stability guard on the high water: the journal is gapless and
+            // append-only, so equal waters mean the identical journal.
+            let before = self.store.journal_high_water().await?;
             let durably_erased = self.durably_erased_set().await?;
             let row = self
                 .store
@@ -1992,7 +2004,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
             let entry = decode_evidence_entry(record_bytes)?;
             authenticate_available_entry(&self.keys, &row, &entry)?;
             authenticate_record_coordinates(&self.store, &row, &entry).await?;
-            if before != read_journal(&self.store).await? {
+            if before != self.store.journal_high_water().await? {
                 continue;
             }
             return authorize_inspection(requestor, entry.record.envelope(), &entry.authority);
@@ -2011,7 +2023,9 @@ impl<S: Store> DurableEvidenceLedger<S> {
     ) -> Result<Vec<DerivationLedgerRecord>, EvidencePersistenceError> {
         self.require_usable()?;
         for _ in 0..3 {
-            let before = read_journal(&self.store).await?;
+            // Stability guard on the high water: the journal is gapless and
+            // append-only, so equal waters mean the identical journal.
+            let before = self.store.journal_high_water().await?;
             let (fresh_view, _) = rebuild_fresh_read_only(&self.store, &self.keys).await?;
             let rows = self.store.list_evidence_records().await?;
             let mut derived = Vec::new();
@@ -2038,7 +2052,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
                     status,
                 });
             }
-            if before != read_journal(&self.store).await? {
+            if before != self.store.journal_high_water().await? {
                 continue;
             }
             derived.sort_by_key(|record| record.record.record_ref());
@@ -2214,32 +2228,98 @@ fn decode_tombstone(
 /// sequence must start at 1 and increment by exactly 1 with no gap and no repeat: an excised or
 /// reordered middle row means history was truncated or tampered with, and is refused rather than
 /// read past, so a rebuild or manifest derivation can never silently accept a hole.
-async fn read_journal<S: Store>(
+/// Everything rebuild derives from the journal, collected while paging so the full
+/// event list is never retained. Only identities and witness digests accumulate; the
+/// byte-heavy row payloads stay in the row lists rebuild already holds.
+#[derive(Default)]
+struct JournalWitnesses {
+    sequence_of: BTreeMap<String, u64>,
+    records: BTreeSet<(String, String)>,
+    transitions: BTreeSet<String>,
+    erasures: BTreeSet<(String, String)>,
+    record_witness: BTreeMap<(String, String), String>,
+    transition_witness: BTreeMap<String, (String, String, String)>,
+    erasure_witness: BTreeMap<(String, String), (String, String)>,
+}
+
+async fn read_journal_witnesses<S: Store>(
     store: &S,
-) -> Result<(u64, Vec<JournalRecord>), EvidencePersistenceError> {
-    let mut all = Vec::new();
+) -> Result<JournalWitnesses, EvidencePersistenceError> {
+    let mut witnesses = JournalWitnesses::default();
     let mut after = 0u64;
+    // Gapless from 1, checked incrementally: the expected sequence advances per event
+    // across page boundaries, so a hole refuses with the same report as a whole-journal
+    // read, on the page that contains it.
+    let mut expected = 1u64;
     loop {
         let page = store.journal(after, JOURNAL_PAGE).await?;
         let short = page.len() < JOURNAL_PAGE;
+        for record in &page {
+            if record.sequence != expected {
+                return Err(corrupt(format!(
+                    "journal is not gapless: expected sequence {expected}, found {}",
+                    record.sequence
+                )));
+            }
+            expected += 1;
+            match &record.event {
+                StoreEvent::EvidenceRecordStored {
+                    record_kind,
+                    record_id,
+                    record_sha256,
+                } => {
+                    witnesses
+                        .records
+                        .insert((record_kind.clone(), record_id.clone()));
+                    witnesses.record_witness.insert(
+                        (record_kind.clone(), record_id.clone()),
+                        record_sha256.clone(),
+                    );
+                }
+                StoreEvent::EvidenceTransitionStored {
+                    transition_id,
+                    transition_sha256,
+                    target_kind,
+                    target_id,
+                } => {
+                    witnesses.transitions.insert(transition_id.clone());
+                    witnesses
+                        .sequence_of
+                        .insert(transition_id.clone(), record.sequence);
+                    witnesses.transition_witness.insert(
+                        transition_id.clone(),
+                        (
+                            target_kind.clone(),
+                            target_id.clone(),
+                            transition_sha256.clone(),
+                        ),
+                    );
+                }
+                StoreEvent::EvidenceRecordErased {
+                    record_kind,
+                    record_id,
+                    erasure_transition_id,
+                    tombstone_sha256,
+                } => {
+                    witnesses
+                        .erasures
+                        .insert((record_kind.clone(), record_id.clone()));
+                    witnesses.erasure_witness.insert(
+                        (record_kind.clone(), record_id.clone()),
+                        (erasure_transition_id.clone(), tombstone_sha256.clone()),
+                    );
+                }
+                _ => {}
+            }
+        }
         if let Some(last) = page.last() {
             after = last.sequence;
         }
-        all.extend(page);
         if short {
             break;
         }
     }
-    for (index, record) in all.iter().enumerate() {
-        let expected = index as u64 + 1;
-        if record.sequence != expected {
-            return Err(corrupt(format!(
-                "journal is not gapless: expected sequence {expected}, found {}",
-                record.sequence
-            )));
-        }
-    }
-    Ok((after, all))
+    Ok(witnesses)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2269,60 +2349,16 @@ async fn rebuild<S: Store>(
     // Read the gapless journal FIRST (C-A, W-F). Same-instant transitions replay in journal
     // order, not by a caller-chosen identifier, and every cross-check below needs the journal;
     // reading it once up front also means a journal hole refuses before any row is trusted.
-    let (_journal_high_water, journal) = read_journal(store).await?;
-    let mut journal_sequence_of: BTreeMap<String, u64> = BTreeMap::new();
-    let mut journaled_records: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut journaled_transitions: BTreeSet<String> = BTreeSet::new();
-    let mut journaled_erasures: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut journal_record_witness: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut journal_transition_witness: BTreeMap<String, (String, String, String)> =
-        BTreeMap::new();
-    let mut journal_erasure_witness: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
-    for record in &journal {
-        match &record.event {
-            StoreEvent::EvidenceRecordStored {
-                record_kind,
-                record_id,
-                record_sha256,
-            } => {
-                journaled_records.insert((record_kind.clone(), record_id.clone()));
-                journal_record_witness.insert(
-                    (record_kind.clone(), record_id.clone()),
-                    record_sha256.clone(),
-                );
-            }
-            StoreEvent::EvidenceTransitionStored {
-                transition_id,
-                transition_sha256,
-                target_kind,
-                target_id,
-            } => {
-                journaled_transitions.insert(transition_id.clone());
-                journal_sequence_of.insert(transition_id.clone(), record.sequence);
-                journal_transition_witness.insert(
-                    transition_id.clone(),
-                    (
-                        target_kind.clone(),
-                        target_id.clone(),
-                        transition_sha256.clone(),
-                    ),
-                );
-            }
-            StoreEvent::EvidenceRecordErased {
-                record_kind,
-                record_id,
-                erasure_transition_id,
-                tombstone_sha256,
-            } => {
-                journaled_erasures.insert((record_kind.clone(), record_id.clone()));
-                journal_erasure_witness.insert(
-                    (record_kind.clone(), record_id.clone()),
-                    (erasure_transition_id.clone(), tombstone_sha256.clone()),
-                );
-            }
-            _ => {}
-        }
-    }
+    // The read streams pages into identity sets; the full event list is never retained.
+    let JournalWitnesses {
+        sequence_of: journal_sequence_of,
+        records: journaled_records,
+        transitions: journaled_transitions,
+        erasures: journaled_erasures,
+        record_witness: journal_record_witness,
+        transition_witness: journal_transition_witness,
+        erasure_witness: journal_erasure_witness,
+    } = read_journal_witnesses(store).await?;
 
     let mut max_ingested_at: u64 = 0;
 
@@ -2758,19 +2794,8 @@ async fn rebuild<S: Store>(
     // still refused.
     let (records, journaled_erasures) = if tombstoned {
         let records = store.list_evidence_records().await?;
-        let (_high_water, journal) = read_journal(store).await?;
-        let mut erasures = BTreeSet::new();
-        for record in &journal {
-            if let StoreEvent::EvidenceRecordErased {
-                record_kind,
-                record_id,
-                ..
-            } = &record.event
-            {
-                erasures.insert((record_kind.clone(), record_id.clone()));
-            }
-        }
-        (records, erasures)
+        let witnesses = read_journal_witnesses(store).await?;
+        (records, witnesses.erasures)
     } else {
         (records, journaled_erasures)
     };
@@ -2890,15 +2915,17 @@ async fn rebuild_fresh_stable_with_mode<S: Store>(
     pending_erasure_mode: PendingErasureMode,
 ) -> Result<(UnifiedEvidenceLedger, u64, u64), EvidencePersistenceError> {
     for _ in 0..3 {
-        let before = read_journal(store).await?;
+        // Stability guard on the high water: the journal is gapless and
+        // append-only, so equal waters mean the identical journal.
+        let before = store.journal_high_water().await?;
         let mut view = UnifiedEvidenceLedger::new();
         let rebuilt = rebuild(store, keys, &mut view, pending_erasure_mode).await;
-        let after = read_journal(store).await?;
+        let after = store.journal_high_water().await?;
         if before != after {
             continue;
         }
         let max_ingested_at = rebuilt?;
-        return Ok((view, max_ingested_at, after.0));
+        return Ok((view, max_ingested_at, after));
     }
     Err(corrupt(
         "evidence state changed throughout an authoritative rebuild".to_owned(),
@@ -2961,7 +2988,7 @@ mod tests {
         OperatorPrincipal,
     };
     use ratahq_store::{
-        AtomicServiceOperationOutcome, InMemoryStore, OperationKey, OperationRecord,
+        AtomicServiceOperationOutcome, InMemoryStore, JournalRecord, OperationKey, OperationRecord,
         SealedServiceSnapshot, SnapshotRevision, StoredEvidenceRecord, StoredEvidenceTransition,
         StoredServiceSnapshot,
     };
@@ -3558,6 +3585,12 @@ mod tests {
             artifact_sha256: &str,
         ) -> Result<Option<ExecutionArtifact>, StoreError> {
             self.inner.get_artifact(artifact_sha256).await
+        }
+
+        async fn journal_high_water(&self) -> Result<u64, StoreError> {
+            // Tamper modes rewrite event content, never the sequence run, so the
+            // inner high water is the tampered view's high water too.
+            self.inner.journal_high_water().await
         }
 
         async fn journal(
@@ -6043,7 +6076,20 @@ mod tests {
     }
 
     async fn journal_len(store: &InMemoryStore) -> usize {
-        store.journal(0, 10_000).await.unwrap().len()
+        let mut total = 0;
+        let mut after = 0;
+        loop {
+            let page = store.journal(after, 10_000).await.unwrap();
+            let short = page.len() < 10_000;
+            if let Some(last) = page.last() {
+                after = last.sequence;
+            }
+            total += page.len();
+            if short {
+                break;
+            }
+        }
+        total
     }
 
     #[tokio::test]

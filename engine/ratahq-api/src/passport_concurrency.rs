@@ -271,6 +271,10 @@ impl Store for GatedStore {
     async fn journal(&self, after: u64, limit: usize) -> Result<Vec<JournalRecord>, StoreError> {
         self.inner.journal(after, limit).await
     }
+
+    async fn journal_high_water(&self) -> Result<u64, StoreError> {
+        self.inner.journal_high_water().await
+    }
 }
 
 struct Fixture {
