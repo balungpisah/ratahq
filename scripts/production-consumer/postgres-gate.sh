@@ -9,7 +9,7 @@ set -Eeuo pipefail
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPOSITORY_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 ENGINE_ROOT="$REPOSITORY_ROOT/engine"
-POSTGRES_IMAGE=${RATAHQ_GATE_POSTGRES_IMAGE:-postgres:16.15-alpine}
+POSTGRES_IMAGE=${RATAHQ_GATE_POSTGRES_IMAGE:-postgres:18.6-alpine}
 RUN_STAMP=$(date -u +%Y%m%d%H%M%S)
 CONTAINER_NAME="ratahq-pcv1-postgres-${RUN_STAMP}-$$"
 CONTAINER_LABEL="ratahq.production-consumer.gate=${RUN_STAMP}-$$"
@@ -71,7 +71,7 @@ run_bounded 300 docker run --detach --rm \
     --name "$CONTAINER_NAME" \
     --label "$CONTAINER_LABEL" \
     --publish 127.0.0.1::5432 \
-    --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev,size=512m \
+    --tmpfs /var/lib/postgresql:rw,nosuid,nodev,size=512m \
     --env "POSTGRES_USER=$DATABASE_USER" \
     --env "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
     --env "POSTGRES_DB=$DATABASE_NAME" \

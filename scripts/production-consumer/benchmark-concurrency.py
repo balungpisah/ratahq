@@ -39,7 +39,7 @@ SPEC = importlib.util.spec_from_file_location("stress_helper", ROOT / "scripts/d
 STRESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STRESS)
 WRITE = "/api/v1/contribution/typed-claims"
-IMAGE = "postgres:16.15-alpine"
+IMAGE = "postgres:18.6-alpine"
 LABEL = "ratahq.benchmark-concurrency"
 ADMIN_PASSWORD = uuid.uuid4().hex
 RUNTIME_PASSWORD = uuid.uuid4().hex
@@ -239,7 +239,7 @@ def postgres():
     name = "ratahq-benchmark-" + identity
     try:
         run(["docker", "run", "-d", "--name", name, "--label", f"{LABEL}={identity}",
-             "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql/data:rw",
+             "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql:rw",
              "-e", f"POSTGRES_PASSWORD={ADMIN_PASSWORD}", IMAGE], timeout=300)
         endpoint = run(["docker", "port", name, "5432/tcp"]).strip()
         require(endpoint.startswith("127.0.0.1:") and "\n" not in endpoint, "non-loopback PostgreSQL mapping")

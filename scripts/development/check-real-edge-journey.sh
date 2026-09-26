@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Disposable real Caddy → ratahq-api → ratahq-shell journey for T02.
 #
-# Starts a throwaway Compose project using postgres:17-bookworm, caddy:2.10-alpine,
+# Starts a throwaway Compose project using postgres:18.6-bookworm, caddy:2.10-alpine,
 # and a current ratahq runtime/shell image that includes `init` plus current
 # migrations. Prefer ratahq:development / ratahq-shell:development when those
 # tags already know `init`; otherwise use (and if needed build) ratahq:t02-journey
@@ -29,7 +29,7 @@ for tool in docker python3 curl; do
 done
 docker compose version >/dev/null || refuse 'Docker Compose v2 is required'
 docker info >/dev/null || refuse 'Docker must be running'
-docker image inspect postgres:17-bookworm >/dev/null 2>&1 || refuse 'postgres:17-bookworm image is not present'
+docker image inspect postgres:18.6-bookworm >/dev/null 2>&1 || refuse 'postgres:18.6-bookworm image is not present'
 docker image inspect caddy:2.10-alpine >/dev/null 2>&1 || refuse 'caddy:2.10-alpine image is not present'
 
 image_has_init() {

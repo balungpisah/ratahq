@@ -5,7 +5,7 @@ set -Eeuo pipefail
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPOSITORY_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 ENGINE_ROOT="$REPOSITORY_ROOT/engine"
-POSTGRES_IMAGE=${RATAHQ_GATE_POSTGRES_IMAGE:-postgres:16.15-alpine}
+POSTGRES_IMAGE=${RATAHQ_GATE_POSTGRES_IMAGE:-postgres:18.6-alpine}
 RUN_STAMP=$(date -u +%Y%m%d%H%M%S)
 CONTAINER_NAME="ratahq-pcv1-process-${RUN_STAMP}-$$"
 CONTAINER_LABEL="ratahq.production-consumer.process=${RUN_STAMP}-$$"
@@ -106,7 +106,7 @@ for _bind_attempt in $(seq 1 8); do
         --name "$CONTAINER_NAME" \
         --label "$CONTAINER_LABEL" \
         --publish "127.0.0.1:${published_port}:5432" \
-        --mount "type=volume,source=$VOLUME_NAME,target=/var/lib/postgresql/data" \
+        --mount "type=volume,source=$VOLUME_NAME,target=/var/lib/postgresql" \
         --env "POSTGRES_USER=$DATABASE_USER" \
         --env "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
         --env "POSTGRES_DB=$DATABASE_NAME" \
@@ -131,7 +131,7 @@ actual_endpoint=$(run_bounded 15 docker port "$CONTAINER_NAME" 5432/tcp)
 [ "$actual_endpoint" = "$expected_endpoint" ] || \
     refuse "Docker published unexpected PostgreSQL endpoint: $actual_endpoint"
 mounted_volume=$(run_bounded 15 docker container inspect --format \
-    '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' \
+    '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Name}}{{end}}{{end}}' \
     "$CONTAINER_NAME")
 [ "$mounted_volume" = "$VOLUME_NAME" ] || \
     refuse "PostgreSQL mounted unexpected data volume: $mounted_volume"

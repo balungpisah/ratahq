@@ -107,7 +107,7 @@ if [[ ${1:-} == --self-test ]]; then
 fi
 for tool in docker git cargo python3; do command -v "$tool" >/dev/null || refuse "missing tool: $tool"; done
 docker info >/dev/null 2>&1 || refuse "docker daemon unavailable"
-docker image inspect postgres:17-bookworm >/dev/null 2>&1 || refuse "postgres:17-bookworm unavailable"
+docker image inspect postgres:18.6-bookworm >/dev/null 2>&1 || refuse "postgres:18.6-bookworm unavailable"
 
 worktrees+=("$old")
 git -C "$repo" worktree add --detach "$old" "$revision" >/dev/null
@@ -154,7 +154,7 @@ install_fixture() {
     docker volume create "$volume" >/dev/null
     # Root initializes a private named volume, then grants only the runtime uid traversal/read access.
     containers+=("$initializer")
-    docker run --rm --name "$initializer" --user 0 -v "$source:/source:ro" -v "$volume:/dest" postgres:17-bookworm \
+    docker run --rm --name "$initializer" --user 0 -v "$source:/source:ro" -v "$volume:/dest" postgres:18.6-bookworm \
       sh -ceu 'mkdir -p /dest/config/ratahq /dest/secrets/ratahq; cp /source/runtime.json /source/genesis-plan.json /dest/config/ratahq/; cp /source/custody.json /source/management-bootstrap.json /dest/secrets/ratahq/; chown -R 65532:65532 /dest; find /dest -type d -exec chmod 700 {} +; find /dest -type f -exec chmod 400 {} +; test "$(find /dest -type f -perm /077 -print -quit)" = ""'
 }
 generate_fixture "$old" "$tmp/synthetic-old"; install_fixture "$tmp/synthetic-old" "$old_fixture_volume"
@@ -183,7 +183,7 @@ echo "VERSION_COMPATIBILITY_IMAGES head_binary_sha256=$old_binary current_binary
 networks+=("$net")
 docker network create "$net" >/dev/null
 containers+=("$pg")
-docker run -d --name "$pg" --network "$net" -e POSTGRES_PASSWORD="$password" -e POSTGRES_USER=ratahq_migration -e POSTGRES_DB=postgres postgres:17-bookworm >/dev/null
+docker run -d --name "$pg" --network "$net" -e POSTGRES_PASSWORD="$password" -e POSTGRES_USER=ratahq_migration -e POSTGRES_DB=postgres postgres:18.6-bookworm >/dev/null
 for _ in $(seq 1 60); do docker exec "$pg" pg_isready -U ratahq_migration -d postgres >/dev/null 2>&1 && break; sleep 1; done
 docker exec "$pg" pg_isready -U ratahq_migration -d postgres >/dev/null 2>&1 || refuse 'PostgreSQL not ready'
 sql() { docker exec -i "$pg" psql -v ON_ERROR_STOP=1 -U ratahq_migration -d "$1" "${@:2}"; }
@@ -215,7 +215,7 @@ refusal_diagnostic() {
     local diagnostic=ratahq-version-diagnostic-$tag
     containers+=("$diagnostic")
     volume=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run"}}{{.Name}}{{end}}{{end}}' "$name" 2>/dev/null || true)
-    custody_hash=$(docker run --rm --name "$diagnostic" --network none --mount "source=${volume:-$new_fixture_volume},target=/run,readonly" --entrypoint sha256sum postgres:17-bookworm /run/secrets/ratahq/custody.json 2>/dev/null | awk '{print $1}' || true)
+    custody_hash=$(docker run --rm --name "$diagnostic" --network none --mount "source=${volume:-$new_fixture_volume},target=/run,readonly" --entrypoint sha256sum postgres:18.6-bookworm /run/secrets/ratahq/custody.json 2>/dev/null | awk '{print $1}' || true)
     printf 'VERSION_COMPATIBILITY_DIAGNOSTIC container=%s state=%s exit_code=%s configured_database=%s database_sessions=%s port_8791=%s fixture_custody_sha256=%s\n' \
       "$name" "$state" "$exit_code" "${configured_db:-missing}" "$connections" "$port_probe" "${custody_hash:-unavailable}" >&2
     printf '%s\n' "--- $name logs ---" >&2

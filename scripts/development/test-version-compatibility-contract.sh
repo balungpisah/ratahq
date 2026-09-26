@@ -66,9 +66,9 @@ grep -Fx 'VERSION_COMPATIBILITY_SELF_TEST_OK' "$test_root/mock-success.log" >/de
 ! grep -q '^inspect ' "$MOCK_DOCKER_CALLS"
 
 # Exercise the same inventory/removal/verification path against a real daemon when available.
-if docker info >/dev/null 2>&1 && docker image inspect postgres:17-bookworm >/dev/null 2>&1; then
+if docker info >/dev/null 2>&1 && docker image inspect postgres:18.6-bookworm >/dev/null 2>&1; then
   live_name=ratahq-version-contract-live-$$
-  docker create --name "$live_name" postgres:17-bookworm true >/dev/null
+  docker create --name "$live_name" postgres:18.6-bookworm true >/dev/null
   RATAHQ_TEST_TRACK_CONTAINER="$live_name" bash "$subject" --self-test >"$test_root/live.log"
   ! docker container ls -a --format '{{.Names}}' | grep -Fx "$live_name" >/dev/null
   grep -Fx 'VERSION_COMPATIBILITY_SELF_TEST_OK' "$test_root/live.log" >/dev/null

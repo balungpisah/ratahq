@@ -173,7 +173,7 @@ cat >"$compose_dir/compose.yaml" <<EOF
 name: $project
 services:
   postgres:
-    image: postgres:17-bookworm
+    image: postgres:18.6-bookworm
     environment:
       POSTGRES_DB: ratahq
       POSTGRES_USER: ratahq_migration
@@ -185,7 +185,7 @@ services:
       timeout: 3s
       retries: 30
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres-data:/var/lib/postgresql
       - ./create-runtime-role.sh:/docker-entrypoint-initdb.d/10-create-runtime-role.sh:ro
     networks: [backend]
   migrate:
@@ -199,7 +199,7 @@ services:
     networks: [backend]
     restart: "no"
   grant-runtime:
-    image: postgres:17-bookworm
+    image: postgres:18.6-bookworm
     command:
       - sh
       - -ec
