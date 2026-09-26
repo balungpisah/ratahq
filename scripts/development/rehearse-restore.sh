@@ -14,13 +14,13 @@
 # Usage:
 #   scripts/development/rehearse-restore.sh --backup X.dump.age --manifest X.manifest.json \
 #       --identity ~/.config/sabrang/ratahq-backup.agekey --runtime-dir deploy/development/runtime \
-#       [--image ratahq:development] [--postgres-image postgres:17-bookworm] [--record out.json]
+#       [--image ratahq:development] [--postgres-image postgres:18.6-bookworm] [--record out.json]
 set -Eeuo pipefail
 umask 077
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 image=ratahq:development
-postgres_image=postgres:17-bookworm
+postgres_image=postgres:18.6-bookworm
 least_privilege=$script_dir/../../deploy/sql/least-privilege.sql.example
 record=
 backup= manifest= identity= runtime_dir=
