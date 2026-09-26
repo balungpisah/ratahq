@@ -1267,9 +1267,10 @@ async fn surface_switch_links_all_three_surfaces_from_every_page() {
     let fx = fixture(false, false).await;
     let http = client();
     for (path, current, others) in [
-        ("/", "Workbench", ["/join", "/consumer"]),
-        ("/join", "Join", ["/", "/consumer"]),
-        ("/consumer", "Console", ["/", "/join"]),
+        ("/", "Home", ["/workbench", "/join", "/consumer"]),
+        ("/workbench", "Workbench", ["/", "/join", "/consumer"]),
+        ("/join", "Join", ["/", "/workbench", "/consumer"]),
+        ("/consumer", "Console", ["/", "/workbench", "/join"]),
     ] {
         let response = http
             .get(format!("{}{path}", fx.shell_base))
@@ -1289,6 +1290,33 @@ async fn surface_switch_links_all_three_surfaces_from_every_page() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn landing_serves_without_scripts_under_document_csp() {
+    let fx = fixture(false, false).await;
+    let response = client()
+        .get(format!("{}/", fx.shell_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    );
+    let body = response.text().await.unwrap();
+    assert!(body.contains("Trust earned somewhere travels somewhere new."));
+    assert!(
+        !body.contains("<script"),
+        "the landing carries no scripts at all"
+    );
 }
 
 #[tokio::test]

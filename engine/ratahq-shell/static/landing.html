@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="RataHQ is portable trust infrastructure. A durable ledger of scoped assertions helps trust earned somewhere become a start somewhere new.">
+  <title>RataHQ · Portable trust infrastructure</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="landing">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/" aria-label="RataHQ home">
+        <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
+        <span>RataHQ</span>
+      </a>
+      <div class="surface-switch" aria-label="Surface">
+        <span aria-current="page">Home</span>
+        <a href="/workbench">Workbench</a>
+        <a href="/join">Join</a>
+        <a href="/consumer">Console</a>
+      </div>
+      <nav class="section-nav" aria-label="On this page">
+        <a href="#start">Start</a>
+        <a href="#path">Path</a>
+        <a href="#record">Record</a>
+        <a href="#integrate">Integrate</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="kicker">Portable trust infrastructure</p>
+        <h1 id="hero-title">Trust earned somewhere travels somewhere new.</h1>
+        <p class="lede">RataHQ keeps a durable ledger of scoped trust assertions, so one community's experience becomes another's starting point.</p>
+        <p class="hero-ctas">
+          <a class="primary-action aligned-action landing-cta" href="/join">Request access</a>
+          <a class="secondary-action aligned-action landing-cta" href="/workbench">Explore the workbench</a>
+        </p>
+      </div>
+      <figure class="hero-record" aria-label="One trust record, exactly as the API returns it">
+        <figcaption>One record, exactly as the API returns it</figcaption>
+        <dl>
+          <div><dt>claim_id</dt><dd>receipt-demo-9f31ac</dd></div>
+          <div><dt>signal_type</dt><dd>community:appreciation/v1</dd></div>
+          <div><dt>state</dt><dd class="is-live">active</dd></div>
+          <div><dt>actor</dt><dd>subject-demo-morgan</dd></div>
+          <div><dt>known_gaps</dt><dd>one member's direct experience</dd></div>
+        </dl>
+      </figure>
+    </section>
+
+    <section id="start" class="entries" aria-labelledby="start-title" tabindex="-1">
+      <h2 id="start-title">Start where you are.</h2>
+      <ul>
+        <li>
+          <a href="/workbench">
+            <strong>Workbench</strong>
+            <span>Inspect the live record through a shared demo workload. Nothing to install, nothing to log into.</span>
+          </a>
+        </li>
+        <li>
+          <a href="/join">
+            <strong>Join</strong>
+            <span>Generate a keypair in your browser and file the public half. An operator reviews every request.</span>
+          </a>
+        </li>
+        <li>
+          <a href="/consumer">
+            <strong>Console</strong>
+            <span>Approved clients unlock with their credential file and act, one signed proof per action.</span>
+          </a>
+        </li>
+      </ul>
+    </section>
+
+    <section id="path" class="path" aria-labelledby="path-title" tabindex="-1">
+      <h2 id="path-title">From first visit to first record.</h2>
+      <ol>
+        <li>
+          <p class="path-verb">Generate</p>
+          <p>A keypair is created in the join page. The secret half never leaves the browser.</p>
+        </li>
+        <li>
+          <p class="path-verb">File</p>
+          <p>The public half goes to the service as a registration request, pending review.</p>
+        </li>
+        <li>
+          <p class="path-verb">Approve</p>
+          <p>An operator reviews the request and approves it. The client becomes live.</p>
+        </li>
+        <li>
+          <p class="path-verb">Act</p>
+          <p>The console signs one fresh proof per action: submit claims, read projections.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section id="record" class="charter" aria-labelledby="record-title" tabindex="-1">
+      <h2 id="record-title">A ledger, not a score.</h2>
+      <div class="charter-cols">
+        <div>
+          <h3>The record holds</h3>
+          <ul>
+            <li>Scoped assertions about witnessed acts and stated expressions</li>
+            <li>Lifecycle events: disputes, corrections, withdrawals</li>
+            <li>Evidence with known gaps, never silent inference</li>
+            <li>Contest paths, so every record answers back</li>
+          </ul>
+        </div>
+        <div>
+          <h3>The record never holds</h3>
+          <ul>
+            <li>Reputation balances or a universal score of worth</li>
+            <li>Merged cross-platform identity dossiers</li>
+            <li>Standing that follows a person past direct experience</li>
+            <li>Judgments without provenance you can inspect</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="integrate" class="integrate" aria-labelledby="integrate-title" tabindex="-1">
+      <div>
+        <h2 id="integrate-title">Built for service-to-service.</h2>
+        <p>Backends call RataHQ directly with the consumer client: key custody stays server-side, every request carries a signed assertion, and responses are plain JSON over the documented API. No browser session, no shared secret on the wire.</p>
+      </div>
+      <pre><code>ratahq-consumer key generate --client-id acme-shop \
+  --key-id key-v1 --output credential.json
+
+ratahq-consumer submit-typed-claim \
+  --base-url https://ratahq.example \
+  --credential credential.json \
+  --input claim.json \
+  --expected-participation-epoch 1 \
+  --owner-presentation-grant-id owner-grant-00001</code></pre>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>RataHQ · portable trust infrastructure</p>
+    <p>Workload keys never reach the browser except on the join and console surfaces, where they never leave the page.</p>
+  </footer>
+</body>
+</html>

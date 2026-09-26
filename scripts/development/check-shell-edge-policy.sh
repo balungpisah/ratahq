@@ -97,6 +97,8 @@ fi
 
 expect_status 200 "$(request index GET /)" index
 expect_content_type text/html index
+expect_status 200 "$(request workbench GET /workbench)" workbench
+expect_content_type text/html workbench
 expect_status 200 "$(request javascript GET /static/app.js)" javascript
 expect_content_type application/javascript javascript
 expect_status 200 "$(request stylesheet GET /static/app.css)" stylesheet
