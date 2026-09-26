@@ -792,8 +792,11 @@ pub trait Store: Send + Sync {
     /// Pruning is amortized: each committed write deletes up to
     /// [`MAX_OPERATION_PURGE_PER_COMMIT`] of this operator's rows older than the horizon,
     /// oldest first, so expired rows may stay readable until a later commit drains them.
-    /// Expiry never waits for that drain to release an identifier: rebinding an id whose
-    /// only binding is expired succeeds on the same commit.
+    /// Expiry never waits for that drain to release an identifier or a key: rebinding an
+    /// id whose only binding is expired succeeds on the same commit, and an operation key
+    /// whose stored row is expired neither replays nor conflicts but commits fresh. Point reads
+    /// ([`Store::get_operation`], [`Store::get_operation_by_id`]) do not know the horizon,
+    /// so the service filters expired rows out of what it serves.
     #[allow(clippy::too_many_arguments)]
     fn put_service_snapshot_and_operation(
         &self,
@@ -916,9 +919,23 @@ pub trait Store: Send + Sync {
     /// counts, never by loading every event. The journal is append-only through
     /// every adapter — no update or delete path exists — so two reads with equal
     /// high waters observed the identical journal: nothing can change or vanish
-    /// beneath the water mark. Staleness probes compare this instead of loading
-    /// every event.
+    /// beneath the water mark. Seal, rebuild, and derivation guards compare this
+    /// instead of loading every event; hot staleness probes use the cheaper
+    /// [`Store::journal_head`].
     fn journal_high_water(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Greatest committed journal sequence, or 0 when the journal is empty, WITHOUT the
+    /// gapless verification [`Store::journal_high_water`] performs.
+    ///
+    /// Adapters answer from the sequence key alone, so the probe stays cheap however long
+    /// the journal grows. Because the journal is append-only and every append takes the
+    /// next sequence, two reads with equal heads still observed the identical journal.
+    /// Use it only for staleness comparisons on hot paths; anything that seals, rebuilds,
+    /// or attests to the journal must use the verified [`Store::journal_high_water`].
+    /// The default delegates to the verified probe.
+    fn journal_head(&self) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        self.journal_high_water()
+    }
 
     /// Store one v2 evidence record immutably under its `(record_kind, record_id)`
     /// identity, binding its delivery identity to the content digest.

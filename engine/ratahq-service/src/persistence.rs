@@ -855,7 +855,7 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .prepare_typed_claim(presented_token, command, now)?;
-        if let Some(original) = self.existing_consumer_operation(&prepared).await? {
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok(original);
         }
         let claim_key = contribution_key(prepared.workload(), &prepared.command().claim.claim_id);
@@ -907,7 +907,7 @@ impl<S: Store> PersistedService<S> {
         let prepared =
             self.service
                 .prepare_contribution_lifecycle_event(presented_token, command, now)?;
-        if let Some(original) = self.existing_consumer_operation(&prepared).await? {
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok(original);
         }
         let claim_key = contribution_key(
@@ -982,7 +982,7 @@ impl<S: Store> PersistedService<S> {
             u64,
         ) -> Result<OperationView<T>, ServiceError>,
     ) -> Result<OperationView<T>, ServiceError> {
-        if let Some(original) = self.existing_consumer_operation(&prepared).await? {
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok(original);
         }
         self.run(move |service| apply(service, prepared, now)).await
@@ -991,7 +991,12 @@ impl<S: Store> PersistedService<S> {
     async fn existing_consumer_operation<C, T: serde::de::DeserializeOwned>(
         &self,
         prepared: &PreparedConsumerOperation<C>,
+        now: u64,
     ) -> Result<Option<OperationView<T>>, ServiceError> {
+        let replay_cutoff = self
+            .service
+            .client_authority()
+            .operation_replay_cutoff(now)?;
         if let Some(original) = self
             .store
             .get_operation(&self.operator, prepared.key())
@@ -999,6 +1004,10 @@ impl<S: Store> PersistedService<S> {
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?
+            // An expired row the amortized purge has not reached yet neither replays nor
+            // conflicts: the store releases its key on the commit, so the request proceeds as
+            // new and an exact retry meets the staleness bound before staging.
+            .filter(|original| original.created_at_unix_seconds >= replay_cutoff)
         {
             if original.semantic_fingerprint_sha256 != prepared.fingerprint() {
                 return Err(ServiceError::ConsumerRefused {
@@ -1166,6 +1175,12 @@ impl<S: Store> PersistedService<S> {
                 self.store.get_service_snapshot(&self.operator),
             )
             .await;
+            // An expired row this write would have released is not this write's outcome.
+            let observed_operation = observed_operation.map(|found| {
+                found.filter(|original| {
+                    original.created_at_unix_seconds >= pending.prune_before_unix_seconds
+                })
+            });
             match (observed_operation, observed_snapshot) {
                 (Ok(Some(original)), Ok(Some(found)))
                     if original == *operation
@@ -1315,10 +1330,16 @@ impl<S: Store> PersistedService<S> {
                 detail: "operation authorization changed its workload during fetch".to_owned(),
             });
         }
+        let replay_cutoff = self
+            .service
+            .client_authority()
+            .operation_replay_cutoff(now)?;
         fetched
             .outcome?
             .filter(|record| {
-                record.key.client_id == workload.client_id
+                // An expired row the amortized purge has not reached yet reads as absent.
+                record.created_at_unix_seconds >= replay_cutoff
+                    && record.key.client_id == workload.client_id
                     && record.key.application_id == workload.application_id
                     && record.key.tenant_id == workload.tenant_id
                     && record.key.operation_kind == T::OPERATION_KIND

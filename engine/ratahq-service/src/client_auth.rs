@@ -906,6 +906,12 @@ impl ClientAuthAuthority {
         Ok(())
     }
 
+    /// Oldest creation time a retained operation may carry at `now` and still replay. The
+    /// store purges below it only in amortized batches, so reads filter with it too.
+    pub(crate) fn operation_replay_cutoff(&self, now: u64) -> Result<u64, ClientAuthError> {
+        Ok(now.saturating_sub(self.retention_policy()?.replay_horizon_seconds))
+    }
+
     fn retention_policy(&self) -> Result<&RetentionPolicy, ClientAuthError> {
         self.state
             .retention_policy

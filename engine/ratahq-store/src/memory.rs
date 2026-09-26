@@ -357,6 +357,20 @@ impl Store for InMemoryStore {
                 .service_snapshots
                 .get(&operator)
                 .map(|stored| stored.revision);
+            // An expired row is past the replay horizon even while the amortized purge has
+            // not reached it: it neither replays nor conflicts, and the key binds fresh.
+            if state
+                .operations
+                .get(&operation_storage_key)
+                .is_some_and(|stored| {
+                    stored.record.created_at_unix_seconds < prune_before_unix_seconds
+                })
+                && let Some(stored) = state.operations.remove(&operation_storage_key)
+            {
+                state
+                    .operation_ids
+                    .remove(&(operator.clone(), stored.record.operation_id.clone()));
+            }
             if let Some(existing) = state.operations.get(&operation_storage_key) {
                 let existing = existing.verified_record()?;
                 if existing.semantic_fingerprint_sha256 != operation.semantic_fingerprint_sha256 {
@@ -875,6 +889,10 @@ impl Store for InMemoryStore {
             }
             Ok(state.journal.last().map_or(0, |record| record.sequence))
         })?
+    }
+
+    async fn journal_head(&self) -> Result<u64, StoreError> {
+        self.with_state(|state| state.journal.last().map_or(0, |record| record.sequence))
     }
 
     async fn put_evidence_record(
@@ -1929,7 +1947,7 @@ mod tests {
                     &service,
                     SnapshotRevision(2),
                     &stale,
-                    1_000,
+                    100,
                     &records,
                     0,
                 )
@@ -1959,7 +1977,7 @@ mod tests {
                     &service,
                     SnapshotRevision(1),
                     &operation,
-                    1_000,
+                    100,
                     &records,
                     0,
                 )
@@ -2697,6 +2715,114 @@ mod tests {
             store.get_operation(&operator, &last.key).await.unwrap(),
             Some(last)
         );
+    }
+
+    #[tokio::test]
+    async fn expired_operation_key_neither_replays_nor_conflicts() {
+        let store = InMemoryStore::new();
+        let operator = OperatorPrincipal::new("operator-expired-key").unwrap();
+        let snapshot = SealedServiceSnapshot {
+            snapshot_bytes: b"candidate".to_vec(),
+        };
+        store
+            .put_service_snapshot(&operator, &snapshot, None)
+            .await
+            .unwrap();
+        let original = OperationRecord {
+            key: OperationKey {
+                client_id: "client.one".to_owned(),
+                application_id: "application.one".to_owned(),
+                tenant_id: "tenant.one".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "consumer-submission".to_owned(),
+                idempotency_key: "key-reused".to_owned(),
+            },
+            operation_id: "operation.original".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+            created_at_unix_seconds: 100,
+            result_bytes: b"original".to_vec(),
+        };
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &snapshot,
+                SnapshotRevision(1),
+                &original,
+                0,
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+        let reused = OperationRecord {
+            operation_id: "operation.reused".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "c".repeat(64)),
+            created_at_unix_seconds: 10_000,
+            result_bytes: b"reused".to_vec(),
+            ..original.clone()
+        };
+        // Same key, new meaning, past the horizon: commits fresh, no idempotency conflict.
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation(
+                    &operator,
+                    &snapshot,
+                    SnapshotRevision(2),
+                    &reused,
+                    5_000,
+                    &[],
+                    0,
+                )
+                .await
+                .unwrap(),
+            AtomicServiceOperationOutcome::Committed {
+                revision: SnapshotRevision(3)
+            }
+        ));
+        assert_eq!(
+            store.get_operation(&operator, &original.key).await.unwrap(),
+            Some(reused.clone())
+        );
+        assert_eq!(
+            store
+                .get_operation_by_id(&operator, &original.operation_id)
+                .await
+                .unwrap(),
+            None
+        );
+        // Same key and exact meaning, past the horizon: no Existing replay; the write meets
+        // the revision fence like any new operation.
+        assert!(matches!(
+            store
+                .put_service_snapshot_and_operation(
+                    &operator,
+                    &snapshot,
+                    SnapshotRevision(1),
+                    &reused,
+                    20_000,
+                    &[],
+                    0,
+                )
+                .await,
+            Err(StoreError::RevisionConflict { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn journal_head_reports_the_last_sequence_without_gap_verification() {
+        let store = InMemoryStore::new();
+        assert_eq!(store.journal_head().await.unwrap(), 0);
+        store.put_roster(&roster()).await.unwrap();
+        store.put_roster(&roster()).await.unwrap();
+        store.put_roster(&roster()).await.unwrap();
+        assert_eq!(store.journal_head().await.unwrap(), 3);
+        store.remove_journal_record_for_test(2).unwrap();
+        // The cheap probe still answers; the verified probe is the one that refuses.
+        assert_eq!(store.journal_head().await.unwrap(), 3);
+        assert!(matches!(
+            store.journal_high_water().await,
+            Err(StoreError::JournalNotGapless { .. })
+        ));
     }
 
     #[tokio::test]
