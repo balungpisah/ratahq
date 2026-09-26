@@ -3578,3 +3578,123 @@ async fn registration_management_plane_requires_management_scope() {
         })
     ));
 }
+
+fn jwt_at(client: &str, kid: &str, seed: u8, jti: &str, issued_at: u64) -> String {
+    let header = format!(r#"{{"alg":"EdDSA","kid":"{kid}","typ":"JWT"}}"#);
+    let claims = format!(
+        r#"{{"iss":"{client}","sub":"{client}","aud":"https://api.ratahq.test/v1/token","iat":{issued_at},"exp":{},"jti":"{jti}"}}"#,
+        issued_at + 120
+    );
+    let header = base64url(header.as_bytes());
+    let claims = base64url(claims.as_bytes());
+    let input = format!("{header}.{claims}");
+    let signature = signing_key(seed).sign(input.as_bytes());
+    format!("{input}.{}", base64url(&signature.to_bytes()))
+}
+
+/// The store purges expired operations in amortized batches, so a row past the replay
+/// horizon can outlive it. The service serves such a row as absent: a read by id finds
+/// nothing, and an exact retry meets the staleness bound instead of replaying.
+#[tokio::test]
+async fn expired_operation_rows_are_absent_before_the_purge_reaches_them() {
+    let store = InMemoryStore::new();
+    let mut service = initialized_with(store.clone(), initial_authority()).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-expiry",
+        43,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("onboard-expiry"), NOW)
+        .await
+        .unwrap();
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-expiry",
+        44,
+    )
+    .await;
+    let original = service
+        .submit_trust_input(&consumer, submission("expiry"), NOW)
+        .await
+        .unwrap();
+
+    // One second past the 610-second replay horizon, under a token minted then.
+    let later = NOW + 611;
+    let assertion = jwt_at(CONSUMER_CLIENT, "consumer-key", 12, "consumer-late", later);
+    let late = service
+        .commit(|service| {
+            service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &assertion,
+                },
+                TokenEntropy::from_csprng([45; 32]).unwrap(),
+                later,
+            )
+        })
+        .await
+        .unwrap()
+        .access_token;
+
+    // No operation commit has run since, so the expired row is still stored.
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    assert!(
+        store
+            .get_operation_by_id(&operator, &original.result.operation_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        service
+            .get_consumer_operation::<ratahq_service::TrustResult>(
+                &late,
+                &original.result.operation_id,
+                "trust-submit",
+                later,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        service.submit_trust_input(&late, submission("expiry"), later).await,
+        Err(ServiceError::ClientAuth(error)) if error.code() == "idempotency-window-stale"
+    ));
+    // The expired row no longer binds its key: reuse with a new meaning commits fresh,
+    // before the purge reaches the row, and leaves the service usable.
+    let mut reused = submission("expiry");
+    reused.created_at_unix_seconds = later;
+    let fresh = service
+        .submit_trust_input(&late, reused, later)
+        .await
+        .unwrap();
+    assert!(!service.is_poisoned());
+    assert!(
+        service
+            .get_consumer_operation::<ratahq_service::TrustResult>(
+                &late,
+                &fresh.result.operation_id,
+                "trust-submit",
+                later,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut unrelated = submission("after-expiry");
+    unrelated.created_at_unix_seconds = later;
+    service
+        .submit_trust_input(&late, unrelated, later)
+        .await
+        .unwrap();
+}

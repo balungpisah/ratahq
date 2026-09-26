@@ -2537,7 +2537,7 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
                 &initial,
                 SnapshotRevision(2),
                 &stale,
-                1_000,
+                100,
                 &records,
                 0,
             )
@@ -2574,7 +2574,7 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
                 &initial,
                 SnapshotRevision(1),
                 &operation,
-                1_000,
+                100,
                 &records,
                 0,
             )
@@ -4284,6 +4284,114 @@ async fn journal_high_water_refuses_a_holed_journal() {
             rows: 2,
             high_water: 3
         })
+    ));
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn expired_operation_key_neither_replays_nor_conflicts() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-expired-key").unwrap();
+    let snapshot = service_snapshot(b"candidate");
+    store
+        .put_service_snapshot(&operator, &snapshot, None)
+        .await
+        .unwrap();
+    let original = operation();
+    store
+        .put_service_snapshot_and_operation(
+            &operator,
+            &snapshot,
+            SnapshotRevision(1),
+            &original,
+            0,
+            &[],
+            0,
+        )
+        .await
+        .unwrap();
+    let reused = OperationRecord {
+        operation_id: "operation.reused".to_owned(),
+        semantic_fingerprint_sha256: digest('c'),
+        created_at_unix_seconds: 10_000,
+        result_bytes: b"reused".to_vec(),
+        ..original.clone()
+    };
+    // Same key, new meaning, past the horizon: commits fresh, no idempotency conflict.
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &snapshot,
+                SnapshotRevision(2),
+                &reused,
+                5_000,
+                &[],
+                0,
+            )
+            .await
+            .unwrap(),
+        AtomicServiceOperationOutcome::Committed {
+            revision: SnapshotRevision(3)
+        }
+    ));
+    assert_eq!(
+        store.get_operation(&operator, &original.key).await.unwrap(),
+        Some(reused.clone())
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator, &original.operation_id)
+            .await
+            .unwrap(),
+        None
+    );
+    // Same key and exact meaning, past the horizon: no Existing replay; the write meets
+    // the revision fence like any new operation.
+    assert!(matches!(
+        store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &snapshot,
+                SnapshotRevision(1),
+                &reused,
+                20_000,
+                &[],
+                0,
+            )
+            .await,
+        Err(StoreError::RevisionConflict { .. })
+    ));
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn journal_head_reports_the_last_sequence_without_gap_verification() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let store = &harness.store;
+
+    assert_eq!(store.journal_head().await.unwrap(), 0);
+    store.put_roster(&roster()).await.unwrap();
+    store.put_roster(&roster()).await.unwrap();
+    store.put_roster(&roster()).await.unwrap();
+    assert_eq!(store.journal_head().await.unwrap(), 3);
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM \"{}\".journal WHERE \"sequence\" = 2",
+        harness.schema,
+    )))
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    // The cheap probe still answers; the verified probe is the one that refuses.
+    assert_eq!(store.journal_head().await.unwrap(), 3);
+    assert!(matches!(
+        store.journal_high_water().await,
+        Err(StoreError::JournalNotGapless { .. })
     ));
 
     harness.teardown().await;

@@ -1449,6 +1449,23 @@ impl Store for PostgresStore {
             let records = records.clone();
             Box::pin(async move {
                 let key = &operation.key;
+                // An expired row is past the replay horizon even while the amortized purge
+                // has not reached it: it neither replays nor conflicts, and the key binds
+                // fresh. Releasing it first keeps the disposition read below exact.
+                sqlx::query(
+                    "DELETE FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 AND tenant_id = $4 \
+                     AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 AND created_at_unix_seconds < $8",
+                )
+                .bind(&operator)
+                .bind(&key.client_id)
+                .bind(&key.application_id)
+                .bind(&key.tenant_id)
+                .bind(&key.api_major)
+                .bind(&key.operation_kind)
+                .bind(&key.idempotency_key)
+                .bind(cutoff)
+                .execute(&mut *connection)
+                .await?;
                 // Operation disposition precedes the revision fence. This makes a committed
                 // request retryable with its original exact result even after unrelated
                 // operator state has advanced.
@@ -2304,6 +2321,20 @@ impl Store for PostgresStore {
         } else {
             Err(StoreError::JournalNotGapless { rows, high_water })
         }
+    }
+
+    async fn journal_head(&self) -> Result<u64, StoreError> {
+        // MAX over the sequence primary key is one index descent; no row count, so the
+        // probe does not grow with the journal.
+        let head: Option<i64> = sqlx::query_scalar(r#"SELECT MAX("sequence") FROM journal"#)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(read_failed)?;
+        head.map_or(Ok(0), |sequence| {
+            u64::try_from(sequence).map_err(|_| StoreError::Backend {
+                reason: "stored journal head is not a sequence".to_owned(),
+            })
+        })
     }
 
     async fn put_evidence_record(

@@ -1374,7 +1374,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
     /// journal. A mutex in this process is not a fence; the store remains the live authority.
     async fn resync_if_stale(&mut self) -> Result<(), EvidencePersistenceError> {
         self.require_usable()?;
-        let high_water = self.store.journal_high_water().await?;
+        let high_water = self.store.journal_head().await?;
         if high_water <= self.observed_journal_high_water {
             return Ok(());
         }
@@ -1848,9 +1848,9 @@ impl<S: Store> DurableEvidenceLedger<S> {
         let record_kind = record_kind_of(record);
         let record_id = record_id_of(record);
         for _ in 0..3 {
-            // Stability guard on the high water: the journal is gapless and
-            // append-only, so equal waters mean the identical journal.
-            let before = self.store.journal_high_water().await?;
+            // Stability guard on the unverified head: the journal is append-only,
+            // so equal heads mean the identical journal. Seal and rebuild verify gaps.
+            let before = self.store.journal_head().await?;
             let Some(row) = self
                 .store
                 .get_evidence_record(record_kind, &record_id)
@@ -1884,7 +1884,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
                     decode_tombstone(tombstone_bytes, &self.keys)?.retention
                 }
             };
-            if before == self.store.journal_high_water().await? {
+            if before == self.store.journal_head().await? {
                 return Ok(disposition);
             }
         }
@@ -1980,9 +1980,9 @@ impl<S: Store> DurableEvidenceLedger<S> {
         let record_kind = record_kind_of(record);
         let record_id = record_id_of(record);
         for _ in 0..3 {
-            // Stability guard on the high water: the journal is gapless and
-            // append-only, so equal waters mean the identical journal.
-            let before = self.store.journal_high_water().await?;
+            // Stability guard on the unverified head: the journal is append-only,
+            // so equal heads mean the identical journal. Seal and rebuild verify gaps.
+            let before = self.store.journal_head().await?;
             let durably_erased = self.durably_erased_set().await?;
             let row = self
                 .store
@@ -2004,7 +2004,7 @@ impl<S: Store> DurableEvidenceLedger<S> {
             let entry = decode_evidence_entry(record_bytes)?;
             authenticate_available_entry(&self.keys, &row, &entry)?;
             authenticate_record_coordinates(&self.store, &row, &entry).await?;
-            if before != self.store.journal_high_water().await? {
+            if before != self.store.journal_head().await? {
                 continue;
             }
             return authorize_inspection(requestor, entry.record.envelope(), &entry.authority);
