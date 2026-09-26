@@ -295,6 +295,9 @@ services:
       # live on a private domain). RFC 2606 .invalid default: unroutable, so
       # deployments without a public name keep a single effective site.
       OPERATOR_PUBLIC_HOST: ${OPERATOR_PUBLIC_HOST:-operator-public.invalid}
+      # Public tenant site (landing, join, console). Same .invalid default
+      # convention: without a public name the site stays unroutable.
+      PUBLIC_HOST: ${PUBLIC_HOST:-public.invalid}
     ports:
       - "80:80"
       - "443:443"

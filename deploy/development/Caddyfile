@@ -99,6 +99,68 @@
 	}
 }
 
+# Public tenant site: landing, join, approved-consumer console. This name
+# resolves publicly, so Caddy issues a public certificate automatically; `tls
+# internal` must never appear here or browsers warn. Paths outside the
+# allowlist below get a friendly edge-owned 404 page: the workbench and the
+# demo surface stay private by owner decision (2026-09-26), and the shell is
+# never reached for them. Health endpoints stay private too; probe them on the
+# .internal names.
+{$PUBLIC_HOST} {
+	request_body {
+		max_size 1MiB
+	}
+	header {
+		-Server
+		Cache-Control "no-store"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+	}
+
+	@declared_oversized expression `{http.request.header.Content-Length} != "" && int({http.request.header.Content-Length}) > 1048576`
+	handle @declared_oversized {
+		respond 413
+	}
+
+	@public_read {
+		method GET
+		path / /join /consumer /consumer/config /static/*
+	}
+	handle @public_read {
+		reverse_proxy shell:8890
+	}
+
+	@public_join_filing {
+		method POST
+		path /join/requests
+	}
+	handle @public_join_filing {
+		reverse_proxy shell:8890
+	}
+
+	@public_consumer_api {
+		method POST
+		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state
+	}
+	handle @public_consumer_api {
+		reverse_proxy shell:8890
+	}
+
+	# Friendly denial: same words for unknown paths and private surfaces, so
+	# the edge leaks no route inventory. Single-quoted attributes keep the
+	# body a valid double-quoted Caddyfile string.
+	handle {
+		header Content-Type "text/html; charset=utf-8"
+		respond "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Not available here · RataHQ</title><link rel=stylesheet href='/static/app.css'></head><body class=landing><main><section class=hero><div class=hero-copy><h1>Not available here.</h1><p class=lede>This address serves the landing page, join, and console. The workbench stays on the private network.</p><p class=hero-ctas><a class='primary-action aligned-action landing-cta' href='/'>Back to the landing page</a></p></div></section></main></body></html>" 404
+	}
+}
+
+# The www name exists only to send visitors to the apex.
+www.{$PUBLIC_HOST} {
+	redir https://{$PUBLIC_HOST}{uri} permanent
+}
+
 # Demo shell: the browser-facing BFF. Same hardening as the API edge, but only
 # the demo surface is reachable; operator routes and the token endpoint 404.
 # Under the open edge policy this workbench is reachable from the internet too. It has no browser

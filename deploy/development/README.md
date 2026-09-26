@@ -266,6 +266,35 @@ answer there. The overlay sets `RATAHQ_SHELL_DEMO_ROUTES=disabled`, so the unaut
 routes and the workbench page are absent (`404 not-found`) and the manager credential is used only
 behind the operator bearer. Do not remove that setting.
 
+### Public tenant site
+
+The landing page, join, and approved-consumer console are servable on a
+public name (`PUBLIC_HOST`, for example `ratahq.org`) while the workbench
+and the demo surface stay private:
+
+- DNS: an `A` record for the apex (and `www`, which only redirects to the
+  apex) pointing at the host. In Cloudflare use DNS-only (grey cloud):
+  proxying would terminate TLS in front of Caddy and hide visitor IPs from
+  the filing limiter.
+- Set `PUBLIC_HOST` in the host `.env` (nonsecret, beside
+  `OPERATOR_PUBLIC_HOST`); without it the site keeps the unroutable
+  `public.invalid` default and stays a single effective site.
+- Unlike the `.internal` sites, the public block carries no `tls internal`:
+  Caddy issues a public certificate automatically on first request. The
+  route checker refuses the config if `tls internal` ever appears there.
+- Paths outside the public allowlist (`/workbench`, `/demo/*`,
+  `/operator*`, `/api/*`, `/healthz`, `/metrics`, unknown routes) get a
+  friendly edge-owned HTML denial, never the shell. Join filings from the
+  internet land in the operator queue under the existing per-IP limiter
+  (burst 3, one per ten minutes); approval stays human.
+
+Verify after DNS resolves:
+
+```sh
+bash scripts/development/check-public-edge-policy.sh https://ratahq.org
+# PUBLIC_EDGE_POLICY_OK
+```
+
 ### Local smoke
 
 From the repository root:
