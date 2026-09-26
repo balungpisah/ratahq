@@ -511,6 +511,9 @@ this is another fresh-ledger cut even though the sealed JSON wire remains v8.
 Use `RATAHQ_VERSION_BASE=53285eb` to rehearse the first indexed v8 ledger against this schema.
 The 2026-09-24 change that resolves projection partitions by primary key edits the same schema
 file, so it is also a fresh-ledger cut.
+The 2026-09-26 move from PostgreSQL 17 to 18.6 changes no schema, but a PG 17 data directory does
+not start under 18, and the PG 18 image keeps PGDATA at `/var/lib/postgresql/18/docker` with the
+volume mounted at `/var/lib/postgresql`. It rolls as the same fresh-ledger cut.
 No backfill, in-place migration or runtime
 compatibility decoder is provided.
 `scripts/development/rehearse-version-compatibility.sh`
