@@ -92,7 +92,7 @@ expect_friendly_deny unknown
 
 # www exists only to redirect to the apex.
 www_code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}:%{redirect_url}' --max-time 25 "https://www.$host/")
-if [[ $www_code != "308:https://$host/" ]]; then
+if [[ $www_code != "301:https://$host/" ]]; then
     printf 'PUBLIC_EDGE_POLICY_REFUSED: www redirect returned %s\n' "$www_code" >&2
     exit 1
 fi
