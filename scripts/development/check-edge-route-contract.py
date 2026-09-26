@@ -54,6 +54,20 @@ SHELL_ROUTES = (
 )
 # Source of truth: the same build_router, operator side. The operator site forwards
 # only the console document, its two static assets, probes, and /operator/* JSON.
+PUBLIC_ROUTES = (
+    ("GET", "/"),
+    ("GET", "/join"),
+    ("GET", "/consumer"),
+    ("GET", "/consumer/config"),
+    ("GET", "/static/consumer.js"),
+    ("POST", "/join/requests"),
+    ("POST", "/consumer/verify"),
+    ("POST", "/consumer/typed-claims"),
+    ("POST", "/consumer/lifecycle-events"),
+    ("POST", "/consumer/projection"),
+    ("POST", "/consumer/dispute-state"),
+)
+PUBLIC_DENY_MESSAGE = "Not available here."
 OPERATOR_ROUTES = (
     ("GET", "/operator"),
     ("GET", "/static/operator.js"),
@@ -192,8 +206,8 @@ def parse_site_blocks(text: str) -> list[tuple[str, str]]:
             fail("Caddyfile site block is unclosed")
         if not started:
             fail("Caddyfile has content outside a site block")
-    if len(blocks) != 3:
-        fail(f"expected three Caddy site blocks, found {len(blocks)}")
+    if len(blocks) != 5:
+        fail(f"expected five Caddy site blocks, found {len(blocks)}")
     return blocks
 
 
@@ -202,14 +216,22 @@ def site_named(blocks: list[tuple[str, str]], *, site: str) -> str:
         matches = [inner for addr, inner in blocks if "shell." in addr]
     elif site == "operator":
         matches = [inner for addr, inner in blocks if "operator." in addr]
+    elif site == "public":
+        matches = [
+            inner
+            for addr, inner in blocks
+            if "{$PUBLIC_HOST}" in addr and not addr.startswith("www.")
+        ]
+    elif site == "www":
+        matches = [inner for addr, inner in blocks if addr.startswith("www.")]
     else:
         matches = [
             inner
             for addr, inner in blocks
-            if "shell." not in addr and "operator." not in addr
+            if "shell." not in addr and "operator." not in addr and "PUBLIC_HOST" not in addr
         ]
     if len(matches) != 1:
-        fail("could not distinguish API, shell, and operator Caddy sites")
+        fail("could not distinguish API, shell, operator, public, and www Caddy sites")
     return matches[0]
 
 
@@ -286,10 +308,25 @@ def proxy_rules(inner: str, upstream: str) -> list[tuple[set[str], re.Pattern[st
 def static_caddy_contract() -> None:
     blocks = parse_site_blocks(read(CADDYFILE))
     operator_paths = {path for _, path in OPERATOR_ROUTES}
+    public_paths = {path for _, path in PUBLIC_ROUTES}
+
+    www = site_named(blocks, site="www")
+    if "reverse_proxy" in www:
+        fail("the www site must only redirect, never proxy")
+    if not re.search(r"(?m)^\s*redir\s+https://\{\$PUBLIC_HOST\}\{uri\}\s+permanent\s*$", www):
+        fail("the www site must permanently redirect to the apex")
+
+    public_inner = site_named(blocks, site="public")
+    if re.search(r"(?m)^\s*tls internal\s*$", public_inner):
+        fail("the public site must use public TLS, never the internal CA")
+    if PUBLIC_DENY_MESSAGE not in public_inner:
+        fail("the public site must carry the friendly denial page")
+
     for site, upstream, routes in (
         ("api", "ratahq:8791", api_routes()),
         ("shell", "shell:8890", SHELL_ROUTES),
         ("operator", "ratahq:8890", OPERATOR_ROUTES),
+        ("public", "shell:8890", PUBLIC_ROUTES),
     ):
         rules = proxy_rules(site_named(blocks, site=site), upstream)
 
@@ -322,6 +359,17 @@ def static_caddy_contract() -> None:
         elif site == "api":
             denied.extend(example_path(path) for _, path in SHELL_ROUTES if path.startswith("/demo/"))
             denied.extend(OPERATOR_DENY_PATHS)
+        elif site == "public":
+            denied.extend(("/workbench", "/healthz", "/readyz"))
+            denied.extend(example_path(path) for _, path in api_routes())
+            denied.extend(
+                example_path(path)
+                for _, path in SHELL_ROUTES
+                if path not in public_paths and not path.startswith("/static/")
+            )
+            denied.extend(
+                path for path in OPERATOR_DENY_PATHS if not path.startswith("/static/")
+            )
         else:
             denied.extend(example_path(path) for _, path in api_routes())
             denied.extend(
@@ -487,9 +535,11 @@ def http_caddy_contract() -> None:
     api_mock, api_hits, api_up_port = start_mock("ratahq")
     shell_mock, shell_hits, shell_up_port = start_mock("shell")
     operator_mock, operator_hits, operator_up_port = start_mock("operator")
+    public_mock, public_hits, public_up_port = start_mock("public")
     api_edge = free_port()
     shell_edge = free_port()
     operator_edge = free_port()
+    public_edge = free_port()
     tmp = Path(tempfile.mkdtemp(prefix="ratahq-edge-contract-"))
     test_caddy = tmp / "Caddyfile"
     proc: subprocess.Popen[bytes] | None = None
@@ -497,15 +547,24 @@ def http_caddy_contract() -> None:
         blocks = parse_site_blocks(read(CADDYFILE))
         rendered: list[str] = []
         for address, inner in blocks:
+            if address.startswith("www."):
+                continue
             inner = re.sub(r"^\s*tls internal\s*$", "", inner, flags=re.M)
             inner = inner.replace(
                 "reverse_proxy ratahq:8791",
                 f"reverse_proxy host.docker.internal:{api_up_port}",
             )
-            inner = inner.replace(
-                "reverse_proxy shell:8890",
-                f"reverse_proxy host.docker.internal:{shell_up_port}",
-            )
+            if "{$PUBLIC_HOST}" in address:
+                inner = inner.replace(
+                    "reverse_proxy shell:8890",
+                    f"reverse_proxy host.docker.internal:{public_up_port}",
+                )
+                listen = public_edge
+            else:
+                inner = inner.replace(
+                    "reverse_proxy shell:8890",
+                    f"reverse_proxy host.docker.internal:{shell_up_port}",
+                )
             inner = inner.replace(
                 "reverse_proxy ratahq:8890",
                 f"reverse_proxy host.docker.internal:{operator_up_port}",
@@ -514,7 +573,7 @@ def http_caddy_contract() -> None:
                 listen = operator_edge
             elif "shell." in address:
                 listen = shell_edge
-            else:
+            elif "{$PUBLIC_HOST}" not in address:
                 listen = api_edge
             rendered.append(f"http://:{listen} {{\n{inner}\n}}\n")
         test_caddy.write_text("\n".join(rendered), encoding="utf-8")
@@ -531,6 +590,8 @@ def http_caddy_contract() -> None:
                 f"127.0.0.1:{shell_edge}:{shell_edge}",
                 "-p",
                 f"127.0.0.1:{operator_edge}:{operator_edge}",
+                "-p",
+                f"127.0.0.1:{public_edge}:{public_edge}",
                 "-v",
                 f"{test_caddy}:/etc/caddy/Caddyfile:ro",
                 "caddy:2.10-alpine",
@@ -541,6 +602,7 @@ def http_caddy_contract() -> None:
         wait_http("127.0.0.1", api_edge, "/healthz", proc=proc)
         wait_http("127.0.0.1", shell_edge, "/healthz", proc=proc)
         wait_http("127.0.0.1", operator_edge, "/healthz", proc=proc)
+        wait_http("127.0.0.1", public_edge, "/", proc=proc)
 
         # Send the client wire form (colon kept, slashes as %2F). Go/Caddy decode
         # %2F for matching; do not send a raw `scheme://` request-target.
@@ -684,6 +746,54 @@ def http_caddy_contract() -> None:
             if operator_hits:
                 fail(f"operator mock was reached for denied {method} {path}: {operator_hits!r}")
 
+        public_allow = request_cases(PUBLIC_ROUTES)
+        for method, path, body in public_allow:
+            public_hits.clear()
+            status, headers, payload = raw_request(
+                "127.0.0.1", public_edge, method, path, body
+            )
+            if status == 404:
+                fail(f"public edge 404 for allowlisted {method} {path}: {payload!r}")
+            if not public_hits:
+                fail(
+                    f"public mock was not reached for {method} {path} (status {status}, "
+                    f"upstream={headers.get('x-mock-upstream')})"
+                )
+
+        public_deny = [
+            ("GET", "/workbench", None),
+            ("POST", "/workbench", b"{}"),
+            ("GET", "/healthz", None),
+            ("GET", "/readyz", None),
+            ("OPTIONS", "/", None),
+            ("POST", "/static/app.js", b"{}"),
+            ("GET", "/demo/trust", None),
+            ("GET", "/demo/contribution/lifecycle-events", None),
+            ("POST", "/demo/contribution/typed-claims", b"{}"),
+            ("GET", "/demo/passport/subjects/x/projection", None),
+            ("GET", "/operator", None),
+            ("GET", "/operator/status", None),
+            ("GET", "/api/v1/token", None),
+            ("POST", "/api/v1/token", b"{}"),
+            ("GET", "/metrics", None),
+            ("GET", "/not-a-route", None),
+        ]
+        for method, path, body in public_deny:
+            public_hits.clear()
+            status, headers, payload = raw_request(
+                "127.0.0.1", public_edge, method, path, body
+            )
+            if status != 404:
+                fail(
+                    f"public edge should deny {method} {path} with 404, got {status}: {payload!r}"
+                )
+            if public_hits:
+                fail(f"public mock was reached for denied {method} {path}: {public_hits!r}")
+            if PUBLIC_DENY_MESSAGE.encode() not in payload:
+                fail(f"public edge denial for {method} {path} lacks the friendly message")
+            if headers.get("content-type") != "text/html; charset=utf-8":
+                fail(f"public edge denial for {method} {path} is not the HTML page")
+
         oversized = b"a" * 1_048_577
         api_hits.clear()
         status, _headers, _payload = raw_request(
@@ -704,6 +814,7 @@ def http_caddy_contract() -> None:
         api_mock.shutdown()
         shell_mock.shutdown()
         operator_mock.shutdown()
+        public_mock.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
