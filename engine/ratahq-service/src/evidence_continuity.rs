@@ -88,9 +88,11 @@ pub(super) async fn current_state_coordinates<S: Store>(
     store: &S,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
     for _ in 0..3 {
-        let before = read_journal(store).await?;
-        let coordinates = current_state_coordinates_at(store, before.0).await?;
-        let after = read_journal(store).await?;
+        // Stability guard on the high water: the journal is gapless and
+        // append-only, so equal waters mean the identical journal.
+        let before = store.journal_high_water().await?;
+        let coordinates = current_state_coordinates_at(store, before).await?;
+        let after = store.journal_high_water().await?;
         if before == after {
             return Ok(coordinates);
         }

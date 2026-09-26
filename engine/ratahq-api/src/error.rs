@@ -123,6 +123,12 @@ impl ApiError {
             Self::Store(StoreError::Serialization { .. }) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "serialization")
             }
+            // A journal hole is tampered or corrupted durable truth, never a transient
+            // fault: fail closed without a retryable status. The counts it reports
+            // carry no infrastructure detail, so the text passes through.
+            Self::Store(StoreError::JournalNotGapless { .. }) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "journal-not-gapless")
+            }
         }
     }
 }

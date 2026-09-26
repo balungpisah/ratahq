@@ -122,11 +122,11 @@ use ratahq_store::{
     ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite,
     EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
     EvidenceRecordEnvelope, EvidenceTransitionEnvelope, JournalRecord,
-    MAX_EVIDENCE_LIFECYCLE_REVISION, OperationKey, OperationRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
-    StoredContributionRecord, StoredEvidenceRecord, StoredEvidenceTransition,
-    StoredServiceSnapshot, bytes_sha256, check_continuity_roster,
-    check_contribution_projection_query, check_contribution_record,
+    MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT,
+    OperationKey, OperationRecord, SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision,
+    Store, StoreError, StoreEvent, StoredContinuityRoster, StoredContributionRecord,
+    StoredEvidenceRecord, StoredEvidenceTransition, StoredServiceSnapshot, bytes_sha256,
+    check_continuity_roster, check_contribution_projection_query, check_contribution_record,
     check_contribution_record_chain, check_contribution_record_key, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_record_envelope,
     check_evidence_transition_envelope, check_operation, check_operation_key,
@@ -1038,7 +1038,7 @@ fn journal_bounds(after_sequence: u64, limit: usize) -> Option<(i64, i64)> {
     // No stored sequence can exceed `i64::MAX`, so an `after` at or above it excludes
     // everything rather than overflowing.
     let after = i64::try_from(after_sequence).ok()?;
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let limit = i64::try_from(limit.min(MAX_JOURNAL_PAGE)).unwrap_or(i64::MAX);
     Some((after, limit))
 }
 
@@ -1435,6 +1435,10 @@ impl Store for PostgresStore {
             i64::try_from(prune_before_unix_seconds).map_err(|_| StoreError::RecordRefused {
                 reason: "operation retention cutoff is not PostgreSQL-representable".to_owned(),
             })?;
+        let purge_limit =
+            i64::try_from(MAX_OPERATION_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
+                reason: "operation purge bound is not PostgreSQL-representable".to_owned(),
+            })?;
         let recorded_at = now_unix_seconds()?;
         self.in_serializable_transaction(move |connection| {
             let operator = operator.clone();
@@ -1516,13 +1520,22 @@ impl Store for PostgresStore {
                 let next = SnapshotRevision(expected.0.checked_add(1).ok_or_else(|| StoreError::Backend {
                     reason: "service snapshot revision numbering is exhausted".to_owned(),
                 })?);
+                // Amortized retention, mirroring the in-memory reference: each commit
+                // purges at most MAX_OPERATION_PURGE_PER_COMMIT expired rows, oldest
+                // first via the retention index, so the first commit after a long idle
+                // gap cannot turn the purge into an O(backlog) statement inside the
+                // latency path. Later commits drain the remainder.
                 sqlx::query(
-                    "DELETE FROM operations WHERE operator_principal = $1 AND created_at_unix_seconds < $2",
+                    "DELETE FROM operations WHERE ctid IN ( \
+                     SELECT ctid FROM operations \
+                     WHERE operator_principal = $1 AND created_at_unix_seconds < $2 \
+                     ORDER BY created_at_unix_seconds LIMIT $3)",
                 )
-                    .bind(&operator)
-                    .bind(cutoff)
-                    .execute(&mut *connection)
-                    .await?;
+                .bind(&operator)
+                .bind(cutoff)
+                .bind(purge_limit)
+                .execute(&mut *connection)
+                .await?;
                 sqlx::query("DELETE FROM service_snapshots WHERE operator_principal = $1")
                     .bind(&operator)
                     .execute(&mut *connection)
@@ -1536,6 +1549,35 @@ impl Store for PostgresStore {
                 .bind(revision_for_row(next)?)
                 .execute(&mut *connection)
                 .await?;
+                // Identifier reuse does not wait for the amortized purge: probe the id
+                // binding first, so an id whose only binding is expired rebinds on this
+                // commit instead of tripping the unique index on a row a later commit
+                // would purge. The unique-violation catch on the insert below stays as
+                // the race backstop.
+                let bound_created_at: Option<i64> = sqlx::query_scalar(
+                    "SELECT created_at_unix_seconds FROM operations \
+                     WHERE operator_principal = $1 AND operation_id = $2 FOR UPDATE",
+                )
+                .bind(&operator)
+                .bind(&operation.operation_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+                if let Some(created_at) = bound_created_at {
+                    if created_at >= cutoff {
+                        return Err(AttemptError::Refused(StoreError::RecordRefused {
+                            reason: "operation id is already bound to a different operation key"
+                                .to_owned(),
+                        }));
+                    }
+                    sqlx::query(
+                        "DELETE FROM operations \
+                         WHERE operator_principal = $1 AND operation_id = $2",
+                    )
+                    .bind(&operator)
+                    .bind(&operation.operation_id)
+                    .execute(&mut *connection)
+                    .await?;
+                }
                 sqlx::query(
                     "INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256) \
                      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
@@ -2240,6 +2282,30 @@ impl Store for PostgresStore {
         rows.iter().map(journal_row).collect()
     }
 
+    async fn journal_high_water(&self) -> Result<u64, StoreError> {
+        // One aggregate probe over the sequence primary key: row count equals the
+        // high water if and only if the journal is gapless from 1, and the events
+        // themselves are never loaded. An empty journal reports (0, NULL).
+        let row: (i64, Option<i64>) =
+            sqlx::query_as(r#"SELECT COUNT(*), MAX("sequence") FROM journal"#)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(read_failed)?;
+        let rows = u64::try_from(row.0).map_err(|_| StoreError::Backend {
+            reason: "stored journal row count is not a count".to_owned(),
+        })?;
+        let high_water = row.1.map_or(Ok(0), |sequence| {
+            u64::try_from(sequence).map_err(|_| StoreError::Backend {
+                reason: "stored journal high water is not a sequence".to_owned(),
+            })
+        })?;
+        if rows == high_water {
+            Ok(high_water)
+        } else {
+            Err(StoreError::JournalNotGapless { rows, high_water })
+        }
+    }
+
     async fn put_evidence_record(
         &self,
         envelope: &EvidenceRecordEnvelope,
@@ -2935,6 +3001,14 @@ mod tests {
         assert_eq!(journal_bounds(u64::MAX, 10), None);
         let past_max = u64::try_from(i64::MAX).unwrap() + 1;
         assert_eq!(journal_bounds(past_max, 10), None);
+    }
+
+    #[test]
+    fn journal_bounds_clamps_limit_to_max_page() {
+        let max = i64::try_from(MAX_JOURNAL_PAGE).unwrap();
+        assert_eq!(journal_bounds(0, MAX_JOURNAL_PAGE), Some((0, max)));
+        assert_eq!(journal_bounds(0, MAX_JOURNAL_PAGE + 1), Some((0, max)));
+        assert_eq!(journal_bounds(0, usize::MAX), Some((0, max)));
     }
 
     #[test]

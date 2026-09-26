@@ -40,9 +40,10 @@ use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionProjectionCounts, ContributionProjectionFields,
     ContributionProjectionQuery, ContributionProjectionState, ContributionRecordKind,
     ContributionRecordWrite, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, OperationKey,
-    OperationRecord, SealedContinuityRoster, SealedServiceSnapshot, SnapshotRevision, Store,
-    StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
+    MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord, SealedContinuityRoster,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoreEvent, StoredContinuityRoster,
+    bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -3353,6 +3354,124 @@ async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
 }
 
 #[tokio::test]
+async fn operation_purge_is_capped_oldest_first_and_releases_ids_eagerly() {
+    let harness = required_harness().await;
+    let store = &harness.store;
+    let operator = OperatorPrincipal::new("operator-purge-cap").unwrap();
+    let initial = service_snapshot(b"initial");
+    store
+        .put_service_snapshot(&operator, &initial, None)
+        .await
+        .unwrap();
+    let operation_at = |index: usize, created_at: u64| {
+        let mut record = operation();
+        record.key.idempotency_key = format!("key-{index}");
+        record.operation_id = format!("operation-{index}");
+        record.created_at_unix_seconds = created_at;
+        record
+    };
+    let backlog = MAX_OPERATION_PURGE_PER_COMMIT + 5;
+    let mut revision = SnapshotRevision(1);
+    for index in 0..backlog {
+        let committed = store
+            .put_service_snapshot_and_operation(
+                &operator,
+                &initial,
+                revision,
+                &operation_at(index, 100 + index as u64),
+                0,
+                &[],
+                0,
+            )
+            .await
+            .unwrap();
+        revision = match committed {
+            AtomicServiceOperationOutcome::Committed { revision } => revision,
+            AtomicServiceOperationOutcome::Existing { .. } => {
+                panic!("fresh operation key replayed as existing");
+            }
+        };
+    }
+    let drain = operation_at(backlog, 10_000);
+    store
+        .put_service_snapshot_and_operation(&operator, &initial, revision, &drain, 5_000, &[], 0)
+        .await
+        .unwrap();
+    revision = SnapshotRevision(revision.0 + 1);
+    for index in 0..MAX_OPERATION_PURGE_PER_COMMIT {
+        assert_eq!(
+            store
+                .get_operation(&operator, &operation_at(index, 0).key)
+                .await
+                .unwrap(),
+            None,
+            "expired row {index} below the purge cap must be gone"
+        );
+    }
+    for index in MAX_OPERATION_PURGE_PER_COMMIT..backlog {
+        assert!(
+            store
+                .get_operation(&operator, &operation_at(index, 0).key)
+                .await
+                .unwrap()
+                .is_some(),
+            "expired row {index} above the purge cap must stay readable"
+        );
+    }
+    // Expiry releases the identifier immediately even while the row lingers: rebind
+    // the newest lingering id to a fresh key on the very next commit.
+    let lingering = backlog - 1;
+    let mut rebound = operation_at(lingering, 10_000);
+    rebound.key.idempotency_key = "key-rebound".to_owned();
+    rebound.result_bytes = b"rebound".to_vec();
+    store
+        .put_service_snapshot_and_operation(&operator, &initial, revision, &rebound, 5_000, &[], 0)
+        .await
+        .unwrap();
+    revision = SnapshotRevision(revision.0 + 1);
+    assert_eq!(
+        store
+            .get_operation(&operator, &operation_at(lingering, 0).key)
+            .await
+            .unwrap(),
+        None,
+        "rebinding an expired id releases its lingering row"
+    );
+    assert_eq!(
+        store
+            .get_operation_by_id(&operator, &rebound.operation_id)
+            .await
+            .unwrap(),
+        Some(rebound.clone()),
+    );
+    // The next commit drains the four rows the capped purge left behind.
+    let last = operation_at(backlog + 1, 10_000);
+    store
+        .put_service_snapshot_and_operation(&operator, &initial, revision, &last, 5_000, &[], 0)
+        .await
+        .unwrap();
+    for index in MAX_OPERATION_PURGE_PER_COMMIT..lingering {
+        assert_eq!(
+            store
+                .get_operation(&operator, &operation_at(index, 0).key)
+                .await
+                .unwrap(),
+            None,
+            "expired row {index} must drain on a later commit"
+        );
+    }
+    assert_eq!(
+        store.get_operation(&operator, &rebound.key).await.unwrap(),
+        Some(rebound)
+    );
+    assert_eq!(
+        store.get_operation(&operator, &last.key).await.unwrap(),
+        Some(last)
+    );
+    harness.teardown().await;
+}
+
+#[tokio::test]
 async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable() {
     let harness = required_harness().await;
     let store = &harness.store;
@@ -4128,6 +4247,44 @@ async fn journal_pages_by_sequence() {
     assert_eq!(sequences, vec![1, 2, 3]);
     // A zero limit is an empty page, not an unbounded read.
     assert!(store.journal(0, 0).await.unwrap().is_empty());
+    // The high-water probe agrees with the paged journal without loading it.
+    assert_eq!(store.journal_high_water().await.unwrap(), 3);
+    assert!(
+        store
+            .journal(store.journal_high_water().await.unwrap(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn journal_high_water_refuses_a_holed_journal() {
+    let Some(harness) = harness().await else {
+        return;
+    };
+    let store = &harness.store;
+
+    store.put_roster(&roster()).await.unwrap();
+    store.put_roster(&roster()).await.unwrap();
+    store.put_roster(&roster()).await.unwrap();
+    assert_eq!(store.journal_high_water().await.unwrap(), 3);
+    sqlx::query(AssertSqlSafe(format!(
+        "DELETE FROM \"{}\".journal WHERE \"sequence\" = 2",
+        harness.schema,
+    )))
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.journal_high_water().await,
+        Err(StoreError::JournalNotGapless {
+            rows: 2,
+            high_water: 3
+        })
+    ));
 
     harness.teardown().await;
 }
