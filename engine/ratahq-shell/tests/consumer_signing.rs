@@ -88,7 +88,9 @@ async fn served_bundle_is_wrapped_vendor_bytes_with_a_lasting_exports() {
         std::fs::read_to_string(manifest_dir().join("static/vendor/noble-ed25519-1.2.6.js"))
             .unwrap();
     assert!(
-        served.starts_with("\"use strict\";window.nobleEd25519=(function(){\"use strict\";var exports={};"),
+        served.starts_with(
+            "\"use strict\";window.nobleEd25519=(function(){\"use strict\";var exports={};"
+        ),
         "prelude opens the IIFE that scopes the bundle's bindings"
     );
     assert!(
