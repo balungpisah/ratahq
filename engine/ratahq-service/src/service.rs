@@ -1406,7 +1406,7 @@ fn decode_registry(
     )?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, ratahq_write_path_profile))]
 #[path = "write_path_profile.rs"]
 mod write_path_profile;
 

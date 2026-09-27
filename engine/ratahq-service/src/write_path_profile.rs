@@ -1,6 +1,8 @@
 //! Release-mode timing harness for the durable write path. Not part of any binary.
 //!
-//! Run: `cargo test --release -p ratahq-service --lib write_path_profile -- --ignored --nocapture`
+//! Compiled only on request, so it never runs (or is ignored) in ordinary test suites:
+//! `RUSTFLAGS="--cfg ratahq_write_path_profile" cargo test --release -p ratahq-service --lib \
+//!  write_path_profile -- --nocapture`
 //! Optional: `RATAHQ_PROFILE_TOKENS` (default 256) extra issued tokens and assertion replays in
 //! sealed client authority, `RATAHQ_PROFILE_ITERS` (default 300) timed typed-claim writes.
 
@@ -159,7 +161,6 @@ fn run_claim(
 }
 
 #[tokio::test]
-#[ignore = "release-mode timing harness; run explicitly with --ignored --nocapture"]
 async fn write_path_profile() {
     let tokens = std::env::var("RATAHQ_PROFILE_TOKENS")
         .ok()
