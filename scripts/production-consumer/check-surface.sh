@@ -31,6 +31,11 @@ expected = {
     "/contribution/lifecycle-events",
     "/passport/subjects/{subject}/projection",
     "/contribution/claims/{claim_id}/dispute-state",
+    "/registration-requests",
+    "/management/registration-requests",
+    "/management/registration-requests/{request_id}",
+    "/management/registration-requests/{request_id}/approve",
+    "/management/registration-requests/{request_id}/refuse",
 }
 documented = set(openapi.get("paths", {}))
 if documented != expected:
