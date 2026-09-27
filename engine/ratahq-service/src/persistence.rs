@@ -915,31 +915,37 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .prepare_typed_claim(presented_token, command, now)?;
-        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
-            return Ok(original);
-        }
         let claim_key = contribution_key(prepared.workload(), &prepared.command().claim.claim_id);
         let subject_key = contribution_key(
             prepared.workload(),
             &prepared.command().claim.envelope.subject,
         );
-        // The two lookups are independent SELECTs. They run concurrently so a claim
-        // submission holds the single-writer service lock for one store round-trip
-        // instead of two. Error precedence is unchanged: a claim-lookup failure wins
-        // when both fail, exactly as the previous sequential awaits produced.
-        let (claim_outcome, subject_outcome) = join_reads(
-            self.store.latest_contribution_record(
-                &self.operator,
-                ContributionRecordKind::Claim,
-                &claim_key,
-            ),
-            self.store.first_contribution_record_in_scope(
-                &self.operator,
-                ContributionRecordKind::Claim,
-                &subject_key,
+        // The receipt lookup and the two claim lookups are independent read-only SELECTs.
+        // They run concurrently so a claim submission holds the single-writer service lock
+        // for one store round-trip instead of two. Precedence is unchanged: a receipt-lookup
+        // failure or an existing receipt decides the request before any claim-lookup
+        // outcome is consulted, and a claim-lookup failure wins over a subject-lookup
+        // failure, exactly as the previous sequential awaits produced. A claim lookup that
+        // was not needed only costs a read.
+        let (existing, (claim_outcome, subject_outcome)) = join_reads(
+            self.existing_consumer_operation(&prepared, now),
+            join_reads(
+                self.store.latest_contribution_record(
+                    &self.operator,
+                    ContributionRecordKind::Claim,
+                    &claim_key,
+                ),
+                self.store.first_contribution_record_in_scope(
+                    &self.operator,
+                    ContributionRecordKind::Claim,
+                    &subject_key,
+                ),
             ),
         )
         .await;
+        if let Some(original) = existing? {
+            return Ok(original);
+        }
         let claim = claim_outcome.map_err(|error| ServiceError::DurableStateUnreadable {
             detail: error.to_string(),
         })?;
