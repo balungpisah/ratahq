@@ -861,6 +861,10 @@ impl RataHqService {
     /// that checkpoint, while the wrapper remains poisoned until the durable outcome is
     /// reconciled. The candidate is installed only after the store acknowledges the matching
     /// revision.
+    ///
+    /// The persistence wrapper stages through [`Self::stage_command_on_checkpoint`] whenever it
+    /// holds the sealed state live memory was decoded from, and falls back to this method
+    /// otherwise (a restored snapshot that does not reseal byte-identically).
     pub(crate) fn stage_command<Outcome>(
         &mut self,
         current_revision: ratahq_store::SnapshotRevision,
@@ -910,6 +914,198 @@ impl RataHqService {
         };
         self.reinstall_checkpoint(&checkpoint, current_revision)?;
         Ok((outcome, candidate, pending_operation))
+    }
+
+    /// Stage one command exactly as [`Self::stage_command`] does, without re-sealing or
+    /// re-decoding the checkpoint.
+    ///
+    /// `checkpoint` must be the sealed state at the current durable revision whose verified
+    /// decode every live component equals; the persistence wrapper keeps that sealed state for
+    /// exactly this purpose. The live components are copied before the command runs — clones
+    /// of the five `Clone` components, and a fresh verified decode of the checkpoint's session
+    /// authority, which is deliberately not `Clone` — so the command mutates copies that equal
+    /// the checkpoint's decode, and the untouched originals are put back before this returns.
+    /// Live memory is therefore back at the checkpoint on every return path, as with
+    /// [`Self::stage_command`], and the candidate is sealed exactly once.
+    pub(crate) fn stage_command_on_checkpoint<Outcome>(
+        &mut self,
+        checkpoint: &SealedServiceState,
+        candidate_revision: ratahq_store::SnapshotRevision,
+        command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
+    ) -> Result<(Outcome, SealedServiceState, Option<PendingOperation>), ServiceError> {
+        let live = self.detach_live_components(checkpoint)?;
+        self.pending_operation = None;
+        let expected_record_count = self.client_auth.contribution_record_count();
+        let genesis_before = self.registry.genesis_disposition().cloned();
+
+        let outcome = match command(self) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.reattach_live_components(live);
+                return Err(error);
+            }
+        };
+
+        if self.registry.genesis_disposition() != genesis_before.as_ref() {
+            self.reattach_live_components(live);
+            return Err(ServiceError::GenesisDispositionChanged);
+        }
+
+        let candidate = match self.seal(candidate_revision) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                self.reattach_live_components(live);
+                return Err(error);
+            }
+        };
+        let records = self.client_auth.take_pending();
+        let pending_operation = match self.pending_operation.take() {
+            Some(mut pending) => {
+                pending.records = records;
+                pending.expected_record_count = expected_record_count;
+                Some(pending)
+            }
+            None if records.is_empty() => None,
+            None => {
+                self.reattach_live_components(live);
+                return Err(ServiceError::PersistenceFailed {
+                    detail: "contribution records require an atomic operation publication"
+                        .to_owned(),
+                });
+            }
+        };
+        self.reattach_live_components(live);
+        Ok((outcome, candidate, pending_operation))
+    }
+
+    /// Put working copies in place of the live components and return the originals.
+    ///
+    /// The session authority copy is decoded from the checkpoint rather than cloned. A decode
+    /// failure changes nothing live, but means the checkpoint no longer reproduces live
+    /// memory, so it reports as [`ServiceError::CheckpointReinstallFailed`] and poisons.
+    fn detach_live_components(
+        &mut self,
+        checkpoint: &SealedServiceState,
+    ) -> Result<LiveComponents, ServiceError> {
+        let sessions = decode_sessions(&self.custody, &checkpoint.sessions).map_err(|error| {
+            ServiceError::CheckpointReinstallFailed {
+                detail: error.to_string(),
+            }
+        })?;
+        Ok(LiveComponents {
+            identity: self.identity.clone(),
+            sessions: std::mem::replace(&mut self.sessions, sessions),
+            pdp: self.pdp.clone(),
+            directory: self.directory.clone(),
+            registry: self.registry.clone(),
+            client_auth: self.client_auth.clone(),
+        })
+    }
+
+    /// Reinstate the originals taken by [`Self::detach_live_components`], discarding the
+    /// working copies together with any transaction-local pending records.
+    fn reattach_live_components(&mut self, live: LiveComponents) {
+        let LiveComponents {
+            identity,
+            sessions,
+            pdp,
+            directory,
+            registry,
+            client_auth,
+        } = live;
+        self.identity = identity;
+        self.sessions = sessions;
+        self.pdp = pdp;
+        self.directory = directory;
+        self.registry = registry;
+        self.client_auth.discard_pending();
+        self.client_auth = client_auth;
+        self.pending_operation = None;
+    }
+
+    /// Install a candidate staged by [`Self::stage_command_on_checkpoint`] after its durable
+    /// acknowledgement.
+    ///
+    /// The result equals [`Self::install_sealed_candidate`] on the same candidate, component
+    /// for component: a component whose sealed bytes changed is decoded from the candidate
+    /// through the same verified per-component decoder; a component whose sealed bytes equal
+    /// the checkpoint's already equals the decode of those bytes, because live memory is the
+    /// checkpoint's decode, so it is kept. The six-component binding signature is not
+    /// re-verified: it authenticates bytes read from storage, and this candidate was sealed by
+    /// this process and never left memory. Nothing is installed unless every changed
+    /// component decodes.
+    pub(crate) fn install_staged_candidate(
+        &mut self,
+        checkpoint: &SealedServiceState,
+        candidate: &SealedServiceState,
+        expected_revision: ratahq_store::SnapshotRevision,
+    ) -> Result<(), ServiceError> {
+        if candidate.revision != expected_revision {
+            return Err(ServiceError::StaleSealedState {
+                detail: format!(
+                    "sealed at revision {} but installation expected revision {}",
+                    candidate.revision, expected_revision
+                ),
+            });
+        }
+        // Same component order as the verified composite decoder, so error precedence matches.
+        let custody = &self.custody;
+        let directory = (candidate.directory != checkpoint.directory)
+            .then(|| decode_directory(custody, &candidate.directory))
+            .transpose()?;
+        let identity = (candidate.identity != checkpoint.identity)
+            .then(|| decode_identity(custody, &candidate.identity))
+            .transpose()?;
+        let sessions = (candidate.sessions != checkpoint.sessions)
+            .then(|| decode_sessions(custody, &candidate.sessions))
+            .transpose()?;
+        let pdp = (candidate.decisions != checkpoint.decisions)
+            .then(|| decode_decisions(custody, &candidate.decisions))
+            .transpose()?;
+        let registry = (candidate.registry != checkpoint.registry)
+            .then(|| decode_registry(custody, &candidate.registry))
+            .transpose()?;
+        let client_auth = (candidate.client_authority != checkpoint.client_authority)
+            .then(|| restore_client_authority(&candidate.client_authority))
+            .transpose()?;
+
+        if let Some(identity) = identity {
+            self.identity = identity;
+        }
+        if let Some(sessions) = sessions {
+            self.sessions = sessions;
+        }
+        if let Some(pdp) = pdp {
+            self.pdp = pdp;
+        }
+        if let Some(directory) = directory {
+            self.directory = directory;
+        }
+        if let Some(registry) = registry {
+            self.registry = registry;
+        }
+        self.client_auth.discard_pending();
+        if let Some(client_auth) = client_auth {
+            self.client_auth = client_auth;
+        }
+        self.pending_operation = None;
+        Ok(())
+    }
+
+    /// Test-only: every live component, including process-local state no seal covers (the
+    /// decision cache and event log, pending records), for whole-state equality checks.
+    #[cfg(test)]
+    pub(crate) fn debug_components(&self) -> String {
+        format!(
+            "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+            self.identity,
+            self.sessions,
+            self.pdp,
+            self.directory,
+            self.registry,
+            self.client_auth,
+            self.pending_operation
+        )
     }
 
     /// Reinstall the checkpoint after a staging failure. A failed reinstall leaves live
@@ -1115,30 +1311,11 @@ impl VerifiedComposite {
         directory_key
             .verify_snapshot(&sealed.directory.snapshot, &sealed.directory.signature_hex)?;
 
-        let directory: PrincipalDirectory = serde_json::from_slice(&sealed.directory.snapshot)
-            .map_err(|error| ServiceError::DirectorySignatureInvalid {
-                detail: format!("the verified directory snapshot did not parse: {error}"),
-            })?;
-        let identity = IdentityRegister::restore_sealed(
-            &sealed.identity,
-            &ratahq_identity::snapshot::SnapshotVerifyingKey::from_configured_hex(
-                &custody.identity_snapshot().verification_key_hex(),
-            )?,
-        )?;
-        let sessions = SessionAuthority::restore_sealed(
-            &sealed.sessions,
-            &ratahq_authn::authority_snapshot::AuthoritySnapshotVerifyingKey::from_configured_hex(
-                &custody.authn_snapshot().verification_key_hex(),
-            )?,
-        )?;
-        let pdp = PolicyDecisionPoint::restore_sealed(
-            &sealed.decisions,
-            &ratahq_authz::snapshot::SnapshotVerifyingKey::from_configured_hex(
-                &custody.authz_snapshot().verification_key_hex(),
-            )?,
-        )?;
-        let registry =
-            ApplicationRegistry::restore_sealed(&sealed.registry, &custody.registry_verifying()?)?;
+        let directory = parse_verified_directory(&sealed.directory)?;
+        let identity = decode_identity(custody, &sealed.identity)?;
+        let sessions = decode_sessions(custody, &sealed.sessions)?;
+        let pdp = decode_decisions(custody, &sealed.decisions)?;
+        let registry = decode_registry(custody, &sealed.registry)?;
         let client_auth = restore_client_authority(&sealed.client_authority)?;
 
         Ok(Self {
@@ -1151,6 +1328,87 @@ impl VerifiedComposite {
         })
     }
 }
+
+/// The live authoritative components set aside while a command runs on working copies.
+struct LiveComponents {
+    identity: IdentityRegister,
+    sessions: SessionAuthority,
+    pdp: PolicyDecisionPoint,
+    directory: PrincipalDirectory,
+    registry: ApplicationRegistry,
+    client_auth: ClientAuthAuthority,
+}
+
+/// Parse a directory snapshot whose signature has not yet been checked: verify, then parse.
+fn decode_directory(
+    custody: &ServiceCustody,
+    sealed: &SealedDirectorySnapshot,
+) -> Result<PrincipalDirectory, ServiceError> {
+    custody
+        .directory_verifying()?
+        .verify_snapshot(&sealed.snapshot, &sealed.signature_hex)?;
+    parse_verified_directory(sealed)
+}
+
+fn parse_verified_directory(
+    sealed: &SealedDirectorySnapshot,
+) -> Result<PrincipalDirectory, ServiceError> {
+    serde_json::from_slice(&sealed.snapshot).map_err(|error| {
+        ServiceError::DirectorySignatureInvalid {
+            detail: format!("the verified directory snapshot did not parse: {error}"),
+        }
+    })
+}
+
+fn decode_identity(
+    custody: &ServiceCustody,
+    sealed: &ratahq_identity::snapshot::SealedRegisterSnapshot,
+) -> Result<IdentityRegister, ServiceError> {
+    Ok(IdentityRegister::restore_sealed(
+        sealed,
+        &ratahq_identity::snapshot::SnapshotVerifyingKey::from_configured_hex(
+            &custody.identity_snapshot().verification_key_hex(),
+        )?,
+    )?)
+}
+
+fn decode_sessions(
+    custody: &ServiceCustody,
+    sealed: &ratahq_authn::authority_snapshot::SealedAuthoritySnapshot,
+) -> Result<SessionAuthority, ServiceError> {
+    Ok(SessionAuthority::restore_sealed(
+        sealed,
+        &ratahq_authn::authority_snapshot::AuthoritySnapshotVerifyingKey::from_configured_hex(
+            &custody.authn_snapshot().verification_key_hex(),
+        )?,
+    )?)
+}
+
+fn decode_decisions(
+    custody: &ServiceCustody,
+    sealed: &ratahq_authz::snapshot::SealedPdpSnapshot,
+) -> Result<PolicyDecisionPoint, ServiceError> {
+    Ok(PolicyDecisionPoint::restore_sealed(
+        sealed,
+        &ratahq_authz::snapshot::SnapshotVerifyingKey::from_configured_hex(
+            &custody.authz_snapshot().verification_key_hex(),
+        )?,
+    )?)
+}
+
+fn decode_registry(
+    custody: &ServiceCustody,
+    sealed: &ratahq_tenancy::snapshot::SealedRegistrySnapshot,
+) -> Result<ApplicationRegistry, ServiceError> {
+    Ok(ApplicationRegistry::restore_sealed(
+        sealed,
+        &custody.registry_verifying()?,
+    )?)
+}
+
+#[cfg(test)]
+#[path = "write_path_profile.rs"]
+mod write_path_profile;
 
 fn restore_client_authority(bytes: &[u8]) -> Result<ClientAuthAuthority, ServiceError> {
     let state: ClientAuthState =

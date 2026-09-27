@@ -49,6 +49,14 @@
 //!   installed only after durable acknowledgement or exact-byte readback; cancellation while a
 //!   store future is pending leaves the wrapper poisoned and the live service at its checkpoint.
 //!
+//! - **The checkpoint is the durable seal, not a fresh one.** The wrapper keeps the sealed
+//!   state live memory was decoded from. A command runs on copies of the live components equal
+//!   to that decode, the candidate is sealed once, and the originals are put back; after the
+//!   durable write only the components whose sealed bytes changed are decoded from the
+//!   candidate. This is the same state the full seal → reinstall → install sequence produces,
+//!   without its second seal and two full decodes. A restored snapshot is reused only if it
+//!   reseals byte-identically; otherwise, and before genesis, staging takes the original path.
+//!
 //! - **The singleton seal gate can poison a service whose memory is legally ahead.** A commit
 //!   whose effect leaves a system-created singleton tenant awaiting its application succeeds in
 //!   memory — that transient is legal there — but the seal that follows refuses, and a failed
@@ -181,9 +189,20 @@ pub struct PersistedService<S: Store> {
     /// The revision this service last saw. `None` until it has read or written one, which is
     /// also what fences its first write against a row appearing underneath it.
     revision: Option<SnapshotRevision>,
+    /// The sealed state at `revision` whose verified decode every live component equals.
+    ///
+    /// It is set only where that holds by construction: a snapshot restored at start that
+    /// reseals byte-identically, the genesis state installed by full decode, and each staged
+    /// candidate after installation. With it, a command is staged without re-sealing and
+    /// re-decoding the checkpoint; without it, staging uses the original checkpoint path.
+    checkpoint: Option<crate::service::SealedServiceState>,
     /// Exact local operator intent fixed before this persisted service was started.
     genesis_approval: Option<LocalGenesisApproval>,
     health: PersistenceHealth,
+    /// Test-only: stage every command through the original checkpoint path, as the reference
+    /// the staging oracle compares the checkpoint-reusing path against.
+    #[cfg(test)]
+    reference_staging: bool,
 }
 
 /// An authorized, instance-bound Passport read. Fetching owns no service borrow or lock.
@@ -426,13 +445,23 @@ impl<S: Store> PersistedService<S> {
                     .await?
                     .as_ref(),
             )?;
+            // Live memory is the decode of the stored state. Reuse it as the staging checkpoint
+            // only if resealing that decode reproduces it exactly, which is what staging from
+            // a fresh checkpoint seal would otherwise have produced.
+            let checkpoint = service
+                .seal(stored.revision)
+                .is_ok_and(|resealed| resealed == sealed)
+                .then_some(sealed);
             return Ok(Self {
                 service,
                 store: Arc::new(store),
                 operator,
                 revision: Some(stored.revision),
+                checkpoint,
                 genesis_approval,
                 health: PersistenceHealth::new(),
+                #[cfg(test)]
+                reference_staging: false,
             });
         }
 
@@ -452,8 +481,11 @@ impl<S: Store> PersistedService<S> {
             store: Arc::new(store),
             operator,
             revision: None,
+            checkpoint: None,
             genesis_approval,
             health: PersistenceHealth::new(),
+            #[cfg(test)]
+            reference_staging: false,
         })
     }
 
@@ -512,6 +544,12 @@ impl<S: Store> PersistedService<S> {
             self.clear_poisoned();
         }
         error
+    }
+
+    /// Test-only: force every command through the original checkpoint staging path.
+    #[cfg(test)]
+    pub(crate) fn set_reference_staging(&mut self, reference: bool) {
+        self.reference_staging = reference;
     }
 
     /// The durable revision this service last saw.
@@ -670,6 +708,7 @@ impl<S: Store> PersistedService<S> {
         self.service
             .install_sealed_candidate(&sealed, publication_revision)?;
         self.revision = Some(revision);
+        self.checkpoint = Some(sealed);
         self.clear_poisoned();
         Ok(DurableGenesisReceipt {
             owner,
@@ -1059,21 +1098,34 @@ impl<S: Store> PersistedService<S> {
                 detail: format!("durable revision {current_revision} cannot be advanced"),
             })?;
 
-        let (outcome, candidate, pending_operation) =
-            match self
+        // The checkpoint-reusing path is taken only with a checkpoint live memory is proven to
+        // be the decode of; otherwise the original path seals and reinstalls a fresh one.
+        // Live memory is back at the checkpoint on every staging return, so it stays valid
+        // until a candidate is installed.
+        #[cfg(test)]
+        if self.reference_staging {
+            self.checkpoint = None;
+        }
+        let staged = match &self.checkpoint {
+            Some(checkpoint) => {
+                self.service
+                    .stage_command_on_checkpoint(checkpoint, candidate_revision, command)
+            }
+            None => self
                 .service
-                .stage_command(current_revision, candidate_revision, command)
-            {
-                Ok(staged) => staged,
-                Err(error) => {
-                    // A checkpoint that could not be reinstalled leaves live memory uncertain
-                    // relative to durable state: poison so nothing serves it.
-                    if matches!(error, ServiceError::CheckpointReinstallFailed { .. }) {
-                        self.mark_poisoned();
-                    }
-                    return Err(error);
+                .stage_command(current_revision, candidate_revision, command),
+        };
+        let (outcome, candidate, pending_operation) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                // A checkpoint that could not be reinstalled leaves live memory uncertain
+                // relative to durable state: poison so nothing serves it.
+                if matches!(error, ServiceError::CheckpointReinstallFailed { .. }) {
+                    self.mark_poisoned();
                 }
-            };
+                return Err(error);
+            }
+        };
         let stored = SealedServiceSnapshot {
             snapshot_bytes: candidate.to_bytes()?,
         };
@@ -1127,9 +1179,17 @@ impl<S: Store> PersistedService<S> {
                 ),
             });
         }
-        self.service
-            .install_sealed_candidate(&candidate, candidate_revision)?;
+        match &self.checkpoint {
+            Some(checkpoint) => {
+                self.service
+                    .install_staged_candidate(checkpoint, &candidate, candidate_revision)?
+            }
+            None => self
+                .service
+                .install_sealed_candidate(&candidate, candidate_revision)?,
+        }
         self.revision = Some(revision);
+        self.checkpoint = Some(candidate);
         self.clear_poisoned();
         Ok(outcome)
     }
@@ -1698,6 +1758,10 @@ async fn load_contribution_chain_head(
             detail: format!("the contribution chain head could not be read: {error}"),
         })
 }
+
+#[cfg(test)]
+#[path = "staging_oracle_tests.rs"]
+mod staging_oracle_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
