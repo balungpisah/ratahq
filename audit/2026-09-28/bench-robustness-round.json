@@ -1,0 +1,2403 @@
+{
+ "platform": "macOS-27.0-arm64-arm-64bit-Mach-O",
+ "python": "3.13.13 (main, Jul 26 2026, 14:21:53) [Clang 21.0.0 (clang-2100.1.1.101)]",
+ "build_settings": "cargo build --release --locked; before=cefbe37 after=fff44db; macOS arm64; postgres:18.6-alpine max_pred_locks_per_transaction=256",
+ "harness_sha256": "95ebe7914871f2cba08347aac1f10c1d1b565e031b57820b6bfaa988f9c51cdd",
+ "binaries": {
+  "before": {
+   "path": "/private/tmp/claude-501/-Users-laptopdp-Developer-sabrang-ratahq/7edba7b0-68a2-4523-a446-ac544c7c0bce/scratchpad/ratahq-api-after",
+   "sha256": "8bacbfda9eab35fff860b5e9a767faf85dac191d2d0c43240e0be86f0445e548"
+  },
+  "after": {
+   "path": "/private/tmp/claude-501/-Users-laptopdp-Developer-sabrang-ratahq/7edba7b0-68a2-4523-a446-ac544c7c0bce/scratchpad/ratahq-api-after2",
+   "sha256": "b5c0e0a4168dcbe95916420b943c51f00aab12223814c61f30f15b1d373f4643"
+  }
+ },
+ "settings": {
+  "requests": 1000,
+  "workers": [
+   8,
+   64
+  ],
+  "repetitions": 3,
+  "cases": [
+   [
+    "read",
+    8
+   ],
+   [
+    "read",
+    64
+   ],
+   [
+    "write",
+    8
+   ],
+   [
+    "write",
+    64
+   ],
+   [
+    "mix",
+    8
+   ],
+   [
+    "mix",
+    64
+   ],
+   [
+    "slow-body",
+    64
+   ]
+  ],
+  "seeds": 64,
+  "warmup_reads": 32,
+  "postgres": "postgres:18.6-alpine",
+  "transport": "loopback HTTP, no retries",
+  "latencies": "nearest-rank, all statuses, request through full response body",
+  "goodput": "HTTP 200 / wall seconds including worker completion",
+  "mix": "even index read, odd index write; equal-size write bodies",
+  "slow_body": "520 headers-only POSTs, Content-Length 4096; 64 concurrent GETs; <10s",
+  "order": "AB,BA alternating per scenario/concurrency",
+  "migration_binary": "after"
+ },
+ "trials": [
+  {
+   "wall_seconds": 2.0207316669402644,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 494.87025732326555,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 12.645249953493476,
+     "p95_ms": 28.305749990977347,
+     "p99_ms": 56.21270800475031,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 12.645249953493476,
+       "p95_ms": 28.305749990977347,
+       "p99_ms": 56.21270800475031
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.43,
+    "peak_rss_kib": 15392,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "read",
+   "workers": 8,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 2.027107208967209,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 493.31381960280737,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 13.204791001044214,
+     "p95_ms": 28.67595897987485,
+     "p99_ms": 53.150208899751306,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 13.204791001044214,
+       "p95_ms": 28.67595897987485,
+       "p99_ms": 53.150208899751306
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.3800000000000001,
+    "peak_rss_kib": 15744,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "read",
+   "workers": 8,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 2.0051692500710487,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 498.7110190147626,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 13.400458032265306,
+     "p95_ms": 28.16258301027119,
+     "p99_ms": 38.45850005745888,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 13.400458032265306,
+       "p95_ms": 28.16258301027119,
+       "p99_ms": 38.45850005745888
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.41,
+    "peak_rss_kib": 15536,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "read",
+   "workers": 8,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 1.9027812499552965,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 525.5464862413868,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 12.72024994250387,
+     "p95_ms": 25.90595791116357,
+     "p99_ms": 48.54991706088185,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 12.72024994250387,
+       "p95_ms": 25.90595791116357,
+       "p99_ms": 48.54991706088185
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.4000000000000001,
+    "peak_rss_kib": 15936,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "read",
+   "workers": 8,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 1.8341706660576165,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 545.2055353984094,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 11.882000020705163,
+     "p95_ms": 25.231124949641526,
+     "p99_ms": 43.25083293952048,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 11.882000020705163,
+       "p95_ms": 25.231124949641526,
+       "p99_ms": 43.25083293952048
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.3900000000000001,
+    "peak_rss_kib": 15616,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "read",
+   "workers": 8,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 2.0019040000624955,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 499.52445270541546,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 13.251791009679437,
+     "p95_ms": 28.503207955509424,
+     "p99_ms": 40.123708080500364,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 13.251791009679437,
+       "p95_ms": 28.503207955509424,
+       "p99_ms": 40.123708080500364
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.3900000000000001,
+    "peak_rss_kib": 16240,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "read",
+   "workers": 8,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 1.7991861250484362,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 555.8068651585887,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 108.53791597764939,
+     "p95_ms": 157.99104096367955,
+     "p99_ms": 166.68370901606977,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 108.53791597764939,
+       "p95_ms": 157.99104096367955,
+       "p99_ms": 166.68370901606977
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.4,
+    "peak_rss_kib": 20448,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "read",
+   "workers": 64,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 1.865883291931823,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 535.9392006585044,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 114.59195893257856,
+     "p95_ms": 150.1952090766281,
+     "p99_ms": 161.38062498066574,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 114.59195893257856,
+       "p95_ms": 150.1952090766281,
+       "p99_ms": 161.38062498066574
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.43,
+    "peak_rss_kib": 17952,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "read",
+   "workers": 64,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 1.9472138340352103,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 513.5542807477392,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 115.99958292208612,
+     "p95_ms": 173.35904203355312,
+     "p99_ms": 198.52795801125467,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 115.99958292208612,
+       "p95_ms": 173.35904203355312,
+       "p99_ms": 198.52795801125467
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.42,
+    "peak_rss_kib": 17472,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "read",
+   "workers": 64,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 1.799437207984738,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 555.7293111216368,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 109.20370800886303,
+     "p95_ms": 143.14808300696313,
+     "p99_ms": 155.3900829749182,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 109.20370800886303,
+       "p95_ms": 143.14808300696313,
+       "p99_ms": 155.3900829749182
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.39,
+    "peak_rss_kib": 20512,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "read",
+   "workers": 64,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 1.7299621669808403,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 578.047323280611,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 104.34279195033014,
+     "p95_ms": 145.37629205733538,
+     "p99_ms": 177.6278750039637,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 104.34279195033014,
+       "p95_ms": 145.37629205733538,
+       "p99_ms": 177.6278750039637
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.38,
+    "peak_rss_kib": 18800,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "read",
+   "workers": 64,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 1.868840624927543,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 535.0911076426172,
+   "per_kind": {
+    "read": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 112.70145804155618,
+     "p95_ms": 156.51204192545265,
+     "p99_ms": 172.1661250339821,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 112.70145804155618,
+       "p95_ms": 156.51204192545265,
+       "p99_ms": 172.1661250339821
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 1.4,
+    "peak_rss_kib": 18704,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "read",
+   "workers": 64,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 18.148478749906644,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 55.10103705001412,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 140.50416694954038,
+     "p95_ms": 186.2830410245806,
+     "p99_ms": 232.72783297579736,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 140.50416694954038,
+       "p95_ms": 186.2830410245806,
+       "p99_ms": 232.72783297579736
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.1,
+    "peak_rss_kib": 12800,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "write",
+   "workers": 8,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 18.323999832966365,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 54.573237781901675,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 143.89887498691678,
+     "p95_ms": 177.9347910778597,
+     "p99_ms": 213.54970801621675,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 143.89887498691678,
+       "p95_ms": 177.9347910778597,
+       "p99_ms": 213.54970801621675
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.5,
+    "peak_rss_kib": 11824,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "write",
+   "workers": 8,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 18.62188112491276,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 53.70026762023403,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 143.0967499036342,
+     "p95_ms": 196.30333397071809,
+     "p99_ms": 221.07570804655552,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 143.0967499036342,
+       "p95_ms": 196.30333397071809,
+       "p99_ms": 221.07570804655552
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.4,
+    "peak_rss_kib": 11760,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "write",
+   "workers": 8,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 17.718072541989386,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 56.43954767823295,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 138.26962502207607,
+     "p95_ms": 177.55849997047335,
+     "p99_ms": 227.68825001548976,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 138.26962502207607,
+       "p95_ms": 177.55849997047335,
+       "p99_ms": 227.68825001548976
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.08,
+    "peak_rss_kib": 12288,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "write",
+   "workers": 8,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 18.24278933298774,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 54.816178696518634,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 141.90599997527897,
+     "p95_ms": 179.29479107260704,
+     "p99_ms": 330.4174999939278,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 141.90599997527897,
+       "p95_ms": 179.29479107260704,
+       "p99_ms": 330.4174999939278
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.2,
+    "peak_rss_kib": 12592,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "write",
+   "workers": 8,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 18.77799670805689,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 53.25381698309383,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 142.91499997489154,
+     "p95_ms": 196.29145902581513,
+     "p99_ms": 278.9151669712737,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 142.91499997489154,
+       "p95_ms": 196.29145902581513,
+       "p99_ms": 278.9151669712737
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.430000000000001,
+    "peak_rss_kib": 11856,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "write",
+   "workers": 8,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 17.80653641698882,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 56.15915282917807,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 1132.3482500156388,
+     "p95_ms": 1260.1865420583636,
+     "p99_ms": 1317.1786250313744,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 1132.3482500156388,
+       "p95_ms": 1260.1865420583636,
+       "p99_ms": 1317.1786250313744
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.17,
+    "peak_rss_kib": 14640,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "write",
+   "workers": 64,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 17.784465082921088,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 56.22884890478531,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 1128.6401249235496,
+     "p95_ms": 1286.9825420202687,
+     "p99_ms": 1322.6897499989718,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 1128.6401249235496,
+       "p95_ms": 1286.9825420202687,
+       "p99_ms": 1322.6897499989718
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.24,
+    "peak_rss_kib": 13488,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "write",
+   "workers": 64,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 18.202439124928787,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 54.93769231346968,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 1128.4051669063047,
+     "p95_ms": 1502.7922909939662,
+     "p99_ms": 1618.4135410003364,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 1128.4051669063047,
+       "p95_ms": 1502.7922909939662,
+       "p99_ms": 1618.4135410003364
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.35,
+    "peak_rss_kib": 14464,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "write",
+   "workers": 64,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 17.876988166943192,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 55.937834195646346,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 1118.0930839618668,
+     "p95_ms": 1293.134666979313,
+     "p99_ms": 1375.3330839099362,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 1118.0930839618668,
+       "p95_ms": 1293.134666979313,
+       "p99_ms": 1375.3330839099362
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.28,
+    "peak_rss_kib": 14288,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "write",
+   "workers": 64,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 19.08454691595398,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 52.39841450802464,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 1214.4347910070792,
+     "p95_ms": 1363.110625068657,
+     "p99_ms": 1398.4277501003817,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 1214.4347910070792,
+       "p95_ms": 1363.110625068657,
+       "p99_ms": 1398.4277501003817
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.25,
+    "peak_rss_kib": 14528,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "write",
+   "workers": 64,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 20.619011375005357,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 48.49893051672756,
+   "per_kind": {
+    "write": {
+     "offered": 1000,
+     "statuses": {
+      "200": 1000
+     },
+     "p50_ms": 1225.854541058652,
+     "p95_ms": 2278.3934159670025,
+     "p99_ms": 2456.4432500628754,
+     "by_outcome": {
+      "success": {
+       "count": 1000,
+       "p50_ms": 1225.854541058652,
+       "p95_ms": 2278.3934159670025,
+       "p99_ms": 2456.4432500628754
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 5.3500000000000005,
+    "peak_rss_kib": 13824,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 1064,
+    "expected": 1064,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "write",
+   "workers": 64,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 9.349305541953072,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 106.95981594704624,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 108.51566703058779,
+     "p95_ms": 160.5684170499444,
+     "p99_ms": 177.12070792913437,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 108.51566703058779,
+       "p95_ms": 160.5684170499444,
+       "p99_ms": 177.12070792913437
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 63.47720790654421,
+     "p95_ms": 90.54279199335724,
+     "p99_ms": 115.25970802176744,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 63.47720790654421,
+       "p95_ms": 90.54279199335724,
+       "p99_ms": 115.25970802176744
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.6,
+    "peak_rss_kib": 23904,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "mix",
+   "workers": 8,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 9.683747375034727,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 103.2658082942208,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 93.9592500217259,
+     "p95_ms": 155.043667065911,
+     "p99_ms": 166.08837503008544,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 93.9592500217259,
+       "p95_ms": 155.043667065911,
+       "p99_ms": 166.08837503008544
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 65.12424990069121,
+     "p95_ms": 85.99529101047665,
+     "p99_ms": 93.46212504897267,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 65.12424990069121,
+       "p95_ms": 85.99529101047665,
+       "p99_ms": 93.46212504897267
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.56,
+    "peak_rss_kib": 21296,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "mix",
+   "workers": 8,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 8.937022333964705,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 111.89409208473722,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 72.8485839208588,
+     "p95_ms": 139.4883330212906,
+     "p99_ms": 172.0027499832213,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 72.8485839208588,
+       "p95_ms": 139.4883330212906,
+       "p99_ms": 172.0027499832213
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 60.09754107799381,
+     "p95_ms": 79.70520795788616,
+     "p99_ms": 106.75791697576642,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 60.09754107799381,
+       "p95_ms": 79.70520795788616,
+       "p99_ms": 106.75791697576642
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.54,
+    "peak_rss_kib": 23264,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "mix",
+   "workers": 8,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 10.947994249989279,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 91.34093215302696,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 75.51258301828057,
+     "p95_ms": 187.10979097522795,
+     "p99_ms": 263.95341590978205,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 75.51258301828057,
+       "p95_ms": 187.10979097522795,
+       "p99_ms": 263.95341590978205
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 74.3590829661116,
+     "p95_ms": 114.59079105407,
+     "p99_ms": 174.93066692259163,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 74.3590829661116,
+       "p95_ms": 114.59079105407,
+       "p99_ms": 174.93066692259163
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.8000000000000003,
+    "peak_rss_kib": 22848,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "mix",
+   "workers": 8,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 11.85806037497241,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 84.33082379227865,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 108.82579197641462,
+     "p95_ms": 218.3535830117762,
+     "p99_ms": 368.78508306108415,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 108.82579197641462,
+       "p95_ms": 218.3535830117762,
+       "p99_ms": 368.78508306108415
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 68.74516699463129,
+     "p95_ms": 142.1234590234235,
+     "p99_ms": 219.85295810736716,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 68.74516699463129,
+       "p95_ms": 142.1234590234235,
+       "p99_ms": 219.85295810736716
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.9899999999999998,
+    "peak_rss_kib": 22048,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "mix",
+   "workers": 8,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 10.843714333022945,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 92.21932349828198,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 72.16487498953938,
+     "p95_ms": 182.91504099033773,
+     "p99_ms": 218.4226659592241,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 72.16487498953938,
+       "p95_ms": 182.91504099033773,
+       "p99_ms": 218.4226659592241
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 74.3527919985354,
+     "p95_ms": 109.75083406083286,
+     "p99_ms": 143.46408389974385,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 74.3527919985354,
+       "p95_ms": 109.75083406083286,
+       "p99_ms": 143.46408389974385
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.78,
+    "peak_rss_kib": 23264,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "mix",
+   "workers": 8,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 10.704859624966048,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 93.41551734763375,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 692.3895829822868,
+     "p95_ms": 1371.3321249233559,
+     "p99_ms": 1402.1470410516486,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 692.3895829822868,
+       "p95_ms": 1371.3321249233559,
+       "p99_ms": 1402.1470410516486
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 537.9898330429569,
+     "p95_ms": 809.8100000061095,
+     "p99_ms": 827.6539579965174,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 537.9898330429569,
+       "p95_ms": 809.8100000061095,
+       "p99_ms": 827.6539579965174
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.74,
+    "peak_rss_kib": 44960,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "mix",
+   "workers": 64,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 10.556579458992928,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 94.72765339232312,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 544.8410420212895,
+     "p95_ms": 1528.7736249156296,
+     "p99_ms": 1720.8694170694798,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 544.8410420212895,
+       "p95_ms": 1528.7736249156296,
+       "p99_ms": 1720.8694170694798
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 560.4964999947697,
+     "p95_ms": 873.5124579397961,
+     "p99_ms": 990.1487079914659,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 560.4964999947697,
+       "p95_ms": 873.5124579397961,
+       "p99_ms": 990.1487079914659
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.72,
+    "peak_rss_kib": 34048,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "mix",
+   "workers": 64,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 10.246902249986306,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 97.59046935392952,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 635.7582909986377,
+     "p95_ms": 1282.4534169631079,
+     "p99_ms": 1304.2812920175493,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 635.7582909986377,
+       "p95_ms": 1282.4534169631079,
+       "p99_ms": 1304.2812920175493
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 558.9589159935713,
+     "p95_ms": 718.8487920211628,
+     "p99_ms": 728.8800830719993,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 558.9589159935713,
+       "p95_ms": 718.8487920211628,
+       "p99_ms": 728.8800830719993
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.83,
+    "peak_rss_kib": 36432,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "mix",
+   "workers": 64,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 13.395518707926385,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 74.6518310939524,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 677.7027499629185,
+     "p95_ms": 1760.4947499930859,
+     "p99_ms": 1811.072750017047,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 677.7027499629185,
+       "p95_ms": 1760.4947499930859,
+       "p99_ms": 1811.072750017047
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 700.2744999481365,
+     "p95_ms": 1001.6777500277385,
+     "p99_ms": 1087.2567909536883,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 700.2744999481365,
+       "p95_ms": 1001.6777500277385,
+       "p99_ms": 1087.2567909536883
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 4.08,
+    "peak_rss_kib": 43568,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "mix",
+   "workers": 64,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 13.490279583027586,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 74.12744812628803,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 1216.612207936123,
+     "p95_ms": 1676.3851669384167,
+     "p99_ms": 1722.515541012399,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 1216.612207936123,
+       "p95_ms": 1676.3851669384167,
+       "p99_ms": 1722.515541012399
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 650.6054169731215,
+     "p95_ms": 1060.2804590016603,
+     "p99_ms": 1232.2170829866081,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 650.6054169731215,
+       "p95_ms": 1060.2804590016603,
+       "p99_ms": 1232.2170829866081
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.9299999999999997,
+    "peak_rss_kib": 39888,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "mix",
+   "workers": 64,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 11.224512792075984,
+   "offered": 1000,
+   "successful": 1000,
+   "goodput_successful_per_second": 89.09072656640886,
+   "per_kind": {
+    "read": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 813.1047500064597,
+     "p95_ms": 1386.955292080529,
+     "p99_ms": 1465.6764579704031,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 813.1047500064597,
+       "p95_ms": 1386.955292080529,
+       "p99_ms": 1465.6764579704031
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    },
+    "write": {
+     "offered": 500,
+     "statuses": {
+      "200": 500
+     },
+     "p50_ms": 599.8302090447396,
+     "p95_ms": 760.6021669926122,
+     "p99_ms": 864.3613749882206,
+     "by_outcome": {
+      "success": {
+       "count": 500,
+       "p50_ms": 599.8302090447396,
+       "p95_ms": 760.6021669926122,
+       "p99_ms": 864.3613749882206
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "resources": {
+    "cpu_seconds_delta": 3.8000000000000003,
+    "peak_rss_kib": 36064,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "checks": {
+    "admissions": 564,
+    "expected": 564,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "mix",
+   "workers": 64,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 0.6584749999456108,
+   "offered": 64,
+   "successful": 64,
+   "goodput_successful_per_second": 97.19427465778705,
+   "per_kind": {
+    "read": {
+     "offered": 64,
+     "statuses": {
+      "200": 64
+     },
+     "p50_ms": 355.2827090024948,
+     "p95_ms": 476.83441592380404,
+     "p99_ms": 504.65679191984236,
+     "by_outcome": {
+      "success": {
+       "count": 64,
+       "p50_ms": 355.2827090024948,
+       "p95_ms": 476.83441592380404,
+       "p99_ms": 504.65679191984236
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "readiness": 200,
+   "resources": {
+    "cpu_seconds_delta": 0.14999999999999997,
+    "peak_rss_kib": 20240,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "opened_sockets": 520,
+   "pending_sockets_before_reads": 256,
+   "socket_refusals": {
+    "503": 264
+   },
+   "case_seconds": 0.9747457089833915,
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "slow-body",
+   "workers": 64,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 0.18433320801705122,
+   "offered": 64,
+   "successful": 64,
+   "goodput_successful_per_second": 347.1973427277404,
+   "per_kind": {
+    "read": {
+     "offered": 64,
+     "statuses": {
+      "200": 64
+     },
+     "p50_ms": 112.29325004387647,
+     "p95_ms": 129.45529189892113,
+     "p99_ms": 131.43591699190438,
+     "by_outcome": {
+      "success": {
+       "count": 64,
+       "p50_ms": 112.29325004387647,
+       "p95_ms": 129.45529189892113,
+       "p99_ms": 131.43591699190438
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "readiness": 200,
+   "resources": {
+    "cpu_seconds_delta": 0.14000000000000007,
+    "peak_rss_kib": 24320,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "opened_sockets": 520,
+   "pending_sockets_before_reads": 256,
+   "socket_refusals": {
+    "503": 264
+   },
+   "case_seconds": 0.4676859580213204,
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "slow-body",
+   "workers": 64,
+   "repetition": 1
+  },
+  {
+   "wall_seconds": 0.3605813749600202,
+   "offered": 64,
+   "successful": 64,
+   "goodput_successful_per_second": 177.4911419290474,
+   "per_kind": {
+    "read": {
+     "offered": 64,
+     "statuses": {
+      "200": 64
+     },
+     "p50_ms": 188.39129200205207,
+     "p95_ms": 279.69500003382564,
+     "p99_ms": 290.64587503671646,
+     "by_outcome": {
+      "success": {
+       "count": 64,
+       "p50_ms": 188.39129200205207,
+       "p95_ms": 279.69500003382564,
+       "p99_ms": 290.64587503671646
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "readiness": 200,
+   "resources": {
+    "cpu_seconds_delta": 0.14,
+    "peak_rss_kib": 24032,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "opened_sockets": 520,
+   "pending_sockets_before_reads": 256,
+   "socket_refusals": {
+    "503": 264
+   },
+   "case_seconds": 0.6288378749741241,
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "slow-body",
+   "workers": 64,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 0.2314387089572847,
+   "offered": 64,
+   "successful": 64,
+   "goodput_successful_per_second": 276.53109667066155,
+   "per_kind": {
+    "read": {
+     "offered": 64,
+     "statuses": {
+      "200": 64
+     },
+     "p50_ms": 140.8584170276299,
+     "p95_ms": 181.97441601660103,
+     "p99_ms": 187.77720793150365,
+     "by_outcome": {
+      "success": {
+       "count": 64,
+       "p50_ms": 140.8584170276299,
+       "p95_ms": 181.97441601660103,
+       "p99_ms": 187.77720793150365
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "readiness": 200,
+   "resources": {
+    "cpu_seconds_delta": 0.13,
+    "peak_rss_kib": 25856,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "opened_sockets": 520,
+   "pending_sockets_before_reads": 256,
+   "socket_refusals": {
+    "503": 264
+   },
+   "case_seconds": 0.5236904170596972,
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "slow-body",
+   "workers": 64,
+   "repetition": 2
+  },
+  {
+   "wall_seconds": 0.3379085409687832,
+   "offered": 64,
+   "successful": 64,
+   "goodput_successful_per_second": 189.40036205214616,
+   "per_kind": {
+    "read": {
+     "offered": 64,
+     "statuses": {
+      "200": 64
+     },
+     "p50_ms": 194.10595891531557,
+     "p95_ms": 293.83924999274313,
+     "p99_ms": 294.6087500313297,
+     "by_outcome": {
+      "success": {
+       "count": 64,
+       "p50_ms": 194.10595891531557,
+       "p95_ms": 293.83924999274313,
+       "p99_ms": 294.6087500313297
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "readiness": 200,
+   "resources": {
+    "cpu_seconds_delta": 0.15000000000000002,
+    "peak_rss_kib": 24640,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "opened_sockets": 520,
+   "pending_sockets_before_reads": 256,
+   "socket_refusals": {
+    "503": 264
+   },
+   "case_seconds": 0.6136184160131961,
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "before",
+   "scenario": "slow-body",
+   "workers": 64,
+   "repetition": 3
+  },
+  {
+   "wall_seconds": 0.16085795790422708,
+   "offered": 64,
+   "successful": 64,
+   "goodput_successful_per_second": 397.8665453287977,
+   "per_kind": {
+    "read": {
+     "offered": 64,
+     "statuses": {
+      "200": 64
+     },
+     "p50_ms": 102.1415829891339,
+     "p95_ms": 132.76924996171147,
+     "p99_ms": 134.8992909770459,
+     "by_outcome": {
+      "success": {
+       "count": 64,
+       "p50_ms": 102.1415829891339,
+       "p95_ms": 132.76924996171147,
+       "p99_ms": 134.8992909770459
+      },
+      "non_success": {
+       "count": 0,
+       "p50_ms": null,
+       "p95_ms": null,
+       "p99_ms": null
+      }
+     }
+    }
+   },
+   "readiness": 200,
+   "resources": {
+    "cpu_seconds_delta": 0.13999999999999996,
+    "peak_rss_kib": 24960,
+    "sampling_errors": [],
+    "cpu_resolution": "platform ps time resolution"
+   },
+   "opened_sockets": 520,
+   "pending_sockets_before_reads": 256,
+   "socket_refusals": {
+    "503": 264
+   },
+   "case_seconds": 0.42207645904272795,
+   "checks": {
+    "admissions": 64,
+    "expected": 64,
+    "identical_replay": true,
+    "divergent_replay_409": true
+   },
+   "healthy_ok": true,
+   "variant": "after",
+   "scenario": "slow-body",
+   "workers": 64,
+   "repetition": 3
+  }
+ ],
+ "postgres_image_id": "sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873",
+ "ok": true,
+ "note": "raw per-request rows and resource samples dropped for size; summaries intact"
+}
