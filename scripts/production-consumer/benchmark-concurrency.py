@@ -240,7 +240,8 @@ def postgres():
     try:
         run(["docker", "run", "-d", "--name", name, "--label", f"{LABEL}={identity}",
              "--publish", "127.0.0.1::5432", "--tmpfs", "/var/lib/postgresql:rw",
-             "-e", f"POSTGRES_PASSWORD={ADMIN_PASSWORD}", IMAGE], timeout=300)
+             "-e", f"POSTGRES_PASSWORD={ADMIN_PASSWORD}", IMAGE,
+             "-c", "max_pred_locks_per_transaction=256"], timeout=300)
         endpoint = run(["docker", "port", name, "5432/tcp"]).strip()
         require(endpoint.startswith("127.0.0.1:") and "\n" not in endpoint, "non-loopback PostgreSQL mapping")
         for _ in range(90):

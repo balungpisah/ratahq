@@ -110,7 +110,7 @@ for _bind_attempt in $(seq 1 8); do
         --env "POSTGRES_USER=$DATABASE_USER" \
         --env "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
         --env "POSTGRES_DB=$DATABASE_NAME" \
-        "$POSTGRES_IMAGE" >/dev/null 2>&1; then
+        "$POSTGRES_IMAGE" -c max_pred_locks_per_transaction=256 >/dev/null 2>&1; then
         started=1
         break
     fi

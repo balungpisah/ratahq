@@ -27,6 +27,11 @@ services:
     # postgres:18.6-bookworm (PG 18.6-1.pgdg12+2), resolved 2026-09-26. PG 18 images keep PGDATA at
     # /var/lib/postgresql/18/docker, so the volume mounts /var/lib/postgresql, not .../data.
     image: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
+    # Every write is SERIALIZABLE, and a committed transaction's predicate locks outlive it
+    # while any older serializable transaction is open. The default 64 targets per connection
+    # filled up (SQLSTATE 53200 "out of shared memory") under a burst of ~1,000 commits beside
+    # a slow reader; 256 costs a few MB of shared memory.
+    command: ["postgres", "-c", "max_pred_locks_per_transaction=256"]
     restart: unless-stopped
     # The entrypoint starts as root, fixes ownership and mode of the data directory and socket
     # directory, then drops to the postgres user with gosu. Those five capabilities are exactly what
