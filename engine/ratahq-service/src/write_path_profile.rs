@@ -196,6 +196,9 @@ async fn write_path_profile() {
     let sealed = persisted.service().seal(revision).unwrap();
     let mut service = RataHqService::restore_sealed(config(), &sealed, revision).unwrap();
     let bytes = sealed.to_bytes().unwrap();
+    if let Ok(path) = std::env::var("RATAHQ_PROFILE_SNAPSHOT_OUT") {
+        std::fs::write(path, &bytes).unwrap();
+    }
     println!(
         "state: tokens+replays filler={tokens}, snapshot_bytes={} identity={} sessions={} \
          decisions={} directory={} registry={} client_authority={}",
