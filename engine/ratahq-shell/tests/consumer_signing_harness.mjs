@@ -94,6 +94,19 @@ class FakeDate extends Date {
   }
 }
 
+// The page runs in a vm context, a second JavaScript realm, but digests with Node's own
+// WebCrypto. Some Node releases reject a BufferSource from another realm ("2nd argument is
+// not instance of ArrayBuffer"), which a browser page, having one realm, never meets. Copy
+// the input into this realm first; the output is a fresh ArrayBuffer either way.
+const realmSafeSubtle = {
+  digest: (algorithm, data) =>
+    webcrypto.subtle.digest(
+      algorithm,
+      Uint8Array.from(new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength)),
+    ),
+};
+const realmSafeCrypto = { getRandomValues: getRandomValuesStub, subtle: realmSafeSubtle };
+
 const sandbox = {
   console,
   document: documentStub,
@@ -101,8 +114,8 @@ const sandbox = {
   btoa: globalThis.btoa.bind(globalThis),
   atob: globalThis.atob.bind(globalThis),
   Date: FakeDate,
-  self: { crypto: webcrypto },
-  window: { crypto: { getRandomValues: getRandomValuesStub, subtle: webcrypto.subtle } },
+  self: { crypto: realmSafeCrypto },
+  window: { crypto: realmSafeCrypto },
 };
 vm.createContext(sandbox);
 
