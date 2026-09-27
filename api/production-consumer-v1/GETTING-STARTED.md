@@ -119,7 +119,10 @@ must stay encoded; never split on `/`.
 Every non-2xx body is `application/problem+json` with a stable `code` from
 `problem-types.json`, a `request_id` for support, and a `type` URI. Codes are a
 closed registry — handle the codes, not the prose. `429` means back off;
-`401`/`403` mean fix credentials or authority, not retry.
+`401`/`403` mean fix credentials or authority, not retry. `503
+dependency-unavailable` is retryable: resend the identical request with the
+same `Idempotency-Key`. When it carries a `Retry-After` header, the write
+provably did not take effect; wait that many seconds first.
 
 ## Client libraries
 

@@ -36,8 +36,13 @@
 //!
 //! - **Poisoning is the last resort, not the first response.** The write is retried
 //!   ([`MAX_WRITE_ATTEMPTS`], safe because it is replace-whole over identical bytes with one
-//!   writer) and the store is observed between attempts. Only a confirmed-absent change, or an
-//!   unobservable store, poisons.
+//!   writer) and the store is observed between attempts. A write that is PROVEN absent — the
+//!   store reported [`StoreError::NotCommitted`] (it failed before its commit was sent), or
+//!   exact readback still shows the pre-command revision after every attempt — does not
+//!   poison: the candidate was never installed, live memory is the pre-command checkpoint, and
+//!   the caller receives the retryable [`ServiceError::PersistenceRetryable`]. Only an outcome
+//!   this instance cannot decide (readback unavailable after an ambiguous failure), a divergent
+//!   durable state, or cancellation while a store future is pending, poisons.
 //!
 //! - **Refusal and cancellation expose only the prior complete state.** Staging checkpoints and
 //!   restores identity, sessions, policy, directory and registry together. The candidate is
@@ -496,6 +501,19 @@ impl<S: Store> PersistedService<S> {
             .store(PersistenceStatus::Ready as u8, Ordering::SeqCst);
     }
 
+    /// Leave the unresolved write window after a failed durable write.
+    ///
+    /// Only [`ServiceError::PersistenceRetryable`] — a write proven absent — restores
+    /// readiness. The candidate was staged on a checkpointed service and never installed, and
+    /// `self.revision` was not advanced, so live memory is exactly the pre-command durable
+    /// state. Every other failure is left to the in-flight guard, which poisons.
+    fn settle_failed_write(&self, error: ServiceError) -> ServiceError {
+        if matches!(error, ServiceError::PersistenceRetryable { .. }) {
+            self.clear_poisoned();
+        }
+        error
+    }
+
     /// The durable revision this service last saw.
     pub fn revision(&self) -> Option<SnapshotRevision> {
         self.revision
@@ -638,7 +656,10 @@ impl<S: Store> PersistedService<S> {
         // Deliberately before the first await. Dropping this future at any persistence await
         // leaves the detached candidate uninstalled and this instance stopped.
         let _in_flight = self.begin_commit();
-        let revision = self.persist_exact_service_snapshot(&stored).await?;
+        let revision = self
+            .persist_exact_service_snapshot(&stored)
+            .await
+            .map_err(|error| self.settle_failed_write(error))?;
         if revision != publication_revision {
             return Err(ServiceError::GenesisPublicationRevisionMismatch {
                 expected: publication_revision,
@@ -1082,17 +1103,18 @@ impl<S: Store> PersistedService<S> {
         // Deliberately before the first await. Cancellation leaves the live checkpoint in place
         // and this wrapper poisoned until restart settles the durable outcome.
         let _in_flight = self.begin_commit();
-        let revision = if let Some(pending) = &pending_operation {
+        let persisted = if let Some(pending) = &pending_operation {
             self.persist_atomic_service_operation(
                 &stored,
                 pending,
                 current_revision,
                 candidate_revision,
             )
-            .await?
+            .await
         } else {
-            self.persist_exact_service_snapshot(&stored).await?
+            self.persist_exact_service_snapshot(&stored).await
         };
+        let revision = persisted.map_err(|error| self.settle_failed_write(error))?;
         if revision == current_revision {
             self.clear_poisoned();
             return Ok(outcome);
@@ -1164,6 +1186,14 @@ impl<S: Store> PersistedService<S> {
                         detail: error.to_string(),
                     });
                 }
+                // The adapter proves the commit was never sent: nothing landed, so no readback
+                // is needed and nothing is ambiguous. Hand the retry to the caller rather than
+                // holding the single-writer lock across another bounded acquire.
+                Err(error @ StoreError::NotCommitted { .. }) => {
+                    return Err(ServiceError::PersistenceRetryable {
+                        detail: format!("atomic publication was not committed: {error}"),
+                    });
+                }
                 Err(error) => last_error = error.to_string(),
             }
 
@@ -1207,7 +1237,9 @@ impl<S: Store> PersistedService<S> {
                 }
             }
         }
-        Err(ServiceError::PersistenceFailed {
+        // Every attempt's readback proved the prior revision still current and the receipt
+        // absent, so the publication is proven absent.
+        Err(ServiceError::PersistenceRetryable {
             detail: format!(
                 "after {MAX_WRITE_ATTEMPTS} attempts atomic publication is absent: {last_error}"
             ),
@@ -1494,8 +1526,9 @@ impl<S: Store> PersistedService<S> {
 
     /// Persist exact sealed bytes while resolving acknowledgement ambiguity conservatively.
     ///
-    /// The caller has already poisoned the instance. Success does not clear it; only the
-    /// caller that also installs the matching candidate may do that.
+    /// The caller has already entered the committing state. Success does not clear it; only
+    /// the caller that also installs the matching candidate may do that, or the caller that
+    /// receives a proven-absent [`ServiceError::PersistenceRetryable`].
     async fn persist_exact_service_snapshot(
         &mut self,
         stored: &SealedServiceSnapshot,
@@ -1528,6 +1561,12 @@ impl<S: Store> PersistedService<S> {
                             ),
                         }),
                     };
+                }
+                // Proven never committed: see the atomic path.
+                Err(error @ StoreError::NotCommitted { .. }) => {
+                    return Err(ServiceError::PersistenceRetryable {
+                        detail: format!("complete-state write was not committed: {error}"),
+                    });
                 }
                 Err(error) => last_error = error.to_string(),
             }
@@ -1564,7 +1603,9 @@ impl<S: Store> PersistedService<S> {
             }
         }
 
-        Err(ServiceError::PersistenceFailed {
+        // Every readback matched neither the candidate nor a moved revision: the store still
+        // holds exactly the revision this service continues, so the change is proven absent.
+        Err(ServiceError::PersistenceRetryable {
             detail: format!(
                 "after {MAX_WRITE_ATTEMPTS} attempts the store still does not hold the complete \
                  service change: {last_error}"

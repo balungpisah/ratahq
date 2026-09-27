@@ -579,14 +579,28 @@ async fn genesis_persistence_failures_never_publish_partial_success() {
             .is_some()
     );
 
-    for fault in [Fault::Fail, Fault::FailBlind] {
+    // A failure whose absence exact readback proves is retryable: nothing was published, the
+    // instance stays healthy with the candidate detached. A failure whose readback is blind is
+    // unresolvable and poisons. Neither ever publishes partial success.
+    for (fault, poisons) in [(Fault::Fail, false), (Fault::FailBlind, true)] {
         let store = TestStore::default();
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
         store.fault(fault);
-        assert!(genesis(&mut service).await.is_err());
-        assert!(service.is_poisoned());
+        let outcome = genesis(&mut service).await;
+        if poisons {
+            assert!(
+                matches!(outcome, Err(ServiceError::PersistenceUnobservable { .. })),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, Err(ServiceError::PersistenceRetryable { .. })),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(service.is_poisoned(), poisons);
         assert_unresolvable(&service, "");
         store.fault(Fault::None);
         let restarted = PersistedService::start(config(), store).await.unwrap();

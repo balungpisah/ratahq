@@ -69,6 +69,9 @@ const NOW: u64 = 2_000;
 struct SharedStore {
     inner: Arc<InMemoryStore>,
     block_service_put: Arc<AtomicBool>,
+    /// The next complete-state or atomic write fails the way an adapter reports a failure it
+    /// can prove happened before COMMIT was sent: nothing is written.
+    fail_before_commit: Arc<AtomicBool>,
     fail_after_service_put: Arc<AtomicBool>,
     fail_reads_after_service_put: Arc<AtomicBool>,
     fail_service_reads: Arc<AtomicBool>,
@@ -176,6 +179,11 @@ impl Store for SharedStore {
         if self.block_service_put.load(Ordering::SeqCst) {
             pending::<()>().await;
         }
+        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::NotCommitted {
+                reason: "injected pre-commit complete-state failure".to_owned(),
+            });
+        }
         let revision = self
             .inner
             .put_service_snapshot(operator, snapshot, expected)
@@ -216,6 +224,11 @@ impl Store for SharedStore {
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
         if self.block_service_put.load(Ordering::SeqCst) {
             pending::<()>().await;
+        }
+        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::NotCommitted {
+                reason: "injected pre-commit atomic failure".to_owned(),
+            });
         }
         let outcome = self
             .inner
@@ -1216,6 +1229,102 @@ async fn refused_cancelled_and_ambiguous_commands_preserve_one_lineage() {
     assert_eq!(overlapping.revision(), Some(SnapshotRevision(2)));
     let restarted = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(restarted.revision(), Some(SnapshotRevision(2)));
+}
+
+/// A write the adapter proves never committed leaves durable state and live memory at the
+/// pre-command checkpoint, so the instance stays ready, reports a retryable refusal, and the
+/// identical command through the same idempotency key then succeeds exactly once.
+#[tokio::test]
+async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() {
+    let store = SharedStore::default();
+    let mut fixture = poisoned_consumer_fixture(store.clone()).await;
+    let health = fixture.service.health();
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let durable_before = store
+        .get_service_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    let revision_before = fixture.service.revision();
+    let journal_before = store.journal_high_water().await.unwrap();
+
+    store.fail_before_commit.store(true, Ordering::SeqCst);
+    let manager = fixture.manager.clone();
+    let outcome = fixture
+        .service
+        .manage_client_lifecycle(&manager, disable_consumer(), NOW)
+        .await;
+    assert!(
+        matches!(outcome, Err(ServiceError::PersistenceRetryable { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(health.status(), PersistenceStatus::Ready);
+    assert!(!fixture.service.is_poisoned());
+    assert_eq!(fixture.service.revision(), revision_before);
+    assert_eq!(
+        store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap(),
+        durable_before,
+        "a write proven not committed leaves durable state untouched"
+    );
+    assert_eq!(
+        store.journal_high_water().await.unwrap(),
+        journal_before,
+        "a write proven not committed appends nothing"
+    );
+    // The checkpoint is what serves: the disable did not take effect, so the consumer's token
+    // still authorizes its receipt read.
+    assert!(
+        fixture
+            .service
+            .get_consumer_operation::<TypedClaimResult>(
+                &fixture.consumer,
+                &fixture.claim_operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let retried = fixture
+        .service
+        .manage_client_lifecycle(&manager, disable_consumer(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.service.revision(),
+        revision_before.map(|revision| SnapshotRevision(revision.0 + 1))
+    );
+    assert!(store.journal_high_water().await.unwrap() > journal_before);
+    let replay = fixture
+        .service
+        .manage_client_lifecycle(&manager, disable_consumer(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&replay.result).unwrap(),
+        serde_json::to_vec(&retried.result).unwrap()
+    );
+    assert!(
+        fixture
+            .service
+            .get_consumer_operation::<TypedClaimResult>(
+                &fixture.consumer,
+                &fixture.claim_operation_id,
+                "trust-submit",
+                NOW,
+            )
+            .await
+            .is_err(),
+        "after the retried disable commits, the consumer's authority is revoked"
+    );
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.revision(), fixture.service.revision());
 }
 
 #[tokio::test]

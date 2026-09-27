@@ -239,6 +239,9 @@ enum Fault {
     CommitThenReportFailure,
     /// Reports failure and stores nothing. A real failure.
     FailWithoutCommitting,
+    /// Stores nothing and reports the failure as one the adapter proves happened before its
+    /// commit was sent (pool acquisition, BEGIN, a statement inside the transaction).
+    NotCommitted,
     /// Reports failure and stores nothing, and the read-back fails too, so nothing can be
     /// determined about whether it landed.
     FailAndBlindObservation,
@@ -295,6 +298,9 @@ impl Store for TestStore {
                 Err(injected())
             }
             Fault::FailWithoutCommitting | Fault::FailAndBlindObservation => Err(injected()),
+            Fault::NotCommitted => Err(StoreError::NotCommitted {
+                reason: "injected pre-commit failure".to_owned(),
+            }),
             Fault::BlindObservationOnly => {
                 self.inner
                     .put_service_snapshot(operator, snapshot, expected)
@@ -525,8 +531,11 @@ async fn a_first_run_against_an_empty_store_starts_with_an_empty_registry() {
     assert!(!service.is_poisoned());
 }
 
+/// A failed write whose absence exact readback PROVES does not poison. The candidate was never
+/// installed, so live memory is still the pre-command checkpoint and a continuation of durable
+/// truth: serving it diverges from nothing. The refusal is retryable, and the retry lands.
 #[tokio::test]
-async fn a_failed_durable_write_poisons_the_service_rather_than_serving_divergent_state() {
+async fn a_failed_durable_write_proven_absent_is_retryable_and_keeps_serving_the_checkpoint() {
     let store = TestStore::default();
     let mut service = PersistedService::start(config(), store.clone())
         .await
@@ -535,14 +544,90 @@ async fn a_failed_durable_write_poisons_the_service_rather_than_serving_divergen
     store.start_failing();
     let error = genesis_result(&mut service).await.unwrap_err();
     assert!(
-        matches!(error, ServiceError::PersistenceFailed { .. }),
+        matches!(error, ServiceError::PersistenceRetryable { .. }),
+        "{error:?}"
+    );
+    assert!(!service.is_poisoned());
+    assert_eq!(
+        service.health().status(),
+        ratahq_service::PersistenceStatus::Ready
+    );
+
+    // The candidate stayed detached: the checkpoint, not the refused change, is what serves.
+    assert_eq!(service.service().registry().tenant_count(), 0);
+    assert_eq!(service.revision(), None);
+    assert!(
+        store
+            .get_service_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing durable was written"
+    );
+
+    // The identical write, retried once the store recovers, commits and installs.
+    store.set_fault(Fault::None);
+    genesis_service(&mut service).await;
+    assert!(!service.is_poisoned());
+    assert_eq!(service.service().registry().tenant_count(), 1);
+    assert_eq!(service.revision(), Some(SnapshotRevision(1)));
+    service.commit(|_| Ok(())).await.unwrap();
+    assert_eq!(service.revision(), Some(SnapshotRevision(2)));
+}
+
+/// An adapter-proven pre-commit failure needs no readback and no in-process retry: nothing can
+/// have landed, so it is refused as retryable after one attempt and does not poison.
+#[tokio::test]
+async fn a_write_the_store_proves_never_committed_is_retryable_after_one_attempt() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    genesis_service(&mut service).await;
+    let calls_before = store.put_calls();
+
+    store.set_fault(Fault::NotCommitted);
+    let error = service.commit(|_| Ok(())).await.unwrap_err();
+    assert!(
+        matches!(error, ServiceError::PersistenceRetryable { .. }),
+        "{error:?}"
+    );
+    assert_eq!(store.put_calls(), calls_before + 1, "no in-process retry");
+    assert!(!service.is_poisoned());
+    assert_eq!(service.revision(), Some(SnapshotRevision(1)));
+    assert_eq!(service.service().registry().tenant_count(), 1);
+
+    store.set_fault(Fault::None);
+    service.commit(|_| Ok(())).await.unwrap();
+    assert_eq!(service.revision(), Some(SnapshotRevision(2)));
+}
+
+/// The contract's other half: when the write fails ambiguously AND the store cannot be read
+/// back, this instance cannot tell whether the change landed. It poisons, refuses every later
+/// command, and never installs the candidate; only a restart settles durable truth.
+#[tokio::test]
+async fn a_truly_ambiguous_commit_still_poisons_the_service() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    genesis_service(&mut service).await;
+
+    store.set_fault(Fault::FailAndBlindObservation);
+    let error = service.commit(|_| Ok(())).await.unwrap_err();
+    assert!(
+        matches!(error, ServiceError::PersistenceUnobservable { .. }),
         "{error:?}"
     );
     assert!(service.is_poisoned());
+    assert_eq!(
+        service.health().status(),
+        ratahq_service::PersistenceStatus::Poisoned
+    );
+    assert_eq!(service.revision(), Some(SnapshotRevision(1)));
 
-    // The candidate stayed detached even though the instance must stop.
-    assert_eq!(service.service().registry().tenant_count(), 0);
-
+    // Recovery of the store does not un-poison the instance.
+    store.set_fault(Fault::None);
     let next = service.commit(|_| Ok(())).await.unwrap_err();
     assert!(matches!(next, ServiceError::Poisoned), "{next:?}");
 }
@@ -683,7 +768,8 @@ async fn a_transient_write_failure_is_retried_rather_than_poisoning() {
     );
 }
 
-/// When observation says the change is absent, the refusal is allowed to claim that.
+/// When observation says the change is absent, the refusal is allowed to claim that — and,
+/// because absence is proven, it is retryable rather than poisoning.
 #[tokio::test]
 async fn a_confirmed_absent_change_refuses_with_the_variant_that_proves_absence() {
     let store = TestStore::default();
@@ -695,10 +781,10 @@ async fn a_confirmed_absent_change_refuses_with_the_variant_that_proves_absence(
     let error = genesis_result(&mut service).await.unwrap_err();
 
     assert!(
-        matches!(error, ServiceError::PersistenceFailed { .. }),
+        matches!(error, ServiceError::PersistenceRetryable { .. }),
         "{error:?}"
     );
-    assert!(service.is_poisoned());
+    assert!(!service.is_poisoned());
     assert_eq!(
         store.put_calls(),
         ratahq_service::persistence::MAX_WRITE_ATTEMPTS,

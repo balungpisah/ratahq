@@ -39,6 +39,10 @@ use runtime_config::{LoadedRuntime, database_url_from_environment, load_from_env
 /// `RATAHQ_CLOCK_STEP_TOLERANCE_MILLIS`; the value is bounded and never lowered below 100 ms.
 const DEFAULT_CLOCK_STEP_TOLERANCE_MILLIS: i64 = 2_000;
 const CLOCK_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+/// Bound on closing the database pools at shutdown or refused startup.
+const STORE_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on the one-time startup audit, which now covers the serving and writer pools.
+const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client must deliver a complete request head within this time or the connection is closed.
 /// hyper enforces it only with a timer.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -217,7 +221,10 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let store = PostgresStore::connect_runtime(&runtime.database_url)
         .await
         .map_err(|_| "runtime database connection or migration verification failed")?;
-    tokio::time::timeout(Duration::from_secs(5), store.check_runtime_readiness())
+    // The complete migration/primary/least-privilege audit runs once, over both the serving and
+    // writer pools, before anything is restored or published. The periodic probe below is the
+    // one-round-trip liveness check; privilege drift after startup is not re-audited.
+    tokio::time::timeout(STARTUP_AUDIT_TIMEOUT, store.check_runtime_readiness())
         .await
         .map_err(|_| "runtime database readiness verification timed out")?
         .map_err(|_| "runtime database readiness verification failed")?;
@@ -285,12 +292,10 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let database_probe = tokio::spawn(async move {
         let mut previous: Option<bool> = None;
         loop {
-            let healthy = tokio::time::timeout(
-                Duration::from_secs(5),
-                probe_store.check_runtime_readiness(),
-            )
-            .await
-            .is_ok_and(|result| result.is_ok());
+            let healthy =
+                tokio::time::timeout(Duration::from_secs(5), probe_store.check_runtime_liveness())
+                    .await
+                    .is_ok_and(|result| result.is_ok());
             probe_health.store(healthy, Ordering::Release);
             telemetry::metrics().set_readiness(Component::Database, healthy);
             if previous != Some(healthy) {
@@ -307,7 +312,7 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     if let Err(error) = wait_for_database_health(&database_healthy).await {
         database_probe.abort();
         let _ = database_probe.await;
-        close_store.close().await;
+        close_store_bounded(&close_store).await;
         return Err(error);
     }
     accepting.store(true, Ordering::Release);
@@ -437,7 +442,7 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let _ = poison_monitor.await;
     clock_monitor.abort();
     let _ = clock_monitor.await;
-    close_store.close().await;
+    close_store_bounded(&close_store).await;
     telemetry::log(
         match outcome {
             Ok(()) => Level::Info,
@@ -453,6 +458,26 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         ],
     );
     outcome
+}
+
+/// Close both database pools, but never wait past [`STORE_CLOSE_TIMEOUT`]. SQLx waits for every
+/// checked-out connection and its return ping, and a black-holed database network answers
+/// neither until TCP retransmission gives up (minutes). The process exits regardless; the
+/// server reclaims abandoned sessions through its own timeouts.
+async fn close_store_bounded(store: &PostgresStore) {
+    if tokio::time::timeout(STORE_CLOSE_TIMEOUT, store.close())
+        .await
+        .is_err()
+    {
+        telemetry::log(
+            Level::Warn,
+            "database-close-timed-out",
+            &[(
+                "timeout_ms",
+                Value::from(STORE_CLOSE_TIMEOUT.as_millis() as u64),
+            )],
+        );
+    }
 }
 
 fn clock_step_tolerance_millis() -> Result<i64, &'static str> {

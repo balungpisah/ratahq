@@ -77,8 +77,11 @@ the cluster's bootstrap superuser: PostgreSQL cannot later demote that role.
    before admission.
 
 The exact readiness/privilege verification runs immediately after the migration-free runtime
-connection and before service restore, genesis, or bootstrap publication; the same check then
-runs periodically. It also refuses column-level grants of forbidden privileges (and
+connection and before service restore, genesis, or bootstrap publication, over both the serving
+pool and the writer pool. It is not repeated while serving: the once-per-second readiness probe
+is one round trip per pool proving it still reaches a writable primary (not in recovery, not
+read-only by default), so `ratahq_readiness{component="database"}` means reachable writable
+primary. Privilege or migration drift after startup is caught at the next restart. It also refuses column-level grants of forbidden privileges (and
 PostgreSQL 17 `MAINTAIN`), database-level `CREATE`, ownership of any object,
 membership in any other role (reachable through `SET ROLE` even when NOINHERIT), and EXECUTE on
 any function beyond the two named invoker functions, including any SECURITY DEFINER function.
@@ -86,7 +89,18 @@ An owner, superuser, or otherwise overprivileged runtime login refuses startup a
 the configured operator's durable state absent.
 Serving sessions run with `statement_timeout=15s`, `lock_timeout=2s` and
 `idle_in_transaction_session_timeout=10s`; a timeout (SQLSTATE 57014, 55P03 or 25P03) is not
-retried and fails the operation closed.
+retried and fails the operation closed. The runtime keeps two pools built from the same URL and
+session bounds: a 16-connection serving pool for reads and a 2-connection writer pool reserved
+for write transactions and the single writer's snapshot and receipt readback, so saturated
+Passport reads cannot make a write wait out the 5-second acquire bound.
+
+A write that fails where the adapter can prove `COMMIT` was never sent (connection acquisition,
+`BEGIN`, a statement or session timeout inside the transaction, or exhausted serialization
+retries), or whose absence exact readback proves, leaves the instance ready: the staged state
+was never installed, so live memory is the pre-command durable state. The caller receives 503
+`dependency-unavailable` with `Retry-After: 1` and should retry the identical request under the
+same `Idempotency-Key`. Only a failure while awaiting `COMMIT` that readback cannot settle, a
+divergent durable state, or cancellation of an in-flight commit poisons the instance.
 
 Named residual OPERATIONS-RETENTION-UNBATCHED: each atomic write prunes the operator's expired
 operations with one unbounded, indexed `DELETE` inside the write transaction. After a long idle
@@ -205,6 +219,7 @@ token, custody value or database URL, and the gate
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
   `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
+  `database-close-timed-out` (with `timeout_ms`),
   `shutdown-begin` (with `reason`), `shutdown-complete` (with `shutdown_ms` and `outcome`), and
   `process-refused`. Every consumer request logs one `http-request` event carrying
   `request_id`, `method`, the matched `route` template, `status`, the typed problem `code` when
@@ -255,7 +270,8 @@ oversized keys refuse before the owning service is called.
 
 Send `SIGTERM` for shutdown. Withdraw readiness and fence new mutations immediately. Drain
 connections and already-owned mutations within one shared configured grace period, durably
-settle or expose their operation records, close the PostgreSQL pool, and exit. Queued mutations
+settle or expose their operation records, close the PostgreSQL pools (bounded at 10 seconds;
+a `database-close-timed-out` warning is logged and the process exits regardless), and exit. Queued mutations
 that have not transferred ownership refuse. Exceeding the grace aborts tracked work, preserves
 fail-closed ambiguity handling and exits nonzero; response cancellation alone does not do so. Kubernetes allows 45 seconds around the default 30-second process
 grace. A service instance whose durable write becomes ambiguous remains poisoned, leaves

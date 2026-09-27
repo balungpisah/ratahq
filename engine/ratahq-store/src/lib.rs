@@ -101,6 +101,14 @@ pub enum StoreError {
     /// adapters must document their ambiguity behavior.
     #[error("storage backend failed: {reason}")]
     Backend { reason: String },
+    /// The backing storage failed at a point where the adapter can prove the operation did
+    /// not take effect: the failure happened before any commit request was sent (connection
+    /// acquisition, `BEGIN`, a statement inside the transaction), or the commit request was
+    /// definitively refused as a serialization abort. Nothing was written, so the caller's
+    /// prior state is still the durable truth and the identical operation may be retried.
+    /// Adapters that cannot draw this line must report [`StoreError::Backend`] instead.
+    #[error("storage backend failed before commit; nothing was applied: {reason}")]
+    NotCommitted { reason: String },
     /// The journal is not gapless from 1: `rows` stored rows reach sequence
     /// `high_water`, so a sequence in between is missing. Adapters never create
     /// holes, so this is tampered or corrupted durable truth, and reads refuse

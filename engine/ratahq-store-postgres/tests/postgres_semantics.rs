@@ -1336,12 +1336,13 @@ async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
         panic!("a row-lock wait must be bounded by lock_timeout, not wait indefinitely")
     });
     let elapsed = started.elapsed();
+    // The lock wait fails inside the transaction, before COMMIT is sent: proven not committed.
     match blocked {
-        Err(StoreError::Backend { reason }) => assert!(
+        Err(StoreError::NotCommitted { reason }) => assert!(
             reason.contains("55P03") && !reason.contains("retryable"),
             "lock timeout must fail closed without retry: {reason}"
         ),
-        other => panic!("expected a lock-timeout backend refusal, got {other:?}"),
+        other => panic!("expected a lock-timeout pre-commit refusal, got {other:?}"),
     }
     assert!(
         elapsed < std::time::Duration::from_secs(10),
@@ -1455,12 +1456,13 @@ async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_withou
     .await
     .unwrap_or_else(|_| panic!("a stalled statement must be bounded by statement_timeout"));
     let elapsed = started.elapsed();
+    // The stalled statement is cancelled before COMMIT is sent: proven not committed.
     match stalled {
-        Err(StoreError::Backend { reason }) => assert!(
+        Err(StoreError::NotCommitted { reason }) => assert!(
             reason.contains("57014") && !reason.contains("retryable"),
             "statement timeout must fail closed without retry: {reason}"
         ),
-        other => panic!("expected a statement-timeout backend refusal, got {other:?}"),
+        other => panic!("expected a statement-timeout pre-commit refusal, got {other:?}"),
     }
     // One attempt: at least one full bound, and well short of a second.
     assert!(
@@ -2176,13 +2178,13 @@ async fn partition_numbers_are_unique_exhausted_and_restored() {
         .unwrap_err();
     let after_exhaust = partition_rows(&harness.admin, &harness.schema).await;
     match overflow {
-        StoreError::Backend { reason } => {
+        StoreError::NotCommitted { reason } => {
             assert!(
                 reason.contains("out of range") || reason.contains("22003"),
                 "{reason}"
             );
         }
-        other => panic!("expected backend overflow, got {other:?}"),
+        other => panic!("expected pre-commit overflow, got {other:?}"),
     }
     assert_eq!(after_exhaust, before_exhaust);
 
@@ -2658,7 +2660,8 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
                 3,
             )
             .await,
-        Err(StoreError::Backend { .. }),
+        // The constraint rejects a statement inside the transaction, before COMMIT is sent.
+        Err(StoreError::NotCommitted { .. }),
     ));
     assert_eq!(
         store
@@ -5072,5 +5075,146 @@ async fn continuity_rosters_replace_whole_and_journal_against_postgres() {
             && roster_sha256 == &bytes_sha256(b"continuity-v2")
     ));
 
+    harness.teardown().await;
+}
+
+/// Writes and their reconciliation reads have a reserved pool. Saturate every serving-pool
+/// connection with reads parked behind another session's table lock (plus as many again
+/// queued for a connection); a fenced snapshot write and its exact readback still complete
+/// while every one of those reads is still pending. With a single shared pool the write could
+/// not even `BEGIN` until a read released its connection at the 2 s lock timeout.
+#[tokio::test]
+async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_reads() {
+    const SERVING_POOL_CONNECTIONS: i64 = 16;
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("writer-pool-separation").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+
+    let mut blocker = harness.admin.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "LOCK TABLE \"{}\".contribution_records IN ACCESS EXCLUSIVE MODE",
+        harness.schema
+    )))
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+
+    let reads: Vec<_> = (0..SERVING_POOL_CONNECTIONS * 2)
+        .map(|_| {
+            let store = harness.store.clone();
+            let operator = operator.clone();
+            tokio::spawn(async move { store.list_contribution_records(&operator).await })
+        })
+        .collect();
+    let saturated_by = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        let parked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker_pid)
+        .fetch_one(&harness.admin)
+        .await
+        .unwrap();
+        if parked == SERVING_POOL_CONNECTIONS {
+            break;
+        }
+        assert!(
+            parked < SERVING_POOL_CONNECTIONS,
+            "the serving pool exceeded its ceiling: {parked} parked reads"
+        );
+        assert!(
+            tokio::time::Instant::now() < saturated_by,
+            "reads never saturated the serving pool: {parked} parked"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let started = std::time::Instant::now();
+    let revision = harness
+        .store
+        .put_service_snapshot(
+            &operator,
+            &service_snapshot(b"written-under-read-saturation"),
+            Some(SnapshotRevision(1)),
+        )
+        .await
+        .unwrap();
+    let readback = harness
+        .store
+        .get_service_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    let still_pending = reads.iter().filter(|read| !read.is_finished()).count();
+    assert_eq!(revision, SnapshotRevision(2));
+    assert_eq!(readback.revision, SnapshotRevision(2));
+    assert_eq!(
+        readback.snapshot.snapshot_bytes,
+        b"written-under-read-saturation".to_vec()
+    );
+    assert_eq!(
+        still_pending,
+        reads.len(),
+        "the write had to wait for a serving connection ({elapsed:?})"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "write and readback took {elapsed:?} under read saturation"
+    );
+
+    blocker.rollback().await.unwrap();
+    for read in reads {
+        match read.await.unwrap() {
+            Ok(rows) => assert!(rows.is_empty()),
+            // Reads parked past the 2 s lock bound fail closed; that is their bound, not ours.
+            Err(StoreError::Backend { reason }) => assert!(reason.contains("55P03"), "{reason}"),
+            Err(other) => panic!("unexpected read failure: {other:?}"),
+        }
+    }
+    harness.teardown().await;
+}
+
+/// A write that fails before `COMMIT` is sent is proven absent and says so: an acquire on a
+/// closed pool never reached the database, so it is `NotCommitted`, not ambiguous `Backend`.
+#[tokio::test]
+async fn a_write_that_cannot_begin_is_reported_not_committed() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("not-committed-before-begin").unwrap();
+    harness
+        .store
+        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    harness.store.close().await;
+    match harness
+        .store
+        .put_service_snapshot(
+            &operator,
+            &service_snapshot(b"after-close"),
+            Some(SnapshotRevision(1)),
+        )
+        .await
+    {
+        Err(StoreError::NotCommitted { .. }) => {}
+        other => panic!("expected a proven pre-commit failure, got {other:?}"),
+    }
+    let revision: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT revision FROM \"{}\".service_snapshots WHERE operator_principal = $1",
+        harness.schema
+    )))
+    .bind(operator.as_str())
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(revision, 1, "nothing was written");
     harness.teardown().await;
 }

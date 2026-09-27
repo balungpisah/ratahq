@@ -141,14 +141,22 @@ pub enum ServiceError {
     #[error("consumer request refused ({code}): {detail}")]
     ConsumerRefused { code: &'static str, detail: String },
 
-    /// A durable write failed, and reading the store back CONFIRMED the change is not there.
-    ///
-    /// Memory is ahead of durable state, so the service poisons: serving from memory would mean
-    /// serving a change that vanishes on the next restart. Unlike
-    /// [`Self::PersistenceUnobservable`], this refusal does prove the command did not take
-    /// effect.
+    /// The complete state a command produced could not be made publishable (sealing refused, or
+    /// it exceeds the publication budget), so no durable write was attempted for it.
     #[error("durable write failed and the store confirms the change is absent: {detail}")]
     PersistenceFailed { detail: String },
+
+    /// A durable write did not take effect, and that is PROVEN: the store reported a failure
+    /// before its commit was sent, or exact readback confirmed the durable state is still the
+    /// pre-command revision.
+    ///
+    /// The staged candidate was never installed, so live memory is exactly the pre-command
+    /// checkpoint and still a continuation of durable truth. The service is NOT poisoned; the
+    /// identical command may be retried (consumer commands through the same idempotency key).
+    /// Unlike [`Self::PersistenceUnobservable`], this refusal proves the command did not take
+    /// effect.
+    #[error("durable write did not take effect and may be retried: {detail}")]
+    PersistenceRetryable { detail: String },
 
     /// Another writer changed the durable registry since this service last read it.
     ///

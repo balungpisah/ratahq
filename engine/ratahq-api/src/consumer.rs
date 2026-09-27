@@ -1154,6 +1154,7 @@ fn map_token_error(error: ServiceError) -> ApiError {
         | ServiceError::Poisoned
         | ServiceError::CheckpointReinstallFailed { .. }
         | ServiceError::DurableStateUnreadable { .. } => ApiError::DependencyUnavailable,
+        ServiceError::PersistenceRetryable { .. } => ApiError::DependencyRetryable,
         ServiceError::ClientAuth(
             reason @ (ClientAuthError::ReplayCapacity | ClientAuthError::TokenCapacity),
         ) => ApiError::TypedRefusal {
@@ -1250,6 +1251,7 @@ fn map_protected_error(error: ServiceError) -> ApiError {
         | ServiceError::CheckpointReinstallFailed { .. }
         | ServiceError::DurableStateUnreadable { .. }
         | ServiceError::StartRefused { .. } => ApiError::DependencyUnavailable,
+        ServiceError::PersistenceRetryable { .. } => ApiError::DependencyRetryable,
         ServiceError::AuthorizationDenied { .. }
         | ServiceError::ActionMismatch { .. }
         | ServiceError::TargetMismatch { .. }
@@ -1602,5 +1604,61 @@ mod tests {
             .status_and_kind(),
             (StatusCode::CONFLICT, "permit-stale")
         );
+    }
+
+    /// A write proven not to have taken effect keeps the registered public problem
+    /// (`503 dependency-unavailable`, same generic detail) and adds `Retry-After`; every other
+    /// dependency failure stays header-free, because it does not prove the effect is absent.
+    #[test]
+    fn proven_absent_writes_are_retryable_503_with_retry_after() {
+        for mapped in [
+            map_protected_error(ServiceError::PersistenceRetryable {
+                detail: "driver detail must not escape".to_owned(),
+            }),
+            map_token_error(ServiceError::PersistenceRetryable {
+                detail: "driver detail must not escape".to_owned(),
+            }),
+        ] {
+            assert!(matches!(mapped, ApiError::DependencyRetryable));
+            assert_eq!(
+                mapped.status_and_kind(),
+                (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
+            );
+            assert_eq!(
+                consumer_problem_status("dependency-unavailable"),
+                Some(StatusCode::SERVICE_UNAVAILABLE)
+            );
+            assert_eq!(
+                mapped.to_string(),
+                ApiError::DependencyUnavailable.to_string()
+            );
+            let response = mapped.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                Some(crate::error::RETRY_AFTER_SECONDS)
+            );
+        }
+        for ambiguous in [
+            ServiceError::PersistenceUnobservable {
+                detail: "x".to_owned(),
+            },
+            ServiceError::PersistenceConflict {
+                detail: "x".to_owned(),
+            },
+            ServiceError::Poisoned,
+        ] {
+            let response = map_protected_error(ambiguous).into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                response
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .is_none()
+            );
+        }
     }
 }
