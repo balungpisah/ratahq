@@ -716,10 +716,12 @@ const POOL_MAX_CONNECTIONS: u32 = 16;
 const POOL_MIN_WARM_CONNECTIONS: u32 = 4;
 
 /// Writer-pool ceiling. Writes serialize on the single owning-service mutex, so one
-/// transaction is active at a time; its exact readback polls two independent reads
-/// concurrently after that transaction has returned its connection. Two connections cover
-/// that peak without contending with the serving pool.
-const WRITER_POOL_MAX_CONNECTIONS: u32 = 2;
+/// transaction is active at a time, and its exact readback polls two independent reads
+/// concurrently. A failed transaction's connection does not come back at once: sqlx returns it
+/// through a background ping with no timeout, so on a black-holed socket it stays checked out.
+/// Three connections keep both readback reads served while that one is stuck, without
+/// contending with the serving pool.
+const WRITER_POOL_MAX_CONNECTIONS: u32 = 3;
 
 /// Writer-pool connections opened eagerly at build, so the first write does not handshake.
 const WRITER_POOL_MIN_WARM_CONNECTIONS: u32 = 1;
