@@ -5103,6 +5103,22 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
         .await
         .unwrap();
 
+    // Open every serving connection before the lock. The parked reads give up at the 2 s
+    // lock_timeout, so connection handshakes inside that window (12 beyond the 4 warm ones)
+    // made saturation miss its deadline on a loaded runner.
+    for _ in 0..3 {
+        let warmers: Vec<_> = (0..SERVING_POOL_CONNECTIONS * 4)
+            .map(|_| {
+                let store = harness.store.clone();
+                let operator = operator.clone();
+                tokio::spawn(async move { store.list_contribution_records(&operator).await })
+            })
+            .collect();
+        for warmer in warmers {
+            warmer.await.unwrap().unwrap();
+        }
+    }
+
     let mut blocker = harness.admin.begin().await.unwrap();
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
