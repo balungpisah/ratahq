@@ -174,6 +174,19 @@ bucket. `X-Forwarded-For` from any other peer is ignored. A DNS name is resolved
 (at most every 10 s, off the request path) when an unknown peer arrives, so a recreated proxy
 container is recognized. It is never inferred from "any private address".
 
+Every limiter (demo, operator login including SSO, join) groups client addresses into buckets:
+an IPv4 address is its own bucket (IPv4-mapped IPv6 counts as IPv4) and an IPv6 address shares
+one bucket with its whole /64, so rotating addresses inside one prefix buys no extra requests.
+Each limiter tracks at most 10,000 buckets; a new client at a full table evicts the
+least-recently-seen bucket instead of being refused, so a flood of sources can reset buckets but
+never lock anyone out.
+
+The listener is bounded like the API's: request headers must arrive within 10 s, at most 1024
+connections are served at once (excess connections are closed unserved), each connection serves
+one request (`Connection: close`) and lives at most four times `RATAHQ_SHELL_HTTP_TIMEOUT_SECONDS`
+(floor 30 s), and on SIGTERM or Ctrl-C in-flight requests get 10 s to finish before they are
+aborted.
+
 ### Operator
 
 - `GET /operator/status`: shell configuration plus `version`, `started_at_unix_seconds`, and
@@ -191,7 +204,7 @@ container is recognized. It is never inferred from "any private address".
 - `POST /operator/session`: exchange the operator secret for a session cookie; `200` carries
   `{"csrf_token"}` plus a `Secure`, `HttpOnly`, `SameSite=Strict` cookie. `GET /operator/session`
   re-issues the CSRF token for a live cookie; `DELETE /operator/session` logs out. Login is
-  per-IP rate-limited (burst 5, one per minute); sessions idle-expire after 30 minutes and
+  per-client rate-limited (burst 5, one per minute); sessions idle-expire after 30 minutes and
   absolute-expire after 12 hours.
 - `POST /operator/clients/{client_id}/lifecycle`: `{"action":"rotate-key",\
   "created_at_unix_seconds","expected_client_epoch","expected_key_epoch",\

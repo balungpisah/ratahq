@@ -218,7 +218,8 @@ are mode 0600.
 
 Login exchanges the token for a session cookie (`HttpOnly`, `Secure`, `SameSite=Strict`,
 30-minute idle and 12-hour absolute expiry); the token is never stored by the page. Login is
-per-IP rate-limited (burst 5, one per minute), and cookie-authenticated writes send a
+per-client rate-limited (burst 5, one per minute; an IPv6 client is keyed by its /64), and
+cookie-authenticated writes send a
 per-session CSRF token. Scripts keep using the `Authorization: Bearer` header, which the
 operator gate still accepts.
 
@@ -246,7 +247,12 @@ client's registered callback exactly, and the proxy's
 `accounts.google.com oauth2.googleapis.com openidconnect.googleapis.com
 www.googleapis.com`). Successful SSO mints the standard session cookie;
 token login and the tunnel fallback keep working, including while the
-provider is unreachable.
+provider is unreachable. SSO keeps no pending-login table: the `state`
+sent to the provider is authenticated under a per-process random key and
+the PKCE verifier and nonce are derived from it, so abandoned logins from
+any number of sources cannot block another operator's sign-in. A login
+must return within 10 minutes and from the same `shell-operator` process;
+a recreate in between means starting over.
 
 Persist both paths in `.env` (like `RATAHQ_SHELL_CREDENTIAL`) so later compose invocations do not
 need them inline. The `shell-operator` image builds from the repository root, so sync `Dockerfile`
@@ -287,7 +293,7 @@ and the demo surface stay private:
 - Paths outside the public allowlist (`/workbench`, `/demo/*`,
   `/operator*`, `/api/*`, `/healthz`, `/metrics`, unknown routes) get a
   friendly edge-owned HTML denial, never the shell. Join filings from the
-  internet land in the operator queue under the existing per-IP limiter
+  internet land in the operator queue under the existing per-client limiter
   (burst 3, one per ten minutes); approval stays human.
 
 Verify after DNS resolves:

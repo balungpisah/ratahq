@@ -33,7 +33,7 @@ use hmac::{Hmac, Mac};
 use ratahq_consumer_client::Credential;
 use ratahq_shell::{
     app::{ShellState, build_router},
-    config::{DemoRoutes, OidcConfig, ShellConfig},
+    config::{DemoRoutes, OidcConfig, ShellConfig, TrustedProxy},
 };
 use rsa::{RsaPrivateKey, pkcs1v15::SigningKey, traits::PublicKeyParts};
 use sha2::{Digest, Sha256};
@@ -322,6 +322,10 @@ async fn spawn_shell(issuer: &str) -> String {
 }
 
 async fn spawn_shell_with(issuer: &str, oidc_enabled: bool) -> String {
+    spawn_shell_full(issuer, oidc_enabled, TrustedProxy::None).await
+}
+
+async fn spawn_shell_full(issuer: &str, oidc_enabled: bool, trusted_proxy: TrustedProxy) -> String {
     let credential = Credential::generate("client-one", "key-one").unwrap();
     let public = credential.public().unwrap();
     let mut allowlist = BTreeSet::new();
@@ -349,7 +353,7 @@ async fn spawn_shell_with(issuer: &str, oidc_enabled: bool) -> String {
         }),
     };
     let state = tokio::task::spawn_blocking(move || {
-        ShellState::from_config_with(&config, DemoRoutes::Disabled)
+        ShellState::from_config_full(&config, DemoRoutes::Disabled, trusted_proxy)
     })
     .await
     .unwrap()
@@ -760,4 +764,190 @@ async fn oidc_routes_absent_when_disabled() {
         let response = client().get(format!("{shell}{path}")).send().await.unwrap();
         assert_eq!(response.status().as_u16(), 404, "{path}");
     }
+}
+
+/// Browser leg as seen from one forwarded client address (the shell trusts
+/// loopback as its proxy in these tests).
+async fn browser_login_from(shell: &str, source: &str) -> (String, String) {
+    let login = client()
+        .get(format!("{shell}/operator/oidc/login"))
+        .header("x-forwarded-for", source)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status().as_u16(), 302, "{source}");
+    let location = login
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let authorize = client().get(&location).send().await.unwrap();
+    assert_eq!(authorize.status().as_u16(), 200);
+    let body: serde_json::Value = authorize.json().await.unwrap();
+    let code = body["code"].as_str().unwrap().to_owned();
+    let url = reqwest::Url::parse(&location).unwrap();
+    let state = url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    (code, state)
+}
+
+async fn callback_from(shell: &str, source: &str, code: &str, state: &str) -> reqwest::Response {
+    client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={code}&state={state}"
+        ))
+        .header("x-forwarded-for", source)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn oidc_logins_exhausted_from_many_sources_do_not_block_a_new_source() {
+    let (issuer, _) = MockOp::spawn(Knobs::default()).await;
+    let loopback = "127.0.0.1".parse().unwrap();
+    let shell = spawn_shell_full(&issuer, true, TrustedProxy::Address(loopback)).await;
+    // Twelve sources each spend their whole login burst: 60 abandoned logins,
+    // almost twice what the old fixed 32-entry table held for ten minutes.
+    for source in 1..=12 {
+        let source = format!("198.51.100.{source}");
+        for _ in 0..5 {
+            let login = client()
+                .get(format!("{shell}/operator/oidc/login"))
+                .header("x-forwarded-for", &source)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(login.status().as_u16(), 302, "{source}");
+        }
+        let limited = client()
+            .get(format!("{shell}/operator/oidc/login"))
+            .header("x-forwarded-for", &source)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(limited.status().as_u16(), 429, "{source} was not limited");
+    }
+    // Rotating addresses inside one IPv6 /64 does not mint fresh buckets.
+    for host in 1..=5 {
+        let login = client()
+            .get(format!("{shell}/operator/oidc/login"))
+            .header("x-forwarded-for", format!("2001:db8:7:7::{host}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status().as_u16(), 302);
+    }
+    let rotated = client()
+        .get(format!("{shell}/operator/oidc/login"))
+        .header("x-forwarded-for", "2001:db8:7:7::99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotated.status().as_u16(), 429);
+    // A new operator still completes SSO end to end.
+    let operator = "203.0.113.50";
+    let (code, state) = browser_login_from(&shell, operator).await;
+    let callback = callback_from(&shell, operator, &code, &state).await;
+    assert_eq!(
+        callback.status().as_u16(),
+        302,
+        "{}",
+        callback.text().await.unwrap()
+    );
+    assert!(
+        session_pair(callback.headers())
+            .unwrap()
+            .starts_with("ratahq-operator-session=")
+    );
+}
+
+#[tokio::test]
+async fn oidc_callback_tampered_state_refused_without_consuming_the_genuine_one() {
+    let (issuer, _) = MockOp::spawn(Knobs::default()).await;
+    let shell = spawn_shell(&issuer).await;
+    let (_, code, state) = browser_login(&shell).await;
+    let mut tampered = state.clone().into_bytes();
+    tampered[10] = if tampered[10] == b'A' { b'B' } else { b'A' };
+    let tampered = String::from_utf8(tampered).unwrap();
+    let refused = client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={code}&state={tampered}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    assert!(refused.headers().get(reqwest::header::SET_COOKIE).is_none());
+    let body = refused.text().await.unwrap();
+    assert!(body.contains("unknown or expired"), "{body}");
+    let genuine = client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={code}&state={state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(genuine.status().as_u16(), 302);
+}
+
+#[tokio::test]
+async fn oidc_callback_replayed_state_refused_by_the_shell() {
+    let (issuer, _) = MockOp::spawn(Knobs::default()).await;
+    let shell = spawn_shell(&issuer).await;
+    let (_, first_code, first_state) = browser_login(&shell).await;
+    let first = client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={first_code}&state={first_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status().as_u16(), 302);
+    // Replay the used state with a fresh, never-exchanged code: the shell
+    // itself refuses (not the provider), and the fresh code stays unspent.
+    let (_, second_code, second_state) = browser_login(&shell).await;
+    let replay = client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={second_code}&state={first_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status().as_u16(), 400);
+    assert!(replay.headers().get(reqwest::header::SET_COOKIE).is_none());
+    let body = replay.text().await.unwrap();
+    assert!(body.contains("unknown or expired"), "{body}");
+    let second = client()
+        .get(format!(
+            "{shell}/operator/oidc/callback?code={second_code}&state={second_state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status().as_u16(), 302);
+}
+
+#[tokio::test]
+async fn oidc_state_from_another_shell_process_refused() {
+    let (issuer, _) = MockOp::spawn(Knobs::default()).await;
+    let minted_here = spawn_shell(&issuer).await;
+    let redeemed_there = spawn_shell(&issuer).await;
+    let (_, code, state) = browser_login(&minted_here).await;
+    let callback = client()
+        .get(format!(
+            "{redeemed_there}/operator/oidc/callback?code={code}&state={state}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(callback.status().as_u16(), 400);
+    let body = callback.text().await.unwrap();
+    assert!(body.contains("unknown or expired"), "{body}");
 }
