@@ -1919,6 +1919,8 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
  "hmac 0.12.1",
+ "hyper",
+ "hyper-util",
  "openidconnect",
  "rand 0.8.8",
  "ratahq-api",
@@ -1931,6 +1933,7 @@ dependencies = [
  "signature 2.2.0",
  "subtle",
  "tokio",
+ "tower",
  "url",
 ]
 

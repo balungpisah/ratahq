@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use ratahq_shell::{
     app::{ShellState, build_router},
     config::{DemoRoutes, ShellConfig, TrustedProxy},
+    serve::{ServeLimits, Stopped, serve_bounded},
     telemetry::{Level, log},
 };
 use serde_json::Value;
@@ -73,6 +74,7 @@ async fn run() -> Result<(), &'static str> {
     })?;
     let trusted_proxy_configured = trusted_proxy != TrustedProxy::None;
     let listen = config.listen;
+    let limits = ServeLimits::for_upstream_timeout(config.http_timeout);
     let management_enabled = config.management_base_url.is_some();
     // `ConsumerClient` owns a blocking reqwest client, which spawns its own
     // runtime on construction: build it on a blocking thread, never here.
@@ -108,14 +110,18 @@ async fn run() -> Result<(), &'static str> {
         &[("listen_address", Value::from(listen.to_string()))],
     );
     println!("ratahq-shell listening on {listen}");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .map_err(|_| "HTTP server failed")?;
-    log(Level::Info, "shutdown-complete", &[]);
+    let stopped = serve_bounded(listener, app, limits, shutdown_signal())
+        .await
+        .map_err(|_| "HTTP server failed")?;
+    let aborted = match stopped {
+        Stopped::Drained => 0,
+        Stopped::GraceExpired { aborted } => aborted,
+    };
+    log(
+        Level::Info,
+        "shutdown-complete",
+        &[("aborted_connections", Value::from(aborted))],
+    );
     Ok(())
 }
 

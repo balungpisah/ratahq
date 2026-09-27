@@ -24,6 +24,12 @@ serde_json.workspace = true
 getrandom.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
+# Already in the lockfile (dev-dependency here, and via openidconnect): keys the stateless SSO handshake.
+hmac = "0.12"
+# Already in the lockfile via axum: the bounded HTTP/1.1 server loop in `serve`.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+tower.workspace = true
 openidconnect.workspace = true
 url.workspace = true
 
